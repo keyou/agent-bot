@@ -12,6 +12,7 @@ import powershell from "highlight.js/lib/languages/powershell";
 import MarkdownIt from "markdown-it";
 import { CSV_PREVIEW_CSS, renderCsvPreview, csvSourcePreview } from "./CsvPreview.js";
 import { GIT_DIFF_PREVIEW_CSS, readGitFileDiff, renderGitFileDiff } from "./GitDiffPreview.js";
+import { readWorkspaceFileVersions, createWorkspaceDiff } from "./WorkspaceFiles.js";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
 import {
@@ -51,8 +52,8 @@ const MARKDOWN_RENDERER = new MarkdownIt({
   linkify: true,
   typographer: false,
   highlight(value, language) {
-    const highlighted = language && hljs.getLanguage(language)
-      ? hljs.highlight(value, { language, ignoreIllegals: true }).value
+    const highlighted = language && hljs.getLanguage(language) && Buffer.byteLength(value, "utf8") <= MAX_SYNTAX_HIGHLIGHT_BYTES
+      ? highlightLines(value, language).join("\n")
       : escapeHtml(value);
     const languageAttribute = language && hljs.getLanguage(language)
       ? ` class="language-${escapeAttribute(language)}"`
@@ -1385,11 +1386,26 @@ async function readGitDiffPreview(filePath: string): Promise<string | undefined>
       text = preview.text;
     }
     const diff = await readGitFileDiff(filePath);
-    if (!diff) return undefined;
+    let content = diff ? renderGitFileDiff(diff, text, (value) => highlightTextLines(value, filePath)) : undefined;
+    if (!content && !fs.lstatSync(filePath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      let directory = path.dirname(filePath);
+      while (!fs.existsSync(directory)) {
+        const parent = path.dirname(directory); if (parent === directory) return undefined; directory = parent;
+      }
+      const root = fs.realpathSync(directory), entry = path.relative(directory, filePath).split(path.sep).join("/");
+      const versions = await readWorkspaceFileVersions(root, entry, "all");
+      if (!versions.beforeExists) return undefined;
+      const previous = classifyContentSample(versions.before, true), current = classifyContentSample(versions.after, true);
+      if (previous.kind !== "text" || current.kind !== "text") return undefined;
+      const previousText = decodeText(versions.before, previous.encoding, true), currentText = decodeText(versions.after, current.encoding, true);
+      const patch = await createWorkspaceDiff(root, previousText, currentText);
+      if (!patch) return undefined;
+      content = renderGitFileDiff(patch, currentText, (value) => highlightTextLines(value, filePath));
+    }
     const after = fs.statSync(filePath, { throwIfNoEntry: false });
     if (before?.size !== after?.size || before?.mtimeMs !== after?.mtimeMs || before?.ctimeMs !== after?.ctimeMs
       || before?.ino !== after?.ino || before?.dev !== after?.dev) return undefined;
-    return renderGitFileDiff(diff, text);
+    return content;
   } catch {
     return undefined;
   }
@@ -1491,16 +1507,20 @@ function hasTextLikeCharacters(value: string): boolean {
 }
 
 function renderText(value: string, filePath: string): string {
-  const normalized = value.replace(/\r\n?/gu, "\n");
-  const language = syntaxLanguageFor(filePath);
-  const lines = language && Buffer.byteLength(normalized, "utf8") <= MAX_SYNTAX_HIGHLIGHT_BYTES
-    ? highlightLines(normalized, language)
-    : normalized.split("\n").map(escapeHtml);
+  const language = syntaxLanguageFor(filePath), lines = highlightTextLines(value, filePath);
   const languageClass = language ? ` class="language-${escapeAttribute(language)}"` : "";
   return `<pre class="code hljs"><code${languageClass}>${lines.map((line, index) => {
     const lineNumber = index + 1;
     return `<span class="line" id="L${lineNumber}"><a class="line-number" href="#L${lineNumber}">${lineNumber}</a>${line}</span>`;
   }).join("")}</code></pre>`;
+}
+
+function highlightTextLines(value: string, filePath: string): string[] {
+  const normalized = value.replace(/\r\n?/gu, "\n");
+  const language = syntaxLanguageFor(filePath);
+  return language && Buffer.byteLength(normalized, "utf8") <= MAX_SYNTAX_HIGHLIGHT_BYTES
+    ? highlightLines(normalized, language)
+    : normalized.split("\n").map(escapeHtml);
 }
 
 function renderMarkdownDocument(value: string, filePath: string, createPreviewUrl: (filePath: string) => URL): string {
@@ -1516,9 +1536,10 @@ function isMarkdownFile(filePath: string): boolean {
 }
 
 function syntaxLanguageFor(filePath: string): string | undefined {
+  if (isMarkdownFile(filePath)) return "markdown";
   const fileName = path.basename(filePath).toLowerCase();
-  return HIGHLIGHT_LANGUAGE_BY_FILENAME[fileName]
-    ?? HIGHLIGHT_LANGUAGE_BY_EXTENSION[path.extname(fileName)];
+  return Object.hasOwn(HIGHLIGHT_LANGUAGE_BY_FILENAME, fileName) ? HIGHLIGHT_LANGUAGE_BY_FILENAME[fileName]
+    : HIGHLIGHT_LANGUAGE_BY_EXTENSION[path.extname(fileName)];
 }
 
 function highlightLines(value: string, language: string): string[] {

@@ -92,6 +92,19 @@ describe("Turn Preview diagrams", () => {
     expect(c.loads).toHaveBeenCalledOnce();
   });
 
+  test.each([false, true])("resumes an unfinished diagram after reattaching its content, render started: %s", async (started) => {
+    const c = client(), block = c.block(), parent = block.parentElement!;
+    let finish!: (result: { svg: string }) => void;
+    if (started) { c.render.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })); await c.flush(); }
+    block.remove(); if (started) finish({ svg: '<svg><text>Detached</text></svg>' }); await c.flush();
+    expect(block.querySelector("svg")).toBeNull(); parent.append(block);
+    const diagrams = (c.window as typeof c.window & { agentBotDiagrams: { scan(): void } }).agentBotDiagrams;
+    diagrams.scan(); await c.flush(); expect(block.querySelector("svg")!.textContent).toBe("Rendered");
+    const rendered = block.querySelector("svg"), calls = c.render.mock.calls.length;
+    block.remove(); parent.append(block); diagrams.scan(); await c.flush();
+    expect(block.querySelector("svg")).toBe(rendered); expect(c.render).toHaveBeenCalledTimes(calls);
+  });
+
   test("fits diagram width by default and preserves actual-size mode across source and SSE updates", async () => {
     const c = client();
     await c.flush();

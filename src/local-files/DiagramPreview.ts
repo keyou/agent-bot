@@ -162,7 +162,7 @@ export const DIAGRAM_PREVIEW_CLIENT_SCRIPT = String.raw`(() => {
           schedule(block, state);
         });
       });
-    } else if (state.source === source) { return; }
+    } else if (state.source === source && (state.mode !== "preview" || state.rendered === source || state.error)) { return; }
     else { state.source = source; state.error = false; }
     show(block, state);
     schedule(block, state);

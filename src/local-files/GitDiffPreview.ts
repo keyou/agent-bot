@@ -35,7 +35,7 @@ export async function readGitFileDiff(filePath: string): Promise<string | undefi
       }
     };
     const head = await git(["rev-parse", "--verify", "--quiet", "HEAD"]);
-    if (head.code !== 0 && head.code !== 1) return undefined;
+    if (head.code !== 0) return undefined;
     // Diff must not execute repository clean/process filters or filesystem monitors.
     const filters = await git(["config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"]);
     if (filters.code !== 0 && filters.code !== 1) return undefined;
@@ -43,11 +43,11 @@ export async function readGitFileDiff(filePath: string): Promise<string | undefi
     if (names.length > 128 || names.some((name) => !/^filter\.[^\r\n]+\.(?:clean|process|required)$/u.test(name))) return undefined;
     for (const name of names) args.push("-c", `${name}=${name.endsWith(".required") ? "false" : ""}`);
     const relative = path.relative(cwd, filePath).split(path.sep).join("/");
+    const previous = await git(["ls-tree", "-z", "HEAD", "--", relative]);
+    if (previous.code !== 0 || !previous.stdout) return undefined;
     const options = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=3"];
-    const result = head.code === 0
-      ? await git([...options, "HEAD", "--", relative])
-      : stat ? await git([...options, "--no-index", "--", "/dev/null", relative]) : undefined;
-    if (!result || result.code > 1 || !result.stdout.startsWith("diff --git ")) return undefined;
+    const result = await git([...options, "HEAD", "--", relative]);
+    if (result.code > 1 || !result.stdout.startsWith("diff --git ")) return undefined;
     if (result.stdout.includes("\0") || /^Binary files /mu.test(result.stdout) || result.stdout.split("\n").length > MAX_DIFF_LINES) return undefined;
     return result.stdout;
   } catch {
@@ -57,7 +57,7 @@ export async function readGitFileDiff(filePath: string): Promise<string | undefi
 
 type DiffLine = { kind: "context" | "addition" | "deletion"; text: string; oldNumber?: number; newNumber?: number };
 
-export function renderGitFileDiff(diff: string, currentText: string): string | undefined {
+export function renderGitFileDiff(diff: string, currentText: string, highlight?: (text: string) => string[]): string | undefined {
   const source = splitLines(currentText.replace(/^\uFEFF/u, ""));
   if (source.length > MAX_MERGED_LINES) return undefined;
   const lines = splitLines(diff);
@@ -105,6 +105,8 @@ export function renderGitFileDiff(diff: string, currentText: string): string | u
     }
   }
   while (newLine <= source.length) if (!append("context", source[newLine - 1]!)) return undefined;
+  const before = highlight?.(rows.filter((row) => row.kind !== "addition").map((row) => row.text).join("\n"));
+  const after = highlight?.(source.join("\n"));
   const content = rows.map((row) => {
     const id = row.newNumber !== undefined ? `L${row.newNumber}` : `D${row.oldNumber}`;
     const oldNumber = `<span class="diff-number" aria-hidden="true">${row.oldNumber ?? ""}</span>`;
@@ -112,7 +114,8 @@ export function renderGitFileDiff(diff: string, currentText: string): string | u
       ? `<a class="diff-number" href="#${id}" aria-label="Line ${row.newNumber}">${row.newNumber}</a>`
       : '<span class="diff-number" aria-hidden="true"></span>';
     const marker = row.kind === "addition" ? "+" : row.kind === "deletion" ? "-" : " ";
-    return `<span class="line diff-${row.kind}" id="${id}">${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${escapeHtml(row.text)}</span></span>`;
+    const text = row.kind === "deletion" ? before?.[row.oldNumber! - 1] : after?.[row.newNumber! - 1];
+    return `<span class="line diff-${row.kind}" id="${id}">${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${text ?? escapeHtml(row.text)}</span></span>`;
   }).join("");
   return `<pre class="code git-diff" aria-label="Git diff"><code>${content}</code></pre>`;
 }

@@ -88,10 +88,15 @@ test("previews tracked deletions even when their containing directory has disapp
   expect(document.querySelector(".actions")).toBeNull();
 });
 
-test("supports newly staged files before the first commit without writing a Git object", async () => {
-  const root = repository(false); const file = path.join(root, "new.ts"); fs.writeFileSync(file, "newFile();\n");
+test.each([false, true])("newly staged files use ordinary previews with an existing HEAD: %s", async (commit) => {
+  const root = repository(commit); const file = path.join(root, "new.ts"); fs.writeFileSync(file, "newFile();\n");
   git(root, "add", "new.ts");
-  expect(await readGitFileDiff(file)).toContain("+newFile();");
+  const index = fs.readFileSync(path.join(root, ".git/index"));
+  expect(await readGitFileDiff(file)).toBeUndefined();
+  const { server } = await viewer(root);
+  const document = parseHTML(await (await fetch(server.createFileUrl(file, undefined, { diff: true })!)).text()).document;
+  expect(document.querySelector(".git-diff")).toBeNull(); expect(document.querySelector(".code")?.textContent).toContain("newFile();");
+  expect(fs.readFileSync(path.join(root, ".git/index"))).toEqual(index);
 });
 
 test("does not execute external diff, text conversion, clean/process filters or filesystem monitors", async () => {
@@ -220,14 +225,43 @@ test("falls back if the file changes while Git is reading, even outside the diff
   expect(document.querySelector(".code")?.textContent).toContain("arrived during diff");
 });
 
-test("non-UTF-8 patches fall back to decoded ordinary previews instead of corrupting source", async () => {
+test("shows complete decoded Diff for non-UTF-8 files", async () => {
   const root = repository(); const file = path.join(root, "encoded.txt");
   fs.writeFileSync(file, Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x0a])); git(root, "add", "."); git(root, "commit", "-m", "encoded source");
   fs.appendFileSync(file, "added\n");
   const { server } = await viewer(root);
   const { document } = parseHTML(await (await fetch(server.createFileUrl(file, undefined, { diff: true })!)).text());
-  expect(document.querySelector(".git-diff")).toBeNull();
-  expect(document.querySelector(".code")?.textContent).toContain("你好");
+  expect(document.querySelector(".git-diff")).not.toBeNull();
+  expect(document.querySelector(".diff-context .diff-text")?.textContent).toBe("你好");
+  expect(document.querySelector(".diff-addition .diff-text")?.textContent).toBe("added");
+});
+
+test.each(["utf16le", "utf8"] as const)("compares UTF-16 HEAD to %s worktree content without treating text as binary", async (encoding) => {
+  const root = repository(), file = path.join(root, "encoded.txt");
+  fs.writeFileSync(file, "\ufeff旧内容\n保留内容\n", "utf16le"); git(root, "add", "."); git(root, "commit", "-m", "encoded source");
+  fs.writeFileSync(file, "\ufeff新内容\n保留内容\n", encoding);
+  const { server } = await viewer(root);
+  const document = parseHTML(await (await fetch(server.createFileUrl(file, undefined, { diff: true })!)).text()).document;
+  expect(document.querySelector(".diff-deletion .diff-text")?.textContent).toBe("旧内容");
+  expect(document.querySelector(".diff-addition .diff-text")?.textContent).toBe("新内容");
+  expect(document.querySelector(".diff-context .diff-text")?.textContent).toBe("保留内容");
+});
+
+test("an empty existing file is still an existing version when lines are added", async () => {
+  const root = repository(), file = path.join(root, "empty.ts"); fs.writeFileSync(file, "");
+  git(root, "add", "empty.ts"); git(root, "commit", "-m", "empty source"); fs.writeFileSync(file, "const value = 1;\n");
+  const { server } = await viewer(root);
+  const document = parseHTML(await (await fetch(server.createFileUrl(file, undefined, { diff: true })!)).text()).document;
+  expect(document.querySelector(".diff-addition .diff-text")?.textContent).toBe("const value = 1;");
+});
+
+test("previews deleted UTF-16 content even after its containing directory disappears", async () => {
+  const root = repository(), folder = path.join(root, "gone"), file = path.join(folder, "encoded.txt"); fs.mkdirSync(folder);
+  fs.writeFileSync(file, "\ufeff已删除内容\n", "utf16le"); git(root, "add", "."); git(root, "commit", "-m", "encoded source");
+  fs.rmSync(folder, { recursive: true }); const { server } = await viewer(root);
+  const response = await fetch(server.createFileUrl(file, undefined, { diff: true })!); expect(response.status).toBe(200);
+  const document = parseHTML(await response.text()).document;
+  expect(document.querySelector(".diff-deletion .diff-text")?.textContent).toBe("已删除内容"); expect(document.querySelector(".actions")).toBeNull();
 });
 
 test("changed-file links request diffs in both lazy file lists without changing ordinary links or raw downloads", async () => {
