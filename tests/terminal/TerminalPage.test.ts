@@ -9,6 +9,19 @@ const { Terminal: Xterm } = createRequire(import.meta.url)("@xterm/xterm") as ty
 const terminals: InstanceType<typeof Xterm>[] = [];
 afterEach(() => { for (const term of terminals.splice(0)) term.dispose(); vi.useRealTimers(); });
 
+test("embedded terminal visibility accepts only the same-origin parent and reports background without disconnecting", async () => {
+  const f = page(true, "https://preview.example", "/proxy/terminal/A7k2M9qR", false, false, undefined, false, true);
+  expect(f.fetch).not.toHaveBeenCalled();
+  f.message({ source: f.parent, origin: "https://attacker.example", data: { type: "agentbot-workspace-visibility", visible: true } });
+  f.message({ source: {}, origin: "https://preview.example", data: { type: "agentbot-workspace-visibility", visible: true } });
+  expect(f.fetch).not.toHaveBeenCalled();
+  f.message({ source: f.parent, origin: "https://preview.example", data: { type: "agentbot-workspace-visibility", visible: true } });
+  await vi.waitFor(() => expect(f.sockets).toHaveLength(1)); const ws = f.sockets[0]!; ws.onopen?.(); ws.receive({ type: "ready", cwd: "/project" });
+  expect(ws.send.mock.calls.map(([data]) => JSON.parse(data as string))).toContainEqual({ type: "visibility", foreground: true });
+  f.message({ source: f.parent, origin: "https://preview.example", data: { type: "agentbot-workspace-visibility", visible: false } });
+  expect(JSON.parse(ws.send.mock.lastCall![0] as string)).toEqual({ type: "visibility", foreground: false }); expect(ws.close).not.toHaveBeenCalled(); f.event("pagehide");
+});
+
 test("empty passwords do not request a terminal and Enter submits the entered password", async () => {
   const f = page();
   const input = f.document.querySelector<HTMLInputElement>("#password")!;
@@ -60,11 +73,11 @@ test.each([
 });
 
 function page(saved = false, origin = "https://preview.example", pathname = "/proxy/terminal/A7k2M9qR", recovery = false, autoResume = false,
-  requestFailure?: { status: number; error: string }, defaultPassword = false) {
+  requestFailure?: { status: number; error: string }, defaultPassword = false, embedded = false) {
   const base = "/proxy/terminal";
   const { document } = parseHTML(terminalPage(base, recovery, autoResume, defaultPassword));
   if (!defaultPassword) document.querySelector<HTMLInputElement>("#password")!.value = "test-password";
-  const windowEvents = new Map<string, () => void>();
+  const windowEvents = new Map<string, (event?: unknown) => void>();
   const documentEvents = new Map<string, () => void>();
   document.addEventListener = ((name: string, listener: () => void) => { documentEvents.set(name, listener); }) as typeof document.addEventListener;
   const stored = new Map<string, string>();
@@ -103,12 +116,15 @@ function page(saved = false, origin = "https://preview.example", pathname = "/pr
     onResize(listener: typeof onResize) { onResize = listener; }
   }
   const confirm = vi.fn((_message: string) => true);
-  runInNewContext(TERMINAL_SCRIPT, { document, window: { isSecureContext: origin.startsWith("https:"), addEventListener: (name: string, listener: () => void) => windowEvents.set(name, listener) },
+  const browserWindow: { parent?: unknown; isSecureContext: boolean; addEventListener(name: string, listener: (event?: unknown) => void): void } = { isSecureContext: origin.startsWith("https:"), addEventListener: (name, listener) => { windowEvents.set(name, listener); } };
+  browserWindow.parent = embedded ? {} : browserWindow;
+  runInNewContext(TERMINAL_SCRIPT, { document, window: browserWindow,
     location: { pathname, origin, protocol: new URL(origin).protocol },
     sessionStorage, crypto: webcrypto, fetch, URL, WebSocket: Socket, Terminal,
     FitAddon: { FitAddon: class { fit() {} } }, ResizeObserver: class { observe() {} disconnect() {} },
     setTimeout, clearTimeout, AbortController, confirm });
   return { document, fetch, sockets, stored, key, write, reset, instances, keyHandlers, confirm, select: (text: string) => { selection = text; },
+    parent: browserWindow.parent, message: (event: unknown) => windowEvents.get("message")?.(event),
     input: (data: string) => onInput(data), resize: (cols: number, rows: number) => onResize({ cols, rows }),
     event: (name: string) => windowEvents.get(name)?.(),
     visibility: (hidden: boolean) => { Object.defineProperty(document, "hidden", { configurable: true, value: hidden }); documentEvents.get("visibilitychange")?.(); },

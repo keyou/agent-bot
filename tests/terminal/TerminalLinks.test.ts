@@ -16,6 +16,20 @@ function fixture() {
   return { dir, secret, links, file: (token: string) => path.join(dir, `${createHash("sha256").update(token).digest("hex")}.json`) };
 }
 
+test("workspace links persist with separate owner, project and instance identities and never reuse command or recovery records", () => {
+  const f = fixture(), cwd = path.resolve(f.dir), instance = "0123456789abcdef";
+  const reserved = createHmac("sha256", f.secret).update(JSON.stringify(["terminal:workspace", cwd, "owner", instance, 0])).digest("base64url").slice(0, 8);
+  fs.writeFileSync(f.file(reserved), JSON.stringify({ token: reserved, recovery: true }));
+  const token = f.links.createWorkspace(cwd, "owner", instance);
+  expect(token).not.toBe(reserved); expect(token).toMatch(/^[A-Za-z0-9_-]{8}$/u);
+  expect(f.links.resolve(token)).toBeUndefined(); expect(f.links.resolveWorkspace(token)).toMatchObject({ cwd, ownerId: "owner", instance });
+  expect(new TerminalLinks(f.dir, f.secret).createWorkspace(cwd, "owner", instance)).toBe(token);
+  expect(f.links.createWorkspace(cwd, "another-owner", instance)).not.toBe(token);
+  expect(f.links.createWorkspace(cwd, "owner", "fedcba9876543210")).not.toBe(token);
+  expect(f.links.resolveWorkspace(f.links.create(jobId))).toBeUndefined(); expect(f.links.resolveWorkspace(reserved)).toBeUndefined();
+  expect(() => f.links.createWorkspace(cwd, "owner", "../bad")).toThrow();
+});
+
 test("eight-character links are stable, persistent and isolated between profiles", () => {
   const f = fixture(); const token = f.links.create(jobId);
   expect(token).toMatch(/^[A-Za-z0-9_-]{8}$/u);

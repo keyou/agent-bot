@@ -37,7 +37,8 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
   let socketReady = false;
   let epoch = 0, failures = 0, stopped = false, pageHidden = false, offline = false, busy = false;
   try { session = JSON.parse(sessionStorage.getItem(storageKey) || 'null'); } catch {}
-  const awake = () => !pageHidden && !document.hidden && !offline;
+  let parentVisible = window.parent === window;
+  const awake = () => parentVisible && !pageHidden && !document.hidden && !offline;
   const post = async (route, data, controller = new AbortController()) => {
     const timer = setTimeout(() => controller.abort(), 10000);
     try {
@@ -239,6 +240,11 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
   window.addEventListener('offline', () => { offline = true; suspend(); });
   window.addEventListener('online', () => { offline = false; resume(); });
   window.addEventListener('focus', resume);
+  window.addEventListener('message', event => {
+    if (window.parent === window || event.source !== window.parent || event.origin !== location.origin || event.data?.type !== 'agentbot-workspace-visibility' || typeof event.data.visible !== 'boolean') return;
+    parentVisible = event.data.visible; reportVisibility();
+    if (parentVisible) resume(); else if (!ws) suspend();
+  });
   buttons();
   if (!session && autoResume) connect.click();
   else if (!session && defaultPassword) countdown();

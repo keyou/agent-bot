@@ -883,6 +883,26 @@ describe("Turn Preview", () => {
     expect(body).toMatch(/<h1[^>]*>Turn Preview<\/h1>/u);
   });
 
+  test.each(["zh", "en"] as const)("places the Workspace link after the %s completed status", language => {
+    const workspaceUrl = 'http://localhost/workspace/token?path=/project&entry=a"b';
+    const turn = state(); turn.status = "completed";
+    const { document } = parseHTML(renderTurnPreviewPage({ state: turn, eventsUrl: "/events", scriptPath: "/client.js", workspaceUrl, language }));
+    const heading = document.querySelector(".header-top h1")!, status = heading.nextElementSibling!, link = status.nextElementSibling!;
+    expect(status.id).toBe("turn-status");
+    expect(status.textContent).toBe(language === "zh" ? "已完成" : "Completed");
+    expect(link.matches("a.workspace-link")).toBe(true);
+    expect(link.textContent).toBe("Workspace");
+    expect(link.getAttribute("href")).toBe(workspaceUrl);
+    expect(link.nextElementSibling!.id).toBe("turn-live");
+    expect(document.querySelectorAll(".workspace-link")).toHaveLength(1);
+  });
+
+  test("keeps the heading and status adjacent when there is no project-files link", () => {
+    const { document } = parseHTML(renderTurnPreviewPage({ state: state(), eventsUrl: "/events", scriptPath: "/client.js" }));
+    expect(document.querySelector(".workspace-link")).toBeNull();
+    expect(document.querySelector(".header-top h1")!.nextElementSibling!.id).toBe("turn-status");
+  });
+
   test.each([
     ["Read", [{ type: "read", path: "D:\\dev\\agent bot\\src\\file.ts" }], "Read D:\\dev\\agent bot\\src\\file.ts"],
     ["Grep", [{ type: "search", query: "tool\\.command|title", path: "src/codex" }], 'Grep &quot;tool\\\\.command|title&quot; · src/codex'],

@@ -654,6 +654,7 @@ export function isTurnPreviewState(value: unknown): value is TurnViewState {
 }
 
 export function renderTurnPreviewPage(input: {
+  workspaceUrl?: string;
   state: TurnViewState;
   eventsUrl: string;
   scriptPath: string;
@@ -678,6 +679,7 @@ export function renderTurnPreviewPage(input: {
       <div class="header-top">
         <h1 title="Turn ${escapeAttribute(input.state.turnId)}">Turn Preview</h1>
         <span id="turn-status" class="status ${snapshot.status}" role="status">${escapeHtml(snapshot.statusLabel)}</span>
+        ${input.workspaceUrl ? '<a class="workspace-link" href="' + escapeAttribute(input.workspaceUrl) + '">Workspace</a>' : ""}
         <span id="turn-live" class="live ${snapshot.terminal ? "terminal" : "connected"}" role="status">${snapshot.terminal ? "" : escapeHtml(previewLabels(language).live)}</span>
       </div>
       <div id="turn-metadata" class="metadata">${snapshot.metadata}</div>
@@ -1376,12 +1378,13 @@ body { margin: 0; background: var(--page); color: var(--text); font-size: 13px; 
 .page-header { position: sticky; top: 0; z-index: 3; background: var(--page); border-bottom: 1px solid var(--line); }
 .header-inner { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 12px; max-width: 1320px; margin: auto; padding: 6px 20px; }
 .header-top { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; max-width: 100%; gap: 2px 8px; }
+.workspace-link { display: inline-flex; align-items: center; gap: 8px; color: var(--accent); white-space: nowrap; font-size: 12px; text-decoration: none; }
 h1 { flex: none; margin: 0; font-size: 14px; line-height: 20px; font-weight: 650; }
 h2 { margin: 0 0 8px; font-size: 13px; font-weight: 650; }
 h2 span { margin-left: 6px; color: var(--muted); font-size: 12px; font-weight: 400; }
 .status, .live { flex: none; font-size: 12px; white-space: nowrap; }
 .status { display: inline-flex; align-items: center; gap: 8px; }
-.status::before { content: "·"; color: var(--muted); }
+.status::before, .workspace-link::before { content: "·"; color: var(--muted); }
 .status.starting, .status.running, .status.tool_running, .tool-state.running { color: var(--accent); }
 .status.waiting_for_approval, .status.unknown { color: #926a08; }
 .status.completed, .tool-state.completed { color: var(--success); }

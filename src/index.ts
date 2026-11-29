@@ -95,6 +95,10 @@ if (config.fileViewer.enabled) {
     stateDirectory: path.join(path.dirname(config.storage.sqlitePath), "file-viewer"),
     previewJournal: store.previews,
     getTurnSnapshot: (turnId) => store.getTurnSnapshot(turnId),
+    createWorkspaceTerminalUrl: (root, instance) => {
+      if (!terminalServer) throw new Error("网页终端服务未启用，请确认终端已开启并配置飞书所有者。");
+      return terminalServer.createWorkspaceUrl(root, instance);
+    },
     loadTurnSnapshot: (turnId) => loadTurnDetails?.(turnId) ?? Promise.resolve(store.getTurnSnapshot(turnId)),
   });
   try {

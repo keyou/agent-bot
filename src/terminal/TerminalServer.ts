@@ -3,6 +3,7 @@ import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { LocalFileViewerServer } from "../local-files/LocalFileViewerServer.js";
+import { resolveWorkspacePath } from "../local-files/WorkspaceFiles.js";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { Logger } from "pino";
@@ -56,6 +57,7 @@ export interface TerminalServerOptions {
   now?: () => number;
 }
 interface TerminalSession extends TerminalAuthorization {
+  workspaceRoot?: string;
   reopenToken: string;
   contextKey: string; commandCardMessageId: string;
   ownerId: string; keyHash: Buffer; passwordHash: Buffer; createdAt: number; lastActivity: number;
@@ -136,6 +138,17 @@ export class TerminalServer {
       this.options.logger.warn({ code: (error as NodeJS.ErrnoException).code }, "Failed to create terminal short link.");
       return undefined;
     }
+  }
+
+  createWorkspaceUrl(cwd: string, instance: string): string {
+    const ownerId = this.options.ownerId();
+    if (this.closed || !this.base || !this.links) throw new Error("网页终端服务未启用。");
+    if (!ownerId) throw new Error("尚未配置飞书所有者，无法打开终端。");
+    if ((this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD) === DEFAULT_TERMINAL_PASSWORD)
+      throw new Error("请先在飞书 /setting → 高级 → 终端密码中设置非默认密码，再打开工作台终端。");
+    resolveWorkspacePath(cwd);
+    if (!fs.statSync(cwd).isDirectory()) throw new Error("终端项目目录不存在。");
+    return this.base.origin + this.basePath + "/" + this.links.createWorkspace(cwd, ownerId, instance);
   }
 
   get activeCount(): number {
@@ -269,6 +282,11 @@ export class TerminalServer {
     const token = /^[/]([A-Za-z0-9_-]{8})$/u.exec(launch.slice(this.basePath.length));
     return token ? this.links?.resolve(token[1]!) : undefined;
   }
+  private launchWorkspace(launch: string) {
+    if (!launch.startsWith(this.basePath + "/")) return undefined;
+    const token = /^[/]([A-Za-z0-9_-]{8})$/u.exec(launch.slice(this.basePath.length));
+    return token ? this.links?.resolveWorkspace(token[1]!) : undefined;
+  }
   private access(value: unknown): { authorization: TerminalSession | TerminalRecovery; session: TerminalSession } {
     const parsed = credentials.parse(value);
     this.sweep();
@@ -303,10 +321,11 @@ export class TerminalServer {
         body = fs.readFileSync(path.join(path.dirname(require.resolve("@xterm/xterm")), "../css/xterm.css"), "utf8"); type = "text/css";
       } else {
         const resumeId = this.resumeId(url.pathname);
-        if (this.launchJob(url.pathname) || resumeId) {
+        const workspace = this.launchWorkspace(url.pathname);
+        if (this.launchJob(url.pathname) || resumeId || workspace) {
           const session = resumeId ? this.sessions.get(resumeId) : undefined;
           body = terminalPage(this.basePath, Boolean(resumeId), session?.state === "running" && Boolean(session.pty),
-            (this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD) === DEFAULT_TERMINAL_PASSWORD);
+            !workspace && (this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD) === DEFAULT_TERMINAL_PASSWORD);
           type = "text/html; charset=utf-8";
         }
       }
@@ -324,6 +343,7 @@ export class TerminalServer {
       const now = this.now();
       const resumeId = this.resumeId(parsed.launch);
       const jobId = this.launchJob(parsed.launch);
+      const workspace = this.launchWorkspace(parsed.launch);
       const ownerId = this.options.ownerId();
       const existing = resumeId ? this.sessions.get(resumeId) : undefined;
       if (resumeId && (!existing || !this.canReopen(existing) || existing.ownerId !== ownerId)) {
@@ -343,7 +363,13 @@ export class TerminalServer {
           this.json(res, 401, { error: "终端密码错误，请重新输入。" }); return;
         }
       }
-      if ((!jobId && !resumeId) || !ownerId) throw new Error("终端链接无效，或尚未配置飞书所有者。");
+      if ((!jobId && !resumeId && !workspace) || !ownerId) throw new Error("终端链接无效，或尚未配置飞书所有者。");
+      if (workspace) {
+        if (workspace.ownerId !== ownerId) throw new Error("终端所有者已变更，请重新打开工作台终端。");
+        if ((this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD) === DEFAULT_TERMINAL_PASSWORD) throw new Error("工作台终端必须设置非默认终端密码。");
+        resolveWorkspacePath(workspace.cwd);
+        if (!fs.statSync(workspace.cwd).isDirectory()) throw new Error("终端项目目录不存在。");
+      }
       if (!existing || existing.state === "approved") this.assertCanStart();
       while (this.requests[0] !== undefined && this.requests[0] < now - 3600_000) this.requests.shift();
       if (this.requests.length >= 20 || (!resumeRunning && this.requests.length > 0 && now - this.requests.at(-1)! < 10_000)
@@ -374,13 +400,13 @@ export class TerminalServer {
         this.publishCards(existing);
         this.json(res, 200, { requestId: recovery.requestId }); return;
       }
-      const job = await this.options.readJob(jobId!);
+      const job = workspace ? { cwd: workspace.cwd, contextKey: "open_id:" + ownerId, cardMessageId: "" } : await this.options.readJob(jobId!);
       this.assertCanStart();
-      if (!job.cardMessageId || !job.contextKey?.trim()) throw new Error("命令卡片或原始会话信息尚未就绪。");
+      if ((!workspace && !job.cardMessageId) || !job.contextKey?.trim()) throw new Error("命令卡片或原始会话信息尚未就绪。");
       const requestId = randomBytes(16).toString("hex");
-      const session: TerminalSession = { requestId, reopenToken: this.links!.createRecovery(), activeAccessId: requestId, ownerId, cwd: job.cwd, keyHash: hash(parsed.browserKey),
+      const session: TerminalSession = { requestId, reopenToken: this.links!.createRecovery(), activeAccessId: requestId, ownerId, cwd: job.cwd, workspaceRoot: workspace?.cwd, keyHash: hash(parsed.browserKey),
         passwordHash,
-        contextKey: job.contextKey, commandCardMessageId: job.cardMessageId,
+        contextKey: job.contextKey, commandCardMessageId: job.cardMessageId ?? "",
         approvalToken: randomBytes(32).toString("hex"),
         createdAt: now, lastActivity: now, expiresAt: now + AUTH_TTL, state: "approved", output: "" };
       this.sessions.set(requestId, session);
@@ -470,6 +496,7 @@ export class TerminalServer {
     if (session.pty) return;
     if (session.starting) return session.starting;
     this.assertCanStart();
+    if (session.workspaceRoot) resolveWorkspacePath(session.workspaceRoot);
     const starting = (async () => {
       const pty = await (this.options.spawn ?? spawnTerminal)(session.cwd, 100, 30);
       session.pty = pty;
@@ -537,9 +564,9 @@ export class TerminalServer {
   }
   private headers(res: ServerResponse): void {
     res.setHeader("Cache-Control", "no-store"); res.setHeader("Referrer-Policy", "no-referrer");
-    res.setHeader("X-Content-Type-Options", "nosniff"); res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("X-Content-Type-Options", "nosniff"); res.setHeader("X-Frame-Options", "SAMEORIGIN");
     const socketOrigin = this.base?.origin.replace(/^http/u, "ws") ?? "";
-    res.setHeader("Content-Security-Policy", `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${socketOrigin}; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`);
+    res.setHeader("Content-Security-Policy", `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${socketOrigin}; font-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'`);
   }
   private json(res: ServerResponse, status: number, value: unknown): void {
     this.headers(res); res.statusCode = status; res.setHeader("Content-Type", "application/json; charset=utf-8"); res.end(JSON.stringify(value));

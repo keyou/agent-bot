@@ -14,6 +14,39 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { try { for (const cleanup of cleanups.splice(0)) await cleanup(); } finally { vi.useRealTimers(); } });
 const jobId = "00000000-0000-4000-8000-000000000001";
 
+test("workspace terminals require a custom password and launch only after authentication, without a command job", async () => {
+  const f = await fixture(), instance = "0123456789abcdef", cwd = fs.realpathSync(f.dir);
+  expect(() => f.server.createWorkspaceUrl(cwd, instance)).toThrow("非默认密码");
+  Object.assign(f.options, { password: () => "workspace-secret" });
+  const url = f.server.createWorkspaceUrl(cwd, instance);
+  expect(f.server.createWorkspaceUrl(cwd, instance)).toBe(url);
+  const response = await f.fetchPage(url), { document } = parseHTML(await response.text());
+  expect(document.body.dataset.defaultPassword).toBe("false"); expect(document.querySelector("#password")!.getAttribute("value")).toBe("");
+  expect(response.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+  expect(f.spawn).not.toHaveBeenCalled(); expect(f.readJob).not.toHaveBeenCalled(); expect(f.requestApproval).not.toHaveBeenCalled();
+  const launch = new URL(url).pathname;
+  expect((await f.post("request", { launch, browserKey: f.browserKey, password: "123456" })).status).toBe(401);
+  const grant = await f.post("request", { launch, browserKey: f.browserKey, password: "workspace-secret" }); expect(grant.status).toBe(200);
+  expect(f.readJob).not.toHaveBeenCalled(); expect(f.spawn).not.toHaveBeenCalled();
+  expect(f.requestApproval.mock.calls[0]![0]).toMatchObject({ cwd, contextKey: "open_id:ou_owner", commandCardMessageId: "" });
+  const connection = await f.connect({ ...await grant.json(), browserKey: f.browserKey });
+  await vi.waitFor(() => expect(connection.messages[0]?.type).toBe("ready")); expect(f.spawn).toHaveBeenCalledWith(cwd, 100, 30);
+});
+
+test("workspace launch links reject owner changes, restored defaults and replaced project roots", async () => {
+  const f = await fixture(); Object.assign(f.options, { password: () => "workspace-secret" });
+  const cwd = path.join(f.dir, "project"); fs.mkdirSync(cwd);
+  const launch = new URL(f.server.createWorkspaceUrl(fs.realpathSync(cwd), "0123456789abcdef")).pathname;
+  f.owner("another-owner");
+  expect((await (await f.post("request", { launch, browserKey: f.browserKey, password: "workspace-secret" })).json()).error).toContain("所有者已变更");
+  f.owner("ou_owner"); Object.assign(f.options, { password: () => "123456" });
+  expect((await (await f.post("request", { launch, browserKey: f.browserKey })).json()).error).toContain("非默认");
+  Object.assign(f.options, { password: () => "workspace-secret" });
+  fs.renameSync(cwd, path.join(f.dir, "moved")); fs.symlinkSync(path.join(f.dir, "moved"), cwd, process.platform === "win32" ? "junction" : "dir");
+  expect((await (await f.post("request", { launch, browserKey: f.browserKey, password: "workspace-secret" })).json()).error).toContain("根目录已改变");
+  expect(f.spawn).not.toHaveBeenCalled(); expect(f.readJob).not.toHaveBeenCalled();
+});
+
 test.each([undefined, "123456", "custom-secret"])("password pages enable default login only when the effective password is %s", async (password) => {
   const f = await fixture();
   if (password !== undefined) Object.assign(f.options, { password: () => password });
@@ -168,7 +201,7 @@ test("opening the command link only loads the page and assets; it never launches
   expect(new URL(f.server.createUrl(jobId)!).pathname).toBe(f.launch);
   const response = await f.fetchPage(new URL(f.launch, f.base));
   expect(response.status).toBe(200);
-  expect(response.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+  expect(response.headers.get("content-security-policy")).toContain("frame-ancestors 'self'");
   expect(response.headers.get("content-security-policy")).toContain(`connect-src 'self' ${f.base.origin.replace(/^http/u, "ws")}`);
   expect(response.headers.get("referrer-policy")).toBe("no-referrer");
   expect(await response.text()).toContain('type="password"');

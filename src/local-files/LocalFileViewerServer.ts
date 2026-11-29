@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import path from "node:path";
+import { z } from "zod";
 import hljs from "highlight.js/lib/common";
 import dos from "highlight.js/lib/languages/dos";
 import dockerfile from "highlight.js/lib/languages/dockerfile";
@@ -12,7 +13,8 @@ import powershell from "highlight.js/lib/languages/powershell";
 import MarkdownIt from "markdown-it";
 import { CSV_PREVIEW_CSS, renderCsvPreview, csvSourcePreview } from "./CsvPreview.js";
 import { GIT_DIFF_PREVIEW_CSS, readGitFileDiff, renderGitFileDiff } from "./GitDiffPreview.js";
-import { readWorkspaceFileVersions, createWorkspaceDiff } from "./WorkspaceFiles.js";
+import { renderWorkspacePage, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
+import { WorkspaceError, readWorkspaceEntries, readWorkspaceGitStatus, readWorkspaceChanges, readWorkspaceFileVersions, createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
 import {
@@ -40,6 +42,13 @@ const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
 const MAX_CONTENT_SAMPLE_BYTES = 64 * 1024;
 const MAX_SYNTAX_HIGHLIGHT_BYTES = 512 * 1024;
 const DIRECTORY_PAGE_SIZE = 100;
+const WORKSPACE_QUERY = z.object({
+  api: z.string().optional(), entry: z.string().default(""),
+  page: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+  mode: z.enum(["all", "staged", "unstaged"]).default("all"), original: z.string().optional(),
+  prefetch: z.enum(["0", "1"]).optional(), query: z.string().trim().max(160).optional(),
+  instance: z.string().regex(/^[a-f0-9]{16}$/u).optional(),
+});
 const MARKDOWN_EXTENSIONS = new Set([".markdown", ".md", ".mdown", ".mkd", ".mkdn"]);
 const HTML_EXTENSIONS = new Set([".html", ".htm"]);
 hljs.registerLanguage("dos", dos);
@@ -276,6 +285,7 @@ export interface LocalFileViewerServerOptions {
   getTurnSnapshot?: (turnId: string) => unknown;
   loadTurnSnapshot?: (turnId: string) => Promise<unknown>;
   turnPreviewPollIntervalMs?: number;
+  createWorkspaceTerminalUrl?: (root: string, instance: string) => string;
 }
 
 export interface LocalFileViewerAddress {
@@ -425,6 +435,18 @@ export class LocalFileViewerServer {
     return url.toString();
   }
 
+  createWorkspaceUrl(directory: string): string | undefined {
+    if (!this.address || !this.secret) return undefined;
+    try {
+      const root = fs.realpathSync(directory);
+      if (!fs.statSync(root).isDirectory()) return undefined;
+      const url = new URL(this.address.publicBaseUrl);
+      url.pathname = this.basePath + "/workspace/" + this.createShortToken("workspace:" + root);
+      url.searchParams.set("path", root);
+      return url.toString();
+    } catch { return undefined; }
+  }
+
   createTurnPreviewUrl(turnId: string): string | undefined {
     const normalizedTurnId = normalizeTurnId(turnId);
     if (!this.address || !this.secret || !this.options.getTurnSnapshot || !normalizedTurnId) return undefined;
@@ -448,6 +470,26 @@ export class LocalFileViewerServer {
 
     const requestUrl = new URL(request.url ?? "/", "http://127.0.0.1");
     const route = routeWithinBasePath(requestUrl.pathname, this.basePath);
+    if (route === "/assets/workspace.js") {
+      this.sendJavascript(response, request.method === "HEAD", WORKSPACE_SCRIPT);
+      return;
+    }
+    const workspaceMatch = new RegExp("^/workspace/([A-Za-z0-9_-]{" + SHORT_TOKEN_LENGTH + "})$", "u").exec(route);
+    if (workspaceMatch) {
+      const root = normalizeAbsolutePath(requestUrl.searchParams.get("path") ?? "");
+      const expected = root ? this.createShortToken("workspace:" + root) : "";
+      if (!root || !timingSafeEqual(Buffer.from(expected), Buffer.from(workspaceMatch[1]!))) {
+        this.sendWorkspaceJson(response, 403, { error: "工作台链接无效，项目签名校验失败。" }, request.method === "HEAD");
+        return;
+      }
+      try { await this.handleWorkspace(request, response, requestUrl, root); }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        this.sendWorkspaceJson(response, error instanceof WorkspaceError ? error.status : code === "ENOENT" ? 404 : code === "EACCES" || code === "EPERM" ? 403 : 500,
+          { error: error instanceof Error ? error.message : String(error) }, request.method === "HEAD");
+      }
+      return;
+    }
     if (!route.startsWith("/")) {
       this.sendHtml(response, 404, errorPage("文件链接无效", "请从 Agent Bot 的回答中重新打开文件链接。"), request.method === "HEAD");
       return;
@@ -533,8 +575,12 @@ export class LocalFileViewerServer {
       eventsUrl.searchParams.set("events", "1");
       if (snapshot.previewCursor !== undefined) eventsUrl.searchParams.set("after", String(snapshot.previewCursor));
       const language = detectTurnPreviewLanguage(request.headers["accept-language"]);
+      const projectWorkspaceUrl = snapshot.projectCwd ? this.createWorkspaceUrl(snapshot.projectCwd) : undefined;
+      const workspaceUrl = projectWorkspaceUrl ? new URL(projectWorkspaceUrl) : undefined;
+      workspaceUrl?.searchParams.set("list", "changes");
       const html = renderTurnPreviewPage({
         state: snapshot,
+        workspaceUrl: workspaceUrl?.toString(),
         eventsUrl: eventsUrl.toString(),
         scriptPath: `${this.basePath}/assets/turn-preview.js`.replace(/\/{2,}/gu, "/"),
         localFileUrl: (filePath, options) => this.createFileUrl(filePath, undefined, options),
@@ -962,6 +1008,117 @@ export class LocalFileViewerServer {
     response.once("close", cleanup);
   }
 
+  private sendWorkspaceJson(response: ServerResponse, status: number, value: unknown, headOnly: boolean): void {
+    const body = Buffer.from(JSON.stringify(value), "utf8");
+    setSecurityHeaders(response);
+    response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Content-Length": body.length });
+    response.end(headOnly ? undefined : body);
+  }
+
+  private async handleWorkspace(request: IncomingMessage, response: ServerResponse, url: URL, root: string): Promise<void> {
+    resolveWorkspacePath(root);
+    const headOnly = request.method === "HEAD";
+    if (!url.searchParams.has("api")) {
+      this.sendHtml(response, 200, renderWorkspacePage(root, this.createWorkspaceUrl(root)!, this.basePath + "/assets/workspace.js"), headOnly, true);
+      return;
+    }
+    const parsed = WORKSPACE_QUERY.safeParse(Object.fromEntries(url.searchParams));
+    if (!parsed.success) throw new WorkspaceError("工作台参数无效：" + parsed.error.issues.map((issue) => issue.message).join("；"));
+    const { api, entry, page, mode, original, prefetch, query, instance } = parsed.data;
+    if (!api) {
+      this.sendHtml(response, 200, renderWorkspacePage(root, this.createWorkspaceUrl(root)!, this.basePath + "/assets/workspace.js"), headOnly, true);
+      return;
+    }
+    if (api === "tree") {
+      this.sendWorkspaceJson(response, 200, await readWorkspaceEntries(root, entry, page, { prefetch: prefetch === "1", query }), headOnly);
+      return;
+    }
+    if (api === "changes") {
+      this.sendWorkspaceJson(response, 200, await readWorkspaceChanges(root, entry, page, { prefetch: prefetch === "1", query }), headOnly);
+      return;
+    }
+    if (api === "terminal") {
+      if (!instance) throw new WorkspaceError("终端标签标识无效。");
+      if (!this.options.createWorkspaceTerminalUrl) throw new WorkspaceError("网页终端服务未启用。", 503);
+      if (!headOnly) this.sendWorkspaceJson(response, 200, { url: this.options.createWorkspaceTerminalUrl(root, instance) }, false);
+      else this.sendWorkspaceJson(response, 200, {}, true);
+      return;
+    }
+    if (api === "diff") {
+      const versions = await readWorkspaceFileVersions(root, entry, mode, original);
+      const file = resolveWorkspacePath(root, entry, true);
+      const before = classifyContentSample(versions.before, true), after = classifyContentSample(versions.after, true);
+      let html: string;
+      if (before.kind === "binary" || after.kind === "binary") html = '<div class="workspace-notice">这个文件是二进制格式，无法显示文本 Diff；可以查看文件预览或下载。</div>';
+      else {
+        const previous = decodeText(versions.before, before.encoding, true), current = decodeText(versions.after, after.encoding, true);
+        html = renderWorkspaceDiff(await createWorkspaceDiff(root, previous, current), current, (value) => highlightTextLines(value, file));
+      }
+      this.sendWorkspaceJson(response, 200, { html, canViewFile: versions.canViewFile }, headOnly);
+      return;
+    }
+    if (api !== "file" && api !== "raw") throw new WorkspaceError("工作台接口不存在。", 404);
+    const file = resolveWorkspacePath(root, entry);
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) throw new WorkspaceError("这不是普通文件，未读取内容。");
+    if (api === "raw") {
+      this.serveRawFile(request, response, file, stat, url.searchParams.get("download") === "1");
+      return;
+    }
+    const raw = new URL(this.createWorkspaceUrl(root)!);
+    raw.searchParams.set("api", "raw"); raw.searchParams.set("entry", entry);
+    const classification = classifyFileContent(file, stat.size);
+    const type = binaryContentTypeFor(path.extname(file).toLowerCase());
+    let html: string;
+    if (classification.kind === "text") {
+      const preview = readTextPreview(file, stat.size, classification.encoding);
+      const lines = preview.text.split(/\r\n?|\n/u);
+      html = (preview.truncated || lines.length > 10_000 ? '<div class="workspace-notice">文件较大，仅显示前 2 MiB 或 10000 行；可下载完整文件。</div>' : "")
+        + (isMarkdownFile(file) ? this.renderWorkspaceMarkdown(root, file, lines.slice(0, 10_000).join("\n")) : renderText(lines.slice(0, 10_000).join("\n"), file));
+    } else if (type.startsWith("image/")) {
+      html = '<div class="workspace-media"><img src="' + escapeAttribute(raw.toString()) + '" alt="' + escapeAttribute(path.basename(file)) + '"></div>';
+    } else if (type === "application/pdf") {
+      html = '<object class="workspace-pdf" type="application/pdf" data="' + escapeAttribute(raw.toString()) + '">浏览器不支持 PDF 预览，请下载文件。</object>';
+    } else {
+      html = '<div class="workspace-notice">这个文件是二进制格式，无法显示文本内容；可下载到本地查看。</div>';
+    }
+    let change: WorkspaceChange | undefined, gitError: string | undefined;
+    try {
+      const relative = path.relative(root, file).split(path.sep).join("/");
+      const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+      change = (await readWorkspaceGitStatus(root)).changes.find(item => normalize(item.path) === normalize(relative));
+    } catch (error) { gitError = error instanceof Error ? error.message : String(error); }
+    this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), change, gitError }, headOnly);
+  }
+
+  private renderWorkspaceMarkdown(root: string, file: string, value: string): string {
+    const environment = {}, tokens = MARKDOWN_RENDERER.parse(value, environment), targets = new Map<string, string>();
+    rewriteMarkdownFileLinks(tokens, file, (target) => {
+      const entry = path.relative(root, target).split(path.sep).join("/");
+      try {
+        const resolved = resolveWorkspacePath(root, entry);
+        if (!fs.statSync(resolved).isFile()) return undefined;
+      } catch { return undefined; }
+      const url = new URL(this.createWorkspaceUrl(root)!); url.searchParams.set("api", "raw"); url.searchParams.set("entry", entry);
+      targets.set(url.toString(), entry); return url;
+    });
+    const rewriteLinks = (items: typeof tokens): void => {
+      for (const token of items) {
+        const href = token.type === "link_open" ? token.attrGet("href") : null;
+        if (typeof href === "string" && href) {
+          const entry = targets.get(href.split("#")[0]!);
+          if (entry !== undefined) {
+            const url = new URL(href); url.searchParams.delete("api");
+            token.attrSet("href", url.toString()); token.attrSet("data-workspace-entry", entry);
+          }
+        }
+        if (token.children) rewriteLinks(token.children);
+      }
+    };
+    rewriteLinks(tokens);
+    return '<article class="markdown-body">' + MARKDOWN_RENDERER.renderer.render(tokens, MARKDOWN_RENDERER.options, environment) + '</article>';
+  }
+
   private renderDirectoryViewer(directory: string, stat: fs.Stats, requestedPage: number): string {
     const entries = fs.readdirSync(directory, { withFileTypes: true })
       .flatMap((entry): DirectoryViewerEntry[] => {
@@ -999,7 +1156,7 @@ export class LocalFileViewerServer {
       title,
       filePath: directory,
       metadata: [`${entries.length} 项`, stat.mtime.toLocaleString()],
-      actions: [],
+      actions: [{ href: this.createWorkspaceUrl(directory)!, label: "打开项目工作台" }],
       content: `<div class="directory-list">${rows}</div>${pagination}`,
     });
   }
@@ -1060,9 +1217,10 @@ export class LocalFileViewerServer {
     stream.pipe(response);
   }
 
-  private sendHtml(response: ServerResponse, status: number, html: string, headOnly = false): void {
+  private sendHtml(response: ServerResponse, status: number, html: string, headOnly = false, workspace = false): void {
     const body = Buffer.from(html, "utf8");
     setSecurityHeaders(response);
+    if (workspace) response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
     response.statusCode = status;
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("Content-Type", "text/html; charset=utf-8");

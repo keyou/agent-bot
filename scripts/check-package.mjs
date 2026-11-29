@@ -38,6 +38,8 @@ const packagedFiles = new Set(manifest.files.map((entry) => entry.path));
 const requiredFiles = [
   ".env.example",
   "assets/agent-bot-logo.png",
+  "assets/workspace.js",
+  "assets/workspace.css",
   "CHANGELOG.md",
   "LICENSE",
   "README.md",
@@ -48,6 +50,8 @@ const requiredFiles = [
   "dist/deprecated-cli.js",
   "dist/cli/SelfUpdateRunner.js",
   "dist/index.js",
+  "dist/local-files/WorkspaceFiles.js",
+  "dist/local-files/WorkspacePage.js",
   "dist/terminal/TerminalServer.js",
   "dist/terminal/TerminalPage.js",
   "dist/terminal/TerminalProcess.js",
