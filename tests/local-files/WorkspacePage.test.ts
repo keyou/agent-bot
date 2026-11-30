@@ -342,6 +342,33 @@ test("file and change trees use type icons, changed-file badges and directory co
   (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); const changedFolder=f.document.querySelector('summary[title="src"]')!.parentElement!; changedFolder.setAttribute('open',''); changedFolder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.change-file[title="src/main.ts"]')).not.toBeNull()); expect(f.document.querySelector('.change-file[title="src/main.ts"] .file-icon')!.getAttribute('data-type')).toBe('typescript'); f.document.body.replaceChildren();
 });
 
+test.each(['files','changes'])("%s tree renders right-side line counts and preserves complete cached directory totals during filtering", async mode => {
+  const nodes = [{name:'src',path:'src',directory:true,changes:3,additions:9,deletions:4,lineStatsIncomplete:true},{name:'main.ts',path:'src/main.ts',directory:false,index:'M',worktree:'M',additions:2,deletions:1},{name:'new.py',path:'src/new.py',directory:false,index:'?',worktree:'?',untracked:true,additions:7,deletions:3},{name:'binary.bin',path:'src/binary.bin',directory:false,index:' ',worktree:'M'},{name:'clean.md',path:'clean.md',directory:false}];
+  const f = client(null,'','http://localhost/workspace/token?path=/project&list='+mode,async url => ({ok:true,json:async()=>url.searchParams.get('api')==='file'||url.searchParams.get('api')==='diff'?{html:'content'}:{entries:[nodes[0],nodes[4]],preloaded:nodes,total:2,totalChanges:3,page:0,totalPages:1,repository:true}}));
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  const summary = f.document.querySelector('summary[title="src"]')!;
+  expect(summary.querySelector('.tree-line-stats')!.textContent).toBe('+9−4'); expect(summary.getAttribute('aria-label')).toContain('目录累计增加 9 行，删除 4 行'); expect(summary.querySelector('.tree-line-stats')!.getAttribute('title')).toContain('部分文件');
+  expect(summary.querySelector('.tree-git-meta .directory-git-status')!.textContent).toBe('3');
+  expect(summary.querySelector('.tree-git-meta')!.firstElementChild!.classList.contains('tree-line-stats')).toBe(true); expect(summary.querySelector('.tree-git-meta')!.lastElementChild!.classList.contains('directory-git-status')).toBe(true);
+  const folder = summary.parentElement!; folder.setAttribute('open',''); folder.dispatchEvent(new f.document.defaultView!.Event('toggle'));
+  await vi.waitFor(()=>expect(f.document.querySelector('[data-file-path="src/main.ts"]')).not.toBeNull());
+  const file = f.document.querySelector('[data-file-path="src/main.ts"]')!;
+  expect(file.querySelector('.tree-line-stats .line-additions')!.textContent).toBe('+2'); expect(file.querySelector('.tree-line-stats .line-deletions')!.textContent).toBe('−1'); expect(file.querySelector('.tree-git-meta .change-status')!.textContent).toBe('M'); expect(file.getAttribute('aria-label')).toContain('增加 2 行，删除 1 行');
+  expect(file.querySelector('.tree-git-meta')!.firstElementChild!.classList.contains('tree-line-stats')).toBe(true); expect(file.querySelector('.tree-git-meta')!.lastElementChild!.classList.contains('change-status')).toBe(true);
+  expect(f.document.querySelector('[data-file-path="src/binary.bin"] .tree-line-stats')!.textContent).toBe('—'); expect(f.document.querySelector('[data-file-path="clean.md"] .tree-line-stats')).toBeNull();
+  const input = f.document.querySelector('.file-search input') as HTMLInputElement; input.value='src/main'; input.dispatchEvent(new f.document.defaultView!.Event('input'));
+  await vi.waitFor(()=>expect(f.document.querySelector('details[data-filter-directory="src"] .tree-line-stats')!.textContent).toBe('+9−4'));
+  expect(f.document.querySelectorAll('[data-file-path]')).toHaveLength(1); expect(f.document.querySelector('[data-file-path] .tree-line-stats')!.textContent).toBe('+2−1');
+  expect(f.document.querySelector('[data-file-path] .tree-git-meta')!.lastElementChild!.classList.contains('change-status')).toBe(true);
+  f.document.body.replaceChildren();
+});
+
+test.each(['files','changes'])("%s filtered tree uses server directory line totals rather than only matched files", async mode => {
+  const f=client(null,'','http://localhost/workspace/token?path=/project&list='+mode,async url=>({ok:true,json:async()=>url.searchParams.has('query')?{entries:[{name:'main.ts',path:'src/lib/main.ts',directory:false,index:' ',worktree:'M',additions:2,deletions:1}],directoryChanges:[{path:'src',changes:10,additions:120,deletions:20},{path:'src/lib',changes:5,additions:80,deletions:15}],truncated:false}:{entries:[],total:0,totalChanges:10,page:0,totalPages:1}}));
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); const input=f.document.querySelector('.file-search input') as HTMLInputElement; input.value='src/lib/main'; input.dispatchEvent(new f.document.defaultView!.Event('input'));
+  await vi.waitFor(()=>expect(f.document.querySelector('details[data-filter-directory="src"] .tree-line-stats')!.textContent).toBe('+120−20')); expect(f.document.querySelector('details[data-filter-directory="src/lib"] .tree-line-stats')!.textContent).toBe('+80−15'); expect(f.document.querySelector('[data-file-path] .tree-line-stats')!.textContent).toBe('+2−1'); f.document.body.replaceChildren();
+});
+
 test("directory toggles suppress incidental selection without blocking filename selection", async () => {
   const f = client(null,'',undefined,async () => ({ok:true,json:async()=>({entries:[{name:'src',path:'src',directory:true},{name:'file.ts',path:'file.ts',directory:false}],total:2,totalChanges:0,page:0,totalPages:1})}));
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
@@ -1184,7 +1211,7 @@ test("mounts real custom elements, deduplicates file/Diff tabs and keeps the cha
   await vi.waitFor(() => expect(f.document.querySelector(".change-file")).not.toBeNull());
   expect(f.document.querySelector(".change-status")!.textContent).toBe("M");
   expect(f.document.querySelector(".change-status")!.getAttribute("title")).toBe("已暂存 · 修改 / 未暂存 · 修改");
-  expect(f.document.querySelector(".change-file")!.getAttribute("aria-label")).toBe("file.ts · 已暂存 · 修改 / 未暂存 · 修改");
+  expect(f.document.querySelector(".change-file")!.getAttribute("aria-label")).toContain("file.ts · 已暂存 · 修改 / 未暂存 · 修改");
   (f.document.querySelector(".change-file") as HTMLElement).click();
   await vi.waitFor(() => expect(f.document.querySelector(".content-body")!.textContent).toBe("diff:all"));
   expect(f.document.querySelectorAll(".file-tab")).toHaveLength(2);
@@ -1309,7 +1336,7 @@ test("preserves the changes icon through count errors and renders compact Git st
   expect([...f.document.querySelectorAll(".change-status")].map((status) => status.textContent)).toEqual(["M", "M", "U", "!", "D", "A"]);
   expect(f.document.querySelector('[data-kind="untracked"]')!.getAttribute("title")).toBe("未跟踪");
   expect(f.document.querySelector('[data-kind="deleted"]')!.getAttribute("title")).toBe("未暂存 · 删除");
-  expect(f.document.querySelector('.change-file[title="added.txt"]')!.getAttribute("aria-label")).toBe("added.txt · 已暂存 · 新增");
+  expect(f.document.querySelector('.change-file[title="added.txt"]')!.getAttribute("aria-label")).toContain("added.txt · 已暂存 · 新增");
   expect(f.document.querySelector('[data-kind="conflict"]')!.getAttribute("title")).toBe("冲突"); f.document.body.replaceChildren();
 });
 

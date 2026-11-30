@@ -159,7 +159,12 @@ async function readOnlyGit(cwd: string) {
 
 function gitText(value: Buffer): string { return new TextDecoder("utf-8", { fatal: true }).decode(value); }
 
-export interface WorkspaceChange {
+interface WorkspaceLineStats {
+  additions?: number;
+  deletions?: number;
+}
+
+export interface WorkspaceChange extends WorkspaceLineStats {
   path: string;
   originalPath?: string;
   index: string;
@@ -184,10 +189,72 @@ export function parseWorkspaceStatus(output: string): WorkspaceChange[] {
   return entries;
 }
 
-type WorkspaceChangeNode = (WorkspaceChange & { name: string; directory: false })
-  | { path: string; name: string; directory: true; changes: number };
+export function parseWorkspaceNumstat(output: string): Map<string, WorkspaceLineStats> {
+  const records = output.split("\0"), entries = new Map<string, WorkspaceLineStats>();
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i]!;
+    if (!record) continue;
+    const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/u.exec(record);
+    if (!match) throw new WorkspaceError("Git 行数统计格式无效。", 502);
+    let entry = match[3]!;
+    if (!entry) {
+      if (!records[++i] || !(entry = records[++i]!)) throw new WorkspaceError("Git 重命名行数统计不完整。", 502);
+    }
+    if (match[1] === "-" && match[2] === "-") entries.set(entry, {});
+    else {
+      const additions = Number(match[1]), deletions = Number(match[2]);
+      if (!Number.isSafeInteger(additions) || !Number.isSafeInteger(deletions) || additions < 0 || deletions < 0)
+        throw new WorkspaceError("Git 行数统计无效。", 502);
+      entries.set(entry, { additions, deletions });
+    }
+  }
+  return entries;
+}
 
-export async function readWorkspaceGitStatus(root: string): Promise<{ changes: WorkspaceChange[]; repository: boolean; branch?: string; notice?: string }> {
+async function readUntrackedLineStats(root: string, entry: string): Promise<WorkspaceLineStats> {
+  try {
+    const file = resolveWorkspacePath(root, entry), stat = await fs.promises.lstat(file);
+    if (stat.isSymbolicLink()) return { additions: 1, deletions: 0 };
+    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return {};
+    const handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const snapshot = await handle.stat();
+      if (!snapshot.isFile() || snapshot.size > MAX_FILE_BYTES) return {};
+      const buffer = Buffer.alloc(snapshot.size + 1), { bytesRead } = await handle.read(buffer, 0, buffer.length, 0), completed = await handle.stat();
+      resolveWorkspacePath(root, entry);
+      if (bytesRead !== snapshot.size || snapshot.size !== completed.size || snapshot.mtimeMs !== completed.mtimeMs || snapshot.ctimeMs !== completed.ctimeMs) return {};
+      const content = buffer.subarray(0, bytesRead);
+      if (content.subarray(0, 8000).includes(0)) return {};
+      let additions = content.length && content[content.length - 1] !== 10 ? 1 : 0;
+      for (const byte of content) if (byte === 10) additions++;
+      return { additions, deletions: 0 };
+    } finally { await handle.close(); }
+  } catch { return {}; }
+}
+
+interface WorkspaceDirectoryChanges { changes: number; additions: number; deletions: number; lineStatsIncomplete?: boolean }
+
+function workspaceDirectoryChanges(changes: WorkspaceChange[], includeOriginal = false): Map<string, WorkspaceDirectoryChanges> {
+  const folders = new Map<string, WorkspaceDirectoryChanges>();
+  for (const item of changes) {
+    const parents = new Set<string>();
+    for (const entry of [item.path, ...(includeOriginal && /R/u.test(item.index + item.worktree) && item.originalPath ? [item.originalPath] : [])])
+      for (let folder = path.posix.dirname(entry); folder !== "."; folder = path.posix.dirname(folder))
+        parents.add(process.platform === "win32" ? folder.toLowerCase() : folder);
+    for (const folder of parents) {
+      const previous = folders.get(folder) ?? { changes: 0, additions: 0, deletions: 0 };
+      previous.changes++; previous.additions += item.additions ?? 0; previous.deletions += item.deletions ?? 0;
+      if (item.additions === undefined || item.deletions === undefined) previous.lineStatsIncomplete = true;
+      folders.set(folder, previous);
+    }
+  }
+  return folders;
+}
+
+type WorkspaceChangeNode = (WorkspaceChange & { name: string; directory: false })
+  | (WorkspaceDirectoryChanges & { path: string; name: string; directory: true });
+
+export async function readWorkspaceGitStatus(root: string, options: { lineStats?: boolean } = {}): Promise<{ changes: WorkspaceChange[]; repository: boolean; branch?: string; notice?: string; lineStatsError?: string }> {
   const git = await readOnlyGit(root);
   const repository = await git(["rev-parse", "--show-toplevel"]);
   if (repository.code !== 0) {
@@ -209,17 +276,44 @@ export async function readWorkspaceGitStatus(root: string): Promise<{ changes: W
       originalPath: original && within(root, original) ? path.relative(root, original).split(path.sep).join("/") : undefined }];
   });
   const branch = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-  return { changes, repository: true, branch: branch.code === 0 ? gitText(branch.stdout).trimEnd() : "分离 HEAD" };
+  let lineStatsError: string | undefined;
+  if (options.lineStats && changes.length) {
+    try {
+      const head = await git(["rev-parse", "--verify", "--quiet", "HEAD"]);
+      if (head.code !== 0 && head.code !== 1) throw new WorkspaceError("读取 Git HEAD 失败：" + head.stderr.trim(), 502);
+      const empty = head.code === 1 ? await git(["hash-object", "-t", "tree", "--stdin"], "") : undefined;
+      if (empty && empty.code !== 0) throw new WorkspaceError("读取 Git 空树失败：" + empty.stderr.trim(), 502);
+      const baseline = gitText((empty ?? head).stdout).trim();
+      const result = await git(["diff", "--numstat", "-z", "--relative", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", baseline, "--", "."]);
+      if (result.code !== 0) throw new WorkspaceError("读取 Git 增删行数失败：" + result.stderr.trim(), 502);
+      const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+      const stats = new Map([...parseWorkspaceNumstat(gitText(result.stdout))].map(([entry,counts]) => [normalize(entry),counts]));
+      for (const item of changes) if (!item.untracked) {
+        const current = stats.get(normalize(item.path)) ?? { additions: 0, deletions: 0 };
+        const previous = item.originalPath && /R/u.test(item.index + item.worktree) ? stats.get(normalize(item.originalPath)) : undefined;
+        Object.assign(item, previous?.additions === 0 && previous.deletions && current.deletions === 0
+          ? { additions: current.additions, deletions: previous.deletions } : current);
+      }
+      const untracked = changes.filter(item => item.untracked), deadline = Date.now() + 5000;
+      let next = 0;
+      await Promise.all(Array.from({ length: Math.min(8, untracked.length) }, async () => {
+        while (next < untracked.length && Date.now() < deadline) {
+          const item = untracked[next++]!; Object.assign(item, await readUntrackedLineStats(root, item.path));
+        }
+      }));
+    } catch (error) { lineStatsError = error instanceof Error ? error.message : String(error); }
+  }
+  return { changes, repository: true, branch: branch.code === 0 ? gitText(branch.stdout).trimEnd() : "分离 HEAD", ...(lineStatsError ? { lineStatsError } : {}) };
 }
 
 export async function readWorkspaceEntries(root: string, entry: string, page: number, options: { prefetch?: boolean; query?: string } = {}) {
   const data = options.query ? await readWorkspaceTree(root, options.query) : { ...readWorkspaceDirectory(root, entry, page), ...(options.prefetch && !entry && page === 0 ? await readWorkspaceTree(root) : {}) };
   let status: Awaited<ReturnType<typeof readWorkspaceGitStatus>>;
-  try { status = await readWorkspaceGitStatus(root); }
+  try { status = await readWorkspaceGitStatus(root, { lineStats: true }); }
   catch (error) { return { ...data, gitError: error instanceof Error ? error.message : String(error) }; }
   const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
   const ignored = new Set<string>();
-  let gitError: string | undefined;
+  let gitError: string | undefined = status.lineStatsError;
   const paths = new Set([...("entries" in data ? data.entries ?? [] : []), ...("preloaded" in data ? data.preloaded ?? [] : [])].filter(item => !item.blocked).map(item => item.path));
   if (options.query) for (const entry of [...paths])
     for (let folder = path.posix.dirname(entry); folder !== "."; folder = path.posix.dirname(folder)) paths.add(folder);
@@ -232,16 +326,10 @@ export async function readWorkspaceEntries(root: string, entry: string, page: nu
       for (const entry of gitText(result.stdout).split("\0").filter(Boolean)) ignored.add(normalize(entry));
     } catch (error) { gitError = error instanceof Error ? error.message : String(error); }
   }
-  const files = new Map(status.changes.map(item => [normalize(item.path),item])), folders = new Map<string,number>();
-  for (const item of status.changes) {
-    const parents = new Set<string>();
-    for (const entry of [item.path, ...(/[R]/u.test(item.index + item.worktree) && item.originalPath ? [item.originalPath] : [])])
-      for (let folder = path.posix.dirname(entry); folder !== "."; folder = path.posix.dirname(folder)) parents.add(normalize(folder));
-    for (const folder of parents) folders.set(folder,(folders.get(folder) ?? 0)+1);
-  }
+  const files = new Map(status.changes.map(item => [normalize(item.path),item])), folders = workspaceDirectoryChanges(status.changes, true);
   const decorate = (item: ReturnType<typeof directoryNode>) => ({ ...item, ...(ignored.has(normalize(item.path)) ? { ignored: true } : {}),
-    ...(item.directory ? (folders.has(normalize(item.path)) ? { changes: folders.get(normalize(item.path)) } : {}) : files.get(normalize(item.path))) });
-  const directoryChanges = options.query ? [...paths].flatMap(entry => { const changes = folders.get(normalize(entry)); return changes ? [{path:entry,changes}] : []; }) : undefined;
+    ...(item.directory ? folders.get(normalize(item.path)) : files.get(normalize(item.path))) });
+  const directoryChanges = options.query ? [...paths].flatMap(entry => { const counts = folders.get(normalize(entry)); return counts ? [{path:entry,...counts}] : []; }) : undefined;
   return { ...data, ...(gitError ? { gitError } : {}), ...(options.query ? { ignoredPaths: [...ignored], directoryChanges } : {}), ...("entries" in data && data.entries ? { entries: data.entries.map(decorate) } : {}), ...("preloaded" in data && data.preloaded ? { preloaded: data.preloaded.map(decorate) } : {}) };
 }
 
@@ -249,8 +337,10 @@ export async function readWorkspaceChanges(root: string, entry: string, page: nu
   const directory = resolveWorkspacePath(root, entry, true), stat = fs.statSync(directory, { throwIfNoEntry: false });
   if (stat && !stat.isDirectory()) throw new WorkspaceError("这不是目录。");
   const directoryEntry = path.relative(root, directory).split(path.sep).join("/");
-  const status = await readWorkspaceGitStatus(root), changes = status.changes;
+  const status = await readWorkspaceGitStatus(root, { lineStats: true }), changes = status.changes;
   if (!status.repository) return { ...paginate<WorkspaceChangeNode>([], page), ...(options.prefetch ? { preloaded: [] as WorkspaceChangeNode[] } : {}), totalChanges: 0, repository: false, notice: status.notice };
+  const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+  const counts = workspaceDirectoryChanges(changes);
   const prefix = directoryEntry ? directoryEntry + "/" : "", folders = new Map<string, WorkspaceChangeNode>();
   const files: WorkspaceChangeNode[] = [];
   for (const item of changes) {
@@ -258,9 +348,8 @@ export async function readWorkspaceChanges(root: string, entry: string, page: nu
     const relative = item.path.slice(prefix.length), separator = relative.indexOf("/");
     if (separator < 0) files.push({ ...item, name: relative, directory: false });
     else {
-      const name = relative.slice(0, separator), folder = folders.get(name);
-      if (folder?.directory) folder.changes++;
-      else folders.set(name, { path: prefix + name, name, directory: true, changes: 1 });
+      const name = relative.slice(0, separator);
+      if (!folders.has(name)) folders.set(name, { path: prefix + name, name, directory: true, ...counts.get(normalize(prefix + name))! });
     }
   }
   if (!stat && !folders.size && !files.length) throw new WorkspaceError("目录不存在，可能已被移动或删除。", 404);
@@ -270,7 +359,7 @@ export async function readWorkspaceChanges(root: string, entry: string, page: nu
     try { resolveWorkspacePath(root, item.path, true); return { ...item, blocked: false }; }
     catch (error) { return { ...item, blocked: true, error: error instanceof Error ? error.message : String(error) }; }
   });
-  const metadata = { totalChanges: changes.length, repository: true, branch: status.branch };
+  const metadata = { totalChanges: changes.length, repository: true, branch: status.branch, ...(status.lineStatsError ? { gitError: status.lineStatsError } : {}) };
   const checked = (item: WorkspaceChangeNode) => {
     try { resolveWorkspacePath(root, item.path, true); return { ...item, blocked: false }; }
     catch (error) { return { ...item, blocked: true, error: error instanceof Error ? error.message : String(error) }; }
@@ -278,19 +367,15 @@ export async function readWorkspaceChanges(root: string, entry: string, page: nu
   if (options.query) {
     const matches = changes.filter(item => item.path.toLowerCase().includes(options.query!.trim().replaceAll("\\", "/").toLowerCase()));
     const entries = matches.slice(0, PRELOAD_LIMIT).map(item => checked({ ...item, name: path.posix.basename(item.path), directory: false }));
-    const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value, parents = new Set<string>(), counts = new Map<string,number>();
+    const parents = new Set<string>();
     for (const item of entries) for (let folder = path.posix.dirname(item.path); folder !== "."; folder = path.posix.dirname(folder)) parents.add(normalize(folder));
-    for (const item of changes) for (let folder = path.posix.dirname(item.path); folder !== "."; folder = path.posix.dirname(folder)) {
-      const key = normalize(folder); if (parents.has(key)) counts.set(key,(counts.get(key) ?? 0)+1);
-    }
-    return { ...metadata, total: matches.length, page: 0, totalPages: 1, entries, directoryChanges:[...counts].map(([path,changes]) => ({path,changes})), truncated: matches.length > PRELOAD_LIMIT };
+    return { ...metadata, total: matches.length, page: 0, totalPages: 1, entries, directoryChanges:[...parents].map(path => ({path,...counts.get(path)!})), truncated: matches.length > PRELOAD_LIMIT };
   }
   const flat = new Map<string, WorkspaceChangeNode>();
   if (options.prefetch) for (const item of changes) {
     flat.set(item.path, { ...item, name: path.posix.basename(item.path), directory: false });
     for (let folder = path.posix.dirname(item.path); folder !== "."; folder = path.posix.dirname(folder)) {
-      const previous = flat.get(folder);
-      flat.set(folder, { path: folder, name: path.posix.basename(folder), directory: true, changes: (previous?.directory ? previous.changes : 0) + 1 });
+      flat.set(folder, { path: folder, name: path.posix.basename(folder), directory: true, ...counts.get(normalize(folder))! });
     }
     if (flat.size > PRELOAD_LIMIT) break;
   }

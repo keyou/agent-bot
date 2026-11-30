@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
-import { parseWorkspaceStatus, readWorkspaceAddress, readWorkspaceChanges, readWorkspaceEntries, readWorkspaceFileVersions, createWorkspaceDiff, readWorkspaceDirectory, readWorkspaceTree, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceDiffMode } from "../../src/local-files/WorkspaceFiles.js";
+import { parseWorkspaceNumstat, parseWorkspaceStatus, readWorkspaceGitStatus, readWorkspaceAddress, readWorkspaceChanges, readWorkspaceEntries, readWorkspaceFileVersions, createWorkspaceDiff, readWorkspaceDirectory, readWorkspaceTree, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceDiffMode } from "../../src/local-files/WorkspaceFiles.js";
 
 const directories: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const root of directories.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -83,10 +83,10 @@ test("small Git change trees include ancestors once and filtering retains status
   expect("preloaded" in small && small.preloaded).toHaveLength(4);
   const filtered = await readWorkspaceChanges(root, "", 0, { query: "src/" });
   expect(filtered.entries).toMatchObject([{ path: "src/lib/new.ts", directory: false, untracked: true }]);
-  expect(filtered).toMatchObject({directoryChanges:expect.arrayContaining([{path:'src',changes:1},{path:'src/lib',changes:1}])});
+  expect(filtered).toMatchObject({directoryChanges:expect.arrayContaining([{path:'src',changes:1,additions:1,deletions:0},{path:'src/lib',changes:1,additions:1,deletions:0}])});
   for (let index = 0; index < 298; index++) fs.writeFileSync(path.join(root, "src/lib/new-" + index + ".txt"), "content");
   const large = await readWorkspaceChanges(root, "", 0, { prefetch: true }); expect("preloaded" in large && large.preloaded).toBe(false);
-});
+}, 20_000);
 async function readWorkspaceDiff(root: string, entry: string, mode: WorkspaceDiffMode, original?: string): Promise<string> {
   const versions = await readWorkspaceFileVersions(root, entry, mode, original);
   return createWorkspaceDiff(root, versions.before.toString("utf8"), versions.after.toString("utf8"));
@@ -110,7 +110,7 @@ test("filtered directory counts include unmatched changes and count staged plus 
   const root=repository();fs.mkdirSync(path.join(root,'src/lib'),{recursive:true});
   for(const name of ['src/lib/selected.ts','src/lib/deleted.ts','src/outside.ts'])fs.writeFileSync(path.join(root,name),'initial');git(root,'add','.');git(root,'commit','-m','initial directory counts');
   fs.writeFileSync(path.join(root,'src/lib/selected.ts'),'staged');git(root,'add','src/lib/selected.ts');fs.appendFileSync(path.join(root,'src/lib/selected.ts'),'unstaged');fs.unlinkSync(path.join(root,'src/lib/deleted.ts'));fs.writeFileSync(path.join(root,'src/lib/new.ts'),'new');fs.writeFileSync(path.join(root,'src/outside.ts'),'modified');
-  for(const read of [readWorkspaceEntries,readWorkspaceChanges]){const data=await read(root,'',0,{query:'src/lib/selected'});expect(data.entries).toHaveLength(1);expect(data).toMatchObject({directoryChanges:expect.arrayContaining([{path:'src',changes:4},{path:'src/lib',changes:3}])});}
+  for(const read of [readWorkspaceEntries,readWorkspaceChanges]){const data=await read(root,'',0,{query:'src/lib/selected'});expect(data.entries).toHaveLength(1);expect(data).toMatchObject({directoryChanges:expect.arrayContaining([{path:'src',changes:4,additions:3,deletions:3},{path:'src/lib',changes:3,additions:2,deletions:2}])});}
 },20_000);
 
 test("file trees mark ignored files and directories without marking tracked files or negated patterns", async () => {
@@ -163,6 +163,87 @@ test("parses NUL-delimited paths, renames, simultaneous changes and conflicts", 
   ]);
   expect(() => parseWorkspaceStatus("R  missing.ts\0")).toThrow("重命名状态不完整");
 });
+
+test("parses line statistics with literal paths, NUL-delimited renames and binary markers", () => {
+  const stats = parseWorkspaceNumstat("2\t1\t中文 [x]\tfile.ts\0" + "0\t0\t\0old/name.ts\0new/name.ts\0" + "-\t-\tbinary.bin\0" + "3\t4\tline\nname.txt\0");
+  expect([...stats]).toEqual([["中文 [x]\tfile.ts", { additions: 2, deletions: 1 }], ["new/name.ts", { additions: 0, deletions: 0 }], ["binary.bin", {}], ["line\nname.txt", { additions: 3, deletions: 4 }]]);
+  for (const invalid of ["bad\0", "1\t2\t\0old\0", "-\t2\tfile\0", "9007199254740992\t0\tfile\0"])
+    expect(() => parseWorkspaceNumstat(invalid)).toThrow("Git");
+});
+
+test("line counts use net HEAD changes for mixed staging, deletions, staged additions and renames", async () => {
+  const root = repository(); fs.mkdirSync(path.join(root, "src/lib"), { recursive: true });
+  const original = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+  for (const [file, content] of [["src/lib/main.ts", "one\ntwo\nthree\n"], ["src/deleted.ts", "gone\nremoved\n"], ["src/old.ts", original], ["src/clean.ts", "clean\n"]]) fs.writeFileSync(path.join(root, file!), content!);
+  git(root, "add", "."); git(root, "commit", "-m", "line count baseline");
+  fs.writeFileSync(path.join(root, "file.ts"), "staged\n"); git(root, "add", "file.ts"); fs.writeFileSync(path.join(root, "file.ts"), "const value = 1;\n");
+  fs.writeFileSync(path.join(root, "src/lib/main.ts"), "one\nstaged\nthree\n"); git(root, "add", "src/lib/main.ts");
+  fs.writeFileSync(path.join(root, "src/lib/main.ts"), "one\nchanged\nadded\nthree\n");
+  fs.unlinkSync(path.join(root, "src/deleted.ts")); git(root, "mv", "src/old.ts", "src/renamed.ts"); fs.appendFileSync(path.join(root, "src/renamed.ts"), "nine\n");
+  fs.writeFileSync(path.join(root, "src/staged.ts"), "a\nb\n"); git(root, "add", "src/staged.ts"); fs.appendFileSync(path.join(root, "src/staged.ts"), "c\n");
+  fs.writeFileSync(path.join(root, "src/lib/new.py"), "first\r\nsecond");
+  const index = fs.readFileSync(path.join(root, ".git/index"));
+  const status = await readWorkspaceGitStatus(root, { lineStats: true }); expect(status.lineStatsError).toBeUndefined();
+  const changes = new Map(status.changes.map(item => [item.path, item]));
+  for (const [file, additions, deletions] of [["file.ts", 0, 0], ["src/lib/main.ts", 2, 1], ["src/deleted.ts", 0, 2], ["src/renamed.ts", 1, 0], ["src/staged.ts", 3, 0], ["src/lib/new.py", 2, 0]] as const)
+    expect(changes.get(file)).toMatchObject({ additions, deletions });
+  expect(changes.get("src/renamed.ts")).toMatchObject({ originalPath: "src/old.ts" });
+  for (const read of [readWorkspaceEntries, readWorkspaceChanges]) {
+    const data = await read(root, "", 0, { prefetch: true });
+    expect(data.entries).toEqual(expect.arrayContaining([expect.objectContaining({ path: "src", changes: 5, additions: 8, deletions: 3 })]));
+    expect("preloaded" in data && data.preloaded).toEqual(expect.arrayContaining([expect.objectContaining({ path: "src/lib", changes: 2, additions: 4, deletions: 1 })]));
+    const filtered = await read(root, "", 0, { query: "src/lib/main" });
+    expect(filtered.entries).toMatchObject([{ additions: 2, deletions: 1 }]);
+    expect(filtered).toMatchObject({ directoryChanges: expect.arrayContaining([{ path: "src", changes: 5, additions: 8, deletions: 3 }, { path: "src/lib", changes: 2, additions: 4, deletions: 1 }]) });
+  }
+  expect(fs.readFileSync(path.join(root, ".git/index"))).toEqual(index);
+  expect((await readWorkspaceGitStatus(root)).changes[0]).not.toHaveProperty("additions");
+}, 20_000);
+
+test("initial repositories count current text lines while binary and oversized files remain uncounted", async () => {
+  const root = repository(false); fs.mkdirSync(path.join(root, "src"));
+  fs.writeFileSync(path.join(root, "src/staged.ts"), "old\n"); git(root, "add", "."); fs.writeFileSync(path.join(root, "src/staged.ts"), "one\ntwo\n");
+  fs.writeFileSync(path.join(root, "src/new.py"), "one\ntwo\nthree"); fs.writeFileSync(path.join(root, "src/empty.txt"), "");
+  fs.writeFileSync(path.join(root, "src/binary.bin"), Buffer.from([1, 0, 10, 10])); fs.writeFileSync(path.join(root, "src/large.txt"), "x".repeat(2 * 1024 * 1024 + 1));
+  const data = await readWorkspaceChanges(root, "src", 0); expect(data).not.toHaveProperty("gitError");
+  const files = new Map(data.entries.map(item => [item.path, item]));
+  expect(files.get("src/staged.ts")).toMatchObject({ additions: 2, deletions: 0 }); expect(files.get("src/new.py")).toMatchObject({ additions: 3, deletions: 0 }); expect(files.get("src/empty.txt")).toMatchObject({ additions: 0, deletions: 0 });
+  for (const name of ["src/binary.bin", "src/large.txt"]) expect(files.get(name)).not.toHaveProperty("additions");
+  expect((await readWorkspaceChanges(root, "", 0)).entries).toMatchObject([{ path: "src", changes: 5, additions: 5, deletions: 0, lineStatsIncomplete: true }]);
+}, 20_000);
+
+test("tracked binary files and rename-only edits are not counted as whole-file additions", async () => {
+  const root = repository(); fs.mkdirSync(path.join(root, "old")); fs.mkdirSync(path.join(root, "new"));
+  fs.writeFileSync(path.join(root, "old/rename.ts"), "same\n"); fs.writeFileSync(path.join(root, "new/binary.bin"), Buffer.from([0, 1])); git(root, "add", "."); git(root, "commit", "-m", "binary and rename baseline");
+  git(root, "mv", "old/rename.ts", "new/rename.ts"); fs.writeFileSync(path.join(root, "new/binary.bin"), Buffer.from([0, 2]));
+  const data = await readWorkspaceEntries(root, "", 0, { prefetch: true }), entries = "preloaded" in data ? data.preloaded! : [];
+  expect(entries.find(item => item.path === "new/rename.ts")).toMatchObject({ additions: 0, deletions: 0 }); expect(entries.find(item => item.path === "new/binary.bin")).not.toHaveProperty("additions");
+  expect(entries.find(item => item.path === "old")).toMatchObject({ changes: 1, additions: 0, deletions: 0 }); expect(entries.find(item => item.path === "new")).toMatchObject({ changes: 2, additions: 0, deletions: 0, lineStatsIncomplete: true });
+}, 20_000);
+
+test("renames rewritten beyond Git similarity detection retain source deletion counts", async () => {
+  const root = repository(); git(root, "mv", "file.ts", "renamed.ts"); fs.writeFileSync(path.join(root, "renamed.ts"), "completely\ndifferent\ncontent\n");
+  const changes = await readWorkspaceGitStatus(root, { lineStats: true }); expect(changes.lineStatsError).toBeUndefined();
+  expect(changes.changes).toMatchObject([{ path: "renamed.ts", originalPath: "file.ts", additions: 3, deletions: 1 }]);
+});
+
+test("directory line totals cover unloaded pages and unmatched search results", async () => {
+  const root = repository(false); fs.mkdirSync(path.join(root, "src"));
+  for (let i = 0; i < 305; i++) fs.writeFileSync(path.join(root, "src/item-" + String(i).padStart(3, "0") + ".ts"), "one\ntwo\n");
+  for (const read of [readWorkspaceEntries, readWorkspaceChanges]) {
+    const top = await read(root, "", 0, { prefetch: true }); expect("preloaded" in top && top.preloaded).toBeFalsy(); expect(top.entries).toMatchObject([{ changes: 305, additions: 610, deletions: 0 }]);
+    const filtered = await read(root, "", 0, { query: "src/item-304" }); expect(filtered.entries).toMatchObject([{ additions: 2, deletions: 0 }]); expect(filtered).toMatchObject({ directoryChanges: [{ path: "src", changes: 305, additions: 610, deletions: 0 }] });
+    const page = await read(root, "src", 3); expect(page.entries).toHaveLength(5); expect(page.entries!.every(item => "additions" in item && item.additions === 2)).toBe(true);
+  }
+}, 20_000);
+
+test("nested line statistics exclude outside paths and count renames entering or leaving the workspace", async () => {
+  const root = repository(), nested = path.join(root, "project"); fs.mkdirSync(nested);
+  fs.writeFileSync(path.join(nested, "out.txt"), "one\ntwo\n"); fs.writeFileSync(path.join(root, "in.txt"), "incoming\n"); git(root, "add", "."); git(root, "commit", "-m", "nested counts");
+  git(root, "mv", "project/out.txt", "outside.txt"); git(root, "mv", "in.txt", "project/in.txt"); fs.writeFileSync(path.join(root, "file.ts"), "outside\nchanged\n");
+  const data = await readWorkspaceChanges(nested, "", 0); expect(data).not.toHaveProperty("gitError");
+  expect(data.entries).toMatchObject([{ path: "in.txt", additions: 1, deletions: 0 }, { path: "out.txt", additions: 0, deletions: 2 }]);
+}, 20_000);
 
 test("lists all project changes once and separates HEAD, index and worktree diffs", async () => {
   const root = repository(); const file = path.join(root, "file.ts");

@@ -198,10 +198,19 @@
     const status = element('span',item.conflict?'!':item.untracked?'U':index === 'D' || worktree === 'D'?'D':index !== ' '?index:worktree,'change-status');
     status.title = labels.join(' / '); status.setAttribute('aria-hidden','true'); status.dataset.kind = item.conflict?'conflict':item.untracked?'untracked':index === 'D' || worktree === 'D'?'deleted':'changed'; return status;
   };
+  const lineStats = item => {
+    const stats = element('span',undefined,'tree-line-stats');
+    if (Number.isSafeInteger(item.additions) && Number.isSafeInteger(item.deletions)) {
+      stats.append(element('span','+'+item.additions,'line-additions'),element('span','−'+item.deletions,'line-deletions'));
+      stats.title = (item.directory?'目录累计':'')+'增加 '+item.additions+' 行，删除 '+item.deletions+' 行'+(item.lineStatsIncomplete?'（部分文件无可用行数，仅累计已统计文本文件）':'');
+    } else { stats.textContent = '—'; stats.title = '无可用文本行数统计（二进制、超过 2 MiB、读取超时或失败）。'; }
+    stats.setAttribute('aria-hidden','true'); return stats;
+  };
   const directoryGitStatus = (summary,item) => {
     if (item.ignored) { summary.classList.add('is-git-ignored'); summary.setAttribute('aria-label',item.name+'，Git 已忽略'); }
     if (!item.changes) return;
-    const count = element('span',String(item.changes),'directory-git-status count-badge'), label = '目录内 '+item.changes+' 个文件有 Git 变更'; count.title = label; count.setAttribute('aria-hidden','true'); summary.append(count); summary.setAttribute('aria-label',item.name+(item.ignored?'，Git 已忽略':'')+'，'+label);
+    const count = element('span',String(item.changes),'directory-git-status count-badge'), label = '目录内 '+item.changes+' 个文件有 Git 变更', stats = lineStats(item), metadata = element('span',undefined,'tree-git-meta');
+    count.title = label; count.setAttribute('aria-hidden','true'); metadata.append(stats,count); summary.append(metadata); summary.setAttribute('aria-label',item.name+(item.ignored?'，Git 已忽略':'')+'，'+label+'，'+stats.title);
   };
   class WorkspaceScrollbars {
     constructor(host) {
@@ -555,7 +564,8 @@
       if (item.ignored) { button.classList.add('is-git-ignored'); button.setAttribute('aria-label',title+' · Git 已忽略'); }
       const status = gitStatus(item);
       if (status) {
-        button.setAttribute('aria-label',title+' · '+status.title); button.append(status);
+        const stats = lineStats(item), metadata = element('span',undefined,'tree-git-meta');
+        metadata.append(stats,status); button.setAttribute('aria-label',title+' · '+status.title+' · '+stats.title); button.append(metadata);
       }
       button.onclick = event => {
         const selection = window.getSelection();
@@ -670,11 +680,11 @@
         if (!this.isConnected || sequence !== this.searchSequence || query !== view.query) return;
         view.filterQuery = query;
         const flat = new Map(), ignored = new Set((data.ignoredPaths || view.preloaded?.filter(item => item.directory && item.ignored).map(item => item.path) || []).map(projectPath));
-        const directoryChanges = new Map((data.directoryChanges || view.preloaded?.filter(item => item.directory) || []).map(item => [projectPath(item.path),item.changes]));
+        const directoryChanges = new Map((data.directoryChanges || view.preloaded?.filter(item => item.directory) || []).map(item => [projectPath(item.path),item]));
         for (const item of data.entries) {
           flat.set(item.path,item);
           for (let path = item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):''; path; path = path.includes('/')?path.slice(0,path.lastIndexOf('/')):'') {
-            if (!flat.has(path)) flat.set(path,{path,name:path.split('/').pop(),directory:true,ignored:ignored.has(projectPath(path)),changes:directoryChanges.get(projectPath(path))});
+            if (!flat.has(path)) flat.set(path,{...directoryChanges.get(projectPath(path)),path,name:path.split('/').pop(),directory:true,ignored:ignored.has(projectPath(path))});
           }
         }
         const list = element('div',undefined,'navigation-tree'); node.replaceChildren(list); const folders = new Map([['',list]]);
@@ -739,7 +749,7 @@
         if (data.preloaded) { this.cacheMetadata(view,data); data = view.directoryCache.get(entry); }
         if (data.page !== page) throw new Error('目录内容发生变化，请刷新后重试。');
         loading.remove();
-        if (mode === 'files') { view.gitError = data.gitError; if (data.gitError && page === 0) container.append(element('div','读取 Git 状态失败：'+data.gitError,'navigation-message error')); }
+        view.gitError = data.gitError; if (data.gitError && page === 0) container.append(element('div','读取 Git 信息失败：'+data.gitError,'navigation-message error'));
         if (mode === 'changes') this.applyChangesMetadata(data);
         if (!data.total) container.append(element('div',data.notice || (mode === 'changes'?'没有尚未提交的改动。':'空目录'),'navigation-message'));
         const expandedLoads = [];
