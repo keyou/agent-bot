@@ -50,13 +50,81 @@ button,select,.file-navigation summary,.file-tab{transition:background-color .12
 @media(max-width:650px),(max-width:950px) and (max-height:500px){.file-layout>.workspace-separator,.toggle-explorer{display:none!important}.mobile-new-tab{display:inline-flex}workspace-files[data-view=list] .file-tab-strip{display:none}.file-tab-strip .file-tabs{min-height:33px}.tab-actions{padding:0 2px}.workspace-launchpad{margin:12px auto;padding:16px}.frame-hint{display:none}.workspace-address{min-width:0}.workspace-address input{width:0}}
 @media(prefers-color-scheme:dark){.workspace-address-error{color:#ff7b72}}
 .file-tabs{overflow-anchor:none}.file-tab{max-width:100%}.file-tab [role=tab]{min-width:0;flex-shrink:1;padding-right:2px}.file-tab .close-tab{align-self:center;width:22px;min-width:22px;height:24px;min-height:24px;padding:3px}.close-tab .workspace-icon{width:12px;height:12px}
+.tab-diff-badge{flex-shrink:0;font-size:12px;line-height:1;color:var(--muted)}
 @media(pointer:coarse){.file-tab .close-tab{width:26px;min-width:26px;height:28px;min-height:28px}}
 @media(prefers-reduced-motion:reduce){.workspace-separator,.workspace-separator::before{transition:none}}
 .file-toolbar{flex-wrap:wrap}.file-toolbar .locate-current-file{margin-left:auto;border:0;background:transparent}.file-toolbar .refresh{margin-left:0}.file-navigation .is-current-file{background:var(--panel);color:var(--accent);box-shadow:inset 2px 0 var(--accent)}.reveal-message{flex-shrink:0;border-bottom:1px solid var(--line)}
 workspace-files[data-special-tab=true][data-view=content] .file-layout{grid-template-columns:minmax(0,1fr) 0 0}workspace-files[data-special-tab=true][data-view=content] .file-explorer,workspace-files[data-special-tab=true][data-view=content] .file-layout>.workspace-separator{display:none}
 .content-toolbar{flex-wrap:wrap;gap:4px 6px}.workspace-address{flex:1 1 180px;min-width:160px}.workspace-address .navigation-back{display:inline-flex}.workspace-address input{width:0}.workspace-view-actions{display:flex;align-items:center;gap:4px;min-width:0;margin-left:auto}.content-toolbar .launch-hint:not([hidden]){flex-basis:100%;margin:0}.workspace-view-actions .frame-hint{max-width:120px}
 .workspace-scrollbar[data-region=tabs] .scrollbar-x{opacity:.5}
-.directory-git-status{width:6px;height:6px;border-radius:50%;background:var(--accent);justify-self:center}.file-icon{color:var(--muted)}.file-icon[data-type=typescript],.file-icon[data-type=markdown],.file-icon[data-type=cpp],.file-icon[data-type=cpp-header],.file-icon[data-type=docker],.file-icon[data-type=html]{color:var(--accent)}.file-icon[data-type=javascript],.file-icon[data-type=archive]{color:#9a6700}.file-icon[data-type=python]{color:#3572a5}.file-icon[data-type=go],.file-icon[data-type=style]{color:#087f8c}.file-icon[data-type=rust],.file-icon[data-type=pdf],.file-icon[data-type=git]{color:#cf4c26}.file-icon[data-type=json],.file-icon[data-type=image],.file-icon[data-type=config],.file-icon[data-type=database]{color:#8250df}.file-icon[data-type=shell],.file-icon[data-type=package]{color:#1a7f37}
-.file-navigation .is-git-ignored,.file-navigation .is-git-ignored::before,.file-navigation .is-git-ignored .file-icon{color:#8c959f}
+.directory-git-status{justify-self:end;min-width:1.5em;text-align:center;color:var(--accent);font-variant-numeric:tabular-nums}.file-icon{color:var(--muted)}
+.file-icon[data-type=javascript]{color:#aa761d}
+.file-icon[data-type=typescript]{color:#2686e5}
+.file-icon[data-type=cpp]{color:#218fdb}
+.file-icon[data-type=cpp-header]{color:#359ed9}
+.file-icon[data-type=python]{color:#2d95d5;--file-icon-secondary:#f2be3a}
+.file-icon[data-type=go]{color:#338c95}
+.file-icon[data-type=rust]{color:#aa704f}
+.file-icon[data-type=markdown]{color:#2296c2}
+.file-icon[data-type=json]{color:#917536}
+.file-icon[data-type=html]{color:#e56b37}
+.file-icon[data-type=style]{color:#3f80ad}
+.file-icon[data-type=config]{color:#7d778f}
+.file-icon[data-type=shell]{color:#26966e}
+.file-icon[data-type=image]{color:#518b78}
+.file-icon[data-type=pdf]{color:#b36a65}
+.file-icon[data-type=archive]{color:#a17f42}
+.file-icon[data-type=database]{color:#8375a5}
+.file-icon[data-type=git]{color:#aa7157}
+.file-icon[data-type=package]{color:#987d57}
+.file-icon[data-type=docker]{color:#527f9c}
+.file-icon[data-type=code]{color:#677f91}
+.file-icon[data-type=file]{color:#7d8a9b}
+.file-icon[data-type=cmake]{color:#388bc8;--file-icon-secondary:#e36357;--file-icon-tertiary:#53b783}
+.file-icon[data-type=make]{color:#d79322;--file-icon-secondary:#f7d999}
+.file-icon[data-type=gn]{color:#8a67d2}
+.file-icon[data-type=ninja]{color:#d95868}
+.file-icon[data-type=bazel]{color:#71cfa3;--file-icon-secondary:#31a776}
+.file-icon[data-type=license]{color:#bf8c25}
+.file-icon[data-type=agents]{color:#9164da}
+.file-icon[data-type=readme]{color:#298ecb}
+.file-navigation .is-git-ignored,.file-navigation .is-git-ignored::before,.file-navigation .is-git-ignored .file-icon{color:#8c959f;--file-icon-secondary:currentColor;--file-icon-tertiary:currentColor}
 @media(min-width:951px){.file-navigation summary,.tree-file,.change-file{min-height:26px;padding:4px 6px;gap:5px;line-height:18px}.file-navigation summary>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.change-status{padding:0 4px;line-height:16px}.file-search{padding:4px 5px}.file-search input{height:28px;padding:4px 7px}}
-@media(prefers-color-scheme:dark){.file-icon[data-type=javascript],.file-icon[data-type=archive]{color:#e3b341}.file-icon[data-type=python]{color:#79b8e8}.file-icon[data-type=go],.file-icon[data-type=style]{color:#56d4dd}.file-icon[data-type=rust],.file-icon[data-type=pdf],.file-icon[data-type=git]{color:#ff9970}.file-icon[data-type=json],.file-icon[data-type=image],.file-icon[data-type=config],.file-icon[data-type=database]{color:#d2a8ff}.file-icon[data-type=shell],.file-icon[data-type=package]{color:#3fb950}.file-navigation .is-git-ignored,.file-navigation .is-git-ignored::before,.file-navigation .is-git-ignored .file-icon{color:#6e7681}}
+@media(prefers-color-scheme:dark){
+.file-icon[data-type=javascript]{color:#d8b363}
+.file-icon[data-type=typescript]{color:#6bb8ff}
+.file-icon[data-type=cpp]{color:#73c7ff}
+.file-icon[data-type=cpp-header]{color:#8cd4f7}
+.file-icon[data-type=python]{color:#67baee;--file-icon-secondary:#ffd66b}
+.file-icon[data-type=go]{color:#7dc0c8}
+.file-icon[data-type=rust]{color:#cfa081}
+.file-icon[data-type=markdown]{color:#83d5ee}
+.file-icon[data-type=json]{color:#b6a36f}
+.file-icon[data-type=html]{color:#ffab77}
+.file-icon[data-type=style]{color:#91b5d1}
+.file-icon[data-type=config]{color:#b0a8c4}
+.file-icon[data-type=shell]{color:#76d6ad}
+.file-icon[data-type=image]{color:#9bc8b4}
+.file-icon[data-type=pdf]{color:#d99b93}
+.file-icon[data-type=archive]{color:#c5ac7b}
+.file-icon[data-type=database]{color:#b6a6d1}
+.file-icon[data-type=git]{color:#caa18b}
+.file-icon[data-type=package]{color:#baa789}
+.file-icon[data-type=docker]{color:#8ab3c9}
+.file-icon[data-type=code]{color:#aabccb}
+.file-icon[data-type=file]{color:#9cacc0}
+.file-icon[data-type=cmake]{color:#7fc4f1;--file-icon-secondary:#ff9c91;--file-icon-tertiary:#8cdcac}
+.file-icon[data-type=make]{color:#f4c269;--file-icon-secondary:#765224}
+.file-icon[data-type=gn]{color:#bda0f3}
+.file-icon[data-type=ninja]{color:#fa91a1}
+.file-icon[data-type=bazel]{color:#a5edd0;--file-icon-secondary:#73dcad}
+.file-icon[data-type=license]{color:#e9c474}
+.file-icon[data-type=agents]{color:#c9a7ff}
+.file-icon[data-type=readme]{color:#82d0f5}
+.file-navigation .is-git-ignored,.file-navigation .is-git-ignored::before,.file-navigation .is-git-ignored .file-icon{color:#6e7681}
+}
+
+.workspace-address-field{position:relative;display:flex;flex:1;min-width:0}.address-options{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:10;max-height:min(300px,45vh);overflow:auto;border:1px solid var(--line);border-radius:7px;background:var(--bg);box-shadow:0 5px 18px #1f232824;padding:3px}.workspace-address .address-option{display:grid;grid-template-columns:16px minmax(0,1fr);align-items:center;gap:7px;width:100%;min-height:32px;padding:6px 7px;text-align:left;border:0;border-radius:4px}.address-option span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.workspace-address .address-option[aria-selected=true]{background:var(--panel);color:var(--accent)}.address-options-status{padding:7px;font-size:12px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}.address-options-status.error{color:#b42318}
+@media(hover:hover){.workspace-address .address-option:hover{background:var(--hover)}}
+@media(pointer:coarse),(max-width:650px){.workspace-address .address-option{min-height:40px;padding:8px}.address-option span{white-space:normal;overflow-wrap:anywhere}}
+@media(prefers-color-scheme:dark){.address-options{box-shadow:0 5px 18px #0008}.address-options-status.error{color:#ff7b72}}

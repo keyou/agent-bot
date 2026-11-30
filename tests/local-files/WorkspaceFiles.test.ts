@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
-import { parseWorkspaceStatus, readWorkspaceChanges, readWorkspaceEntries, readWorkspaceFileVersions, createWorkspaceDiff, readWorkspaceDirectory, readWorkspaceTree, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceDiffMode } from "../../src/local-files/WorkspaceFiles.js";
+import { parseWorkspaceStatus, readWorkspaceAddress, readWorkspaceChanges, readWorkspaceEntries, readWorkspaceFileVersions, createWorkspaceDiff, readWorkspaceDirectory, readWorkspaceTree, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceDiffMode } from "../../src/local-files/WorkspaceFiles.js";
 
 const directories: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const root of directories.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -45,6 +45,37 @@ test("bounded filtering reports truncation and supports explicit directory prefi
   await expect(readWorkspaceTree(root, ".git/config")).rejects.toThrow("Git 内部");
 });
 
+test("address matches use complete relative paths, return only files and work without Git", async () => {
+  const root=directory(); for(const folder of ['src/editor','docs','src/editor2'])fs.mkdirSync(path.join(root,folder),{recursive:true});
+  for(const file of ['src/editor/main.ts','docs/main.ts','src/editor2/helper.xyz','example.invalid'])fs.writeFileSync(path.join(root,file),'content');
+  vi.stubEnv('PATH','');
+  const data=await readWorkspaceAddress(root,'src/editor/','src/editor/');
+  expect(data.entries).toMatchObject([{path:'src/editor/main.ts',directory:false}]); expect(data.exact).toBeUndefined(); expect(data.truncated).toBe(false);
+  expect((await readWorkspaceAddress(root,'example.invalid')).exact).toBe('example.invalid');
+  const slashes=await readWorkspaceAddress(root,'src'+String.fromCharCode(92)+'editor/main.ts','src'+String.fromCharCode(92)+'editor'+String.fromCharCode(92));
+  expect(slashes.exact).toBe('src/editor/main.ts');expect(slashes.entries.map(item=>item.path)).toEqual(['src/editor/main.ts']);
+  if(process.platform==='win32'){const upper=await readWorkspaceAddress(root,'SRC/EDITOR/MAIN.TS','SRC/EDITOR/MAIN.TS');expect(upper.exact?.toLowerCase()).toBe('src/editor/main.ts');expect(upper.entries).toHaveLength(1);}
+  expect((await readWorkspaceAddress(root,'main.ts','main.ts')).entries.map(item=>item.path)).toEqual(['docs/main.ts','src/editor/main.ts']);
+  expect((await readWorkspaceAddress(root,'main.ts')).exact).toBeUndefined();
+  expect((await readWorkspaceAddress(root,'missing.xyz')).entries).toEqual([]);
+});
+
+test("address exact matches are independent of bounded suggestions and preserve literal path characters", async () => {
+  const root=directory();fs.mkdirSync(path.join(root,'src'));
+  for(let index=0;index<305;index++)fs.writeFileSync(path.join(root,'src/item-'+String(index).padStart(3,'0')+'.unknown'),'file');
+  const data=await readWorkspaceAddress(root,'src/item-304.unknown','src/item');expect(data.exact).toBe('src/item-304.unknown');expect(data.entries).toHaveLength(20);expect(data.entries[0]!.path).toBe(data.exact);expect(data.truncated).toBe(true);
+  fs.writeFileSync(path.join(root,'src/中文 [x]#name.xyz'),'literal');expect((await readWorkspaceAddress(root,'src/中文 [x]#name.xyz')).exact).toBe('src/中文 [x]#name.xyz');
+});
+
+test("address lookup and suggestions enforce workspace boundaries and hide inaccessible links", async () => {
+  const root=directory(),outside=directory();fs.writeFileSync(path.join(outside,'secret.txt'),'secret');
+  fs.symlinkSync(outside,path.join(root,'escape'),process.platform==='win32'?'junction':'dir');
+  fs.mkdirSync(path.join(root,'.git'));fs.writeFileSync(path.join(root,'.git','config'),'private');
+  for(const entry of ['../secret.txt',outside,'.git/config','escape/secret.txt'])await expect(readWorkspaceAddress(root,entry,entry)).rejects.toThrow();
+  expect((await readWorkspaceAddress(root,'secret','secret')).entries).toEqual([]);
+  await expect(readWorkspaceAddress(root,'a'.repeat(4097))).rejects.toThrow('路径过长');
+});
+
 test("small Git change trees include ancestors once and filtering retains status and rename metadata", async () => {
   const root = repository(); fs.mkdirSync(path.join(root, "src/lib"), { recursive: true });
   fs.writeFileSync(path.join(root, "src/lib/new.ts"), "new"); fs.writeFileSync(path.join(root, "file.ts"), "changed");
@@ -52,6 +83,7 @@ test("small Git change trees include ancestors once and filtering retains status
   expect("preloaded" in small && small.preloaded).toHaveLength(4);
   const filtered = await readWorkspaceChanges(root, "", 0, { query: "src/" });
   expect(filtered.entries).toMatchObject([{ path: "src/lib/new.ts", directory: false, untracked: true }]);
+  expect(filtered).toMatchObject({directoryChanges:expect.arrayContaining([{path:'src',changes:1},{path:'src/lib',changes:1}])});
   for (let index = 0; index < 298; index++) fs.writeFileSync(path.join(root, "src/lib/new-" + index + ".txt"), "content");
   const large = await readWorkspaceChanges(root, "", 0, { prefetch: true }); expect("preloaded" in large && large.preloaded).toBe(false);
 });
@@ -70,7 +102,15 @@ test("file trees attach Git status to files and aggregate both rename parents wi
   expect(preloaded).toEqual(expect.arrayContaining([expect.objectContaining({path:'src/renamed.ts',index:'R',originalPath:'old/rename.ts'}),expect.objectContaining({path:'src/new.ts',untracked:true})]));
   expect(preloaded!.find(item=>item.path==='src/clean.ts')).not.toHaveProperty('index');
   const nested = await readWorkspaceEntries(root,'src',0); expect(nested.entries!.find(item=>item.path==='src/renamed.ts')).toMatchObject({index:'R',originalPath:'old/rename.ts'});
-  const filtered = await readWorkspaceEntries(root,'',0,{query:'src/renamed'}); expect(filtered.entries).toMatchObject([{path:'src/renamed.ts',index:'R'}]);
+  const filtered = await readWorkspaceEntries(root,'',0,{query:'src/renamed'}); expect(filtered.entries).toMatchObject([{path:'src/renamed.ts',index:'R'}]);expect(filtered).toMatchObject({directoryChanges:[{path:'src',changes:2}]});
+  const clean = await readWorkspaceEntries(root,'',0,{query:'src/clean'});expect(clean.entries![0]).not.toHaveProperty('index');expect(clean).toMatchObject({directoryChanges:[{path:'src',changes:2}]});
+},20_000);
+
+test("filtered directory counts include unmatched changes and count staged plus unstaged changes only once", async () => {
+  const root=repository();fs.mkdirSync(path.join(root,'src/lib'),{recursive:true});
+  for(const name of ['src/lib/selected.ts','src/lib/deleted.ts','src/outside.ts'])fs.writeFileSync(path.join(root,name),'initial');git(root,'add','.');git(root,'commit','-m','initial directory counts');
+  fs.writeFileSync(path.join(root,'src/lib/selected.ts'),'staged');git(root,'add','src/lib/selected.ts');fs.appendFileSync(path.join(root,'src/lib/selected.ts'),'unstaged');fs.unlinkSync(path.join(root,'src/lib/deleted.ts'));fs.writeFileSync(path.join(root,'src/lib/new.ts'),'new');fs.writeFileSync(path.join(root,'src/outside.ts'),'modified');
+  for(const read of [readWorkspaceEntries,readWorkspaceChanges]){const data=await read(root,'',0,{query:'src/lib/selected'});expect(data.entries).toHaveLength(1);expect(data).toMatchObject({directoryChanges:expect.arrayContaining([{path:'src',changes:4},{path:'src/lib',changes:3}])});}
 },20_000);
 
 test("file trees mark ignored files and directories without marking tracked files or negated patterns", async () => {

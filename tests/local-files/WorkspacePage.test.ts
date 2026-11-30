@@ -9,6 +9,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
 import { renderWorkspacePage, WORKSPACE_SCRIPT } from "../../src/local-files/WorkspacePage.js";
 import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
+import * as webTitles from "../../src/local-files/WebPageTitle.js";
 
 const servers: LocalFileViewerServer[] = [], directories: string[] = [];
 afterEach(async () => { vi.unstubAllEnvs(); await Promise.all(servers.splice(0).map((server) => server.close())); for (const root of directories.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -115,6 +116,20 @@ test("file APIs return current Git metadata without blocking content when option
   const unavailableTree = await (await fetch(api(url,'tree'))).json(); expect(unavailableTree.gitError).toContain('未找到 Git'); expect(unavailableTree.entries).toHaveLength(2);
 },20_000);
 
+test("address APIs provide bounded file-only full-path matches and enforce signed project access", async () => {
+  const {root,url}=await viewer(), outside=directory();fs.mkdirSync(path.join(root,'src/lib'),{recursive:true});fs.mkdirSync(path.join(root,'docs'));
+  for(const entry of ['src/lib/main.ts','docs/main.ts','example.invalid'])fs.writeFileSync(path.join(root,entry),'readable');
+  const matches=await (await fetch(api(url,'address','src/'))).json();
+  expect(matches.entries).toEqual([]);
+  const response=await fetch(api(url,'address','src/lib/',{query:'src/lib/'}));expect(response.status).toBe(200);const data=await response.json();
+  expect(data.entries).toMatchObject([{name:'main.ts',path:'src/lib/main.ts',directory:false}]);expect(data.exact).toBeUndefined();
+  const exact=await (await fetch(api(url,'address','src'+String.fromCharCode(92)+'lib/main.ts'))).json();expect(exact.exact).toBe('src/lib/main.ts');expect(exact.entries[0].name).toBe('main.ts');
+  expect((await (await fetch(api(url,'address','example.invalid'))).json()).exact).toBe('example.invalid');
+  expect((await fetch(api(url,'address','../outside'))).status).toBe(403);expect((await fetch(api(url,'address','.git/config'))).status).toBe(403);
+  const tampered=new URL(url);tampered.searchParams.set('path',outside);expect((await fetch(api(tampered,'address','secret'))).status).toBe(403);
+  expect((await fetch(api(url,'address','src',{query:'a'.repeat(161)}))).status).toBe(400);expect((await fetch(api(url,'address','a'.repeat(4097)))).status).toBe(400);
+});
+
 test("workspace metadata APIs opt into prefetch and bounded filtering while terminal launch requires a valid signed root", async () => {
   const { root, url } = await viewer(); fs.mkdirSync(path.join(root, "src")); fs.writeFileSync(path.join(root, "src/match.ts"), "content");
   const normal = await (await fetch(api(url, "tree"))).json(); expect(normal.preloaded).toBeUndefined();
@@ -130,6 +145,22 @@ test("workspace metadata APIs opt into prefetch and bounded filtering while term
   expect((await fetch(api(target, "terminal", undefined, { instance: "0123456789abcdef" }))).status).toBe(200); expect(createUrl).toHaveBeenCalledWith(root, "0123456789abcdef");
   const tampered = api(target, "terminal", undefined, { instance: "0123456789abcdef", path: directory() }); expect((await fetch(tampered)).status).toBe(403); expect(createUrl).toHaveBeenCalledOnce();
   const page = await fetch(target); expect(page.headers.get("content-security-policy")).toContain("frame-src 'self' http: https:");
+});
+
+test("web titles require the signed workspace root and HEAD does not request a remote page", async () => {
+  const {url}=await viewer(), reader=vi.spyOn(webTitles,'readWebPageTitle').mockResolvedValue({title:'公开网页标题'});
+  try {
+    expect(await (await fetch(api(url,'web-title','https://example.com/page'))).json()).toEqual({title:'公开网页标题'}); expect(reader).toHaveBeenCalledWith('https://example.com/page'); reader.mockClear();
+    expect((await fetch(api(url,'web-title','https://example.com'),{method:'HEAD'})).status).toBe(200);expect(reader).not.toHaveBeenCalled();
+    const tampered=new URL(url);tampered.searchParams.set('path',directory());expect((await fetch(api(tampered,'web-title','https://example.com'))).status).toBe(403);expect(reader).not.toHaveBeenCalled();
+  } finally {reader.mockRestore();}
+});
+
+test("privileged viewer HTML refuses framing while local HTML retains its origin-isolating render sandbox", async () => {
+  const {root,url,server}=await viewer(), file=path.join(root,'example.html');fs.writeFileSync(file,'<script>window.parentAccess=true</script>');
+  const fileUrl=server.createFileUrl(file)!;
+  for(const target of [url,fileUrl,server.createTurnPreviewUrl('turn')!]){const response=await fetch(target);expect(response.status).toBe(200);expect(response.headers.get('x-frame-options')).toBe('DENY');expect(response.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");}
+  const render=new URL(fileUrl);render.searchParams.set('render','html');const response=await fetch(render);expect(response.status).toBe(200);expect(response.headers.get('content-security-policy')).toContain('sandbox allow-scripts;');expect(response.headers.get('content-security-policy')).not.toContain('allow-same-origin');expect(response.headers.get('content-security-policy')).toContain("frame-ancestors 'self'");
 });
 
 test("requires the root signature on every API and confines paths and symlinks", async () => {
@@ -236,6 +267,12 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
     const url = new URL(String(input)), name = url.searchParams.get("api");
     if (name === "tree") return { ok: true, json: async () => ({ entries: [{ name: "file.ts", path: "file.ts", directory: false }], total: 1, page: 0, totalPages: 1 }) };
     if (name === "changes") return { ok: true, json: async () => ({ entries: [{ name: "file.ts", path: "file.ts", directory: false, index: "M", worktree: "M" }], total: 1, totalChanges: 1, page: 0, totalPages: 1, branch: "main", repository: true }) };
+    if (name === "web-title") return {ok:true,json:async()=>({})};
+    if (name === "address") {
+      const paths = ['file.ts','one.ts','two.ts','three.ts','four.ts','latest.ts','README.md','package.json','extension-loader.ts','go.mod','docs/file.ts','example.invalid',...['cc','cxx','c++','hh','hxx','h++','ixx','cppm','inl','inc','pyi','pyw','mts','cts','json5','markdown','mdown','mkd','mkdn'].map(extension=>'sample.'+extension)];
+      const entry = url.searchParams.get('entry'), query = url.searchParams.get('query');
+      return { ok:true, json:async()=>({exact:paths.find(path=>path===entry),entries:query?paths.filter(path=>path.includes(query)).slice(0,20).map(path=>({name:path.split('/').pop(),path,directory:false})):[],truncated:false}) };
+    }
     return { ok: true, json: async () => ({ html: '<pre class="code">' + name + ':' + url.searchParams.get("mode") + '</pre>', canViewFile: true }) };
   }));
   runInNewContext(WORKSPACE_SCRIPT, { document, window, HTMLElement: window.HTMLElement, customElements: window.customElements,
@@ -292,15 +329,15 @@ test("local directory state is scoped to the project rather than the signed work
   await vi.waitFor(()=>expect(f.document.querySelector('.tree-file[aria-current="true"]')).not.toBeNull()); f.document.defaultView!.dispatchEvent(new f.document.defaultView!.Event('beforeunload')); expect(storage.has('agentbot-workspace-tree:/other-project')).toBe(true); expect(JSON.parse(storage.get('agentbot-workspace-tree:/project')!).trees.files.expanded).toEqual([]); f.document.body.replaceChildren();
 });
 
-test("file and change trees use type icons, changed-file badges and directory dots while clean entries stay unmarked", async () => {
+test("file and change trees use type icons, changed-file badges and directory counts while clean entries stay unmarked", async () => {
   const nodes = [{name:'src',path:'src',directory:true,changes:2},{name:'clean',path:'clean',directory:true},{name:'main.ts',path:'src/main.ts',directory:false,index:' ',worktree:'M'},{name:'new.py',path:'src/new.py',directory:false,index:'?',worktree:'?',untracked:true},{name:'README.md',path:'README.md',directory:false},{name:'package.json',path:'package.json',directory:false},{name:'config.yaml',path:'config.yaml',directory:false},{name:'image.svg',path:'image.svg',directory:false},{name:'sample.js',path:'sample.js',directory:false},{name:'unknown.xyz',path:'unknown.xyz',directory:false}];
   const f = client(null,'',undefined,async url=>({ok:true,json:async()=>url.searchParams.get('api')==='changes'?{entries:[nodes[0]],preloaded:[nodes[0],nodes[2],nodes[3]],total:1,totalChanges:2,page:0,totalPages:1,repository:true}:{entries:nodes.filter(item=>!item.path.includes('/')),preloaded:nodes,total:8,page:0,totalPages:1}}));
   await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
-  expect(f.document.querySelector('summary[title="src"] .directory-git-status')).not.toBeNull(); expect(f.document.querySelector('summary[title="clean"] .directory-git-status')).toBeNull(); expect(f.document.querySelectorAll('.file-navigation summary svg')).toHaveLength(0);
+  expect(f.document.querySelector('summary[title="src"] .directory-git-status')!.textContent).toBe('2');expect(f.document.querySelector('summary[title="src"]')!.getAttribute('aria-label')).toContain('2 个文件'); expect(f.document.querySelector('summary[title="clean"] .directory-git-status')).toBeNull(); expect(f.document.querySelectorAll('.file-navigation summary svg')).toHaveLength(0);
   const folder=f.document.querySelector('summary[title="src"]')!.parentElement!; folder.setAttribute('open',''); folder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.tree-file[title="src/main.ts"]')).not.toBeNull());
-  for(const [file,type] of [['src/main.ts','typescript'],['src/new.py','python'],['README.md','markdown'],['package.json','package'],['config.yaml','config'],['image.svg','image'],['sample.js','javascript'],['unknown.xyz','file']]) expect(f.document.querySelector('.tree-file[title="'+file+'"] .file-icon')!.getAttribute('data-type')).toBe(type);
+  for(const [file,type] of [['src/main.ts','typescript'],['src/new.py','python'],['README.md','readme'],['package.json','package'],['config.yaml','config'],['image.svg','image'],['sample.js','javascript'],['unknown.xyz','file']]) expect(f.document.querySelector('.tree-file[title="'+file+'"] .file-icon')!.getAttribute('data-type')).toBe(type);
   expect(f.document.querySelector('.tree-file[title="src/main.ts"] .change-status')!.textContent).toBe('M'); expect(f.document.querySelector('.tree-file[title="src/new.py"] .change-status')!.textContent).toBe('U'); expect(f.document.querySelector('.tree-file[title="README.md"] .change-status')).toBeNull();
-  const search=f.document.querySelector('.file-search input') as HTMLInputElement; search.value='src/main'; search.dispatchEvent(new f.document.defaultView!.Event('input')); await vi.waitFor(()=>expect(f.document.querySelector('details[data-filter-directory="src"] .directory-git-status')).not.toBeNull()); expect(f.document.querySelector('.tree-file .change-status')!.textContent).toBe('M');
+  const search=f.document.querySelector('.file-search input') as HTMLInputElement; search.value='src/main'; search.dispatchEvent(new f.document.defaultView!.Event('input')); await vi.waitFor(()=>expect(f.document.querySelector('details[data-filter-directory="src"] .directory-git-status')!.textContent).toBe('2')); expect(f.document.querySelector('.tree-file .change-status')!.textContent).toBe('M');
   (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); const changedFolder=f.document.querySelector('summary[title="src"]')!.parentElement!; changedFolder.setAttribute('open',''); changedFolder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.change-file[title="src/main.ts"]')).not.toBeNull()); expect(f.document.querySelector('.change-file[title="src/main.ts"] .file-icon')!.getAttribute('data-type')).toBe('typescript'); f.document.body.replaceChildren();
 });
 
@@ -311,9 +348,53 @@ test("language icon families cover source aliases and distinguish C/C++ headers"
   await vi.waitFor(()=>expect(f.document.querySelectorAll('.tree-file')).toHaveLength(nodes.length));
   for (const [type,extensions] of Object.entries(groups)) {
     const icons = extensions.map(extension => f.document.querySelector('.tree-file[data-file-path="sample.'+extension+'"] .file-icon')!);
-    for (const icon of icons) { expect(icon.getAttribute('data-type')).toBe(type); expect(icon.innerHTML).toBe(icons[0]!.innerHTML); expect(icon.getAttribute('aria-hidden')).toBe('true'); expect(icon.querySelector('rect')).toBeNull(); }
+    for (const icon of icons) { expect(icon.getAttribute('data-type')).toBe(type); expect(icon.innerHTML).toBe(icons[0]!.innerHTML); expect(icon.getAttribute('aria-hidden')).toBe('true'); expect(icon.getAttribute('viewBox')).toBe('0 0 24 24'); expect(icon.getAttribute('stroke')).toBe('none'); expect(icon.getAttribute('stroke-linecap')).toBe('butt'); expect(icon.getAttribute('stroke-linejoin')).toBe('miter'); expect(icon.querySelector('text')).toBeNull(); expect(icon.textContent).toBe(''); }
   }
-  expect(f.document.querySelector('.file-icon[data-type=cpp]')!.innerHTML).not.toBe(f.document.querySelector('.file-icon[data-type=cpp-header]')!.innerHTML); f.document.body.replaceChildren();
+  for(const type of ['javascript','typescript','markdown','cpp','cpp-header']) {
+    const icon = f.document.querySelector('.file-icon[data-type='+type+']')!;
+    expect(icon.querySelector('rect')).toBeNull(); expect(icon.querySelector('path')).not.toBeNull();
+  }
+  const source=f.document.querySelector('.file-icon[data-type=cpp]')!,header=f.document.querySelector('.file-icon[data-type=cpp-header]')!;
+  expect(source.querySelector('path')!.getAttribute('d')).not.toBe(header.querySelector('path')!.getAttribute('d')); expect(source.innerHTML).not.toBe(header.innerHTML);
+  expect(f.document.querySelector('.file-icon[data-type=python]')!.querySelectorAll('path')[1]!.getAttribute('fill')).toContain('--file-icon-secondary'); f.document.body.replaceChildren();
+});
+
+test.each(['files','changes'])("%s trees and tabs prioritize build and project-document icons over generic extensions", async mode => {
+  const groups = {
+    cmake:['CMakeLists.txt','cmakeLists.TXT','FindFoo.cmake'],make:['Makefile','makefile','GNUmakefile','Makefile.am','Makefile.in','config.mk','project.mak'],
+    gn:['.gn','BUILD.gn','config.gni'],ninja:['build.ninja','rules.ninja'],bazel:['BUILD','BUILD.bazel','WORKSPACE','WORKSPACE.bazel','MODULE.bazel','defs.bzl'],
+    license:['LICENSE','license.md','LICENSE-MIT','COPYING','Copying.txt'],agents:['AGENTS.md','agents.MD'],readme:['README.md','Readme.md','README.zh.md','readme','README.rst'],
+    shell:['build.sh','script.ps1'],html:['index.html','index.htm'],markdown:['notes.md'],file:['READMEfoo','LICENSEfoo','__proto__','constructor'],
+  };
+  const nodes = Object.values(groups).flat().map(name => ({name,path:name,directory:false,index:' ',worktree:'M'}));
+  const f = client(null,'',undefined,async url => ({ok:true,json:async()=>url.searchParams.get('api')==='file'||url.searchParams.get('api')==='diff'?{html:'content'}:{entries:nodes,preloaded:nodes,total:nodes.length,totalChanges:nodes.length,page:0,totalPages:1,repository:true}}));
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  if (mode==='changes') { (f.document.querySelector('[data-list=changes]') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); }
+  const selector = mode==='files'?'.tree-file':'.change-file';
+  for (const [type,names] of Object.entries(groups)) {
+    const shapes = names.map(name => {
+      const svg = f.document.querySelector(selector+'[title="'+name+'"] .file-icon')!;
+      expect(svg.getAttribute('data-type')).toBe(type); expect(svg.querySelector('text')).toBeNull();
+      expect(svg.getAttribute('aria-hidden')).toBe('true'); return svg.innerHTML;
+    });
+    expect(new Set(shapes).size).toBe(1);
+    const files = f.files as typeof f.files & {openFile(path:string,kind:string):void};
+    files.openFile(names[0]!,mode==='files'?'file':'diff'); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+    const tab = f.document.querySelector('.file-tab.is-active .file-icon')!;
+    expect(tab.getAttribute('data-type')).toBe(type); expect(tab.innerHTML).toBe(shapes[0]);
+  }
+  const files = f.files as typeof f.files & {openFile(path:string,kind:string):void};
+  files.openFile('docs\\Readme.md','file'); expect(f.document.querySelector('.file-tab.is-active .file-icon')!.getAttribute('data-type')).toBe('readme');
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); f.document.body.replaceChildren();
+});
+
+test.each([{mode:'files',preloaded:true},{mode:'files',preloaded:false},{mode:'changes',preloaded:true},{mode:'changes',preloaded:false}])("filtered $mode directories keep full counts with preloaded=$preloaded", async ({mode,preloaded}) => {
+  const directories=[{name:'src',path:'src',directory:true,changes:5},{name:'lib',path:'src/lib',directory:true,changes:3}],files=['src/lib/selected.ts','src/lib/another.ts','src/lib/new.ts','src/outside-one.ts','src/outside-two.ts'].map(path=>({name:path.split('/').pop(),path,directory:false,index:'M',worktree:'M'}));
+  const f=client(null,'',undefined,async url=>({ok:true,json:async()=>({entries:url.searchParams.has('query')?[files[0]]:[directories[0]],...(preloaded?{preloaded:[...directories,...files]}:{}),directoryChanges:directories.map(({path,changes})=>({path,changes})),total:1,totalChanges:5,page:0,totalPages:1,repository:true})}));
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));if(mode==='changes'){(f.document.querySelector('[data-list=changes]') as HTMLElement).click();await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));}
+  const search=f.document.querySelector('.file-search input') as HTMLInputElement;search.value='selected';search.dispatchEvent(new f.document.defaultView!.Event('input'));
+  await vi.waitFor(()=>expect(f.document.querySelector('details[data-filter-directory=src] .directory-git-status')!.textContent).toBe('5'));expect(f.document.querySelector('details[data-filter-directory="src/lib"] .directory-git-status')!.textContent).toBe('3');
+  expect(f.document.querySelectorAll(mode==='files'?'.tree-file':'.change-file')).toHaveLength(1);f.document.body.replaceChildren();
 });
 
 test.each([true,false])("ignored items stay readable and filtered ancestors stay gray with preloaded=%s", async preloaded => {
@@ -357,6 +438,70 @@ test("opening existing file and Diff tabs normalizes Windows path case and bring
   files.openFile('SRC/FILE.TS','file'); expect(left).toBe(0); expect(f.history.state!.route.tab?.path).toBe('src/file.ts'); files.openFile('SRC/FILE.TS','diff'); expect(f.history.state!.route.tab?.kind).toBe('diff'); expect([...bar.querySelectorAll<HTMLElement>('.file-tab')].map(row=>row.dataset.key)).toEqual(order); expect(f.fetcher.mock.calls).toHaveLength(calls); f.document.body.replaceChildren();
 });
 
+test.each([[true,'src/'],[true,'src'+String.fromCharCode(92)],[false,'src/'],[false,'src'+String.fromCharCode(92)]])("address suggestions match complete paths and selecting a candidate opens the current tab with cached=%s query=%s", async (cached,query) => {
+  const nodes=[{name:'main.ts',path:'src/lib/main.ts',directory:false},{name:'main.ts',path:'docs/main.ts',directory:false},{name:'other.ts',path:'src2/other.ts',directory:false}];
+  const f=client(null,'',undefined,async url=>({ok:true,json:async()=>url.searchParams.get('api')==='address'?{entries:nodes.filter(item=>item.path.includes(url.searchParams.get('query') || 'no-query')),truncated:false}:url.searchParams.get('api')==='file'?{html:'opened:'+url.searchParams.get('entry')}:{entries:[],...(cached?{preloaded:nodes}:{}),total:0,totalChanges:0,page:0,totalPages:1}}));
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();const key=(f.document.querySelector('.file-tab.is-active') as HTMLElement).dataset.key;
+  const input=f.document.querySelector('.workspace-address input') as HTMLInputElement;input.value=query as string;input.dispatchEvent(new f.document.defaultView!.Event('input'));
+  await vi.waitFor(()=>expect(f.document.querySelectorAll('.address-option')).toHaveLength(1));expect(f.document.querySelector('.address-option')!.textContent).toBe('src/lib/main.ts');expect(input.getAttribute('aria-expanded')).toBe('true');
+  (f.document.querySelector('.address-option') as HTMLElement).click();await vi.waitFor(()=>expect(f.history.state!.route.tab).toMatchObject({kind:'file',path:'src/lib/main.ts'}));
+  await vi.waitFor(()=>expect(f.document.querySelector('.content-body')!.textContent).toBe('opened:src/lib/main.ts'));expect((f.document.querySelector('.file-tab.is-active') as HTMLElement).dataset.key).toBe(key);expect(f.document.querySelectorAll('.file-tab')).toHaveLength(1);
+  expect(f.fetcher.mock.calls.filter(([url])=>url.searchParams.get('api')==='address')).toHaveLength(cached?0:1);f.document.body.replaceChildren();
+});
+
+test.each([['config.custom','config.custom'],['src/main.ts','src/main.ts'],['src'+String.fromCharCode(92)+'main.ts','src/main.ts'],['src/lib'+String.fromCharCode(92)+'main.ts','src/lib/main.ts'],['missing.ts',undefined],['src',undefined]])("direct address %s opens only an exact full-path match or otherwise a web page", async (value, exact) => {
+  const f=client(null,'',undefined,async url=>({ok:true,json:async()=>url.searchParams.get('api')==='address'?{exact,entries:[],truncated:false}:url.searchParams.get('api')==='file'?{html:'reader'}:{entries:[],total:0,totalChanges:0,page:0,totalPages:1}}));
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();(f.document.querySelector('[data-launch=file]') as HTMLElement).click();
+  (f.document.querySelector('.workspace-address input') as HTMLInputElement).value=value!;submitAddress(f.document);await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  expect(f.history.state!.route.tab).toMatchObject(exact?{kind:'file',path:exact}:{kind:'web',path:'https://'+value+'/'});expect(f.document.querySelectorAll('.file-tab')).toHaveLength(1);
+  expect(f.fetcher.mock.calls.find(([url])=>url.searchParams.get('api')==='address')![0].searchParams.get('entry')).toBe(value!.replaceAll(String.fromCharCode(92),'/'));f.document.body.replaceChildren();
+});
+
+test("Enter does not implicitly select an unselected partial candidate, while arrow keys and Escape control the list", async () => {
+  const nodes=[{name:'one.ts',path:'src/one.ts',directory:false},{name:'two.ts',path:'src/two.ts',directory:false}];
+  const f=client(null,'',undefined,async url=>({ok:true,json:async()=>url.searchParams.get('api')==='address'?{entries:nodes,exact:undefined,truncated:false}:url.searchParams.get('api')==='file'?{html:'reader'}:{entries:[],preloaded:nodes,total:0,totalChanges:0,page:0,totalPages:1}}));
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();let input=f.document.querySelector('.workspace-address input') as HTMLInputElement;
+  const key=(value:string)=>input.dispatchEvent(Object.assign(new f.document.defaultView!.Event('keydown'),{key:value}));
+  input.value='src';input.dispatchEvent(new f.document.defaultView!.Event('input'));expect(f.document.querySelectorAll('.address-option[aria-selected=true]')).toHaveLength(0);key('Enter');
+  await vi.waitFor(()=>expect(f.history.state!.route.tab).toMatchObject({kind:'web',path:'https://src/'}));
+  input=f.document.querySelector('.workspace-address input') as HTMLInputElement;input.value='src';input.dispatchEvent(new f.document.defaultView!.Event('input'));key('ArrowUp');expect(f.document.querySelector('.address-option[aria-selected=true]')!.textContent).toBe('src/two.ts');key('ArrowDown');expect(f.document.querySelector('.address-option[aria-selected=true]')!.textContent).toBe('src/one.ts');
+  key('Escape');expect(input.getAttribute('aria-expanded')).toBe('false');expect(input.value).toBe('src');key('ArrowDown');key('Enter');
+  await vi.waitFor(()=>expect(f.history.state!.route.tab).toMatchObject({kind:'file',path:'src/one.ts'}));f.document.body.replaceChildren();
+});
+
+test("address search discards stale responses and a pending exact lookup cannot overwrite new input", async () => {
+  let resolveOld!: (value:WorkspaceResponse)=>void, resolveLookup!: (value:WorkspaceResponse)=>void;
+  const f=client(null,'',undefined,async url=>url.searchParams.get('api')==='address'&&url.searchParams.get('query')==='old'?new Promise(resolve=>{resolveOld=resolve;}):url.searchParams.get('api')==='address'&&!url.searchParams.has('query')?new Promise(resolve=>{resolveLookup=resolve;}):{ok:true,json:async()=>url.searchParams.get('api')==='address'?{entries:[{name:'new.ts',path:'new/new.ts',directory:false}],truncated:false}:{entries:[],total:0,totalChanges:0,page:0,totalPages:1}});
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();const input=f.document.querySelector('.workspace-address input') as HTMLInputElement;
+  input.value='old';input.dispatchEvent(new f.document.defaultView!.Event('input'));await vi.waitFor(()=>expect(resolveOld).toBeTypeOf('function'));
+  input.value='new';input.dispatchEvent(new f.document.defaultView!.Event('input'));await vi.waitFor(()=>expect(f.document.querySelector('.address-option')!.textContent).toBe('new/new.ts'));
+  resolveOld({ok:true,json:async()=>({entries:[{path:'old/old.ts',name:'old.ts',directory:false}],truncated:false})});await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));expect(f.document.querySelector('.address-option')!.textContent).toBe('new/new.ts');
+  submitAddress(f.document);await vi.waitFor(()=>expect(resolveLookup).toBeTypeOf('function'));input.value='different';input.dispatchEvent(new f.document.defaultView!.Event('input'));resolveLookup({ok:true,json:async()=>({exact:'new/new.ts',entries:[],truncated:false})});
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));expect(f.history.state!.route.tab?.kind).toBe('new');expect(input.value).toBe('different');f.document.body.replaceChildren();
+});
+
+test("non-file Windows URL paths with query strings or colons still navigate as web addresses", async () => {
+  const f=client(null,'',undefined,undefined,'D:/project');await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  for(const value of ['example.invalid/view?redirect=https://target.invalid','example.invalid/path:segment']){(f.document.querySelector('.new-tab') as HTMLElement).click();const reads=f.fetcher.mock.calls.length;(f.document.querySelector('.workspace-address input') as HTMLInputElement).value=value;submitAddress(f.document);expect(f.history.state!.route.tab).toMatchObject({kind:'web',path:'https://'+value});expect(f.fetcher.mock.calls).toHaveLength(reads+1);expect(f.fetcher.mock.calls.at(-1)![0].searchParams.get('api')).toBe('web-title');}
+  f.document.body.replaceChildren();
+});
+
+test("address matches literal hash filenames before treating a hash as a file anchor", async () => {
+  const paths=['src/name#literal.custom','src/file.ts'];
+  const f=client(null,'',undefined,async url=>({ok:true,json:async()=>url.searchParams.get('api')==='address'?{exact:paths.find(path=>path===url.searchParams.get('entry')),entries:[],truncated:false}:url.searchParams.get('api')==='file'?{html:'<pre><span id="L1">reader</span></pre>'}:{entries:[],total:0,totalChanges:0,page:0,totalPages:1}}));
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();
+  for(const value of ['src/name#literal.custom','src/file.ts#L1']){const input=f.document.querySelector('.workspace-address input') as HTMLInputElement;input.value=value;submitAddress(f.document);await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));}
+  expect(f.history.state!.route.tab).toMatchObject({kind:'file',path:'src/file.ts'});expect(f.document.querySelector('.workspace-anchor')!.id).toBe('L1');expect(f.fetcher.mock.calls.some(([url])=>url.searchParams.get('api')==='file'&&url.searchParams.get('entry')==='src/name#literal.custom')).toBe(true);f.document.body.replaceChildren();
+});
+
+test("address matching reports failures without silently navigating and ignores input-method confirmation", async () => {
+  const f=client(null,'',undefined,async url=>({ok:url.searchParams.get('api')!=='address',json:async()=>url.searchParams.get('api')==='address'?{error:'匹配服务不可用'}:{entries:[],total:0,totalChanges:0,page:0,totalPages:1}}));
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();const input=f.document.querySelector('.workspace-address input') as HTMLInputElement;
+  input.value='src';input.dispatchEvent(new f.document.defaultView!.Event('input'));await vi.waitFor(()=>expect(f.document.querySelector('.address-options-status.error')!.textContent).toContain('匹配服务不可用'));
+  const reads=f.fetcher.mock.calls.length;input.dispatchEvent(Object.assign(new f.document.defaultView!.Event('keydown'),{key:'Enter',isComposing:true}));expect(f.fetcher.mock.calls).toHaveLength(reads);input.dispatchEvent(new f.document.defaultView!.Event('compositionstart'));submitAddress(f.document);expect(f.fetcher.mock.calls).toHaveLength(reads);input.dispatchEvent(new f.document.defaultView!.Event('compositionend'));submitAddress(f.document);
+  await vi.waitFor(()=>expect(f.document.querySelector('.launch-hint')!.textContent).toContain('匹配服务不可用'));expect(f.history.state!.route.tab?.kind).toBe('new');expect(input.getAttribute('aria-busy')).toBeNull();f.document.body.replaceChildren();
+});
+
 test("new tabs open a launchpad and project paths without starting terminal requests", async () => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const calls = f.fetcher.mock.calls.length;
@@ -371,6 +516,44 @@ test("new tabs open a launchpad and project paths without starting terminal requ
   await vi.waitFor(() => expect(f.history.state!.route.tab?.kind).toBe("file"));
   expect(f.history.state!.route.tab?.path).toBe("file.ts"); expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.get("api") === "terminal")).toBe(false);
   f.document.body.replaceChildren();
+});
+
+test("file and Diff tabs share file-type icons while launch tabs use a window rather than a plus", async () => {
+  const f=client(null,'file.ts');await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  expect(f.document.querySelector('.file-tab .file-icon')!.innerHTML).toBe(f.document.querySelector('.tree-file .file-icon')!.innerHTML);
+  const files=f.files as typeof f.files & {openFile(path:string,kind:string):void};
+  for(const [file,type]of [['source.cpp','cpp'],['header.hpp','cpp-header'],['script.js','javascript'],['page.md','markdown']]){files.openFile(file!,'file');expect(f.document.querySelector('.file-tab.is-active .file-icon')!.getAttribute('data-type')).toBe(type);}
+  files.openFile('source.cpp','diff');expect(f.document.querySelector('.file-tab.is-active .file-icon')!.getAttribute('data-type')).toBe('cpp');expect(f.document.querySelector('.file-tab.is-active .tab-diff-badge')!.textContent).toBe('±');
+  (f.document.querySelector('.new-tab') as HTMLElement).click();expect(f.document.querySelector('.file-tab.is-active [role=tab] svg')!.innerHTML).not.toBe(f.document.querySelector('.new-tab svg')!.innerHTML);expect(f.document.querySelector('.file-tab.is-active [role=tab] rect')).not.toBeNull();f.document.body.replaceChildren();
+});
+
+test("web titles update only the tab label, preserve typed addresses and reuse the cached title", async () => {
+  let finish!: (response:WorkspaceResponse)=>void;
+  const f=client(null,'file.ts',undefined,async url=>url.searchParams.get('api')==='web-title'?new Promise(resolve=>{finish=resolve;}):{ok:true,json:async()=>url.searchParams.get('api')==='file'?{html:'reader'}:{entries:[],total:0,totalChanges:0,page:0,totalPages:1}});
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));const files=f.files as typeof f.files & {openFile(path:string,kind:string):void};files.openFile('https://example.com/page','web');
+  const row=f.document.querySelector('.file-tab.is-active')!,frame=f.document.querySelector('.workspace-frame') as HTMLIFrameElement,icon=row.querySelector('svg'),history=f.history.length,input=f.document.querySelector('.workspace-address input') as HTMLInputElement;
+  expect(row.querySelector('.tab-name')!.textContent).toBe('https://example.com/page');input.value='unfinished.example';input.dispatchEvent(new f.document.defaultView!.Event('input'));
+  finish({ok:true,json:async()=>({title:'  中文标题 <script>unsafe</script>  '})});await vi.waitFor(()=>expect(row.querySelector('.tab-name')!.textContent).toBe('中文标题 <script>unsafe</script>'));
+  expect(row.querySelector('script')).toBeNull();expect(row.querySelector('svg')).toBe(icon);expect(f.document.querySelector('.file-tab.is-active')).toBe(row);expect(input.value).toBe('unfinished.example');expect(f.history.length).toBe(history);expect(frame.title).toContain('中文标题');expect(row.querySelector('.close-tab')!.getAttribute('aria-label')).toContain('中文标题');
+  const calls=f.fetcher.mock.calls.length;files.openFile('file.ts','file');files.openFile('https://example.com/page','web');expect(row.querySelector('.tab-name')!.textContent).toContain('中文标题');expect(f.fetcher.mock.calls).toHaveLength(calls);expect(frame.getAttribute('sandbox')).toContain('allow-same-origin');expect(frame.getAttribute('sandbox')).not.toContain('allow-top-navigation');f.document.body.replaceChildren();
+});
+
+test("web title failures and empty titles use the URL without replacing the frame and refresh retries", async () => {
+  let reads=0;const f=client(null,'',undefined,async url=>({ok:url.searchParams.get('api')!=='web-title'||reads++>0,json:async()=>url.searchParams.get('api')==='web-title'?reads===1?{error:'offline'}:reads===2?{title:'  '}:{title:'Recovered'}:{entries:[],total:0,totalChanges:0,page:0,totalPages:1}}));
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();(f.document.querySelector('.workspace-address input') as HTMLInputElement).value='https://example.com/path';submitAddress(f.document);
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));const frame=f.document.querySelector('.workspace-frame');expect(f.document.querySelector('.file-tab.is-active .tab-name')!.textContent).toBe('https://example.com/path');
+  for(let index=0;index<2;index++){(f.document.querySelector('[aria-label=刷新视图]') as HTMLElement).click();await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));}
+  expect(f.document.querySelector('.file-tab.is-active .tab-name')!.textContent).toBe('Recovered');expect(f.document.querySelector('.workspace-frame')).toBe(frame);expect(f.document.querySelector('.content-body .navigation-message.error')).toBeNull();f.document.body.replaceChildren();
+});
+
+test("late web titles cannot overwrite another target in the same tab or resurrect closed tabs", async () => {
+  const pending=new Map<string,(response:WorkspaceResponse)=>void>();const f=client(null,'',undefined,async url=>url.searchParams.get('api')==='web-title'?new Promise(resolve=>{pending.set(url.searchParams.get('entry')!,resolve);}):{ok:true,json:async()=>({entries:[],total:0,totalChanges:0,page:0,totalPages:1})});
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();
+  for(const name of ['first','second']){(f.document.querySelector('.workspace-address input') as HTMLInputElement).value='https://example.com/'+name;submitAddress(f.document);}
+  pending.get('https://example.com/second')!({ok:true,json:async()=>({title:'Second title'})});await vi.waitFor(()=>expect(f.document.querySelector('.tab-name')!.textContent).toBe('Second title'));
+  pending.get('https://example.com/first')!({ok:true,json:async()=>({title:'First title'})});await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));expect(f.document.querySelector('.tab-name')!.textContent).toBe('Second title');
+  (f.document.querySelector('.navigation-back') as HTMLElement).click();expect(f.document.querySelector('.tab-name')!.textContent).toBe('First title');
+  (f.document.querySelector('.workspace-address input') as HTMLInputElement).value='https://example.com/closed';submitAddress(f.document);(f.document.querySelector('.close-tab') as HTMLElement).click();pending.get('https://example.com/closed')!({ok:true,json:async()=>({title:'Closed title'})});await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));expect(f.document.querySelectorAll('.file-tab')).toHaveLength(0);f.document.body.replaceChildren();
 });
 
 test("new tabs and new files insert after the active tab and launch targets replace that slot", async () => {
@@ -403,7 +586,7 @@ test("the address bar selects an already open file instead of replacing the laun
   (f.document.querySelector(".workspace-address input") as HTMLInputElement).value = "file.ts";
   submitAddress(f.document); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect([...f.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).title)).toEqual(["file:file.ts", "file:other.ts", "new:"+key]);
-  expect(f.document.querySelectorAll('.file-tab')[0]).toBe(row); expect(f.document.querySelector('.file-tab.is-active')).toBe(row); expect(launcher.dataset.key).toBe(key); expect(f.document.querySelector('.content-body')!.firstElementChild).toBe(preview); expect(f.fetcher.mock.calls).toHaveLength(calls);
+  expect(f.document.querySelectorAll('.file-tab')[0]).toBe(row); expect(f.document.querySelector('.file-tab.is-active')).toBe(row); expect(launcher.dataset.key).toBe(key); expect(f.document.querySelector('.content-body')!.firstElementChild).toBe(preview); expect(f.fetcher.mock.calls).toHaveLength(calls+1); expect(f.fetcher.mock.calls.at(-1)![0].searchParams.get('api')).toBe('address');
   f.document.body.replaceChildren();
 });
 
@@ -429,7 +612,7 @@ test.each([
   expect(f.history.state!.route.tab).toMatchObject({ kind, path: target }); expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1); f.document.body.replaceChildren();
 });
 
-test("explicit launch intent resolves ambiguous hostnames and keeps unsafe addresses out of frames", async () => {
+test("launch shortcuts retain exact file matching and keep unsafe addresses out of frames", async () => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   (f.document.querySelector(".new-tab") as HTMLElement).click();
   const input = f.document.querySelector(".workspace-address input") as HTMLInputElement, go = () => submitAddress(f.document);
@@ -450,6 +633,7 @@ test("terminal launch reuses the new tab instance and preserves neighboring orde
   (f.document.querySelector(".new-tab") as HTMLElement).click(); const instance = f.history.state!.route.tab!.path;
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ url: "http://localhost/terminal/Abcd1234" }) }));
   (f.document.querySelector('[data-launch=terminal]') as HTMLElement).click(); await vi.waitFor(() => expect(f.document.querySelector(".workspace-frame")).not.toBeNull());
+  const frame=f.document.querySelector('.workspace-frame') as HTMLIFrameElement;expect(frame.referrerPolicy).toBe('no-referrer');expect(frame.getAttribute('sandbox')).toBeNull();expect(frame.getAttribute('allow')).toBeNull();
   expect(f.history.state!.route.tab).toMatchObject({ kind: "terminal", path: instance });
   expect([...f.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).title)).toEqual(["file:file.ts", "terminal:" + instance]);
   expect(f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "terminal").map(([url]) => url.searchParams.get("instance"))).toEqual([instance]); f.document.body.replaceChildren();
@@ -459,12 +643,12 @@ test("web tabs retain their isolated iframe across file switches and URL restora
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   (f.document.querySelector(".new-tab") as HTMLElement).click(); const input = f.document.querySelector(".workspace-address input") as HTMLInputElement;
   input.value = "https://example.invalid/document"; submitAddress(f.document);
-  const frame = f.document.querySelector(".workspace-frame") as HTMLIFrameElement; expect(frame.getAttribute("sandbox")).toBe("allow-scripts allow-forms"); expect(frame.referrerPolicy).toBe("no-referrer");
+  const frame = f.document.querySelector(".workspace-frame") as HTMLIFrameElement; expect(frame.getAttribute("sandbox")!.split(" " )).toEqual(expect.arrayContaining(["allow-scripts","allow-same-origin","allow-forms","allow-popups","allow-popups-to-escape-sandbox","allow-downloads","allow-modals","allow-storage-access-by-user-activation"])); expect(frame.getAttribute("sandbox")).not.toContain("allow-top-navigation"); expect(frame.referrerPolicy).toBe("strict-origin-when-cross-origin"); expect(frame.getAttribute("allow")).toContain("fullscreen"); expect(frame.getAttribute("allow")).toContain("clipboard-write"); expect(frame.getAttribute("allow")).not.toContain("clipboard-read");
   expect(f.document.querySelector(".content-toolbar a")!.getAttribute("rel")).toBe("noopener noreferrer");
   (f.document.querySelector(".tree-file") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); expect(frame.isConnected).toBe(true); expect(frame.hidden).toBe(true);
   (f.document.querySelector('.file-tab [title="https://example.invalid/document"]') as HTMLElement).click(); expect(f.document.querySelector(".workspace-frame")).toBe(frame); expect(frame.hidden).toBe(false);
   const url = f.document.defaultView!.location.href; f.document.body.replaceChildren(); const restored = client(null, "", url);
-  await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0)); expect(restored.history.state!.route.tab?.kind).toBe("web"); expect(restored.document.querySelector("iframe")!.getAttribute("sandbox")).not.toContain("allow-same-origin"); restored.document.body.replaceChildren();
+  await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0)); expect(restored.history.state!.route.tab?.kind).toBe("web"); expect(restored.document.querySelector("iframe")!.getAttribute("sandbox")).toContain("allow-same-origin"); expect(restored.document.querySelector("iframe")!.getAttribute("sandbox")).not.toContain("allow-top-navigation"); restored.document.body.replaceChildren();
   for (const path of ["javascript:alert(1)", "https://user:secret@example.invalid/", "http://localhost/terminal/Abcd1234"]) {
     const bad = new URL("http://localhost/workspace/token?path=/project&kind=web"); bad.searchParams.set("entry", path); const blocked = client(null, "", bad.toString());
     expect(blocked.document.querySelector(".workspace-notice")!.textContent).toContain("无法还原"); expect(blocked.document.querySelector("iframe")).toBeNull(); blocked.document.body.replaceChildren();
@@ -476,10 +660,10 @@ test("address navigation keeps a stable tab and restores cached file and web vie
   const key = (f.document.querySelector('.file-tab') as HTMLElement).dataset.key, row = f.document.querySelector('.file-tab'), preview = f.document.querySelector('.content-body')!.firstElementChild;
   const content = f.document.querySelector('.content-body') as HTMLElement; content.scrollTop = 220; content.scrollLeft = 30;
   const address = () => f.document.querySelector('.workspace-address input') as HTMLInputElement;
-  const go = (value: string) => { address().value = value; address().dispatchEvent(new f.document.defaultView!.Event('input')); submitAddress(f.document); };
+  const go = async (value: string) => { address().value = value; address().dispatchEvent(new f.document.defaultView!.Event('input')); submitAddress(f.document); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); };
   expect([...f.document.querySelector('.workspace-address')!.children].slice(0, 2).map(e => e.getAttribute('aria-label'))).toEqual(['后退', '前进']);
-  go('https://example.invalid/first'); const first = f.document.querySelector('.workspace-frame') as HTMLIFrameElement;
-  go('example.invalid/second'); const frames = [...f.document.querySelectorAll<HTMLIFrameElement>('.workspace-frame')], second = frames.find(frame => !frame.hidden)!;
+  await go('https://example.invalid/first'); const first = f.document.querySelector('.workspace-frame') as HTMLIFrameElement;
+  await go('example.invalid/second'); const frames = [...f.document.querySelectorAll<HTMLIFrameElement>('.workspace-frame')], second = frames.find(frame => !frame.hidden)!;
   expect(frames).toHaveLength(2); expect(first.hidden).toBe(true); expect(second.src).toBe('https://example.invalid/second');
   expect(f.document.querySelectorAll('.file-tab')).toHaveLength(1); expect(f.document.querySelector('.file-tab')).toBe(row); expect((row as HTMLElement).dataset.key).toBe(key);
   const reads = f.fetcher.mock.calls.length;
@@ -523,7 +707,7 @@ test("submitting a cached web destination clears its old unsubmitted draft", asy
   enter(first); enter(second); const frame = [...f.document.querySelectorAll<HTMLIFrameElement>('.workspace-frame')].find(frame => !frame.hidden)!;
   const input = f.document.querySelector('.workspace-address input') as HTMLInputElement; input.value = first; input.dispatchEvent(new f.document.defaultView!.Event('input'));
   (f.document.querySelector('.navigation-back') as HTMLElement).click(); enter(second);
-  expect(f.history.state!.route.tab?.path).toBe(second); expect((f.document.querySelector('.workspace-address input') as HTMLInputElement).value).toBe(second); expect(frame.hidden).toBe(false); expect(f.document.querySelectorAll('.file-tab')).toHaveLength(1); expect(f.document.querySelectorAll('.workspace-address button')).toHaveLength(2); expect(f.document.querySelector('.workspace-address input')!.nextElementSibling).toBeNull(); f.document.body.replaceChildren();
+  expect(f.history.state!.route.tab?.path).toBe(second); expect((f.document.querySelector('.workspace-address input') as HTMLInputElement).value).toBe(second); expect(frame.hidden).toBe(false); expect(f.document.querySelectorAll('.file-tab')).toHaveLength(1); expect(f.document.querySelectorAll('.workspace-address button')).toHaveLength(2); expect(f.document.querySelector('.workspace-address input')!.nextElementSibling!.getAttribute('role')).toBe('listbox'); f.document.body.replaceChildren();
 });
 
 test("queued events from an old address field cannot select another matching tab", async () => {
@@ -1105,7 +1289,7 @@ test.each(["files", "changes"])("omits directory icons but keeps file icons and 
   const files = f.document.querySelectorAll(mode === "files" ? ".tree-file" : ".change-file"); expect(files).toHaveLength(2);
   for (const file of files) { expect(file.firstElementChild!.tagName.toLowerCase()).toBe("svg"); expect(file.children[1]!.textContent).toBeTruthy(); }
   expect(f.document.querySelector('.workspace-nav [data-pane="files"] svg')).not.toBeNull();
-  if (mode === "changes") { expect(summary.querySelector(".directory-git-status")).not.toBeNull(); expect(summary.querySelector(".count-badge")).toBeNull(); } f.document.body.replaceChildren();
+  expect(summary.querySelector(".directory-git-status.count-badge")!.textContent).toBe('2');expect(f.document.querySelector('summary[title="src/lib"] .directory-git-status')!.textContent).toBe('1'); f.document.body.replaceChildren();
 });
 
 test("preserves tab scroll positions and aborts pending reads when unmounted", async () => {

@@ -103,6 +103,26 @@ export async function readWorkspaceTree(root: string, query = "") {
   return normalized ? { entries, truncated, scanned } : { preloaded: truncated || entries.length > PRELOAD_LIMIT ? undefined : entries };
 }
 
+export async function readWorkspaceAddress(root: string, entry: string, query?: string) {
+  if (entry.length > 4096) throw new WorkspaceError("文件路径过长。");
+  entry = entry.replaceAll("\\", "/");
+  let exact: string | undefined;
+  try {
+    const file = resolveWorkspacePath(root, entry);
+    if (fs.statSync(file).isFile()) exact = path.relative(root, file).split(path.sep).join("/");
+  } catch (error) {
+    if (!(error instanceof WorkspaceError && error.status === 404)) throw error;
+  }
+  const data = query ? await readWorkspaceTree(root, query) : { entries: [], truncated: false };
+  const matches = (data.entries ?? []).filter(item => !item.directory && !item.blocked).sort((a,b) => a.path.localeCompare(b.path,undefined,{numeric:true})), entries = matches.slice(0, 20);
+  if (exact) {
+    const requested = exact, existing = entries.find(item => process.platform === "win32" ? item.path.toLowerCase() === requested.toLowerCase() : item.path === requested);
+    if (existing) exact = existing.path;
+    else entries.unshift(directoryNode(root, path.dirname(path.join(root, exact)), path.basename(exact)));
+  }
+  return { exact, entries: entries.slice(0, 20), truncated: data.truncated || matches.length > 20 };
+}
+
 async function readOnlyGit(cwd: string) {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
   for (const name of Object.keys(env)) {
@@ -221,7 +241,8 @@ export async function readWorkspaceEntries(root: string, entry: string, page: nu
   }
   const decorate = (item: ReturnType<typeof directoryNode>) => ({ ...item, ...(ignored.has(normalize(item.path)) ? { ignored: true } : {}),
     ...(item.directory ? (folders.has(normalize(item.path)) ? { changes: folders.get(normalize(item.path)) } : {}) : files.get(normalize(item.path))) });
-  return { ...data, ...(gitError ? { gitError } : {}), ...(options.query ? { ignoredPaths: [...ignored] } : {}), ...("entries" in data && data.entries ? { entries: data.entries.map(decorate) } : {}), ...("preloaded" in data && data.preloaded ? { preloaded: data.preloaded.map(decorate) } : {}) };
+  const directoryChanges = options.query ? [...paths].flatMap(entry => { const changes = folders.get(normalize(entry)); return changes ? [{path:entry,changes}] : []; }) : undefined;
+  return { ...data, ...(gitError ? { gitError } : {}), ...(options.query ? { ignoredPaths: [...ignored], directoryChanges } : {}), ...("entries" in data && data.entries ? { entries: data.entries.map(decorate) } : {}), ...("preloaded" in data && data.preloaded ? { preloaded: data.preloaded.map(decorate) } : {}) };
 }
 
 export async function readWorkspaceChanges(root: string, entry: string, page: number, options: { prefetch?: boolean; query?: string } = {}) {
@@ -256,7 +277,13 @@ export async function readWorkspaceChanges(root: string, entry: string, page: nu
   };
   if (options.query) {
     const matches = changes.filter(item => item.path.toLowerCase().includes(options.query!.trim().replaceAll("\\", "/").toLowerCase()));
-    return { ...metadata, total: matches.length, page: 0, totalPages: 1, entries: matches.slice(0, PRELOAD_LIMIT).map(item => checked({ ...item, name: path.posix.basename(item.path), directory: false })), truncated: matches.length > PRELOAD_LIMIT };
+    const entries = matches.slice(0, PRELOAD_LIMIT).map(item => checked({ ...item, name: path.posix.basename(item.path), directory: false }));
+    const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value, parents = new Set<string>(), counts = new Map<string,number>();
+    for (const item of entries) for (let folder = path.posix.dirname(item.path); folder !== "."; folder = path.posix.dirname(folder)) parents.add(normalize(folder));
+    for (const item of changes) for (let folder = path.posix.dirname(item.path); folder !== "."; folder = path.posix.dirname(folder)) {
+      const key = normalize(folder); if (parents.has(key)) counts.set(key,(counts.get(key) ?? 0)+1);
+    }
+    return { ...metadata, total: matches.length, page: 0, totalPages: 1, entries, directoryChanges:[...counts].map(([path,changes]) => ({path,changes})), truncated: matches.length > PRELOAD_LIMIT };
   }
   const flat = new Map<string, WorkspaceChangeNode>();
   if (options.prefetch) for (const item of changes) {

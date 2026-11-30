@@ -2,7 +2,8 @@
   const apiBase = document.body.dataset.workspaceUrl;
   const project = document.body.dataset.project;
   const root = document.body.dataset.root;
-  const projectPath = value => /^[a-z]:/iu.test(root) || root.startsWith(String.fromCharCode(92)) ? value?.replaceAll('\\','/').toLowerCase() : value;
+  const windowsRoot = /^[a-z]:/iu.test(root) || root.startsWith(String.fromCharCode(92));
+  const projectPath = value => windowsRoot ? value?.replaceAll('\\','/').toLowerCase() : value;
   const choice = (value, values, fallback) => {
     if (value === undefined || value === null) return fallback;
     if (!values.includes(value)) throw new Error('页面状态中的选项无效。'); return value;
@@ -20,15 +21,25 @@
     if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.origin === window.location.origin || value.length > 4096) throw new Error('仅支持不含账号密码的外部 HTTP / HTTPS 网址。');
     return url.toString();
   };
-  const addressTarget = (value, kind) => {
+  const addressTarget = value => {
     if (/^https?:/iu.test(value)) return webAddress(value);
-    if (/^file:|^[a-z]:[\\/]|^[./\\]/iu.test(value) && !value.startsWith('//')) return;
-    const authority = value.replace(/^\/\//u,'').split(/[/?#]/u)[0];
-    const host = authority.replace(/:[0-9]+$/u,'');
+    if (!value.startsWith('//') && /^file:|^[a-z]:[\\/]|^[\\/]/iu.test(value)) throw new Error('未找到对应的项目文件，请输入 HTTP / HTTPS 网址。');
+    const authority = value.replace(/^\/\//u,'').split(/[/?#]/u)[0], host = authority.replace(/:[0-9]+$/u,'');
     const local = /^localhost$|[.]localhost$|^\[[a-f0-9:]+\]$|^[0-9]+(?:[.][0-9]+){3}$/iu.test(host);
-    const file = /[.](?:md|mdx|markdown|mdown|mkdn?|txt|json|jsonc|json5|ya?ml|toml|ini|conf|config|lock|mod|sum|ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|less|html?|svg|xml|py|pyi|pyw|go|rs|java|kt|c|cc|cpp|cxx|c[+][+]|ixx|cppm|h|hh|hpp|hxx|h[+][+]|inc|inl|cs|sh|ps1|bat|vue|svelte|sql|png|jpe?g|gif|webp|pdf|csv|log)$/iu.test(host);
-    if (kind !== 'web' && !value.startsWith('//') && !local && (!/^[^\s@:.]+(?:[.][^\s@:.]+)+$/u.test(host) || file)) return;
     return webAddress((local?'http://':'https://')+value.replace(/^\/\//u,''));
+  };
+  const fileAddress = value => {
+    if (/^https?:|^\/\//iu.test(value) || /^[^\s/\\:@]+:[0-9]+(?:[/?#]|$)|^\[[a-f0-9:]+\](?::[0-9]+)?(?:[/?#]|$)/iu.test(value)) return;
+    if (/^[a-z][a-z0-9+.-]*:/iu.test(value) && !/^file:|^[a-z]:[\\/]/iu.test(value)) throw new Error('仅支持项目文件或 HTTP / HTTPS 网址。');
+    const hashIndex = value.indexOf('#'), hash = hashIndex < 0?undefined:value.slice(hashIndex);
+    let path = hashIndex < 0?value:value.slice(0,hashIndex);
+    if (/^file:/iu.test(path)) { const url = new URL(path); if (url.host && url.host !== 'localhost') throw new Error('仅支持项目内的本地文件。'); path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:)/iu,'$1'); }
+    path = path.replaceAll('\\','/'); const base = root.replaceAll('\\','/').replace(/\/$/u,'');
+    if (/^[a-z]:|^\//iu.test(path)) {
+      if (!projectPath(path).startsWith(projectPath(base)+'/')) throw new Error('文件必须位于当前项目目录内。'); path = path.slice(base.length+1);
+    }
+    relativePath(path,true); if (windowsRoot && /[<>:"|?*]/u.test(path)) return; const trailing = path.endsWith('/'); path = path.split('/').filter(part => part && part !== '.').join('/'); if (trailing && path) path += '/';
+    return {path,hash,literal:hash && !/^file:/iu.test(value) && (!windowsRoot || !/[<>:"|?*]/u.test(path+hash))?path+hash:undefined};
   };
   const tabPath = (value, kind) => {
     if (kind === 'web') return webAddress(value);
@@ -122,33 +133,43 @@
     lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V6a4 4 0 0 1 8 0v4M12 14v3"/>',
     branch: '<circle cx="6" cy="4" r="2"/><circle cx="6" cy="20" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 6v12M18 8a10 10 0 0 1-12 9"/>',
     plus: '<path d="M12 4v16M4 12h16"/>',
+    new: '<rect x="3" y="3" width="18" height="18" rx="2.5"/><path d="M3 8h18M7 5.5h.01M10 5.5h.01"/>',
     sidebar: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>',
     explorer: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>',
     web: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a17 17 0 0 1 0 18 17 17 0 0 1 0-18Z"/>',
     terminal: '<rect x="2" y="3" width="20" height="18" rx="2"/><path d="m6 8 4 4-4 4M13 16h5"/>',
     external: '<path d="M14 3h7v7M21 3 10 14M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/>',
     locate: '<circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>',
-    'file-code': '<path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18"/>',
-    'file-typescript': '<path d="M2 6h9M6.5 6v12m15-11c-1-2-8-2-8 1.5 0 4 8 1.5 8 5.5 0 3.5-7 3.5-8 1.5"/>',
-    'file-javascript': '<path d="M10 6v9a3 3 0 0 1-6 0m17-8c-1-2-8-2-8 1.5 0 4 8 1.5 8 5.5 0 3.5-7 3.5-8 1.5"/>',
-    'file-python': '<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M12 2c-4 0-5 1-5 3v3h5v1H5c-3 0-4 2-4 5s1 5 4 5h1v-3c0-3 2-4 5-4h4c2 0 3-1 3-3V5c0-2-2-3-6-3ZM9 4a1 1 0 1 1 0 2 1 1 0 0 1 0-2Z"/><path fill="currentColor" stroke="none" fill-rule="evenodd" opacity=".75" transform="rotate(180 12 12)" d="M12 2c-4 0-5 1-5 3v3h5v1H5c-3 0-4 2-4 5s1 5 4 5h1v-3c0-3 2-4 5-4h4c2 0 3-1 3-3V5c0-2-2-3-6-3ZM9 4a1 1 0 1 1 0 2 1 1 0 0 1 0-2Z"/>',
-    'file-cpp': '<path d="M11 6a6 6 0 1 0 0 12m4-10v5m-2.5-2.5h5m3-2.5v5m-2.5-2.5h5"/>',
-    'file-cpp-header': '<path d="M11 6a6 6 0 1 0 0 12m4-12v12m7-12v12m-7-6h7"/>',
-    'file-go': '<text x="12" y="16" text-anchor="middle" fill="currentColor" stroke="none" font-size="13" font-weight="700">Go</text>',
-    'file-rust': '<circle cx="12" cy="12" r="9"/><text x="12" y="17" text-anchor="middle" fill="currentColor" stroke="none" font-size="13" font-weight="700">R</text>',
-    'file-markdown': '<path d="M3 18V6l4.5 7L12 6v12m7-12v12m-3-3 3 3 3-3"/>',
-    'file-json': '<path d="M8 4H7a2 2 0 0 0-2 2v3a3 3 0 0 1-2 3 3 3 0 0 1 2 3v3a2 2 0 0 0 2 2h1m8-16h1a2 2 0 0 1 2 2v3a3 3 0 0 0 2 3 3 3 0 0 0-2 3v3a2 2 0 0 1-2 2h-1"/>',
-    'file-style': '<path d="m3 8 3 11h12l3-11M6 13h12M8 4h8"/><path d="M9 8v11m6-11v11"/>',
-    'file-html': '<path d="m8 6-6 6 6 6m8-12 6 6-6 6"/><path d="m14 3-4 18"/>',
-    'file-image': '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8" cy="8" r="2"/><path d="m3 17 5-5 4 4 4-6 5 7"/>',
-    'file-pdf': '<path d="M14 2H5v20h14V7l-5-5v5h5"/><text x="12" y="17" text-anchor="middle" fill="currentColor" stroke="none" font-size="7" font-weight="700">PDF</text>',
-    'file-archive': '<path d="M14 2H5v20h14V7l-5-5v5h5M10 3v10m-2-8h4m-4 4h4"/><rect x="8" y="14" width="4" height="4" rx="1"/>',
-    'file-shell': '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 8 4 4-4 4m7 0h5"/>',
-    'file-database': '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 4 18 4 18 0V5M3 12c0 4 18 4 18 0"/>',
-    'file-config': '<path d="M4 5h16M4 12h16M4 19h16"/><rect x="7" y="3" width="4" height="4" rx="1"/><rect x="14" y="10" width="4" height="4" rx="1"/><rect x="6" y="17" width="4" height="4" rx="1"/>',
-    'file-git': '<path d="m12 2 10 10-10 10L2 12 12 2m-4 6 8 8M8 8v8"/><circle cx="8" cy="8" r="1"/><circle cx="8" cy="16" r="1"/><circle cx="16" cy="16" r="1"/>',
-    'file-package': '<path d="m12 2 10 5v10l-10 5-10-5V7l10-5m-10 5 10 5 10-5M12 12v10M7 4l10 5v4"/>',
-    'file-docker': '<path d="M2 12h18c0 6-6 8-11 8-4 0-7-3-7-8m18 0 2-3m-2 3 2 2"/><path d="M5 8h4v4H5zm4 0h4v4H9zm4 0h4v4h-4zm-4-4h4v4H9z"/>',
+    'file-javascript': '<g stroke="none"><g transform="matrix(0.5 0 0 0.5 3 -16)"><g><path fill="currentColor" stroke="none" d="M 12.65625 59.96094 Q 12.65625 64.94141 10.1953125 67.70508 Q 7.734375 70.46875 3.6328125 70.46875 Q 1.7187501 70.46875 0.48828125 70.01953 L 0.48828125 65.64453 Q 1.6015626 66.40625 3.359375 66.40625 Q 8.0078125 66.40625 8.0078125 59.21875 L 8.0078125 41.992188 L 12.65625 41.992188 L 12.65625 59.96094 Z M 18.027344 68.88672 L 18.027344 64.10156 Q 18.671875 64.6875 19.560547 65.15625 Q 20.449219 65.625 21.445313 65.947266 Q 22.441406 66.26953 23.437498 66.44531 Q 24.433596 66.62109 25.27344 66.62109 Q 28.203125 66.62109 29.638672 65.64453 Q 31.074219 64.66797 31.074219 62.812496 Q 31.074219 61.816406 30.595705 61.083984 Q 30.117188 60.351566 29.257813 59.746094 Q 28.398438 59.140625 27.236328 58.58398 Q 26.074219 58.027348 24.746094 57.421875 Q 23.320313 56.660156 22.089844 55.878906 Q 20.859375 55.097656 19.951172 54.15039 Q 19.042969 53.203125 18.52539 52.01172 Q 18.007813 50.820313 18.007813 49.21875 Q 18.007813 47.246094 18.896484 45.791016 Q 19.785156 44.335938 21.240234 43.38867 Q 22.69531 42.441406 24.550781 41.98242 Q 26.406248 41.523438 28.339842 41.523438 Q 32.734375 41.523438 34.746094 42.51953 L 34.746094 47.109375 Q 32.36328 45.39062 28.613281 45.39062 Q 27.578125 45.39062 26.552734 45.585934 Q 25.527344 45.781246 24.716797 46.230465 Q 23.90625 46.679684 23.398438 47.382816 Q 22.890623 48.085938 22.890623 49.08203 Q 22.890623 50.01953 23.28125 50.703125 Q 23.671875 51.386723 24.423828 51.953125 Q 25.175783 52.51953 26.259766 53.05664 Q 27.34375 53.59375 28.769531 54.218754 Q 30.234375 54.98047 31.533201 55.820313 Q 32.83203 56.660156 33.81836 57.67578 Q 34.804688 58.691406 35.38086 59.931644 Q 35.95703 61.171875 35.95703 62.753906 Q 35.95703 64.88281 35.097656 66.34766 Q 34.23828 67.8125 32.783203 68.73047 Q 31.328125 69.64844 29.433596 70.05859 Q 27.539063 70.46875 25.429688 70.46875 Q 24.72656 70.46875 23.701172 70.36133 Q 22.675781 70.25391 21.601563 70.04883 Q 20.527344 69.84375 19.570313 69.55078 Q 18.613281 69.25781 18.027344 68.88672 Z" /></g></g></g>',
+    'file-typescript': '<g stroke="none"><g transform="matrix(0.46511627906976744 0 0 0.46511627906976744 2 -14.046511627906975)"><g><path fill="currentColor" stroke="none" d="M 21.425781 45.9375 L 13.378907 45.9375 L 13.378907 70 L 8.730469 70 L 8.730469 45.9375 L 0.70312494 45.9375 L 0.70312494 41.992188 L 21.425781 41.992188 L 21.425781 45.9375 Z M 24.238283 68.88672 L 24.238283 64.10156 Q 24.882813 64.6875 25.771484 65.15625 Q 26.660158 65.625 27.65625 65.947266 Q 28.652344 66.26953 29.648438 66.44531 Q 30.644531 66.62109 31.484375 66.62109 Q 34.414063 66.62109 35.84961 65.64453 Q 37.285156 64.66797 37.285156 62.812496 Q 37.285156 61.816406 36.80664 61.083984 Q 36.328125 60.351566 35.46875 59.746094 Q 34.609375 59.140625 33.447266 58.58398 Q 32.285156 58.027348 30.957031 57.421875 Q 29.531252 56.660156 28.300781 55.878906 Q 27.070313 55.097656 26.16211 54.15039 Q 25.253906 53.203125 24.736328 52.01172 Q 24.21875 50.820313 24.21875 49.21875 Q 24.21875 47.246094 25.107422 45.791016 Q 25.996094 44.335938 27.451172 43.38867 Q 28.90625 42.441406 30.761717 41.98242 Q 32.617188 41.523438 34.55078 41.523438 Q 38.945313 41.523438 40.95703 42.51953 L 40.95703 47.109375 Q 38.57422 45.39062 34.82422 45.39062 Q 33.789063 45.39062 32.76367 45.585934 Q 31.738281 45.781246 30.927734 46.230465 Q 30.117188 46.679684 29.609375 47.382816 Q 29.101563 48.085938 29.101563 49.08203 Q 29.101563 50.01953 29.492188 50.703125 Q 29.882813 51.386723 30.634766 51.953125 Q 31.386719 52.51953 32.470703 53.05664 Q 33.554688 53.59375 34.98047 54.218754 Q 36.445313 54.98047 37.74414 55.820313 Q 39.04297 56.660156 40.029297 57.67578 Q 41.015625 58.691406 41.591797 59.931644 Q 42.16797 61.171875 42.16797 62.753906 Q 42.16797 64.88281 41.308594 66.34766 Q 40.44922 67.8125 38.99414 68.73047 Q 37.539063 69.64844 35.64453 70.05859 Q 33.75 70.46875 31.640625 70.46875 Q 30.9375 70.46875 29.91211 70.36133 Q 28.88672 70.25391 27.8125 70.04883 Q 26.738281 69.84375 25.78125 69.55078 Q 24.824217 69.25781 24.238283 68.88672 Z" /></g></g></g>',
+    'file-cpp': '<g stroke="none"><g transform="matrix(0.5333333333333333 0 0 0.5333333333333333 1.8000000000000007 -17.866666666666667)"><g><path fill="currentColor" stroke="none" d="M 22.988281 68.828125 Q 19.824219 70.46875 15.1171875 70.46875 Q 9.0234375 70.46875 5.3515625 66.62109 Q 1.6796875 62.773438 1.6796875 56.523438 Q 1.6796875 49.804688 5.8105464 45.664063 Q 9.941406 41.523438 16.25 41.523438 Q 20.3125 41.523438 22.988281 42.67578 L 22.988281 47.285156 Q 20.15625 45.60547 16.738281 45.60547 Q 12.187499 45.60547 9.365234 48.515625 Q 6.5429688 51.42578 6.5429688 56.289066 Q 6.5429688 60.91797 9.1796875 63.66211 Q 11.816405 66.40625 16.113281 66.40625 Q 20.078125 66.40625 22.988281 64.53125 L 22.988281 68.828125 Z" /></g></g><path d="M16.3 10.2v4.2m-1.45-2.1h2.9M21.3 10.2v4.2m-1.45-2.1h2.9" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
+    'file-cpp-header': '<g stroke="none"><g transform="matrix(0.5172413793103449 0 0 0.5172413793103449 2.249999999999999 -16.70689655172414)"><g><path fill="currentColor" stroke="none" d="M 25.957031 70 L 21.289063 70 L 21.289063 57.851563 L 8.105469 57.851563 L 8.105469 70 L 3.4570313 70 L 3.4570313 41.992188 L 8.105469 41.992188 L 8.105469 53.769535 L 21.289063 53.769535 L 21.289063 41.992188 L 25.957031 41.992188 L 25.957031 70 Z" /></g></g><path d="M19 8h3M19 12h3" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" opacity="0.7" /></g>',
+    'file-python': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M11.85 2.25c-3.33 0-4.83 1.02-4.83 3.15v1.48h5.18v1.14H5.31C2.86 8.02 1.9 9.73 1.9 12.87c0 3.02 1.08 4.65 3.38 4.65h1.33v-2.65c0-2.49 1.71-4.02 4.23-4.02h3.31c2.28 0 3.67-1.14 3.67-3.41V5.47c0-2.15-1.81-3.22-5.97-3.22Z M10.28 4.76a.86.86 0 1 1-1.72 0 .86.86 0 0 1 1.72 0Z"/><path fill="var(--file-icon-secondary,#f2be3a)" fill-rule="evenodd" transform="rotate(180 12 12)" d="M11.85 2.25c-3.33 0-4.83 1.02-4.83 3.15v1.48h5.18v1.14H5.31C2.86 8.02 1.9 9.73 1.9 12.87c0 3.02 1.08 4.65 3.38 4.65h1.33v-2.65c0-2.49 1.71-4.02 4.23-4.02h3.31c2.28 0 3.67-1.14 3.67-3.41V5.47c0-2.15-1.81-3.22-5.97-3.22Z M10.28 4.76a.86.86 0 1 1-1.72 0 .86.86 0 0 1 1.72 0Z"/></g>',
+    'file-go': '<g stroke="none"><g transform="matrix(0.32142857142857145 0 0 0.32142857142857145 4.678571428571429 -6.000000000000001)"><g><path fill="currentColor" stroke="none" d="M 25.3125 68.08594 Q 20.9375 70.46875 15.566406 70.46875 Q 9.355469 70.46875 5.5078125 66.60156 Q 1.6601564 62.73438 1.6601564 56.367188 Q 1.6601564 49.86328 5.8691406 45.69336 Q 10.078125 41.523438 16.5625 41.523438 Q 21.230469 41.523438 24.414063 42.890625 L 24.414063 47.67578 Q 21.191406 45.527344 16.738281 45.527344 Q 12.265626 45.527344 9.404297 48.476566 Q 6.5429688 51.42578 6.5429688 56.11328 Q 6.5429688 60.937496 9.003906 63.70117 Q 11.464844 66.46484 15.683595 66.46484 Q 18.574219 66.46484 20.683594 65.35156 L 20.683594 58.691406 L 14.785156 58.691406 L 14.785156 54.785156 L 25.3125 54.785156 L 25.3125 68.08594 Z M 42.890625 70.46875 Q 36.835938 70.46875 33.19336 66.54297 Q 29.550781 62.617184 29.550781 56.328125 Q 29.550781 49.570313 33.26172 45.546875 Q 36.972656 41.523438 43.339844 41.523438 Q 49.23828 41.523438 52.841793 45.429688 Q 56.445313 49.335938 56.445313 55.644535 Q 56.445313 62.5 52.753906 66.484375 Q 49.062504 70.46875 42.890625 70.46875 Z M 43.10547 45.60547 Q 39.257813 45.60547 36.845703 48.476566 Q 34.433594 51.347656 34.433594 56.035152 Q 34.433594 60.703125 36.777344 63.554688 Q 39.121094 66.40625 42.910156 66.40625 Q 46.933598 66.40625 49.257816 63.691406 Q 51.582027 60.976563 51.582027 56.093754 Q 51.582027 51.07422 49.32617 48.339844 Q 47.07031 45.60547 43.10547 45.60547 Z" /></g></g><path d="M1.5 8h2M.5 12h2M1.5 16h2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
+    'file-rust': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M20.18 9.34L21.88 9.90L21.88 14.10L20.18 14.66L19.66 15.90L20.47 17.50L17.50 20.47L15.90 19.66L14.66 20.18L14.10 21.88L9.90 21.88L9.34 20.18L8.10 19.66L6.50 20.47L3.53 17.50L4.34 15.90L3.82 14.66L2.12 14.10L2.12 9.90L3.82 9.34L4.34 8.10L3.53 6.50L6.50 3.53L8.10 4.34L9.34 3.82L9.90 2.12L14.10 2.12L14.66 3.82L15.90 4.34L17.50 3.53L20.47 6.50L19.66 8.10Z M18.8 12a6.8 6.8 0 1 0-13.6 0a6.8 6.8 0 1 0 13.6 0Z" /><g transform="matrix(0.3793103448275862 0 0 0.3793103448275862 6.5 -9.051724137931034)"><g><path fill="currentColor" stroke="none" d="M 25.097656 70 L 19.667969 70 L 15.1953125 62.5 Q 14.589843 61.464844 14.013672 60.73242 Q 13.4375 60 12.841797 59.53125 Q 12.246094 59.062504 11.542969 58.847656 Q 10.839844 58.632813 9.9609375 58.632813 L 8.0859375 58.632813 L 8.0859375 70 L 3.4570313 70 L 3.4570313 41.992188 L 12.675781 41.992188 Q 14.6484375 41.992188 16.308594 42.460938 Q 17.96875 42.929688 19.199219 43.87695 Q 20.429688 44.82422 21.123047 46.240234 Q 21.816406 47.65625 21.816406 49.55078 Q 21.816406 51.035156 21.376953 52.27539 Q 20.9375 53.51563 20.126953 54.48242 Q 19.316406 55.449223 18.173828 56.132813 Q 17.03125 56.816406 15.605468 57.187504 L 15.605468 57.26562 Q 16.367188 57.695313 16.933594 58.21289 Q 17.5 58.73047 18.007813 59.277344 Q 18.515625 59.82422 19.013672 60.517574 Q 19.511719 61.210938 20.117188 62.128906 L 25.097656 70 Z M 8.0859375 45.76172 L 8.0859375 54.863285 L 11.953125 54.863285 Q 13.027344 54.863285 13.935547 54.53125 Q 14.84375 54.19922 15.507813 53.574223 Q 16.171875 52.94922 16.542969 52.05078 Q 16.914063 51.152344 16.914063 50.03906 Q 16.914063 48.027348 15.644531 46.89453 Q 14.375 45.76172 11.992187 45.76172 L 8.0859375 45.76172 Z" /></g></g></g>',
+    'file-markdown': '<g stroke="none"><g transform="matrix(0.41935483870967744 0 0 0.41935483870967744 0.24193548387096775 -11.2741935483871)"><g><path fill="currentColor" stroke="none" d="M 33.535156 70 L 28.925781 70 L 28.925781 51.875 Q 28.925781 49.648434 29.199219 46.425777 L 29.121094 46.425777 Q 28.691408 48.26172 28.359375 49.062504 L 20 70 L 16.796875 70 L 8.417969 49.21875 Q 8.066406 48.30078 7.6757813 46.425777 L 7.5976563 46.425777 Q 7.7539067 48.10547 7.7539067 51.914063 L 7.7539067 70 L 3.4570313 70 L 3.4570313 41.992188 L 10 41.992188 L 17.363281 60.64453 Q 18.203125 62.79297 18.457031 63.847656 L 18.554688 63.847656 Q 19.277344 61.64063 19.726563 60.566406 L 27.226563 41.992188 L 33.535156 41.992188 L 33.535156 70 Z" /></g></g><path d="M19.4 5v14m-2.8-2.8 2.8 2.8 2.8-2.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
+    'file-json': '<g stroke="none"><path d="M8.5 3H7.4C6 3 5.2 4 5.2 5.4v3.3c0 1.8-1.1 3.3-3.2 3.3 2.1 0 3.2 1.5 3.2 3.3v3.3C5.2 20 6 21 7.4 21h1.1M15.5 3h1.1c1.4 0 2.2 1 2.2 2.4v3.3c0 1.8 1.1 3.3 3.2 3.3-2.1 0-3.2 1.5-3.2 3.3v3.3c0 1.4-.8 2.4-2.2 2.4h-1.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /><circle cx="12" cy="9" r=".8" fill="currentColor" /><circle cx="12" cy="15" r=".8" fill="currentColor" /></g>',
+    'file-html': '<g stroke="none"><path d="M4 3h16l-1.5 17L12 22l-6.5-2L4 3Z" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.5 7h8.9l-.2 2H9.8l.15 2.1h6.1l-.55 6.2L12 18.4l-3.7-1.05-.25-2.65h2.1l.12 1.08 1.74.48 1.7-.5 .2-2.6H8.25L7.5 7Z" fill="currentColor"/></g>',
+    'file-style': '<g stroke="none"><g transform="matrix(0.6296296296296297 0 0 0.6296296296296297 4.759259259259259 -22.314814814814817)"><g><path fill="currentColor" stroke="none" d="M 22.851564 49.511723 L 22.246094 52.246094 L 17.8125 52.246094 L 16.679688 57.63672 L 21.523438 57.63672 L 20.839844 60.371094 L 16.113281 60.371094 L 14.511719 67.59766 L 11.40625 67.59766 L 12.96875 60.371094 L 8.2421875 60.371094 L 6.71875 67.59766 L 3.6132813 67.59766 L 5.1367188 60.371094 L 0.6640625 60.371094 L 1.2109375 57.63672 L 5.7421875 57.63672 L 6.8164063 52.246094 L 2.0507813 52.246094 L 2.6171875 49.511723 L 7.382813 49.511723 L 8.9453125 41.992188 L 12.089843 41.992188 L 10.546875 49.511723 L 15.2734375 49.511723 L 16.875 41.992188 L 19.960938 41.992188 L 18.398438 49.511723 L 22.851564 49.511723 Z M 14.7265625 52.246094 L 9.9609375 52.246094 L 8.7890625 57.63672 L 13.574218 57.63672 L 14.7265625 52.246094 Z" /></g></g></g>',
+    'file-config': '<g stroke="none"><path d="M3 6h3.4m3.2 0H21M3 12h11.4m3.2 0H21M3 18h5.4m3.2 0H21" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /><path d="M6.4 4h3.2v4h-3.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" /><path d="M14.4 10h3.2v4h-3.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" /><path d="M8.4 16h3.2v4h-3.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" /></g>',
+    'file-shell': '<g stroke="none"><path d="M12.2 6.6c-1.2-1.1-2.8-1.4-4.1-1-1.7.5-2.4 2-1.5 3.2.8 1 2.3 1.4 3.7 1.9 1.8.6 3 1.3 2.8 3-.3 1.9-2.6 2.7-4.5 2.1-1-.3-1.8-.7-2.4-1.4M9.8 3.5v15.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.8 18h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>',
+    'file-image': '<g stroke="none"><rect x="2.7" y="4.5" width="18.6" height="15.5" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.5" /><circle cx="8" cy="9.5" r="1.4" fill="currentColor" /><path d="m4 18 5-5 4 4 3-5 4 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
+    'file-pdf': '<g stroke="none"><path d="M7.5 17.5c2-3.7 3.8-8.7 4-12 .1-3.3-2.2-3.6-2.4-1.2-.4 5.2 4.5 10 8.8 11.1 4.1 1 5-.8 2.5-1.4-4.2-1.1-11.7.7-15.9 3.3-3.8 2.4-3.8 4.3-1.7 3.9 1.3-.3 2.8-2 4.7-5.7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
+    'file-archive': '<g stroke="none"><path d="M9 3.5h6V8H9ZM12 8v13M9 11h3m0 3h3M9 17h3m0 3h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
+    'file-database': '<g stroke="none"><ellipse cx="12" cy="5" rx="8" ry="3" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M4 5v13c0 4 16 4 16 0V5M4 11c0 4 16 4 16 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
+    'file-git': '<g stroke="none"><path d="M7 6v12m0-10 8.4 6.4" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="1" /><circle cx="7" cy="4" r="2" fill="none" stroke="currentColor" stroke-width="1.5" /><circle cx="7" cy="20" r="2" fill="none" stroke="currentColor" stroke-width="1.5" /><circle cx="17" cy="16" r="2" fill="none" stroke="currentColor" stroke-width="1.5" /></g>',
+    'file-package': '<g stroke="none"><path d="m12 2.5 8.5 4.7v9.6L12 21.5l-8.5-4.7V7.2L12 2.5m-8.5 4.7 8.5 4.7 8.5-4.7M12 11.9v9.6m-4.2-16.7 8.5 4.7v4.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
+    'file-docker': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M2 12.5h15.7c1-2.1 3-2.9 4.7-2.1-.2 2.2-1.8 3.9-3.6 4.2-1.4 4.8-6 6.3-10.4 5.8-3.3-.4-5.9-2.6-6.4-7.9Zm14.5 1.2a.7.7 0 1 0 0 1.4.7.7 0 0 0 0-1.4Z" /><rect x="5.2" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="8.3" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="11.4" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="14.5" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="8.3" y="5.5" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="11.4" y="5.5" width="2.4" height="2.4" rx=".25" fill="currentColor" /></g>',
+    'file-code': '<g stroke="none"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
+    'file-file': '<g stroke="none"><path d="M14.5 2.5H6A1.5 1.5 0 0 0 4.5 4v16A1.5 1.5 0 0 0 6 21.5h12A1.5 1.5 0 0 0 19.5 20V7.5l-5-5v5h5M8 12h8M8 16h6" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
+    'file-cmake': '<g stroke="none"><path d="M11.65 2.7 2.3 21.1 10.05 17.15Z" fill="currentColor"/><path d="m12.75 2.7 9 18.4-7.4-5.35Z" fill="var(--file-icon-secondary,#e36357)"/><path d="m11.5 11.6-3.2 7.1 11.75 2.5-6.35-5.6Z" fill="var(--file-icon-tertiary,#53b783)"/></g>',
+    'file-make': '<g stroke="none"><g transform="rotate(-38 12 12)"><path d="M4.7 4.3h9.8l4.8 2.2-2.1 2.5-3.7-.7H9.6L7.5 9H4.7V4.3Z" fill="currentColor"/><rect x="9.5" y="8" width="3.5" height="13" rx=".8" fill="currentColor"/><path d="M10.5 16.8h1.5" fill="none" stroke="var(--file-icon-secondary,#f7d999)" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></g></g>',
+    'file-gn': '<g stroke="none"><g transform="translate(0 -1.5)"><path d="M11.1 8.4v9.2c0 2.9-1.6 4.1-4.3 4.1-1.5 0-2.6-.4-3.4-1.1M11.1 11.7a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0M15 7.9v10.2M15 11.1c0-2 1.3-3.4 3.4-3.4 2.2 0 3.4 1.5 3.4 3.5v6.9" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/></g></g>',
+    'file-ninja': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M12 2.5l2.1 6.25 7.4 3.25-6.25 2.1L12 21.5l-2.1-6.25L2.5 12l6.25-2.1L12 2.5Z M13.7 12a1.7 1.7 0 1 1-3.4 0 1.7 1.7 0 0 1 3.4 0Z"/></g>',
+    'file-bazel': '<g stroke="none"><path d="m12 2.8 9.2 4.85L12 12.5 2.8 7.65Z" fill="currentColor"/><path d="m12 2.8 9.2 4.85L12 12.5Z" fill="var(--file-icon-secondary,#31a776)"/><path d="m2.8 11.3 9.2 4.85 9.2-4.85v4.2L12 20.35 2.8 15.5Z" fill="var(--file-icon-secondary,#31a776)"/><path d="m2.8 11.3 9.2 4.85v4.2L2.8 15.5Z" fill="currentColor"/></g>',
+    'file-license': '<g stroke="none"><path d="M12 4v16M7 21h10M4.5 7.2h15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="3.6" r="1.5" fill="currentColor"/><path d="m5 7.2-3 6.7m3-6.7 3 6.7m11-6.7-3 6.7m3-6.7 3 6.7" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.7 13.7h6.6a3.3 3.3 0 0 1-6.6 0Zm14 0h6.6a3.3 3.3 0 0 1-6.6 0Z" fill="currentColor"/></g>',
+    'file-agents': '<g stroke="none"><path d="M12 3.4v3.1M3.7 11.2H2v4.5h1.7m16.6-4.5H22v4.5h-1.7" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="2.9" r="1.25" fill="currentColor"/><rect x="4.2" y="6.6" width="15.6" height="13.2" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.65"/><rect x="7.5" y="10.4" width="2.3" height="3.2" rx="1.05" fill="currentColor"/><rect x="14.2" y="10.4" width="2.3" height="3.2" rx="1.05" fill="currentColor"/><path d="M9.2 16.7h5.6" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></g>',
+    'file-readme': '<g stroke="none"><path d="M12 6.3C9.7 4.6 6.6 4.3 3.1 5v14.4c3.5-.7 6.6-.4 8.9 1.3 2.3-1.7 5.4-2 8.9-1.3V5c-3.5-.7-6.6-.4-8.9 1.3Zm0 0v14.4M6.1 9.1l3 .5m5.8 0 3-.5M6.1 12.6l3 .5m5.8 0 3-.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></g>',
   };
   const icon = name => {
     const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
@@ -163,9 +184,11 @@
   };
   const fileIcon = path => {
     const name = path.replaceAll('\\','/').split('/').pop().toLowerCase(), extension = name.split('.').pop();
-    const names = {dockerfile:'docker','docker-compose.yml':'docker','compose.yaml':'docker','.gitignore':'git','.gitattributes':'git','.gitmodules':'git','package.json':'package','package-lock.json':'package','npm-shrinkwrap.json':'package','yarn.lock':'package','pnpm-lock.yaml':'package','cargo.toml':'package','go.mod':'package',makefile:'shell'};
-    const extensions = {ts:'typescript',tsx:'typescript',mts:'typescript',cts:'typescript',js:'javascript',jsx:'javascript',mjs:'javascript',cjs:'javascript',py:'python',pyi:'python',pyw:'python',go:'go',rs:'rust',md:'markdown',markdown:'markdown',mdx:'markdown',mdown:'markdown',mkd:'markdown',mkdn:'markdown',json:'json',jsonc:'json',json5:'json',css:'style',scss:'style',sass:'style',less:'style',html:'html',htm:'html',vue:'html',svelte:'html',svg:'image',png:'image',jpg:'image',jpeg:'image',gif:'image',webp:'image',ico:'image',bmp:'image',pdf:'pdf',zip:'archive',tar:'archive',gz:'archive','7z':'archive',rar:'archive',sh:'shell',bash:'shell',zsh:'shell',ps1:'shell',bat:'shell',cmd:'shell',sql:'database',csv:'database',db:'database',sqlite:'database',yaml:'config',yml:'config',toml:'config',ini:'config',conf:'config',env:'config',xml:'config',c:'cpp',cc:'cpp',cpp:'cpp',cxx:'cpp','c++':'cpp',ixx:'cpp',cppm:'cpp',h:'cpp-header',hh:'cpp-header',hpp:'cpp-header',hxx:'cpp-header','h++':'cpp-header',inl:'cpp-header',inc:'cpp-header',cs:'code',java:'code',kt:'code',swift:'code',rb:'code',php:'code'};
-    const type = Object.hasOwn(names,name)?names[name]:Object.hasOwn(extensions,extension)?extensions[extension]:'file', svg = icon(type === 'file'?'file':'file-'+type);
+    const names = {dockerfile:'docker','docker-compose.yml':'docker','compose.yaml':'docker','.gitignore':'git','.gitattributes':'git','.gitmodules':'git','package.json':'package','package-lock.json':'package','npm-shrinkwrap.json':'package','yarn.lock':'package','pnpm-lock.yaml':'package','cargo.toml':'package','go.mod':'package','cmakelists.txt':'cmake',makefile:'make',gnumakefile:'make','makefile.am':'make','makefile.in':'make','.gn':'gn',build:'bazel','build.bazel':'bazel',workspace:'bazel','workspace.bazel':'bazel','module.bazel':'bazel','agents.md':'agents'};
+    const extensions = {ts:'typescript',tsx:'typescript',mts:'typescript',cts:'typescript',js:'javascript',jsx:'javascript',mjs:'javascript',cjs:'javascript',py:'python',pyi:'python',pyw:'python',go:'go',rs:'rust',md:'markdown',markdown:'markdown',mdx:'markdown',mdown:'markdown',mkd:'markdown',mkdn:'markdown',json:'json',jsonc:'json',json5:'json',css:'style',scss:'style',sass:'style',less:'style',html:'html',htm:'html',vue:'html',svelte:'html',svg:'image',png:'image',jpg:'image',jpeg:'image',gif:'image',webp:'image',ico:'image',bmp:'image',pdf:'pdf',zip:'archive',tar:'archive',gz:'archive','7z':'archive',rar:'archive',sh:'shell',bash:'shell',zsh:'shell',ps1:'shell',bat:'shell',cmd:'shell',sql:'database',csv:'database',db:'database',sqlite:'database',yaml:'config',yml:'config',toml:'config',ini:'config',conf:'config',env:'config',xml:'config',cmake:'cmake',mk:'make',mak:'make',gn:'gn',gni:'gn',ninja:'ninja',bazel:'bazel',bzl:'bazel',c:'cpp',cc:'cpp',cpp:'cpp',cxx:'cpp','c++':'cpp',ixx:'cpp',cppm:'cpp',h:'cpp-header',hh:'cpp-header',hpp:'cpp-header',hxx:'cpp-header','h++':'cpp-header',inl:'cpp-header',inc:'cpp-header',cs:'code',java:'code',kt:'code',swift:'code',rb:'code',php:'code'};
+    const special = /^readme(?:[.-]|$)/.test(name)?'readme':/^(?:licen[cs]e|copying)(?:[.-]|$)/.test(name)?'license':undefined;
+    const type = Object.hasOwn(names,name)?names[name]:special ?? (Object.hasOwn(extensions,extension)?extensions[extension]:'file'), svg = icon('file-'+type);
+    svg.setAttribute('stroke','none'); svg.setAttribute('stroke-linecap','butt'); svg.setAttribute('stroke-linejoin','miter');
     svg.classList.add('file-icon'); svg.dataset.type = type; return svg;
   };
   const gitStatus = item => {
@@ -178,7 +201,7 @@
   const directoryGitStatus = (summary,item) => {
     if (item.ignored) { summary.classList.add('is-git-ignored'); summary.setAttribute('aria-label',item.name+'，Git 已忽略'); }
     if (!item.changes) return;
-    const dot = element('span',undefined,'directory-git-status'); dot.title = '目录内有 Git 变更'; dot.setAttribute('aria-hidden','true'); summary.append(dot); summary.setAttribute('aria-label',item.name+'，目录内有 Git 变更');
+    const count = element('span',String(item.changes),'directory-git-status count-badge'), label = '目录内 '+item.changes+' 个文件有 Git 变更'; count.title = label; count.setAttribute('aria-hidden','true'); summary.append(count); summary.setAttribute('aria-label',item.name+(item.ignored?'，Git 已忽略':'')+'，'+label);
   };
   class WorkspaceScrollbars {
     constructor(host) {
@@ -333,7 +356,7 @@
       this.renderTabs(); this.loadNavigation(); this.updateChangesCount();
     }
     disconnectedCallback() {
-      window.removeEventListener('resize',this.diffResize);
+      this.disposeAddressPicker(); window.removeEventListener('resize',this.diffResize);
       this.tabResize.disconnect();
       for (const controller of this.controllers) controller.abort();
       this.controllers.clear();
@@ -547,11 +570,11 @@
         if (!this.isConnected || sequence !== this.searchSequence || query !== view.query) return;
         view.filterQuery = query;
         const flat = new Map(), ignored = new Set((data.ignoredPaths || view.preloaded?.filter(item => item.directory && item.ignored).map(item => item.path) || []).map(projectPath));
+        const directoryChanges = new Map((data.directoryChanges || view.preloaded?.filter(item => item.directory) || []).map(item => [projectPath(item.path),item.changes]));
         for (const item of data.entries) {
           flat.set(item.path,item);
           for (let path = item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):''; path; path = path.includes('/')?path.slice(0,path.lastIndexOf('/')):'') {
-            if (!flat.has(path)) flat.set(path,{path,name:path.split('/').pop(),directory:true,ignored:ignored.has(projectPath(path))});
-            if (item.changes || (item.index || ' ') !== ' ' || (item.worktree || ' ') !== ' ') flat.get(path).changes ||= 1;
+            if (!flat.has(path)) flat.set(path,{path,name:path.split('/').pop(),directory:true,ignored:ignored.has(projectPath(path)),changes:directoryChanges.get(projectPath(path))});
           }
         }
         node.replaceChildren(); const folders = new Map([['',node]]);
@@ -699,7 +722,7 @@
       this.tabs.set(tab.key,tab); this.activateTab(tab.key); this.dataset.view = 'content';
       this.renderTabs(); this.restoreScroll(); this.loadTab(tab);
     }
-    closeViews(key) { for (const tab of this.views.get(key)?.values() || []) { tab.frame?.remove(); tab.frame = tab.preview = undefined; } this.views.delete(key); }
+    closeViews(key) { for (const tab of this.views.get(key)?.values() || []) { tab.titleController?.abort(); tab.frame?.remove(); tab.frame = tab.preview = undefined; } this.views.delete(key); }
     openFile(path, kind, original, hash, replaceKey) {
       this.navigate(() => {
         this.saveScroll(); this.dataset.view = 'content';
@@ -725,37 +748,113 @@
       });
     }
     openNew() { this.openFile(instanceId(),'new'); }
-    openAddress(value, source, tabKey, kind) {
-      const current = this.tabs.get(tabKey); if (!current || tabKey !== this.activeKey) return;
+    navigateAddress(path, kind, tabKey, hash) {
+      this.navigate(() => {
+        const current = this.tabs.get(tabKey);
+        if (kind === 'file') {
+          const existing = [...this.tabs.values()].find(tab => tab.kind === 'file' && projectPath(tab.path) === projectPath(path));
+          if (existing) { current.draft = existing.draft = undefined; this.openFile(path,kind,undefined,hash); return; }
+        }
+        this.saveScroll(); const tab = this.tabView(tabKey,path,kind); current.draft = tab.draft = undefined;
+        if (kind === 'file') tab.hash = tab.requestedHash = hash;
+        this.showTab(tab);
+      });
+    }
+    async openAddress(value, source, tabKey, selectedPath) {
+      const current = this.tabs.get(tabKey), picker = this.addressPicker; if (!current || tabKey !== this.activeKey || !picker) return;
+      picker.lookupController?.abort(); const submission = picker.submission = (picker.submission || 0)+1;
+      const pane = this.closest('agentbot-workspace').dataset.pane, view = this.dataset.view;
+      const active = () => this.addressPicker === picker && picker.submission === submission && picker.input.isConnected && picker.input.value === value && this.activeKey === tabKey && this.tabs.get(tabKey) === current && this.dataset.view === view && this.closest('agentbot-workspace').dataset.pane === pane;
+      this.hideAddressSuggestions(picker);
       try {
         const input = value.trim(); if (!input) throw new Error('请输入项目文件路径或 HTTP / HTTPS 网址。');
-        if (input.startsWith('#') && current && ['file','diff'].includes(current.kind)) { this.navigate(() => { current.draft = undefined; current.hash = current.requestedHash = input; this.restoreHash(current); }); return; }
-        const open = (path,kind,hash) => {
-          this.navigate(() => {
-            if (kind === 'file') {
-              const existing = [...this.tabs.values()].find(tab => tab.kind === 'file' && projectPath(tab.path) === projectPath(path));
-              if (existing) { current.draft = existing.draft = undefined; this.openFile(path,kind,undefined,hash); return; }
-            }
-            this.saveScroll(); const tab = this.tabView(tabKey,path,kind); current.draft = tab.draft = undefined;
-            if (kind === 'file') tab.hash = tab.requestedHash = hash;
-            this.showTab(tab);
-          });
-        };
-        const target = /^https?:/iu.test(input)?webAddress(input):input.startsWith('#') && current.kind === 'web'?webAddress(new URL(input,current.path).toString()):kind === 'file'?undefined:addressTarget(input,kind);
-        if (target) { open(target,'web'); return; }
-        if (/^[a-z][a-z0-9+.-]*:/iu.test(input) && !/^file:|^[a-z]:[\\/]/iu.test(input)) throw new Error('仅支持项目文件或 HTTP / HTTPS 网址。');
-        const hashIndex = input.indexOf('#'), hash = hashIndex < 0?undefined:input.slice(hashIndex);
-        let path = hashIndex < 0?input:input.slice(0,hashIndex);
-        if (/^file:/iu.test(path)) { const url = new URL(path); if (url.host && url.host !== 'localhost') throw new Error('仅支持项目内的本地文件。'); path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:)/iu,'$1'); }
-        path = path.replaceAll('\\','/'); const base = root.replaceAll('\\','/').replace(/\/$/u,''), insensitive = /^[a-z]:/iu.test(base);
-        if (/^[a-z]:|^\//iu.test(path)) {
-          const match = insensitive ? path.toLowerCase().startsWith(base.toLowerCase()+'/') : path.startsWith(base+'/');
-          if (!match) throw new Error('文件必须位于当前项目目录内。'); path = path.slice(base.length+1);
+
+        if (input.startsWith('#')) {
+          if (['file','diff'].includes(current.kind)) { this.navigate(() => { current.draft = undefined; current.hash = current.requestedHash = input; this.restoreHash(current); }); return; }
+          if (current.kind === 'web') { this.navigateAddress(webAddress(new URL(input,current.path).toString()),'web',tabKey); return; }
         }
-        path = path.replace(/^\.\//u,''); open(relativePath(path),'file',hash);
-      } catch (error) { source.textContent = error.message; source.hidden = false; source.classList.add('workspace-address-error'); }
+        const target = fileAddress(input);
+        if (selectedPath !== undefined) { this.navigateAddress(selectedPath,'file',tabKey,projectPath(target?.path) === projectPath(selectedPath)?target?.hash:undefined); return; }
+        if (target) {
+          picker.lookupController = new AbortController(); picker.input.setAttribute('aria-busy','true');
+          let entry = target.path; if (target.literal) try { entry = relativePath(target.literal); } catch {}
+          let data = await this.request('address',{entry},picker.lookupController), hash = entry === target.path?target.hash:undefined;
+          if (!active()) return;
+          if (data.exact === undefined && entry !== target.path) {
+            data = await this.request('address',{entry:target.path},picker.lookupController); hash = target.hash;
+            if (!active()) return;
+          }
+          if (data.exact !== undefined) { this.navigateAddress(data.exact,'file',tabKey,hash); return; }
+        }
+        if (active()) this.navigateAddress(addressTarget(input),'web',tabKey);
+      } catch (error) { if (active()) { source.textContent = error.message; source.hidden = false; source.classList.add('workspace-address-error'); } }
+      finally { if (this.addressPicker === picker && picker.submission === submission) picker.input.removeAttribute('aria-busy'); }
     }
-    tabTitle(tab) { return tab.kind === 'new'?'新标签':tab.kind === 'terminal'?'Terminal':tab.kind === 'web'?new URL(tab.path).host:tab.path.split('/').pop(); }
+    hideAddressSuggestions(picker = this.addressPicker) {
+      if (!picker) return;
+      picker.sequence++; clearTimeout(picker.timer); picker.controller?.abort(); picker.items = []; picker.index = -1;
+      picker.list.hidden = true; picker.input.setAttribute('aria-expanded','false'); picker.input.removeAttribute('aria-activedescendant'); picker.input.removeAttribute('aria-busy');
+    }
+    disposeAddressPicker() {
+      const picker = this.addressPicker; if (!picker) return;
+      this.hideAddressSuggestions(picker); picker.lookupController?.abort(); document.removeEventListener('pointerdown',picker.outside,true); this.addressPicker = undefined;
+    }
+    selectAddressOption(picker, index) {
+      picker.index = index;
+      const options = [...picker.list.querySelectorAll('[role=option]')];
+      for (const [position,option] of options.entries()) option.setAttribute('aria-selected',String(position === index));
+      if (options[index]) { picker.input.setAttribute('aria-activedescendant',options[index].id); options[index].scrollIntoView({block:'nearest'}); }
+      else picker.input.removeAttribute('aria-activedescendant');
+    }
+    async suggestAddress(picker, direction) {
+      this.hideAddressSuggestions(picker); const value = picker.input.value, input = value.trim();
+      let target; try { target = input && !input.startsWith('#') ? fileAddress(input) : undefined; } catch { return; }
+      const query = (target?.literal || target?.path)?.replaceAll('\\','/'); if (!query) return; try { relativePath(query); } catch { return; }
+      const sequence = picker.sequence, active = () => this.addressPicker === picker && sequence === picker.sequence && picker.input.isConnected && picker.input.value === value;
+      picker.value = value;
+      const show = (items, message, error = false) => {
+        if (!active()) return;
+        picker.items = items; picker.list.replaceChildren(); picker.list.hidden = false; picker.input.setAttribute('aria-expanded','true'); picker.input.removeAttribute('aria-busy');
+        for (const [index,item] of items.entries()) {
+          const option = element('button',undefined,'address-option'); option.type = 'button'; option.tabIndex = -1; option.id = picker.list.id+'-'+index;
+          option.setAttribute('role','option'); option.setAttribute('aria-selected','false'); option.title = item.path; option.append(fileIcon(item.path),element('span',item.path));
+          option.onpointerdown = event => { if (event.button === 0) event.preventDefault(); };
+          option.onclick = () => { if (active() && option.isConnected && !picker.list.hidden) this.openAddress(value,picker.hint,picker.key,item.path); };
+          picker.list.append(option);
+        }
+        if (message) { const status = element('div',message,'address-options-status'+(error?' error':'')); status.setAttribute('role','status'); picker.list.append(status); }
+        if (direction && items.length) this.selectAddressOption(picker,direction > 0?0:items.length-1);
+      };
+      if (query.length > 160) { show([],'路径较长，请输入完整路径后按回车。'); return; }
+      const preloaded = this.navigationViews.get('files')?.preloaded;
+      if (preloaded) {
+        const matches = preloaded.filter(item => !item.directory && !item.blocked && item.path.toLowerCase().includes(query.toLowerCase())).sort((a,b) => a.path.localeCompare(b.path,undefined,{numeric:true}));
+        show(matches.slice(0,20),matches.length > 20?'还有更多匹配，请继续输入路径。':matches.length?'':'没有匹配的文件；按回车打开输入地址。'); return;
+      }
+      show([],'正在匹配项目文件…'); picker.input.setAttribute('aria-busy','true');
+      picker.timer = setTimeout(async () => {
+        if (!active()) return;
+        picker.controller = new AbortController();
+        try {
+          const data = await this.request('address',{entry:query,query},picker.controller);
+          if (!active()) return;
+          show(data.entries,data.truncated?'匹配结果未完整显示，请继续输入路径。':data.entries.length?'':'没有匹配的文件；按回车打开输入地址。');
+        } catch (error) { if (active()) show([],'读取匹配文件失败：'+error.message,true); }
+      },180);
+    }
+    tabTitle(tab) { return tab.kind === 'new'?'新标签':tab.kind === 'terminal'?'Terminal':tab.kind === 'web'?tab.pageTitle || tab.path:tab.path.split('/').pop(); }
+    async loadWebTitle(tab, refresh = false) {
+      if (tab.titleRead && !refresh) return;
+      tab.titleRead = true; tab.titleController?.abort(); const controller = tab.titleController = new AbortController();
+      const current = () => this.isConnected && !controller.signal.aborted && tab.titleController === controller && this.views.get(tab.key)?.get('web:'+tab.path) === tab;
+      try {
+        const data = await this.request('web-title',{entry:tab.path},controller);
+        if (!current()) return;
+        tab.pageTitle = typeof data.title === 'string' ? data.title.replace(/\s+/gu,' ').trim().slice(0,200) || undefined : undefined;
+      } catch { if (!current()) return; tab.pageTitle = undefined; }
+      if (tab.frame) tab.frame.title = this.tabTitle(tab);
+      if (this.tabs.get(tab.key) === tab) this.renderTabs();
+    }
     syncFrames() {
       const current = this.tabs.get(this.activeKey), framed = Boolean(current?.frame);
       this.dataset.fileTab = String(Boolean(current && ['file','diff'].includes(current.kind)));
@@ -768,16 +867,36 @@
       }
     }
     renderAddress(tab, hint) {
-      const address = element('div',undefined,'workspace-address'), input = element('input');
-      input.placeholder = '文件路径或 https://…'; input.setAttribute('aria-label','文件路径或网页地址'); input.maxLength = 4096; this.addressInput = input; this.updateAddress();
-      const active = () => input.isConnected && this.addressInput === input && this.activeKey === tab.key;
-      input.oninput = () => { if (active()) this.tabs.get(tab.key).draft = input.value; };
-      input.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing && active()) { event.preventDefault(); this.openAddress(input.value,hint,tab.key,this.tabs.get(tab.key).addressKind); } }; address.append(this.navigationBack,this.navigationForward,input); this.toolbar.append(address); return input;
+      this.disposeAddressPicker();
+      const address = element('div',undefined,'workspace-address'), field = element('div',undefined,'workspace-address-field'), input = element('input'), list = element('div',undefined,'address-options');
+      list.id = 'workspace-address-options-'+instanceId(); list.setAttribute('role','listbox'); list.setAttribute('aria-label','匹配的项目文件'); list.hidden = true;
+      input.placeholder = '文件路径或 https://…'; input.setAttribute('aria-label','文件路径或网页地址'); input.maxLength = 4096; input.autocomplete = 'off'; input.spellcheck = false;
+      input.setAttribute('role','combobox'); input.setAttribute('aria-autocomplete','list'); input.setAttribute('aria-controls',list.id); input.setAttribute('aria-expanded','false');
+      this.addressInput = input; this.updateAddress();
+      const picker = this.addressPicker = {input,list,field,hint,key:tab.key,sequence:0,items:[],index:-1};
+      const active = () => input.isConnected && this.addressPicker === picker && this.activeKey === tab.key;
+      picker.outside = event => { if (!field.contains(event.target)) this.hideAddressSuggestions(picker); }; document.addEventListener('pointerdown',picker.outside,true);
+      const changed = event => { if (!active()) return; picker.lookupController?.abort(); picker.submission = (picker.submission || 0)+1; this.tabs.get(tab.key).draft = input.value; this.hideAddressSuggestions(picker); if (!picker.composing && !event?.isComposing) this.suggestAddress(picker); };
+      input.oninput = changed; input.addEventListener('compositionstart',() => { picker.composing = true; changed(); }); input.addEventListener('compositionend',event => { picker.composing = false; changed(event); }); input.onfocus = () => { if (active() && !picker.composing) this.suggestAddress(picker); };
+      input.onblur = event => { if (!field.contains(event.relatedTarget)) this.hideAddressSuggestions(picker); };
+      input.onkeydown = event => {
+        if (!active() || picker.composing || event.isComposing) return;
+        if (event.key === 'Escape') { event.preventDefault(); picker.lookupController?.abort(); picker.submission = (picker.submission || 0)+1; this.hideAddressSuggestions(picker); }
+        else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault(); const direction = event.key === 'ArrowDown'?1:-1;
+          if (list.hidden || !picker.items.length) this.suggestAddress(picker,direction);
+          else this.selectAddressOption(picker,picker.index < 0 ? direction > 0?0:picker.items.length-1 : (picker.index+direction+picker.items.length)%picker.items.length);
+        } else if (event.key === 'Enter') {
+          event.preventDefault(); const item = !list.hidden && picker.value === input.value ? picker.items[picker.index] : undefined;
+          this.openAddress(input.value,hint,tab.key,item?.path);
+        }
+      };
+      field.append(input,list); address.append(this.navigationBack,this.navigationForward,field); this.toolbar.append(address); return input;
     }
     updateAddress() { const tab = this.tabs.get(this.activeKey); if (this.addressInput && tab) this.addressInput.value = tab.draft ?? (['file','diff'].includes(tab.kind)?tab.path+(tab.hash || ''):tab.kind==='web'?tab.path:''); }
     async loadSpecialTab(tab, forceRefresh, generation, controller) {
       this.toolbar.hidden = false; this.toolbar.replaceChildren();
-      const hint = element('p',tab.kind === 'web'?'网站可能禁止内嵌，可使用新窗口打开。':'输入项目内文件路径或 HTTP / HTTPS 网址。','launch-hint'), input = this.renderAddress(tab,hint);
+      const hint = element('p',tab.kind === 'web'?'网页仍可能受网站嵌入策略、第三方 Cookie 或混合内容限制，可在新窗口打开。':'输入项目内文件路径或 HTTP / HTTPS 网址。','launch-hint'), input = this.renderAddress(tab,hint);
       const actions = element('div',undefined,'workspace-view-actions'); this.toolbar.append(actions);
       const list = iconControl('button','tree','返回文件列表','mobile-list'); list.onclick = () => this.showList(); actions.append(list);
       if (tab.kind === 'new') {
@@ -789,7 +908,7 @@
           }
           launch.append(element('h2','新标签'),actions); tab.launch = launch;
         }
-        for (const button of tab.launch.querySelectorAll('[data-launch]')) button.onclick = () => { if (button.dataset.launch === 'terminal') this.openFile(tab.path,'terminal',undefined,undefined,tab.key); else { tab.addressKind = button.dataset.launch; input.placeholder = tab.addressKind === 'file'?'项目内文件路径':'网址（自动补齐协议）'; input.focus(); } };
+        for (const button of tab.launch.querySelectorAll('[data-launch]')) button.onclick = () => { if (button.dataset.launch === 'terminal') this.openFile(tab.path,'terminal',undefined,undefined,tab.key); else { input.placeholder = button.dataset.launch === 'file'?'项目内完整文件路径':'网址（自动补齐协议）'; input.focus(); this.suggestAddress(this.addressPicker); } };
         tab.launch.querySelector('.launch-hint')?.remove(); tab.launch.append(hint); this.content.replaceChildren(tab.launch); this.renderedKey = tab.key; this.syncFrames(); return;
       }
       const refresh = iconControl('button','refresh','刷新视图'); refresh.onclick = () => this.loadTab(tab,true); actions.append(refresh);
@@ -800,12 +919,16 @@
           if (!this.isConnected || generation !== this.generation || !this.tabs.has(tab.key)) return;
           const terminalBase = new URL(apiBase).pathname.split('/workspace/')[0]+'/terminal/';
           if (tab.kind === 'terminal' && (url.origin !== window.location.origin || url.username || url.password || !url.pathname.startsWith(terminalBase) || !/^[A-Za-z0-9_-]{8}$/u.test(url.pathname.slice(terminalBase.length)) || url.search || url.hash)) throw new Error('终端服务返回了无效地址。');
-          const frame = element('iframe',undefined,'workspace-frame'); frame.title = this.tabTitle(tab); frame.referrerPolicy = 'no-referrer';
-          if (tab.kind === 'web') frame.setAttribute('sandbox','allow-scripts allow-forms');
+          const frame = element('iframe',undefined,'workspace-frame'); frame.title = this.tabTitle(tab); frame.referrerPolicy = tab.kind === 'web'?'strict-origin-when-cross-origin':'no-referrer';
+          if (tab.kind === 'web') {
+            frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-pointer-lock allow-orientation-lock allow-presentation allow-storage-access-by-user-activation');
+            frame.setAttribute('allow','autoplay; fullscreen; encrypted-media; picture-in-picture; clipboard-write; storage-access');
+          }
           frame.src = url.toString(); tab.frame = frame; this.frameLayer.append(frame); frame.addEventListener('load',() => this.syncFrames());
         } else if (forceRefresh) tab.frame.src = tab.frame.src;
+        if (tab.kind === 'web') this.loadWebTitle(tab,forceRefresh);
         const external = iconControl('a','external','新窗口打开'); external.href = tab.path; if (tab.kind === 'terminal') external.href = tab.frame.src; external.target = '_blank'; external.rel = 'noopener noreferrer'; actions.append(external);
-        if (tab.kind === 'web') { const label = element('span','若网站禁止内嵌，请新窗口打开','frame-hint'); label.title = hint.textContent; actions.append(label); }
+        if (tab.kind === 'web') { const label = element('span','无法内嵌时在新窗口打开','frame-hint'); label.title = hint.textContent; actions.append(label); }
         this.renderedKey = tab.key; this.syncFrames(); this.queuePersist();
       } catch (error) {
         if (this.isConnected && generation === this.generation) this.notice(this.content,'打开'+(tab.kind === 'terminal'?'终端':'网页')+'失败：'+error.message,() => this.loadTab(tab,true));
@@ -908,8 +1031,13 @@
           if (tab.key === this.activeKey) addedActive = true;
         }
         const select = row.querySelector('[role=tab]'), close = row.querySelector('.close-tab');
-        if (select.title !== tab.path || row.dataset.kind !== tab.kind) { select.replaceChildren(icon(tab.kind === 'new'?'plus':tab.kind),element('span',this.tabTitle(tab),'tab-name')); select.title = tab.path; row.dataset.kind = tab.kind; }
-        select.setAttribute('aria-label',(tab.kind === 'diff'?'查看改动 ':'查看文件 ')+tab.path);
+        if (select.title !== tab.path || row.dataset.kind !== tab.kind) {
+          select.replaceChildren(['file','diff'].includes(tab.kind)?fileIcon(tab.path):icon(tab.kind),element('span',this.tabTitle(tab),'tab-name'));
+          if (tab.kind === 'diff') { const badge = element('span','±','tab-diff-badge'); badge.setAttribute('aria-hidden','true'); select.append(badge); }
+          select.title = tab.path; row.dataset.kind = tab.kind;
+        }
+        const name = select.querySelector('.tab-name'), title = this.tabTitle(tab); if (name.textContent !== title) name.textContent = title;
+        select.setAttribute('aria-label',(tab.kind === 'diff'?'查看改动 ':tab.kind === 'web'?'查看网页 ':tab.kind === 'terminal'?'查看终端 ':tab.kind === 'new'?'':'查看文件 ')+(tab.kind === 'new'?'新标签':tab.kind === 'web' && tab.pageTitle?tab.pageTitle+' · '+tab.path:tab.path));
         const label = '关闭 '+this.tabTitle(tab)+(tab.kind === 'diff'?' 改动':''); close.title = label; close.setAttribute('aria-label',label);
         select.onclick = () => this.navigate(() => { this.saveScroll(); this.showTab(this.tabs.get(tab.key)); });
         close.onclick = () => this.navigate(() => {
