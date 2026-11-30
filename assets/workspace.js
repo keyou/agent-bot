@@ -532,11 +532,17 @@
       button.onclick = () => this.openFile(item.path,changed?'diff':'file',item.originalPath); return button;
     }
     updateCurrentFile() {
-      const tab = this.tabs.get(this.activeKey), path = tab && ['file','diff'].includes(tab.kind) ? tab.path : undefined;
+      const tab = this.tabs.get(this.activeKey), path = tab && ['file','diff'].includes(tab.kind) ? tab.path : undefined, currentPath = projectPath(path);
       this.locateButton.disabled = !path || this.revealing;
-      for (const view of this.navigationViews.values()) for (const node of [view.node,view.filterNode]) if (node) for (const button of node.querySelectorAll('[data-file-path]')) {
-        const active = projectPath(button.dataset.filePath) === projectPath(path); button.classList.toggle('is-current-file',active);
-        if (active) button.setAttribute('aria-current','true'); else button.removeAttribute('aria-current');
+      for (const view of this.navigationViews.values()) for (const node of [view.node,view.filterNode]) if (node) {
+        for (const button of node.querySelectorAll('[data-file-path]')) {
+          const active = projectPath(button.dataset.filePath) === currentPath; button.classList.toggle('is-current-file',active);
+          if (active) button.setAttribute('aria-current','true'); else button.removeAttribute('aria-current');
+        }
+        for (const details of node.querySelectorAll('details[data-directory],details[data-filter-directory]')) {
+          const directory = projectPath(details.dataset.directory ?? details.dataset.filterDirectory);
+          details.classList.toggle('is-current-path',Boolean(currentPath?.startsWith(directory+'/')));
+        }
       }
     }
     async revealCurrentFile(keepView = false) {

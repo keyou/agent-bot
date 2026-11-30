@@ -359,6 +359,32 @@ test("language icon families cover source aliases and distinguish C/C++ headers"
   expect(f.document.querySelector('.file-icon[data-type=python]')!.querySelectorAll('path')[1]!.getAttribute('fill')).toContain('--file-icon-secondary'); f.document.body.replaceChildren();
 });
 
+test.each([
+  {mode:'files',root:'/project',selected:'src/lib/main.ts'},
+  {mode:'changes',root:'/project',selected:'src/lib/main.ts'},
+  {mode:'files',root:'D:/project',selected:'SRC\\LIB\\MAIN.TS'},
+  {mode:'changes',root:'D:/project',selected:'SRC\\LIB\\MAIN.TS'},
+])("$mode directory guides follow the current path in loaded and filtered trees with root=$root",async({mode,root,selected})=>{
+  const nodes=[{name:'src',path:'src',directory:true},{name:'lib',path:'src/lib',directory:true},{name:'src-extra',path:'src-extra',directory:true},...['src/lib/main.ts','src/lib/other.ts','src-extra/third.ts','root.ts'].map(path=>({name:path.split('/').pop(),path,directory:false,index:' ',worktree:'M'}))];
+  const f=client(null,'',undefined,async url=>({ok:true,json:async()=>['file','diff'].includes(url.searchParams.get('api')!)?{html:'content'}:{entries:nodes.filter(item=>!item.path.includes('/')),preloaded:nodes,total:3,totalChanges:4,page:0,totalPages:1,repository:true}}),root);
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  if(mode==='changes'){(f.document.querySelector('[data-list=changes]') as HTMLElement).click();await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));}
+  const files=f.files as typeof f.files & {openFile(path:string,kind:string):void};
+  const directory=(path:string,filtered=false)=>f.document.querySelector('details['+(filtered?'data-filter-directory':'data-directory')+'="'+path+'"]')!;
+  expect(f.document.querySelector('.is-current-path')).toBeNull();files.openFile(selected,mode==='files'?'file':'diff');await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  expect(directory('src').classList.contains('is-current-path')).toBe(true);expect(directory('src-extra').classList.contains('is-current-path')).toBe(false);
+  directory('src').setAttribute('open','');directory('src').dispatchEvent(new f.document.defaultView!.Event('toggle'));
+  await vi.waitFor(()=>expect(directory('src/lib').classList.contains('is-current-path')).toBe(true));
+  const search=f.document.querySelector('.file-search input') as HTMLInputElement;search.value='src/lib/other.ts';search.dispatchEvent(new f.document.defaultView!.Event('input'));
+  await vi.waitFor(()=>expect(directory('src/lib',true).classList.contains('is-current-path')).toBe(true));expect(directory('src',true).classList.contains('is-current-path')).toBe(true);
+  expect(f.document.querySelector('.file-navigation [aria-current=true]')).toBeNull();
+  files.openFile('root.ts',mode==='files'?'file':'diff');await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));expect(f.document.querySelector('.file-navigation .is-current-path')).toBeNull();
+  search.value='';search.dispatchEvent(new f.document.defaultView!.Event('input'));expect(f.document.querySelector('.file-navigation .is-current-path')).toBeNull();
+  files.openFile(selected,mode==='files'?'file':'diff');expect(directory('src').classList.contains('is-current-path')).toBe(true);expect(directory('src/lib').classList.contains('is-current-path')).toBe(true);
+  const before=f.history.length;(f.document.querySelector('[data-pane=chat]') as HTMLElement).click();(f.document.querySelector('[data-pane=files]') as HTMLElement).click();
+  expect(directory('src/lib').classList.contains('is-current-path')).toBe(true);expect(f.history.length).toBe(before+2);f.document.body.replaceChildren();
+});
+
 test.each(['files','changes'])("%s trees and tabs prioritize build and project-document icons over generic extensions", async mode => {
   const groups = {
     cmake:['CMakeLists.txt','cmakeLists.TXT','FindFoo.cmake'],make:['Makefile','makefile','GNUmakefile','Makefile.am','Makefile.in','config.mk','project.mak'],
