@@ -49,7 +49,7 @@ import {
   restartGroupContextKeysFromEnvironment,
   restartNotificationTargetsFromEnvironment,
 } from "./supervision/replacementSupervisor.js";
-import { SafeRestartScheduler } from "./supervision/SafeRestartScheduler.js";
+import { commitRestartHandoff, SafeRestartScheduler } from "./supervision/SafeRestartScheduler.js";
 import type { RestartNotificationTarget } from "./supervision/SafeRestartScheduler.js";
 import { SafeRestartNotifier } from "./supervision/SafeRestartNotifier.js";
 import { privateRestartNotificationTarget } from "./supervision/restartNotificationTarget.js";
@@ -174,6 +174,7 @@ if (consoleOutbound) {
 
 if (routes.length === 0) throw new Error("Neither Feishu nor console input is enabled.");
 const outbound = new OutboundRouter(routes);
+let controller: ProxySessionController;
 let shuttingDown = false;
 let restartRequested = false;
 let pendingSelfUpdatePlanPath: string | undefined;
@@ -181,8 +182,8 @@ let preparingSelfUpdate = false;
 const safeRestart = new SafeRestartScheduler({
   readActivity: () => serverActivity(),
   onReady: (reason, notificationTargets) => pendingSelfUpdatePlanPath
-    ? initiateSelfUpdate(reason, notificationTargets)
-    : initiateRestart(reason, notificationTargets),
+    ? initiateSelfUpdate(reason, notificationTargets, safeRestart.forcing)
+    : initiateRestart(reason, notificationTargets, safeRestart.forcing),
   onStatus: (status) => safeRestartNotifier?.update(status),
   onStatusError: (error) => logger.warn({ error }, "Failed to publish safe restart status."),
 });
@@ -269,10 +270,10 @@ if (feishuOutbound && localFileViewer && config.terminal?.enabled !== false) {
 function serverActivity() {
   const activity = store.getServerActivityState();
   const terminalBlockers = terminalServer?.listActiveTerminals() ?? [];
-  return { ...activity, activeTerminals: terminalBlockers.length, terminalBlockers };
+  return { ...activity, pendingInboundMessages: controller?.pendingInboundMessages ?? 0, activeTerminals: terminalBlockers.length, terminalBlockers };
 }
 
-const controller = new ProxySessionController(config, store, runtimes, outbound, logger, {
+controller = new ProxySessionController(config, store, runtimes, outbound, logger, {
   settings: new SettingsStore(activeConfigPath, config),
   canStartScheduledTasks: () => serverReady && !shuttingDown && !restartRequested && !safeRestart.scheduled,
   supervised,
@@ -432,14 +433,15 @@ async function requestRestart(
 async function initiateRestart(
   reason: string,
   notificationTargets: RestartNotificationTarget[] = [],
-): Promise<void> {
+  force = true,
+): Promise<boolean> {
   if (restartRequested) {
     await sendRestartTexts(notificationTargets, "Agent Bot 已在重启中，请稍候。");
-    return;
+    return false;
   }
   restartRequested = true;
-  pendingSelfUpdatePlanPath = undefined;
-  await safeRestart.cancelCurrent();
+  const activity = serverActivity();
+  if (force) safeRestart.cancel();
   await safeRestartNotifier?.flush();
   const allNotificationTargets = mergeRestartNotificationTargets(
     notificationTargets,
@@ -449,24 +451,29 @@ async function initiateRestart(
     allNotificationTargets,
     "Agent Bot 正在重启，恢复在线后会发送启动状态通知。",
   );
+  if (!commitRestart(force, activity.latestInboundAt)) return false;
+  pendingSelfUpdatePlanPath = undefined;
   setTimeout(() => void shutdown(
     supervised ? STOP_EXIT_CODE : 0,
     reason,
     allNotificationTargets,
   ), 100);
+  return true;
 }
 
 async function initiateSelfUpdate(
   reason: string,
   notificationTargets: RestartNotificationTarget[] = [],
-): Promise<void> {
+  force = true,
+): Promise<boolean> {
   if (restartRequested) {
     await sendRestartTexts(notificationTargets, "Agent Bot 已在重启或更新中，请稍候。");
-    return;
+    return false;
   }
   const planPath = pendingSelfUpdatePlanPath;
-  if (!planPath) return;
+  if (!planPath) return false;
   restartRequested = true;
+  const activity = serverActivity();
   await safeRestartNotifier?.flush();
   const allNotificationTargets = mergeRestartNotificationTargets(
     notificationTargets,
@@ -480,6 +487,8 @@ async function initiateSelfUpdate(
   if (environmentRefresh.error) {
     logger.warn({ error: environmentRefresh.error }, "Failed to refresh the environment for Agent Bot update.");
   }
+  // No awaits between this last check and stopping message dispatch.
+  if (!commitRestart(force, activity.latestInboundAt)) return false;
   try {
     assertSelfUpdatePlanPath(planPath, agentBotHome());
     launchSelfUpdateRunner(planPath, {
@@ -492,6 +501,8 @@ async function initiateSelfUpdate(
     });
   } catch (error) {
     restartRequested = false;
+    controller.resumeInboundMessages();
+    safeRestart.cancel();
     releaseSelfUpdatePlan(planPath);
     pendingSelfUpdatePlanPath = undefined;
     logger.error({ error, planPath }, "Failed to launch Agent Bot self-update; keeping the current service online.");
@@ -499,10 +510,20 @@ async function initiateSelfUpdate(
       allNotificationTargets,
       `Agent Bot 更新未启动，当前服务保持在线：${error instanceof Error ? error.message : String(error)}`,
     );
-    return;
+    return false;
   }
   pendingSelfUpdatePlanPath = undefined;
   setTimeout(() => void shutdown(STOP_EXIT_CODE), 100);
+  return true;
+}
+
+function commitRestart(force: boolean, latestInboundAt: string | undefined): boolean {
+  const activity = serverActivity();
+  if (!commitRestartHandoff(activity, latestInboundAt, () => controller.pauseInboundMessages(), force)) {
+    restartRequested = false;
+    return false;
+  }
+  return true;
 }
 
 async function handleControlRequest(request: ControlRequest): Promise<ControlResponse> {
@@ -685,6 +706,7 @@ async function shutdown(
 ): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  controller.pauseInboundMessages();
   await taskScheduler?.stop();
   await dailyUpdateMonitor?.stop();
   if (pendingSelfUpdatePlanPath) {
@@ -773,8 +795,8 @@ function inferServerRestartTarget(notificationSessionId?: string): RestartNotifi
   return privateRestartNotificationTarget(config.feishu.userOpenId);
 }
 
-function isServerIdle(activity: { runningSessions: number; pendingFinalDeliveries: number; activeTerminals?: number }): boolean {
-  return activity.runningSessions === 0 && activity.pendingFinalDeliveries === 0 && !activity.activeTerminals;
+function isServerIdle(activity: { runningSessions: number; pendingFinalDeliveries: number; activeTerminals?: number; pendingInboundMessages?: number }): boolean {
+  return activity.runningSessions === 0 && activity.pendingFinalDeliveries === 0 && !activity.activeTerminals && !activity.pendingInboundMessages;
 }
 
 function restartNotificationTargetForSession(

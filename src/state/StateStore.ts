@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import { ScheduledTaskStore } from "../scheduling/ScheduledTaskStore.js";
 import { migrations } from "./migrations.js";
 import { ExecutionProvenanceStore } from "./ExecutionProvenanceStore.js";
+import { InboundMessageStore } from "./InboundMessageStore.js";
 import type { UpdateCheckSchedule, UpdateNotice } from "../updates/types.js";
 import type { ConversationTurn, RuntimeExecutionSettings } from "../runtime/types.js";
 
@@ -296,6 +297,7 @@ export class StateStore {
   readonly previews: TurnPreviewJournal;
   readonly schedules: ScheduledTaskStore;
   readonly provenance: ExecutionProvenanceStore;
+  readonly inboundMessages: InboundMessageStore;
 
   constructor(sqlitePath: string, onPreviewError?: (error: unknown) => void) {
     this.previews = new TurnPreviewJournal(path.join(path.dirname(sqlitePath), "turn-previews"), onPreviewError);
@@ -315,6 +317,7 @@ export class StateStore {
     this.ensureRecentContextReceiptColumns();
     this.schedules = new ScheduledTaskStore(this.db);
     this.provenance = new ExecutionProvenanceStore(this.db);
+    this.inboundMessages = new InboundMessageStore(this.db);
     this.initializeContextSessionMappings();
     this.db.exec("DROP INDEX IF EXISTS idx_sessions_remote_session_id_unique");
     this.reconcileDuplicateRemoteSessions();

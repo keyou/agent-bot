@@ -610,6 +610,9 @@ export class ProxySessionController {
   private readonly recoveryActivityHeartbeat: NodeJS.Timeout;
   private startupRecovery?: Promise<void>;
   private queuedPromptsRestored = false;
+  private inboundPaused = false;
+  private readonly inboundInFlight = new Set<string>();
+  private inboundActionsInFlight = 0;
 
   constructor(
     private readonly config: AppConfig,
@@ -647,9 +650,6 @@ export class ProxySessionController {
   }
 
   async onMessage(message: IncomingMessage): Promise<void> {
-    let forwardedImages: Array<{ messageId: string; imageKey: string }> = [];
-    let forwardedFiles: Array<{ messageId: string; fileKey: string; fileName: string }> = [];
-    let coalescedForwardAttachment = false;
     if (!message.contextKey.startsWith("console:") && !allowsFeishuUser(this.config, message.userId)) {
       this.logger.debug(
         { messageId: message.messageId },
@@ -668,9 +668,38 @@ export class ProxySessionController {
       );
       return;
     }
-    // For accepted messages, claim durable deduplication before acknowledgement so event
-    // retries cannot add duplicate reactions.
-    if (!this.store.claimInboundEvent(message.messageId, "message")) return;
+    const currentId = this.store.getUserContext(message.contextKey)?.currentSessionId;
+    if (!this.store.inboundMessages.claim(message, currentId, currentId ? this.store.executionGeneration(currentId) : 0)) return;
+    if (this.inboundPaused || this.recoveryClosed) return;
+    await this.processAcceptedMessage(message);
+  }
+
+  get pendingInboundMessages(): number {
+    return this.inboundInFlight.size + this.inboundActionsInFlight;
+  }
+
+  pauseInboundMessages(): void {
+    this.inboundPaused = true;
+  }
+
+  resumeInboundMessages(): void {
+    this.inboundPaused = false;
+  }
+
+  private async processAcceptedMessage(message: IncomingMessage, recoveryGuard?: () => boolean): Promise<void> {
+    this.inboundInFlight.add(message.messageId);
+    try {
+      await this.handleAcceptedMessage(message, recoveryGuard);
+    } finally {
+      this.inboundInFlight.delete(message.messageId);
+      if (!this.recoveryClosed) this.store.inboundMessages.finish(message.messageId);
+    }
+  }
+
+  private async handleAcceptedMessage(message: IncomingMessage, recoveryGuard?: () => boolean): Promise<void> {
+    let forwardedImages: Array<{ messageId: string; imageKey: string }> = [];
+    let forwardedFiles: Array<{ messageId: string; fileKey: string; fileName: string }> = [];
+    let coalescedForwardAttachment = false;
     if (!message.text.trim().startsWith("/")) {
       const currentId = this.store.getUserContext(message.contextKey)?.currentSessionId;
       if (currentId) this.recoverySupersededSessions.add(currentId);
@@ -705,6 +734,7 @@ export class ProxySessionController {
         message.messageId,
         MESSAGE_RECEIVED_REACTION,
       );
+      if (this.recoveryClosed) return;
       if (reactionId) {
         this.store.saveMessageReaction(message.messageId, message.contextKey, reactionId, MESSAGE_RECEIVED_REACTION);
       }
@@ -716,6 +746,11 @@ export class ProxySessionController {
     }
     await this.waitForCurrentSessionReset(message.contextKey);
     if (this.recoveryClosed) return;
+    if (recoveryGuard && !recoveryGuard()) {
+      await this.reportUnprocessedMessage(message, "已有后续指令或任务状态发生变化");
+      return;
+    }
+    this.store.inboundMessages.beginDispatch(message.messageId);
     if (attachmentReservation && this.completeReferenceInstruction(message, attachmentReservation)) {
       this.store.audit(message.contextKey, "referenced_message_coalesced", {
         messageId: message.messageId,
@@ -963,6 +998,10 @@ export class ProxySessionController {
       await this.outbound.withReplyTarget(message.contextKey, replyTarget, async () => {
         try {
           await this.waitForCurrentSessionReset(message.contextKey);
+          if (recoveryGuard && !recoveryGuard()) {
+            await this.reportUnprocessedMessage(message, "已有后续指令或任务状态发生变化");
+            return;
+          }
           if (command.type === "prompt") await this.ensureThreadFork(message);
           await this.execute(
             message.contextKey,
@@ -994,6 +1033,10 @@ export class ProxySessionController {
       await this.waitForCurrentSessionReset(message.contextKey);
       return this.outbound.withReplyTarget(message.contextKey, replyTarget, async () => {
         try {
+          if (recoveryGuard && !recoveryGuard()) {
+            await this.reportUnprocessedMessage(message, "已有后续指令或任务状态发生变化");
+            return;
+          }
           let executableCommand = command;
           let executableImagePaths = localImagePaths;
           let executableMessage = message;
@@ -1061,11 +1104,24 @@ export class ProxySessionController {
   }
 
   async onCardAction(action: CardAction): Promise<void> {
+    this.inboundActionsInFlight += 1;
+    try {
+      await this.handleCardAction(action);
+    } finally {
+      this.inboundActionsInFlight -= 1;
+    }
+  }
+
+  private async handleCardAction(action: CardAction): Promise<void> {
     if (!allowsFeishuUser(this.config, action.userId)) {
       this.logger.debug(
         { actionId: action.actionId },
         "Ignored a Feishu card action from a non-owner.",
       );
+      return;
+    }
+    if (this.inboundPaused || this.recoveryClosed) {
+      await this.outbound.sendText(action.contextKey, "Agent Bot 正在重启，请恢复在线后重新操作。");
       return;
     }
     if (!this.store.claimInboundEvent(action.actionId, "card_action")) return;
@@ -2571,6 +2627,7 @@ export class ProxySessionController {
   }
 
   private async runStartupRecovery(): Promise<void> {
+    await this.recoverUnprocessedMessages();
     await this.finishPersistedCancellationRequests();
     await this.recoverShellCommandJobs();
     const recoveryCutoff = Date.now() - RECOVERY_ACTIVITY_WINDOW_MS;
@@ -2610,6 +2667,61 @@ export class ProxySessionController {
       await this.applyPendingProviderWhenIdle(pending.localSessionId);
     }
     this.restorePersistedQueuedPrompts();
+  }
+
+  private async recoverUnprocessedMessages(): Promise<void> {
+    for (const pending of this.store.inboundMessages.listPending()) {
+      if (this.recoveryClosed || this.inboundPaused) return;
+      const message = pending.message;
+      if (this.inboundInFlight.has(message.messageId) || !this.outbound.canRoute(message.contextKey)) continue;
+      if (!this.store.inboundMessages.isPending(message.messageId)) continue;
+      if (this.store.inboundMessages.hasDurableWork(message.messageId)) {
+        this.store.inboundMessages.finish(message.messageId);
+        continue;
+      }
+      const currentId = this.store.getUserContext(message.contextKey)?.currentSessionId;
+      const superseded = currentId !== pending.localSessionId
+        || (currentId && this.store.executionGeneration(currentId) !== pending.executionGeneration)
+        || this.store.inboundMessages.hasNewerMessage(message.messageId, message.contextKey, pending.localSessionId);
+      const messageAt = Math.min(Date.parse(pending.createdAt), message.createdAt ?? Infinity);
+      const recent = messageAt >= Date.now() - RECOVERY_ACTIVITY_WINDOW_MS;
+      const allowed = message.contextKey.startsWith("console:") || allowsFeishuUser(this.config, message.userId);
+      const muted = message.chatType === "group" && this.store.chatRequiresMention(baseChatContextKey(message.contextKey))
+        && message.mentionedBot !== true;
+      if (!allowed || muted) {
+        this.store.inboundMessages.finish(message.messageId);
+        continue;
+      }
+      const isStop = /^\/stop\s*$/iu.test(message.text.trim());
+      if (pending.status === "received" && recent && !superseded && (!message.text.trimStart().startsWith("/") || isStop)) {
+        this.logger.warn({ messageId: message.messageId, contextKey: message.contextKey }, "Recovering a received but unprocessed message.");
+        await this.processAcceptedMessage(message, () => {
+          const current = this.store.getUserContext(message.contextKey)?.currentSessionId;
+          return current === pending.localSessionId
+            && (!current || this.store.executionGeneration(current) === pending.executionGeneration)
+            && !this.store.inboundMessages.hasNewerMessage(message.messageId, message.contextKey, pending.localSessionId)
+            && messageAt >= Date.now() - RECOVERY_ACTIVITY_WINDOW_MS;
+        }).catch((error: unknown) => {
+          this.logger.warn({ error, messageId: message.messageId }, "Failed to recover an unprocessed message.");
+        });
+        continue;
+      }
+      if (isStop && pending.localSessionId && recent && !superseded) this.recoverySupersededSessions.add(pending.localSessionId);
+      const reason = superseded ? "已有后续指令或任务绑定发生变化" : !recent ? "已超过 20 分钟" : "处理结果无法确认";
+      await this.reportUnprocessedMessage(message, reason).then(() => {
+        this.store.inboundMessages.finish(message.messageId);
+      }).catch((error: unknown) => {
+        this.logger.warn({ error, messageId: message.messageId }, "Failed to notify about an interrupted inbound message.");
+      });
+    }
+  }
+
+  private async reportUnprocessedMessage(message: IncomingMessage, reason: string): Promise<void> {
+    const replyTarget = message.replyInThread ? { messageId: message.messageId, replyInThread: true as const } : undefined;
+    await this.finalizeStandaloneMessageReaction(message.messageId, "failed");
+    await this.outbound.withReplyTarget(message.contextKey, replyTarget, () => this.outbound.sendText(
+      message.contextKey, `重启前有一条消息未确认提交（${reason}），未自动重发。需要继续时请重新发送该消息。`,
+    ));
   }
 
   private async finishPersistedCancellationRequests(): Promise<void> {

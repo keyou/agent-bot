@@ -156,6 +156,7 @@ export class SafeRestartNotifier {
         phase: status.phase,
         remainingMs: status.remainingMs,
         pendingFinalDeliveries: status.activity.pendingFinalDeliveries,
+        pendingInboundMessages: status.activity.pendingInboundMessages,
         activeTerminals: status.activity.activeTerminals,
         terminalBlockers: status.activity.terminalBlockers,
         contextKey,

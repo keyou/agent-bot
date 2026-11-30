@@ -4623,6 +4623,165 @@ describe("ProxySessionController", () => {
     expect(runtime.listRemoteSessions).toHaveBeenCalled();
   });
 
+  test("keeps a received message durable and blocks restart while its acknowledgement is pending", async () => {
+    const { controller, runtime, outbound, store } = fixture();
+    let release!: (value: string) => void;
+    vi.mocked(outbound.addReaction!).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    const incoming = { ...message("inspect image"), images: [{ imageKey: "pending_image" }] };
+    const processing = controller.onMessage(incoming);
+    expect(controller.pendingInboundMessages).toBe(1);
+    expect(store.inboundMessages.listPending()).toMatchObject([{ message: incoming, status: "received" }]);
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+    release("reaction");
+    await processing;
+    expect(controller.pendingInboundMessages).toBe(0);
+    expect(store.inboundMessages.listPending()).toEqual([]);
+    expect(runtime.startTurn).toHaveBeenCalledOnce();
+  });
+
+  test("blocks restart until an accepted image has finished downloading", async () => {
+    const { controller, runtime, outbound } = fixture();
+    let release!: (value: string) => void;
+    vi.mocked(outbound.downloadImage!).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    const processing = controller.onMessage({ ...message("inspect image"), images: [{ imageKey: "slow_image" }] });
+    await vi.waitFor(() => expect(outbound.downloadImage).toHaveBeenCalled());
+    expect(controller.pendingInboundMessages).toBe(1);
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+    release(path.join(process.cwd(), "slow_image.png"));
+    await processing;
+    expect(controller.pendingInboundMessages).toBe(0);
+  });
+
+  test("restores a late message after the shutdown handoff without losing images or routing", async () => {
+    const { controller, runtime, outbound, outboundRouter, store, config, logger } = fixture();
+    controller.pauseInboundMessages();
+    const incoming = { ...groupMessage("late_inbound", "inspect image"), images: [{ imageKey: "handoff_image" }] };
+    await controller.onMessage(incoming);
+    expect(outbound.addReaction).not.toHaveBeenCalled();
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+    expect(store.inboundMessages.listPending()).toMatchObject([{ message: incoming, status: "received" }]);
+    controller.close();
+    store.close();
+    const reopened = new StateStore(config.storage.sqlitePath);
+    const replacement = new ProxySessionController(
+      config, reopened, new AgentRuntimeRegistry({ codex: runtime }), outboundRouter, logger,
+      undefined, undefined, undefined, undefined, undefined, 0,
+    );
+    try {
+      await replacement.recoverInterruptedTasks();
+      expect(runtime.startTurn).toHaveBeenCalledOnce();
+      expect(vi.mocked(runtime.startTurn).mock.calls[0]?.[1]).toEqual({
+        text: "inspect image", localImagePaths: [path.join(process.cwd(), "handoff_image.png")],
+      });
+      const task = reopened.listSessions(incoming.contextKey)[0]!;
+      expect(reopened.findTurnAnchorByMessageId(incoming.messageId)?.localSessionId).toBe(task.localSessionId);
+      await replacement.onMessage(incoming);
+      expect(runtime.startTurn).toHaveBeenCalledOnce();
+      expect(reopened.inboundMessages.listPending()).toEqual([]);
+    } finally { replacement.close(); reopened.close(); }
+  });
+
+  test("retains an acknowledgement interrupted by close for the replacement controller", async () => {
+    const { controller, runtime, outbound, store } = fixture();
+    let release!: (value: string) => void;
+    vi.mocked(outbound.addReaction!).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    const incoming = message("arrived just before shutdown");
+    const processing = controller.onMessage(incoming);
+    controller.close();
+    release("remote_reaction");
+    await processing;
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+    expect(controller.pendingInboundMessages).toBe(0);
+    expect(store.inboundMessages.listPending()).toMatchObject([{ message: incoming, status: "received" }]);
+  });
+
+  test.each(["dispatching", "stale", "delayed", "command", "superseded", "stop", "binding"])(
+    "does not replay an unsafe interrupted inbound message: %s", async (kind) => {
+      const { controller, runtime, outbound, store, restart } = fixture();
+      await controller.onMessage(message("/new"));
+      const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
+      const incoming = {
+        messageId: "pending_original", contextKey: "chat_id:c1", text: kind === "command" ? "/restart" : "old work",
+        ...(kind === "delayed" ? { createdAt: Date.now() - 21 * 60_000 } : {}),
+      };
+      store.inboundMessages.claim(incoming, sessionId, store.executionGeneration(sessionId));
+      if (kind === "dispatching") store.inboundMessages.beginDispatch(incoming.messageId);
+      if (kind === "stale") vi.spyOn(Date, "now").mockReturnValue(Date.now() + 21 * 60_000);
+      if (kind === "stop") store.requestSessionExecutionStop(sessionId);
+      if (kind === "binding") await controller.onMessage(message("/new fresh binding"));
+      if (kind === "superseded") {
+        store.inboundMessages.claim({ ...incoming, messageId: "newer", text: "new work" }, sessionId);
+        store.inboundMessages.finish("newer");
+      }
+      await controller.recoverInterruptedTasks();
+      expect(runtime.startTurn).not.toHaveBeenCalled();
+      expect(restart).not.toHaveBeenCalled();
+      expect(outbound.sendText).toHaveBeenCalledWith("chat_id:c1", expect.stringContaining("未自动重发"));
+      expect(store.inboundMessages.listPending()).toEqual([]);
+    },
+  );
+
+  test("leaves an already handed-off message to the existing turn or queue recovery", async () => {
+    const { controller, runtime, store } = fixture();
+    const incoming = message("already submitted");
+    store.inboundMessages.claim(incoming);
+    store.inboundMessages.beginDispatch(incoming.messageId);
+    store.bindMessageToTurn(incoming.messageId, "existing_task", "existing_turn");
+    await controller.recoverInterruptedTasks();
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+    expect(store.inboundMessages.listPending()).toEqual([]);
+  });
+
+  test.each(["acknowledgement", "download", "stop"])("rechecks recovery boundaries after waiting for %s", async (kind) => {
+    const { controller, runtime, outbound, store } = fixture();
+    await controller.onMessage(message("/new"));
+    const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const incoming = { ...message("old pending image"), images: [{ imageKey: "old_image" }] };
+    store.inboundMessages.claim(incoming, sessionId, store.executionGeneration(sessionId));
+    let release!: (value: string) => void;
+    const barrier = new Promise<string>((resolve) => { release = resolve; });
+    if (kind === "download") vi.mocked(outbound.downloadImage!).mockReturnValueOnce(barrier);
+    else vi.mocked(outbound.addReaction!).mockReturnValueOnce(barrier);
+    const recovery = controller.recoverInterruptedTasks();
+    if (kind === "download") await vi.waitFor(() => expect(outbound.downloadImage).toHaveBeenCalled());
+    else await vi.waitFor(() => expect(outbound.addReaction).toHaveBeenCalledWith(incoming.messageId, "OnIt"));
+    if (kind === "stop") store.requestSessionExecutionStop(sessionId);
+    else {
+      store.inboundMessages.claim({ ...message("newer instruction"), messageId: "newer_message" }, sessionId);
+      store.inboundMessages.finish("newer_message");
+    }
+    release(kind === "download" ? path.join(process.cwd(), "old_image.png") : "reaction");
+    await recovery;
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+    expect(outbound.sendText).toHaveBeenCalledWith("chat_id:c1", expect.stringContaining("未自动重发"));
+    expect(store.inboundMessages.listPending()).toEqual([]);
+  });
+
+  test("honors a provably unprocessed Stop before startup task recovery", async () => {
+    const { controller, runtime, store } = fixture();
+    await controller.onMessage(message("/new"));
+    const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    store.inboundMessages.claim({ ...message("/stop"), messageId: "pending_stop" }, sessionId, 0);
+    await controller.recoverInterruptedTasks();
+    expect(store.executionGeneration(sessionId)).toBe(1);
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+    expect(store.inboundMessages.listPending()).toEqual([]);
+  });
+
+  test("counts card handling and rejects new card actions once the handoff is committed", async () => {
+    const { controller, outbound, store } = fixture();
+    controller.pauseInboundMessages();
+    let release!: () => void;
+    vi.mocked(outbound.sendText).mockReturnValueOnce(new Promise((resolve) => { release = () => resolve(undefined); }));
+    const processing = controller.onCardAction({ actionId: "late_card", contextKey: "chat_id:c1", value: { action: "new" } });
+    expect(controller.pendingInboundMessages).toBe(1);
+    expect(outbound.sendText).toHaveBeenCalledWith("chat_id:c1", expect.stringContaining("正在重启"));
+    release();
+    await processing;
+    expect(controller.pendingInboundMessages).toBe(0);
+    expect(store.claimInboundEvent("late_card", "card_action")).toBe(true);
+  });
+
   test("acknowledges and submits a merged-forward message with the default instruction", async () => {
     const { controller, runtime, outbound, presenter } = fixture();
     let releaseReaction!: () => void;

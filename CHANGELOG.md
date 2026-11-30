@@ -8,6 +8,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 - Show optional TraeX model-capacity queue state and positions in the existing thinking card and Turn Preview, including context-compaction queueing. Persist queue events, clear stale hints on output/settlement, and log only state/position transitions without changing Codex/ACP execution, settings, or Prompt queue behavior.
 
+- Prevent safe restarts and updates from dropping newly received messages during notification delivery: wait for inbound handlers/card actions, recheck before shutdown and persist late handoff messages atomically with deduplication. Recover only recent, provably unprocessed messages with routing, attachment and task/Stop guards; retain existing Turn recovery and never blindly replay ambiguous work or legacy receipts.
+
 - Preserve all attached images when manually queuing Prompts with `/queue`, `/nosteer`, or `/ns`, including persistence and later Agent execution, instead of silently submitting text-only work.
 
 ## [0.1.27-alpha.1] - 2026-11-28

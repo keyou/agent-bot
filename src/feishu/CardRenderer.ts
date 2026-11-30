@@ -65,6 +65,7 @@ export interface InitializationWelcomeView {
 
 export interface SafeRestartStatusView {
   activeTerminals?: number;
+  pendingInboundMessages?: number;
   terminalBlockers?: ActiveTerminal[];
   contextKey?: string;
   scheduleId: number;
@@ -1060,6 +1061,7 @@ export class CardRenderer {
       `**重启原因**：${inlineCode(view.reason)}`,
       `**重启倒计时**：${countdown}`,
       `**待投递结果**：${view.pendingFinalDeliveries} 条`,
+      ...(view.pendingInboundMessages ? [`**正在处理收到的消息**：${view.pendingInboundMessages} 条`] : []),
       ...(view.activeTerminals ? [`**活动终端**：${view.activeTerminals} 个。结束终端会中断其中的命令；ForceRestart 会中断所有终端。`] : []),
     ];
     const elements: Record<string, unknown>[] = [markdown(lines.join("\n"))];

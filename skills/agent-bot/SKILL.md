@@ -238,6 +238,8 @@ macOS LaunchAgents use `ProcessType=Standard`, never `Background`, because Agent
 
 Use safe restart by default. Prefer `agentbot task restart` when hosted so the current task is resolved automatically. Use `--immediate` or `task restart --force` only when the user explicitly accepts interruption.
 
+Safe restart waits for incoming-message handlers and card actions as well as tasks and deliveries, and rechecks activity after notifications before pausing dispatch. Late handoff messages are persisted with their routing and attachments. Only recent, provably unprocessed ordinary messages with unchanged task/Stop boundaries and no newer conversation/shared-task message resume automatically within twenty minutes; the guards are rechecked after asynchronous preparation. A provably unprocessed Stop is honored before Turn recovery. Already handed-off work uses existing Turn/queue recovery. Ambiguous messages and commands are not blindly replayed. Do not delete deduplication records or resend old instructions to force recovery.
+
 The safe-restart card has matching `Cancel` and `ForceRestart` actions. Clicking `ForceRestart` explicitly accepts interruption and immediately executes the pending restart (including an already-prepared update), bypassing task, final-delivery, and quiet-window waits. Do not click it without the user's explicit request. Stale or already-triggered plans are rejected.
 
 Each displayed running task on that card has a `Stop` action targeting its exact task, even across conversations. It uses normal Agent interruption and leaves the restart scheduled; the card updates as tasks stop. Only stop a task when the user requests it.

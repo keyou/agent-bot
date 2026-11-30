@@ -70,6 +70,19 @@ export const migrations = [
   );
   `,
   `
+  CREATE TABLE IF NOT EXISTS inbound_messages (
+    message_id TEXT PRIMARY KEY,
+    context_key TEXT NOT NULL,
+    message_json TEXT,
+    local_session_id TEXT,
+    execution_generation INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_inbound_messages_status ON inbound_messages(status);
+  CREATE INDEX IF NOT EXISTS idx_inbound_messages_context ON inbound_messages(context_key, created_at);
+  `,
+  `
   CREATE TABLE IF NOT EXISTS message_reactions (
     message_id TEXT PRIMARY KEY,
     context_key TEXT NOT NULL,
@@ -184,6 +197,7 @@ export const migrations = [
     ON turn_attempts(local_session_id, updated_at);
   CREATE INDEX IF NOT EXISTS idx_turn_attempts_turn
     ON turn_attempts(turn_id);
+  CREATE INDEX IF NOT EXISTS idx_turn_attempts_message ON turn_attempts(message_id);
   `,
   `
   CREATE TABLE IF NOT EXISTS goal_card_deliveries (

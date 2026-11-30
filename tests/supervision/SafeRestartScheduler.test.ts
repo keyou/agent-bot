@@ -1,9 +1,90 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { SafeRestartScheduler, type ServerActivityState } from "../../src/supervision/SafeRestartScheduler.js";
+import { commitRestartHandoff, SafeRestartScheduler, type ServerActivityState } from "../../src/supervision/SafeRestartScheduler.js";
 
 afterEach(() => vi.useRealTimers());
 
 describe("SafeRestartScheduler", () => {
+  test("waits for inbound handling even before a task exists", async () => {
+    vi.useFakeTimers();
+    let pendingInboundMessages = 1;
+    const onReady = vi.fn();
+    const scheduler = new SafeRestartScheduler({
+      readActivity: () => ({ runningSessions: 0, pendingFinalDeliveries: 0, pendingInboundMessages }),
+      onReady,
+    });
+    scheduler.schedule("receiving an image");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(onReady).not.toHaveBeenCalled();
+    pendingInboundMessages = 0;
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(onReady).toHaveBeenCalledOnce();
+  });
+
+  test.each(["message", "task", "delivery"])("rechecks %s activity after asynchronous restart-card delivery", async (kind) => {
+    vi.useFakeTimers();
+    let state: ServerActivityState = { runningSessions: 0, pendingFinalDeliveries: 0, latestInboundAt: "old" };
+    let changed = false;
+    const onReady = vi.fn();
+    const scheduler = new SafeRestartScheduler({
+      readActivity: () => state,
+      onReady,
+      onStatus: async (status) => {
+        if (status.phase === "restarting" && !changed) {
+          changed = true;
+          state = { ...state, ...(kind === "message" ? { latestInboundAt: "new" }
+            : kind === "task" ? { runningSessions: 1 } : { pendingFinalDeliveries: 1 }) };
+        }
+      },
+    });
+    scheduler.schedule("late inbound", { contextKey: "chat_id:original" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(onReady).not.toHaveBeenCalled();
+    expect(scheduler.scheduled).toBe(true);
+    expect(scheduler.restarting).toBe(false);
+    state = { ...state, runningSessions: 0, pendingFinalDeliveries: 0 };
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(onReady).toHaveBeenCalledExactlyOnceWith("late inbound", [
+      { contextKey: "chat_id:original", reason: "late inbound" },
+    ]);
+  });
+
+  test("keeps the schedule when the final notification handoff declines a restart", async () => {
+    vi.useFakeTimers();
+    const pause = vi.fn();
+    let state: ServerActivityState = { runningSessions: 0, pendingFinalDeliveries: 0, latestInboundAt: "old" };
+    let first = true;
+    const scheduler = new SafeRestartScheduler({
+      readActivity: () => state,
+      onReady: async () => {
+        const before = state.latestInboundAt;
+        if (first) { first = false; state = { ...state, latestInboundAt: "new" }; }
+        await Promise.resolve();
+        return commitRestartHandoff(state, before, pause);
+      },
+    });
+    scheduler.schedule("update");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(pause).not.toHaveBeenCalled();
+    expect(scheduler.pendingReason).toBe("update");
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(pause).toHaveBeenCalledOnce();
+    expect(scheduler.scheduled).toBe(false);
+  });
+
+  test.each([
+    { runningSessions: 1, pendingFinalDeliveries: 0 },
+    { runningSessions: 0, pendingFinalDeliveries: 1 },
+    { runningSessions: 0, pendingFinalDeliveries: 0, pendingInboundMessages: 1 },
+    { runningSessions: 0, pendingFinalDeliveries: 0, activeTerminals: 1 },
+    { runningSessions: 0, pendingFinalDeliveries: 0, latestInboundAt: "new" },
+  ])("only commits a synchronous handoff without new work: %j", (state) => {
+    const pause = vi.fn();
+    expect(commitRestartHandoff(state, undefined, pause)).toBe(false);
+    expect(pause).not.toHaveBeenCalled();
+    expect(commitRestartHandoff(state, undefined, pause, true)).toBe(true);
+    expect(pause).toHaveBeenCalledOnce();
+  });
+
   test("waits for terminals and exposes restart commitment before asynchronous card delivery", async () => {
     vi.useFakeTimers();
     let activeTerminals = 1;

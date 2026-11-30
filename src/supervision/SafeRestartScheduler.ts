@@ -5,6 +5,7 @@ export interface ServerActivityState {
   terminalBlockers?: ActiveTerminal[];
   runningSessions: number;
   pendingFinalDeliveries: number;
+  pendingInboundMessages?: number;
   latestInboundAt?: string;
 }
 
@@ -32,7 +33,7 @@ export interface SafeRestartStatus {
 
 export interface SafeRestartSchedulerOptions {
   readActivity(): ServerActivityState;
-  onReady(reason: string, notificationTargets: RestartNotificationTarget[]): void | Promise<void>;
+  onReady(reason: string, notificationTargets: RestartNotificationTarget[]): void | boolean | Promise<void | boolean>;
   onStatus?(status: SafeRestartStatus): void | Promise<void>;
   onStatusError?(error: unknown): void;
   quietPeriodMs?: number;
@@ -54,6 +55,7 @@ export class SafeRestartScheduler {
   private scheduleId = 0;
   private restartImmediatelyIfIdle = false;
   private restartingNow = false;
+  private forcingNow = false;
 
   constructor(private readonly options: SafeRestartSchedulerOptions) {}
 
@@ -63,6 +65,10 @@ export class SafeRestartScheduler {
 
   get restarting(): boolean {
     return this.restartingNow;
+  }
+
+  get forcing(): boolean {
+    return this.forcingNow;
   }
 
   get pendingReason(): string | undefined {
@@ -108,14 +114,13 @@ export class SafeRestartScheduler {
 
   async forceScheduled(expectedScheduleId: number): Promise<boolean> {
     const reason = this.reason;
-    if (!reason || this.scheduleId !== expectedScheduleId) return false;
-    await this.restart(reason, expectedScheduleId, this.options.readActivity());
-    return true;
+    if (!reason || this.restartingNow || this.scheduleId !== expectedScheduleId) return false;
+    return this.restart(reason, expectedScheduleId, this.options.readActivity(), true);
   }
 
   async cancelScheduled(expectedScheduleId: number): Promise<boolean> {
     const reason = this.reason;
-    if (!reason || this.scheduleId !== expectedScheduleId) return false;
+    if (!reason || this.restartingNow || this.scheduleId !== expectedScheduleId) return false;
     const activity = this.options.readActivity();
     const notificationTargets = this.notificationTargetsSnapshot();
     this.clear();
@@ -218,20 +223,28 @@ export class SafeRestartScheduler {
     await this.restart(reason, scheduleId, confirmed);
   }
 
-  private async restart(reason: string, scheduleId: number, activity: ServerActivityState): Promise<void> {
+  private async restart(reason: string, scheduleId: number, activity: ServerActivityState, force = false): Promise<boolean> {
+    if (this.restartingNow) return false;
     this.restartingNow = true;
+    this.forcingNow = force;
     const notificationTargets = this.notificationTargetsSnapshot();
-    this.clear();
-    await this.emitStatus({
-      scheduleId,
-      reason,
-      notificationTargets,
-      phase: "restarting",
-      activity,
-      remainingMs: 0,
-    });
-    try { await this.options.onReady(reason, notificationTargets); }
-    finally { this.restartingNow = false; }
+    try {
+      await this.emitStatus({ scheduleId, reason, notificationTargets, phase: "restarting", activity, remainingMs: 0 });
+      const confirmed = this.options.readActivity();
+      if (this.scheduleId !== scheduleId || !this.reason || (!force && (
+        hasActiveWork(confirmed) || confirmed.pendingFinalDeliveries > 0
+        || confirmed.latestInboundAt !== activity.latestInboundAt
+      ))) return false;
+      if (await this.options.onReady(reason, notificationTargets) === false) return false;
+      if (this.scheduleId === scheduleId) this.clear();
+      return true;
+    } finally {
+      this.restartingNow = false;
+      this.forcingNow = false;
+      this.idleSince = undefined;
+      this.idleInboundAt = undefined;
+      if (this.reason && this.scheduleId === scheduleId) this.restartImmediatelyIfIdle = false;
+    }
   }
 
   private requestPoll(): void {
@@ -285,7 +298,18 @@ export class SafeRestartScheduler {
 }
 
 function hasActiveWork(state: ServerActivityState): boolean {
-  return state.runningSessions > 0 || (state.activeTerminals ?? 0) > 0;
+  return state.runningSessions > 0 || (state.activeTerminals ?? 0) > 0 || (state.pendingInboundMessages ?? 0) > 0;
+}
+
+export function commitRestartHandoff(
+  state: ServerActivityState,
+  expectedInboundAt: string | undefined,
+  pauseInbound: () => void,
+  force = false,
+): boolean {
+  if (!force && (hasActiveWork(state) || state.pendingFinalDeliveries > 0 || state.latestInboundAt !== expectedInboundAt)) return false;
+  pauseInbound();
+  return true;
 }
 
 function normalizedNotificationTarget(
