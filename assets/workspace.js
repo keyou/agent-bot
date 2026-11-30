@@ -402,6 +402,10 @@
         }
       };
       this.navigationViews = new Map([['files',{node:this.navigation,scrollTop:0,pending:0,ready:false,expanded:new Set(),pages:new Map(),restorePages:new Map(),observers:new Set()}]]);
+      this.addEventListener('click',this.keepTreeRow,true);
+      this.addEventListener('mousedown',this.startTreeToggle,true);
+      this.addEventListener('keydown',this.clearTreePointerFocus,true);
+      this.addEventListener('scroll',this.trimTreeScroll,true);
       const filesButton = this.querySelector('[data-list=files]'), changesButton = this.querySelector('[data-list=changes]');
       filesButton.replaceChildren(icon('tree')); filesButton.classList.add('icon-control'); filesButton.title = '项目文件'; filesButton.setAttribute('aria-label','项目文件');
       const count = element('span',undefined,'count-badge'); count.hidden = true; count.setAttribute('aria-hidden','true');
@@ -418,6 +422,10 @@
       this.renderTabs(); this.loadNavigation(); this.updateChangesCount();
     }
     disconnectedCallback() {
+      this.removeEventListener('click',this.keepTreeRow,true);
+      this.removeEventListener('mousedown',this.startTreeToggle,true);
+      this.removeEventListener('keydown',this.clearTreePointerFocus,true);
+      this.removeEventListener('scroll',this.trimTreeScroll,true);
       this.disposeAddressPicker(); window.removeEventListener('resize',this.diffResize);
       this.tabResize.disconnect();
       for (const controller of this.controllers) controller.abort();
@@ -428,6 +436,26 @@
     }
     navigate(action, replace = false) { this.closest('agentbot-workspace').navigate(action,replace); }
     queuePersist() { this.closest('agentbot-workspace').queuePersist(); }
+    startTreeToggle = event => {
+      if (event.button !== 0) return;
+      const summary = event.target.closest('summary'); if (!summary || !this.navigation.contains(summary)) return;
+      this.clearTreePointerFocus(); summary.classList.add('is-pointer-focused');
+      summary.focus({preventScroll:true}); event.preventDefault();
+    };
+    clearTreePointerFocus = event => {
+      if (event && !['Tab','Enter',' ','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+      for (const summary of this.navigation.querySelectorAll('summary.is-pointer-focused')) summary.classList.remove('is-pointer-focused');
+    };
+    keepTreeRow = event => {
+      const summary = event.target.closest('summary'); if (!summary || !this.navigation.contains(summary)) return;
+      this.reserveTreeScroll(this.navigation.scrollTop);
+    };
+    trimTreeScroll = event => { if (event.target === this.navigation) this.reserveTreeScroll(this.navigation.scrollTop); };
+    reserveTreeScroll(top) {
+      const navigation = this.navigation; if (!navigation.clientHeight) return;
+      const tree = navigation.querySelector(':scope > .navigation-tree');
+      if (tree) tree.style.minHeight = top > 0 ? 'calc(100% + '+top+'px)' : '';
+    }
     navigationView(mode) {
       let view = this.navigationViews.get(mode);
       if (!view) { view = {node:this.navigation.cloneNode(false),scrollTop:0,pending:0,ready:false,expanded:new Set(),pages:new Map(),restorePages:new Map(),observers:new Set()}; this.navigationViews.set(mode,view); }
@@ -529,7 +557,11 @@
       if (status) {
         button.setAttribute('aria-label',title+' · '+status.title); button.append(status);
       }
-      button.onclick = () => this.openFile(item.path,changed?'diff':'file',item.originalPath); return button;
+      button.onclick = event => {
+        const selection = window.getSelection();
+        if (event.detail > 0 && selection && !selection.isCollapsed && selection.containsNode(button,true)) return;
+        this.openFile(item.path,changed?'diff':'file',item.originalPath);
+      }; return button;
     }
     updateCurrentFile() {
       const tab = this.tabs.get(this.activeKey), path = tab && ['file','diff'].includes(tab.kind) ? tab.path : undefined, currentPath = projectPath(path);
@@ -645,7 +677,7 @@
             if (!flat.has(path)) flat.set(path,{path,name:path.split('/').pop(),directory:true,ignored:ignored.has(projectPath(path)),changes:directoryChanges.get(projectPath(path))});
           }
         }
-        node.replaceChildren(); const folders = new Map([['',node]]);
+        const list = element('div',undefined,'navigation-tree'); node.replaceChildren(list); const folders = new Map([['',list]]);
         const entries = [...flat.values()].sort((a,b) => a.path.split('/').length-b.path.split('/').length || Number(b.directory)-Number(a.directory) || a.path.localeCompare(b.path,undefined,{numeric:true}));
         for (const item of entries) {
           const parent = folders.get(item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):'');
@@ -658,10 +690,11 @@
           }
           else parent.append(this.createFileButton(item,mode));
         }
-        if (!entries.length) node.append(element('div',data.notice || '没有匹配的文件。','navigation-message'));
-        if (data.gitError) node.append(element('div','读取 Git 状态失败：'+data.gitError,'navigation-message error'));
-        if (data.truncated) node.append(element('div','结果未完整加载（最多扫描 20000 条 / 1 秒，返回 300 个匹配）。请用目录前缀缩小范围，例如 src/名称。','navigation-message'));
+        if (!entries.length) list.append(element('div',data.notice || '没有匹配的文件。','navigation-message'));
+        if (data.gitError) list.append(element('div','读取 Git 状态失败：'+data.gitError,'navigation-message error'));
+        if (data.truncated) list.append(element('div','结果未完整加载（最多扫描 20000 条 / 1 秒，返回 300 个匹配）。请用目录前缀缩小范围，例如 src/名称。','navigation-message'));
         if (mode === this.listMode) this.search.value = view.query;
+        this.reserveTreeScroll(view.filterScrollTop || 0);
         node.scrollTop = view.filterScrollTop || 0; this.listScrollTop = view.filterScrollTop || 0;
         this.updateCurrentFile();
         this.revealFilteredFile();
@@ -680,7 +713,7 @@
       view.generation = generation; view.ready = false;
       if (refresh) { view.preloaded = view.directoryCache = view.rootData = undefined; }
       view.node.setAttribute('aria-label',mode === 'changes'?'未提交改动目录树':'项目文件');
-      const list = element('div'); view.node.replaceChildren(list);
+      const list = element('div',undefined,'navigation-tree'); view.node.replaceChildren(list);
       view.loading = this.loadDirectory(list,'',0,generation,mode); await view.loading;
       if (generation === view.generation) {
         view.ready = true;
@@ -1014,7 +1047,7 @@
     restoreScroll() {
       const current = this.tabs.get(this.activeKey);
       if (current && this.content.clientHeight > 0) { this.content.scrollTop = current.scrollTop; this.content.scrollLeft = current.scrollLeft; }
-      if (this.navigation.clientHeight > 0) this.navigation.scrollTop = this.listScrollTop;
+      if (this.navigation.clientHeight > 0) { this.reserveTreeScroll(this.listScrollTop); this.navigation.scrollTop = this.listScrollTop; }
       if (current && this.renderedKey === this.activeKey) this.restoreHash(current);
       this.centerTreeTarget();
       this.updateDiffNavigation();

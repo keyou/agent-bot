@@ -227,6 +227,7 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   window.cancelAnimationFrame = (id: number) => clearTimeout(id);
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
   window.HTMLElement.prototype.focus = vi.fn();
+  window.getSelection = () => null;
   Object.defineProperty(window.HTMLElement.prototype, "open", { configurable: true,
     get(this: HTMLElement) { return this.hasAttribute("open"); }, set(this: HTMLElement, value: boolean) { this.toggleAttribute("open", value); } });
   const location = new URL(initialUrl || "http://localhost/workspace/token?path=/project"); if (initialEntry) location.searchParams.set("entry", initialEntry);
@@ -339,6 +340,41 @@ test("file and change trees use type icons, changed-file badges and directory co
   expect(f.document.querySelector('.tree-file[title="src/main.ts"] .change-status')!.textContent).toBe('M'); expect(f.document.querySelector('.tree-file[title="src/new.py"] .change-status')!.textContent).toBe('U'); expect(f.document.querySelector('.tree-file[title="README.md"] .change-status')).toBeNull();
   const search=f.document.querySelector('.file-search input') as HTMLInputElement; search.value='src/main'; search.dispatchEvent(new f.document.defaultView!.Event('input')); await vi.waitFor(()=>expect(f.document.querySelector('details[data-filter-directory="src"] .directory-git-status')!.textContent).toBe('2')); expect(f.document.querySelector('.tree-file .change-status')!.textContent).toBe('M');
   (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); const changedFolder=f.document.querySelector('summary[title="src"]')!.parentElement!; changedFolder.setAttribute('open',''); changedFolder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.change-file[title="src/main.ts"]')).not.toBeNull()); expect(f.document.querySelector('.change-file[title="src/main.ts"] .file-icon')!.getAttribute('data-type')).toBe('typescript'); f.document.body.replaceChildren();
+});
+
+test("directory toggles suppress incidental selection without blocking filename selection", async () => {
+  const f = client(null,'',undefined,async () => ({ok:true,json:async()=>({entries:[{name:'src',path:'src',directory:true},{name:'file.ts',path:'file.ts',directory:false}],total:2,totalChanges:0,page:0,totalPages:1})}));
+  await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  const summary = f.document.querySelector('summary') as HTMLElement, filename = f.document.querySelector('.tree-file span') as HTMLElement;
+  const press = (target: HTMLElement, button = 0) => { const event = new f.document.defaultView!.Event('mousedown',{bubbles:true,cancelable:true}); Object.assign(event,{button}); target.dispatchEvent(event); return event; };
+  expect(press(summary.querySelector<HTMLElement>('span')!).defaultPrevented).toBe(true); expect(summary.focus).toHaveBeenCalledWith({preventScroll:true});
+  expect(summary.classList.contains('is-pointer-focused')).toBe(true);
+  const key = (value: string) => { const event = new f.document.defaultView!.Event('keydown',{bubbles:true,cancelable:true}); Object.assign(event,{key:value}); summary.dispatchEvent(event); return event; };
+  key('c'); expect(summary.classList.contains('is-pointer-focused')).toBe(true);
+  expect(key('Tab').defaultPrevented).toBe(false); expect(summary.classList.contains('is-pointer-focused')).toBe(false);
+  expect(press(filename).defaultPrevented).toBe(false); expect(press(summary,2).defaultPrevented).toBe(false);
+  f.document.body.replaceChildren();
+});
+
+test.each(['files','changes'])("selecting a %s filename does not open it or discard the selection", async mode => {
+  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  if (mode === 'changes') { (f.document.querySelector('[data-list=changes]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); }
+  const button = f.document.querySelector(mode === 'files'?'.tree-file':'.change-file') as HTMLButtonElement;
+  const containsNode = vi.fn((node: Node) => node === button);
+  const selection = {isCollapsed:false,containsNode} as unknown as Selection; f.document.defaultView!.getSelection = () => selection;
+  const click = () => { const event = new f.document.defaultView!.Event('click',{bubbles:true,cancelable:true}); Object.assign(event,{button:0,detail:1}); button.dispatchEvent(event); };
+  const calls = f.fetcher.mock.calls.length; click();
+  expect(f.files.dataset.view).toBe('list'); expect(f.fetcher.mock.calls).toHaveLength(calls); expect(containsNode).toHaveBeenCalledWith(button,true); expect(f.document.defaultView!.getSelection()).toBe(selection);
+  containsNode.mockReturnValue(false); click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  expect(f.files.dataset.view).toBe('content'); expect(f.document.querySelector('.content-body')!.textContent).toBe(mode === 'files'?'file:all':'diff:all'); f.document.body.replaceChildren();
+});
+
+test("keyboard filename activation is not blocked by an existing text selection", async () => {
+  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  f.document.defaultView!.getSelection = () => ({isCollapsed:false,containsNode:()=>true} as unknown as Selection);
+  const event = new f.document.defaultView!.Event('click',{bubbles:true,cancelable:true}); Object.assign(event,{button:0,detail:0});
+  f.document.querySelector('.tree-file')!.dispatchEvent(event); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  expect(f.files.dataset.view).toBe('content'); f.document.body.replaceChildren();
 });
 
 test("language icon families cover source aliases and distinguish C/C++ headers", async () => {
