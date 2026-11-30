@@ -11673,6 +11673,80 @@ describe("ProxySessionController", () => {
     expect(runtime.steerTurn).not.toHaveBeenCalled();
   });
 
+  test.each(["/queue", "/nosteer", "/ns"])("retains all images from %s through persistence and queued execution", async (command) => {
+    const { controller, runtime, sessions, remoteSessions, outbound, presenter, store, listeners, config } = fixture();
+    await controller.onMessage(message("active turn"));
+    const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const imagePaths = ["queued_first", "queued_second"].map((key) => path.join(process.cwd(), `${key}.png`));
+    await controller.onMessage({
+      messageId: "queued-images",
+      contextKey: "chat_id:c1",
+      text: `${command} inspect both images`,
+      images: [{ imageKey: "queued_first" }, { imageKey: "queued_second" }],
+    });
+
+    expect(outbound.downloadImage).toHaveBeenCalledTimes(2);
+    expect(runtime.steerTurn).not.toHaveBeenCalled();
+    expect(runtime.startTurn).toHaveBeenCalledOnce();
+    expect(store.listQueuedPrompts(sessionId)).toMatchObject([{
+      text: "inspect both images",
+      localImagePaths: imagePaths,
+      messageId: "queued-images",
+    }]);
+    const reopened = new StateStore(config.storage.sqlitePath);
+    try {
+      expect(reopened.listQueuedPrompts(sessionId)[0]?.localImagePaths).toEqual(imagePaths);
+    } finally {
+      reopened.close();
+    }
+
+    sessions.get(sessionId)!.activeTurnId = undefined;
+    Object.assign(remoteSessions.find((remote) => remote.id === "thr_1")!, { status: "idle", lastTurnStatus: "completed" });
+    for (const listener of listeners) {
+      listener({ type: "turn_completed", sessionId, turnId: "turn_1", finalResponse: "done" });
+    }
+    await vi.waitFor(() => expect(runtime.startTurn).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(runtime.startTurn).mock.calls[1]?.[1]).toEqual({ text: "inspect both images", localImagePaths: imagePaths });
+    expect(presenter.startPendingTurn).toHaveBeenLastCalledWith(
+      sessionId, "chat_id:c1", expect.any(String), undefined, "inspect both images", imagePaths,
+    );
+    expect(store.countQueuedPrompts(sessionId)).toBe(0);
+  });
+
+  test.each(["/queue", "/nosteer"])("passes an image from %s to an idle task without steering", async (command) => {
+    const { controller, runtime, store } = fixture();
+    await controller.onMessage(message("/new"));
+    const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    await controller.onMessage({
+      messageId: "idle-queued-image",
+      contextKey: "chat_id:c1",
+      text: `${command} inspect image`,
+      images: [{ imageKey: "queued_idle" }],
+    });
+    expect(runtime.startTurn).toHaveBeenCalledExactlyOnceWith(sessionId, {
+      text: "inspect image", localImagePaths: [path.join(process.cwd(), "queued_idle.png")],
+    });
+    expect(runtime.steerTurn).not.toHaveBeenCalled();
+    expect(store.countQueuedPrompts(sessionId)).toBe(0);
+  });
+
+  test("does not queue text-only work when a queued image download fails", async () => {
+    const { controller, runtime, outbound, store } = fixture();
+    await controller.onMessage(message("active turn"));
+    const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    vi.mocked(outbound.downloadImage!).mockRejectedValueOnce(new Error("image download failed"));
+    await controller.onMessage({
+      messageId: "failed-queued-image",
+      contextKey: "chat_id:c1",
+      text: "/queue inspect image",
+      images: [{ imageKey: "queued_missing" }],
+    });
+    expect(store.countQueuedPrompts(sessionId)).toBe(0);
+    expect(runtime.startTurn).toHaveBeenCalledOnce();
+    expect(runtime.steerTurn).not.toHaveBeenCalled();
+    expect(outbound.sendText).toHaveBeenCalledWith("chat_id:c1", expect.stringContaining("image download failed"));
+  });
+
   test("queues multiple /queue and /nosteer prompts, cancels one, and starts the rest in FIFO order", async () => {
     const { controller, runtime, sessions, remoteSessions, outbound, store, listeners } = fixture();
     await controller.onMessage(message("active turn"));

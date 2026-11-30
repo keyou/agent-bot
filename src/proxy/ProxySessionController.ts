@@ -2439,7 +2439,7 @@ export class ProxySessionController {
         );
         return;
       case "nosteer":
-        await this.enqueueNoSteerPrompt(contextKey, command.text, messageId, replyTarget);
+        await this.enqueueNoSteerPrompt(contextKey, command.text, messageId, replyTarget, localImagePaths);
         return;
       case "sessions":
         await this.outbound.sendText(contextKey, LIST_SESSIONS_STARTED_MESSAGE);
@@ -3446,9 +3446,10 @@ export class ProxySessionController {
     text: string,
     messageId?: string,
     replyTarget?: MessageReplyTarget,
+    localImagePaths?: string[],
   ): Promise<void> {
     const record = this.requireCurrentSession(contextKey);
-    const queued = this.persistQueuedPrompt(record.localSessionId, contextKey, text, { messageId, replyTarget });
+    const queued = this.persistQueuedPrompt(record.localSessionId, contextKey, text, { messageId, replyTarget, localImagePaths });
     this.store.audit(contextKey, "queued_prompt_added", {
       promptId: queued.promptId,
       localSessionId: record.localSessionId,

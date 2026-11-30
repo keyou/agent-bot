@@ -8,6 +8,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 - Show optional TraeX model-capacity queue state and positions in the existing thinking card and Turn Preview, including context-compaction queueing. Persist queue events, clear stale hints on output/settlement, and log only state/position transitions without changing Codex/ACP execution, settings, or Prompt queue behavior.
 
+- Preserve all attached images when manually queuing Prompts with `/queue`, `/nosteer`, or `/ns`, including persistence and later Agent execution, instead of silently submitting text-only work.
+
 ## [0.1.27-alpha.1] - 2026-11-28
 
 - Keep Turn Preview file-list, tool and reasoning disclosure states when returning from a file/diff page or reloading the same history entry. Restore only expanded lazy details, isolate state by Turn, and resume live updates after back-forward cache restoration.
