@@ -1,5 +1,5 @@
 import type { MessageReplyTarget } from "../feishu/types.js";
-import type { ApprovalRequest, PlanStep, ToolState } from "../runtime/types.js";
+import type { ApprovalRequest, ModelQueueStatus, PlanStep, ToolState } from "../runtime/types.js";
 
 export type TurnViewStatus =
   | "starting"
@@ -53,6 +53,7 @@ export interface TurnViewState {
   projectCwd?: string;
   replyTarget?: MessageReplyTarget;
   status: TurnViewStatus;
+  modelQueue?: ModelQueueStatus;
   /** Execution uncertainty, independent of transport connectivity and final delivery. */
   statusMessage?: string;
   startedAt: number;

@@ -10,6 +10,20 @@ export function isSettledTurnStatus(status: string): boolean {
   return status === "unknown" || isTerminalTurnStatus(status);
 }
 
+export function modelQueueLabel(
+  state: Pick<TurnViewState, "status" | "modelQueue">,
+  language: "zh" | "en" = "zh",
+): string | undefined {
+  const queue = state.modelQueue;
+  if (!queue || queue.state === "ready" || isSettledTurnStatus(state.status) || state.status === "waiting_for_approval") return undefined;
+  const label = queue.operation === "contextCompaction"
+    ? language === "zh" ? "上下文压缩排队中" : "Context compaction queued"
+    : language === "zh" ? "模型排队中" : "Model queued";
+  return queue.position !== undefined && Number.isSafeInteger(queue.position) && queue.position >= 0
+    ? `${label} · ${language === "zh" ? `第 ${queue.position} 位` : `Position ${queue.position}`}`
+    : label;
+}
+
 export function canApplyTurnEvent(
   state: Pick<TurnViewState, "sessionId" | "turnId" | "status">,
   event: AgentEvent,

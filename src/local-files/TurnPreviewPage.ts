@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { approvalActivityId } from "../presentation/TurnStateReducer.js";
-import { isSettledTurnStatus } from "../presentation/turnStatus.js";
+import { isSettledTurnStatus, modelQueueLabel } from "../presentation/turnStatus.js";
 import path from "node:path";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
 import MarkdownIt from "markdown-it";
@@ -756,7 +756,7 @@ export function renderTurnPreviewSnapshot(
     content: sections,
     metadata: renderMetadata(state, language),
     status: state.status,
-    statusLabel: statusLabel(state.status, language),
+    statusLabel: modelQueueLabel(state, language) ?? statusLabel(state.status, language),
     terminal,
   };
 }

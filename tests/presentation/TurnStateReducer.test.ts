@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import {
   appendSteerMessage,
+  continueTurnView,
   createTurnViewState,
   hydrateTurnViewState,
   reduceTurnEvent,
@@ -20,6 +21,27 @@ function event(type: AgentEvent["type"], fields: Record<string, unknown>): Agent
 }
 
 describe("TurnStateReducer", () => {
+  test("keeps optional model queue status separate from execution, activities and usage", () => {
+    const initial = reduceTurnEvent(createTurnViewState("s1", "turn_1", 1000), event("turn_started", { startedAt: 1000 }));
+    const queue = { state: "waiting" as const, position: 0, operation: "contextCompaction" as const };
+    const queued = reduceTurnEvent(initial, event("model_queue_updated", { queue }));
+    expect(queued.modelQueue).toEqual(queue);
+    expect(queued.status).toBe("running");
+    expect(queued.activities).toBe(initial.activities);
+    expect(queued.modelCallCount).toBe(initial.modelCallCount);
+    expect(reduceTurnEvent(queued, event("model_queue_updated", { queue: { state: "queued" } })).modelQueue).toEqual({ state: "queued" });
+    expect(reduceTurnEvent(queued, event("model_queue_updated", { queue: { state: "ready" } })).modelQueue).toBeUndefined();
+    expect(continueTurnView(queued, "turn_2", 2000).modelQueue).toBeUndefined();
+    expect(reduceTurnEvent(queued, event("model_queue_updated", { turnId: "other", queue }))).toBe(queued);
+    for (const type of ["turn_completed", "turn_failed", "turn_cancelled", "turn_status_unknown"] as const) {
+      const settled = reduceTurnEvent(queued, event(type, { finalResponse: "Done", message: "Ended" }));
+      expect(settled.modelQueue).toBeUndefined();
+      expect(reduceTurnEvent(settled, event("model_queue_updated", { queue }))).toBe(settled);
+    }
+    const hydrated = hydrateTurnViewState(queued, { turnId: "turn_1", status: "completed", items: [], finalResponse: "Done" });
+    expect(hydrated.modelQueue).toBeUndefined();
+  });
+
   test.each([false, true])("keeps terminal adjudication monotonic in full=%s projections", (full) => {
     const initial = createTurnViewState("s1", "turn_1", 1000);
     for (const type of ["turn_completed", "turn_cancelled", "turn_failed"] as const) {

@@ -11,6 +11,84 @@ import * as traePlanEntry from "../../src/codex/TraePlanEntry.js";
 import { PROVIDER_SWITCH_EMPTY, ProviderSwitchError } from "../../src/codex/ProviderSwitch.js";
 
 describe("CodexRuntime", () => {
+  test("forwards and deduplicates TraeX queue status without changing execution or submitting RPCs", async () => {
+    const client = new FakeAppServerClient();
+    const log = logger();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, log);
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent((event) => events.push(event));
+    await runtime.createSession({ localSessionId: "s1", agentName: "traex", cwd: process.cwd(), permissionMode: "auto" });
+    const turnId = await runtime.startTurn("s1", "hello");
+    client.requests.length = 0;
+    log.info.mockClear();
+    const queue = (fields: Record<string, unknown>) => client.emit("queue/status", { threadId: "thr_1", turnId, ...fields });
+    queue({ state: "queued" });
+    queue({ state: "waiting", position: 5 });
+    queue({ state: "waiting", position: 5 });
+    queue({ state: "waiting", position: 0, operation: "contextCompaction" });
+    queue({ state: "waiting", position: 0, operation: "contextCompaction", message: "updated notice" });
+    queue({ state: "ready" });
+    queue({ state: "ready" });
+    expect(events.filter((event) => event.type === "model_queue_updated").map((event) => event.queue)).toEqual([
+      { state: "queued" }, { state: "waiting", position: 5 },
+      { state: "waiting", position: 0, operation: "contextCompaction" },
+      { state: "waiting", position: 0, operation: "contextCompaction", message: "updated notice" }, { state: "ready" },
+    ]);
+    expect(log.info).toHaveBeenCalledTimes(4);
+    expect(log.info).toHaveBeenCalledWith(expect.objectContaining({ state: "waiting", position: 5, source: "queue/status" }),
+      "App Server model queue status changed.");
+    expect(client.requests).toEqual([]);
+    expect(runtime.getSession("s1")?.activeTurnId).toBe(turnId);
+    const before = events.length;
+    for (const invalid of [{ threadId: "other" }, { turnId: "old" }, { state: "unknown" }, { position: -1 }]) {
+      queue({ state: "waiting", position: 3, ...invalid });
+    }
+    expect(events).toHaveLength(before);
+    expect(client.requests).toEqual([]);
+    client.emit("turn/completed", { threadId: "thr_1", turn: { id: turnId, status: "completed" } });
+    const after = events.length;
+    queue({ state: "waiting", position: 1 });
+    expect(events).toHaveLength(after);
+  });
+
+  test("clears queue status on real model output even when queue-end was omitted", async () => {
+    const client = new FakeAppServerClient();
+    const log = logger();
+    const runtime = new CodexRuntime(provider(client), log);
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent((event) => events.push(event));
+    await runtime.createSession({ localSessionId: "s1", agentName: "traex", cwd: process.cwd(), permissionMode: "auto" });
+    const turnId = await runtime.startTurn("s1", "hello");
+    const queued = () => client.emit("queue/status", { threadId: "thr_1", turnId, state: "waiting", position: 2 });
+    queued();
+    client.emit("item/agentMessage/delta", { threadId: "thr_1", turnId, itemId: "answer", delta: "Working" });
+    expect(events.slice(-2)).toMatchObject([
+      { type: "model_queue_updated", queue: { state: "ready" } }, { type: "progress", text: "Working" },
+    ]);
+    expect(log.info).toHaveBeenCalledWith(expect.objectContaining({ state: "ready", source: "progress" }),
+      "App Server model queue status changed.");
+    queued();
+    expect(events.at(-1)).toMatchObject({ type: "model_queue_updated", queue: { state: "waiting", position: 2 } });
+    client.emit("item/started", { threadId: "thr_1", turnId, item: { id: "cmd", type: "commandExecution", command: "echo ok", status: "inProgress" } });
+    expect(events.slice(-2)).toMatchObject([
+      { type: "model_queue_updated", queue: { state: "ready" } }, { type: "tool_started" },
+    ]);
+  });
+
+  test("keeps ordinary Codex notifications unchanged without requiring the TraeX extension", async () => {
+    const client = new FakeAppServerClient();
+    const log = logger();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "codex" }, log);
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent((event) => events.push(event));
+    await runtime.createSession({ localSessionId: "s1", agentName: "codex", cwd: process.cwd(), permissionMode: "auto" });
+    const turnId = await runtime.startTurn("s1", "hello");
+    client.emit("item/agentMessage/delta", { threadId: "thr_1", turnId, itemId: "answer", delta: "Done" });
+    client.emit("turn/completed", { threadId: "thr_1", turn: { id: turnId, status: "completed" } });
+    expect(events.some((event) => event.type === "model_queue_updated")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "turn_completed", finalResponse: "Done" });
+    expect(log.info).not.toHaveBeenCalledWith(expect.anything(), "App Server model queue status changed.");
+  });
 
   describe("Responses continuation recovery", () => {
     const message = JSON.stringify({ type: "error", status: 400, error: {

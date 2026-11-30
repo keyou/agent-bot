@@ -26,6 +26,22 @@ function setup() {
   return journal;
 }
 
+test("persists optional model queue events and clears them through journal replay", () => {
+  const journal = setup();
+  journal.event({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 7 } });
+  expect(journal.load("t")?.modelQueue).toEqual({ state: "waiting", position: 7 });
+  journal.close();
+  const reopened = new TurnPreviewJournal(journal.directory);
+  journals.push(reopened);
+  expect(reopened.load("t")?.modelQueue).toEqual({ state: "waiting", position: 7 });
+  reopened.event({ ...identity, type: "model_queue_updated", queue: { state: "ready" } });
+  expect(reopened.load("t")?.modelQueue).toBeUndefined();
+  reopened.event({ ...identity, type: "model_queue_updated", queue: { state: "queued" } });
+  reopened.event({ ...identity, type: "turn_completed", finalResponse: "Done" });
+  reopened.event({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 1 } });
+  expect(reopened.load("t")?.modelQueue).toBeUndefined();
+});
+
 test("uses a single hash-sharded path and creates only the required buckets on write", () => {
   const journal = setup();
   expect(fs.readdirSync(journal.directory)).toEqual([]);

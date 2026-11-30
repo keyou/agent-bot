@@ -68,8 +68,16 @@ export interface ApprovalRequest {
   options: Array<{ id: ApprovalDecision; label: string }>;
 }
 
+export interface ModelQueueStatus {
+  state: "queued" | "waiting" | "ready";
+  position?: number;
+  message?: string;
+  operation?: "contextCompaction";
+}
+
 export type AgentEvent =
   | { type: "turn_started"; sessionId: string; turnId: string; startedAt: number }
+  | { type: "model_queue_updated"; sessionId: string; turnId: string; queue: ModelQueueStatus }
   | { type: "agent_text_delta"; sessionId: string; turnId: string; text: string; replacesActivityId?: string }
   | {
       type: "token_usage_updated";

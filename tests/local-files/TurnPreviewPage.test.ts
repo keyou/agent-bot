@@ -23,6 +23,31 @@ function state(tool?: Partial<ToolState>): TurnViewState {
 }
 
 describe("Turn Preview", () => {
+  test.each(["zh", "en"] as const)("shows optional model queue status in %s live snapshots and incremental patches", (language) => {
+    const original = state();
+    const queued = { ...original, modelQueue: { state: "waiting" as const, position: 5, message: "<script>bad()</script>" } };
+    const label = language === "zh" ? "模型排队中 · 第 5 位" : "Model queued · Position 5";
+    for (const view of [renderTurnPreviewSnapshot(queued, undefined, language),
+      renderTurnPreviewPatch(queued, new Set(), new Set(), () => undefined, language)]) {
+      expect(view.statusLabel).toBe(label);
+      expect(view.status).toBe("running");
+      expect(view.terminal).toBe(false);
+      expect(view.content).not.toContain("bad()");
+    }
+    const { document } = parseHTML(renderTurnPreviewPage({ state: queued, eventsUrl: "/events", scriptPath: "/client.js", language }));
+    expect(document.querySelector("#turn-status")?.textContent).toBe(label);
+    expect(renderTurnPreviewSnapshot({ ...queued, modelQueue: { state: "queued", operation: "contextCompaction" } }, undefined, language).statusLabel)
+      .toBe(language === "zh" ? "上下文压缩排队中" : "Context compaction queued");
+    const normal = renderTurnPreviewSnapshot(original, undefined, language);
+    expect(renderTurnPreviewSnapshot({ ...queued, modelQueue: { state: "ready" } }, undefined, language)).toEqual(normal);
+    expect(renderTurnPreviewSnapshot({ ...queued, modelQueue: { state: "waiting" } }, undefined, language).statusLabel)
+      .toBe(language === "zh" ? "模型排队中" : "Model queued");
+    for (const status of ["completed", "cancelled", "failed", "unknown", "waiting_for_approval"] as const) {
+      expect(renderTurnPreviewSnapshot({ ...queued, status }, undefined, language).statusLabel)
+        .toBe(renderTurnPreviewSnapshot({ ...original, status }, undefined, language).statusLabel);
+    }
+  });
+
   test("shows unverified execution without an elapsed timer or a false completion", () => {
     const unknown = reduceTurnEvent(state(), { type: "turn_status_unknown", sessionId: "session", turnId: "turn", message: "lost <connection>" });
     const view = renderTurnPreviewSnapshot(unknown);

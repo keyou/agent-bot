@@ -1,5 +1,13 @@
 import { z } from "zod";
-import type { PlanStep, ToolState } from "../runtime/types.js";
+import type { ModelQueueStatus, PlanStep, ToolState } from "../runtime/types.js";
+
+// Optional TraeX extension; ordinary Codex notifications need no queue fields.
+const modelQueueStatus = z.object({
+  state: z.enum(["queued", "waiting", "ready"]),
+  position: z.number().int().min(0).max(4_294_967_295).nullish(),
+  message: z.string().nullish(),
+  operation: z.enum(["contextCompaction"]).nullish(),
+});
 
 const modeChangeRequest = z.object({
   requestId: z.string().min(1),
@@ -16,6 +24,7 @@ const modeChangeResolution = z.object({
 
 export type MappedCodexNotification =
   | { kind: "turn_started"; threadId: string; turnId: string; startedAt?: number }
+  | { kind: "model_queue"; threadId: string; turnId: string; queue: ModelQueueStatus }
   | { kind: "runtime_error"; threadId: string; turnId: string; message: string; willRetry: boolean }
   | {
       kind: "token_usage";
@@ -75,6 +84,18 @@ export function mapCodexNotification(method: string, params: unknown): MappedCod
   const threadId = stringValue(params.threadId);
   const turnId = stringValue(params.turnId) ?? (isRecord(params.turn) ? stringValue(params.turn.id) : undefined);
   if (!threadId || !turnId) return undefined;
+
+  if (method === "queue/status") {
+    const parsed = modelQueueStatus.safeParse(params);
+    if (!parsed.success) return undefined;
+    const { state, position, message, operation } = parsed.data;
+    return { kind: "model_queue", threadId, turnId, queue: {
+      state,
+      ...(position == null ? {} : { position }),
+      ...(message == null ? {} : { message: message.slice(0, 1_000) }),
+      ...(operation == null ? {} : { operation }),
+    } };
+  }
 
   if (method === "error" && isRecord(params.error)) {
     const message = formatCodexError(params.error);

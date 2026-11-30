@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { approvalActivityId } from "../presentation/TurnStateReducer.js";
+import { modelQueueLabel } from "../presentation/turnStatus.js";
 import path from "node:path";
 import type { JsonValue } from "../acp/acpTypes.js";
 import type { RuntimeSession } from "../acp/AcpSessionManager.js";
@@ -1321,7 +1322,7 @@ export class CardRenderer {
       );
     }
     return turnCard(
-      turnTitle(state.status, state.prompt ?? state.taskTitle),
+      turnTitle(state.status, state.prompt ?? state.taskTitle, modelQueueLabel(state)),
       turnTemplate(state.status),
       elements,
       renderTurnSubtitle(state),
@@ -1333,6 +1334,8 @@ export class CardRenderer {
       ? `任务执行详情：${truncateText(state.taskTitle.replace(/\s+/g, " ").trim(), 60)}`
       : "任务执行详情";
     const elements = [markdown(`Turn: \`${state.turnId}\``)];
+    const queueLabel = modelQueueLabel(state);
+    if (queueLabel) elements.push(markdown(`**${queueLabel}**`));
     if (provenance) {
       const labels: Record<ExecutionProvenance["trigger"], string> = {
         user: "用户消息", queue: "排队消息", schedule: "定时任务", recovery: "未提交请求恢复",
@@ -2765,7 +2768,7 @@ function persistedTaskStatus(sessionStatus: string, lastTurnStatus?: string): st
   return labels[lastTurnStatus ?? sessionStatus] ?? lastTurnStatus ?? sessionStatus;
 }
 
-function turnTitle(status: TurnViewStatus, prompt?: string): string {
+function turnTitle(status: TurnViewStatus, prompt?: string, queueLabel?: string): string {
   if (status === "unknown") return `待核实${prompt ? `：${truncateTurnPrompt(prompt)}` : ""}`;
   const reactionEmoji = status === "completed"
     ? "✅"
@@ -2786,7 +2789,8 @@ function turnTitle(status: TurnViewStatus, prompt?: string): string {
           ? "等待确认"
           : "正在处理";
   const compactPrompt = truncateTurnPrompt(prompt);
-  const title = compactPrompt ? `${currentStatus}：${compactPrompt}` : currentStatus;
+  const label = queueLabel ?? currentStatus;
+  const title = compactPrompt ? `${label}：${compactPrompt}` : label;
   return `${reactionEmoji} ${title}`;
 }
 

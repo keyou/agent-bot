@@ -98,6 +98,7 @@ export function hydrateTurnViewState(summary: TurnViewState, details: RemoteTurn
   return {
     ...state,
     status: details.status,
+    modelQueue: undefined,
     completedAt,
     durationMs: details.durationMs ?? (completedAt === undefined || details.startedAt === undefined
       ? undefined : Math.max(0, completedAt - details.startedAt)),
@@ -143,7 +144,9 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
 
   switch (event.type) {
     case "turn_started":
-      return { ...state, status: "running", startedAt: event.startedAt };
+      return { ...state, status: "running", startedAt: event.startedAt, modelQueue: undefined };
+    case "model_queue_updated":
+      return { ...state, modelQueue: event.queue.state === "ready" ? undefined : { ...event.queue } };
     case "agent_text_delta":
       return {
         ...state,
@@ -346,6 +349,7 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
       return {
         ...state,
         status: "completed",
+        modelQueue: undefined,
         statusMessage: undefined,
         error: undefined,
         activeTool: undefined,
@@ -364,6 +368,7 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
       return {
         ...state,
         status: "cancelled",
+        modelQueue: undefined,
         statusMessage: event.message,
         activeTool: undefined,
         approval: undefined,
@@ -376,6 +381,7 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
       return {
         ...state,
         status: "failed",
+        modelQueue: undefined,
         statusMessage: undefined,
         activeTool: undefined,
         approval: undefined,
@@ -388,6 +394,7 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
       return {
         ...state,
         status: "unknown",
+        modelQueue: undefined,
         statusMessage: event.message,
         activeTool: undefined,
         approval: undefined,
@@ -408,7 +415,7 @@ export function continueTurnView(state: TurnViewState, turnId: string, startedAt
   return { ...state, turnId, previewTurnId: state.previewTurnId ?? state.turnId,
     continuedFromTurnId: state.turnId, continuedToTurnId: undefined, segmentStartedAt: startedAt,
     status: "running", completedAt: undefined, durationMs: undefined, finalResponse: undefined,
-    error: undefined, statusMessage: undefined, approval: undefined, activeTool: undefined, assistantText: "", progressText: undefined };
+    error: undefined, statusMessage: undefined, modelQueue: undefined, approval: undefined, activeTool: undefined, assistantText: "", progressText: undefined };
 }
 
 function approvalHistoryText(request: ApprovalRequest, decision?: ApprovalDecision, automatic = false): string {

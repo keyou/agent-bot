@@ -46,6 +46,22 @@ function createFixture(delivered = false, renderer?: CardRenderer) {
 }
 
 describe("FeishuTurnPresenter", () => {
+  test("updates queue positions in place, persists them and sends no additional progress or final cards", async () => {
+    const { presenter, outbound, store } = createFixture();
+    const identity = { sessionId: "s1", turnId: "turn_1" };
+    await presenter.onEvent({ ...identity, type: "turn_started", startedAt: Date.now() });
+    await presenter.onEvent({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 4 } });
+    await vi.waitFor(() => expect(JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1))).toContain("模型排队中 · 第 4 位"));
+    expect(store.saveTurnSnapshot).toHaveBeenCalledWith("turn_1", "s1", expect.objectContaining({ modelQueue: { state: "waiting", position: 4 } }), "chat_id:c1");
+    expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+    expect(outbound.sendMarkdown).not.toHaveBeenCalled();
+    await presenter.onEvent({ ...identity, type: "model_queue_updated", queue: { state: "ready" } });
+    await vi.waitFor(() => expect(JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1))).not.toContain("排队中"));
+    await presenter.onEvent(completed());
+    expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+    expect(outbound.sendMarkdown).toHaveBeenCalledOnce();
+  });
+
   test("keeps one card for unknown execution and delivers a later authoritative answer once", async () => {
     const { presenter, outbound } = createFixture();
     await presenter.onEvent({ type: "turn_started", sessionId: "s1", turnId: "turn_1", startedAt: Date.now() });

@@ -743,6 +743,31 @@ describe("Turn Preview incremental client", () => {
     expect(outputText?.textContent).toContain("More information");
   });
 
+  test.each(["update", "patch"] as const)("queue-only %s events update the header without replacing tools or images", (event) => {
+    const input = initialState();
+    const client = startClient(input);
+    const update = (state: TurnViewState) => {
+      if (event === "update") client.update(state);
+      else client.listeners.get("patch")!({ data: JSON.stringify(renderTurnPreviewPatch(state, new Set(), new Set(), localFileUrl, "zh")) });
+      client.flushFrames();
+    };
+    update(input);
+    const details = client.element("details");
+    details.setAttribute("open", "");
+    const image = client.element(".tool-image img");
+    const imageAttributes = vi.spyOn(image, "setAttribute");
+    for (const position of [7, 7, 3, 0]) {
+      update({ ...input, modelQueue: { state: "waiting", position } });
+      expect(client.element("#turn-status").textContent).toBe(`模型排队中 · 第 ${position} 位`);
+      expect(client.element("details")).toBe(details);
+      expect(details.hasAttribute("open")).toBe(true);
+      expect(client.element(".tool-image img")).toBe(image);
+    }
+    update({ ...input, modelQueue: { state: "ready" } });
+    expect(client.element("#turn-status").textContent).toBe("正在处理");
+    expect(imageAttributes).not.toHaveBeenCalled();
+  });
+
   test.each(["update", "patch"] as const)("metadata-only and duplicate %s events do not touch the content DOM or reset scroll", (event) => {
     const input = initialState();
     const tool = input.activities[0];

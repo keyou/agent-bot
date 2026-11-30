@@ -12,6 +12,7 @@ import type {
   ModelOption,
   ModelListResult,
   ModelProviderOption,
+  ModelQueueStatus,
   PermissionMode,
   RemoteSessionActivity,
   RemoteSessionMetrics,
@@ -88,6 +89,7 @@ export interface AppServerClientProvider {
 
 interface CodexSession extends RuntimeSession {
   activeTurnStartedAt?: number;
+  modelQueue?: ModelQueueStatus;
   terminalTurnIds: Set<string>;
   modeChangeRequestIds: Set<string>;
   planContinuationTurnId?: string;
@@ -1373,6 +1375,7 @@ export class CodexRuntime implements AgentRuntime {
       this.adoptTurn(session, mapped.turnId, mapped.startedAt ?? Date.now());
       return;
     }
+    if (mapped.kind === "model_queue" && session.activeTurnId !== mapped.turnId) return;
     if (!session.activeTurnId || session.activeTurnId !== mapped.turnId) {
       this.logger.debug(
         { sessionId: session.localSessionId, activeTurnId: session.activeTurnId, notificationTurnId: mapped.turnId, method },
@@ -1384,7 +1387,9 @@ export class CodexRuntime implements AgentRuntime {
       return;
     }
     const sessionId = session.localSessionId;
-    if (mapped.kind === "mode_change_requested") {
+    if (mapped.kind === "model_queue") {
+      this.updateModelQueue(session, mapped.turnId, mapped.queue);
+    } else if (mapped.kind === "mode_change_requested") {
       const requestId = `mode:${mapped.threadId}:${mapped.requestId}`;
       if (session.modeChangeRequestIds.has(requestId)) return;
       session.modeChangeRequestIds.add(requestId);
@@ -1727,6 +1732,7 @@ export class CodexRuntime implements AgentRuntime {
       if (session.turnCount !== undefined) session.turnCount += 1;
     }
     session.activeTurnId = turnId;
+    session.modelQueue = undefined;
     session.responseFailureTurnId = undefined;
     session.activeTurnStartedAt = startedAt;
     session.planContinuationTurnId = undefined;
@@ -1880,7 +1886,37 @@ export class CodexRuntime implements AgentRuntime {
       && pending.targetMode === "default") session.planContinuationTurnId = pending.turnId;
   }
 
+  private updateModelQueue(
+    session: CodexSession, turnId: string, queue: ModelQueueStatus,
+    source: RuntimeEvent["type"] | "queue/status" = "queue/status",
+  ): void {
+    const previous = session.modelQueue;
+    const changed = previous?.state !== queue.state || previous?.position !== queue.position
+      || previous?.operation !== queue.operation;
+    if (!changed && previous?.message === queue.message) return;
+    session.modelQueue = queue;
+    if (changed) this.logger.info({
+      sessionId: session.localSessionId, turnId, state: queue.state, source,
+      position: queue.position, operation: queue.operation,
+    }, "App Server model queue status changed.");
+    this.emit({ type: "model_queue_updated", sessionId: session.localSessionId, turnId, queue });
+  }
+
   private emit(event: RuntimeEvent): void {
+    const session = this.sessions.get(event.sessionId);
+    if (session?.modelQueue && session.modelQueue.state !== "ready" && (
+      event.type === "agent_text_delta" && event.text.trim().length > 0
+      || event.type === "progress" && event.severity !== "warning" && event.text.trim().length > 0
+      || event.type === "reasoning_delta" && event.text.trim().length > 0
+      || event.type === "tool_started"
+      || event.type === "token_usage_updated"
+      || event.type === "approval_requested"
+      || event.type === "turn_completed" || event.type === "turn_cancelled" || event.type === "turn_failed"
+      || event.type === "turn_status_unknown"
+      || event.type === "context_compaction" && event.phase === "completed"
+    )) {
+      this.updateModelQueue(session, event.turnId, { state: "ready", operation: session.modelQueue.operation }, event.type);
+    }
     if (event.type === "turn_completed" || event.type === "turn_cancelled" || event.type === "turn_failed") {
       for (const [requestId, pending] of this.modeChanges) {
         if (pending.sessionId !== event.sessionId || pending.turnId !== event.turnId) continue;

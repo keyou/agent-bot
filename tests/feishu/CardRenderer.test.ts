@@ -4,6 +4,28 @@ import type { RuntimeSession } from "../../src/acp/AcpSessionManager.js";
 import { CardRenderer } from "../../src/feishu/CardRenderer.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
 
+test("shows model queue positions on the same running card without changing Codex status or controls", () => {
+  const renderer = new CardRenderer();
+  const input = { ...state(), status: "running" as const };
+  expect(renderer.renderTurn(input)).toMatchObject({ header: { title: { content: expect.stringContaining("正在处理") } } });
+  for (const position of [undefined, 0, 7]) {
+    const queued = { ...input, modelQueue: { state: "waiting" as const, position, message: "<img src=x>" } };
+    const label = position === undefined ? "模型排队中" : `模型排队中 · 第 ${position} 位`;
+    const card = renderer.renderTurn(queued, "https://preview.test/turn");
+    expect(card).toMatchObject({ header: { title: { content: expect.stringContaining(label) } } });
+    expect(JSON.stringify(renderer.renderTurnDetails(queued))).toContain(label);
+    expect(JSON.stringify(card)).toContain("turn_cancel");
+    expect(JSON.stringify(card)).toContain("Preview");
+    expect(JSON.stringify(card)).not.toContain("<img src=x>");
+  }
+  const compacting = { ...input, modelQueue: { state: "queued" as const, operation: "contextCompaction" as const } };
+  expect(JSON.stringify(renderer.renderTurn(compacting))).toContain("上下文压缩排队中");
+  for (const status of ["completed", "cancelled", "failed", "unknown", "waiting_for_approval"] as const) {
+    expect(JSON.stringify(renderer.renderTurn({ ...compacting, status }))).not.toContain("排队中");
+  }
+  expect(renderer.renderTurn({ ...input, modelQueue: { state: "ready" } })).toEqual(renderer.renderTurn(input));
+});
+
 test("command cards retain the independent terminal link in running and completed states", () => {
   for (const status of ["running", "completed"] as const) {
     const card = JSON.stringify(new CardRenderer().renderShellCommandCard({

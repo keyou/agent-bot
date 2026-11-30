@@ -863,6 +863,7 @@ function brandedFinalChunks(response: string, maxLength: number): string[] {
 function eventPriority(event: AgentEvent): "normal" | "critical" {
   if (
     event.type === "turn_started"
+    || event.type === "model_queue_updated"
     || event.type === "approval_requested"
     || event.type === "approval_resolved"
     || event.type === "tool_started"

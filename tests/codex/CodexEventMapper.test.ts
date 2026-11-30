@@ -2,6 +2,31 @@ import { describe, expect, test } from "vitest";
 import { mapCodexNotification } from "../../src/codex/CodexEventMapper.js";
 
 describe("mapCodexNotification", () => {
+  test.each(["queued", "waiting", "ready"] as const)("maps optional TraeX queue state %s", (state) => {
+    expect(mapCodexNotification("queue/status", {
+      threadId: "thr_1", turnId: "turn_1", state, position: null, message: null, operation: null,
+    })).toEqual({ kind: "model_queue", threadId: "thr_1", turnId: "turn_1", queue: { state } });
+    expect(mapCodexNotification("queue/status", {
+      threadId: "thr_1", turnId: "turn_1", state, position: 0, message: "Waiting", operation: "contextCompaction", futureField: true,
+    })).toMatchObject({ kind: "model_queue", queue: { state, position: 0, message: "Waiting", operation: "contextCompaction" } });
+  });
+
+  test.each([
+    { state: "other" }, { position: -1 }, { position: 1.5 }, { position: "3" },
+    { position: 4_294_967_296 }, { position: NaN }, { operation: "other" }, { message: {} },
+    { threadId: undefined }, { turnId: undefined },
+  ])("ignores malformed or unknown queue extensions: %j", (invalid) => {
+    expect(mapCodexNotification("queue/status", {
+      threadId: "thr_1", turnId: "turn_1", state: "waiting", ...invalid,
+    })).toBeUndefined();
+  });
+
+  test("does not confuse the thread submission queue with model queue notifications", () => {
+    expect(mapCodexNotification("thread/queue/changed", { threadId: "thr_1", turnId: "turn_1", state: "queued" })).toBeUndefined();
+    expect(mapCodexNotification("queue/status", { threadId: "thr_1", turnId: "turn_1", state: "queued", message: "x".repeat(2_000) }))
+      .toMatchObject({ queue: { message: "x".repeat(1_000) } });
+  });
+
   test.each([true, false])("maps runtime errors without losing willRetry=%s", (willRetry) => {
     expect(mapCodexNotification("error", {
       threadId: "thr_1", turnId: "turn_1", willRetry,
