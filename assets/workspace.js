@@ -205,8 +205,11 @@
   };
   class WorkspaceScrollbars {
     constructor(host) {
-      this.host = host; this.hovered = new Set(); this.recent = new Map(); this.entries = new Map();
+      this.host = host; this.hovered = new Set(); this.recent = new Map(); this.entries = new Map(); this.targets = new WeakMap();
       this.layer = element('div',undefined,'workspace-scrollbars'); this.layer.setAttribute('aria-hidden','true'); host.append(this.layer);
+      this.layer.addEventListener('pointerdown',this.startDrag); this.layer.addEventListener('pointermove',this.moveDrag);
+      this.layer.addEventListener('pointerup',this.endDrag); this.layer.addEventListener('pointercancel',this.endDrag); this.layer.addEventListener('lostpointercapture',this.endDrag);
+      this.layer.addEventListener('wheel',this.wheel,{passive:false});
       host.addEventListener('pointerover',this.pointer); host.addEventListener('pointerout',this.pointer);
       host.addEventListener('scroll',this.scrolled,true); host.addEventListener('load',this.queue,true); window.addEventListener('resize',this.queue);
       this.observer = new window.MutationObserver(records => { if (records.some(record => !this.layer.contains(record.target))) this.queue(); });
@@ -216,8 +219,60 @@
       if (event.pointerType === 'touch') return;
       this.hovered.clear();
       let node = event.type === 'pointerout' ? event.relatedTarget : event.target;
+      node = this.targets.get(node?.closest?.('.scrollbar-track'))?.node ?? node;
       while (node?.nodeType === 1 && this.host.contains(node)) { this.hovered.add(node); node = node.parentElement; }
       this.queue();
+    };
+    geometry(node,axis,axes) {
+      const horizontal = axis === 'x', size = horizontal ? node.clientWidth : node.clientHeight, content = horizontal ? node.scrollWidth : node.scrollHeight;
+      const length = Math.max(0,size-4-(axes[horizontal?'vertical':'horizontal']?12:0));
+      const thumb = Math.min(length,Math.max(24,size*size/content)), travel = length-thumb, max = content-size;
+      const ratio = Math.max(0,Math.min(1,(horizontal?node.scrollLeft:node.scrollTop)/max));
+      return {length,thumb,travel,max,position:ratio*travel};
+    }
+    startDrag = event => {
+      if (event.button !== 0 || this.dragging) return;
+      const track = event.target.closest('.scrollbar-track'), target = this.targets.get(track); if (!target) return;
+      const {node,axis} = target, axes = this.axes(node), bounds = axes && this.bounds(node); if (!bounds) return;
+      const geometry = this.geometry(node,axis,axes); if (geometry.travel <= 0) return;
+      const coordinate = axis === 'x'?event.clientX:event.clientY, start = bounds.port[axis === 'x'?'left':'top']+2, position = coordinate-start;
+      const onThumb = position >= geometry.position && position <= geometry.position+geometry.thumb;
+      this.dragging = {node,axis,track,pointerId:event.pointerId,grab:onThumb?position-geometry.position:geometry.thumb/2};
+      track.setPointerCapture(event.pointerId); track.classList.add('is-dragging'); this.host.classList.add('is-scrollbar-dragging');
+      event.preventDefault(); if (!onThumb) this.moveDrag(event); this.queue();
+    };
+    moveDrag = event => {
+      const drag = this.dragging; if (!drag || event.pointerId !== drag.pointerId) return;
+      const {node,axis,grab} = drag, axes = this.axes(node), bounds = axes && this.bounds(node);
+      if (!bounds || !axes[axis === 'x'?'horizontal':'vertical']) { this.endDrag(); return; }
+      const geometry = this.geometry(node,axis,axes); if (geometry.travel <= 0) { this.endDrag(); return; }
+      const coordinate = axis === 'x'?event.clientX:event.clientY, start = bounds.port[axis === 'x'?'left':'top']+2;
+      node[axis === 'x'?'scrollLeft':'scrollTop'] = Math.max(0,Math.min(1,(coordinate-start-grab)/geometry.travel))*geometry.max;
+      event.preventDefault(); this.queue();
+    };
+    endDrag = event => {
+      const drag = this.dragging; if (!drag || event && event.pointerId !== drag.pointerId) return;
+      this.dragging = undefined; drag.track.classList.remove('is-dragging'); this.host.classList.remove('is-scrollbar-dragging');
+      if (drag.track.hasPointerCapture(drag.pointerId)) drag.track.releasePointerCapture(drag.pointerId);
+      this.recent.set(drag.node,Date.now()+900); this.queue();
+    };
+    wheel = event => {
+      const target = this.targets.get(event.target.closest('.scrollbar-track')); if (!target || event.ctrlKey) return;
+      let x = event.deltaX, y = event.deltaY;
+      if (target.node.classList.contains('file-tabs') && Math.abs(y) > Math.abs(x) || event.shiftKey && x === 0) { x = y; y = 0; }
+      let moved = false;
+      for (const [axis,delta] of [['x',x],['y',y]]) {
+        if (!delta) continue;
+        const horizontal = axis === 'x', property = horizontal?'scrollLeft':'scrollTop';
+        for (let node = target.node; node && this.host.contains(node); node = node.parentElement) {
+          const axes = this.axes(node); if (!axes?.[horizontal?'horizontal':'vertical']) continue;
+          const size = horizontal?node.clientWidth:node.clientHeight, maximum = (horizontal?node.scrollWidth:node.scrollHeight)-size;
+          const before = node[property], scale = event.deltaMode === 1?16:event.deltaMode === 2?size:1;
+          node[property] = Math.max(0,Math.min(maximum,before+delta*scale)); if (node[property] === before) continue;
+          moved = true; this.recent.set(node,Date.now()+900); break;
+        }
+      }
+      if (moved) { event.preventDefault(); this.queue(); }
     };
     scrolled = event => {
       if (this.axes(event.target)) this.recent.set(event.target,Date.now()+900);
@@ -250,34 +305,41 @@
       for (const [node,until] of this.recent) if (until <= now || !this.host.contains(node)) this.recent.delete(node);
       for (const node of this.hovered) if (!this.host.contains(node)) this.hovered.delete(node);
       const visible = new Set();
-      for (const node of new Set([...this.hovered,...this.recent.keys()])) {
-        const axes = this.axes(node), bounds = axes && this.bounds(node); if (!bounds) continue;
+      for (const node of new Set([...this.hovered,...this.recent.keys(),...(this.dragging?[this.dragging.node]:[])])) {
+        const axes = this.axes(node), bounds = axes && this.bounds(node);
+        if (this.dragging?.node === node && (!bounds || !axes[this.dragging.axis === 'x'?'horizontal':'vertical'])) this.endDrag();
+        if (!bounds) continue;
         const {port,clip} = bounds; let entry = this.entries.get(node);
         if (!entry) {
           const box = element('div',undefined,'workspace-scrollbar'), x = element('span',undefined,'scrollbar-x'), y = element('span',undefined,'scrollbar-y');
+          const trackX = element('div',undefined,'scrollbar-track scrollbar-track-x'), trackY = element('div',undefined,'scrollbar-track scrollbar-track-y');
           box.dataset.region = node.classList.contains('file-tabs') ? 'tabs' : node.classList.contains('content-body') ? 'content' : node.classList.contains('file-navigation') ? 'tree' : 'other';
-          box.append(x,y); this.layer.append(box); entry = {box,x,y}; this.entries.set(node,entry);
+          box.append(trackX,trackY,x,y); this.layer.append(box); entry = {box,x,y,trackX,trackY}; this.entries.set(node,entry);
+          this.targets.set(trackX,{node,axis:'x'}); this.targets.set(trackY,{node,axis:'y'});
         }
         visible.add(node);
         Object.assign(entry.box.style,{left:clip.left+'px',top:clip.top+'px',width:clip.right-clip.left+'px',height:clip.bottom-clip.top+'px'});
-        entry.x.hidden = !axes.horizontal; entry.y.hidden = !axes.vertical;
+        entry.x.hidden = entry.trackX.hidden = !axes.horizontal; entry.y.hidden = entry.trackY.hidden = !axes.vertical;
         if (axes.horizontal) {
-          const length = Math.min(node.clientWidth-4,Math.max(24,node.clientWidth*node.clientWidth/node.scrollWidth));
-          const ratio = Math.max(0,Math.min(1,node.scrollLeft/(node.scrollWidth-node.clientWidth)));
-          const top = node.classList.contains('file-tabs') ? port.top+1 : port.bottom-5;
-          Object.assign(entry.x.style,{left:port.left-clip.left+2+ratio*(node.clientWidth-length-4)+'px',top:top-clip.top+'px',width:length+'px'});
+          const geometry = this.geometry(node,'x',axes), tabs = entry.box.dataset.region === 'tabs', top = tabs ? port.top+1 : port.bottom-5;
+          Object.assign(entry.x.style,{left:port.left-clip.left+2+geometry.position+'px',top:top-clip.top+'px',width:geometry.thumb+'px'});
+          Object.assign(entry.trackX.style,{left:port.left-clip.left+2+'px',top:(tabs?port.top:port.bottom-12)-clip.top+'px',width:geometry.length+'px',height:(tabs?6:12)+'px'});
         }
         if (axes.vertical) {
-          const length = Math.min(node.clientHeight-4,Math.max(24,node.clientHeight*node.clientHeight/node.scrollHeight));
-          const ratio = Math.max(0,Math.min(1,node.scrollTop/(node.scrollHeight-node.clientHeight)));
-          Object.assign(entry.y.style,{left:port.right-clip.left-5+'px',top:port.top-clip.top+2+ratio*(node.clientHeight-length-4)+'px',height:length+'px'});
+          const geometry = this.geometry(node,'y',axes);
+          Object.assign(entry.y.style,{left:port.right-clip.left-5+'px',top:port.top-clip.top+2+geometry.position+'px',height:geometry.thumb+'px'});
+          Object.assign(entry.trackY.style,{left:port.right-clip.left-12+'px',top:port.top-clip.top+2+'px',width:'12px',height:geometry.length+'px'});
         }
       }
       for (const [node,entry] of this.entries) if (!visible.has(node)) { entry.box.remove(); this.entries.delete(node); }
       if (this.recent.size) this.timer = setTimeout(this.queue,Math.max(1,Math.min(...this.recent.values())-Date.now()));
     }
     disconnect() {
+      this.endDrag();
       this.observer.disconnect(); clearTimeout(this.timer); if (this.frame !== undefined) window.cancelAnimationFrame(this.frame);
+      this.layer.removeEventListener('pointerdown',this.startDrag); this.layer.removeEventListener('pointermove',this.moveDrag);
+      this.layer.removeEventListener('pointerup',this.endDrag); this.layer.removeEventListener('pointercancel',this.endDrag); this.layer.removeEventListener('lostpointercapture',this.endDrag);
+      this.layer.removeEventListener('wheel',this.wheel);
       this.host.removeEventListener('pointerover',this.pointer); this.host.removeEventListener('pointerout',this.pointer);
       this.host.removeEventListener('scroll',this.scrolled,true); this.host.removeEventListener('load',this.queue,true); window.removeEventListener('resize',this.queue);
       this.hovered.clear(); this.recent.clear(); this.entries.clear();

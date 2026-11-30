@@ -1384,10 +1384,87 @@ test("shows overlay scrollbars only on mouse hover or scrolling, places tab feed
   const touch = new window.Event("pointerover", { bubbles: true }); Object.assign(touch, { pointerType: "touch" }); bar.dispatchEvent(touch); expect(overlay()).toBeNull();
   bar.scrollLeft = 400; bar.dispatchEvent(new window.Event("scroll", { bubbles: true })); await vi.waitFor(() => expect(overlay()).not.toBeNull());
   expect((overlay()!.querySelector(".scrollbar-x") as HTMLElement).style.left).toBe("80px");
+  const wheel = new window.Event('wheel',{bubbles:true,cancelable:true}); Object.assign(wheel,{deltaX:0,deltaY:40,deltaMode:0,ctrlKey:false,shiftKey:false});
+  overlay()!.querySelector('.scrollbar-track-x')!.dispatchEvent(wheel); expect(bar.scrollLeft).toBe(440); expect(wheel.defaultPrevented).toBe(true);
   await vi.waitFor(() => expect(overlay()).toBeNull(), { timeout: 2_000 });
   bar.dispatchEvent(new window.Event("pointerover", { bubbles: true })); await vi.waitFor(() => expect(overlay()).not.toBeNull());
   bar.hidden = true; await vi.waitFor(() => expect(overlay()).toBeNull());
   f.document.body.replaceChildren(); expect(f.document.querySelector(".workspace-scrollbars")).toBeNull();
+});
+
+test.each(['x','y'])("overlay scrollbar %s tracks seek and drag without moving the other axis or losing pointer capture", async axis => {
+  const f = client(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  const node = f.document.querySelector('.content-body') as HTMLElement, window = f.document.defaultView!, app = f.document.querySelector('agentbot-workspace')!;
+  Object.defineProperties(node,{clientWidth:{get:()=>200},clientHeight:{get:()=>120},scrollWidth:{get:()=>1000},scrollHeight:{get:()=>600},clientLeft:{get:()=>0},clientTop:{get:()=>0}});
+  node.getBoundingClientRect=()=>({left:10,top:20,right:210,bottom:140} as DOMRect); node.scrollLeft=axis==='x'?0:17; node.scrollTop=axis==='y'?0:23;
+  Object.defineProperty(window,'innerHeight',{value:800,configurable:true});
+  window.getComputedStyle=(target:Element)=>({overflowX:target===node?'auto':'visible',overflowY:target===node?'auto':'visible'} as CSSStyleDeclaration);
+  const pointer=(target:Element,type:string,coordinate:number,id=7,relatedTarget:Element|null=null)=>{
+    const event=new window.Event(type,{bubbles:true,cancelable:true});
+    Object.assign(event,{pointerId:id,pointerType:'mouse',button:0,clientX:axis==='x'?coordinate:204,clientY:axis==='y'?coordinate:134,relatedTarget}); target.dispatchEvent(event); return event;
+  };
+  node.dispatchEvent(new window.Event('pointerover',{bubbles:true}));
+  const overlay=()=>f.document.querySelector('.workspace-scrollbar[data-region=content]'); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
+  const track=overlay()!.querySelector('.scrollbar-track-'+axis) as HTMLElement & {setPointerCapture(id:number):void;hasPointerCapture(id:number):boolean;releasePointerCapture(id:number):void};
+  let captured:number|undefined; track.setPointerCapture=vi.fn(id=>{captured=id;}); track.hasPointerCapture=id=>captured===id; track.releasePointerCapture=vi.fn(()=>{captured=undefined;});
+  pointer(node,'pointerout',0,7,track); pointer(track,'pointerover',0); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
+  const property=axis==='x'?'scrollLeft':'scrollTop', other=axis==='x'?'scrollTop':'scrollLeft', maximum=axis==='x'?800:480, midpoint=axis==='x'?104:74;
+  const historyLength=f.history.length; expect(pointer(track,'pointerdown',midpoint).defaultPrevented).toBe(true); expect(node[property]).toBe(maximum/2); expect(captured).toBe(7);
+  expect(app.classList.contains('is-scrollbar-dragging')).toBe(true);
+  pointer(track,'pointermove',3000,8); expect(node[property]).toBe(maximum/2);
+  pointer(track,'pointermove',3000); expect(node[property]).toBe(maximum); pointer(track,'pointermove',-3000); expect(node[property]).toBe(0);
+  expect(node[other]).toBe(axis==='x'?23:17); expect(f.history.length).toBe(historyLength);
+  pointer(track,'pointerout',0); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
+  pointer(track,'pointerup',0,8); expect(captured).toBe(7); pointer(track,'pointerup',0); expect(captured).toBeUndefined(); expect(track.releasePointerCapture).toHaveBeenCalledWith(7);
+  expect(app.classList.contains('is-scrollbar-dragging')).toBe(false);
+  await vi.waitFor(()=>expect(overlay()).toBeNull(),{timeout:2000});
+  node.scrollLeft=0; node.scrollTop=0; node.dispatchEvent(new window.Event('pointerover',{bubbles:true})); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
+  const thumbTrack=overlay()!.querySelector('.scrollbar-track-'+axis) as typeof track;
+  thumbTrack.setPointerCapture=vi.fn(); thumbTrack.hasPointerCapture=()=>false; thumbTrack.releasePointerCapture=vi.fn();
+  const initial=axis==='x'?22:32; pointer(thumbTrack,'pointerdown',initial); expect(node[property]).toBe(0);
+  pointer(thumbTrack,'pointermove',initial+(axis==='x'?72:40)); expect(node[property]).toBe(maximum/2);
+  pointer(thumbTrack,'pointerup',initial); f.document.body.replaceChildren();
+});
+
+test.each(['pointercancel','lostpointercapture','resize','unmount'])("overlay scrollbar drag releases its state on %s", async ending => {
+  const f=client(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  const node=f.document.querySelector('.file-tabs') as HTMLElement, window=f.document.defaultView!,app=f.document.querySelector('agentbot-workspace')!;
+  Object.defineProperties(node,{clientWidth:{get:()=>node.hidden?0:200},clientHeight:{get:()=>40},scrollWidth:{get:()=>1000},scrollHeight:{get:()=>40},clientLeft:{get:()=>0},clientTop:{get:()=>0}});
+  node.getBoundingClientRect=()=>({left:10,top:20,right:210,bottom:60} as DOMRect); node.scrollLeft=0;
+  Object.defineProperty(window,'innerHeight',{value:800,configurable:true});
+  window.getComputedStyle=(target:Element)=>({overflowX:target===node?'auto':'visible',overflowY:'visible'} as CSSStyleDeclaration);
+  node.dispatchEvent(new window.Event('pointerover',{bubbles:true})); await vi.waitFor(()=>expect(f.document.querySelector('.scrollbar-track-x')).not.toBeNull());
+  const track=f.document.querySelector('.scrollbar-track-x') as HTMLElement & {setPointerCapture(id:number):void;hasPointerCapture(id:number):boolean;releasePointerCapture(id:number):void};
+  let captured=false; track.setPointerCapture=()=>{captured=true;}; track.hasPointerCapture=()=>captured; track.releasePointerCapture=()=>{captured=false;};
+  const event=new window.Event('pointerdown',{bubbles:true,cancelable:true}); Object.assign(event,{pointerId:3,button:0,clientX:22,clientY:22}); track.dispatchEvent(event);
+  expect(app.classList.contains('is-scrollbar-dragging')).toBe(true); expect(captured).toBe(true);
+  if(ending==='unmount')f.document.body.replaceChildren();
+  else if(ending==='resize')node.hidden=true;
+  else {if(ending==='lostpointercapture')captured=false;const end=new window.Event(ending,{bubbles:true});Object.assign(end,{pointerId:3});track.dispatchEvent(end);}
+  await vi.waitFor(()=>expect(app.classList.contains('is-scrollbar-dragging')).toBe(false)); expect(captured).toBe(false); expect(track.classList.contains('is-dragging')).toBe(false); f.document.body.replaceChildren();
+});
+
+test("clipped nested scrollbar tracks map pointer coordinates to their full viewport without scrolling ancestors", async()=>{
+  const f=client();await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  const outer=f.document.querySelector('.content-body') as HTMLElement,inner=f.document.createElement('pre'),window=f.document.defaultView!;outer.append(inner);
+  Object.defineProperties(outer,{clientWidth:{get:()=>300},clientHeight:{get:()=>200},scrollWidth:{get:()=>300},scrollHeight:{get:()=>1000},clientLeft:{get:()=>0},clientTop:{get:()=>0}});
+  Object.defineProperties(inner,{clientWidth:{get:()=>200},clientHeight:{get:()=>100},scrollWidth:{get:()=>1000},scrollHeight:{get:()=>100},clientLeft:{get:()=>0},clientTop:{get:()=>0}});
+  outer.getBoundingClientRect=()=>({left:10,top:20,right:310,bottom:220} as DOMRect);inner.getBoundingClientRect=()=>({left:-50,top:60,right:150,bottom:160} as DOMRect); outer.scrollTop=77;inner.scrollLeft=400;
+  Object.defineProperty(window,'innerHeight',{value:800,configurable:true});window.getComputedStyle=(target:Element)=>({overflowX:target===outer?'hidden':target===inner?'auto':'visible',overflowY:target===outer?'auto':'visible'} as CSSStyleDeclaration);
+  inner.dispatchEvent(new window.Event('pointerover',{bubbles:true}));await vi.waitFor(()=>expect(f.document.querySelector('.workspace-scrollbar[data-region=other]')).not.toBeNull());
+  const overlay=f.document.querySelector('.workspace-scrollbar[data-region=other]') as HTMLElement,track=overlay.querySelector('.scrollbar-track-x') as HTMLElement & {setPointerCapture(id:number):void;hasPointerCapture(id:number):boolean;releasePointerCapture(id:number):void};
+  track.setPointerCapture=vi.fn();track.hasPointerCapture=()=>false;track.releasePointerCapture=vi.fn();
+  expect(overlay.style.left).toBe('10px');const event=new window.Event('pointerdown',{bubbles:true,cancelable:true});Object.assign(event,{pointerId:5,button:0,clientX:100,clientY:154});track.dispatchEvent(event);
+  expect(inner.scrollLeft).toBeCloseTo((100+48-20)/156*800);expect(outer.scrollTop).toBe(77);
+  const up=new window.Event('pointerup',{bubbles:true});Object.assign(up,{pointerId:5});track.dispatchEvent(up);
+  const wheel=(x:number,y:number,shift=false,ctrl=false,mode=0)=>{const event=new window.Event('wheel',{bubbles:true,cancelable:true});Object.assign(event,{deltaX:x,deltaY:y,deltaMode:mode,shiftKey:shift,ctrlKey:ctrl});track.dispatchEvent(event);return event;};
+  const before=inner.scrollLeft;expect(wheel(0,60).defaultPrevented).toBe(true);expect(outer.scrollTop).toBe(137);expect(inner.scrollLeft).toBe(before);
+  expect(wheel(0,10,true).defaultPrevented).toBe(true);expect(inner.scrollLeft).toBe(before+10);expect(outer.scrollTop).toBe(137);
+  expect(wheel(20,30).defaultPrevented).toBe(true);expect(inner.scrollLeft).toBe(before+30);expect(outer.scrollTop).toBe(167);
+  expect(wheel(0,1,false,false,1).defaultPrevented).toBe(true);expect(outer.scrollTop).toBe(183);
+  expect(wheel(0,1,false,false,2).defaultPrevented).toBe(true);expect(outer.scrollTop).toBe(383);
+  expect(wheel(0,20,false,true).defaultPrevented).toBe(false);expect(outer.scrollTop).toBe(383);
+  outer.scrollTop=800;expect(wheel(0,30).defaultPrevented).toBe(false);expect(outer.scrollTop).toBe(800);f.document.body.replaceChildren();
 });
 
 test("reuses loaded file and Diff nodes across tab switches, history and active-tab clicks", async () => {
