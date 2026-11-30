@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
 import { readGitFileDiff, renderGitFileDiff } from "../../src/local-files/GitDiffPreview.js";
@@ -52,6 +53,78 @@ async function viewer(root: string) {
   servers.push(server); await server.start();
   return { server, state };
 }
+
+function previewClient(script: string, content: string, hash = "", navigationType = "navigate") {
+  const { document } = parseHTML('<html><body><header id="viewer-header"><h1 id="viewer-title" data-file-path="file.ts">file.ts</h1><span id="viewer-metadata"></span></header><main id="viewer-content">' + content + '</main></body></html>');
+  Object.assign(document.getElementById("viewer-header")!, { getBoundingClientRect: () => ({ height: 48 }) });
+  const positions = new Map<string, ReturnType<typeof vi.fn>>(), frames: Array<() => void> = [], events = vi.fn();
+  for (const line of document.querySelectorAll<HTMLElement>(".line")) { const position = vi.fn(); line.scrollIntoView = position; positions.set(line.id, position); }
+  const window = { location: { hash }, addEventListener: vi.fn() };
+  runInNewContext(script, { document, window, EventSource: events, performance: { getEntriesByType: () => [{ type: navigationType }] }, requestAnimationFrame: (fn: () => void) => frames.push(fn) });
+  for (const frame of frames.splice(0)) frame();
+  return { document, positions, events };
+}
+
+async function previewScript() {
+  const root = directory(), { server } = await viewer(root);
+  return (await fetch(new URL("/assets/viewer.js", server.createWorkspaceUrl(root)!))).text();
+}
+
+function separatedDiff() {
+  const source = Array.from({ length: 260 }, (_, index) => "line " + (index + 1)); source[120] = "changed"; source[220] = "later";
+  return renderGitFileDiff("diff --git a/file.ts b/file.ts\n@@ -121 +121 @@\n-line 121\n+changed\n@@ -221 +221 @@\n-line 221\n+later\n", source.join("\n") + "\n")!;
+}
+
+test("first Diff navigation centers the earliest changed line without an SSE subscription", async () => {
+  const f = previewClient(await previewScript(), separatedDiff());
+  expect(f.positions.get("D121")).toHaveBeenCalledExactlyOnceWith({ block: "center" });
+  expect([...f.positions.values()].filter(position => position.mock.calls.length)).toHaveLength(1); expect(f.events).not.toHaveBeenCalled();
+});
+
+test.each(["reload", "back_forward"])("Diff %s leaves restored reading positions to browser history", async navigationType => {
+  const f = previewClient(await previewScript(), separatedDiff(), "", navigationType);
+  expect([...f.positions.values()].every(position => position.mock.calls.length === 0)).toBe(true);
+});
+
+test.each(["reload", "back_forward"])("anchored Diff %s highlights the anchor without resetting restored scrolling", async navigationType => {
+  const f = previewClient(await previewScript(), separatedDiff(), "#L221", navigationType);
+  expect([...f.positions.values()].every(position => position.mock.calls.length === 0)).toBe(true);
+  expect(f.document.getElementById("L221")!.classList.contains("is-target-line")).toBe(true);
+});
+
+test("explicit line anchors take precedence over the first Diff change", async () => {
+  const f = previewClient(await previewScript(), separatedDiff(), "#L221");
+  expect(f.positions.get("L221")).toHaveBeenCalledExactlyOnceWith({ block: "start" }); expect(f.positions.get("D121")).not.toHaveBeenCalled();
+  expect(f.document.getElementById("L221")!.classList.contains("is-target-line")).toBe(true); expect(f.document.getElementById("viewer-title")!.textContent).toBe("file.ts:221");
+});
+
+test.each(["#D121", "#unknown", "#%ZZ"])("Diff does not override a supplied fragment %s", async hash => {
+  const f = previewClient(await previewScript(), separatedDiff(), hash);
+  expect([...f.positions.values()].every(position => position.mock.calls.length === 0)).toBe(true);
+});
+
+test.each([
+  ["@@ -1 +1,2 @@\n keep\n+added\n", "keep\nadded\n", "L2"],
+  ["@@ -1,2 +1 @@\n keep\n-removed\n", "keep\n", "D2"],
+  ["@@ -1,2 +0,0 @@\n-one\n-two\n", "", "D1"],
+] as const)("centers addition-only, deletion-only and deleted-file diffs: %s", async (patch, source, first) => {
+  const f = previewClient(await previewScript(), renderGitFileDiff("diff --git a/file.ts b/file.ts\n" + patch, source)!);
+  expect(f.positions.get(first)).toHaveBeenCalledExactlyOnceWith({ block: "center" });
+});
+
+test("ordinary previews remain at the top without a requested anchor", async () => {
+  const f = previewClient(await previewScript(), '<pre class="code"><span class="line" id="L1">plain</span></pre>');
+  expect(f.positions.get("L1")).not.toHaveBeenCalled();
+});
+
+test("Diff clients use the configured base path without enabling live updates", async () => {
+  const root = repository(), file = path.join(root, "file.ts"); fs.writeFileSync(file, "changed();\nkeep();\n");
+  const server = new LocalFileViewerServer({ host: "127.0.0.1", port: 0, publicBaseUrl: "http://viewer.test/agent", stateDirectory: directory() }); servers.push(server);
+  const address = await server.start(), url = new URL(server.createFileUrl(file, undefined, { diff: true })!); url.hostname = "127.0.0.1"; url.port = String(address.port);
+  const document = parseHTML(await (await fetch(url)).text()).document;
+  expect(document.querySelector('script[src="/agent/assets/viewer.js"][defer]')).not.toBeNull(); expect(document.body.dataset.eventsUrl).toBeUndefined();
+  const script = await fetch(new URL("/agent/assets/viewer.js", url)); expect(script.status).toBe(200); expect(await script.text()).toContain("positionInitialContent");
+});
 
 test("compares HEAD with the worktree including both staged and unstaged changes", async () => {
   const root = repository(); const file = path.join(root, "file.ts");
@@ -277,6 +350,7 @@ test("changed-file links request diffs in both lazy file lists without changing 
     expect(new URL(url).searchParams.get("diff")).toBe("1");
     const page = await fetch(url); expect(page.status).toBe(200);
     const { document: diff } = parseHTML(await page.text());
+    expect(diff.querySelector('script[src="/assets/viewer.js"][defer]')).not.toBeNull(); expect(diff.body.dataset.eventsUrl).toBeUndefined();
     expect(diff.querySelector(".diff-addition .diff-text")?.textContent).toBe("updated();");
     const original = [...diff.querySelectorAll(".actions a")].find((a) => a.textContent === "查看文件")!.getAttribute("href")!;
     expect(original).toBe(server.createFileUrl(file));

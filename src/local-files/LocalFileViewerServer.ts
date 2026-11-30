@@ -160,6 +160,12 @@ const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
   const positionHashTarget = () => {
     highlightHashTarget()?.scrollIntoView({ block: "start" });
   };
+  const positionInitialContent = () => {
+    const firstChange = content.querySelector(".git-diff .diff-addition, .git-diff .diff-deletion");
+    if (firstChange && ["reload", "back_forward"].includes(performance.getEntriesByType("navigation")[0]?.type)) { highlightHashTarget(); return; }
+    if (window.location.hash) return positionHashTarget();
+    firstChange?.scrollIntoView({ block: "center" });
+  };
   if (/^#L\\d+$/u.test(window.location.hash)) document.body.dataset.viewMode = "code";
   syncViewMode();
   updateHeaderOffset();
@@ -170,7 +176,7 @@ const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
     if (/^#L\\d+$/u.test(window.location.hash)) setViewMode("code");
     else requestAnimationFrame(positionHashTarget);
   });
-  requestAnimationFrame(positionHashTarget);
+  requestAnimationFrame(positionInitialContent);
   if (!eventsUrl || typeof EventSource !== "function") return;
 
   const restoreScroll = (top, left, atBottom, codeScrollLeft, tablePositions) => {
@@ -622,7 +628,8 @@ export class LocalFileViewerServer {
           actions.push({ href: original, label: "查看文件" }, { href: raw.toString(), label: "打开原始文件" }, { href: download.toString(), label: "下载" });
         }
         this.sendHtml(response, 200, renderViewerPage({ title: path.basename(filePath), filePath,
-          metadata: ["Git diff", "完整文件", "当前工作区"], actions, content }), request.method === "HEAD");
+          metadata: ["Git diff", "完整文件", "当前工作区"], actions, content,
+          scriptPath: `${this.basePath}/assets/viewer.js`.replace(/\/{2,}/gu, "/") }), request.method === "HEAD");
         return;
       }
     }
@@ -754,10 +761,8 @@ export class LocalFileViewerServer {
       content: snapshot.content,
       viewMode: snapshot.viewMode,
       diagramScriptPath: isMarkdownFile(filePath) ? `${this.basePath}/assets/mermaid.js`.replace(/\/{2,}/gu, "/") : undefined,
-      liveUpdates: {
-        eventsUrl: eventsUrl.toString(),
-        scriptPath: `${this.basePath}/assets/viewer.js`.replace(/\/{2,}/gu, "/"),
-      },
+      eventsUrl: eventsUrl.toString(),
+      scriptPath: `${this.basePath}/assets/viewer.js`.replace(/\/{2,}/gu, "/"),
     });
   }
 
@@ -1259,7 +1264,8 @@ function renderViewerPage(input: {
   content: string;
   viewMode?: RenderedFileSnapshot["viewMode"];
   diagramScriptPath?: string;
-  liveUpdates?: { eventsUrl: string; scriptPath: string };
+  eventsUrl?: string;
+  scriptPath?: string;
 }): string {
   const metadata = renderMetadata(input.metadata);
   const actions = input.actions.length > 0
@@ -1271,11 +1277,11 @@ function renderViewerPage(input: {
   const toolbar = viewSwitch || actions
     ? `<div class="toolbar">${viewSwitch}${actions}</div>`
     : "";
-  const liveAttributes = input.liveUpdates
-    ? ` data-events-url="${escapeAttribute(input.liveUpdates.eventsUrl)}"`
+  const liveAttributes = input.eventsUrl
+    ? ` data-events-url="${escapeAttribute(input.eventsUrl)}"`
     : "";
-  const liveScript = input.liveUpdates
-    ? `<script src="${escapeAttribute(input.liveUpdates.scriptPath)}" defer></script>`
+  const clientScript = input.scriptPath
+    ? `<script src="${escapeAttribute(input.scriptPath)}" defer></script>`
     : "";
   return `<!doctype html>
 <html lang="zh-CN">
@@ -1401,7 +1407,7 @@ function renderViewerPage(input: {
     <div class="meta"><span class="metadata-values" id="viewer-metadata">${metadata}</span>${toolbar}</div>
   </header>
   <main id="viewer-content">${input.content}</main>
-  ${liveScript}
+  ${clientScript}
 </body>
 </html>`;
 }
