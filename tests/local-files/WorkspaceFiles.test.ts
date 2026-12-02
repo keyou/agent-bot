@@ -22,6 +22,31 @@ function repository(commit = true) {
   return root;
 }
 
+test.runIf(process.platform === "win32")("compares Git and Workspace paths consistently through Windows short-name aliases", async (context) => {
+  const root = repository();
+  fs.mkdirSync(path.join(root, "nested"));
+  fs.writeFileSync(path.join(root, "nested/file.txt"), "old\n");
+  git(root, "add", "."); git(root, "commit", "-m", "nested source");
+  const shortRoot = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+    "(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:AGENT_BOT_TEST_PATH).ShortPath"], {
+    env: { ...process.env, AGENT_BOT_TEST_PATH: root }, encoding: "utf8", windowsHide: true,
+  }).trim();
+  if (path.resolve(shortRoot).toLowerCase() === fs.realpathSync.native(root).toLowerCase()) context.skip();
+  fs.writeFileSync(path.join(root, "nested/file.txt"), "new\n");
+  const nested = path.join(shortRoot, "nested");
+  const status = await readWorkspaceGitStatus(nested, { lineStats: true });
+  expect(status.changes).toMatchObject([{ path: "file.txt", additions: 1, deletions: 1 }]);
+  expect(status.lineStatsError).toBeUndefined();
+  const versions = await readWorkspaceFileVersions(nested, "file.txt", "all");
+  expect(versions.before.toString()).toBe("old\n");
+  expect(versions.after.toString()).toBe("new\n");
+  fs.unlinkSync(path.join(root, "nested/file.txt"));
+  const deleted = await readWorkspaceFileVersions(nested, "file.txt", "all");
+  expect(deleted.before.toString()).toBe("old\n");
+  expect(deleted.after).toHaveLength(0);
+  expect(() => resolveWorkspacePath(nested, "../file.ts")).toThrow("项目范围之外");
+});
+
 test("preloads at most 300 file and directory records without changing default directory pagination", async () => {
   const root = directory(); fs.mkdirSync(path.join(root, "src/lib"), { recursive: true }); fs.mkdirSync(path.join(root, ".git"));
   fs.writeFileSync(path.join(root, ".git/secret"), "private");

@@ -262,18 +262,19 @@ export async function readWorkspaceGitStatus(root: string, options: { lineStats?
       return { changes: [], repository: false, notice: "这个项目不是 Git 仓库，仍可浏览文件。" };
     throw new WorkspaceError("读取 Git 仓库失败：" + repository.stderr.trim(), 502);
   }
-  const repoRoot = gitText(repository.stdout).trimEnd();
+  const repoRoot = fs.realpathSync.native(gitText(repository.stdout).trimEnd());
+  const physicalRoot = fs.realpathSync.native(root);
   const status = await git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."]);
   if (status.code !== 0) throw new WorkspaceError("读取未提交改动失败：" + status.stderr.trim(), 502);
   const changes = parseWorkspaceStatus(gitText(status.stdout)).flatMap((item) => {
     const absolute = path.resolve(repoRoot, item.path);
     const original = item.originalPath ? path.resolve(repoRoot, item.originalPath) : undefined;
-    if (!within(root, absolute)) {
-      if (!original || !within(root, original)) return [];
-      return [{ ...item, path: path.relative(root, original).split(path.sep).join("/"), originalPath: undefined, index: "D" }];
+    if (!within(physicalRoot, absolute)) {
+      if (!original || !within(physicalRoot, original)) return [];
+      return [{ ...item, path: path.relative(physicalRoot, original).split(path.sep).join("/"), originalPath: undefined, index: "D" }];
     }
-    return [{ ...item, path: path.relative(root, absolute).split(path.sep).join("/"),
-      originalPath: original && within(root, original) ? path.relative(root, original).split(path.sep).join("/") : undefined }];
+    return [{ ...item, path: path.relative(physicalRoot, absolute).split(path.sep).join("/"),
+      originalPath: original && within(physicalRoot, original) ? path.relative(physicalRoot, original).split(path.sep).join("/") : undefined }];
   });
   const branch = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
   let lineStatsError: string | undefined;
@@ -392,8 +393,9 @@ export async function readWorkspaceFileVersions(root: string, entry: string, mod
   const [repository, head] = await Promise.all([git(["rev-parse", "--show-toplevel"]), git(["rev-parse", "--verify", "--quiet", "HEAD"])]);
   if (repository.code !== 0) throw new WorkspaceError("读取 Git 仓库失败：" + repository.stderr.trim(), 502);
   if (head.code !== 0 && head.code !== 1) throw new WorkspaceError("读取 Git HEAD 失败：" + head.stderr.trim(), 502);
-  const repoRoot = gitText(repository.stdout).trimEnd();
-  const previousPath = path.relative(repoRoot, original).split(path.sep).join("/");
+  const repoRoot = fs.realpathSync.native(gitText(repository.stdout).trimEnd());
+  const physicalRoot = fs.realpathSync.native(root);
+  const previousPath = path.relative(repoRoot, path.resolve(physicalRoot, path.relative(root, original))).split(path.sep).join("/");
   const currentPath = path.relative(root, file).split(path.sep).join("/");
   const [tree, index] = await Promise.all([
     head.code === 0 ? git(["ls-tree", "--full-tree", "-z", gitText(head.stdout).trim(), "--", previousPath]) : Promise.resolve({ stdout: Buffer.alloc(0), stderr: "", code: 0 }),
