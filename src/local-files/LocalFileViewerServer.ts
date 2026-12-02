@@ -103,6 +103,8 @@ const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
   const header = document.getElementById("viewer-header");
   const title = document.getElementById("viewer-title");
   const viewSwitch = document.getElementById("viewer-view-switch");
+  const diffPrevious = document.getElementById("diff-previous");
+  const diffNext = document.getElementById("diff-next");
   const viewButtons = Array.from(document.querySelectorAll("[data-view-mode-button]"));
   if (!content || !metadata || !header || !title) return;
   const filePath = title.dataset.filePath || title.textContent || "";
@@ -138,35 +140,96 @@ const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
     selection.addRange(range);
   });
 
+  const diffBlocks = [];
+  if (diffPrevious && diffNext) {
+    for (const line of content.querySelectorAll(".git-diff .diff-addition, .git-diff .diff-deletion")) {
+      const previous = diffBlocks.at(-1);
+      if (previous && line.previousElementSibling === previous.last) previous.last = line;
+      else diffBlocks.push({ first: line, last: line, hash: "#diff-" + line.id });
+    }
+  }
+  let diffPositions = [], selectedDiff = -1;
+  const updateDiffNavigation = () => {
+    let previous = -1, next = -1;
+    const top = window.scrollY;
+    // Adjacent blocks can share a scroll position near the ends of the file.
+    const current = Math.abs(diffPositions[selectedDiff] - top) <= 1
+      ? selectedDiff : diffPositions.findIndex(position => Math.abs(position - top) <= 1);
+    if (current >= 0) {
+      previous = current - 1;
+      next = current + 1 < diffPositions.length ? current + 1 : -1;
+    } else {
+      for (let i = 0; i < diffPositions.length; i++) {
+        if (diffPositions[i] < top) previous = i;
+        else { next = i; break; }
+      }
+    }
+    if (diffPrevious && diffNext) {
+      diffPrevious.disabled = previous < 0;
+      diffNext.disabled = next < 0;
+    }
+    return { previous, next };
+  };
+  const measureDiffPositions = () => {
+    if (!diffBlocks.length) return;
+    const height = window.innerHeight;
+    const readerCenter = (header.getBoundingClientRect().height + height) / 2;
+    const maxTop = Math.max(0, document.documentElement.scrollHeight - height);
+    diffPositions = diffBlocks.map(({ first, last }) => {
+      const center = (first.getBoundingClientRect().top + last.getBoundingClientRect().bottom) / 2;
+      return Math.min(maxTop, Math.max(0, window.scrollY + center - readerCenter));
+    });
+    updateDiffNavigation();
+  };
   const updateHeaderOffset = () => {
     const offset = Math.ceil(header.getBoundingClientRect().height) + 8;
     document.documentElement.style.setProperty("--viewer-header-offset", offset + "px");
+    measureDiffPositions();
   };
   const highlightHashTarget = () => {
-    document.querySelector(".line.is-target-line")?.classList.remove("is-target-line");
+    content.querySelector(".line.is-target-line")?.classList.remove("is-target-line");
+    const hash = window.location.hash;
+    selectedDiff = hash ? diffBlocks.findIndex(block => block.hash === hash) : (diffBlocks.length ? 0 : -1);
     let id;
-    try {
-      id = decodeURIComponent(window.location.hash.slice(1));
-    } catch {
-      title.textContent = filePath;
-      return null;
-    }
+    try { id = decodeURIComponent(hash.slice(1)); } catch { id = ""; }
     const lineNumber = /^L(\\d+)$/.exec(id)?.[1];
     title.textContent = lineNumber ? filePath + ":" + lineNumber : filePath;
-    if (!lineNumber) return null;
-    const target = document.getElementById(id);
+    const target = diffBlocks[selectedDiff]?.first ?? (lineNumber ? document.getElementById(id) : null);
     target?.classList.add("is-target-line");
     return target;
   };
+  const centerDiffBlock = () => {
+    measureDiffPositions();
+    const top = diffPositions[selectedDiff];
+    if (top !== undefined) window.scrollTo(window.scrollX, top);
+    updateDiffNavigation();
+  };
   const positionHashTarget = () => {
-    highlightHashTarget()?.scrollIntoView({ block: "start" });
+    const target = highlightHashTarget();
+    if (window.location.hash && selectedDiff >= 0) centerDiffBlock();
+    else if (selectedDiff < 0) target?.scrollIntoView({ block: "start" });
+    if (diffBlocks.length) updateDiffNavigation();
   };
   const positionInitialContent = () => {
-    const firstChange = content.querySelector(".git-diff .diff-addition, .git-diff .diff-deletion");
-    if (firstChange && ["reload", "back_forward"].includes(performance.getEntriesByType("navigation")[0]?.type)) { highlightHashTarget(); return; }
-    if (window.location.hash) return positionHashTarget();
-    firstChange?.scrollIntoView({ block: "center" });
+    if (!diffBlocks.length) return positionHashTarget();
+    if (["reload", "back_forward"].includes(performance.getEntriesByType("navigation")[0]?.type)) {
+      highlightHashTarget();
+      updateDiffNavigation();
+    } else if (window.location.hash) positionHashTarget();
+    else { highlightHashTarget(); centerDiffBlock(); }
   };
+  const jumpDiff = (direction) => {
+    const index = updateDiffNavigation()[direction];
+    if (index < 0) return;
+    window.history.pushState(null, "", diffBlocks[index].hash);
+    positionHashTarget();
+  };
+  if (diffBlocks.length) {
+    diffPrevious.addEventListener("click", () => jumpDiff("previous"));
+    diffNext.addEventListener("click", () => jumpDiff("next"));
+    window.addEventListener("scroll", updateDiffNavigation, { passive: true });
+    window.addEventListener("resize", measureDiffPositions);
+  }
   if (/^#L\\d+$/u.test(window.location.hash)) document.body.dataset.viewMode = "code";
   syncViewMode();
   updateHeaderOffset();
@@ -646,7 +709,7 @@ export class LocalFileViewerServer {
           actions.push({ href: original, label: "查看文件" }, { href: raw.toString(), label: "打开原始文件" }, { href: download.toString(), label: "下载" });
         }
         this.sendHtml(response, 200, renderViewerPage({ title: path.basename(filePath), filePath,
-          metadata: ["Git diff", "完整文件", "当前工作区"], actions, content,
+          metadata: ["Git diff", "完整文件", "当前工作区"], actions, content, gitDiff: true,
           scriptPath: `${this.basePath}/assets/viewer.js`.replace(/\/{2,}/gu, "/") }), request.method === "HEAD");
         return;
       }
@@ -1283,6 +1346,7 @@ function renderViewerPage(input: {
   metadata: string[];
   actions: Array<{ href: string; label: string }>;
   content: string;
+  gitDiff?: boolean;
   viewMode?: RenderedFileSnapshot["viewMode"];
   diagramScriptPath?: string;
   eventsUrl?: string;
@@ -1295,8 +1359,11 @@ function renderViewerPage(input: {
   const viewSwitch = input.viewMode
     ? '<div class="view-switch" id="viewer-view-switch" role="tablist" aria-label="预览模式"><button class="is-active" type="button" role="tab" aria-selected="true" data-view-mode-button="rendered">预览</button><button type="button" role="tab" aria-selected="false" data-view-mode-button="code">代码</button></div>'
     : "";
-  const toolbar = viewSwitch || actions
-    ? `<div class="toolbar">${viewSwitch}${actions}</div>`
+  const diffNavigation = input.gitDiff ? `<div class="diff-navigation" role="group" aria-label="Git Diff 导航">${[
+    ["previous", "上一处改动", "M12 20V4m-6 6 6-6 6 6"], ["next", "下一处改动", "M12 4v16m-6-6 6 6 6-6"],
+  ].map(([direction, label, arrow]) => `<button type="button" id="diff-${direction}" title="${label}" aria-label="${label}" disabled><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${arrow}"/></svg></button>`).join("")}</div>` : "";
+  const toolbar = viewSwitch || actions || diffNavigation
+    ? `<div class="toolbar">${viewSwitch}${diffNavigation}${actions}</div>`
     : "";
   const liveAttributes = input.eventsUrl
     ? ` data-events-url="${escapeAttribute(input.eventsUrl)}"`
@@ -1321,6 +1388,12 @@ function renderViewerPage(input: {
     .toolbar { margin-left: auto; display: flex; gap: 8px; align-items: center; }
     .actions { display: flex; gap: 8px; }
     .actions a { color: #1456f0; text-decoration: none; padding: 3px 7px; border: 1px solid #c9d0db; border-radius: 4px; background: #fff; }
+    .diff-navigation { display: inline-flex; gap: 4px; }
+    .diff-navigation button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 1px solid #c9d0db; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; }
+    .diff-navigation button:disabled { opacity: .4; cursor: default; }
+    .diff-navigation button:not(:disabled):hover { background: #f0f4ff; color: #1456f0; }
+    .diff-navigation button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+    .diff-navigation svg { width: 16px; height: 16px; }
     .view-switch { display: inline-flex; padding: 2px; border: 1px solid #c9d0db; border-radius: 5px; background: #f2f3f5; }
     .view-switch[hidden] { display: none; }
     .view-switch button { min-width: 46px; padding: 2px 8px; border: 0; border-radius: 3px; background: transparent; color: #646a73; cursor: pointer; font: inherit; }
@@ -1393,6 +1466,8 @@ function renderViewerPage(input: {
       .meta, .pagination { color: #a6a9ad; }
       .actions a, .pagination a { color: #8ab4ff; }
       .actions a { border-color: #55585c; background: #292a2d; }
+      .diff-navigation button { border-color: #55585c; }
+      .diff-navigation button:not(:disabled):hover { background: #292f3d; color: #8ab4ff; }
       .view-switch { border-color: #55585c; background: #292a2d; }
       .view-switch button { color: #a6a9ad; }
       .view-switch button.is-active { background: #3a3b3d; color: #8ab4ff; box-shadow: none; }

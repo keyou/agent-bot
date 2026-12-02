@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Add previous/next change-block arrows to standalone Git diff previews. Jump without reloading, keep horizontal scrolling, and record the selected block in the URL.
+
 ## [0.1.27-alpha.2] - 2026-12-02
 
 - Normalize Git and Workspace comparison paths through Windows short-name aliases, preserving nested-workspace boundaries and deleted-file Diff access on hosts whose temporary directory uses names such as `RUNNER~1`.

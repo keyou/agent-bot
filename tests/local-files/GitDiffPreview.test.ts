@@ -56,13 +56,30 @@ async function viewer(root: string) {
 
 function previewClient(script: string, content: string, hash = "", navigationType = "navigate") {
   const { document } = parseHTML('<html><body><header id="viewer-header"><h1 id="viewer-title" data-file-path="file.ts">file.ts</h1><span id="viewer-metadata"></span></header><main id="viewer-content">' + content + '</main></body></html>');
-  Object.assign(document.getElementById("viewer-header")!, { getBoundingClientRect: () => ({ height: 48 }) });
+  const header = document.getElementById("viewer-header")!;
+  Object.assign(header, { getBoundingClientRect: () => ({ height: 48 }) });
+  if (document.querySelector(".git-diff")) {
+    header.insertAdjacentHTML("beforeend", '<button id="diff-previous" disabled></button><button id="diff-next" disabled></button>');
+  }
   const positions = new Map<string, ReturnType<typeof vi.fn>>(), frames: Array<() => void> = [], events = vi.fn();
-  for (const line of document.querySelectorAll<HTMLElement>(".line")) { const position = vi.fn(); line.scrollIntoView = position; positions.set(line.id, position); }
-  const window = { location: { hash }, addEventListener: vi.fn() };
+  const listeners = new Map<string, () => void>();
+  const window = {
+    location: { hash }, innerHeight: 800, scrollX: 0, scrollY: 0,
+    history: { pushState: vi.fn((_state: unknown, _title: string, hash: string) => { window.location.hash = hash; }) },
+    addEventListener: (event: string, fn: () => void) => listeners.set(event, fn),
+    scrollTo: vi.fn((left: number, top: number) => { window.scrollX = left; window.scrollY = top; }),
+  };
+  const lines = [...document.querySelectorAll<HTMLElement>(".line")];
+  Object.defineProperty(document.documentElement, "scrollHeight", { value: 54 + lines.length * 20 });
+  lines.forEach((line, index) => {
+    const position = vi.fn(); line.scrollIntoView = position; positions.set(line.id, position);
+    Object.assign(line, { getBoundingClientRect: () => ({ top: 54 + index * 20 - window.scrollY, bottom: 74 + index * 20 - window.scrollY }) });
+  });
+  const flush = () => { for (const frame of frames.splice(0)) frame(); };
   runInNewContext(script, { document, window, EventSource: events, performance: { getEntriesByType: () => [{ type: navigationType }] }, requestAnimationFrame: (fn: () => void) => frames.push(fn) });
-  for (const frame of frames.splice(0)) frame();
-  return { document, positions, events };
+  flush();
+  return { document, positions, events, window, listeners, flush,
+    previous: document.querySelector<HTMLButtonElement>("#diff-previous"), next: document.querySelector<HTMLButtonElement>("#diff-next") };
 }
 
 async function previewScript() {
@@ -75,19 +92,56 @@ function separatedDiff() {
   return renderGitFileDiff("diff --git a/file.ts b/file.ts\n@@ -121 +121 @@\n-line 121\n+changed\n@@ -221 +221 @@\n-line 221\n+later\n", source.join("\n") + "\n")!;
 }
 
-test("first Diff navigation centers the earliest changed line without an SSE subscription", async () => {
+test("centers contiguous change blocks, keeps horizontal scrolling and records jumps without SSE", async () => {
   const f = previewClient(await previewScript(), separatedDiff());
-  expect(f.positions.get("D121")).toHaveBeenCalledExactlyOnceWith({ block: "center" });
-  expect([...f.positions.values()].filter(position => position.mock.calls.length)).toHaveLength(1); expect(f.events).not.toHaveBeenCalled();
+  expect(f.window.scrollTo).toHaveBeenCalledExactlyOnceWith(0, 2050);
+  expect(f.previous!.disabled).toBe(true); expect(f.next!.disabled).toBe(false);
+  f.window.scrollX = 130;
+  f.next!.click();
+  expect(f.window.scrollTo).toHaveBeenLastCalledWith(130, 4070);
+  expect(f.window.location.hash).toBe("#diff-D221");
+  expect(f.previous!.disabled).toBe(false); expect(f.next!.disabled).toBe(true);
+  f.previous!.click();
+  expect(f.window.scrollTo).toHaveBeenLastCalledWith(130, 2050);
+  expect(f.window.location.hash).toBe("#diff-D121");
+  expect(f.previous!.disabled).toBe(true); expect(f.next!.disabled).toBe(false);
+  expect(f.window.history.pushState).toHaveBeenCalledTimes(2);
+  expect(f.events).not.toHaveBeenCalled();
+});
+
+test("supports scroll-relative navigation and opening a copied block URL", async () => {
+  const f = previewClient(await previewScript(), separatedDiff(), "#diff-D221");
+  expect(f.window.scrollY).toBe(4070);
+  expect(f.document.querySelector(".is-target-line")?.id).toBe("D221");
+  f.window.scrollY = 3000; f.listeners.get("scroll")!();
+  expect(f.previous!.disabled).toBe(false); expect(f.next!.disabled).toBe(false);
+  f.previous!.click(); expect(f.window.scrollY).toBe(2050);
+  f.window.location.hash = "#diff-D221"; f.listeners.get("hashchange")!(); f.flush();
+  expect(f.window.scrollY).toBe(4070);
+  expect(f.document.querySelector(".is-target-line")?.id).toBe("D221");
+});
+
+test("keeps separate blocks reachable when they share a clamped scroll position", async () => {
+  const patch = "diff --git a/file.ts b/file.ts\n@@ -1,3 +1,3 @@\n-old\n+new\n keep\n-before\n+after\n";
+  const f = previewClient(await previewScript(), renderGitFileDiff(patch, "new\nkeep\nafter\n")!);
+  expect(f.window.scrollY).toBe(0);
+  expect(f.previous!.disabled).toBe(true); expect(f.next!.disabled).toBe(false);
+  f.next!.click();
+  expect(f.window.scrollY).toBe(0); expect(f.window.location.hash).toBe("#diff-D3");
+  expect(f.previous!.disabled).toBe(false); expect(f.next!.disabled).toBe(true);
+  f.previous!.click();
+  expect(f.window.location.hash).toBe("#diff-D1"); expect(f.previous!.disabled).toBe(true);
 });
 
 test.each(["reload", "back_forward"])("Diff %s leaves restored reading positions to browser history", async navigationType => {
   const f = previewClient(await previewScript(), separatedDiff(), "", navigationType);
+  expect(f.window.scrollTo).not.toHaveBeenCalled();
   expect([...f.positions.values()].every(position => position.mock.calls.length === 0)).toBe(true);
 });
 
 test.each(["reload", "back_forward"])("anchored Diff %s highlights the anchor without resetting restored scrolling", async navigationType => {
   const f = previewClient(await previewScript(), separatedDiff(), "#L221", navigationType);
+  expect(f.window.scrollTo).not.toHaveBeenCalled();
   expect([...f.positions.values()].every(position => position.mock.calls.length === 0)).toBe(true);
   expect(f.document.getElementById("L221")!.classList.contains("is-target-line")).toBe(true);
 });
@@ -100,6 +154,7 @@ test("explicit line anchors take precedence over the first Diff change", async (
 
 test.each(["#D121", "#unknown", "#%ZZ"])("Diff does not override a supplied fragment %s", async hash => {
   const f = previewClient(await previewScript(), separatedDiff(), hash);
+  expect(f.window.scrollTo).not.toHaveBeenCalled();
   expect([...f.positions.values()].every(position => position.mock.calls.length === 0)).toBe(true);
 });
 
@@ -109,7 +164,9 @@ test.each([
   ["@@ -1,2 +0,0 @@\n-one\n-two\n", "", "D1"],
 ] as const)("centers addition-only, deletion-only and deleted-file diffs: %s", async (patch, source, first) => {
   const f = previewClient(await previewScript(), renderGitFileDiff("diff --git a/file.ts b/file.ts\n" + patch, source)!);
-  expect(f.positions.get(first)).toHaveBeenCalledExactlyOnceWith({ block: "center" });
+  expect(f.window.scrollTo).toHaveBeenCalledExactlyOnceWith(0, 0);
+  expect(f.document.querySelector(".is-target-line")?.id).toBe(first);
+  expect(f.previous!.disabled).toBe(true); expect(f.next!.disabled).toBe(true);
 });
 
 test("ordinary previews remain at the top without a requested anchor", async () => {
@@ -123,6 +180,9 @@ test("Diff clients use the configured base path without enabling live updates", 
   const address = await server.start(), url = new URL(server.createFileUrl(file, undefined, { diff: true })!); url.hostname = "127.0.0.1"; url.port = String(address.port);
   const document = parseHTML(await (await fetch(url)).text()).document;
   expect(document.querySelector('script[src="/agent/assets/viewer.js"][defer]')).not.toBeNull(); expect(document.body.dataset.eventsUrl).toBeUndefined();
+  expect([...document.querySelectorAll(".diff-navigation button")].map(button => button.getAttribute("aria-label"))).toEqual(["上一处改动", "下一处改动"]);
+  expect([...document.querySelectorAll('.diff-navigation svg[stroke-width="1.7"] path')].map(arrow => arrow.getAttribute("d")))
+    .toEqual(["M12 20V4m-6 6 6-6 6 6", "M12 4v16m-6-6 6 6 6-6"]);
   const script = await fetch(new URL("/agent/assets/viewer.js", url)); expect(script.status).toBe(200); expect(await script.text()).toContain("positionInitialContent");
 });
 
@@ -159,6 +219,7 @@ test("previews tracked deletions even when their containing directory has disapp
   const { document } = parseHTML(await response.text());
   expect(document.querySelector(".diff-deletion")?.textContent).toContain("removed();");
   expect(document.querySelector(".actions")).toBeNull();
+  expect(document.querySelectorAll(".diff-navigation button")).toHaveLength(2);
 });
 
 test.each([false, true])("newly staged files use ordinary previews with an existing HEAD: %s", async (commit) => {
@@ -169,6 +230,7 @@ test.each([false, true])("newly staged files use ordinary previews with an exist
   const { server } = await viewer(root);
   const document = parseHTML(await (await fetch(server.createFileUrl(file, undefined, { diff: true })!)).text()).document;
   expect(document.querySelector(".git-diff")).toBeNull(); expect(document.querySelector(".code")?.textContent).toContain("newFile();");
+  expect(document.querySelector(".diff-navigation")).toBeNull();
   expect(fs.readFileSync(path.join(root, ".git/index"))).toEqual(index);
 });
 
