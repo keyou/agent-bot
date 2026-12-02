@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.27-alpha.3] - 2026-12-02
+
 - Add previous/next change-block arrows to standalone Git diff previews. Jump without reloading, keep horizontal scrolling, and record the selected block in the URL.
 
 ## [0.1.27-alpha.2] - 2026-12-02
