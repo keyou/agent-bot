@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.27-alpha.2] - 2026-12-02
+
 - Connect Workspace Tasks and Chat to real Agent Bot sessions with paginated branch history, one live update stream, durable request deduplication, and turn-scoped Stop. Share Workspace login with embedded terminals, close Shells when access is revoked, preserve direct-listener origins, and document the public-default-password exposure.
 
 - Present TraeX background task notifications and follow-up answers on a dedicated, recoverable card in the original conversation or topic. Preserve the original Turn, queue user messages and attachments separately from notification Turns, and keep ordinary in-Turn steering unchanged.
