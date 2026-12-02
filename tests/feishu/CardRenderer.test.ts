@@ -1477,6 +1477,52 @@ describe("CardRenderer", () => {
       ]);
     });
 
+    test.each([false, true])("system records never spend pinned commentary slots (legacy=%s)", (legacy) => {
+      const renderer = new CardRenderer();
+      const input = inputWithCommentaries(["Commentary 1", "Commentary 2", "Commentary 3", "Commentary 4", "Commentary 5"]);
+      const visibleCommentaries = (card: Record<string, unknown>) => topLevelMarkdown(card)
+        .filter((text) => typeof text === "string" && text.startsWith("Commentary "));
+      const baseline = visibleCommentaries(renderer.renderTurn(input));
+      const activities = input.activities;
+      input.activities = [];
+      for (const activity of activities) {
+        input.activities.push(activity);
+        if (activity.kind !== "assistant") continue;
+        input.activities.push(legacy
+          ? { kind: "assistant", id: `context-compaction:${activity.id}`, text: "Compacted" }
+          : { kind: "system", category: "context_compaction", id: `context-compaction:${activity.id}`, text: "Compacted" });
+        input.activities.push(legacy
+          ? { kind: "assistant", id: `model-queue:${activity.id}`, text: "Dequeued" }
+          : { kind: "system", category: "model_queue", id: `model-queue:${activity.id}`, text: "Dequeued" });
+      }
+      const original = structuredClone(input);
+      const card = renderer.renderTurn(input);
+      expect(baseline).toEqual(["Commentary 2", "Commentary 3", "Commentary 4", "Commentary 5"]);
+      expect(visibleCommentaries(card)).toEqual(baseline);
+      expect(Buffer.byteLength(JSON.stringify(card), "utf8")).toBeLessThanOrEqual(30 * 1024);
+      expect(collectObjects(card).filter((item) => typeof item.tag === "string").length).toBeLessThan(200);
+      expect(input).toEqual(original);
+    });
+
+    test("renders system notices as quotes between their original execution groups", () => {
+      const input = inputWithCommentaries([]);
+      const command = input.completedTools[0]!;
+      input.activities = [
+        { kind: "tool", id: "before", tool: { ...command, id: "before", title: "Before", command: "before" } },
+        { kind: "assistant", id: "context-compaction:old", text: "Compacted\n\nContext reduced" },
+        { kind: "system", category: "model_queue", id: "model-queue:turn:1", text: "Model queued" },
+        { kind: "tool", id: "after", tool: { ...command, id: "after", title: "After", command: "after" } },
+        { kind: "assistant", id: "commentary:1", text: "Discussing model queue behavior" },
+      ];
+      const card = new CardRenderer().renderTurn(input);
+      expect(topLevelMarkdown(card)).toEqual(expect.arrayContaining([
+        "> Compacted\n>\n> Context reduced", "> Model queued", "Discussing model queue behavior",
+      ]));
+      const serialized = JSON.stringify(card);
+      expect(serialized.indexOf("before")).toBeLessThan(serialized.indexOf("> Compacted"));
+      expect(serialized.indexOf("> Model queued")).toBeLessThan(serialized.indexOf("after"));
+    });
+
     test("keeps literal assistant ellipses even when they appear between generated gaps", () => {
       const input = inputWithCommentaries(["Commentary 1", "…", "Commentary 3", "Commentary 4"]);
       const card = new CardRenderer().renderTurn(input);
@@ -1917,10 +1963,12 @@ describe("CardRenderer", () => {
 
     expect(running.header.subtitle.content).not.toContain("压缩上下文");
     expect(completed.header.subtitle.content).not.toContain("上下文压缩");
-    expect(JSON.stringify(running)).toContain("Codex 正在压缩上下文（压缩前 228,188 tokens）…");
+    expect(JSON.stringify(running)).toContain("> 正在压缩上下文（压缩前 228,188 tokens）…");
+    expect(JSON.stringify(running)).not.toContain("Codex 正在压缩上下文");
     expect(JSON.stringify(completed)).toContain(
-      "Codex 已完成本轮第 2 次上下文压缩 · 耗时 02:43 · 上下文 228,188 → 72,373 tokens（减少 68%），继续处理。",
+      "> 已完成本轮第 2 次上下文压缩 · 耗时 02:43 · 上下文 228,188 → 72,373 tokens（减少 68%），继续处理。",
     );
+    expect(JSON.stringify(completed)).not.toContain("Codex 已完成");
   });
 
   test.each([

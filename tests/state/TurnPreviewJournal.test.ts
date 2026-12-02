@@ -30,16 +30,65 @@ test("persists optional model queue events and clears them through journal repla
   const journal = setup();
   journal.event({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 7 } });
   expect(journal.load("t")?.modelQueue).toEqual({ state: "waiting", position: 7 });
+  expect(journal.load("t")?.activities.at(-1)).toMatchObject({ kind: "system", category: "model_queue", id: "model-queue:t:1", text: "模型排队中 · 第 7 位。" });
   journal.close();
   const reopened = new TurnPreviewJournal(journal.directory);
   journals.push(reopened);
   expect(reopened.load("t")?.modelQueue).toEqual({ state: "waiting", position: 7 });
   reopened.event({ ...identity, type: "model_queue_updated", queue: { state: "ready" } });
   expect(reopened.load("t")?.modelQueue).toBeUndefined();
+  expect(reopened.load("t")?.activities.at(-1)).toMatchObject({ id: "model-queue:t:1", text: "模型排队结束，继续处理。" });
   reopened.event({ ...identity, type: "model_queue_updated", queue: { state: "queued" } });
   reopened.event({ ...identity, type: "turn_completed", finalResponse: "Done" });
   reopened.event({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 1 } });
   expect(reopened.load("t")?.modelQueue).toBeUndefined();
+  expect(reopened.load("t")?.activities.at(-1)).toMatchObject({ text: "本轮已结束，模型排队记录已关闭。" });
+  const projection = new TurnPreviewProjection(false);
+  projection.apply({ kind: "seed", state: createTurnViewState("s", "t", 1000) }, 1);
+  projection.apply({ kind: "event", event: { ...identity, type: "model_queue_updated", queue: { state: "queued" }, timestampMs: 1000 }, texts: [] }, 2);
+  expect([...projection.changed]).toContain("model-queue:t:1");
+  projection.changed.clear();
+  projection.apply({ kind: "event", event: { ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 97 }, timestampMs: 2000 }, texts: [] }, 3);
+  expect([...projection.changed]).toEqual(["model-queue:t:1"]);
+  projection.changed.clear();
+  projection.apply({ kind: "event", event: { ...identity, type: "turn_cancelled" }, texts: [] }, 4);
+  expect([...projection.changed]).toEqual(["model-queue:t:1"]);
+});
+
+test("retains final queue duration across replay without using the current clock", () => {
+  const journal = setup();
+  journal.event({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 7 }, timestampMs: 1000 });
+  journal.event({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 2 }, timestampMs: 31000 });
+  journal.event({ ...identity, type: "model_queue_updated", queue: { state: "ready" }, timestampMs: 96000 });
+  journal.close();
+  vi.spyOn(Date, "now").mockReturnValue(3601000);
+  const reopened = new TurnPreviewJournal(journal.directory);
+  journals.push(reopened);
+  expect(reopened.load("t")?.activities.at(-1)).toMatchObject({ kind: "system", category: "model_queue",
+    text: "模型排队结束 · 耗时 01:35，继续处理。" });
+  expect(reopened.load("t")?.modelQueueStartedAt).toBeUndefined();
+});
+
+test("normalizes saved system records without changing commentary or steer content", () => {
+  const journal = setup();
+  const seed = createTurnViewState("s", "legacy", 1000);
+  seed.activities = [
+    { kind: "assistant", id: "context-compaction:old", text: "Codex 正在压缩上下文…" },
+    { kind: "assistant", id: "model-queue:legacy:1", text: "Dequeued" },
+    { kind: "assistant", id: "commentary:1", text: "Discussing model queue behavior" },
+    { kind: "user", id: "steer:1", text: "Continue", localImagePaths: ["steer.png"] },
+  ];
+  const original = structuredClone(seed);
+  journal.seed(seed);
+  journal.close();
+  const reopened = new TurnPreviewJournal(journal.directory);
+  journals.push(reopened);
+  expect(reopened.load("legacy")?.activities).toEqual([
+    { kind: "system", category: "context_compaction", id: "context-compaction:old", text: "正在压缩上下文…" },
+    { kind: "system", category: "model_queue", id: "model-queue:legacy:1", text: "Dequeued" },
+    ...original.activities.slice(2),
+  ]);
+  expect(seed).toEqual(original);
 });
 
 test("uses a single hash-sharded path and creates only the required buckets on write", () => {

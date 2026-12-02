@@ -10,6 +10,7 @@ import type { FileSummary, TurnActivity, TurnReasoningItem, TurnViewState, TurnV
 import { displayFilePath, displayToolCommand, formatShellCommandForDisplay, toolStatusIcon } from "../feishu/CardRenderer.js";
 import { turnReasoningItems } from "../presentation/turnReasoning.js";
 import { visibleTurnActivities } from "../presentation/visibleTurnActivities.js";
+import { formatModelQueueDuration, liveModelQueueActivity, systemActivityQuote, USER_ACTIVITY_ICON } from "../presentation/turnActivity.js";
 import { displayRuntimeError } from "../runtime/responseErrors.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
 
@@ -271,6 +272,15 @@ export const TURN_PREVIEW_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() =
           ? String(minutes) + ":" + String(remainder).padStart(2, "0")
           : remainder > 0 ? String(remainder) + "s" : "";
       element.textContent = element.dataset.shortDuration === "1" ? shortDuration : labels.elapsed + duration;
+    });
+    document.querySelectorAll("[data-live-queue-duration]").forEach((element) => {
+      const startedAt = Number(element.dataset.startedAt);
+      if (!Number.isFinite(startedAt)) return;
+      const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+      const hours = Math.floor(seconds / 3600);
+      const minutes = Math.floor((seconds % 3600) / 60);
+      const time = String(minutes).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
+      element.textContent = hours > 0 ? String(hours).padStart(2, "0") + ":" + time : time;
     });
   };
   updateElapsed();
@@ -821,11 +831,13 @@ function renderTimeline(
   }
   const renderReasoning = (position: number): string => (reasoning.get(position) ?? [])
     .map((item) => renderReasoningItem(item, state.projectCwd, localFileUrl, language, deferDetails)).join("");
+  const queue = liveModelQueueActivity(state);
   return renderReasoning(-1) + activities.map((activity, index) => {
     const visible = activity.kind === "reasoning"
       ? activity.id.startsWith("commentary:") ? { ...activity, kind: "assistant" as const } : undefined
       : activity;
-    return (visible ? renderActivity(visible, renderText, localFileUrl, fullToolOutputs, fullToolErrors, language, projectCwd, deferDetails) : "")
+    return (visible ? renderActivity(visible, renderText, localFileUrl, fullToolOutputs, fullToolErrors, language, projectCwd, deferDetails,
+      visible.kind === "system" && visible.category === "model_queue" && visible.id === queue?.id ? queue : undefined) : "")
       + renderReasoning(index);
   }).join("");
 }
@@ -910,22 +922,31 @@ function renderActivity(
   language: TurnPreviewLanguage = "zh",
   projectCwd?: string,
   deferDetails = false,
+  queue?: ReturnType<typeof liveModelQueueActivity>,
 ): string {
   switch (activity.kind) {
+    case "system":
+      if (queue) {
+        const timer = `<span data-live-queue-duration data-started-at="${queue.startedAt}">${formatModelQueueDuration(Date.now() - queue.startedAt)}</span>`;
+        return `<article class="activity message system model_queue" data-activity="${escapeAttribute(activity.id)}"><div class="markdown"><blockquote><p>${escapeHtml(queue.label)} · ${language === "zh" ? "已等待" : "Waited"} ${timer}。</p></blockquote></div></article>`;
+      }
+      return renderMessageActivity(activity.id, systemActivityQuote(activity.text), `system ${activity.category}`, renderText);
     case "assistant":
       if (activity.id.startsWith("commentary:runtime-error:")) {
         return `<article class="activity message runtime-error" data-activity="${escapeAttribute(activity.id)}"><pre>${escapeHtml(displayRuntimeError(activity.text))}</pre></article>`;
       }
       return renderMessageActivity(activity.id, activity.text, "commentary", renderText);
     case "user":
-      return renderMessageActivity(activity.id, activity.text, "user", renderText, renderMessageImages(activity.localImagePaths, localFileUrl, language));
+      return renderMessageActivity(activity.id, activity.text, "user", renderText,
+        renderMessageImages(activity.localImagePaths, localFileUrl, language), language === "zh" ? "用户补充" : "User message");
     case "tool":
       return renderToolActivity(activity.id, activity.tool, localFileUrl, fullToolOutputs, fullToolErrors, language, projectCwd, deferDetails);
   }
 }
 
-function renderMessageActivity(id: string, text: string, kind: string, renderText: (value: string) => string, images = ""): string {
-  return `<article class="activity message ${kind}" data-activity="${escapeAttribute(id)}"><div class="markdown">${renderText(text)}${images}</div></article>`;
+function renderMessageActivity(id: string, text: string, kind: string, renderText: (value: string) => string, images = "", userLabel?: string): string {
+  const icon = userLabel ? `<span class="message-icon" role="img" aria-label="${escapeAttribute(userLabel)}">${USER_ACTIVITY_ICON}</span>` : "";
+  return `<article class="activity message ${kind}${icon ? " with-icon" : ""}" data-activity="${escapeAttribute(id)}">${icon}<div class="markdown">${renderText(text)}${images}</div></article>`;
 }
 
 function renderMessageImages(paths: string[] | undefined, localFileUrl: PreviewFileUrl | undefined, language: TurnPreviewLanguage): string {
@@ -1413,6 +1434,8 @@ main { max-width: 1320px; margin: 0 auto; padding: 0 20px 40px; }
 .timeline { padding-top: 2px; }
 .activity { min-width: 0; }
 .message { padding: 12px 0; }
+.message.with-icon { display: grid; grid-template-columns: 20px minmax(0, 1fr); column-gap: 6px; }
+.message-icon { font-size: 14px; line-height: 1.6; }
 .prompt { border-bottom: 1px solid var(--line); }
 .timeline .markdown hr { display: none; }
 .markdown { min-width: 0; overflow-wrap: anywhere; }
@@ -1431,7 +1454,7 @@ main { max-width: 1320px; margin: 0 auto; padding: 0 20px 40px; }
 .markdown a { color: var(--accent); text-underline-offset: 2px; }
 .markdown table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
 .markdown th, .markdown td { padding: 5px 8px; border: 1px solid var(--line); }
-.markdown img { max-width: 100%; height: auto; }
+.markdown img, .tool-image img { width: auto; max-width: 100%; height: auto; max-height: min(720px, 60svh); }
 code { padding: 1px 3px; border-radius: 3px; background: var(--surface); font: 12px/1.55 "Cascadia Mono", "SFMono-Regular", Consolas, monospace; overflow-wrap: anywhere; }
 pre { max-width: 100%; max-height: 480px; margin: 0; padding: 9px 12px; overflow: auto; background: var(--code); color: var(--text); font: 12px/1.55 "Cascadia Mono", "SFMono-Regular", Consolas, monospace; tab-size: 2; white-space: pre; }
 .markdown pre code { padding: 0; background: transparent; color: inherit; }
@@ -1501,7 +1524,7 @@ summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; 
 .detail-message { padding: 8px 12px; color: var(--muted); }
 .detail-message:empty { display: none; }
 .detail-message button { margin-left: 8px; cursor: pointer; }
-.tool-image img { display: block; max-width: 100%; max-height: 720px; }
+.tool-image img { display: block; }
 .final-result h2 { color: var(--success); }
 .approval-reason { white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-reason:empty { display: none; }

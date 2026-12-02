@@ -23,6 +23,37 @@ function state(tool?: Partial<ToolState>): TurnViewState {
 }
 
 describe("Turn Preview", () => {
+  test.each(["zh", "en"] as const)("quotes system notices but leaves steer messages unquoted with a user icon (%s)", (language) => {
+    const input = state();
+    input.activities = [
+      { kind: "assistant", id: "context-compaction:old", text: "Codex 已完成上下文压缩。\n\nContext reduced" },
+      { kind: "system", category: "model_queue", id: "model-queue:turn:1", text: "Model queued" },
+      { kind: "assistant", id: "commentary:1", text: "Codex 正在压缩上下文…" },
+      { kind: "user", id: "steer:1", text: "### Continue\n\nKeep `existing` behavior", localImagePaths: ["/images/steer.png"] },
+    ];
+    const original = structuredClone(input);
+    const imageUrl = () => "https://viewer.example/image";
+    for (const view of [renderTurnPreviewSnapshot(input, imageUrl, language),
+      renderTurnPreviewPatch(input, new Set(input.activities.map((activity) => activity.id)), new Set(), imageUrl, language)]) {
+      const { document } = parseHTML(view.content);
+      expect(document.querySelectorAll(".message.system blockquote")).toHaveLength(2);
+      expect(document.querySelector(".message.context_compaction blockquote")?.textContent).toContain("Context reduced");
+      expect(document.querySelector(".message.context_compaction blockquote")?.textContent).toContain("已完成上下文压缩。");
+      expect(document.querySelector(".message.context_compaction blockquote")?.textContent).not.toContain("Codex");
+      expect(document.querySelector(".message.model_queue blockquote")?.textContent).toContain("Model queued");
+      expect(document.querySelector(".message.commentary blockquote")).toBeNull();
+      expect(document.querySelector(".message.commentary")?.textContent).toContain("Codex 正在压缩上下文…");
+      const user = document.querySelector('.message.user[data-activity="steer:1"]')!;
+      expect(user.querySelector("blockquote")).toBeNull();
+      expect(user.querySelector(".message-icon")?.textContent).toBe("\u{1f64b}");
+      expect(user.querySelector("[role=img]")?.getAttribute("aria-label")).toBe(language === "zh" ? "用户补充" : "User message");
+      expect(user.querySelector("h3")?.textContent).toBe("Continue");
+      expect(user.querySelector("code")?.textContent).toBe("existing");
+      expect(user.querySelector("img")?.getAttribute("src")).toBe("https://viewer.example/image?raw=1");
+    }
+    expect(input).toEqual(original);
+  });
+
   test.each(["zh", "en"] as const)("shows optional model queue status in %s live snapshots and incremental patches", (language) => {
     const original = state();
     const queued = { ...original, modelQueue: { state: "waiting" as const, position: 5, message: "<script>bad()</script>" } };
@@ -42,6 +73,9 @@ describe("Turn Preview", () => {
     expect(renderTurnPreviewSnapshot({ ...queued, modelQueue: { state: "ready" } }, undefined, language)).toEqual(normal);
     expect(renderTurnPreviewSnapshot({ ...queued, modelQueue: { state: "waiting" } }, undefined, language).statusLabel)
       .toBe(language === "zh" ? "模型排队中" : "Model queued");
+    expect(renderTurnPreviewSnapshot({ ...queued, modelQueueActivityId: "model-queue:turn:1", activities: [
+      { kind: "system", category: "model_queue", id: "model-queue:turn:1", text: "模型排队中 · 第 5 位。" },
+    ] }, undefined, language).content).not.toContain("data-live-queue-duration");
     for (const status of ["completed", "cancelled", "failed", "unknown", "waiting_for_approval"] as const) {
       expect(renderTurnPreviewSnapshot({ ...queued, status }, undefined, language).statusLabel)
         .toBe(renderTurnPreviewSnapshot({ ...original, status }, undefined, language).statusLabel);

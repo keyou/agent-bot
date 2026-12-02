@@ -16,6 +16,7 @@ import type {
 import type { TurnActivity, TurnViewState, TurnViewStatus } from "../presentation/turnViewTypes.js";
 import type { ExecutionProvenance } from "../state/ExecutionProvenanceStore.js";
 import { visibleTurnActivities } from "../presentation/visibleTurnActivities.js";
+import { formatModelQueueDuration, isCommentaryActivity, liveModelQueueActivity, systemActivityQuote, USER_ACTIVITY_ICON } from "../presentation/turnActivity.js";
 import { displayRuntimeError } from "../runtime/responseErrors.js";
 import { truncateMiddle, truncateText } from "../utils/markdown.js";
 import type { UpdateNotice } from "../updates/types.js";
@@ -1928,6 +1929,12 @@ function renderActivity(
   projectCwd?: string,
   fullAssistantText = false,
 ): Record<string, unknown>[] {
+  if (activity.kind === "system") {
+    const text = activity.text.trim();
+    if (!text) return [];
+    const chunks = fullAssistantText ? splitText(text, ACTIVITY_TEXT_CHUNK) : [truncateText(text, MAX_LIVE_ASSISTANT_TEXT)];
+    return chunks.map((chunk) => markdown(systemActivityQuote(chunk)));
+  }
   if (activity.kind === "user") {
     const text = activity.text.trim();
     if (!text) return [];
@@ -1958,7 +1965,7 @@ function boldUserActivity(text: string, showIcon: boolean): string {
   return text
     .split("\n")
     .map((line, index) => {
-      const content = showIcon && index === 0 ? `🙋 ${line}` : line;
+      const content = showIcon && index === 0 ? `${USER_ACTIVITY_ICON} ${line}` : line;
       return content ? `**${content}**` : "";
     })
     .join("\n");
@@ -2031,7 +2038,7 @@ function groupTurnActivities(activities: TurnActivity[]): GroupedTurnActivity[] 
   };
 
   for (const activity of activities) {
-    if (!isCommentaryActivity(activity)) {
+    if (!isCommentaryActivity(activity) && activity.kind !== "system") {
       segment.push(activity);
       continue;
     }
@@ -2040,11 +2047,6 @@ function groupTurnActivities(activities: TurnActivity[]): GroupedTurnActivity[] 
   }
   flushSegment();
   return groups;
-}
-
-function isCommentaryActivity(activity: TurnActivity): boolean {
-  return activity.kind === "assistant"
-    || (activity.kind === "reasoning" && activity.id.startsWith("commentary:"));
 }
 
 function executionActivityPanel(
@@ -2277,7 +2279,11 @@ function removeMarkdownBold(value: string): string {
 
 function turnActivities(state: TurnViewState): TurnActivity[] {
   if (state.activities?.length) {
-    const activities = visibleTurnActivities(state);
+    const queue = liveModelQueueActivity(state);
+    const activities = visibleTurnActivities(state).map((activity) => queue && activity.id === queue.id
+      && activity.kind === "system" && activity.category === "model_queue"
+      ? { ...activity, text: `${queue.label} · 已等待 ${formatModelQueueDuration(Date.now() - queue.startedAt)}。` }
+      : activity);
     return state.approval ? activities.filter((a) => a.id !== approvalActivityId(state.turnId, state.approval!.id)) : activities;
   }
 

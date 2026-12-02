@@ -4,6 +4,7 @@ import { createHash, type Hash } from "node:crypto";
 import type { AgentEvent, ToolState } from "../runtime/types.js";
 import { approvalActivityId, continueTurnView, reduceTurnEvent } from "../presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
+import { normalizeTurnActivity } from "../presentation/turnActivity.js";
 
 type TextChange = { key: string; field: string; append: boolean; text: string };
 export type PreviewRecord =
@@ -307,7 +308,7 @@ export class TurnPreviewProjection {
 
   apply(record: PreviewRecord, revision: number): void {
     if (record.kind === "seed") {
-      this.state = { ...record.state, activities: [...record.state.activities], activitiesTruncated: false };
+      this.state = { ...record.state, activities: record.state.activities.map(normalizeTurnActivity), activitiesTruncated: false };
       for (const change of seedTexts(record.state)) this.text.set(change.key, this.wantsFull(change.key) ? change.text : change.text.slice(0, 6000));
       if (this.details !== true) {
         this.state = { ...this.state, fullToolOutputs: {}, fullToolErrors: {}, activities: this.state.activities.map((a) => a.kind === "tool"
@@ -383,7 +384,8 @@ export class TurnPreviewProjection {
     const reasoningId = event.type === "reasoning_delta" || event.type === "reasoning_completed" ? event.itemId
       : event.type === "progress" ? event.reasoning?.itemId : undefined;
     if (reasoningId) this.state.reasoningItems = this.state.reasoningItems?.map((r) => r.itemId === reasoningId ? { ...r, previewRevision: revision } : r);
-    if (event.type === "context_compaction") {
+    if (event.type === "context_compaction" || event.type === "model_queue_updated"
+      || old.modelQueueActivityId && !this.state.modelQueueActivityId) {
       for (const a of this.state.activities) if (!old.activities.includes(a)) this.changed.add(a.id);
     }
     if (event.type === "approval_resolved") this.changed.add(approvalActivityId(event.turnId, event.requestId));

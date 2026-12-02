@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import {
   appendSteerMessage,
+  compactTurnView,
   continueTurnView,
   createTurnViewState,
   hydrateTurnViewState,
@@ -21,13 +22,41 @@ function event(type: AgentEvent["type"], fields: Record<string, unknown>): Agent
 }
 
 describe("TurnStateReducer", () => {
-  test("keeps optional model queue status separate from execution, activities and usage", () => {
+  test.each([false, true])("keeps three genuine commentaries outside the recent activity window (legacy systems=%s)", (legacy) => {
+    const input = createTurnViewState("s1", "turn_1", 1000);
+    input.activities = [
+      { kind: "assistant", id: "commentary:1", text: "First" },
+      { kind: "reasoning", id: "commentary:2", text: "Second" },
+      { kind: "assistant", id: "commentary:3", text: "Discussing model queue behavior" },
+      { kind: "assistant", id: "commentary:4", text: "Fourth" },
+    ];
+    for (let index = 0; index < 6; index += 1) {
+      input.activities.push(legacy
+        ? { kind: "assistant", id: `context-compaction:${index}`, text: "Compacted" }
+        : { kind: "system", category: "context_compaction", id: `context-compaction:${index}`, text: "Compacted" });
+      input.activities.push(legacy
+        ? { kind: "assistant", id: `model-queue:turn_1:${index}`, text: "Dequeued" }
+        : { kind: "system", category: "model_queue", id: `model-queue:turn_1:${index}`, text: "Dequeued" });
+    }
+    for (let index = 0; index < 80; index += 1) {
+      input.activities.push({ kind: "tool", id: `tool:${index}`, tool: tool(`tool:${index}`, "Read", "completed") });
+    }
+    const original = structuredClone(input);
+    const compacted = compactTurnView(input);
+    expect(compacted.activities.slice(0, 3)).toEqual(original.activities.slice(1, 4));
+    expect(compacted.activities).toHaveLength(80);
+    expect(compacted.activities.slice(3).every((activity) => activity.kind === "tool")).toBe(true);
+    expect(compacted.activitiesTruncated).toBe(true);
+    expect(input).toEqual(original);
+  });
+
+  test("records model queue episodes in place without changing execution or usage", () => {
     const initial = reduceTurnEvent(createTurnViewState("s1", "turn_1", 1000), event("turn_started", { startedAt: 1000 }));
     const queue = { state: "waiting" as const, position: 0, operation: "contextCompaction" as const };
     const queued = reduceTurnEvent(initial, event("model_queue_updated", { queue }));
     expect(queued.modelQueue).toEqual(queue);
     expect(queued.status).toBe("running");
-    expect(queued.activities).toBe(initial.activities);
+    expect(queued.activities).toEqual([{ kind: "system", category: "model_queue", id: "model-queue:turn_1:1", text: "上下文压缩排队中 · 第 0 位。" }]);
     expect(queued.modelCallCount).toBe(initial.modelCallCount);
     expect(reduceTurnEvent(queued, event("model_queue_updated", { queue: { state: "queued" } })).modelQueue).toEqual({ state: "queued" });
     expect(reduceTurnEvent(queued, event("model_queue_updated", { queue: { state: "ready" } })).modelQueue).toBeUndefined();
@@ -40,6 +69,26 @@ describe("TurnStateReducer", () => {
     }
     const hydrated = hydrateTurnViewState(queued, { turnId: "turn_1", status: "completed", items: [], finalResponse: "Done" });
     expect(hydrated.modelQueue).toBeUndefined();
+    expect(hydrated.modelQueueActivityId).toBeUndefined();
+    const identity = { sessionId: "s1", turnId: "turn_1", type: "model_queue_updated" as const };
+    let waiting = reduceTurnEvent(initial, { ...identity, queue: { state: "queued" }, timestampMs: 2000 });
+    for (const position of [97, 90, 90, 5]) {
+      waiting = reduceTurnEvent(waiting, { ...identity, queue: { state: "waiting", position }, timestampMs: 62000 });
+      expect(waiting.activities).toEqual([{ kind: "system", category: "model_queue", id: "model-queue:turn_1:1",
+        text: `模型排队中 · 第 ${position} 位。` }]);
+    }
+    const ended = reduceTurnEvent(waiting, { ...identity, queue: { state: "ready" }, timestampMs: 122000 });
+    expect(ended.activities).toEqual([{ kind: "system", category: "model_queue", id: "model-queue:turn_1:1", text: "模型排队结束 · 耗时 02:00，继续处理。" }]);
+    expect(reduceTurnEvent(ended, { ...identity, queue: { state: "ready" } }).activities).toEqual(ended.activities);
+    const next = reduceTurnEvent(ended, { ...identity, queue: { state: "queued" }, timestampMs: 123000 });
+    expect(next.activities.map((activity) => activity.id)).toEqual(["model-queue:turn_1:1", "model-queue:turn_1:2"]);
+    expect(continueTurnView(next, "turn_2", 124000).modelQueueActivityId).toBeUndefined();
+    for (const type of ["turn_failed", "turn_cancelled", "turn_status_unknown"] as const) {
+      const closed = reduceTurnEvent(next, event(type, { message: "Stopped" }));
+      expect(closed.activities.at(-1)).toMatchObject({ text: type === "turn_status_unknown"
+        ? "模型排队状态待核实。" : "本轮已结束，模型排队记录已关闭。" });
+      expect(closed.activities.at(-1)).not.toMatchObject({ text: expect.stringContaining("继续处理") });
+    }
   });
 
   test.each([false, true])("keeps terminal adjudication monotonic in full=%s projections", (full) => {
@@ -592,13 +641,14 @@ describe("TurnStateReducer", () => {
       contextCompactionBeforeTokens: 120_000,
       contextCompactionTurnCount: 12,
       contextCompactionStorageBytes: 714 * 1_024 * 1_024,
-      progressText: "Codex 正在压缩上下文（压缩前 120,000 tokens）… · 已执行 12 轮 · 磁盘占用 714 MB",
+      progressText: "正在压缩上下文（压缩前 120,000 tokens）… · 已执行 12 轮 · 磁盘占用 714 MB",
     });
     expect(state.contextCompactionCount).toBeUndefined();
     expect(state.activities).toContainEqual({
-      kind: "assistant",
+      kind: "system",
+      category: "context_compaction",
       id: "context-compaction:compact_1",
-      text: "Codex 正在压缩上下文（压缩前 120,000 tokens）… · 已执行 12 轮 · 磁盘占用 714 MB",
+      text: "正在压缩上下文（压缩前 120,000 tokens）… · 已执行 12 轮 · 磁盘占用 714 MB",
     });
 
     state = reduceTurnEvent(state, event("token_usage_updated", {
@@ -629,12 +679,13 @@ describe("TurnStateReducer", () => {
       contextCompactionAfterTokens: 40_000,
       contextCompactionTurnCount: 12,
       contextCompactionStorageBytes: 715 * 1_024 * 1_024,
-      progressText: "Codex 已完成上下文压缩 · 耗时 2.5s · 上下文 120,000 → 40,000 tokens（减少 67%） · 已执行 12 轮 · 磁盘占用 715 MB，继续处理。",
+      progressText: "已完成上下文压缩 · 耗时 2.5s · 上下文 120,000 → 40,000 tokens（减少 67%） · 已执行 12 轮 · 磁盘占用 715 MB，继续处理。",
     });
     expect(state.activities.filter((activity) => activity.id === "context-compaction:compact_1")).toEqual([{
-      kind: "assistant",
+      kind: "system",
+      category: "context_compaction",
       id: "context-compaction:compact_1",
-      text: "Codex 已完成上下文压缩 · 耗时 2.5s · 上下文 120,000 → 40,000 tokens（减少 67%） · 已执行 12 轮 · 磁盘占用 715 MB，继续处理。",
+      text: "已完成上下文压缩 · 耗时 2.5s · 上下文 120,000 → 40,000 tokens（减少 67%） · 已执行 12 轮 · 磁盘占用 715 MB，继续处理。",
     }]);
 
     state = reduceTurnEvent(state, event("context_compaction", {
@@ -656,7 +707,7 @@ describe("TurnStateReducer", () => {
     }));
     expect(state.contextCompactionCount).toBe(2);
     expect(state.progressText).toBe(
-      "Codex 已完成本轮第 2 次上下文压缩 · 耗时 3s · 上下文 55,000 → 20,000 tokens（减少 64%） · 已执行 13 轮 · 磁盘占用 717 MB，继续处理。",
+      "已完成本轮第 2 次上下文压缩 · 耗时 3s · 上下文 55,000 → 20,000 tokens（减少 64%） · 已执行 13 轮 · 磁盘占用 717 MB，继续处理。",
     );
   });
 
@@ -664,7 +715,7 @@ describe("TurnStateReducer", () => {
     let state = createTurnViewState("s1", "turn_1", 1_000);
     state = reduceTurnEvent(state, event("context_compaction", { phase: "completed" }));
 
-    expect(state.progressText).toBe("Codex 已完成上下文压缩 · 已执行轮次未知 · 磁盘占用未知，继续处理。");
+    expect(state.progressText).toBe("已完成上下文压缩 · 已执行轮次未知 · 磁盘占用未知，继续处理。");
   });
 
   test("preserves reasoning and tool activity order while updating entries in place", () => {

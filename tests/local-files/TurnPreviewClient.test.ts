@@ -4,6 +4,7 @@ import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { describe, expect, test, vi } from "vitest";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
+import { reduceTurnEvent } from "../../src/presentation/TurnStateReducer.js";
 import {
   renderTurnPreviewPage,
   renderTurnPreviewSnapshot,
@@ -103,7 +104,7 @@ function startClient(initial = initialState(), lazy = false, options: {
   Object.assign(document, { execCommand: legacyCopy });
   Object.defineProperty(document.documentElement, "scrollHeight", { value: 2_000, configurable: true });
   runInNewContext(TURN_PREVIEW_CLIENT_SCRIPT, {
-    document, window, EventSource, setInterval, clearInterval, setTimeout, clearTimeout, AbortController,
+    document, window, EventSource, setInterval, clearInterval, setTimeout, clearTimeout, AbortController, Date,
     URL: PreviewURL, Blob, TextDecoder, atob, fetch: fetchDetail,
     requestAnimationFrame: (callback: () => void) => frames.push(callback),
   });
@@ -743,12 +744,13 @@ describe("Turn Preview incremental client", () => {
     expect(outputText?.textContent).toContain("More information");
   });
 
-  test.each(["update", "patch"] as const)("queue-only %s events update the header without replacing tools or images", (event) => {
+  test.each(["update", "patch"] as const)("queue-only %s events update the timeline in place without replacing tools or images", (event) => {
     const input = initialState();
     const client = startClient(input);
     const update = (state: TurnViewState) => {
       if (event === "update") client.update(state);
-      else client.listeners.get("patch")!({ data: JSON.stringify(renderTurnPreviewPatch(state, new Set(), new Set(), localFileUrl, "zh")) });
+      else client.listeners.get("patch")!({ data: JSON.stringify(renderTurnPreviewPatch(state,
+        new Set(["model-queue:" + state.turnId + ":1"]), new Set(), localFileUrl, "zh")) });
       client.flushFrames();
     };
     update(input);
@@ -756,16 +758,70 @@ describe("Turn Preview incremental client", () => {
     details.setAttribute("open", "");
     const image = client.element(".tool-image img");
     const imageAttributes = vi.spyOn(image, "setAttribute");
+    let next = input;
     for (const position of [7, 7, 3, 0]) {
-      update({ ...input, modelQueue: { state: "waiting", position } });
+      next = reduceTurnEvent(next, { type: "model_queue_updated", sessionId: input.sessionId,
+        turnId: input.turnId, queue: { state: "waiting", position }, timestampMs: 1000 });
+      update(next);
       expect(client.element("#turn-status").textContent).toBe(`模型排队中 · 第 ${position} 位`);
+      expect(client.element("#turn-content").textContent).toContain(`模型排队中 · 第 ${position} 位`);
+      expect(client.element(".message.system.model_queue blockquote").textContent).toContain(`第 ${position} 位`);
       expect(client.element("details")).toBe(details);
       expect(details.hasAttribute("open")).toBe(true);
       expect(client.element(".tool-image img")).toBe(image);
     }
-    update({ ...input, modelQueue: { state: "ready" } });
+    update(reduceTurnEvent(next, { type: "model_queue_updated", sessionId: input.sessionId,
+      turnId: input.turnId, queue: { state: "ready" }, timestampMs: 61000 }));
     expect(client.element("#turn-status").textContent).toBe("正在处理");
+    expect(client.element("#turn-content").textContent).toContain("模型排队结束 · 耗时 01:00，继续处理。");
     expect(imageAttributes).not.toHaveBeenCalled();
+  });
+
+  test.each(["update", "patch"] as const)("queue timing ticks locally and freezes on dequeue through %s", (event) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1000);
+    try {
+      const initial = initialState();
+      const queueEvent = { type: "model_queue_updated" as const, sessionId: initial.sessionId, turnId: initial.turnId };
+      let state = reduceTurnEvent(initial, { ...queueEvent, queue: { state: "waiting", position: 4 }, timestampMs: 1000 });
+      const client = startClient(state);
+      const tick = client.setInterval.mock.calls[0]![0];
+      const image = client.element(".tool-image img");
+      const queue = client.element(".system.model_queue");
+      const update = () => {
+        if (event === "update") client.update(state);
+        else client.listeners.get("patch")!({ data: JSON.stringify(renderTurnPreviewPatch(state,
+          new Set([state.activities.at(-1)!.id]), new Set(), localFileUrl, "zh")) });
+        client.flushFrames();
+      };
+      expect(client.element("[data-live-queue-duration]").textContent).toBe("00:00");
+      vi.setSystemTime(62000);
+      tick();
+      expect(client.element("[data-live-queue-duration]").textContent).toBe("01:01");
+      state = reduceTurnEvent(state, { ...queueEvent, queue: { state: "waiting", position: 1 }, timestampMs: Date.now() });
+      update();
+      expect(client.element(".system.model_queue")).toBe(queue);
+      expect(queue.textContent).toContain("第 1 位 · 已等待 01:01");
+      vi.setSystemTime(81000);
+      state = reduceTurnEvent(state, { ...queueEvent, queue: { state: "ready" }, timestampMs: Date.now() });
+      update();
+      expect(client.document.querySelector("[data-live-queue-duration]")).toBeNull();
+      expect(queue.textContent).toContain("模型排队结束 · 耗时 01:20");
+      vi.setSystemTime(3601000);
+      tick();
+      expect(queue.textContent).toContain("模型排队结束 · 耗时 01:20");
+      state = reduceTurnEvent(state, { ...queueEvent, queue: { state: "queued", operation: "contextCompaction" }, timestampMs: Date.now() });
+      update();
+      expect(client.element("[data-live-queue-duration]").textContent).toBe("00:00");
+      expect(client.element("[data-live-queue-duration]").closest("blockquote")?.textContent).toContain("上下文压缩排队中");
+      vi.setSystemTime(7202000);
+      tick();
+      expect(client.element("[data-live-queue-duration]").textContent).toBe("01:00:01");
+      expect(client.element(".tool-image img")).toBe(image);
+      expect(client.fetchDetail).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test.each(["update", "patch"] as const)("metadata-only and duplicate %s events do not touch the content DOM or reset scroll", (event) => {

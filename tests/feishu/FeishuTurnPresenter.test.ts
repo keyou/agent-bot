@@ -51,13 +51,17 @@ describe("FeishuTurnPresenter", () => {
     const { presenter, outbound, store } = createFixture();
     const identity = { sessionId: "s1", turnId: "turn_1" };
     await presenter.onEvent({ ...identity, type: "turn_started", startedAt: Date.now() });
-    await presenter.onEvent({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 4 } });
+    await presenter.onEvent({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 4 }, timestampMs: 1000 });
     await vi.waitFor(() => expect(JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1))).toContain("模型排队中 · 第 4 位"));
     expect(store.saveTurnSnapshot).toHaveBeenCalledWith("turn_1", "s1", expect.objectContaining({ modelQueue: { state: "waiting", position: 4 } }), "chat_id:c1");
+    expect(store.saveTurnSnapshot).toHaveBeenCalledWith("turn_1", "s1", expect.objectContaining({ activities: [
+      { kind: "system", category: "model_queue", id: "model-queue:turn_1:1", text: "模型排队中 · 第 4 位。" },
+    ] }), "chat_id:c1");
     expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
     expect(outbound.sendMarkdown).not.toHaveBeenCalled();
-    await presenter.onEvent({ ...identity, type: "model_queue_updated", queue: { state: "ready" } });
+    await presenter.onEvent({ ...identity, type: "model_queue_updated", queue: { state: "ready" }, timestampMs: 61000 });
     await vi.waitFor(() => expect(JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1))).not.toContain("排队中"));
+    expect(JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1))).toContain("模型排队结束 · 耗时 01:00，继续处理。");
     await presenter.onEvent(completed());
     expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
     expect(outbound.sendMarkdown).toHaveBeenCalledOnce();
@@ -1120,6 +1124,41 @@ describe("FeishuTurnPresenter", () => {
       expect(JSON.stringify((outbound.updateInteractiveCard as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]))
         .toContain("<font color='grey'>· 3.0s</font>");
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("refreshes queue wait time on the existing card clock without writing timer events", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1000);
+    const { presenter, outbound, store } = createFixture();
+    const identity = { sessionId: "s1", turnId: "turn_1" };
+    try {
+      await presenter.onEvent({ ...identity, type: "turn_started", startedAt: Date.now() });
+      await vi.advanceTimersByTimeAsync(0);
+      await presenter.onEvent({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 4 }, timestampMs: Date.now() });
+      await vi.advanceTimersByTimeAsync(1);
+      const lastCard = () => JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1)?.[1]);
+      expect(lastCard()).toContain("> 模型排队中 · 第 4 位 · 已等待 00:00。");
+      vi.mocked(store.saveTurnSnapshot).mockClear();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(lastCard()).toContain("> 模型排队中 · 第 4 位 · 已等待 00:03。");
+      expect(store.saveTurnSnapshot).not.toHaveBeenCalled();
+      await presenter.onEvent({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 1 }, timestampMs: Date.now() });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(lastCard()).toContain("> 模型排队中 · 第 1 位 · 已等待 00:03。");
+      await presenter.onEvent({ ...identity, type: "model_queue_updated", queue: { state: "ready" }, timestampMs: Date.now() });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(lastCard()).toContain("> 模型排队结束 · 耗时 00:03，继续处理。");
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(lastCard()).toContain("> 模型排队结束 · 耗时 00:03，继续处理。");
+      expect(lastCard()).not.toContain("已等待");
+      expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+      expect(outbound.sendMarkdown).not.toHaveBeenCalled();
+    } finally {
+      const completion = presenter.onEvent(completed());
+      await vi.advanceTimersByTimeAsync(0);
+      await completion;
       vi.useRealTimers();
     }
   });

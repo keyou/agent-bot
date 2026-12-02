@@ -4,7 +4,8 @@ import type { MessageReplyTarget } from "../feishu/types.js";
 import { formatStorageSize } from "../utils/formatStorageSize.js";
 import type { FileSummary, TurnActivity, TurnReasoningItem, TurnViewState } from "./turnViewTypes.js";
 import { turnReasoningItems } from "./turnReasoning.js";
-import { canApplyTurnEvent } from "./turnStatus.js";
+import { canApplyTurnEvent, modelQueueLabel } from "./turnStatus.js";
+import { formatModelQueueDuration, isCommentaryActivity, normalizeTurnActivity } from "./turnActivity.js";
 
 const MAX_TEXT = 6_000;
 const MAX_COMPLETED_TOOLS = 20;
@@ -99,6 +100,8 @@ export function hydrateTurnViewState(summary: TurnViewState, details: RemoteTurn
     ...state,
     status: details.status,
     modelQueue: undefined,
+    modelQueueActivityId: undefined,
+    modelQueueStartedAt: undefined,
     completedAt,
     durationMs: details.durationMs ?? (completedAt === undefined || details.startedAt === undefined
       ? undefined : Math.max(0, completedAt - details.startedAt)),
@@ -111,7 +114,13 @@ export function hydrateTurnViewState(summary: TurnViewState, details: RemoteTurn
 
 export function reduceTurnEvent(state: TurnViewState, event: AgentEvent, complete = false): TurnViewState {
   if (!canApplyTurnEvent(state, event)) return state;
-  const next = reduceEvent(state, event);
+  const endingQueue = state.modelQueue && (event.type === "turn_completed" || event.type === "turn_cancelled"
+    || event.type === "turn_failed" || event.type === "turn_status_unknown");
+  const input = endingQueue ? reduceModelQueue(state, {
+    type: "model_queue_updated", sessionId: state.sessionId, turnId: state.turnId, queue: { state: "ready" },
+    reason: event.type === "turn_status_unknown" ? "disconnected" : "turn_ended",
+  }) : state;
+  const next = reduceEvent(input, event);
   if (!complete) return next;
   if (event.type === "turn_completed") next.finalResponse = event.finalResponse;
   if (event.type === "agent_text_delta") next.assistantText = state.assistantText + event.text;
@@ -144,9 +153,10 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
 
   switch (event.type) {
     case "turn_started":
-      return { ...state, status: "running", startedAt: event.startedAt, modelQueue: undefined };
+      return { ...state, status: "running", startedAt: event.startedAt,
+        modelQueue: undefined, modelQueueActivityId: undefined, modelQueueStartedAt: undefined };
     case "model_queue_updated":
-      return { ...state, modelQueue: event.queue.state === "ready" ? undefined : { ...event.queue } };
+      return reduceModelQueue(state, event);
     case "agent_text_delta":
       return {
         ...state,
@@ -194,7 +204,7 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
         const activityUpdate = upsertActivity(
           state.activities ?? [],
           (state.activities ?? []).findIndex((activity) => activity.id === activityId),
-          { kind: "assistant", id: activityId, text },
+          { kind: "system", category: "context_compaction", id: activityId, text },
         );
         return {
           ...state,
@@ -252,7 +262,7 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
       const activityUpdate = upsertActivity(
         state.activities ?? [],
         (state.activities ?? []).findIndex((activity) => activity.id === activityId),
-        { kind: "assistant", id: activityId, text },
+        { kind: "system", category: "context_compaction", id: activityId, text },
       );
       return {
         ...state,
@@ -425,7 +435,41 @@ export function continueTurnView(state: TurnViewState, turnId: string, startedAt
   return { ...state, turnId, previewTurnId: state.previewTurnId ?? state.turnId,
     continuedFromTurnId: state.turnId, continuedToTurnId: undefined, segmentStartedAt: startedAt,
     status: "running", completedAt: undefined, durationMs: undefined, finalResponse: undefined,
-    error: undefined, statusMessage: undefined, modelQueue: undefined, approval: undefined, activeTool: undefined, assistantText: "", progressText: undefined };
+    error: undefined, statusMessage: undefined, modelQueue: undefined, modelQueueActivityId: undefined,
+    modelQueueStartedAt: undefined, approval: undefined, activeTool: undefined, assistantText: "", progressText: undefined };
+}
+
+function reduceModelQueue(state: TurnViewState, event: Extract<AgentEvent, { type: "model_queue_updated" }>): TurnViewState {
+  const ready = event.queue.state === "ready";
+  if (ready && !state.modelQueueActivityId) return { ...state, modelQueue: undefined, modelQueueStartedAt: undefined };
+  const count = state.modelQueueCount ?? 0;
+  const activityId = state.modelQueueActivityId ?? `model-queue:${event.turnId}:${count + 1}`;
+  // Older queue events have no timestamps; replay them without inventing a wait duration.
+  const startedAt = state.modelQueueStartedAt ?? (!ready && !state.modelQueue ? event.timestampMs : undefined);
+  const durationMs = startedAt === undefined || event.timestampMs === undefined
+    ? undefined : Math.max(0, event.timestampMs - startedAt);
+  const subject = (ready ? state.modelQueue : event.queue)?.operation === "contextCompaction" ? "上下文压缩" : "模型";
+  const waiting = modelQueueLabel({ status: "running", modelQueue: event.queue });
+  const durationText = durationMs === undefined ? "" : ` · 耗时 ${formatModelQueueDuration(durationMs)}`;
+  const text = ready
+    ? event.reason === "disconnected" ? `${subject}排队状态待核实。`
+      : event.reason === "turn_ended" ? `本轮已结束，${subject}排队记录已关闭${durationText}。`
+        : `${subject}排队结束${durationText}，继续处理。`
+    : `${waiting}。`;
+  const activities = state.activities ?? [];
+  const update = upsertActivity(activities, activities.findIndex((activity) => activity.id === activityId), {
+    kind: "system", category: "model_queue", id: activityId, text,
+  });
+  return {
+    ...state,
+    modelQueue: ready ? undefined : { ...event.queue },
+    modelQueueActivityId: ready ? undefined : activityId,
+    modelQueueStartedAt: ready ? undefined : startedAt,
+    modelQueueCount: state.modelQueueActivityId ? count : count + 1,
+    progressText: text,
+    activities: update.activities,
+    activitiesTruncated: state.activitiesTruncated || update.truncated,
+  };
 }
 
 function approvalHistoryText(request: ApprovalRequest, decision?: ApprovalDecision, automatic = false): string {
@@ -756,8 +800,8 @@ function contextCompactionCompletedText(
   storageBytes: number | undefined,
 ): string {
   const subject = count > 1
-    ? `Codex 已完成本轮第 ${count} 次上下文压缩`
-    : "Codex 已完成上下文压缩";
+    ? `已完成本轮第 ${count} 次上下文压缩`
+    : "已完成上下文压缩";
   const details = [
     durationMs === undefined ? undefined : `耗时 ${formatCompactionDuration(durationMs)}`,
     contextCompactionSizeText(beforeTokens, afterTokens),
@@ -772,8 +816,8 @@ function contextCompactionRunningText(
   storageBytes: number | undefined,
 ): string {
   const context = beforeTokens === undefined
-    ? "Codex 正在压缩上下文…"
-    : `Codex 正在压缩上下文（压缩前 ${formatInteger(beforeTokens)} tokens）…`;
+    ? "正在压缩上下文…"
+    : `正在压缩上下文（压缩前 ${formatInteger(beforeTokens)} tokens）…`;
   const metrics = contextCompactionTaskMetricsText(turnCount, storageBytes);
   return metrics ? `${context} · ${metrics}` : context;
 }
@@ -816,9 +860,10 @@ function formatInteger(value: number): string {
 
 /** Bound the hot card projection, never the journal or final-delivery payload. */
 export function compactTurnView(state: TurnViewState): TurnViewState {
-  const recent = state.activities.slice(-77);
-  const commentary = state.activities.slice(0, -77).filter((a) => a.kind === "assistant").slice(-3);
-  const retained = state.activities.length > 80 ? [...commentary, ...recent] : state.activities;
+  const normalized = state.activities.map(normalizeTurnActivity);
+  const recent = normalized.slice(-77);
+  const commentary = normalized.slice(0, -77).filter(isCommentaryActivity).slice(-3);
+  const retained = normalized.length > 80 ? [...commentary, ...recent] : normalized;
   const activities = retained.map((a) => a.kind === "tool"
     ? { ...a, tool: boundTool(a.tool) } : { ...a, text: bound(a.text) });
   const ids = new Set(activities.filter((a) => a.kind === "tool").map((a) => a.id));

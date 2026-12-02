@@ -17,8 +17,11 @@ export interface FileSummary {
   deletions?: number;
 }
 
+export type SystemActivityCategory = "context_compaction" | "model_queue";
+
 export type TurnActivity =
   | { kind: "assistant"; id: string; text: string }
+  | { kind: "system"; category: SystemActivityCategory; id: string; text: string }
   | { kind: "user"; id: string; text: string; localImagePaths?: string[] }
   | { kind: "reasoning"; id: string; text: string }
   | { kind: "tool"; id: string; tool: ToolState };
@@ -54,6 +57,9 @@ export interface TurnViewState {
   replyTarget?: MessageReplyTarget;
   status: TurnViewStatus;
   modelQueue?: ModelQueueStatus;
+  modelQueueActivityId?: string;
+  modelQueueStartedAt?: number;
+  modelQueueCount?: number;
   /** Execution uncertainty, independent of transport connectivity and final delivery. */
   statusMessage?: string;
   startedAt: number;

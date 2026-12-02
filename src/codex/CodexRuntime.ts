@@ -1907,7 +1907,9 @@ export class CodexRuntime implements AgentRuntime {
       sessionId: session.localSessionId, turnId, state: queue.state, source,
       position: queue.position, operation: queue.operation,
     }, "App Server model queue status changed.");
-    this.emit({ type: "model_queue_updated", sessionId: session.localSessionId, turnId, queue });
+    const reason = source === "queue/status" ? undefined : source === "turn_status_unknown" ? "disconnected"
+      : source === "turn_completed" || source === "turn_cancelled" || source === "turn_failed" ? "turn_ended" : "output";
+    this.emit({ type: "model_queue_updated", sessionId: session.localSessionId, turnId, queue, timestampMs: Date.now(), reason });
   }
 
   private emit(event: RuntimeEvent): void {
