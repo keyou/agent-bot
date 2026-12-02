@@ -1,5 +1,5 @@
 import type { TurnPreviewJournal } from "../state/TurnPreviewJournal.js";
-import type { AgentEvent } from "../runtime/types.js";
+import { TASK_NOTIFICATION_ACTIVITY_PREFIX, type AgentEvent } from "../runtime/types.js";
 import {
   appendSteerMessage as appendSteerMessageToState,
   createTurnViewState,
@@ -14,6 +14,7 @@ import { CardRenderer } from "./CardRenderer.js";
 import { CardUpdateScheduler } from "./CardUpdateScheduler.js";
 import { normalizeFeishuMarkdown, type LocalFileUrlResolver } from "./FeishuMarkdown.js";
 import type { FeishuOutbound, MessageReplyTarget } from "./types.js";
+import { isThreadContextKey } from "./contextKey.js";
 import {
   FINAL_RESPONSE_BRANDING_BLOCK,
 } from "./FinalResponseBranding.js";
@@ -44,6 +45,8 @@ export interface TurnPresentationStore {
   getTurnSnapshot(turnId: string): unknown;
   getTurnRuntimeOrigin?(turnId: string): { agentName: string; remoteSessionId: string } | undefined;
   getTurnContextKey?(turnId: string): string | undefined;
+  findLatestMessageIdForSession?(localSessionId: string, contextKey?: string): string | undefined;
+  findLatestMessageIdForContext?(contextKey: string): string | undefined;
   saveTurnDelivery(turnId: string, patch: { progressMessageId?: string; lastCardHash?: string }): void;
   saveFinalDeliveryProgress(turnId: string, messageIds: string[]): void;
   markFinalDelivered(turnId: string, messageIds: string[]): void;
@@ -91,6 +94,7 @@ export class FeishuTurnPresenter {
   private readonly pendingEntries = new Map<string, TurnEntry>();
   private readonly renderer: CardRenderer;
   private readonly dirty = new Map<string, { state: TurnViewState; contextKey?: string }>();
+  private readonly taskNotificationDeliveries = new Map<string, Promise<void>>();
   private persistTimer?: NodeJS.Timeout;
 
   constructor(
@@ -286,8 +290,9 @@ export class FeishuTurnPresenter {
   ): Promise<void> {
     const activityId = `steer:${messageId ?? createId("message")}`;
     let entry = this.entries.get(turnId);
+    const saved = entry?.state ?? this.store.getTurnSnapshot(turnId);
+    if (isTurnViewState(saved) && saved.taskNotificationCard) return;
     if (!entry) {
-      const saved = this.store.getTurnSnapshot(turnId);
       const contextKey = this.store.getTurnContextKey?.(turnId) ?? this.sessionContexts.get(sessionId);
       if (!contextKey) return;
       const initial = isTurnViewState(saved) && saved.sessionId === sessionId
@@ -426,13 +431,13 @@ export class FeishuTurnPresenter {
     }
 
     await entry.initializing;
-    if (!entry.scheduler) return;
+    if (!entry.scheduler && !(event.type === "turn_completed" && entry.state.taskNotificationCard)) return;
 
     if (event.type === "turn_status_unknown" && entry.state.status === "unknown") {
       if (this.pendingEntries.get(event.sessionId) === entry) this.pendingEntries.delete(event.sessionId);
       entry.continuing = false;
       this.stopElapsedUpdates(entry);
-      if (!entry.historySnapshot) await entry.scheduler.flush(entry.state);
+      if (!entry.historySnapshot) await entry.scheduler?.flush(entry.state);
       await this.syncThinkingCardReaction(entry);
       return;
     }
@@ -456,7 +461,7 @@ export class FeishuTurnPresenter {
     }
 
     if (event.type === "reasoning_delta" || event.type === "reasoning_completed") return;
-    if (!entry.historySnapshot) entry.scheduler.update(entry.state, eventPriority(event));
+    if (!entry.historySnapshot) entry.scheduler?.update(entry.state, eventPriority(event));
   }
 
   async showDetails(contextKey: string, turnId: string): Promise<void> {
@@ -521,8 +526,10 @@ export class FeishuTurnPresenter {
     const delivery = this.store.getTurnDelivery(turnId);
     if (delivery?.finalDelivered) return;
     const snapshot = this.store.getTurnSnapshot(turnId);
-    if (!isTurnViewState(snapshot) || snapshot.status !== "completed" || !snapshot.finalResponse) return;
-    await this.deliverFinal(contextKey, snapshot);
+    if (!isTurnViewState(snapshot) || snapshot.status !== "completed") return;
+    const entry = snapshot.taskNotificationCard ? this.entries.get(turnId) : undefined;
+    if (entry) await entry.initializing;
+    await this.deliverFinal(contextKey, snapshot, entry?.scheduler);
   }
 
   async flushAll(): Promise<void> {
@@ -609,14 +616,18 @@ export class FeishuTurnPresenter {
     if (messageId) {
       await this.outbound.updateInteractiveCard(messageId, card);
     } else {
-      messageId = sentState.replyTarget && this.outbound.replyInteractiveCard
+      const replyTarget = this.turnReplyTarget(entry.contextKey, sentState);
+      if (replyTarget && !this.outbound.replyInteractiveCard) throw new Error("当前消息通道不支持在话题中发送卡片。");
+      messageId = replyTarget && this.outbound.replyInteractiveCard
         ? await this.outbound.replyInteractiveCard(
             entry.contextKey,
-            sentState.replyTarget,
+            replyTarget,
             card,
             progressMessageKey(sentState.turnId),
           )
-        : await this.outbound.sendInteractiveCard(entry.contextKey, card);
+        : sentState.taskNotificationCard
+          ? await this.outbound.sendInteractiveCard(entry.contextKey, card, progressMessageKey(sentState.turnId))
+          : await this.outbound.sendInteractiveCard(entry.contextKey, card);
     }
     entry.messageId = messageId;
     if (!messageId) return;
@@ -634,11 +645,29 @@ export class FeishuTurnPresenter {
     await this.syncThinkingCardReaction(entry);
   }
 
+  private turnReplyTarget(contextKey: string, state: TurnViewState): MessageReplyTarget | undefined {
+    if (state.replyTarget) return state.replyTarget;
+    if (!isThreadContextKey(contextKey)) return undefined;
+    const messageId = this.store.findLatestMessageIdForSession?.(state.sessionId, contextKey)
+      ?? this.store.findLatestMessageIdForContext?.(contextKey);
+    if (!messageId) throw new Error("无法确定当前话题的回复位置，未向群正文发送。");
+    return { messageId, replyInThread: true };
+  }
+
   private renderTurn(state: TurnViewState): Record<string, unknown> {
-    return this.renderer.renderTurn(
-      normalizeTurnCardMarkdown(state, this.options.localFileUrl),
-      this.turnPreviewUrl(state),
-    );
+    const previewUrl = this.turnPreviewUrl(state);
+    if (state.taskNotificationCard) {
+      const [answer, ...remaining] = this.taskNotificationAnswer(state);
+      return this.renderer.renderTaskNotification(state, previewUrl, answer, remaining.length > 0);
+    }
+    return this.renderer.renderTurn(normalizeTurnCardMarkdown(state, this.options.localFileUrl), previewUrl);
+  }
+
+  private taskNotificationAnswer(state: TurnViewState): string[] {
+    const answer = state.status === "completed" && state.finalResponse?.trim();
+    if (!answer) return [];
+    return splitMarkdown(normalizeFeishuMarkdown(answer, state.projectCwd, this.options.localFileUrl),
+      this.options.finalChunkLength ?? 4_000, MAX_FINAL_TABLES_PER_CARD);
   }
 
   private renderTurnDetails(state: TurnViewState): Record<string, unknown> {
@@ -704,6 +733,13 @@ export class FeishuTurnPresenter {
   }
 
   private async finalize(entry: TurnEntry, state: TurnViewState): Promise<void> {
+    if (state.status === "completed" && state.taskNotificationCard) {
+      if (entry.historySnapshot) entry.scheduler?.invalidateRenderedCard();
+      entry.historySnapshot = undefined;
+      await this.deliverFinal(entry.contextKey, state, entry.scheduler);
+      await this.syncThinkingCardReaction(entry);
+      return;
+    }
     let terminalCardError: unknown;
     if (!entry.historySnapshot) {
       try {
@@ -757,21 +793,72 @@ export class FeishuTurnPresenter {
     }
   }
 
-  private async deliverFinal(contextKey: string, state: TurnViewState): Promise<void> {
+  private async deliverFinal(
+    contextKey: string,
+    state: TurnViewState,
+    scheduler?: CardUpdateScheduler<TurnViewState>,
+  ): Promise<void> {
     const delivery = this.store.getTurnDelivery(state.turnId);
-    if (delivery?.finalDelivered || !state.finalResponse) return;
-    const finalChunkLength = this.options.finalChunkLength ?? 4_000;
+    if (delivery?.finalDelivered) return;
+    if (state.taskNotificationCard) {
+      let pending = this.taskNotificationDeliveries.get(state.turnId);
+      if (!pending) {
+        pending = this.deliverTaskNotification(contextKey, state, delivery, scheduler)
+          .finally(() => this.taskNotificationDeliveries.delete(state.turnId));
+        this.taskNotificationDeliveries.set(state.turnId, pending);
+      }
+      await pending;
+      return;
+    }
+    if (!state.finalResponse) return;
     const chunks = brandedFinalChunks(
       normalizeFeishuMarkdown(state.finalResponse, state.projectCwd, this.options.localFileUrl),
-      finalChunkLength,
+      this.options.finalChunkLength ?? 4_000,
     );
+    await this.deliverFinalChunks(contextKey, state, chunks, delivery);
+  }
+
+  private async deliverTaskNotification(
+    contextKey: string,
+    state: TurnViewState,
+    delivery?: TurnDeliveryRecord,
+    scheduler?: CardUpdateScheduler<TurnViewState>,
+  ): Promise<void> {
+    if (scheduler) {
+      await scheduler.flush(state);
+    } else {
+      const card = this.renderTurn(state);
+      if (delivery?.progressMessageId) {
+        await this.outbound.updateInteractiveCard(delivery.progressMessageId, card);
+      } else {
+        const key = progressMessageKey(state.turnId);
+        const replyTarget = this.turnReplyTarget(contextKey, state);
+        if (replyTarget && !this.outbound.replyInteractiveCard) throw new Error("当前消息通道不支持在话题中发送卡片。");
+        const messageId = replyTarget && this.outbound.replyInteractiveCard
+          ? await this.outbound.replyInteractiveCard(contextKey, replyTarget, card, key)
+          : await this.outbound.sendInteractiveCard(contextKey, card, key);
+        if (!messageId) throw new Error("后台任务通知卡片未返回消息 ID。");
+        this.store.saveTurnDelivery(state.turnId, { progressMessageId: messageId });
+      }
+    }
+    // The card serves as the final delivery. Only spill oversized replies when Preview is unavailable.
+    const remaining = this.turnPreviewUrl(state) ? [] : this.taskNotificationAnswer(state).slice(1);
+    await this.deliverFinalChunks(contextKey, state, remaining, delivery);
+  }
+
+  private async deliverFinalChunks(
+    contextKey: string,
+    state: TurnViewState,
+    chunks: string[],
+    delivery?: TurnDeliveryRecord,
+  ): Promise<void> {
     const messageIds = [...(delivery?.finalMessageIds ?? [])];
     for (let index = messageIds.length; index < chunks.length; index += 1) {
       const chunk = chunks[index];
       if (chunk === undefined) continue;
       const messageId = await this.sendFinalChunk(
         contextKey,
-        state.replyTarget,
+        this.turnReplyTarget(contextKey, state),
         chunk,
         finalMessageKey(state.turnId, index),
       );
@@ -787,6 +874,7 @@ export class FeishuTurnPresenter {
     chunk: string,
     idempotencyKey: string,
   ): Promise<string | undefined> {
+    if (replyTarget && !this.outbound.replyMarkdown) throw new Error("当前消息通道不支持在话题中发送回答。");
     const backoffs = this.options.finalRetryBackoffMs ?? [2_000, 4_000, 8_000];
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -868,7 +956,8 @@ function eventPriority(event: AgentEvent): "normal" | "critical" {
     || event.type === "approval_resolved"
     || event.type === "tool_started"
     || event.type === "context_compaction"
-    || (event.type === "progress" && event.severity === "warning")
+    || (event.type === "progress" && (event.severity === "warning"
+      || event.activityId?.startsWith(TASK_NOTIFICATION_ACTIVITY_PREFIX)))
   ) {
     return "critical";
   }

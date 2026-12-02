@@ -80,6 +80,8 @@ export interface TurnViewState {
   contextCompactionTurnCount?: number;
   contextCompactionStorageBytes?: number;
   progressText?: string;
+  /** Compact notification summaries retained for the dedicated card and delivery recovery. */
+  taskNotificationCard?: Array<{ id: string; text: string }>;
   assistantText: string;
   plan: PlanStep[];
   activities: TurnActivity[];

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ModelQueueStatus, PlanStep, ToolState } from "../runtime/types.js";
+import { readTaskNotification, readTaskNotifications, type TaskNotificationActivity } from "./TraeTaskNotification.js";
 
 // Optional TraeX extension; ordinary Codex notifications need no queue fields.
 const modelQueueStatus = z.object({
@@ -77,6 +78,8 @@ export type MappedCodexNotification =
       status: "completed" | "cancelled" | "failed";
       durationMs?: number;
       error?: string;
+      taskNotifications?: TaskNotificationActivity[];
+      taskNotificationFinalResponse?: string;
     };
 
 export function mapCodexNotification(method: string, params: unknown): MappedCodexNotification | undefined {
@@ -197,6 +200,10 @@ export function mapCodexNotification(method: string, params: unknown): MappedCod
     return { kind: "plan", threadId, turnId, steps };
   }
   if ((method === "item/started" || method === "item/completed") && isRecord(params.item)) {
+    if (params.item.type === "taskNotification") {
+      const activity = method === "item/completed" ? readTaskNotification(params.item) : undefined;
+      return activity && { kind: "progress", threadId, turnId, ...activity, append: false };
+    }
     if (params.item.type === "reasoning") {
       if (method !== "item/completed") return undefined;
       const itemId = stringValue(params.item.id);
@@ -242,6 +249,14 @@ export function mapCodexNotification(method: string, params: unknown): MappedCod
     const status = params.turn.status;
     const mappedStatus = status === "interrupted" ? "cancelled" : status === "failed" ? "failed" : "completed";
     const error = formatCodexError(params.turn.error);
+    const taskNotifications = readTaskNotifications(params.turn.items);
+    const taskNotificationFinalResponse = taskNotifications.length && Array.isArray(params.turn.items)
+      ? params.turn.items.flatMap((item) => {
+          if (!isRecord(item) || item.type !== "agentMessage" || item.phase !== "final_answer") return [];
+          const text = nonEmptyString(item.text);
+          return text ? [text] : [];
+        }).join("\n\n")
+      : undefined;
     return {
       kind: "terminal",
       threadId,
@@ -249,6 +264,8 @@ export function mapCodexNotification(method: string, params: unknown): MappedCod
       status: mappedStatus,
       durationMs: numberValue(params.turn.durationMs),
       error,
+      ...(taskNotifications.length ? { taskNotifications } : {}),
+      ...(taskNotificationFinalResponse ? { taskNotificationFinalResponse } : {}),
     };
   }
   return undefined;

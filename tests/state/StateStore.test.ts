@@ -18,6 +18,20 @@ afterEach(() => {
 });
 
 describe("StateStore runtime metadata", () => {
+  test("recovers notification cards without a final answer but ignores empty ordinary turns", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-notification-delivery-"));
+    tempDirectories.push(directory);
+    const store = new StateStore(path.join(directory, "state.sqlite"));
+    stores.push(store);
+    store.createSession({ localSessionId: "s", contextKey: "c", agentName: "traex", cwd: directory, status: "ready" });
+    store.saveTurnSnapshot("empty", "s", { status: "completed", finalResponse: "" }, "c");
+    store.saveTurnSnapshot("notice", "s", { status: "completed", finalResponse: "",
+      taskNotificationCard: [{ id: "note", text: "后台任务已完成" }] }, "c");
+    expect(store.listUndeliveredCompletedTurns().map(({ turnId }) => turnId)).toEqual(["notice"]);
+    store.markFinalDelivered("notice", []);
+    expect(store.listUndeliveredCompletedTurns()).toEqual([]);
+  });
+
   test("legacy submission records migrate conservatively and new stop boundaries survive reopen", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-legacy-submission-"));
     tempDirectories.push(directory);

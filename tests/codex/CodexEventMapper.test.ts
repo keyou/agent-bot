@@ -27,6 +27,40 @@ describe("mapCodexNotification", () => {
       .toMatchObject({ queue: { message: "x".repeat(1_000) } });
   });
 
+  test.each([
+    ["completed", "Shell task completed with exit code 0", "后台任务已完成 · #44288 · Shell 退出码 0"],
+    ["failed", "Shell task failed with exit code 1", "后台任务失败 · #44288 · Shell 退出码 1"],
+    ["timed_out", "No response before the deadline", "后台任务超时 · #44288\n\n```\nNo response before the deadline\n```"],
+    ["cancelled", "", "后台任务已停止 · #44288"],
+  ])("maps the result of a %s background task as an updatable card activity", (status, summary, text) => {
+    const item = { id: "notice", type: "taskNotification", content: [{ type: "text", text: [
+      "<task-notification>", "<task-id>44288</task-id>", `<status>${status}</status>`,
+      `<summary>${summary}</summary>`, "<output-file>D:/private/result.log</output-file>", "</task-notification>",
+    ].join("\r\n") }] };
+    const params = { threadId: "thr_1", turnId: "turn_1", item };
+    expect(mapCodexNotification("item/started", params)).toBeUndefined();
+    const activity = { activityId: "commentary:task-notification:notice", text };
+    expect(mapCodexNotification("item/completed", params)).toEqual({
+      kind: "progress", threadId: "thr_1", turnId: "turn_1", ...activity, append: false,
+    });
+    expect(mapCodexNotification("turn/completed", {
+      threadId: "thr_1", turn: { id: "turn_1", status: "completed", items: [item] },
+    })).toMatchObject({ kind: "terminal", taskNotifications: [activity] });
+  });
+
+  test("ignores untyped notifications and bounds a summary as literal text", () => {
+    const map = (type: string, inner: string) => mapCodexNotification("item/completed", {
+      threadId: "thr_1", turnId: "turn_1", item: { id: "notice", type, content: [{ type: "text", text: inner }] },
+    });
+    const summary = "```\n[click](result.md)" + "x".repeat(1_000);
+    const payload = `<task-notification>\n<summary>${summary}</summary>\n</task-notification>`;
+    expect(map("userMessage", payload)).toBeUndefined();
+    expect(map("taskNotification", "<task-notification>invalid</task-notification>")).toBeUndefined();
+    const result = map("taskNotification", payload);
+    expect(result).toMatchObject({ kind: "progress", text: expect.stringMatching(/^后台任务通知\n\n```\n''' \[click\]\(result.md\)x+…\n```$/u) });
+    expect(result?.kind === "progress" && result.text.length).toBeLessThan(400);
+  });
+
   test.each([true, false])("maps runtime errors without losing willRetry=%s", (willRetry) => {
     expect(mapCodexNotification("error", {
       threadId: "thr_1", turnId: "turn_1", willRetry,

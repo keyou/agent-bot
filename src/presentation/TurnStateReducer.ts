@@ -1,4 +1,4 @@
-import type { AgentEvent, ApprovalDecision, ApprovalRequest, RemoteTurnDetails, ToolState } from "../runtime/types.js";
+import { TASK_NOTIFICATION_ACTIVITY_PREFIX, type AgentEvent, type ApprovalDecision, type ApprovalRequest, type RemoteTurnDetails, type ToolState } from "../runtime/types.js";
 import { appendGeneratedImageMarkdown } from "../utils/generatedImageMarkdown.js";
 import type { MessageReplyTarget } from "../feishu/types.js";
 import { formatStorageSize } from "../utils/formatStorageSize.js";
@@ -305,6 +305,16 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
         ...(previewState.reasoningItems ? { reasoningItems: previewState.reasoningItems } : {}),
         activities: activityUpdate.activities,
         activitiesTruncated: state.activitiesTruncated || activityUpdate.truncated,
+        ...(event.activityId?.startsWith(TASK_NOTIFICATION_ACTIVITY_PREFIX) && (state.taskNotificationCard || (
+          !state.prompt && !state.promptImagePaths?.length && !state.replyTarget && !state.continuedFromTurnId
+          && !state.plan.length && !state.approval && !state.totalToolCount
+          && activities.every((activity) => activity.id.startsWith("model-queue:"))
+        )) ? {
+          taskNotificationCard: [
+            ...(state.taskNotificationCard ?? []).filter((entry) => entry.id !== event.activityId),
+            { id: event.activityId, text: bound(event.text) },
+          ].slice(-4),
+        } : {}),
       };
     }
     case "plan_updated":

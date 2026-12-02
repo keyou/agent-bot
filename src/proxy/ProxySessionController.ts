@@ -3484,13 +3484,15 @@ export class ProxySessionController {
     const activeTurnId = loaded.session.activeTurnId;
     if (activeTurnId) {
       const activeContextKey = this.store.getTurnContextKey(activeTurnId);
-      if (activeContextKey && activeContextKey !== contextKey) {
+      const notificationTurn = Boolean(turnViewSnapshot(this.store.getTurnSnapshot(activeTurnId))?.taskNotificationCard);
+      if ((activeContextKey && activeContextKey !== contextKey) || notificationTurn) {
         this.persistQueuedPrompt(record.localSessionId, contextKey, text, {
           localImagePaths,
           messageId,
           replyTarget,
           displayPrompt,
         });
+        if (notificationTurn) await this.presentPromptQueueCard(record.localSessionId, contextKey);
         return;
       }
       try {
@@ -3514,7 +3516,8 @@ export class ProxySessionController {
           if (messageId) await this.bindMessageReactionToTurn(messageId, record.localSessionId, turnId);
           return;
         }
-        if (current.activeTurnId !== activeTurnId) {
+        const notificationTurn = Boolean(turnViewSnapshot(this.store.getTurnSnapshot(current.activeTurnId))?.taskNotificationCard);
+        if (current.activeTurnId !== activeTurnId && !notificationTurn) {
           try {
             this.assertExecutionGeneration(record.localSessionId, executionGeneration);
             await loaded.runtime.steerTurn(
@@ -3547,6 +3550,7 @@ export class ProxySessionController {
           replyTarget,
           displayPrompt,
         });
+        if (notificationTurn) await this.presentPromptQueueCard(record.localSessionId, contextKey);
         return;
       }
     }

@@ -51,6 +51,41 @@ describe("CodexRuntime", () => {
     expect(events).toHaveLength(after);
   });
 
+  test.each(["item", "terminal payload", "snapshot"])("presents task notifications from a %s before settling an external turn", async (source) => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent((event) => events.push(event));
+    await runtime.createSession({ localSessionId: "s1", agentName: "traex", cwd: process.cwd(), permissionMode: "auto" });
+    const threadId = "thr_1", turnId = "background-turn";
+    const item = { type: "taskNotification", id: "notification_1", content: [{ type: "text", text:
+      "<task-notification>\n<task-id>44288</task-id>\n<status>failed</status>\n<summary>Shell task failed with exit code 1</summary>\n</task-notification>" }] };
+    const turn = { id: turnId, status: "completed", items: [item, { type: "agentMessage", id: "answer", phase: "final_answer", text: "Follow-up" }] };
+    client.emit("turn/started", { threadId, turn: { id: turnId } });
+    if (source === "item") {
+      client.emit("queue/status", { threadId, turnId, state: "waiting", position: 2 });
+      client.emit("item/completed", { threadId, turnId, item });
+      expect(events.at(-1)).toMatchObject({ type: "progress", turnId, text: "后台任务失败 · #44288 · Shell 退出码 1" });
+      expect(events.filter((event) => event.type === "model_queue_updated").map((event) => event.queue.state)).toEqual(["waiting"]);
+    }
+    if (source === "snapshot") {
+      client.readResult = { thread: { id: threadId, status: { type: "idle" }, turns: [turn] } };
+      await runtime.synchronizeSession("s1");
+    } else if (source === "item") {
+      client.emit("item/started", { threadId, turnId, item: turn.items[1] });
+      client.emit("item/agentMessage/delta", { threadId, turnId, itemId: "answer", delta: "Follow-up" });
+      client.emit("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
+    } else {
+      client.emit("turn/completed", { threadId, turn });
+    }
+    expect(events.filter((event) => event.type === "progress")).toEqual([{
+      type: "progress", sessionId: "s1", turnId, activityId: "commentary:task-notification:notification_1",
+      text: "后台任务失败 · #44288 · Shell 退出码 1", append: false,
+    }]);
+    expect(events.at(-1)).toMatchObject({ type: "turn_completed", turnId, finalResponse: "Follow-up" });
+    expect(client.requests.some(({ method }) => method === "turn/start")).toBe(false);
+  });
+
   test("clears queue status on real model output even when queue-end was omitted", async () => {
     const client = new FakeAppServerClient();
     const log = logger();
@@ -203,6 +238,8 @@ describe("CodexRuntime", () => {
         { type: "agentMessage", id: "c", text: "Inspecting", phase: null },
         { type: "reasoning", id: "r", summary: ["Summary"], content: ["Body"] },
         { type: "plan", id: "p", text: "The plan" },
+        { type: "taskNotification", id: "note", content: [{ type: "text", text:
+          "<task-notification>\n<task-id>44288</task-id>\n<status>completed</status>\n<summary>Shell task completed with exit code 0</summary>\n</task-notification>" }] },
         { type: "commandExecution", id: "cmd", command: "npm test", status: "completed", aggregatedOutput: output, exitCode: 0 },
         { type: "mcpToolCall", id: "mcp", server: "browser", tool: "open", status: "completed", result: { ok: true } },
         { type: "agentMessage", id: "final", text: "Answer", phase: null },
@@ -221,6 +258,7 @@ describe("CodexRuntime", () => {
       { kind: "message", id: "c", role: "assistant", text: "Inspecting" },
       { kind: "reasoning", id: "r", summary: ["Summary"], content: ["Body"] },
       { kind: "message", id: "p", role: "assistant", text: "The plan" },
+      { kind: "message", id: "task-notification:note", role: "assistant", text: "后台任务已完成 · #44288 · Shell 退出码 0" },
       { kind: "tool", tool: expect.objectContaining({ id: "cmd", output }) },
       { kind: "tool", tool: expect.objectContaining({ id: "mcp", title: "browser.open" }) },
     ]);

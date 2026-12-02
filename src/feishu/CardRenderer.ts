@@ -1331,6 +1331,28 @@ export class CardRenderer {
     );
   }
 
+  renderTaskNotification(state: TurnViewState, previewUrl?: string, answer?: string, hasMore = false): Record<string, unknown> {
+    const elements = (state.taskNotificationCard ?? []).map((notice) => markdown(notice.text));
+    if (answer) {
+      elements.push({ tag: "hr" }, markdown("**补充回答**"), markdown(answer));
+      if (hasMore) elements.push(markdown(previewUrl ? "回答较长，完整内容可在 Preview 查看。" : "回答较长，剩余内容将另行发送。"));
+    } else if (isTurnStoppable(state.status) || state.status === "starting") {
+      elements.push(markdown(modelQueueLabel(state) ?? "正在处理后台任务结果…"));
+    } else if (state.status === "cancelled" && !state.statusMessage) {
+      elements.push(markdown("已停止处理后台任务结果。"));
+    }
+    if (state.approval) elements.push(...renderApprovalElements(state, state.approval));
+    if (state.statusMessage) elements.push(markdown(codeBlock(state.statusMessage, 2_000)));
+    if (state.error) elements.push(markdown(codeBlock(displayRuntimeError(state.error), 2_000)));
+    const actions: TaskListCardAction[] = [];
+    if (isTurnStoppable(state.status)) actions.push({
+      text: "Stop", type: "danger", value: { action: "turn_cancel", sessionId: state.sessionId, turnId: state.turnId },
+    });
+    if (previewUrl) actions.push(turnPreviewAction(previewUrl));
+    if (actions.length) elements.push({ tag: "hr" }, taskActionRow(actions));
+    return turnCard("后台任务通知", state.error ? "red" : "blue", elements, truncateText(state.taskTitle ?? "", 80));
+  }
+
   renderTurnDetails(state: TurnViewState, previewUrl?: string, provenance?: ExecutionProvenance): Record<string, unknown> {
     const title = state.taskTitle
       ? `任务执行详情：${truncateText(state.taskTitle.replace(/\s+/g, " ").trim(), 60)}`

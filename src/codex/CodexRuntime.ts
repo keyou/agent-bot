@@ -40,6 +40,8 @@ import { workspaceSandboxFromConfig, workspaceSandboxFromResponse, type TurnSand
 import { formatCodexError, mapCodexNotification } from "./CodexEventMapper.js";
 import { CodexLocalActivityDetector } from "./CodexLocalActivityDetector.js";
 import { hasCompletedTraePlanEntry } from "./TraePlanEntry.js";
+import { readTaskNotifications } from "./TraeTaskNotification.js";
+import { TASK_NOTIFICATION_ACTIVITY_PREFIX } from "../runtime/types.js";
 import { detectProjectlessWorkspace } from "./ProjectlessWorkspace.js";
 import { threadWriterLockPath } from "./ThreadWriterProcess.js";
 import { assertProviderSettingsApplied, PROVIDER_SWITCH_BUSY, PROVIDER_SWITCH_EMPTY, ProviderSwitchError, providerSwitchFailure } from "./ProviderSwitch.js";
@@ -1542,6 +1544,9 @@ export class CodexRuntime implements AgentRuntime {
         delta: mapped.delta,
       });
     } else if (mapped.kind === "terminal") {
+      for (const activity of mapped.taskNotifications ?? []) {
+        this.emit({ type: "progress", sessionId, turnId: mapped.turnId, ...activity, append: false });
+      }
       if (mapped.status === "completed" && !session.finalText && session.unphasedFinalMessageId) {
         this.promoteUnphasedMessage(session, mapped.turnId, session.unphasedFinalMessageId);
       }
@@ -1560,7 +1565,7 @@ export class CodexRuntime implements AgentRuntime {
         this.emit({ type: "turn_failed", sessionId, turnId: mapped.turnId, message: mapped.error ?? "App Server turn failed." });
       } else {
         const finalResponse = appendModelSwitchGuidance(
-          appendGeneratedImageMarkdown(session.finalText, session.generatedImagePaths),
+          appendGeneratedImageMarkdown(session.finalText || mapped.taskNotificationFinalResponse || "", session.generatedImagePaths),
           session.model,
         );
         this.emit({
@@ -1757,6 +1762,9 @@ export class CodexRuntime implements AgentRuntime {
 
   private finishSnapshotTurn(session: CodexSession, turn: CodexTurnSnapshot): void {
     if (session.activeTurnId !== turn.id) return;
+    for (const activity of readTaskNotifications(turn.items)) {
+      this.emit({ type: "progress", sessionId: session.localSessionId, turnId: turn.id, ...activity, append: false });
+    }
     if (turn.status === "completed") {
       for (const item of finalResponseMessages(turn)) {
         if (item.id) this.promoteUnphasedMessage(session, turn.id, item.id);
@@ -1906,7 +1914,8 @@ export class CodexRuntime implements AgentRuntime {
     const session = this.sessions.get(event.sessionId);
     if (session?.modelQueue && session.modelQueue.state !== "ready" && (
       event.type === "agent_text_delta" && event.text.trim().length > 0
-      || event.type === "progress" && event.severity !== "warning" && event.text.trim().length > 0
+      || event.type === "progress" && event.severity !== "warning"
+        && !event.activityId?.startsWith(TASK_NOTIFICATION_ACTIVITY_PREFIX) && event.text.trim().length > 0
       || event.type === "reasoning_delta" && event.text.trim().length > 0
       || event.type === "tool_started"
       || event.type === "token_usage_updated"
@@ -2125,8 +2134,11 @@ function remoteTurnDetails(remoteSessionId: string, turn: CodexTurnSnapshot): Re
     if (mapped?.kind === "tool") items.push({ kind: "tool", tool: mapped.tool });
     else if (mapped?.kind === "reasoning_completed") {
       items.push({ kind: "reasoning", id: mapped.itemId, summary: mapped.summary, content: mapped.content });
-    } else if (mapped?.kind === "progress") items.push({ kind: "message", id, role: "assistant", text: mapped.text });
-    else if (mapped?.kind === "plan") items.push({ kind: "plan", steps: mapped.steps });
+    } else if (mapped?.kind === "progress") {
+      const activityId = mapped.activityId.startsWith(TASK_NOTIFICATION_ACTIVITY_PREFIX)
+        ? mapped.activityId.slice("commentary:".length) : id;
+      items.push({ kind: "message", id: activityId, role: "assistant", text: mapped.text });
+    } else if (mapped?.kind === "plan") items.push({ kind: "plan", steps: mapped.steps });
   }
   return {
     turnId: turn.id,

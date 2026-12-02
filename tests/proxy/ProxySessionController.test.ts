@@ -20,7 +20,7 @@ import type { CardAction, FeishuOutbound, IncomingMessage } from "../../src/feis
 import type { TurnPresenter } from "../../src/presentation/OutboundRouter.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
 import { OutboundRouter } from "../../src/presentation/OutboundRouter.js";
-import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
+import { createTurnViewState, reduceTurnEvent } from "../../src/presentation/TurnStateReducer.js";
 import { TurnNotSubmittedError } from "../../src/runtime/submissionErrors.js";
 import { ProxySessionController } from "../../src/proxy/ProxySessionController.js";
 import { AgentRuntimeRegistry } from "../../src/runtime/AgentRuntimeRegistry.js";
@@ -2807,6 +2807,83 @@ describe("ProxySessionController", () => {
     expect(f.runtime.steerTurn).toHaveBeenCalledTimes(1);
     expect(f.store.countQueuedPrompts(session.localSessionId)).toBe(0);
     expect(f.outbound.sendText).toHaveBeenCalledWith("chat_id:c1", expect.stringContaining("提交结果待核实"));
+  });
+
+  test.each([false, true])("queues user instructions separately from an active notification turn (topic: %s)", async (topic) => {
+    const f = fixture();
+    const contextKey = topic ? "chat_id:c1:thread_id:topic" : "chat_id:c1";
+    const incoming = (messageId: string, text: string): IncomingMessage => ({
+      messageId, contextKey, text, ...(topic ? { replyInThread: true } : {}),
+    });
+    await f.controller.onMessage(incoming("om_original", "original work"));
+    const sessionId = f.store.getUserContext(contextKey)!.currentSessionId!;
+    const original = reduceTurnEvent(createTurnViewState(sessionId, "turn_1", 1, undefined, undefined, undefined, "original work"),
+      { type: "turn_completed", sessionId, turnId: "turn_1", finalResponse: "Original answer" });
+    f.store.saveTurnSnapshot("turn_1", sessionId, original, contextKey);
+    f.store.markTurnAttemptTerminal("turn_1", "completed");
+    const identity = { sessionId, turnId: "background" };
+    const notification = reduceTurnEvent(reduceTurnEvent(createTurnViewState(sessionId, identity.turnId, 2),
+      { ...identity, type: "turn_started", startedAt: 2 }),
+      { ...identity, type: "progress", activityId: "commentary:task-notification:note", text: "后台任务已完成" });
+    f.store.saveTurnSnapshot(identity.turnId, sessionId, notification, contextKey);
+    f.store.updateRuntimeSession(sessionId, { lastTurnId: identity.turnId, lastTurnStatus: "running" });
+    f.sessions.get(sessionId)!.activeTurnId = identity.turnId;
+    const remote = f.remoteSessions.find((entry) => entry.id === f.sessions.get(sessionId)!.remoteSessionId)!;
+    Object.assign(remote, { status: "active", lastTurnId: identity.turnId, lastTurnStatus: "inProgress" });
+    await f.controller.onMessage(incoming("om_user", "恢复暂存文件"));
+    await f.controller.onMessage({ ...incoming("om_image", "参考图片"), images: [{ imageKey: "img_context" }] });
+    expect(f.runtime.steerTurn).not.toHaveBeenCalled();
+    expect(f.runtime.cancelTurn).not.toHaveBeenCalled();
+    expect(f.runtime.startTurn).toHaveBeenCalledOnce();
+    expect(f.presenter.appendSteerMessage).not.toHaveBeenCalled();
+    expect(f.store.getTurnSnapshot("turn_1")).toEqual(original);
+    expect(f.store.getTurnSnapshot(identity.turnId)).toEqual(notification);
+    expect(f.store.listQueuedPrompts(sessionId)).toMatchObject([
+      { contextKey, messageId: "om_user", text: "恢复暂存文件", ...(topic ? { replyMessageId: "om_user" } : {}) },
+      { contextKey, messageId: "om_image", text: "参考图片", localImagePaths: [path.join(process.cwd(), "img_context.png")] },
+    ]);
+    const queueCard = topic ? vi.mocked(f.outbound.replyInteractiveCard!).mock.calls.at(-1)?.[2]
+      : vi.mocked(f.outbound.sendInteractiveCard).mock.calls.at(-1)?.[1];
+    expect(JSON.stringify(queueCard)).toContain("恢复暂存文件");
+    f.sessions.get(sessionId)!.activeTurnId = undefined;
+    Object.assign(remote, { status: "idle", lastTurnStatus: "completed" });
+    for (const listener of f.listeners) listener({ ...identity, type: "turn_completed", finalResponse: "Notification follow-up" });
+    await vi.waitFor(() => expect(f.runtime.startTurn).toHaveBeenCalledTimes(2));
+    expect(f.runtime.startTurn).toHaveBeenLastCalledWith(sessionId, "恢复暂存文件");
+    expect(f.presenter.startPendingTurn).toHaveBeenLastCalledWith(sessionId, contextKey, expect.any(String),
+      topic ? { messageId: "om_user", replyInThread: true } : undefined, "恢复暂存文件");
+    expect(f.store.countQueuedPrompts(sessionId)).toBe(1);
+    expect(f.runtime.steerTurn).not.toHaveBeenCalled();
+  });
+
+  test("keeps steering the main turn when it contains an in-turn task notification", async () => {
+    const f = fixture();
+    await f.controller.onMessage(message("original work"));
+    const sessionId = f.store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const state = reduceTurnEvent(createTurnViewState(sessionId, "turn_1", 1, undefined, undefined, undefined, "original work"),
+      { type: "progress", sessionId, turnId: "turn_1", activityId: "commentary:task-notification:note", text: "后台任务已完成" });
+    f.store.saveTurnSnapshot("turn_1", sessionId, state, "chat_id:c1");
+    await f.controller.onMessage(message("additional instruction"));
+    expect(f.runtime.steerTurn).toHaveBeenCalledExactlyOnceWith(sessionId, "turn_1", "additional instruction");
+    expect(f.presenter.appendSteerMessage).toHaveBeenCalledWith(sessionId, "turn_1", "additional instruction", "m-additional instruction");
+    expect(f.store.countQueuedPrompts(sessionId)).toBe(0);
+  });
+
+  test("does not retry steering into a notification turn found during reconciliation", async () => {
+    const f = fixture();
+    await f.controller.onMessage(message("original work"));
+    const sessionId = f.store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const notification = reduceTurnEvent(createTurnViewState(sessionId, "background", 2),
+      { type: "progress", sessionId, turnId: "background", activityId: "commentary:task-notification:note", text: "后台任务已完成" });
+    vi.mocked(f.runtime.steerTurn).mockImplementationOnce(async () => {
+      f.sessions.get(sessionId)!.activeTurnId = "background";
+      f.store.saveTurnSnapshot("background", sessionId, notification, "chat_id:c1");
+      throw new TurnNotSubmittedError(new Error("Original turn has ended"));
+    });
+    await f.controller.onMessage(message("additional instruction"));
+    expect(f.runtime.steerTurn).toHaveBeenCalledExactlyOnceWith(sessionId, "turn_1", "additional instruction");
+    expect(f.presenter.appendSteerMessage).not.toHaveBeenCalled();
+    expect(f.store.listQueuedPrompts(sessionId)).toMatchObject([{ text: "additional instruction" }]);
   });
 
   test("retries only proven pre-dispatch connection failures", async () => {

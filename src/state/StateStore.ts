@@ -2035,7 +2035,8 @@ export class StateStore {
       FROM turn_snapshots AS snapshots
       LEFT JOIN turn_deliveries AS deliveries ON deliveries.turn_id = snapshots.turn_id
       WHERE json_extract(snapshots.snapshot_json, '$.status') = 'completed'
-        AND length(coalesce(json_extract(snapshots.snapshot_json, '$.finalResponse'), '')) > 0
+        AND (length(coalesce(json_extract(snapshots.snapshot_json, '$.finalResponse'), '')) > 0
+          OR json_array_length(snapshots.snapshot_json, '$.taskNotificationCard') > 0)
         AND deliveries.final_delivered_at IS NULL
       ORDER BY snapshots.updated_at ASC
     `).all() as Array<{

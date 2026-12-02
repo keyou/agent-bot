@@ -75,9 +75,18 @@ export interface ModelQueueStatus {
   operation?: "contextCompaction";
 }
 
+export const TASK_NOTIFICATION_ACTIVITY_PREFIX = "commentary:task-notification:";
+
 export type AgentEvent =
   | { type: "turn_started"; sessionId: string; turnId: string; startedAt: number }
-  | { type: "model_queue_updated"; sessionId: string; turnId: string; queue: ModelQueueStatus }
+  | {
+      type: "model_queue_updated";
+      sessionId: string;
+      turnId: string;
+      queue: ModelQueueStatus;
+      timestampMs?: number;
+      reason?: "output" | "turn_ended" | "disconnected";
+    }
   | { type: "agent_text_delta"; sessionId: string; turnId: string; text: string; replacesActivityId?: string }
   | {
       type: "token_usage_updated";

@@ -3,6 +3,7 @@ import { CardRenderer } from "../../src/feishu/CardRenderer.js";
 import { FeishuTurnPresenter } from "../../src/feishu/FeishuTurnPresenter.js";
 import type { FeishuOutbound } from "../../src/feishu/types.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
+import { createTurnViewState, reduceTurnEvent } from "../../src/presentation/TurnStateReducer.js";
 import type { AgentEvent } from "../../src/runtime/types.js";
 import type { TurnPresentationStore } from "../../src/feishu/FeishuTurnPresenter.js";
 import fs from "node:fs";
@@ -60,6 +61,179 @@ describe("FeishuTurnPresenter", () => {
     await presenter.onEvent(completed());
     expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
     expect(outbound.sendMarkdown).toHaveBeenCalledOnce();
+  });
+
+  test("puts the late background result and follow-up on the same card without changing the original turn", async () => {
+    const { outbound } = createFixture();
+    vi.mocked(outbound.sendInteractiveCard).mockResolvedValueOnce("original-card").mockResolvedValueOnce("background-card");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-background-card-"));
+    const store = new MemoryStore();
+    store.previews = new TurnPreviewJournal(directory);
+    const presenter = new FeishuTurnPresenter(outbound, store, undefined, { criticalGapMs: 0 });
+    const identity = { sessionId: "s1", turnId: "background" };
+    try {
+      presenter.registerSession("s1", "chat_id:c1", "Workspace");
+      await presenter.onEvent({ type: "turn_started", sessionId: "s1", turnId: "turn_1", startedAt: Date.now() });
+      await presenter.onEvent(completed("Original answer"));
+      const originalCardWrites = vi.mocked(outbound.updateInteractiveCard).mock.calls.length;
+      await presenter.onEvent({ ...identity, type: "turn_started", startedAt: Date.now() });
+      const result: AgentEvent = { ...identity, type: "progress", activityId: "commentary:task-notification:note",
+        text: "后台任务失败 · #44288 · Shell 退出码 1", append: false };
+      await presenter.onEvent(result);
+      await presenter.onEvent(result);
+      await presenter.onEvent({ ...identity, type: "turn_completed", finalResponse: "Background follow-up", durationMs: 34_000 });
+      const update = vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1);
+      const card = JSON.stringify(update?.[1]);
+      expect(update?.[0]).toBe("background-card");
+      expect(card).toContain("后台任务通知");
+      expect(card.match(/后台任务失败 · #44288 · Shell 退出码 1/gu)).toHaveLength(1);
+      expect(card).not.toContain("本轮已完成。");
+      expect(card).toContain("**补充回答**");
+      expect(card).toContain("Background follow-up");
+      expect(vi.mocked(outbound.updateInteractiveCard).mock.calls.slice(originalCardWrites).every(([id]) => id === "background-card")).toBe(true);
+      expect(outbound.sendInteractiveCard).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(outbound.sendMarkdown).mock.calls.map(([, text]) => text)).toEqual(["Original answer"]);
+      expect(store.getTurnDelivery("background")).toMatchObject({ progressMessageId: "background-card", finalDelivered: true });
+      expect(store.previews.load("background")).toMatchObject({ status: "completed", activities: [
+        { kind: "assistant", id: result.activityId, text: result.text },
+      ] });
+    } finally { store.previews.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  test("keeps an ordinary prompted turn on its thinking card when a task notification arrives during it", async () => {
+    const { presenter, outbound } = createFixture();
+    const identity = { sessionId: "s1", turnId: "turn_1" };
+    await presenter.startPendingTurn("s1", "chat_id:c1", undefined, undefined, "Run tests");
+    await presenter.onEvent({ ...identity, type: "turn_started", startedAt: Date.now() });
+    await presenter.onEvent({ ...identity, type: "progress", activityId: "commentary:task-notification:note",
+      text: "后台任务已完成 · #42 · Shell 退出码 0" });
+    await presenter.onEvent(completed("The regular answer"));
+    const card = JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1)?.[1]);
+    expect(card).toContain("已完成：Run tests");
+    expect(card).toContain("后台任务已完成 · #42 · Shell 退出码 0");
+    expect(card).not.toContain("补充回答");
+    expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+    expect(outbound.sendMarkdown).toHaveBeenCalledExactlyOnceWith("chat_id:c1", "The regular answer", expect.any(String));
+  });
+
+  test.each([false, true])("routes a standalone notification and its oversized answer to the original topic (recovery: %s)", async (recovery) => {
+    const { outbound } = createFixture();
+    const context = "chat_id:c1:thread_id:topic";
+    const identity = { sessionId: "s1", turnId: "background" };
+    const store = Object.assign(new MemoryStore(), {
+      findLatestMessageIdForSession: vi.fn((_sessionId: string, contextKey?: string) => contextKey === context ? "om_source" : undefined),
+      findLatestMessageIdForContext: vi.fn(() => "om_other"),
+    });
+    const presenter = new FeishuTurnPresenter(outbound, store, undefined, { criticalGapMs: 0, finalChunkLength: 64 });
+    const result: AgentEvent = { ...identity, type: "progress",
+      activityId: "commentary:task-notification:note", text: "后台任务失败 · #95965 · Shell 退出码 1" };
+    const first = "a".repeat(60), rest = "b".repeat(60);
+    const completion: AgentEvent = { ...identity, type: "turn_completed", finalResponse: `${first}\n\n${rest}` };
+    presenter.registerSession(identity.sessionId, context);
+    if (recovery) {
+      const state = reduceTurnEvent(createTurnViewState(identity.sessionId, identity.turnId, Date.now()), result);
+      store.saveTurnSnapshot(identity.turnId, identity.sessionId, reduceTurnEvent(state, completion), context);
+      await presenter.resumeDelivery(identity.sessionId, context, identity.turnId);
+    } else {
+      await presenter.onEvent({ ...identity, type: "turn_started", startedAt: Date.now() });
+      await presenter.onEvent(result);
+      await presenter.onEvent(completion);
+    }
+    expect(store.findLatestMessageIdForSession).toHaveBeenCalledWith(identity.sessionId, context);
+    expect(store.findLatestMessageIdForContext).not.toHaveBeenCalled();
+    expect(outbound.replyInteractiveCard).toHaveBeenCalledExactlyOnceWith(context,
+      { messageId: "om_source", replyInThread: true }, expect.any(Object), expect.any(String));
+    expect(outbound.replyMarkdown).toHaveBeenCalledExactlyOnceWith(context,
+      { messageId: "om_source", replyInThread: true }, rest, expect.any(String));
+    expect(outbound.sendInteractiveCard).not.toHaveBeenCalled();
+    expect(outbound.sendMarkdown).not.toHaveBeenCalled();
+    expect(store.getTurnSnapshot(identity.turnId)).toMatchObject({ taskNotificationCard: [{ id: result.activityId, text: result.text }] });
+  });
+
+  test("uses only the current topic's message anchor and never falls back to the group body", async () => {
+    const { outbound } = createFixture();
+    const store = Object.assign(new MemoryStore(), {
+      findLatestMessageIdForSession: vi.fn(() => undefined),
+      findLatestMessageIdForContext: vi.fn((contextKey: string) => contextKey === "chat_id:c1:thread_id:topic" ? "om_topic" : undefined),
+    });
+    const presenter = new FeishuTurnPresenter(outbound, store);
+    presenter.registerSession("s1", "chat_id:c1:thread_id:topic");
+    await presenter.onEvent({ type: "progress", sessionId: "s1", turnId: "background",
+      activityId: "commentary:task-notification:note", text: "后台任务已完成" });
+    expect(store.findLatestMessageIdForContext).toHaveBeenCalledWith("chat_id:c1:thread_id:topic");
+    expect(outbound.replyInteractiveCard).toHaveBeenCalledWith("chat_id:c1:thread_id:topic",
+      { messageId: "om_topic", replyInThread: true }, expect.any(Object), expect.any(String));
+    presenter.registerSession("s2", "chat_id:c1:thread_id:other");
+    await expect(presenter.onEvent({ type: "progress", sessionId: "s2", turnId: "other-background",
+      activityId: "commentary:task-notification:note", text: "后台任务已完成" })).rejects.toThrow("话题");
+    expect(outbound.replyInteractiveCard).toHaveBeenCalledOnce();
+    expect(outbound.sendInteractiveCard).not.toHaveBeenCalled();
+  });
+
+  test.each([false, true])("does not append user instructions to a notification card (reopened: %s)", async (reopened) => {
+    const { outbound } = createFixture();
+    const store = new MemoryStore();
+    const identity = { sessionId: "s1", turnId: "background" };
+    const presenter = new FeishuTurnPresenter(outbound, store, undefined, { criticalGapMs: 0 });
+    presenter.registerSession(identity.sessionId, "chat_id:c1");
+    await presenter.onEvent({ ...identity, type: "progress",
+      activityId: "commentary:task-notification:note", text: "后台任务已完成" });
+    await presenter.flushAll();
+    const before = store.getTurnSnapshot(identity.turnId);
+    const writes = vi.mocked(outbound.updateInteractiveCard).mock.calls.length;
+    const target = reopened ? new FeishuTurnPresenter(outbound, store) : presenter;
+    await target.appendSteerMessage(identity.sessionId, identity.turnId, "恢复暂存文件", "om_user");
+    await target.flushAll();
+    expect(store.getTurnSnapshot(identity.turnId)).toEqual(before);
+    expect(outbound.updateInteractiveCard).toHaveBeenCalledTimes(writes);
+    expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+  });
+
+  test.each(["Background follow-up", ""])("recovers a completed notification card with answer %j without posting it again", async (finalResponse) => {
+    const { outbound } = createFixture();
+    const context = "chat_id:c1", identity = { sessionId: "s1", turnId: "background" };
+    const store = new MemoryStore();
+    const state = reduceTurnEvent(createTurnViewState(identity.sessionId, identity.turnId, Date.now()), {
+      ...identity, type: "progress", activityId: "commentary:task-notification:note", text: "后台任务已完成 · #42 · Shell 退出码 0",
+    });
+    store.saveTurnSnapshot(identity.turnId, identity.sessionId, reduceTurnEvent(state, { ...identity, type: "turn_completed", finalResponse }), context);
+    store.saveTurnDelivery(identity.turnId, { progressMessageId: "existing-card" });
+    vi.mocked(outbound.updateInteractiveCard).mockRejectedValueOnce(new Error("offline"));
+    const recover = (presenter: FeishuTurnPresenter) => presenter.resumeDelivery(identity.sessionId, context, identity.turnId);
+    await expect(recover(new FeishuTurnPresenter(outbound, store))).rejects.toThrow("offline");
+    expect(store.getTurnDelivery(identity.turnId)?.finalDelivered).toBe(false);
+    const reopened = new FeishuTurnPresenter(outbound, store);
+    await Promise.all([recover(reopened), recover(reopened)]);
+    await recover(new FeishuTurnPresenter(outbound, store));
+    expect(store.getTurnDelivery(identity.turnId)?.finalDelivered).toBe(true);
+    expect(outbound.updateInteractiveCard).toHaveBeenCalledTimes(2);
+    const update = vi.mocked(outbound.updateInteractiveCard).mock.calls[1];
+    expect(update?.[0]).toBe("existing-card");
+    const card = JSON.stringify(update?.[1]);
+    expect(card).toContain("后台任务已完成 · #42 · Shell 退出码 0");
+    if (finalResponse) expect(card).toContain(finalResponse);
+    else expect(card).not.toContain("补充回答");
+    expect(outbound.sendInteractiveCard).not.toHaveBeenCalled();
+    expect(outbound.sendMarkdown).not.toHaveBeenCalled();
+  });
+
+  test.each([true, false])("keeps a long notification answer accessible with Preview=%s", async (preview) => {
+    const { outbound } = createFixture();
+    const store = new MemoryStore();
+    const presenter = new FeishuTurnPresenter(outbound, store, undefined, { finalChunkLength: 64, criticalGapMs: 0,
+      turnPreviewUrl: preview ? () => "https://preview.test/turn" : undefined });
+    const identity = { sessionId: "s1", turnId: "background" };
+    presenter.registerSession(identity.sessionId, "chat_id:c1");
+    await presenter.onEvent({ ...identity, type: "progress", activityId: "commentary:task-notification:note", text: "后台任务已完成" });
+    const first = "a".repeat(60), rest = "b".repeat(60), finalResponse = `${first}\n\n${rest}`;
+    await presenter.onEvent({ ...identity, type: "turn_completed", finalResponse });
+    const card = JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1)?.[1]);
+    expect(card).toContain(first);
+    expect(card).not.toContain(rest);
+    expect(card).toContain(preview ? "完整内容可在 Preview 查看" : "剩余内容将另行发送");
+    expect(store.getTurnSnapshot(identity.turnId)).toMatchObject({ finalResponse });
+    expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+    expect(vi.mocked(outbound.sendMarkdown).mock.calls.map(([, text]) => text.trim())).toEqual(preview ? [] : [rest]);
   });
 
   test("keeps one card for unknown execution and delivers a later authoritative answer once", async () => {
