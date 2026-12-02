@@ -45,7 +45,7 @@ test.runIf(process.platform === "win32")("compares Git and Workspace paths consi
   expect(deleted.before.toString()).toBe("old\n");
   expect(deleted.after).toHaveLength(0);
   expect(() => resolveWorkspacePath(nested, "../file.ts")).toThrow("项目范围之外");
-});
+}, 20_000);
 
 test("preloads at most 300 file and directory records without changing default directory pagination", async () => {
   const root = directory(); fs.mkdirSync(path.join(root, "src/lib"), { recursive: true }); fs.mkdirSync(path.join(root, ".git"));

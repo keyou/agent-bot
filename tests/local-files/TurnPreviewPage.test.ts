@@ -1,13 +1,15 @@
 import path from "node:path";
 import { parseHTML } from "linkedom";
 import { pathToFileURL } from "node:url";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { mapCodexNotification } from "../../src/codex/CodexEventMapper.js";
 import { CardRenderer } from "../../src/feishu/CardRenderer.js";
 import { reduceTurnEvent } from "../../src/presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
 import type { ToolState } from "../../src/runtime/types.js";
 import { detectTurnPreviewLanguage, renderTurnPreviewPage, renderTurnPreviewSnapshot, renderTurnPreviewDetail, renderTurnPreviewPatch } from "../../src/local-files/TurnPreviewPage.js";
+
+afterEach(() => vi.restoreAllMocks());
 
 function state(tool?: Partial<ToolState>): TurnViewState {
   return {
@@ -178,6 +180,7 @@ describe("Turn Preview", () => {
   });
 
   test.each(["zh", "en"] as const)("renders independent reasoning sections lazily without changing cards (%s)", (language) => {
+    vi.spyOn(Date, "now").mockReturnValue(60_000);
     const input = state({ output: "tool result" });
     input.activities.unshift({ kind: "reasoning", id: "reasoning:r1:0", text: "Old truncated summary" });
     const renderer = new CardRenderer();
