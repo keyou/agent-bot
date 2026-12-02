@@ -6,6 +6,20 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Connect Workspace Tasks and Chat to real Agent Bot sessions with paginated branch history, one live update stream, durable request deduplication, and turn-scoped Stop. Share Workspace login with embedded terminals, close Shells when access is revoked, preserve direct-listener origins, and document the public-default-password exposure.
+
+- Present TraeX background task notifications and follow-up answers on a dedicated, recoverable card in the original conversation or topic. Preserve the original Turn, queue user messages and attachments separately from notification Turns, and keep ordinary in-Turn steering unchanged.
+
+- Use Agent-neutral context-compaction notices for both start and completion. Normalize saved system timeline notices for display without changing model commentary or stored history.
+
+- Refresh model-queue elapsed time on the existing thinking-card refresh clock and the local Turn Preview clock without polling the Agent or writing timer events. Keep the original start time across position changes, freeze final duration on dequeue, and retain timestamp-free legacy behavior.
+
+- Classify context-compaction and model-queue timeline entries separately from model commentary, including saved legacy records. Render them as Markdown blockquotes in thinking cards and Turn Preview without consuming pinned commentary slots; give Preview steer messages a user icon without quoting their content.
+
+- Render saved user image attachments and Agent Markdown images inline in Workspace chat, with responsive sizing and session-protected local image access.
+
+- Record model queue episodes in the thinking timeline as well as the header: update positions in place, retain known wait duration after dequeue, and distinguish stopped/disconnected work. Keep Preview incremental updates and legacy queue-event replay compatible without inventing missing timestamps.
+
 - Show optional TraeX model-capacity queue state and positions in the existing thinking card and Turn Preview, including context-compaction queueing. Persist queue events, clear stale hints on output/settlement, and log only state/position transitions without changing Codex/ACP execution, settings, or Prompt queue behavior.
 
 - Prevent safe restarts and updates from dropping newly received messages during notification delivery: wait for inbound handlers/card actions, recheck before shutdown and persist late handoff messages atomically with deduplication. Recover only recent, provably unprocessed messages with routing, attachment and task/Stop guards; retain existing Turn recovery and never blindly replay ambiguous work or legacy receipts.
