@@ -1542,9 +1542,22 @@ export class ProxySessionController {
     clearInterval(this.recoveryActivityHeartbeat);
   }
 
-  async controlStopTask(localSessionId: string): Promise<string> {
+  async controlStopTask(localSessionId: string, expectedTurnId?: string): Promise<string> {
     const record = this.store.getSession(localSessionId);
     if (!record || record.status === "closed") throw new Error(`Task not found: ${localSessionId}`);
+    if (expectedTurnId) {
+      const runtime = this.runtimes.forAgent(record.agentName);
+      if (!record.remoteSessionId || !runtime.interruptRemoteTurn
+        || runtime.getSession(localSessionId)?.activeTurnId !== expectedTurnId) return "stale";
+      // The App Server interrupt targets this exact turn, not whichever turn is current later.
+      this.store.requestSessionExecutionStop(localSessionId);
+      this.responseContinuations.get(localSessionId)?.abort.abort();
+      this.responseContinuations.delete(localSessionId);
+      this.planHandoffs.delete(localSessionId);
+      await runtime.interruptRemoteTurn(record.remoteSessionId, expectedTurnId);
+      this.store.audit(record.contextKey, "turn_interrupt_sent", { localSessionId, turnId: expectedTurnId, source: "workspace" });
+      return "accepted";
+    }
     await this.cancelSession(record);
     return `Task stop requested: ${record.title ?? record.remoteSessionId ?? record.localSessionId}`;
   }
@@ -1636,7 +1649,9 @@ export class ProxySessionController {
     return `Task title changed to: ${normalizedTitle}`;
   }
 
-  async controlSendTaskPrompt(localSessionId: string, text: string): Promise<string> {
+  async controlSendTaskPrompt(localSessionId: string, text: string, workspace?: {
+    requestId: string; onPosting(): void; onPosted(): void;
+  }): Promise<string> {
     const promptText = text.trim();
     if (!promptText) throw new Error("The Prompt cannot be empty.");
     const record = this.store.getSession(localSessionId);
@@ -1675,11 +1690,14 @@ export class ProxySessionController {
         scopedRecord.model,
         scopedRecord.modelProvider,
       );
+      if (workspace && this.store.getSession(localSessionId)?.status === "closed") throw new Error("任务已归档。");
+      workspace?.onPosting();
       const promptMessageId = await this.outbound.withReplyTarget(
         responseContextKey,
         existingReplyTarget,
         () => this.outbound.sendText(responseContextKey, promptText),
       );
+      workspace?.onPosted();
       const turnReplyTarget = isThreadContextKey(responseContextKey)
         ? promptMessageId
           ? { messageId: promptMessageId, replyInThread: true as const }
@@ -1688,7 +1706,8 @@ export class ProxySessionController {
       await this.promptSession(scopedRecord, responseContextKey, promptText, undefined, turnReplyTarget);
       this.store.audit(responseContextKey, "task_prompt_sent", {
         localSessionId,
-        source: "cli",
+        source: workspace ? "workspace" : "cli",
+        requestId: workspace?.requestId,
       });
     });
     this.messageQueues.set(responseContextKey, next);

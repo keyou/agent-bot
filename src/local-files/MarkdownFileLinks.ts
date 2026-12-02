@@ -10,6 +10,7 @@ export function rewriteMarkdownFileLinks(
   tokens: Token[],
   markdownPath: string | undefined,
   createPreviewUrl: (filePath: string) => URL | undefined,
+  createImageUrl?: (filePath: string) => URL | undefined,
 ): void {
   for (const token of tokens) {
     const attribute = token.type === "link_open" ? "href" : token.type === "image" ? "src" : undefined;
@@ -17,10 +18,11 @@ export function rewriteMarkdownFileLinks(
     if (attribute && typeof target === "string" && target) {
       const local = resolveLocalTarget(target, markdownPath);
       if (local) {
-        const url = createPreviewUrl(local.filePath);
+        const image = token.type === "image";
+        const url = image && createImageUrl ? createImageUrl(local.filePath) : createPreviewUrl(local.filePath);
         if (url) {
           url.hash = local.hash;
-          if (token.type === "image") url.searchParams.set("raw", "1");
+          if (image && !createImageUrl) url.searchParams.set("raw", "1");
           token.attrSet(attribute, url.toString());
         } else {
           token.attrs = token.attrs?.filter(([name]) => name !== attribute) ?? null;
@@ -30,7 +32,7 @@ export function rewriteMarkdownFileLinks(
         token.attrs = token.attrs?.filter(([name]) => name !== attribute) ?? null;
       }
     }
-    if (token.children) rewriteMarkdownFileLinks(token.children, markdownPath, createPreviewUrl);
+    if (token.children) rewriteMarkdownFileLinks(token.children, markdownPath, createPreviewUrl, createImageUrl);
   }
 }
 

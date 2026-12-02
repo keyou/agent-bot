@@ -3,7 +3,8 @@ import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { LocalFileViewerServer } from "../local-files/LocalFileViewerServer.js";
-import { resolveWorkspacePath } from "../local-files/WorkspaceFiles.js";
+import { directWorkspaceOrigin } from "../local-files/WorkspaceOrigin.js";
+import { resolveWorkspacePath, WorkspaceError } from "../local-files/WorkspaceFiles.js";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { Logger } from "pino";
@@ -44,8 +45,14 @@ export interface ActiveTerminal {
   state: "starting" | "running" | "closing"; connected: boolean;
   active: boolean; foreground: boolean; command: TerminalCommandState;
 }
+export interface TerminalWorkspaceAccess {
+  readonly owner: string;
+  readonly expires: number;
+  readonly signal: AbortSignal;
+}
 export interface TerminalServerOptions {
   stateDirectory: string;
+  workspaceAccess?(request: IncomingMessage, origin: string): TerminalWorkspaceAccess | undefined;
   ownerId(): string | undefined;
   password?(): string;
   canStart?(): boolean;
@@ -57,7 +64,8 @@ export interface TerminalServerOptions {
   now?: () => number;
 }
 interface TerminalSession extends TerminalAuthorization {
-  workspaceRoot?: string;
+  workspace?: TerminalWorkspaceAccess;
+  onWorkspaceRevoked?: () => void;
   reopenToken: string;
   contextKey: string; commandCardMessageId: string;
   ownerId: string; keyHash: Buffer; passwordHash: Buffer; createdAt: number; lastActivity: number;
@@ -107,7 +115,7 @@ export class TerminalServer {
         void this.handleRequest(req, res).catch((error: unknown) => {
           this.options.logger.warn({ error: error instanceof Error ? error.message : String(error) }, "Terminal HTTP request failed.");
           if (res.headersSent) res.destroy();
-          else this.json(res, 400, { error: error instanceof Error ? error.message : "Terminal request failed." });
+          else this.json(res, error instanceof WorkspaceError ? error.status : 400, { error: error instanceof Error ? error.message : "Terminal request failed." });
         });
       },
       handleUpgrade: (req, socket, head) => this.handleUpgrade(req, socket, head),
@@ -120,7 +128,8 @@ export class TerminalServer {
   }
 
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
-    if (this.closed || !this.validOrigin(req) || req.url !== `${this.basePath}/socket` || this.sockets.clients.size >= 20) {
+    const origin = this.requestOrigin(req);
+    if (this.closed || !origin || req.headers.origin !== origin || req.url !== `${this.basePath}/socket` || this.sockets.clients.size >= 20) {
       if (this.now() - this.lastUpgradeWarning >= 10_000) {
         this.lastUpgradeWarning = this.now();
         this.options.logger.warn({ stage: "upgrade", hostMatches: req.headers.host === this.base?.host,
@@ -128,7 +137,7 @@ export class TerminalServer {
       }
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return;
     }
-    this.sockets.handleUpgrade(req, socket, head, (ws) => this.connect(ws));
+    this.sockets.handleUpgrade(req, socket, head, (ws) => this.connect(ws, req, origin));
   }
 
   createUrl(jobId: string): string | undefined {
@@ -140,15 +149,19 @@ export class TerminalServer {
     }
   }
 
-  createWorkspaceUrl(cwd: string, instance: string): string {
-    const ownerId = this.options.ownerId();
-    if (this.closed || !this.base || !this.links) throw new Error("网页终端服务未启用。");
-    if (!ownerId) throw new Error("尚未配置飞书所有者，无法打开终端。");
-    if ((this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD) === DEFAULT_TERMINAL_PASSWORD)
-      throw new Error("请先在飞书 /setting → 高级 → 终端密码中设置非默认密码，再打开工作台终端。");
+  createWorkspaceUrl(cwd: string, instance: string, request: IncomingMessage): string {
+    if (this.closed || !this.base || !this.links) throw new WorkspaceError("网页终端服务未启用。", 503);
+    const origin = this.requestOrigin(request);
+    if (!origin) throw new WorkspaceError("终端请求来源不受信任。", 403);
+    const access = this.workspaceAccess(request, origin);
+    if (!access) throw new WorkspaceError("请先登录工作台，再打开终端。", 401);
+    this.validateWorkspaceDirectory(cwd);
+    return origin + this.basePath + "/" + this.links.createWorkspace(cwd, access.owner, instance);
+  }
+
+  private validateWorkspaceDirectory(cwd: string): void {
     resolveWorkspacePath(cwd);
     if (!fs.statSync(cwd).isDirectory()) throw new Error("终端项目目录不存在。");
-    return this.base.origin + this.basePath + "/" + this.links.createWorkspace(cwd, ownerId, instance);
   }
 
   get activeCount(): number {
@@ -251,7 +264,7 @@ export class TerminalServer {
   private resumeId(launch: string): string | undefined {
     if (!launch.startsWith(`${this.basePath}/`)) return undefined;
     const token = /^[/]([A-Za-z0-9_-]{8})$/u.exec(launch.slice(this.basePath.length));
-    return token ? [...this.sessions.values()].find((session) => session.reopenToken === token[1])?.requestId : undefined;
+    return token ? [...this.sessions.values()].find((session) => !session.workspace && session.reopenToken === token[1])?.requestId : undefined;
   }
   private cardView(session: TerminalSession, recovery?: TerminalRecovery): TerminalCardView {
     const auth = recovery ?? session;
@@ -274,8 +287,14 @@ export class TerminalServer {
   private closeRecovery(recovery: TerminalRecovery, message: string): void {
     recovery.state = "closed"; recovery.message = message;
   }
-  private validOrigin(req: IncomingMessage): boolean {
-    return Boolean(this.base && req.headers.host === this.base.host && req.headers.origin === this.base.origin);
+  private requestOrigin(req: IncomingMessage): string | undefined {
+    if (!this.base) return;
+    return req.headers.host === this.base.host ? this.base.origin : directWorkspaceOrigin(req);
+  }
+  private workspaceAccess(req: IncomingMessage, origin: string): TerminalWorkspaceAccess | undefined {
+    const access = this.options.workspaceAccess?.(req, origin);
+    if (!access || access.signal.aborted || access.expires <= this.now() || access.owner !== this.options.ownerId()) return;
+    return access;
   }
   private launchJob(launch: string): string | undefined {
     if (!launch.startsWith(`${this.basePath}/`)) return undefined;
@@ -287,7 +306,7 @@ export class TerminalServer {
     const token = /^[/]([A-Za-z0-9_-]{8})$/u.exec(launch.slice(this.basePath.length));
     return token ? this.links?.resolveWorkspace(token[1]!) : undefined;
   }
-  private access(value: unknown): { authorization: TerminalSession | TerminalRecovery; session: TerminalSession } {
+  private access(value: unknown, request: IncomingMessage, origin: string): { authorization: TerminalSession | TerminalRecovery; session: TerminalSession } {
     const parsed = credentials.parse(value);
     this.sweep();
     const recovery = this.recoveries.get(parsed.requestId);
@@ -295,10 +314,13 @@ export class TerminalServer {
     const session = this.sessions.get(recovery?.targetId ?? parsed.requestId);
     if (!authorization || !session || !timingSafeEqual(authorization.keyHash, hash(parsed.browserKey))
       || (!recovery && session.activeAccessId !== parsed.requestId)) throw new Error("终端凭证无效或已由其他网页恢复，请从原会话的终端管理卡重新打开。");
+    if (session.workspace && this.workspaceAccess(request, origin)?.signal !== session.workspace.signal) {
+      throw new WorkspaceError("工作台会话已失效，请重新登录工作台。", 401);
+    }
     return { authorization, session };
   }
-  private authenticated(value: unknown): TerminalSession {
-    const { authorization, session } = this.access(value);
+  private authenticated(value: unknown, request: IncomingMessage, origin: string): TerminalSession {
+    const { authorization, session } = this.access(value, request, origin);
     if (authorization.state === "closed" || session.activeAccessId !== authorization.requestId) {
       throw new Error("终端尚未授权、已结束或已由其他网页恢复。");
     }
@@ -306,8 +328,9 @@ export class TerminalServer {
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!this.base || req.headers.host !== this.base.host) { this.json(res, 403, { error: "Invalid Host." }); return; }
-    const url = new URL(req.url ?? "/", this.base);
+    const origin = this.requestOrigin(req);
+    if (!origin) { this.json(res, 403, { error: "Invalid Host." }); return; }
+    const url = new URL(req.url ?? "/", origin);
     if (url.search || !url.pathname.startsWith(`${this.basePath}/`)) { this.json(res, 404, { error: "Not found." }); return; }
     const route = url.pathname.slice(this.basePath.length);
     this.sweep();
@@ -322,17 +345,20 @@ export class TerminalServer {
       } else {
         const resumeId = this.resumeId(url.pathname);
         const workspace = this.launchWorkspace(url.pathname);
+        if (workspace && this.workspaceAccess(req, origin)?.owner !== workspace.ownerId) {
+          this.json(res, 401, { error: "请先登录工作台，再打开终端。" }); return;
+        }
         if (this.launchJob(url.pathname) || resumeId || workspace) {
           const session = resumeId ? this.sessions.get(resumeId) : undefined;
           body = terminalPage(this.basePath, Boolean(resumeId), session?.state === "running" && Boolean(session.pty),
-            !workspace && (this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD) === DEFAULT_TERMINAL_PASSWORD);
+            (this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD) === DEFAULT_TERMINAL_PASSWORD, Boolean(workspace));
           type = "text/html; charset=utf-8";
         }
       }
-      this.headers(res); res.statusCode = body === undefined ? 404 : 200; res.setHeader("Content-Type", type);
+      this.headers(res, origin); res.statusCode = body === undefined ? 404 : 200; res.setHeader("Content-Type", type);
       res.end(req.method === "HEAD" ? undefined : body ?? "Not found."); return;
     }
-    if (req.method !== "POST" || !this.validOrigin(req) || req.headers["content-type"] !== "application/json") {
+    if (req.method !== "POST" || req.headers.origin !== origin || req.headers["content-type"] !== "application/json") {
       this.json(res, 403, { error: "Origin or request method rejected." }); return;
     }
     const data = await readJson(req);
@@ -344,7 +370,9 @@ export class TerminalServer {
       const resumeId = this.resumeId(parsed.launch);
       const jobId = this.launchJob(parsed.launch);
       const workspace = this.launchWorkspace(parsed.launch);
+      const workspaceAccess = workspace ? this.workspaceAccess(req, origin) : undefined;
       const ownerId = this.options.ownerId();
+      if (workspace && workspaceAccess?.owner !== workspace.ownerId) throw new WorkspaceError("请先登录工作台，再打开终端。", 401);
       const existing = resumeId ? this.sessions.get(resumeId) : undefined;
       if (resumeId && (!existing || !this.canReopen(existing) || existing.ownerId !== ownerId)) {
         throw new Error("原终端尚未授权、已结束或服务已重启；请从原命令卡片创建新终端。");
@@ -352,7 +380,7 @@ export class TerminalServer {
       // A live Shell's recovery link grants reattachment, never a new Shell.
       const resumeRunning = existing?.state === "running" && Boolean(existing.pty) && existing.ownerId === ownerId;
       const passwordHash = hash(this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD);
-      if (!resumeRunning) {
+      if (!workspace && !resumeRunning) {
         const address = req.socket.remoteAddress ?? "unknown";
         while (this.passwordFailures[0] && this.passwordFailures[0].at <= now - 60_000) this.passwordFailures.shift();
         if (this.passwordFailures.length >= 50 || this.passwordFailures.filter((failure) => failure.address === address).length >= 5) {
@@ -364,12 +392,7 @@ export class TerminalServer {
         }
       }
       if ((!jobId && !resumeId && !workspace) || !ownerId) throw new Error("终端链接无效，或尚未配置飞书所有者。");
-      if (workspace) {
-        if (workspace.ownerId !== ownerId) throw new Error("终端所有者已变更，请重新打开工作台终端。");
-        if ((this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD) === DEFAULT_TERMINAL_PASSWORD) throw new Error("工作台终端必须设置非默认终端密码。");
-        resolveWorkspacePath(workspace.cwd);
-        if (!fs.statSync(workspace.cwd).isDirectory()) throw new Error("终端项目目录不存在。");
-      }
+      if (workspace) this.validateWorkspaceDirectory(workspace.cwd);
       if (!existing || existing.state === "approved") this.assertCanStart();
       while (this.requests[0] !== undefined && this.requests[0] < now - 3600_000) this.requests.shift();
       if (this.requests.length >= 20 || (!resumeRunning && this.requests.length > 0 && now - this.requests.at(-1)! < 10_000)
@@ -404,21 +427,26 @@ export class TerminalServer {
       this.assertCanStart();
       if ((!workspace && !job.cardMessageId) || !job.contextKey?.trim()) throw new Error("命令卡片或原始会话信息尚未就绪。");
       const requestId = randomBytes(16).toString("hex");
-      const session: TerminalSession = { requestId, reopenToken: this.links!.createRecovery(), activeAccessId: requestId, ownerId, cwd: job.cwd, workspaceRoot: workspace?.cwd, keyHash: hash(parsed.browserKey),
+      const session: TerminalSession = { requestId, reopenToken: workspace?.token ?? this.links!.createRecovery(), activeAccessId: requestId, ownerId, cwd: job.cwd, workspace: workspaceAccess, keyHash: hash(parsed.browserKey),
         passwordHash,
         contextKey: job.contextKey, commandCardMessageId: job.cardMessageId ?? "",
         approvalToken: randomBytes(32).toString("hex"),
         createdAt: now, lastActivity: now, expiresAt: now + AUTH_TTL, state: "approved", output: "" };
       this.sessions.set(requestId, session);
-      try {
-        session.cardId = await this.options.requestApproval(this.cardView(session));
-        if (!session.cardId) throw new Error("无法发送终端管理卡片。");
-        this.publishCards(session);
-      } catch (error) { this.disposeSession(session, "终端管理卡发送失败"); throw error; }
+      if (workspaceAccess) {
+        session.onWorkspaceRevoked = () => this.disposeSession(session, "工作台会话已失效，终端已关闭。");
+        workspaceAccess.signal.addEventListener("abort", session.onWorkspaceRevoked, { once: true });
+      } else {
+        try {
+          session.cardId = await this.options.requestApproval(this.cardView(session));
+          if (!session.cardId) throw new Error("无法发送终端管理卡片。");
+          this.publishCards(session);
+        } catch (error) { this.disposeSession(session, "终端管理卡发送失败"); throw error; }
+      }
       this.json(res, 200, { requestId }); return;
     }
     if (route !== "/api/status" && route !== "/api/close") { this.json(res, 404, { error: "Not found." }); return; }
-    const { authorization, session } = this.access(data);
+    const { authorization, session } = this.access(data, req, origin);
     if ("targetId" in authorization && authorization.state !== "approved") {
       if (route === "/api/close") { this.closeRecovery(authorization, "恢复连接请求已取消"); this.publishCards(session); }
       this.json(res, 200, { state: authorization.state, message: authorization.message }); return;
@@ -431,7 +459,7 @@ export class TerminalServer {
     this.json(res, 200, { state: session.state, message: session.message });
   }
 
-  private connect(ws: WebSocket): void {
+  private connect(ws: WebSocket, request: IncomingMessage, origin: string): void {
     let session: TerminalSession | undefined; let authenticating = false; let accessId: string | undefined;
     const timeout = setTimeout(() => {
       this.options.logger.warn({ stage: "auth_timeout" }, "Terminal WebSocket authentication timed out.");
@@ -454,7 +482,7 @@ export class TerminalServer {
         if (!session) {
           stage = "auth";
           if (authenticating || value.type !== "auth") throw new Error("Authentication required.");
-          authenticating = true; const target = this.authenticated(value);
+          authenticating = true; const target = this.authenticated(value, request, origin);
           if (target.state !== "approved" && target.state !== "running") throw new Error("终端尚未授权或已结束。");
           requestId = target.requestId;
           clearTimeout(timeout);
@@ -463,6 +491,7 @@ export class TerminalServer {
           await this.ensureProcess(target);
           if (ws.readyState !== WebSocket.OPEN) return;
           if (target.activeAccessId !== value.requestId) throw new Error("终端已由其他网页恢复。");
+          if (target.workspace && this.workspaceAccess(request, origin)?.signal !== target.workspace.signal) this.disposeSession(target, "工作台会话已失效，终端已关闭。");
           if (target.state !== "running") throw new Error(target.message ?? "终端已结束。");
           target.socket?.close(1000, "Reconnected from another page");
           session = target; session.socket = ws; accessId = value.requestId; clearTimeout(timeout);
@@ -475,6 +504,7 @@ export class TerminalServer {
           this.publishCards(session);
           return;
         }
+        if (session.workspace && this.workspaceAccess(request, origin)?.signal !== session.workspace.signal) this.disposeSession(session, "工作台会话已失效，终端已关闭。");
         if (session.state !== "running" || session.socket !== ws || session.activeAccessId !== accessId) throw new Error("Terminal is closed.");
         if (value.type === "input") { session.lastActivity = this.now(); session.pty?.write(value.data); }
         else if (value.type === "resize") session.pty?.resize(value.cols, value.rows);
@@ -496,13 +526,14 @@ export class TerminalServer {
     if (session.pty) return;
     if (session.starting) return session.starting;
     this.assertCanStart();
-    if (session.workspaceRoot) resolveWorkspacePath(session.workspaceRoot);
+    if (session.workspace) this.validateWorkspaceDirectory(session.cwd);
     const starting = (async () => {
       const pty = await (this.options.spawn ?? spawnTerminal)(session.cwd, 100, 30);
       session.pty = pty;
       pty.onExit(({ exitCode }) => { session.pty = undefined; this.disposeSession(session, `Shell 已退出（${exitCode}）`); });
       if (this.closed || this.options.canStart?.() === false || session.state === "closed"
-        || session.ownerId !== this.options.ownerId() || this.now() >= session.expiresAt) {
+        || session.ownerId !== this.options.ownerId() || this.now() >= session.expiresAt
+        || session.workspace?.signal.aborted || this.now() >= (session.workspace?.expires ?? Infinity)) {
         this.disposeSession(session, "服务正在重启或授权已失效", true); pty.kill(); return;
       }
       session.state = "running"; session.lastActivity = this.now();
@@ -531,7 +562,7 @@ export class TerminalServer {
     }
     for (const s of this.sessions.values()) {
       if (s.ownerId !== this.options.ownerId() || !timingSafeEqual(s.passwordHash, hash(this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD))
-        || now - s.createdAt >= MAX_TTL
+        || now - s.createdAt >= MAX_TTL || s.workspace?.signal.aborted || now >= (s.workspace?.expires ?? Infinity)
         || (s.state !== "running" && s.state !== "closed" && now >= s.expiresAt)) {
         this.disposeSession(s, "终端已超时或授权已失效，请重新连接");
       }
@@ -547,9 +578,13 @@ export class TerminalServer {
   private disposeSession(s: TerminalSession, message: string, waitForExit = false): void {
     if (s.state === "closed") return;
     this.clearDisconnectTimer(s);
+    if (s.onWorkspaceRevoked) s.workspace?.signal.removeEventListener("abort", s.onWorkspaceRevoked);
     s.state = "closed"; s.message = message; s.lastActivity = this.now();
     const pty = s.pty; if (!waitForExit) s.pty = undefined;
-    if (s.socket) { this.send(s.socket, { type: "exit", message }); s.socket.close(); s.socket = undefined; }
+    if (s.socket) {
+      this.send(s.socket, { type: "exit", message, clear: s.workspace?.signal.aborted || undefined });
+      s.socket.close(); s.socket = undefined;
+    }
     try { if (!waitForExit) pty?.kill(); } catch (error) { this.options.logger.warn({ error, requestId: s.requestId }, "Failed to close terminal process."); }
     s.output = "";
     for (const recovery of this.recoveries.values()) {
@@ -562,10 +597,10 @@ export class TerminalServer {
     if (ws.bufferedAmount > 1024 * 1024) { ws.close(1013, "Slow consumer"); return; }
     ws.send(JSON.stringify(value));
   }
-  private headers(res: ServerResponse): void {
+  private headers(res: ServerResponse, origin = this.base?.origin): void {
     res.setHeader("Cache-Control", "no-store"); res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff"); res.setHeader("X-Frame-Options", "SAMEORIGIN");
-    const socketOrigin = this.base?.origin.replace(/^http/u, "ws") ?? "";
+    const socketOrigin = origin?.replace(/^http/u, "ws") ?? "";
     res.setHeader("Content-Security-Policy", `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${socketOrigin}; font-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'`);
   }
   private json(res: ServerResponse, status: number, value: unknown): void {

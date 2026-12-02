@@ -15,6 +15,7 @@ import {
   agentBotHome,
   defaultConfigPath,
   defaultDotEnvPath,
+  inboundImageDirectory,
   resolveUserPath,
 } from "./config/paths.js";
 import { ConsoleConnector } from "./console/ConsoleConnector.js";
@@ -54,6 +55,8 @@ import type { RestartNotificationTarget } from "./supervision/SafeRestartSchedul
 import { SafeRestartNotifier } from "./supervision/SafeRestartNotifier.js";
 import { privateRestartNotificationTarget } from "./supervision/restartNotificationTarget.js";
 import { LocalFileViewerServer } from "./local-files/LocalFileViewerServer.js";
+import { WorkspaceSessions } from "./local-files/WorkspaceSessions.js";
+import { WorkspaceError } from "./local-files/WorkspaceFiles.js";
 import {
   nodeDiagnosticReportArguments,
   prepareCrashReportDirectory,
@@ -84,6 +87,7 @@ const transport = consoleOnly ? "console" : requireServerFeishuTransport(config.
 const logger = createLogger(config);
 const store = new StateStore(config.storage.sqlitePath, (error) => logger.error({ error }, "Failed to persist Turn preview journal."));
 let localFileViewer: LocalFileViewerServer | undefined;
+let workspaceSessions: WorkspaceSessions | undefined;
 let terminalServer: TerminalServer | undefined;
 const shellCommandJobs = new ShellCommandJobManager(path.join(path.dirname(config.storage.sqlitePath), "command-jobs"));
 let loadTurnDetails: ((turnId: string) => Promise<unknown>) | undefined;
@@ -95,9 +99,9 @@ if (config.fileViewer.enabled) {
     stateDirectory: path.join(path.dirname(config.storage.sqlitePath), "file-viewer"),
     previewJournal: store.previews,
     getTurnSnapshot: (turnId) => store.getTurnSnapshot(turnId),
-    createWorkspaceTerminalUrl: (root, instance) => {
-      if (!terminalServer) throw new Error("网页终端服务未启用，请确认终端已开启并配置飞书所有者。");
-      return terminalServer.createWorkspaceUrl(root, instance);
+    createWorkspaceTerminalUrl: (root, instance, request) => {
+      if (!terminalServer) throw new WorkspaceError("网页终端服务未启用，请确认终端已开启并配置飞书所有者。", 503);
+      return terminalServer.createWorkspaceUrl(root, instance, request);
     },
     loadTurnSnapshot: (turnId) => loadTurnDetails?.(turnId) ?? Promise.resolve(store.getTurnSnapshot(turnId)),
   });
@@ -246,11 +250,14 @@ async function prepareAndScheduleUpdate(version: string, target: RestartNotifica
   }
 }
 
+const browserPassword = () => config.terminal?.password ?? DEFAULT_TERMINAL_PASSWORD;
+
 if (feishuOutbound && localFileViewer && config.terminal?.enabled !== false) {
   const server = new TerminalServer({
     stateDirectory: path.join(path.dirname(config.storage.sqlitePath), "terminal"),
     ownerId: () => config.feishu.userOpenId,
-    password: () => config.terminal?.password ?? DEFAULT_TERMINAL_PASSWORD,
+    password: browserPassword,
+    workspaceAccess: (request, origin) => workspaceSessions?.terminalAccess(request, origin),
     canStart: () => !shuttingDown && !restartRequested && !safeRestart.scheduled && !safeRestart.restarting,
     readJob: (jobId) => shellCommandJobs.readJob(jobId),
     requestApproval: (authorization) => sendTerminalAuthorization(feishuOutbound, authorization),
@@ -260,7 +267,7 @@ if (feishuOutbound && localFileViewer && config.terminal?.enabled !== false) {
   try {
     const publicBaseUrl = await server.start(localFileViewer);
     terminalServer = server;
-    logger.info({ publicBaseUrl }, "Interactive terminal service started (password authentication required).");
+    logger.info({ publicBaseUrl }, "Interactive terminal service started.");
   } catch (error) {
     await server.close();
     logger.warn({ error }, "Terminal service unavailable; command cards remain usable.");
@@ -270,7 +277,8 @@ if (feishuOutbound && localFileViewer && config.terminal?.enabled !== false) {
 function serverActivity() {
   const activity = store.getServerActivityState();
   const terminalBlockers = terminalServer?.listActiveTerminals() ?? [];
-  return { ...activity, pendingInboundMessages: controller?.pendingInboundMessages ?? 0, activeTerminals: terminalBlockers.length, terminalBlockers };
+  const pendingInboundMessages = (controller?.pendingInboundMessages ?? 0) + (workspaceSessions?.preparingActions ?? 0);
+  return { ...activity, pendingInboundMessages, activeTerminals: terminalBlockers.length, terminalBlockers };
 }
 
 controller = new ProxySessionController(config, store, runtimes, outbound, logger, {
@@ -320,6 +328,17 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
   },
 }, undefined, undefined, shellCommandJobs);
 loadTurnDetails = (turnId) => controller.loadTurnDetails(turnId);
+if (localFileViewer && feishuOutbound) {
+  workspaceSessions = new WorkspaceSessions(localFileViewer, {
+    store, controller, logger,
+    inboundImageDirectory: inboundImageDirectory(config.storage.sqlitePath),
+    owner: () => config.feishu.userOpenId,
+    password: browserPassword,
+    isAppServer: (name) => config.agents[name]?.kind === "app-server",
+    canSubmit: () => serverReady && !shuttingDown && !restartRequested && !safeRestart.scheduled,
+  });
+  localFileViewer.enableWorkspaceApp(workspaceSessions.start());
+}
 
 if (feishuOutbound) {
   feishuConnector = new FeishuConnector(

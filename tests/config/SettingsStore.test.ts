@@ -73,9 +73,10 @@ afterEach(() => {
 });
 
 describe("SettingsStore", () => {
-  test("saves terminal passwords without exposing them in snapshots or overwriting them on blank saves", () => {
+  test("saves the shared Workspace and Terminal password without exposing it or overwriting it on blank saves", () => {
     const f = fixture();
     const initial = f.store.read("services");
+    expect(initial.fields.find((field) => field.name === "terminalPassword")).toMatchObject({ label: "工作台 / 终端密码" });
     expect(initial.values.terminalPassword).toBe("");
     expect(initial.pendingRestart).toBe(false);
     const password = " custom terminal pass ";

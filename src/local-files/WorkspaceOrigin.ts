@@ -1,0 +1,31 @@
+import type { IncomingMessage } from "node:http";
+import { isIP } from "node:net";
+
+function ipAddress(address: string | undefined): string | undefined {
+  const ip = address?.split("%")[0] ?? "";
+  const family = isIP(ip);
+  if (!family) return;
+  const normalized = family === 6 ? new URL(`http://[${ip}]`).hostname.slice(1, -1) : ip;
+  const mapped = /^::ffff:([\da-f]{1,4}):([\da-f]{1,4})$/u.exec(normalized);
+  if (!mapped) return normalized;
+  const high = parseInt(mapped[1]!, 16), low = parseInt(mapped[2]!, 16);
+  return [high >>> 8, high & 255, low >>> 8, low & 255].join(".");
+}
+
+/** Allow a literal listener address as an alternative to the configured public origin. */
+export function directWorkspaceOrigin(request: IncomingMessage): string | undefined {
+  const { host } = request.headers;
+  if (!host || !/^(?:localhost|[\d.]+|\[[a-f0-9:.]+\])(?::\d{1,5})?$/iu.test(host)) return;
+  if (Object.keys(request.headers).some((name) => name === "forwarded" || name.startsWith("x-forwarded-")
+    || name === "via" || name === "x-real-ip" || name === "cf-connecting-ip" || name === "true-client-ip")) return;
+  const local = ipAddress(request.socket.localAddress);
+  if (!local) return;
+  try {
+    const origin = new URL(`http://${host}`);
+    if (Number(origin.port || 80) !== request.socket.localPort) return;
+    const hostname = origin.hostname;
+    if (ipAddress(hostname.replace(/^\[|\]$/gu, "")) === local) return origin.origin;
+    if (hostname === "localhost" && (local === "::1" || local.startsWith("127."))) return origin.origin;
+  } catch { /* A malformed authority is not a direct listener address. */ }
+  return undefined;
+}

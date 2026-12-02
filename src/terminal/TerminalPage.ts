@@ -1,13 +1,15 @@
 import { DEFAULT_TERMINAL_PASSWORD } from "../config/schema.js";
 
-export function terminalPage(base: string, recovery = false, autoResume = false, defaultPassword = false): string {
-  defaultPassword = defaultPassword && !autoResume;
+export function terminalPage(base: string, recovery = false, autoResume = false, defaultPassword = false, workspace = false): string {
+  defaultPassword = defaultPassword && !autoResume && !workspace;
   base = base.replaceAll("&", "&amp;").replaceAll(String.fromCharCode(34), "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AgentBot Terminal</title><link rel="stylesheet" href="${base}/assets/xterm.css"><link rel="stylesheet" href="${base}/assets/terminal.css">
 <script defer src="${base}/assets/xterm.js"></script><script defer src="${base}/assets/fit.js"></script><script defer src="${base}/assets/terminal.js"></script></head>
-<body data-base="${base}" data-recovery="${recovery}" data-resume="${autoResume}" data-default-password="${defaultPassword}"><header><strong>AgentBot <span>Terminal</span></strong><div id="status" role="status">尚未连接</div><button id="connect">连接</button><button id="interrupt" disabled>Ctrl+C</button><button id="close" title="前台连接不因空闲关闭；后台空闲或网页断开 30 分钟后关闭。重连重新计时，可从原会话的终端管理卡打开或关闭终端。" disabled>关闭终端</button></header>
-<section id="welcome"><h1>连接终端</h1><p>此终端拥有 AgentBot 所在电脑的系统用户权限。</p><label for="password">终端密码</label><div class="password-row"><input id="password" type="password" autocomplete="current-password" maxlength="256" value="${defaultPassword ? DEFAULT_TERMINAL_PASSWORD : ""}" aria-describedby="password-hint" autofocus><button id="welcome-connect" type="button">连接</button></div><p id="password-hint">可在飞书 /setting → 高级 → 终端密码中修改默认密码。</p></section><div id="terminal"></div>
+<body data-base="${base}" data-recovery="${recovery}" data-resume="${autoResume}" data-default-password="${defaultPassword}" data-workspace="${workspace}"><header><strong>AgentBot <span>Terminal</span></strong><div id="status" role="status">尚未连接</div><button id="connect">连接</button><button id="interrupt" disabled>Ctrl+C</button><button id="close" title="前台连接不因空闲关闭；后台空闲或网页断开 30 分钟后关闭。重连重新计时，可从原会话的终端管理卡打开或关闭终端。" disabled>关闭终端</button></header>
+<section id="welcome"><h1>连接终端</h1><p>此终端拥有 AgentBot 所在电脑的系统用户权限。</p>${workspace
+    ? '<button id="welcome-connect" type="button">连接</button>'
+    : `<label for="password">终端密码</label><div class="password-row"><input id="password" type="password" autocomplete="current-password" maxlength="256" value="${defaultPassword ? DEFAULT_TERMINAL_PASSWORD : ""}" aria-describedby="password-hint" autofocus><button id="welcome-connect" type="button">连接</button></div><p id="password-hint">与工作台共用密码，可在飞书 /setting → 高级 → 工作台 / 终端密码中修改。</p>`}</section><div id="terminal"></div>
 </body></html>`;
 }
 
@@ -30,11 +32,12 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
   const recovery = document.body.dataset.recovery === 'true';
   const autoResume = recovery && document.body.dataset.resume === 'true';
   const defaultPassword = document.body.dataset.defaultPassword === 'true';
-  const initialPassword = password.value;
+  const workspace = document.body.dataset.workspace === 'true';
+  const initialPassword = password?.value;
   if (autoResume) document.getElementById('welcome').hidden = true;
   if (recovery) document.querySelector('#welcome h1').textContent = '恢复已有终端';
   let session, ws, term, observer, retryTimer, socketTimer, checking, visibilityTimer, countdownTimer;
-  let socketReady = false;
+  let socketReady = false, startRequested = false;
   let epoch = 0, failures = 0, stopped = false, pageHidden = false, offline = false, busy = false;
   try { session = JSON.parse(sessionStorage.getItem(storageKey) || 'null'); } catch {}
   let parentVisible = window.parent === window;
@@ -42,7 +45,7 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
   const post = async (route, data, controller = new AbortController()) => {
     const timer = setTimeout(() => controller.abort(), 10000);
     try {
-      const response = await fetch(base + '/api/' + route, { method:'POST', credentials:'omit', cache:'no-store',
+      const response = await fetch(base + '/api/' + route, { method:'POST', credentials:workspace?'same-origin':'omit', cache:'no-store',
         signal:controller.signal, headers:{'Content-Type':'application/json'}, body:JSON.stringify(data) });
       let value;
       try { value = await response.json(); } catch {
@@ -63,7 +66,7 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
       button.disabled = busy || (!!session && !retry);
     }
     close.disabled = busy || !session;
-    password.disabled = busy;
+    if (password) password.disabled = busy;
   }
   function invalidate() {
     cancelDefaultConnect();
@@ -90,7 +93,13 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
     session = undefined; sessionStorage.removeItem(storageKey);
     buttons(true);
   }
-  function end(text) { stopped = true; invalidate(); forget(); status.textContent = text; }
+  function end(text, clear = false) {
+    stopped = true; invalidate(); forget(); status.textContent = text;
+    if (clear) {
+      observer?.disconnect(); term?.dispose(); term = undefined;
+      document.body.classList.remove('connected');
+    }
+  }
   function fail(text) { stopped = true; invalidate(); status.textContent = text; buttons(true); }
   function schedule(delay) {
     clearTimeout(retryTimer);
@@ -118,7 +127,7 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
     const url = new URL(base + '/socket', location.origin); url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     let socket;
     try { socket = new WebSocket(url); } catch (error) { retry('WebSocket 连接失败', error); return; }
-    ws = socket; status.textContent = '授权已通过，正在连接终端…'; buttons();
+    ws = socket; status.textContent = workspace ? '正在连接终端…' : '授权已通过，正在连接终端…'; buttons();
     const valid = () => ws === socket && generation === epoch && session === current && !stopped;
     socketTimer = setTimeout(() => {
       if (!valid()) return;
@@ -165,7 +174,7 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
           // before subsequently queued live output is parsed. Startup output is live.
           if (result.output) terminal.write(result.output, restored); else restored();
         } else if (result.type === 'data') term?.write(result.data);
-        else if (result.type === 'exit') end(result.message || '终端已结束');
+        else if (result.type === 'exit') end(result.message || '终端已结束', workspace && result.clear === true);
         else if (result.type === 'error') fail((result.stage === 'spawn' ? 'Shell 启动失败：' : '终端连接被拒绝：') + result.message);
       } catch (error) { fail('终端界面初始化或消息处理失败：' + message(error)); }
     };
@@ -190,7 +199,7 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
       else end(result.message || '授权已失效，请重新请求连接');
     } catch (error) {
       if (generation !== epoch || current !== session || stopped || !awake()) return;
-      if ([400,401,404,410].includes(error.httpStatus)) end('授权状态查询失败：' + message(error) + '。请重新请求连接。');
+      if ([400,401,404,410].includes(error.httpStatus)) end('连接状态查询失败：' + message(error) + '。请重新请求连接。', workspace && error.httpStatus === 401);
       else if (error.httpStatus === 403) fail('授权状态查询被拒绝：' + message(error));
       else retry('暂时无法查询授权状态', error);
     } finally { if (checking === controller) checking = undefined; }
@@ -200,22 +209,22 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
     stopped = false; failures = 0; invalidate();
     if (session) { status.textContent = '正在恢复已有终端授权…'; buttons(); check(); return; }
     document.body.classList.remove('connected');
-    if (!autoResume && !password.value) { status.textContent = '请输入终端密码'; password.focus(); return; }
-    busy = true; buttons(); status.textContent = autoResume ? '正在恢复原终端…' : '正在验证密码…';
+    if (password && !autoResume && !password.value) { status.textContent = '请输入终端密码'; password.focus(); return; }
+    busy = true; buttons(); status.textContent = workspace ? '正在打开终端…' : autoResume ? '正在恢复原终端…' : '正在验证密码…';
     try {
       if (!globalThis.crypto?.getRandomValues) throw new Error('浏览器不支持安全随机数，请使用新版浏览器。');
       const browserKey = Array.from(crypto.getRandomValues(new Uint8Array(32)), (n) => n.toString(16).padStart(2,'0')).join('');
-      const result = await post('request', {launch:location.pathname,browserKey,password:autoResume ? undefined : password.value});
-      password.value = '';
+      const result = await post('request', {launch:location.pathname,browserKey,password:autoResume ? undefined : password?.value});
+      if (password) password.value = '';
       session = {requestId:result.requestId,browserKey}; sessionStorage.setItem(storageKey,JSON.stringify(session));
-      status.textContent = autoResume ? '正在恢复原终端…' : '密码已验证，正在连接终端…';
-    } catch (error) { status.textContent = '连接失败：' + message(error); password.focus(); }
+      status.textContent = workspace ? '正在连接终端…' : autoResume ? '正在恢复原终端…' : '密码已验证，正在连接终端…';
+    } catch (error) { status.textContent = '连接失败：' + message(error); password?.focus(); }
     finally { busy = false; buttons(!session); }
     check();
   };
-  password.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); welcomeConnect.click(); } });
-  password.addEventListener('input', cancelDefaultConnect);
-  password.addEventListener('change', cancelDefaultConnect);
+  password?.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); welcomeConnect.click(); } });
+  password?.addEventListener('input', cancelDefaultConnect);
+  password?.addEventListener('change', cancelDefaultConnect);
   interrupt.onclick = () => { if (ws?.readyState === WebSocket.OPEN && !interrupt.disabled) ws.send(JSON.stringify({type:'input',data:String.fromCharCode(3)})); };
   close.onclick = async () => {
     if (busy || !session || !confirm('关闭该终端和 Shell？\n' + close.title + '\n已脱离终端的后台进程可能继续运行。')) return;
@@ -231,8 +240,12 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
     if (session && !stopped) { status.textContent = '连接已暂停，返回网页或网络恢复后自动重连'; buttons(true); }
   }
   function resume() {
-    if (stopped || !awake() || busy || !session) return;
-    clearTimeout(retryTimer); check();
+    if (stopped || !awake() || busy) return;
+    if (startRequested) {
+      startRequested = false;
+      if (!session) { connect.click(); return; }
+    }
+    if (session) { clearTimeout(retryTimer); check(); }
   }
   window.addEventListener('pagehide', () => { pageHidden = true; suspend(); });
   window.addEventListener('pageshow', () => { pageHidden = false; resume(); });
@@ -242,6 +255,7 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
   window.addEventListener('focus', resume);
   window.addEventListener('message', event => {
     if (window.parent === window || event.source !== window.parent || event.origin !== location.origin || event.data?.type !== 'agentbot-workspace-visibility' || typeof event.data.visible !== 'boolean') return;
+    if (workspace && event.data.start === true) startRequested = true;
     parentVisible = event.data.visible; reportVisibility();
     if (parentVisible) resume(); else if (!ws) suspend();
   });

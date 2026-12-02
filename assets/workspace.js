@@ -1,9 +1,16 @@
 (() => {
   const apiBase = document.body.dataset.workspaceUrl;
   const project = document.body.dataset.project;
-  const root = document.body.dataset.root;
-  const windowsRoot = /^[a-z]:/iu.test(root) || root.startsWith(String.fromCharCode(92));
-  const projectPath = value => windowsRoot ? value?.replaceAll('\\','/').toLowerCase() : value;
+  const root = document.body.dataset.root || '';
+  const appBase = document.body.dataset.workspaceApp;
+  const historyScope = appBase ? new URL(appBase,window.location.href).href : apiBase;
+  const isWindowsRoot = base => /^[a-z]:/iu.test(base) || base.startsWith(String.fromCharCode(92));
+  const projectPath = (value, base = root) => isWindowsRoot(base) ? value?.replaceAll('\\','/').toLowerCase() : value;
+  const stored = key => { try { return JSON.parse(window.localStorage?.getItem(key) || 'null'); } catch { return null; } };
+  const chatAnchor = value => value?.bottom === true ? {bottom:true} :
+    typeof value?.turn === 'string' && value.turn.length <= 200 && Number.isSafeInteger(value.offset) && Math.abs(value.offset) < 10_000_000
+      ? {turn:value.turn,offset:value.offset} : undefined;
+  const put = (key,value) => { try { window.localStorage?.setItem(key,JSON.stringify(value)); } catch {} };
   const choice = (value, values, fallback) => {
     if (value === undefined || value === null) return fallback;
     if (!values.includes(value)) throw new Error('页面状态中的选项无效。'); return value;
@@ -28,7 +35,8 @@
     const local = /^localhost$|[.]localhost$|^\[[a-f0-9:]+\]$|^[0-9]+(?:[.][0-9]+){3}$/iu.test(host);
     return webAddress((local?'http://':'https://')+value.replace(/^\/\//u,''));
   };
-  const fileAddress = value => {
+  const fileAddress = (value, root) => {
+    const windowsRoot = isWindowsRoot(root);
     if (/^https?:|^\/\//iu.test(value) || /^[^\s/\\:@]+:[0-9]+(?:[/?#]|$)|^\[[a-f0-9:]+\](?::[0-9]+)?(?:[/?#]|$)/iu.test(value)) return;
     if (/^[a-z][a-z0-9+.-]*:/iu.test(value) && !/^file:|^[a-z]:[\\/]/iu.test(value)) throw new Error('仅支持项目文件或 HTTP / HTTPS 网址。');
     const hashIndex = value.indexOf('#'), hash = hashIndex < 0?undefined:value.slice(hashIndex);
@@ -36,7 +44,7 @@
     if (/^file:/iu.test(path)) { const url = new URL(path); if (url.host && url.host !== 'localhost') throw new Error('仅支持项目内的本地文件。'); path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:)/iu,'$1'); }
     path = path.replaceAll('\\','/'); const base = root.replaceAll('\\','/').replace(/\/$/u,'');
     if (/^[a-z]:|^\//iu.test(path)) {
-      if (!projectPath(path).startsWith(projectPath(base)+'/')) throw new Error('文件必须位于当前项目目录内。'); path = path.slice(base.length+1);
+      if (!projectPath(path,root).startsWith(projectPath(base,root)+'/')) throw new Error('文件必须位于当前项目目录内。'); path = path.slice(base.length+1);
     }
     relativePath(path,true); if (windowsRoot && /[<>:"|?*]/u.test(path)) return; const trailing = path.endsWith('/'); path = path.split('/').filter(part => part && part !== '.').join('/'); if (trailing && path) path += '/';
     return {path,hash,literal:hash && !/^file:/iu.test(value) && (!windowsRoot || !/[<>:"|?*]/u.test(path+hash))?path+hash:undefined};
@@ -372,6 +380,7 @@
   }
   class WorkspaceFiles extends HTMLElement {
     connectedCallback() {
+      this.dataset.noProject = String(!this.fileApi);
       this.controllers = new Set(); this.tabs = new Map(); this.views = new Map(); this.activeKey = undefined; this.recentTabs = [];
       this.renderedKey = undefined;
       this.dataset.view = 'list'; this.listScrollTop = 0;
@@ -428,7 +437,8 @@
       this.querySelector('.refresh').onclick = () => {
         this.saveScroll(); this.loadNavigation(this.listMode,true); const tab = this.tabs.get(this.activeKey); if (tab) this.loadTab(tab,true);
       };
-      this.renderTabs(); this.loadNavigation(); this.updateChangesCount();
+      this.renderTabs();
+      if (!this.fileApi) this.content.replaceChildren(element('div','此任务没有可浏览的项目目录。','content-empty'));
     }
     disconnectedCallback() {
       this.removeEventListener('click',this.keepTreeRow,true);
@@ -443,8 +453,12 @@
       this.tabs.clear(); this.views.clear();
       clearTimeout(this.searchTimer); this.searchController?.abort();
     }
-    navigate(action, replace = false) { this.closest('agentbot-workspace').navigate(action,replace); }
-    queuePersist() { this.closest('agentbot-workspace').queuePersist(); }
+    navigate(action, replace = false) {
+      const app = this.closest('agentbot-workspace');
+      if (app?.filesPanel === this) app.navigate(action,replace);
+    }
+    queuePersist() { const app = this.closest('agentbot-workspace'); if (app?.filesPanel === this) app.queuePersist(); }
+    pathKey(value) { return projectPath(value,this.projectRoot); }
     startTreeToggle = event => {
       if (event.button !== 0) return;
       const summary = event.target.closest('summary'); if (!summary || !this.navigation.contains(summary)) return;
@@ -489,7 +503,9 @@
         if (mode === this.listMode) {
           const view = this.navigationView(mode), node = view.query?view.filterNode:view.node;
           if (this.navigation !== node) { this.navigation.replaceWith(node); this.navigation = node; }
-          this.search.value = view.query || ''; if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode); return;
+          this.search.value = view.query || ''; if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
+          if (this.fileApi && !view.ready && !view.pending) this.loadNavigation(mode);
+          return;
         }
         this.saveScroll(); const previous = this.navigationViews.get(this.listMode);
         previous.scrollTop = this.listScrollTop;
@@ -499,21 +515,22 @@
         if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
         this.navigationGeneration = view.generation; this.listScrollTop = view.query ? view.filterScrollTop || 0 : view.scrollTop; this.dataset.view = 'list';
         for (const button of this.querySelectorAll('[data-list]')) button.setAttribute('aria-pressed',String(button.dataset.list === mode));
-        if (!view.ready && !view.pending) this.loadNavigation(); this.restoreScroll(); this.syncFrames();
+        if (this.fileApi && !view.ready && !view.pending) this.loadNavigation(); this.restoreScroll(); this.syncFrames();
         this.updateCurrentFile();
       });
     }
     async request(api, params = {}, controller = new AbortController()) {
-      const url = new URL(apiBase); url.searchParams.set('api',api);
+      if (!this.fileApi) throw new Error('此任务没有可浏览的项目目录。');
+      const url = new URL(this.fileApi); url.searchParams.set('api',api);
       for (const [key,value] of Object.entries(params)) if (value !== undefined) url.searchParams.set(key,String(value));
       this.controllers.add(controller);
       const timer = setTimeout(() => controller.abort(),15000);
       try {
-        const response = await fetch(url,{signal:controller.signal,credentials:'omit',cache:'no-store'});
+        const response = await fetch(url,{signal:controller.signal,credentials:api === 'terminal'?'same-origin':'omit',cache:'no-store'});
         let data;
         try { data = await response.json(); }
         catch { throw new Error('服务器返回无效 JSON（HTTP '+response.status+'）'); }
-        if (!response.ok) throw new Error(data.error || '读取失败（HTTP '+response.status+'）');
+        if (!response.ok) throw Object.assign(new Error(data.error || '读取失败（HTTP '+response.status+'）'),{status:response.status});
         return data;
       } catch (error) {
         if (error.name === 'AbortError') throw new Error('读取超时，请重试。');
@@ -528,16 +545,18 @@
     async updateChangesCount() {
       const generation = this.navigationGeneration;
       try {
-        const data = await this.request('changes',{prefetch:1}); if (!this.isConnected || generation !== this.navigationGeneration) return;
+        const data = await this.request('changes',{prefetch:1});
+        if (!this.isConnected || generation !== this.navigationGeneration) return;
         const view = this.navigationView('changes'); if (!view.ready && !view.pending && Array.isArray(data.preloaded)) { view.rootData = data; this.cacheMetadata(view,data); }
         this.applyChangesMetadata(data);
       } catch (error) {
-        if (this.isConnected && generation === this.navigationGeneration) {
-          const button = this.querySelector('[data-list=changes]');
-          const count = button.querySelector('.count-badge'); count.textContent = '!'; count.hidden = false;
-          button.title = '读取未提交改动失败：'+error.message; button.setAttribute('aria-label',button.title);
-        }
+        if (this.isConnected && generation === this.navigationGeneration) this.showChangesCountError(error);
       }
+    }
+    showChangesCountError(error) {
+      const button = this.querySelector('[data-list=changes]');
+      const count = button.querySelector('.count-badge'); count.textContent = '!'; count.hidden = false;
+      button.title = '读取未提交改动失败：'+error.message; button.setAttribute('aria-label',button.title);
     }
     applyChangesMetadata(data) {
       const button = this.querySelector('[data-list=changes]'), count = button.querySelector('.count-badge');
@@ -574,15 +593,15 @@
       }; return button;
     }
     updateCurrentFile() {
-      const tab = this.tabs.get(this.activeKey), path = tab && ['file','diff'].includes(tab.kind) ? tab.path : undefined, currentPath = projectPath(path);
+      const tab = this.tabs.get(this.activeKey), path = tab && ['file','diff'].includes(tab.kind) ? tab.path : undefined, currentPath = this.pathKey(path);
       this.locateButton.disabled = !path || this.revealing;
       for (const view of this.navigationViews.values()) for (const node of [view.node,view.filterNode]) if (node) {
         for (const button of node.querySelectorAll('[data-file-path]')) {
-          const active = projectPath(button.dataset.filePath) === currentPath; button.classList.toggle('is-current-file',active);
+          const active = this.pathKey(button.dataset.filePath) === currentPath; button.classList.toggle('is-current-file',active);
           if (active) button.setAttribute('aria-current','true'); else button.removeAttribute('aria-current');
         }
         for (const details of node.querySelectorAll('details[data-directory],details[data-filter-directory]')) {
-          const directory = projectPath(details.dataset.directory ?? details.dataset.filterDirectory);
+          const directory = this.pathKey(details.dataset.directory ?? details.dataset.filterDirectory);
           details.classList.toggle('is-current-path',Boolean(currentPath?.startsWith(directory+'/')));
         }
       }
@@ -604,7 +623,7 @@
         let loaded;
         while (current()) {
           if (loaded !== container.loading) { const pending = container.loading; await pending; loaded = pending; continue; }
-          const item = [...container.children].find(node => projectPath(node.dataset.directory) === projectPath(path) || projectPath(node.dataset.filePath) === projectPath(path));
+          const item = [...container.children].find(node => this.pathKey(node.dataset.directory) === this.pathKey(path) || this.pathKey(node.dataset.filePath) === this.pathKey(path));
           if (item) return item;
           const continuation = [...container.children].find(node => node.classList.contains('navigation-continuation'));
           if (!continuation) throw new Error(container.querySelector('.navigation-message.error')?.textContent || '当前文件不在'+(mode === 'changes'?'未提交改动':'文件')+'列表中，可能已移动、删除或状态已变化。');
@@ -614,7 +633,7 @@
       try {
         await view.loading;
         if (!current()) return;
-        let container = view.node.firstElementChild; const parts = projectPath(tab.path).split('/');
+        let container = view.node.firstElementChild; const parts = this.pathKey(tab.path).split('/');
         for (let index = 1; index < parts.length; index++) {
           const path = parts.slice(0,index).join('/'), directory = await find(container,path); if (!directory || !current()) return;
           if (!directory.dataset.directory) throw new Error('父目录不是可访问目录：'+directory.title);
@@ -649,7 +668,7 @@
       if (target.key !== this.activeKey || target.mode !== this.listMode || target.query !== view.query) { this.pendingFilterTarget = undefined; return; }
       if (view.filterQuery !== target.query || this.navigation !== view.filterNode) return;
       this.pendingFilterTarget = undefined;
-      const node = [...view.filterNode.querySelectorAll('[data-file-path]')].find(node => projectPath(node.dataset.filePath) === projectPath(target.path)); if (!node) return;
+      const node = [...view.filterNode.querySelectorAll('[data-file-path]')].find(node => this.pathKey(node.dataset.filePath) === this.pathKey(target.path)); if (!node) return;
       for (let parent = node.closest('details'); parent; parent = parent.parentElement.closest('details')) { parent.open = true; view.filterCollapsed?.delete(parent.dataset.filterDirectory); }
       this.pendingTreeTarget = {key:target.key,mode:target.mode,node}; this.centerTreeTarget(); this.queuePersist();
     }
@@ -679,12 +698,12 @@
         const data = view.preloaded ? {entries:view.preloaded.filter(item => item.path.toLowerCase().includes(normalized)),truncated:false,gitError:view.gitError} : await this.request(mode === 'changes'?'changes':'tree',{query},controller);
         if (!this.isConnected || sequence !== this.searchSequence || query !== view.query) return;
         view.filterQuery = query;
-        const flat = new Map(), ignored = new Set((data.ignoredPaths || view.preloaded?.filter(item => item.directory && item.ignored).map(item => item.path) || []).map(projectPath));
-        const directoryChanges = new Map((data.directoryChanges || view.preloaded?.filter(item => item.directory) || []).map(item => [projectPath(item.path),item]));
+        const flat = new Map(), ignored = new Set((data.ignoredPaths || view.preloaded?.filter(item => item.directory && item.ignored).map(item => item.path) || []).map(value => this.pathKey(value)));
+        const directoryChanges = new Map((data.directoryChanges || view.preloaded?.filter(item => item.directory) || []).map(item => [this.pathKey(item.path),item]));
         for (const item of data.entries) {
           flat.set(item.path,item);
           for (let path = item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):''; path; path = path.includes('/')?path.slice(0,path.lastIndexOf('/')):'') {
-            if (!flat.has(path)) flat.set(path,{...directoryChanges.get(projectPath(path)),path,name:path.split('/').pop(),directory:true,ignored:ignored.has(projectPath(path))});
+            if (!flat.has(path)) flat.set(path,{...directoryChanges.get(this.pathKey(path)),path,name:path.split('/').pop(),directory:true,ignored:ignored.has(this.pathKey(path))});
           }
         }
         const list = element('div',undefined,'navigation-tree'); node.replaceChildren(list); const folders = new Map([['',list]]);
@@ -721,7 +740,7 @@
       for (const observer of view.observers) observer.disconnect(); view.observers.clear();
       if (!view.restorePages.size) view.restorePages = new Map(view.pages); view.pages.clear();
       view.generation = generation; view.ready = false;
-      if (refresh) { view.preloaded = view.directoryCache = view.rootData = undefined; }
+      if (refresh) view.preloaded = view.directoryCache = view.rootData = undefined;
       view.node.setAttribute('aria-label',mode === 'changes'?'未提交改动目录树':'项目文件');
       const list = element('div',undefined,'navigation-tree'); view.node.replaceChildren(list);
       view.loading = this.loadDirectory(list,'',0,generation,mode); await view.loading;
@@ -740,11 +759,11 @@
       const pending = this.readDirectory(container,entry,page,generation,mode,expandChain); container.loading = pending; return pending;
     }
     async readDirectory(container, entry, page, generation, mode, expandChain = false) {
-      const view = this.navigationViews.get(mode); view.pending++;
+      const view = this.navigationViews.get(mode), rootPage = !entry && page === 0; view.pending++;
       const loading = element('div','正在读取…','navigation-message'); loading.setAttribute('role','status'); container.append(loading);
       try {
-        let data = view.directoryCache?.get(entry) || (!entry && page === 0 ? view.rootData : undefined);
-        if (!data) data = await this.request(mode === 'changes'?'changes':'tree',{entry,page,prefetch:!entry && page === 0?1:undefined});
+        let data = view.directoryCache?.get(entry) || (rootPage ? view.rootData : undefined);
+        if (!data) data = await this.request(mode === 'changes'?'changes':'tree',{entry,page,prefetch:rootPage?1:undefined});
         if (!this.isConnected || generation !== view.generation) return;
         if (data.preloaded) { this.cacheMetadata(view,data); data = view.directoryCache.get(entry); }
         if (data.page !== page) throw new Error('目录内容发生变化，请刷新后重试。');
@@ -777,7 +796,8 @@
               const changed = view.expanded.has(item.path) !== details.open;
               if (details.open) view.expanded.add(item.path); else view.expanded.delete(item.path);
               if (details.open) expandChildren(changed);
-              if (changed && !this.closest('agentbot-workspace').restoring) this.closest('agentbot-workspace').persistHistory(); else this.queuePersist();
+              const app = this.closest('agentbot-workspace');
+              if (changed && app?.filesPanel === this && !app.restoring) app.persistHistory(); else this.queuePersist();
             });
             container.append(details);
             if (view.expanded.has(item.path)) {
@@ -813,6 +833,7 @@
         this.queuePersist();
       } catch (error) {
         if (this.isConnected && generation === view.generation) {
+          if (mode === 'changes' && rootPage) this.showChangesCountError(error);
           loading.remove(); const failure = element('div'); container.append(failure);
           this.notice(failure,(mode === 'changes'?'读取未提交改动失败：':'')+error.message,() => { failure.remove(); this.loadDirectory(container,entry,page,generation,mode,expandChain); });
         }
@@ -837,7 +858,7 @@
     openFile(path, kind, original, hash, replaceKey) {
       this.navigate(() => {
         this.saveScroll(); this.dataset.view = 'content';
-        let tab = [...this.tabs.values()].find(tab => projectPath(tab.path) === projectPath(path) && tab.kind === kind);
+        let tab = [...this.tabs.values()].find(tab => this.pathKey(tab.path) === this.pathKey(path) && tab.kind === kind);
         if (tab && ['file','diff'].includes(kind)) { if (original !== undefined) tab.original = original; if (hash) tab.hash = tab.requestedHash = hash; this.showTab(tab); this.revealActiveTab(); return; }
         const replace = replaceKey === this.activeKey && this.tabs.get(replaceKey)?.kind === 'new';
         if (!tab || replace) {
@@ -855,6 +876,7 @@
           this.tabs = tabs; this.revealTabKey = key;
         }
         if (hash) tab.hash = tab.requestedHash = hash;
+        if (kind === 'terminal' && replace) tab.startTerminal = true;
         this.showTab(tab);
       });
     }
@@ -863,7 +885,7 @@
       this.navigate(() => {
         const current = this.tabs.get(tabKey);
         if (kind === 'file') {
-          const existing = [...this.tabs.values()].find(tab => tab.kind === 'file' && projectPath(tab.path) === projectPath(path));
+          const existing = [...this.tabs.values()].find(tab => tab.kind === 'file' && this.pathKey(tab.path) === this.pathKey(path));
           if (existing) { current.draft = existing.draft = undefined; this.openFile(path,kind,undefined,hash); return; }
         }
         this.saveScroll(); const tab = this.tabView(tabKey,path,kind); current.draft = tab.draft = undefined;
@@ -884,8 +906,8 @@
           if (['file','diff'].includes(current.kind)) { this.navigate(() => { current.draft = undefined; current.hash = current.requestedHash = input; this.restoreHash(current); }); return; }
           if (current.kind === 'web') { this.navigateAddress(webAddress(new URL(input,current.path).toString()),'web',tabKey); return; }
         }
-        const target = fileAddress(input);
-        if (selectedPath !== undefined) { this.navigateAddress(selectedPath,'file',tabKey,projectPath(target?.path) === projectPath(selectedPath)?target?.hash:undefined); return; }
+        const target = fileAddress(input,this.projectRoot);
+        if (selectedPath !== undefined) { this.navigateAddress(selectedPath,'file',tabKey,this.pathKey(target?.path) === this.pathKey(selectedPath)?target?.hash:undefined); return; }
         if (target) {
           picker.lookupController = new AbortController(); picker.input.setAttribute('aria-busy','true');
           let entry = target.path; if (target.literal) try { entry = relativePath(target.literal); } catch {}
@@ -906,10 +928,15 @@
       picker.sequence++; clearTimeout(picker.timer); picker.controller?.abort(); picker.items = []; picker.index = -1;
       picker.list.hidden = true; picker.input.setAttribute('aria-expanded','false'); picker.input.removeAttribute('aria-activedescendant'); picker.input.removeAttribute('aria-busy');
     }
-    disposeAddressPicker() {
+    setAddressPickerVisible(visible) {
       const picker = this.addressPicker; if (!picker) return;
-      this.hideAddressSuggestions(picker); picker.lookupController?.abort(); document.removeEventListener('pointerdown',picker.outside,true); this.addressPicker = undefined;
+      if (visible) document.addEventListener('pointerdown',picker.outside,true);
+      else {
+        this.hideAddressSuggestions(picker); picker.submission = (picker.submission || 0)+1; picker.lookupController?.abort();
+        document.removeEventListener('pointerdown',picker.outside,true);
+      }
     }
+    disposeAddressPicker() { this.setAddressPickerVisible(false); this.addressPicker = undefined; }
     selectAddressOption(picker, index) {
       picker.index = index;
       const options = [...picker.list.querySelectorAll('[role=option]')];
@@ -919,7 +946,7 @@
     }
     async suggestAddress(picker, direction) {
       this.hideAddressSuggestions(picker); const value = picker.input.value, input = value.trim();
-      let target; try { target = input && !input.startsWith('#') ? fileAddress(input) : undefined; } catch { return; }
+      let target; try { target = input && !input.startsWith('#') ? fileAddress(input,this.projectRoot) : undefined; } catch { return; }
       const query = (target?.literal || target?.path)?.replaceAll('\\','/'); if (!query) return; try { relativePath(query); } catch { return; }
       const sequence = picker.sequence, active = () => this.addressPicker === picker && sequence === picker.sequence && picker.input.isConnected && picker.input.value === value;
       picker.value = value;
@@ -974,7 +1001,12 @@
       this.frameLayer.hidden = !framed; this.content.hidden = framed;
       for (const views of this.views.values()) for (const tab of views.values()) if (tab.frame) {
         tab.frame.hidden = tab.frame !== current?.frame;
-        if (tab.kind === 'terminal') tab.frame.contentWindow?.postMessage({type:'agentbot-workspace-visibility',visible:!tab.frame.hidden && tab.frame.clientHeight > 0},window.location.origin);
+        if (tab.kind === 'terminal') {
+          const visible = !tab.frame.hidden && tab.frame.clientHeight > 0;
+          const start = visible && tab.frameReady && tab.startTerminal === true;
+          tab.frame.contentWindow?.postMessage({type:'agentbot-workspace-visibility',visible,start},window.location.origin);
+          if (start) tab.startTerminal = false;
+        }
       }
     }
     renderAddress(tab, hint) {
@@ -986,7 +1018,7 @@
       this.addressInput = input; this.updateAddress();
       const picker = this.addressPicker = {input,list,field,hint,key:tab.key,sequence:0,items:[],index:-1};
       const active = () => input.isConnected && this.addressPicker === picker && this.activeKey === tab.key;
-      picker.outside = event => { if (!field.contains(event.target)) this.hideAddressSuggestions(picker); }; document.addEventListener('pointerdown',picker.outside,true);
+      picker.outside = event => { if (!field.contains(event.target)) this.hideAddressSuggestions(picker); }; if (!this.hidden) this.setAddressPickerVisible(true);
       const changed = event => { if (!active()) return; picker.lookupController?.abort(); picker.submission = (picker.submission || 0)+1; this.tabs.get(tab.key).draft = input.value; this.hideAddressSuggestions(picker); if (!picker.composing && !event?.isComposing) this.suggestAddress(picker); };
       input.oninput = changed; input.addEventListener('compositionstart',() => { picker.composing = true; changed(); }); input.addEventListener('compositionend',event => { picker.composing = false; changed(event); }); input.onfocus = () => { if (active() && !picker.composing) this.suggestAddress(picker); };
       input.onblur = event => { if (!field.contains(event.relatedTarget)) this.hideAddressSuggestions(picker); };
@@ -1026,23 +1058,39 @@
       try {
         if (!tab.frame) {
           this.content.replaceChildren(element('div','正在打开…','content-empty')); this.syncFrames();
+          if (tab.kind === 'terminal') await this.closest('agentbot-workspace').sessions?.sessionCheck;
+          if (controller.signal.aborted) return;
           const url = tab.kind === 'terminal' ? new URL((await this.request('terminal',{instance:tab.path},controller)).url) : new URL(webAddress(tab.path));
           if (!this.isConnected || generation !== this.generation || !this.tabs.has(tab.key)) return;
-          const terminalBase = new URL(apiBase).pathname.split('/workspace/')[0]+'/terminal/';
-          if (tab.kind === 'terminal' && (url.origin !== window.location.origin || url.username || url.password || !url.pathname.startsWith(terminalBase) || !/^[A-Za-z0-9_-]{8}$/u.test(url.pathname.slice(terminalBase.length)) || url.search || url.hash)) throw new Error('终端服务返回了无效地址。');
+          if (tab.kind === 'terminal') {
+            const terminalBase = new URL(this.fileApi).pathname.split('/workspace/')[0]+'/terminal/';
+            if (url.origin !== window.location.origin || url.username || url.password || !url.pathname.startsWith(terminalBase) || !/^[A-Za-z0-9_-]{8}$/u.test(url.pathname.slice(terminalBase.length)) || url.search || url.hash) throw new Error('终端服务返回了无效地址。');
+          }
           const frame = element('iframe',undefined,'workspace-frame'); frame.title = this.tabTitle(tab); frame.referrerPolicy = tab.kind === 'web'?'strict-origin-when-cross-origin':'no-referrer';
           if (tab.kind === 'web') {
             frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-pointer-lock allow-orientation-lock allow-presentation allow-storage-access-by-user-activation');
             frame.setAttribute('allow','autoplay; fullscreen; encrypted-media; picture-in-picture; clipboard-write; storage-access');
           }
-          frame.src = url.toString(); tab.frame = frame; this.frameLayer.append(frame); frame.addEventListener('load',() => this.syncFrames());
+          frame.addEventListener('load',() => { tab.frameReady = true; this.syncFrames(); });
+          frame.src = url.toString(); tab.frame = frame; this.frameLayer.append(frame);
         } else if (forceRefresh) tab.frame.src = tab.frame.src;
         if (tab.kind === 'web') this.loadWebTitle(tab,forceRefresh);
         const external = iconControl('a','external','新窗口打开'); external.href = tab.path; if (tab.kind === 'terminal') external.href = tab.frame.src; external.target = '_blank'; external.rel = 'noopener noreferrer'; actions.append(external);
         if (tab.kind === 'web') { const label = element('span','无法内嵌时在新窗口打开','frame-hint'); label.title = hint.textContent; actions.append(label); }
         this.renderedKey = tab.key; this.syncFrames(); this.queuePersist();
       } catch (error) {
-        if (this.isConnected && generation === this.generation) this.notice(this.content,'打开'+(tab.kind === 'terminal'?'终端':'网页')+'失败：'+error.message,() => this.loadTab(tab,true));
+        if (!this.isConnected || generation !== this.generation) return;
+        const app = this.closest('agentbot-workspace');
+        const retry = () => this.loadTab(tab,true);
+        this.notice(this.content,'打开'+(tab.kind === 'terminal'?'终端':'网页')+'失败：'+error.message,retry);
+        if (tab.kind === 'terminal' && error.status === 401 && app.sessions && !app.sessions.csrf) {
+          const login = element('button','登录工作台');
+          login.onclick = () => app.sessions.showLogin(() => {
+            if (app.filesPanel !== this || app.dataset.pane !== 'tasks' || this.dataset.view !== 'content' || this.tabs.get(this.activeKey) !== tab) return;
+            app.navigate(() => app.selectPane('files')); void retry();
+          });
+          this.content.append(login);
+        }
       }
     }
     saveScroll() {
@@ -1124,7 +1172,7 @@
         this.restoreScroll(); if (!retained) this.loadTab(tab);
       } else {
         this.tabController?.abort(); this.generation++; this.activeKey = this.renderedKey = undefined;
-        this.toolbar.hidden = true; this.syncFrames(); this.content.replaceChildren(element('div','选择一个文件或改动。','content-empty')); this.renderTabs(); this.restoreScroll();
+        this.toolbar.hidden = true; this.syncFrames(); this.content.replaceChildren(element('div',this.fileApi?'选择一个文件或改动。':'此任务没有可浏览的项目目录。','content-empty')); this.renderTabs(); this.restoreScroll();
       }
     }
     renderTabs() {
@@ -1269,18 +1317,21 @@
   class AgentBotWorkspace extends HTMLElement {
     connectedCallback() {
       this.positions = new Map(); this.historyRoutes = new Map(); this.paneScrollPositions = new Map(); this.navigating = this.restoring = false;
-      this.treeStorageKey = 'agentbot-workspace-tree:'+projectPath(root); this.treeStates = {};
-      try { const saved = JSON.parse(window.localStorage?.getItem(this.treeStorageKey) || '{"v":1,"trees":{}}'); if (saved.v === 1) this.treeStates = readTreeState(saved.trees); } catch {}
-      this.savedTreeModes = new Set(Object.keys(this.treeStates));
-      const state = window.history.state; this.historyIndex = state?.workspace === apiBase ? state.index : 0;
-      this.historyMaximum = state?.workspace === apiBase ? state.maximum ?? state.index : 0;
-      this.historyMaximumKnown = state?.workspace !== apiBase || state.maximum !== undefined;
-      this.historyGuard = Boolean(state?.workspace === apiBase && state.guarded);
+      this.taskPanels = new Map(); this.guestPanel = undefined;
+      const initialHref = window.location.href, initialTask = appBase ? this.taskFromUrl(initialHref) : undefined;
+      this.guestUrl = root ? apiBase : historyScope;
+      const state = window.history.state; this.historyIndex = state?.workspace === historyScope ? state.index : 0;
+      this.historyMaximum = state?.workspace === historyScope ? state.maximum ?? state.index : 0;
+      this.historyMaximumKnown = state?.workspace !== historyScope || state.maximum !== undefined;
+      this.historyGuard = Boolean(state?.workspace === historyScope && state.guarded);
       this.dataset.pane = 'files';
-      this.innerHTML = '<header class="workspace-header"><div class="workspace-title"></div><small class="workspace-status">只读工作台</small><nav class="workspace-nav" aria-label="工作台区域"><button data-pane="tasks">任务</button><button data-pane="chat">聊天</button><button data-pane="files" aria-pressed="true">文件</button></nav></header><main class="workspace-layout"><workspace-task-list></workspace-task-list><workspace-chat></workspace-chat><workspace-files></workspace-files></main>';
-      this.layout = {};
+      this.innerHTML = '<header class="workspace-header"><div class="workspace-title"></div><small class="workspace-status">只读工作台</small><nav class="workspace-nav" aria-label="工作台区域"><button data-pane="tasks">任务</button><button data-pane="chat">聊天</button><button data-pane="files" aria-pressed="true">文件</button></nav></header><main class="workspace-layout"><workspace-task-list></workspace-task-list><workspace-chat></workspace-chat></main>';
+      this.layout = appBase ? this.globalLayout() : {};
       this.querySelector('workspace-chat').before(this.separator('sidebar','调整任务侧栏宽度'));
-      this.querySelector('workspace-files').before(this.separator('chat','调整聊天区域宽度'));
+      this.querySelector('.workspace-layout').append(this.separator('chat','调整聊天区域宽度'));
+      // The signed entry authorizes this project's files, not the task's conversation.
+      const files = root && initialTask ? this.createFilesPanel(initialTask,apiBase,root) : this.getGuestPanel();
+      this.showFilesPanel(files);
       const collapse = iconControl('button','sidebar','折叠任务侧栏','toggle-sidebar'); collapse.onclick = () => this.togglePanel('sidebar'); this.querySelector('.workspace-header').prepend(collapse);
       const collapseFiles = iconControl('button','explorer','折叠文件工作区','toggle-files'); collapseFiles.onclick = () => this.togglePanel('files'); this.querySelector('.workspace-header').append(collapseFiles);
       this.layoutResize = () => this.applyLayout(); window.addEventListener('resize',this.layoutResize);
@@ -1291,21 +1342,29 @@
         const pane = button.dataset.pane, label = {tasks:'任务',chat:'聊天',files:'文件与改动列表'}[pane];
         button.replaceChildren(icon(pane === 'files'?'folder':pane)); button.classList.add('icon-control'); button.title = label; button.setAttribute('aria-label',label);
         button.onclick = () => this.navigate(() => {
-          if (pane === 'files' && this.dataset.pane === pane) this.querySelector('workspace-files').showList();
+          if (pane === 'files' && this.dataset.pane === pane) this.filesPanel.showList();
           else this.selectPane(pane);
         });
       }
       this.addEventListener('workspace-status',this.statusChanged);
       window.addEventListener('popstate',this.historyChanged); window.addEventListener('pagehide',this.persistHistory);
       window.addEventListener('beforeunload',this.persistHistory);
+      if (appBase) this.sessions = new window.AgentBotSessionWorkspace(this,appBase);
       // Reload may snapshot its URL before beforeunload saves the final reading position.
-      const reload = state?.workspace === apiBase && window.performance?.getEntriesByType('navigation')[0]?.type === 'reload';
-      this.restoreUrl(false,reload?state.position:undefined,reload?state.url:undefined);
+      const reload = state?.workspace === historyScope && window.performance?.getEntriesByType('navigation')[0]?.type === 'reload';
+      if (root || !initialTask) this.restoreFilesPanel(reload?state.position:undefined,reload?state.url:undefined);
+      else {
+        const params = new URL(initialHref).searchParams;
+        const rememberedPane = state?.workspace === historyScope && state.route?.task === initialTask ? state.route.pane : undefined;
+        const pane = params.get('pane') || rememberedPane;
+        this.selectPane(['tasks','chat','files'].includes(pane) ? pane : params.has('list') || params.has('entry') ? 'files' : 'chat');
+        this.applyLayout();
+      }
       this.addEventListener('scroll',this.queuePersist,true);
+      if (appBase && !root && !initialTask) this.selectPane('tasks');
       window.addEventListener('hashchange',this.urlChanged);
-      if (state?.workspace === apiBase && state.boundary) { this.syncedUrl = window.location.href; this.stepHistory(1,false,true); return; }
-      const files = this.querySelector('workspace-files');
-      if (state?.workspace !== apiBase && files.tabs.get(files.activeKey)?.kind === 'web') {
+      if (state?.workspace === historyScope && state.boundary) { this.syncedUrl = window.location.href; this.stepHistory(1,false,true); return; }
+      if (state?.workspace !== historyScope && files.tabs.get(files.activeKey)?.kind === 'web') {
         this.historyGuard = true; const initial = this.historyState();
         window.history.replaceState({...initial,index:-1,boundary:true},'',initial.url); window.history.pushState(initial,'',initial.url);
       }
@@ -1314,6 +1373,7 @@
     }
     disconnectedCallback() {
       this.removeEventListener('workspace-status',this.statusChanged);
+      this.sessions?.dispose();
       this.scrollbars.disconnect();
       this.finishHistoryTraversal();
       window.removeEventListener('resize',this.layoutResize); this.endDrag?.();
@@ -1322,7 +1382,7 @@
     }
     selectPane(pane) {
       if (pane === this.dataset.pane) return;
-      const files = this.querySelector('workspace-files'), scrollers = this.querySelectorAll('workspace-task-list,.chat-body,workspace-chat textarea,.file-tabs');
+      const files = this.filesPanel, scrollers = this.paneScrollers();
       files.saveScroll();
       if (!this.restoring) for (const node of scrollers) if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
       this.dataset.pane = pane;
@@ -1333,17 +1393,137 @@
         const position = this.paneScrollPositions.get(node);
         if (position && node.clientHeight > 0) { node.scrollTop = position.top; if (node === files.tabBar) files.scrollTabs(position.left); else node.scrollLeft = position.left; }
       }
-      files.resizeTabs();
+      files.resizeTabs(); this.sessions?.restorePosition();
     }
+    globalLayout() { const saved = stored('agentbot-workspace-layout') || {}; return {
+      ...(typeof saved.sidebar === 'number' ? {sidebar:saved.sidebar} : {}),
+      ...(typeof saved.sidebarCollapsed === 'boolean' ? {sidebarCollapsed:saved.sidebarCollapsed} : {}),
+    }; }
+    initTreeStorage(projectRoot, taskId) {
+      this.treeStorageKey = taskId ? 'agentbot-workspace-task-tree:'+taskId+':'+projectPath(projectRoot,projectRoot) : 'agentbot-workspace-tree:'+projectPath(projectRoot);
+      this.treeStates = {};
+      try { const saved = stored(this.treeStorageKey); if (saved?.v === 1) this.treeStates = readTreeState(saved.trees); } catch {}
+      this.savedTreeModes = new Set(Object.keys(this.treeStates));
+    }
+    taskFromUrl(href) {
+      const id = new URL(href).searchParams.get('task'); return id && id.length <= 200 && !/[\x00-\x1f\x7f]/u.test(id) ? id : undefined;
+    }
+    chatPositionFromUrl(href) {
+      try { return chatAnchor(JSON.parse(new URL(href).searchParams.get('chat') || 'null')); } catch {}
+    }
+    savedSessionChat(id) { return chatAnchor(stored('agentbot-workspace-task:'+id)?.chat); }
+    rightLayout() { const {sidebar,sidebarCollapsed,...right} = this.layout; return right; }
+    createFilesPanel(taskId, fileApi, projectRoot) {
+      const files = document.createElement('workspace-files');
+      files.taskId = taskId; files.fileApi = fileApi;
+      files.projectRoot = taskId && fileApi ? new URL(fileApi).searchParams.get('path') || projectRoot : projectRoot;
+      files.hidden = true;
+      if (taskId) { files.dataset.taskPanel = 'true'; this.taskPanels.set(taskId,files); }
+      this.querySelector('.workspace-layout').append(files);
+      return files;
+    }
+    getGuestPanel() { return this.guestPanel ??= this.createFilesPanel(undefined,root ? apiBase : '',root); }
+    removeFilesPanel(files) { this.paneScrollPositions.delete(files.tabBar); files.remove(); }
+    showFilesPanel(files) {
+      const previous = this.filesPanel;
+      if (previous === files) return;
+      if (previous?.isConnected) {
+        previous.saveScroll(); previous.panelLayout = this.rightLayout();
+        previous.hidden = true; previous.setAddressPickerVisible(false); previous.syncFrames();
+      }
+      this.filesPanel = files;
+      this.initTreeStorage(files.projectRoot,files.taskId);
+      if (files.panelLayout) this.layout = {...this.globalLayout(),...files.panelLayout};
+      files.hidden = false; files.setAddressPickerVisible(true);
+      this.statusChanged({target:files,detail:files.lastStatus || {label:'只读',repository:false}});
+    }
+    restoreFilesPanel(position, href, pane) {
+      const files = this.filesPanel;
+      this.restoreUrl(false,position,href,false,pane);
+      if (files.fileApi && files.listMode !== 'changes') void files.updateChangesCount();
+    }
+    activateTaskPanel(task, nav, render) {
+      const apply = () => {
+        const previous = this.filesPanel, fileApi = task.workspace || '';
+        let files = this.taskPanels.get(task.id);
+        if (files?.fileApi !== fileApi) {
+          if (files) this.removeFilesPanel(files);
+          files = this.createFilesPanel(task.id,fileApi,task.project.root || '');
+        }
+        this.taskId = task.id;
+        this.dataset.hasTask = 'true';
+        this.paneScrollPositions.delete(this.querySelector('.chat-body'));
+        this.paneScrollPositions.delete(this.querySelector('workspace-chat textarea'));
+        const pane = nav.history ? nav.pane || this.dataset.pane : nav.initial ? this.dataset.pane : 'chat';
+        this.showFilesPanel(files);
+        if (previous !== files && !files.panelLayout) {
+          const saved = stored('agentbot-workspace-task:'+task.id), currentHref = window.location.href;
+          let href = nav.initial && this.taskFromUrl(currentHref) === task.id ? currentHref : nav.href;
+          if (!href && typeof saved?.href === 'string' && saved.root === files.projectRoot) href = saved.href;
+          if (href) {
+            try {
+              const url = new URL(href,window.location.href);
+              if (url.origin !== window.location.origin || (url.pathname !== new URL(historyScope).pathname && url.pathname !== new URL(fileApi).pathname)) href = undefined;
+            } catch { href = undefined; }
+          }
+          const list = nav.initial && previous.listMode === 'changes' ? 'changes' : undefined;
+          this.restoreFilesPanel(nav.position,href || this.taskRouteUrl(task.id,list),pane);
+          if (!this.savedTreeModes.has(files.listMode)) void files.revealCurrentFile(true);
+        } else if (!nav.initial && (!nav.history || !this.restoreUrl(true,nav.position,nav.href,false,pane))) this.selectPane(pane);
+        this.querySelector('.workspace-title').textContent = task.project.name+' · Workspace';
+        this.querySelector('.workspace-title').title = task.project.root || '无项目';
+        if (previous !== files) this.applyLayout();
+        render();
+      };
+      if (nav.history) {
+        apply(); this.taskHistoryPending = false; this.historyIndex = nav.index; this.finishHistoryTraversal(); this.persistHistory();
+      } else {
+        this.taskHistoryPending = false;
+        this.navigate(apply,Boolean(nav.initial));
+      }
+    }
+    taskRouteUrl(task, list) {
+      const url = new URL(historyScope); url.searchParams.set('task',task); if (list) url.searchParams.set('list',list); return url.href;
+    }
+    releaseSessionPanels(href) {
+      // A history visit to the guest route keeps background panels. Losing the login destroys them.
+      if (!href) {
+        if (this.taskId) this.persistHistory();
+        for (const panel of this.taskPanels.values()) this.removeFilesPanel(panel);
+        this.taskPanels.clear();
+        if (this.guestPanel) this.removeFilesPanel(this.guestPanel);
+        this.guestPanel = undefined;
+      }
+      this.taskId = undefined; this.dataset.hasTask = 'false'; this.taskHistoryPending = false;
+      const guest = this.getGuestPanel(), returning = this.filesPanel !== guest;
+      this.showFilesPanel(guest);
+      if (href) this.restoreFilesPanel(undefined,href,root ? 'files' : 'tasks');
+      else if (returning && !guest.panelLayout) this.restoreFilesPanel(undefined,this.guestUrl,this.dataset.pane);
+      this.applyLayout();
+      this.querySelector('.workspace-title').textContent = project+' · Workspace'; this.querySelector('.workspace-title').title = root;
+    }
+    updateSessionStatus(connected,label) {
+      this.sessionConnection = label; this.dataset.liveConnection = String(connected);
+      this.statusChanged({target:this.filesPanel,detail:this.filesPanel.lastStatus || {label:'只读',repository:false}});
+    }
+    openChatFile(entry,kind,hash) {
+      if (!this.taskId || !this.filesPanel.fileApi) return;
+      this.navigate(() => {
+        this.selectPane('files');
+        if (this.layout.filesCollapsed) { this.layout.filesCollapsed = false; this.applyLayout(); }
+        this.filesPanel.openFile(entry,kind,undefined,hash);
+      });
+    }
+    paneScrollers() { return [...this.querySelectorAll('workspace-task-list,.chat-body,workspace-chat textarea'),this.filesPanel.tabBar]; }
     route() {
-      const files = this.querySelector('workspace-files'), tab = files.tabs.get(files.activeKey);
-      return {pane:this.dataset.pane,listMode:files.listMode,view:files.dataset.view,tab:tab?{id:tab.key,path:tab.path,kind:tab.kind,original:tab.original,mode:tab.mode,hash:tab.hash}:null};
+      const files = this.filesPanel, tab = files.tabs.get(files.activeKey);
+      return {task:files.taskId,pane:this.dataset.pane,listMode:files.listMode,view:files.dataset.view,tab:tab?{id:tab.key,path:tab.path,kind:tab.kind,original:tab.original,mode:tab.mode,hash:tab.hash}:null};
     }
     separator(panel, label) {
       const node = element('div',undefined,'workspace-separator'); node.dataset.panel = panel; node.tabIndex = 0;
       node.setAttribute('role','separator'); node.setAttribute('aria-orientation','vertical'); node.setAttribute('aria-label',label);
       const change = delta => {
-        const current = panel === 'explorer' ? this.querySelector('.file-explorer').getBoundingClientRect().width : this.querySelector(panel === 'sidebar'?'workspace-task-list':'workspace-chat').getBoundingClientRect().width;
+        const current = panel === 'explorer' ? this.filesPanel.querySelector('.file-explorer').getBoundingClientRect().width : this.querySelector(panel === 'sidebar'?'workspace-task-list':'workspace-chat').getBoundingClientRect().width;
         this.layout[panel] = current + (panel === 'explorer'?-delta:delta); this.applyLayout(); this.queuePersist();
       };
       node.onkeydown = event => { if (['ArrowLeft','ArrowRight'].includes(event.key)) { event.preventDefault(); change(event.key === 'ArrowRight'?16:-16); } };
@@ -1358,7 +1538,7 @@
       return node;
     }
     togglePanel(panel) {
-      const files = this.querySelector('workspace-files'), scrollers = this.querySelectorAll('workspace-task-list,.chat-body,workspace-chat textarea,.file-tabs');
+      const files = this.filesPanel, scrollers = this.paneScrollers();
       files.saveScroll();
       for (const node of scrollers) if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
       this.layout[panel+'Collapsed'] = !this.layout[panel+'Collapsed']; this.applyLayout(); files.restoreScroll();
@@ -1369,7 +1549,7 @@
       this.persistHistory();
     }
     applyLayout() {
-      const files = this.querySelector('workspace-files'); if (!files) return;
+      const files = this.filesPanel; if (!files) return;
       files.rememberTabsScroll();
       const clamp = (value,min,max) => Math.max(min,Math.min(value,max));
       const width = this.querySelector('.workspace-layout').clientWidth || window.innerWidth;
@@ -1380,7 +1560,7 @@
       const available = files.clientWidth || Math.max(400,width-sidebar-chat-2), explorer = clamp(this.layout.explorer ?? available*.32,120,Math.max(120,Math.min(600,available-161)));
       files.style.setProperty('--explorer-size',explorer+'px');
       for (const [panel,size,min,max] of [['sidebar',sidebar,140,400],['chat',chat,200,Math.max(200,width-sidebar-402)],['explorer',explorer,120,Math.max(120,available-161)]]) {
-        const splitter = this.querySelector('.workspace-separator[data-panel='+panel+']'); splitter.setAttribute('aria-valuenow',String(Math.round(size))); splitter.setAttribute('aria-valuemin',String(min)); splitter.setAttribute('aria-valuemax',String(Math.round(max)));
+        const splitter = (panel === 'explorer' ? files : this).querySelector('.workspace-separator[data-panel='+panel+']'); splitter.setAttribute('aria-valuenow',String(Math.round(size))); splitter.setAttribute('aria-valuemin',String(min)); splitter.setAttribute('aria-valuemax',String(Math.round(max)));
         if (this.layout[panel] !== undefined && (panel === 'explorer'?window.innerWidth>650:window.innerWidth>950) && !this.layout[panel+'Collapsed']) this.layout[panel] = size;
       }
       for (const panel of ['sidebar','files','explorer']) {
@@ -1391,13 +1571,13 @@
       files.resizeTabs();
     }
     rememberPosition() {
-      const files = this.querySelector('workspace-files'); files.saveScroll(); const tab = files.tabs.get(files.activeKey);
-      const position = {listScrollTop:files.listScrollTop,scrollTop:tab?.scrollTop || 0,scrollLeft:tab?.scrollLeft || 0};
+      const files = this.filesPanel; files.saveScroll(); const tab = files.tabs.get(files.activeKey);
+      const position = {listScrollTop:files.listScrollTop,scrollTop:tab?.scrollTop || 0,scrollLeft:tab?.scrollLeft || 0,chat:this.taskId ? this.sessions?.position() : undefined};
       this.positions.set(this.historyIndex,position); return position;
     }
-    historyState() { return {workspace:apiBase,index:this.historyIndex,maximum:this.historyMaximumKnown?this.historyMaximum:undefined,guarded:this.historyGuard,route:this.route(),position:this.rememberPosition(),url:this.stateUrl()}; }
+    historyState() { return {workspace:historyScope,index:this.historyIndex,maximum:this.historyMaximumKnown?this.historyMaximum:undefined,guarded:this.historyGuard,route:this.route(),position:this.rememberPosition(),url:this.stateUrl()}; }
     persistTrees() {
-      const files = this.querySelector('workspace-files');
+      const files = this.filesPanel;
       for (const [mode,view] of files.navigationViews) {
         if (!view.ready && !view.expanded.size) continue;
         const pages = new Map(view.pages);
@@ -1407,8 +1587,16 @@
       if (Object.keys(this.treeStates).length) try { window.localStorage?.setItem(this.treeStorageKey,JSON.stringify({v:1,trees:this.treeStates})); } catch {}
     }
     stateUrl() {
-      const files = this.querySelector('workspace-files'), route = this.route(), url = new URL(apiBase), extra = {v:1}; files.saveScroll();
-      if (route.pane !== 'files') url.searchParams.set('pane',route.pane);
+      const files = this.filesPanel, route = this.route(), href = window.location.href;
+      // A task URL without a signed file panel must wait for the authorized task response.
+      if (!route.task && appBase && this.taskFromUrl(href)) return href;
+      const url = new URL(this.taskId ? historyScope : this.guestUrl), extra = {v:1}; files.saveScroll();
+      if (route.task) {
+        url.searchParams.set('task',route.task);
+        const chat = this.taskId ? this.sessions?.position() : this.chatPositionFromUrl(href);
+        if (chat && !chat.bottom) url.searchParams.set('chat',JSON.stringify(chat));
+      }
+      if (!this.taskId && route.pane !== 'files') url.searchParams.set('pane',route.pane);
       if (route.listMode !== 'files') url.searchParams.set('list',route.listMode);
       if (route.tab) {
         url.searchParams.set('entry',route.tab.path);
@@ -1438,24 +1626,29 @@
       if (Object.keys(trees).length) extra.trees = trees;
       const scroll = {};
       for (const [name,selector] of [['tasks','workspace-task-list'],['chat','.chat-body'],['composer','workspace-chat textarea'],['tabs','.file-tabs']]) {
-        const node = this.querySelector(selector); if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
-        const position = this.paneScrollPositions.get(node); if (position && (position.top || position.left)) scroll[name] = [position.top,position.left];
+        const node = name === 'tabs' ? files.tabBar : this.querySelector(selector); if (!node) continue;
+        if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
+        const position = this.paneScrollPositions.get(node); if ((!this.taskId || name === 'tabs') && position && (position.top || position.left)) scroll[name] = [position.top,position.left];
       }
       if (Object.keys(scroll).length) extra.scroll = scroll;
-      if (Object.keys(this.layout).length) extra.layout = this.layout;
+      const {sidebar,sidebarCollapsed,...rightLayout} = this.layout;
+      if (appBase) put('agentbot-workspace-layout',{sidebar,sidebarCollapsed});
+      const layout = this.taskId ? rightLayout : this.layout;
+      if (Object.keys(layout).length) extra.layout = layout;
       if (Object.keys(extra).length > 1) url.hash = 'workspace='+encodeURIComponent(JSON.stringify(extra));
       return url.toString();
     }
     queuePersist = () => {
-      if (this.restoring || this.navigating) return;
+      if (this.restoring || this.navigating || this.taskHistoryPending) return;
       clearTimeout(this.persistTimer); this.persistTimer = setTimeout(() => { if (this.isConnected) this.persistHistory(); },200);
     };
     persistHistory = event => {
-      if (this.historyTraversal?.skipping) return;
-      if (event && window.history.state?.workspace !== apiBase) return;
+      if (this.historyTraversal?.skipping || this.taskHistoryPending) return;
+      if (event && window.history.state?.workspace !== historyScope) return;
       clearTimeout(this.persistTimer); const state = this.historyState(), url = state.url;
       this.persistTrees();
-      if (window.history.state?.workspace !== apiBase || window.history.state.url !== url || window.history.state.index !== this.historyIndex) window.history.replaceState(state,'',url);
+      if (this.taskId) put('agentbot-workspace-task:'+this.taskId,{root:this.filesPanel.projectRoot,href:url,chat:state.position.chat});
+      if (window.history.state?.workspace !== historyScope || window.history.state.url !== url || window.history.state.index !== this.historyIndex) window.history.replaceState(state,'',url);
       this.syncedUrl = url; this.historyRoutes.set(this.historyIndex,state.route); this.updateNavigation();
     };
     navigate(action, replace = false) {
@@ -1473,7 +1666,7 @@
       else this.persistHistory();
     }
     updateNavigation() {
-      const files = this.querySelector('workspace-files'), current = files.tabs.get(files.activeKey);
+      const files = this.filesPanel, current = files.tabs.get(files.activeKey), task = files.taskId;
       const available = direction => {
         if (!current) return false;
         if (direction < 0 && this.historyIndex === 0) return current.kind === 'web' && this.historyGuard;
@@ -1483,7 +1676,7 @@
         let known = 0;
         for (const [index,route] of this.historyRoutes) if (direction < 0 ? index >= 0 && index < this.historyIndex : index > this.historyIndex && index <= this.historyMaximum) {
           known++;
-          if (route.pane === 'files' && route.view === 'content' && route.tab && files.tabs.has(route.tab.id)) return true;
+          if (route.task === task && (task || route.pane === 'files') && route.view === 'content' && route.tab && files.tabs.has(route.tab.id)) return true;
         }
         return known < count;
       };
@@ -1491,7 +1684,7 @@
     }
     goBack() { this.traverseHistory(-1); }
     traverseHistory(direction) {
-      const files = this.querySelector('workspace-files'), current = files.tabs.get(files.activeKey);
+      const files = this.filesPanel, current = files.tabs.get(files.activeKey);
       this.updateNavigation(); if (!current || (direction < 0 ? files.navigationBack : files.navigationForward).disabled) return;
       files.revealActiveTab(); this.persistHistory();
       if (direction < 0 && this.historyIndex === 0 && (!this.historyGuard || current?.kind !== 'web')) return;
@@ -1504,15 +1697,15 @@
       // Native history has no completion event for a no-op or child-only traversal.
       this.historyTimer = setTimeout(() => {
         if (this.historyTraversal !== traversal) return;
-        if (skipping && window.history.state?.workspace === apiBase && window.history.state.index === index) this.stepHistory(-direction,local,true);
+        if (skipping && window.history.state?.workspace === historyScope && window.history.state.index === index) this.stepHistory(-direction,local,true);
         else this.finishHistoryTraversal();
       },250);
       window.history.go(direction);
     }
-    restoreUrl(merge, position, href, local = false) {
+    restoreUrl(merge, position, href, local = false, pane) {
       this.restoring = true;
       try {
-        const files = this.querySelector('workspace-files');
+        const files = this.filesPanel;
         const resolveId = (kind,path) => {
           const view = kind+':'+path;
           if (files.views.get(files.activeKey)?.has(view)) return files.activeKey;
@@ -1524,6 +1717,10 @@
           const notice = element('div','无法还原链接中的页面状态：'+error.message+' 已返回文件列表。','workspace-notice'); notice.setAttribute('role','status'); this.querySelector('.workspace-layout').before(notice);
           saved = {route:{pane:'files',listMode:'files',view:'list',tab:null},tabs:[],trees:{},scroll:{}};
         }
+        if (pane) saved.route.pane = pane;
+        if (local && files.taskId) saved.route.pane = 'files';
+        saved.route.task = files.taskId;
+        if (!files.fileApi) saved = {...saved,route:{...saved.route,listMode:'files',view:'list',tab:null},tabs:[],recentTabs:[],trees:{}};
         const activeKey = saved.route.tab?.id;
         if (merge) this.historyRoutes.set(window.history.state.index,{...saved.route});
         if (merge && (saved.route.tab && !files.tabs.has(activeKey) || local && (!saved.route.tab || saved.route.pane !== 'files' || saved.route.view !== 'content'))) return false;
@@ -1535,7 +1732,7 @@
           }
           if (local) saved.route.listMode = files.listMode;
         } else {
-          this.layout = saved.layout || {}; this.applyLayout();
+          this.layout = {...(appBase ? this.globalLayout() : {}),...saved.layout}; this.applyLayout();
           files.tabs = new Map(saved.tabs.map(tab => [tab.id,Object.assign(files.tabView(tab.id,tab.path,tab.kind,tab.original),tab)])); files.recentTabs = saved.recentTabs || [];
           const trees = {};
           for (const mode of ['files','changes']) {
@@ -1544,15 +1741,15 @@
           }
           files.restoreTrees(trees); const view = files.navigationView(files.listMode); files.listScrollTop = (view.query?view.filterScrollTop:view.scrollTop) || 0;
         }
-        if (merge) for (const node of this.querySelectorAll('workspace-task-list,.chat-body,workspace-chat textarea,.file-tabs')) if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
+        if (merge) for (const node of this.paneScrollers()) if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
         this.selectPane(saved.route.pane);
         const tree = files.navigationView(saved.route.listMode);
         const active = files.tabs.get(activeKey), target = {...(position || {listScrollTop:(tree?.query?tree.filterScrollTop:tree?.scrollTop) || 0,scrollTop:active?.scrollTop || 0,scrollLeft:active?.scrollLeft || 0})};
         if (merge) { const view = files.navigationView(saved.route.listMode); target.listScrollTop = (view.query?view.filterScrollTop:view.scrollTop) || 0; }
         files.restoreView(saved.route,target);
         if (!merge) for (const [name,selector] of [['tasks','workspace-task-list'],['chat','.chat-body'],['composer','workspace-chat textarea'],['tabs','.file-tabs']]) {
-          const node = this.querySelector(selector), values = saved.scroll[name];
-          if (values) { this.paneScrollPositions.set(node,{top:values[0],left:values[1]}); if (node === files.tabBar) files.scrollTabs(values[1]); if (node.clientHeight > 0) { node.scrollTop = values[0]; if (node !== files.tabBar) node.scrollLeft = values[1]; } }
+          const node = name === 'tabs' ? files.tabBar : this.querySelector(selector), values = saved.scroll[name];
+          if (node && values) { this.paneScrollPositions.set(node,{top:values[0],left:values[1]}); if (node === files.tabBar) files.scrollTabs(values[1]); if (node.clientHeight > 0) { node.scrollTop = values[0]; if (node !== files.tabBar) node.scrollLeft = values[1]; } }
         }
         if (merge) files.revealActiveTab();
         return true;
@@ -1560,19 +1757,35 @@
       finally { this.restoring = false; }
     }
     historyChanged = event => {
-      if (event.state?.workspace !== apiBase) { this.finishHistoryTraversal(); return; }
+      if (event.state?.workspace !== historyScope) { this.finishHistoryTraversal(); return; }
       const traversal = this.historyTraversal, direction = traversal?.direction || Math.sign(event.state.index-this.historyIndex) || -1, local = Boolean(traversal?.local);
       if (event.state.boundary) { this.stepHistory(local?-direction:direction,local,true); return; }
-      if (event.state.index === this.historyIndex && window.location.href === this.syncedUrl) { this.finishHistoryTraversal(); this.querySelector('workspace-files').revealActiveTab(); this.persistHistory(); return; }
+      if (event.state.index === this.historyIndex && window.location.href === this.syncedUrl) { this.finishHistoryTraversal(); this.filesPanel.revealActiveTab(); this.persistHistory(); return; }
       const sameIndex = event.state.index === this.historyIndex; this.rememberPosition();
-      if (this.restoreUrl(true,sameIndex?undefined:this.positions.get(event.state.index) || event.state.position,undefined,local)) {
+      clearTimeout(this.persistTimer); this.taskHistoryPending = false;
+      const targetTask = appBase ? this.taskFromUrl(window.location.href) : undefined;
+      if (appBase && this.sessions?.selecting && this.sessions.target !== targetTask && !local) this.sessions.cancelSelection();
+      const position = sameIndex ? undefined : this.positions.get(event.state.index) || event.state.position;
+      const panelTask = this.filesPanel.taskId, pane = panelTask ? event.state.route?.pane : undefined;
+      if (appBase && !local && targetTask !== panelTask && this.sessions?.csrf) {
+        const href = window.location.href, index = event.state.index;
+        if (targetTask) { this.taskHistoryPending = true; void this.sessions.choose(targetTask,{history:true,href,index,position,pane:event.state.route?.pane}); }
+        else { this.sessions.clearTask(); this.releaseSessionPanels(href); this.historyIndex = index; this.finishHistoryTraversal(); this.persistHistory(); }
+        return;
+      }
+      if ((!local || targetTask === panelTask) && this.restoreUrl(true,position,undefined,local,pane)) {
+        if (!local && this.taskId && targetTask === this.taskId) this.sessions?.restoreHistoryPosition(position?.chat || this.chatPositionFromUrl(window.location.href) || {bottom:true});
         this.historyIndex = event.state.index; this.finishHistoryTraversal(); this.persistHistory();
       } else if (local && (direction < 0 && event.state.index <= 0 || direction > 0 && this.historyMaximumKnown && event.state.index >= this.historyMaximum)) this.stepHistory(-direction,local,true);
       else this.stepHistory(direction,local,true);
     };
-    urlChanged = () => { if (window.location.href !== this.syncedUrl && window.history.state?.workspace === apiBase) this.historyChanged({state:window.history.state}); };
+    urlChanged = () => { if (window.location.href !== this.syncedUrl && window.history.state?.workspace === historyScope) this.historyChanged({state:window.history.state}); };
     statusChanged = event => {
-      const status = this.querySelector('.workspace-status'); status.replaceChildren(icon(event.detail.repository?'branch':'lock'),element('span',event.detail.label)); status.title = event.detail.label;
+      event.target.lastStatus = event.detail;
+      if (event.target !== this.filesPanel) return;
+      const status = this.querySelector('.workspace-status'), label = this.sessionConnection || event.detail.label;
+      status.replaceChildren(icon(event.detail.repository?'branch':'lock'),element('span',label));
+      status.title = this.sessionConnection && event.detail.repository ? label+' · '+event.detail.label : label;
     };
   }
   customElements.define('workspace-task-list',WorkspaceTaskList);

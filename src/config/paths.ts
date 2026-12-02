@@ -24,6 +24,10 @@ export function defaultSqlitePath(env: NodeJS.ProcessEnv = process.env): string 
   return path.join(agentBotHome(env), "data", "agent-bot.sqlite");
 }
 
+export function inboundImageDirectory(sqlitePath: string): string {
+  return path.join(path.dirname(sqlitePath), "inbound-images");
+}
+
 export function resolveUserPath(input: string, baseDirectory = process.cwd()): string {
   const expanded = expandHome(input);
   return path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(baseDirectory, expanded);

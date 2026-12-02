@@ -1290,6 +1290,81 @@ export class StateStore {
     })();
   }
 
+  workspaceRequest(id: string) {
+    return this.db.prepare(`SELECT local_session_id AS localSessionId, fingerprint, status, posted, message
+      FROM workspace_requests WHERE id = ?`).get(id) as
+      { localSessionId: string; fingerprint: string; status: string; posted: number; message: string | null } | undefined;
+  }
+
+  beginWorkspaceRequest(id: string, localSessionId: string, fingerprint: string): void {
+    this.db.prepare("INSERT INTO workspace_requests (id, local_session_id, fingerprint, status, created_at) VALUES (?, ?, ?, 'pending', ?)")
+      .run(id, localSessionId, fingerprint, Date.now());
+  }
+
+  updateWorkspaceRequest(id: string, status: "pending" | "accepted" | "failed" | "unknown" | "stale", posted = false, message?: string): void {
+    this.db.prepare("UPDATE workspace_requests SET status = ?, posted = max(posted, ?), message = ? WHERE id = ?")
+      .run(status, Number(posted), message ?? null, id);
+  }
+
+  workspaceTurnHead(task: SessionRecord): string | undefined {
+    if (task.lastTurnId && task.status !== "running" && task.status !== "starting"
+      && this.db.prepare("SELECT 1 FROM turn_snapshots WHERE turn_id = ?").get(task.lastTurnId)) return task.lastTurnId;
+    const row = this.db.prepare(`SELECT turn_id AS id FROM turn_snapshots
+      WHERE local_session_id = ? ORDER BY coalesce(json_extract(snapshot_json, '$.startedAt'), 0) DESC, updated_at DESC, rowid DESC LIMIT 1`)
+      .get(task.localSessionId) as { id: string } | undefined;
+    return row?.id ?? this.findForkSourceTurnId(task.localSessionId);
+  }
+
+  workspaceTurnPage(localSessionId: string, head: string | undefined, before?: string, limit = 20): {
+    ids: string[]; more: boolean; beforeMissing: boolean;
+  } {
+    const read = this.db.prepare(`SELECT s.local_session_id AS owner, p.turn_id AS linked, p.parent_turn_id AS parent
+      FROM turn_snapshots s LEFT JOIN turn_parent_links p ON p.turn_id = s.turn_id WHERE s.turn_id = ?`);
+    type Node = { owner: string; linked: string | null; parent: string | null };
+    let id = head;
+    let fallback = true;
+    const ids: string[] = [], seen = new Set<string>();
+    let found = !before;
+    while (id && !seen.has(id) && seen.size < 20_000 && ids.length <= limit) {
+      seen.add(id);
+      let node = read.get(id) as Node | undefined;
+      if (!node || seen.size === 1 && node.owner !== localSessionId && !this.hasTaskHistoryTurn(localSessionId, id)) break;
+      if (fallback && !node.linked) {
+        this.backfillTurnParents(node.owner);
+        node = read.get(id) as Node;
+        fallback = false;
+      }
+      if (found) ids.push(id);
+      if (id === before) found = true;
+      id = node.parent ?? (seen.size === 1 && node.owner === localSessionId
+        ? this.findForkSourceTurnId(localSessionId) : undefined);
+    }
+    return { ids: ids.slice(0, limit), more: ids.length > limit, beforeMissing: !found };
+  }
+
+  workspaceTurnText(turnId: string) {
+    return this.db.prepare(`SELECT updated_at AS revision,
+      substr(json_extract(snapshot_json, '$.prompt'), 1, 24001) AS prompt,
+      snapshot_json -> '$.promptImagePaths' AS promptImages,
+      substr(json_extract(snapshot_json, '$.finalResponse'), 1, 48001) AS answer,
+      substr(json_extract(snapshot_json, '$.assistantText'), 1, 48001) AS live,
+      substr(json_extract(snapshot_json, '$.error'), 1, 3000) AS error,
+      substr(json_extract(snapshot_json, '$.statusMessage'), 1, 3000) AS notice,
+      json_extract(snapshot_json, '$.status') AS status,
+      json_extract(snapshot_json, '$.startedAt') AS startedAt,
+      json_extract(snapshot_json, '$.historyDetail') AS detail,
+      (SELECT json_group_array(json_object('kind', kind, 'id', id, 'text', body, 'images', json(images))) FROM (
+        SELECT json_extract(value, '$.kind') AS kind, json_extract(value, '$.id') AS id,
+          substr(json_extract(value, '$.text'), 1, 4000) AS body,
+          value -> '$.localImagePaths' AS images
+        FROM json_each(snapshot_json, '$.activities')
+        WHERE json_extract(value, '$.kind') IN ('user', 'assistant') LIMIT 30)) AS dialogue
+      FROM turn_snapshots WHERE turn_id = ?`).get(turnId) as {
+      revision: string; prompt: string | null; promptImages: string | null; answer: string | null; live: string | null;
+      error: string | null; notice: string | null; status: string; startedAt: number; detail: string | null; dialogue: string;
+    } | undefined;
+  }
+
   getTurnSnapshot(turnId: string): unknown {
     const row = this.db
       .prepare("SELECT snapshot_json FROM turn_snapshots WHERE turn_id = ?")

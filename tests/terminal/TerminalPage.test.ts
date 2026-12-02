@@ -22,6 +22,28 @@ test("embedded terminal visibility accepts only the same-origin parent and repor
   expect(JSON.parse(ws.send.mock.lastCall![0] as string)).toEqual({ type: "visibility", foreground: false }); expect(ws.close).not.toHaveBeenCalled(); f.event("pagehide");
 });
 
+test("a Workspace terminal connects on an explicit same-origin launch without a password prompt", async () => {
+  const origin = "https://preview.example";
+  const f = page(false, origin, undefined, false, false, undefined, false, true, true);
+  expect(f.document.getElementById("password")).toBeNull();
+  const launch = (visible: boolean, start: boolean, from = origin) => f.message({ source: f.parent, origin: from,
+    data: { type: "agentbot-workspace-visibility", visible, start } });
+  launch(true, false); launch(true, true, "https://other.example");
+  expect(f.fetch).not.toHaveBeenCalled();
+  launch(true, true); launch(true, true);
+  await vi.waitFor(() => expect(f.sockets).toHaveLength(1));
+  const starts = f.fetch.mock.calls.filter(([url]) => url.endsWith("/request"));
+  expect(starts).toHaveLength(1);
+  expect(starts[0]![1]?.credentials).toBe("same-origin");
+  expect(JSON.parse(starts[0]![1]?.body as string)).not.toHaveProperty("password");
+  f.sockets[0]!.receive({ type: "ready", cwd: "/project" });
+  expect(f.document.body.classList.contains("connected")).toBe(true);
+  f.sockets[0]!.receive({ type: "exit", clear: true, message: "工作台会话已失效，终端已关闭。" });
+  expect(f.document.body.classList.contains("connected")).toBe(false);
+  expect(f.stored.has(f.key)).toBe(false);
+  f.event("pagehide");
+});
+
 test("empty passwords do not request a terminal and Enter submits the entered password", async () => {
   const f = page();
   const input = f.document.querySelector<HTMLInputElement>("#password")!;
@@ -73,10 +95,10 @@ test.each([
 });
 
 function page(saved = false, origin = "https://preview.example", pathname = "/proxy/terminal/A7k2M9qR", recovery = false, autoResume = false,
-  requestFailure?: { status: number; error: string }, defaultPassword = false, embedded = false) {
+  requestFailure?: { status: number; error: string }, defaultPassword = false, embedded = false, workspace = false) {
   const base = "/proxy/terminal";
-  const { document } = parseHTML(terminalPage(base, recovery, autoResume, defaultPassword));
-  if (!defaultPassword) document.querySelector<HTMLInputElement>("#password")!.value = "test-password";
+  const { document } = parseHTML(terminalPage(base, recovery, autoResume, defaultPassword, workspace));
+  if (!defaultPassword && !workspace) document.querySelector<HTMLInputElement>("#password")!.value = "test-password";
   const windowEvents = new Map<string, (event?: unknown) => void>();
   const documentEvents = new Map<string, () => void>();
   document.addEventListener = ((name: string, listener: () => void) => { documentEvents.set(name, listener); }) as typeof document.addEventListener;
@@ -560,7 +582,7 @@ test("close-button help replaces the footer and cancelling closure preserves the
 test("the default password is prefilled and connects exactly once after a five-second countdown", async () => {
   vi.useFakeTimers(); const f = page(false, undefined, undefined, false, false, undefined, true);
   expect(f.document.querySelector<HTMLInputElement>("#password")!.value).toBe("123456");
-  expect(f.document.getElementById("password-hint")!.textContent).toContain("/setting → 高级 → 终端密码");
+  expect(f.document.getElementById("password-hint")!.textContent).toContain("/setting → 高级 → 工作台 / 终端密码");
   expect(f.document.getElementById("status")!.textContent).toContain("5 秒后自动连接");
   await vi.advanceTimersByTimeAsync(1000);
   expect(f.document.getElementById("status")!.textContent).toContain("4 秒后自动连接");

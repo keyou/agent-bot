@@ -31,8 +31,9 @@ updates:
 
 terminal:
   enabled: true
-  # Shares fileViewer networking. Set a strong password before exposing to other devices.
-  # password: "123456" # Default when omitted; configurable in /settings > Advanced.
+  # Shared Workspace / Terminal password, configurable in /settings > Advanced.
+  # With the public default, Workspace (including its embedded terminal) is open to anyone who can reach it.
+  # password: "123456" # Default when omitted.
 
 fileViewer:
   enabled: true

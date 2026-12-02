@@ -14,6 +14,7 @@ import MarkdownIt from "markdown-it";
 import { CSV_PREVIEW_CSS, renderCsvPreview, csvSourcePreview } from "./CsvPreview.js";
 import { GIT_DIFF_PREVIEW_CSS, readGitFileDiff, renderGitFileDiff } from "./GitDiffPreview.js";
 import { renderWorkspacePage, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
+import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
 import { readWebPageTitle } from "./WebPageTitle.js";
 import { WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceGitStatus, readWorkspaceChanges, readWorkspaceFileVersions, createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
@@ -292,7 +293,7 @@ export interface LocalFileViewerServerOptions {
   getTurnSnapshot?: (turnId: string) => unknown;
   loadTurnSnapshot?: (turnId: string) => Promise<unknown>;
   turnPreviewPollIntervalMs?: number;
-  createWorkspaceTerminalUrl?: (root: string, instance: string) => string;
+  createWorkspaceTerminalUrl?: (root: string, instance: string, request: IncomingMessage) => string;
 }
 
 export interface LocalFileViewerAddress {
@@ -315,6 +316,13 @@ export class LocalFileViewerServer {
   private address?: LocalFileViewerAddress;
   private basePath = "";
   private readonly services = new Map<string, LocalFileViewerService>();
+  private workspaceAppBase?: string;
+
+  enableWorkspaceApp(base: string): void { this.workspaceAppBase = base; }
+
+  serveWorkspaceAppPage(response: ServerResponse, url: URL, headOnly: boolean): void {
+    this.sendHtml(response, 200, renderWorkspacePage("", url.toString(), this.basePath + "/assets/workspace.js", this.workspaceAppBase), headOnly, true);
+  }
 
   constructor(private readonly options: LocalFileViewerServerOptions) {}
 
@@ -442,16 +450,25 @@ export class LocalFileViewerServer {
     return url.toString();
   }
 
-  createWorkspaceUrl(directory: string): string | undefined {
+  createWorkspaceUrl(directory: string, origin?: string): string | undefined {
     if (!this.address || !this.secret) return undefined;
     try {
       const root = fs.realpathSync(directory);
       if (!fs.statSync(root).isDirectory()) return undefined;
-      const url = new URL(this.address.publicBaseUrl);
+      const url = new URL(origin ?? this.address.publicBaseUrl);
       url.pathname = this.basePath + "/workspace/" + this.createShortToken("workspace:" + root);
       url.searchParams.set("path", root);
       return url.toString();
     } catch { return undefined; }
+  }
+
+  serveWorkspaceChatImage(request: IncomingMessage, response: ServerResponse, root: string, entry: string): void {
+    const file = resolveWorkspacePath(root, entry);
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || !contentTypeFor(path.extname(file).toLowerCase()).startsWith("image/")) {
+      throw new WorkspaceError("图片格式不可预览。", 404);
+    }
+    this.serveRawFile(request, response, file, stat, false);
   }
 
   createTurnPreviewUrl(turnId: string): string | undefined {
@@ -585,6 +602,7 @@ export class LocalFileViewerServer {
       const projectWorkspaceUrl = snapshot.projectCwd ? this.createWorkspaceUrl(snapshot.projectCwd) : undefined;
       const workspaceUrl = projectWorkspaceUrl ? new URL(projectWorkspaceUrl) : undefined;
       workspaceUrl?.searchParams.set("list", "changes");
+      if (this.workspaceAppBase && snapshot.sessionId) workspaceUrl?.searchParams.set("task", snapshot.sessionId);
       const html = renderTurnPreviewPage({
         state: snapshot,
         workspaceUrl: workspaceUrl?.toString(),
@@ -1024,15 +1042,18 @@ export class LocalFileViewerServer {
   private async handleWorkspace(request: IncomingMessage, response: ServerResponse, url: URL, root: string): Promise<void> {
     resolveWorkspacePath(root);
     const headOnly = request.method === "HEAD";
+    const published = new URL(this.address!.publicBaseUrl);
+    const origin = request.headers.host === published.host ? published.origin : directWorkspaceOrigin(request);
+    const workspaceUrl = this.createWorkspaceUrl(root, origin)!;
     if (!url.searchParams.has("api")) {
-      this.sendHtml(response, 200, renderWorkspacePage(root, this.createWorkspaceUrl(root)!, this.basePath + "/assets/workspace.js"), headOnly, true);
+      this.sendHtml(response, 200, renderWorkspacePage(root, workspaceUrl, this.basePath + "/assets/workspace.js", this.workspaceAppBase), headOnly, true);
       return;
     }
     const parsed = WORKSPACE_QUERY.safeParse(Object.fromEntries(url.searchParams));
     if (!parsed.success) throw new WorkspaceError("工作台参数无效：" + parsed.error.issues.map((issue) => issue.message).join("；"));
     const { api, entry, page, mode, original, prefetch, query, instance } = parsed.data;
     if (!api) {
-      this.sendHtml(response, 200, renderWorkspacePage(root, this.createWorkspaceUrl(root)!, this.basePath + "/assets/workspace.js"), headOnly, true);
+      this.sendHtml(response, 200, renderWorkspacePage(root, workspaceUrl, this.basePath + "/assets/workspace.js", this.workspaceAppBase), headOnly, true);
       return;
     }
     if (api === "tree") {
@@ -1054,7 +1075,7 @@ export class LocalFileViewerServer {
     if (api === "terminal") {
       if (!instance) throw new WorkspaceError("终端标签标识无效。");
       if (!this.options.createWorkspaceTerminalUrl) throw new WorkspaceError("网页终端服务未启用。", 503);
-      if (!headOnly) this.sendWorkspaceJson(response, 200, { url: this.options.createWorkspaceTerminalUrl(root, instance) }, false);
+      if (!headOnly) this.sendWorkspaceJson(response, 200, { url: this.options.createWorkspaceTerminalUrl(root, instance, request) }, false);
       else this.sendWorkspaceJson(response, 200, {}, true);
       return;
     }
@@ -1079,7 +1100,7 @@ export class LocalFileViewerServer {
       this.serveRawFile(request, response, file, stat, url.searchParams.get("download") === "1");
       return;
     }
-    const raw = new URL(this.createWorkspaceUrl(root)!);
+    const raw = new URL(workspaceUrl);
     raw.searchParams.set("api", "raw"); raw.searchParams.set("entry", entry);
     const classification = classifyFileContent(file, stat.size);
     const type = binaryContentTypeFor(path.extname(file).toLowerCase());
@@ -1088,7 +1109,7 @@ export class LocalFileViewerServer {
       const preview = readTextPreview(file, stat.size, classification.encoding);
       const lines = preview.text.split(/\r\n?|\n/u);
       html = (preview.truncated || lines.length > 10_000 ? '<div class="workspace-notice">文件较大，仅显示前 2 MiB 或 10000 行；可下载完整文件。</div>' : "")
-        + (isMarkdownFile(file) ? this.renderWorkspaceMarkdown(root, file, lines.slice(0, 10_000).join("\n")) : renderText(lines.slice(0, 10_000).join("\n"), file));
+        + (isMarkdownFile(file) ? this.renderWorkspaceMarkdown(root, file, lines.slice(0, 10_000).join("\n"), workspaceUrl) : renderText(lines.slice(0, 10_000).join("\n"), file));
     } else if (type.startsWith("image/")) {
       html = '<div class="workspace-media"><img src="' + escapeAttribute(raw.toString()) + '" alt="' + escapeAttribute(path.basename(file)) + '"></div>';
     } else if (type === "application/pdf") {
@@ -1105,7 +1126,7 @@ export class LocalFileViewerServer {
     this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), change, gitError }, headOnly);
   }
 
-  private renderWorkspaceMarkdown(root: string, file: string, value: string): string {
+  private renderWorkspaceMarkdown(root: string, file: string, value: string, workspaceUrl: string): string {
     const environment = {}, tokens = MARKDOWN_RENDERER.parse(value, environment), targets = new Map<string, string>();
     rewriteMarkdownFileLinks(tokens, file, (target) => {
       const entry = path.relative(root, target).split(path.sep).join("/");
@@ -1113,7 +1134,7 @@ export class LocalFileViewerServer {
         const resolved = resolveWorkspacePath(root, entry);
         if (!fs.statSync(resolved).isFile()) return undefined;
       } catch { return undefined; }
-      const url = new URL(this.createWorkspaceUrl(root)!); url.searchParams.set("api", "raw"); url.searchParams.set("entry", entry);
+      const url = new URL(workspaceUrl); url.searchParams.set("api", "raw"); url.searchParams.set("entry", entry);
       targets.set(url.toString(), entry); return url;
     });
     const rewriteLinks = (items: typeof tokens): void => {

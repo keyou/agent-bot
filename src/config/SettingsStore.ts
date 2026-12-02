@@ -240,7 +240,7 @@ function fieldsFor(
       return [
         bool("console", "本地控制台", ["console", "enabled"]),
         bool("terminal", "网页终端", ["terminal", "enabled"]),
-        field("terminalPassword", "终端密码", ["terminal", "password"], "secret", DEFAULT_TERMINAL_PASSWORD, terminalPasswordSchema),
+        field("terminalPassword", "工作台 / 终端密码", ["terminal", "password"], "secret", DEFAULT_TERMINAL_PASSWORD, terminalPasswordSchema),
         bool("preview", "文件与 Turn 预览", ["fileViewer", "enabled"]),
         field(
           "host",

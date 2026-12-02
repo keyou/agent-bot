@@ -101,6 +101,10 @@ test("serves a scoped workspace and offers it from Turn Preview without replacin
   const expected = new URL(url); expected.searchParams.set("list", "changes"); expect(target.toString()).toBe(expected.toString());
   const workspace = parseHTML(await (await fetch(target)).text()).document;
   expect(workspace.querySelector("agentbot-workspace")).not.toBeNull(); expect(workspace.body.dataset.workspaceUrl).toBe(url.toString());
+  server.enableWorkspaceApp("/workspace-app");
+  const appPreview = parseHTML(await (await fetch(server.createTurnPreviewUrl("turn")!)).text()).document;
+  expected.searchParams.set("task", "session");
+  expect(appPreview.querySelector(".workspace-link")!.getAttribute("href")).toBe(expected.toString());
   const head = await fetch(url, { method: "HEAD" }); expect(head.status).toBe(200); expect(await head.text()).toBe("");
   expect((await fetch(api(url, "file", "file.txt"), { method: "POST" })).status).toBe(405);
 });
@@ -142,7 +146,7 @@ test("workspace metadata APIs opt into prefetch and bounded filtering while term
   const target = new URL(server.createWorkspaceUrl(root)!);
   expect((await fetch(api(target, "terminal", undefined, { instance: "invalid" }))).status).toBe(400); expect(createUrl).not.toHaveBeenCalled();
   const head = await fetch(api(target, "terminal", undefined, { instance: "0123456789abcdef" }), { method: "HEAD" }); expect(head.status).toBe(200); expect(createUrl).not.toHaveBeenCalled();
-  expect((await fetch(api(target, "terminal", undefined, { instance: "0123456789abcdef" }))).status).toBe(200); expect(createUrl).toHaveBeenCalledWith(root, "0123456789abcdef");
+  expect((await fetch(api(target, "terminal", undefined, { instance: "0123456789abcdef" }))).status).toBe(200); expect(createUrl).toHaveBeenCalledWith(root, "0123456789abcdef", expect.objectContaining({ method: "GET" }));
   const tampered = api(target, "terminal", undefined, { instance: "0123456789abcdef", path: directory() }); expect((await fetch(tampered)).status).toBe(403); expect(createUrl).toHaveBeenCalledOnce();
   const page = await fetch(target); expect(page.headers.get("content-security-policy")).toContain("frame-src 'self' http: https:");
 });
@@ -221,8 +225,8 @@ test("serves only the requested changed directory while the project counter incl
 function submitAddress(document: Document) { const input = document.querySelector('.workspace-address input') as HTMLInputElement; input.dispatchEvent(Object.assign(new document.defaultView!.Event('keydown'), { key: 'Enter' })); }
 type WorkspaceHistoryState = { workspace: string; index: number; url?: string; route: { pane: string; listMode: string; view: string; tab: { path: string; kind: string; mode: string; original?: string } | null }; position: { listScrollTop: number; scrollTop: number; scrollLeft: number } };
 type WorkspaceResponse = { ok: boolean; json(): Promise<unknown> };
-function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>()) {
-  const { document, window } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js"));
+function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>(), appBase?: string) {
+  const { document, window } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js", appBase));
   window.requestAnimationFrame = (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()),0) as unknown as number;
   window.cancelAnimationFrame = (id: number) => clearTimeout(id);
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -276,8 +280,9 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
     }
     return { ok: true, json: async () => ({ html: '<pre class="code">' + name + ':' + url.searchParams.get("mode") + '</pre>', canViewFile: true }) };
   }));
+  class TestEventSource { addEventListener() {} close() {} }
   runInNewContext(WORKSPACE_SCRIPT, { document, window, HTMLElement: window.HTMLElement, customElements: window.customElements,
-    CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: fetcher, AbortController, IntersectionObserver: TestIntersectionObserver, ResizeObserver: TestResizeObserver, setTimeout, clearTimeout });
+    CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: fetcher, AbortController, EventSource: TestEventSource, IntersectionObserver: TestIntersectionObserver, ResizeObserver: TestResizeObserver, setTimeout, clearTimeout });
   const files = document.querySelector("workspace-files") as HTMLElement & { controllers: Set<AbortController> };
   const app = document.querySelector("agentbot-workspace") as HTMLElement;
   Object.defineProperty(window.HTMLElement.prototype, "clientHeight", { configurable: true, get(this: HTMLElement) {
@@ -289,6 +294,130 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   Object.defineProperty(navigation, "clientHeight", { get: () => app.dataset.pane === "files" && files.dataset.view === "list" ? 600 : 0 });
   return { document, files, fetcher, history, observers, resizeObservers, storage };
 }
+
+test.each(["files", "tasks", "chat"])("Preview mounts the task file panel before the task response and preserves the %s pane", async (pane) => {
+  const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  let finish!: (value: WorkspaceResponse) => void;
+  const storage = new Map([
+    ["agentbot-workspace-task-tree:preview-task:/project", JSON.stringify({ v: 1, trees: { changes: { expanded: ["src"] } } })],
+    ["agentbot-workspace-tree:/project", JSON.stringify({ v: 1, trees: { changes: { expanded: [] } } })],
+  ]);
+  const f = client(null, "", workspace + "&list=changes&task=preview-task", async (url) => {
+    if (url.pathname === appBase + "/session") return { ok: true, json: async () => ({ csrf: "test-grant" }) };
+    if (url.pathname === appBase + "/tasks") return { ok: true, json: async () => ({ groups: [] }) };
+    if (url.pathname === appBase + "/task") return new Promise((resolve) => { finish = resolve; });
+    if (url.searchParams.get("api") === "changes") return { ok: true, json: async () => ({
+      entries: [{ name: "src", path: "src", directory: true, changes: 1 }, { name: "changed.ts", path: "changed.ts", directory: false, index: " ", worktree: "M" }],
+      preloaded: [{ name: "src", path: "src", directory: true, changes: 1 }, { name: "changed.ts", path: "changed.ts", directory: false, index: " ", worktree: "M" },
+        { name: "nested.ts", path: "src/nested.ts", directory: false, index: " ", worktree: "M" }],
+      total: 2, totalChanges: 123, page: 0, totalPages: 1, repository: true,
+    }) };
+    return { ok: true, json: async () => ({ entries: [], total: 0, page: 0, totalPages: 1 }) };
+  }, "/project", storage, appBase);
+  const app = f.document.querySelector("agentbot-workspace") as HTMLElement;
+  try {
+    await vi.waitFor(() => {
+      expect(finish).toBeTypeOf("function");
+      expect(f.files.querySelector(".count-badge")?.textContent).toBe("123");
+    });
+    const rootReads = () => f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "changes");
+    expect(rootReads()).toHaveLength(1);
+    expect(app.dataset.pane).toBe("files");
+    expect(app.dataset.hasTask).not.toBe("true");
+    expect(f.files.dataset.taskPanel).toBe("true");
+    expect(app.querySelectorAll("workspace-files")).toHaveLength(1);
+    const row = f.files.querySelector('[data-file-path="changed.ts"]');
+    expect(f.files.querySelector('details[data-directory="src"]')?.hasAttribute("open")).toBe(true);
+    expect(f.files.querySelector('[data-file-path="src/nested.ts"]')).not.toBeNull();
+    expect(f.document.querySelector('[data-list="changes"]')!.getAttribute("aria-pressed")).toBe("true");
+    if (pane !== "files") (f.document.querySelector(`.workspace-nav [data-pane="${pane}"]`) as HTMLElement).click();
+    const historyLength = f.history.length;
+    finish({ ok: true, json: async () => ({ task: { id: "preview-task", title: "Preview task", project: { name: "project", root: "/project" }, workspace }, turns: [] }) });
+    await vi.waitFor(() => expect(app.dataset.taskPending).toBe("false"));
+    expect(app.dataset.hasTask).toBe("true");
+    expect(app.dataset.pane).toBe(pane);
+    const activePanel = app.querySelector("workspace-files[data-task-panel]:not([hidden])")!;
+    expect(activePanel).toBe(f.files);
+    expect(activePanel.querySelector('[data-file-path="changed.ts"]')).toBe(row);
+    expect(app.querySelectorAll("workspace-files")).toHaveLength(1);
+    expect(activePanel.getAttribute("data-view")).toBe("list");
+    expect(activePanel.querySelector('[data-list="changes"]')!.getAttribute("aria-pressed")).toBe("true");
+    expect(activePanel.querySelector(".count-badge")?.textContent).toBe("123");
+    expect(row?.getAttribute("title")).toBe("changed.ts");
+    expect(rootReads()).toHaveLength(1);
+    expect(f.history.length).toBe(historyLength);
+    const url = new URL(f.document.defaultView!.location.href);
+    expect(url.searchParams.get("task")).toBe("preview-task");
+    expect(url.searchParams.get("list")).toBe("changes");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("Preview preserves a Diff opened while the conversation is loading", async () => {
+  const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  let finish!: (value: WorkspaceResponse) => void;
+  const f = client(null, "", workspace + "&list=changes&task=preview-task", async (url) => {
+    if (url.pathname === appBase + "/session") return { ok: true, json: async () => ({ csrf: "test-grant" }) };
+    if (url.pathname === appBase + "/tasks") return { ok: true, json: async () => ({ groups: [] }) };
+    if (url.pathname === appBase + "/task") return new Promise((resolve) => { finish = resolve; });
+    if (url.searchParams.get("api") === "diff") return { ok: true, json: async () => ({ html: '<pre class="code">Diff content</pre>', canViewFile: true }) };
+    return { ok: true, json: async () => ({ entries: [{ name: "changed.ts", path: "changed.ts", directory: false, index: " ", worktree: "M" }],
+      total: 1, totalChanges: 1, page: 0, totalPages: 1, repository: true }) };
+  }, "/project", undefined, appBase);
+  const app = f.document.querySelector("agentbot-workspace") as HTMLElement;
+  try {
+    await vi.waitFor(() => expect(f.files.querySelector(".change-file")).not.toBeNull());
+    (f.files.querySelector(".change-file") as HTMLElement).click();
+    const content = f.files.querySelector(".content-body") as HTMLElement;
+    await vi.waitFor(() => expect(content.textContent).toBe("Diff content"));
+    const reader = content.firstElementChild;
+    content.scrollTop = 236;
+    finish({ ok: true, json: async () => ({ task: { id: "preview-task", title: "Preview task", project: { name: "project", root: "/project" }, workspace }, turns: [] }) });
+    await vi.waitFor(() => expect(app.dataset.hasTask).toBe("true"));
+    expect(f.files.querySelector(".content-body")?.firstElementChild).toBe(reader);
+    expect(content.scrollTop).toBe(236);
+    expect(f.history.state?.route.tab).toMatchObject({ path: "changed.ts", kind: "diff" });
+    expect(f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "diff")).toHaveLength(1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each([true, false])("Preview retains a pending Git read only while the task's signed root matches (%s)", async (sameProject) => {
+  const appBase = "/workspace-app", previewProject = "http://localhost/workspace/token?path=/project";
+  const taskProject = sameProject ? previewProject : "http://localhost/workspace/another-token?path=/other";
+  const changes = (name: string, totalChanges: number) => ({ ok: true, json: async () => ({
+    entries: [{ name, path: name, directory: false, index: "M", worktree: " " }], total: 1, totalChanges, page: 0, totalPages: 1, repository: true,
+  }) });
+  const reads: Array<{ path: string; finish(value: WorkspaceResponse): void }> = [];
+  const f = client(null, "", previewProject + "&list=changes&task=preview-task", async (url) => {
+    if (url.pathname === appBase + "/session") return { ok: true, json: async () => ({ csrf: "test-grant" }) };
+    if (url.pathname === appBase + "/tasks") return { ok: true, json: async () => ({ groups: [] }) };
+    if (url.pathname === appBase + "/task") return { ok: true, json: async () => ({ task: {
+      id: "preview-task", title: "Preview task", project: { name: "project", root: sameProject ? "/project" : "/other" }, workspace: taskProject,
+    }, turns: [] }) };
+    if (url.searchParams.get("api") === "changes") return new Promise((finish) => { reads.push({ path: url.pathname, finish }); });
+    return { ok: true, json: async () => ({ entries: [], total: 0, page: 0, totalPages: 1 }) };
+  }, "/project", undefined, appBase);
+  try {
+    const request = [...f.files.controllers][0]!;
+    await vi.waitFor(() => expect(f.document.querySelector('agentbot-workspace')?.getAttribute('data-has-task')).toBe('true'));
+    const activePanel = f.document.querySelector('workspace-files[data-task-panel]:not([hidden])')!;
+    expect(activePanel === f.files).toBe(sameProject);
+    expect(request.signal.aborted).toBe(!sameProject);
+    expect(f.document.querySelectorAll("workspace-files")).toHaveLength(1);
+    expect(reads.map(({ path }) => path)).toEqual(sameProject ? ["/workspace/token"] : ["/workspace/token", "/workspace/another-token"]);
+    reads[0]!.finish(changes("preview.ts", 1));
+    if (!sameProject) reads[1]!.finish(changes("task.ts", 2));
+    await vi.waitFor(() => expect(activePanel.querySelector(".change-file")?.getAttribute("title")).toBe(sameProject ? "preview.ts" : "task.ts"));
+    const count = activePanel.querySelector(".count-badge")!;
+    expect(count.textContent).toBe(sameProject ? "1" : "2");
+    const initialReads = reads.length;
+    (activePanel.querySelector(".refresh") as HTMLElement).click();
+    expect(reads).toHaveLength(initialReads + 1);
+    expect(count.textContent).toBe(sameProject ? "1" : "2");
+    reads.at(-1)!.finish(changes("refreshed.ts", 3));
+    await vi.waitFor(() => expect(count.textContent).toBe("3"));
+    expect(activePanel.querySelector(".change-file")?.getAttribute("title")).toBe("refreshed.ts");
+  } finally { f.document.body.replaceChildren(); }
+});
 
 test("large directory expansion and pagination state is saved locally without growing the URL", async () => {
   const f=client(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); const app=f.document.querySelector('agentbot-workspace') as HTMLElement & {persistHistory():void}, files=f.files as typeof f.files & {navigationViews:Map<string,{expanded:Set<string>;restorePages:Map<string,number>}>};
@@ -1160,9 +1289,10 @@ test("opens the Git change list from its URL and restores it without changing th
   expect(f.history.state!.route).toMatchObject({ pane: "files", listMode: "changes", view: "list", tab: null });
   expect(f.document.querySelector('[data-list="changes"]')!.getAttribute("aria-pressed")).toBe("true");
   expect(f.document.querySelector(".change-file")).not.toBeNull(); expect(f.document.querySelector(".tree-file")).toBeNull();
+  expect(f.fetcher.mock.calls.map(([url]) => url.searchParams.get("api"))).toEqual(["changes"]);
   (f.document.querySelector('[data-list="files"]') as HTMLElement).click();
   expect(f.history.state!.route.listMode).toBe("files"); expect(new URL(f.document.defaultView!.location.href).searchParams.has("list")).toBe(false);
-  expect(f.document.querySelector(".tree-file")).not.toBeNull();
+  await vi.waitFor(() => expect(f.document.querySelector(".tree-file")).not.toBeNull());
   f.history.back(); expect(f.history.state!.route.listMode).toBe("changes");
   const url = f.document.defaultView!.location.href; f.document.body.replaceChildren();
   const restored = client(null, "", url); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));

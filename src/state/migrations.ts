@@ -1,4 +1,9 @@
 export const migrations = [
+  `CREATE TABLE IF NOT EXISTS workspace_requests (
+    id TEXT PRIMARY KEY, local_session_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL, posted INTEGER NOT NULL DEFAULT 0, message TEXT, created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_workspace_requests_task ON workspace_requests(local_session_id, created_at DESC);`,
   `CREATE TABLE IF NOT EXISTS execution_provenance (
     submission_id TEXT PRIMARY KEY, instruction_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
     local_session_id TEXT NOT NULL, turn_id TEXT, trigger TEXT NOT NULL, parent_source_turn_id TEXT,
@@ -273,5 +278,6 @@ export const migrations = [
   CREATE INDEX IF NOT EXISTS idx_scheduled_runs_status ON scheduled_runs(status);
   CREATE INDEX IF NOT EXISTS idx_scheduled_runs_job ON scheduled_runs(job_id);
   CREATE INDEX IF NOT EXISTS idx_turn_attempts_pending_turn ON turn_attempts(pending_turn_id);
+  CREATE INDEX IF NOT EXISTS idx_workspace_turn_head ON turn_snapshots(local_session_id, coalesce(json_extract(snapshot_json, '$.startedAt'), 0) DESC, updated_at DESC);
   `,
 ] as const;

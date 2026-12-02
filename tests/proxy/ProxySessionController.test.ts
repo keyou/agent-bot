@@ -2396,6 +2396,23 @@ describe("ProxySessionController", () => {
     expect(f.store.listQueuedPrompts(id)).toMatchObject([{ promptId: "queued", text: "independent" }]);
   });
 
+  test("a Workspace stop only interrupts the displayed turn and preserves queued work", async () => {
+    const f = fixture();
+    await f.controller.onMessage(message("active work"));
+    const id = f.store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const activeTurn = f.runtime.getSession(id)!.activeTurnId!;
+    const remote = f.store.getSession(id)!.remoteSessionId!;
+    f.store.enqueuePrompt({ promptId: "workspace-queue", localSessionId: id, contextKey: "chat_id:c1", text: "later" });
+
+    await expect(f.controller.controlStopTask(id, "already-finished")).resolves.toBe("stale");
+    expect(f.runtime.interruptRemoteTurn).not.toHaveBeenCalled();
+    expect(f.store.executionGeneration(id)).toBe(0);
+    await expect(f.controller.controlStopTask(id, activeTurn)).resolves.toBe("accepted");
+    expect(f.runtime.interruptRemoteTurn).toHaveBeenCalledExactlyOnceWith(remote, activeTurn);
+    expect(f.store.listQueuedPrompts(id)).toMatchObject([{ promptId: "workspace-queue" }]);
+    expect(f.store.listCancellationRequestedTurnAttempts()).toMatchObject([{ turnId: activeTurn }]);
+  });
+
   test("an interrupt failure preserves Stop across restart without replay", async () => {
     const f = fixture();
     await f.controller.onMessage(message("work"));
