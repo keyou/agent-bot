@@ -341,15 +341,15 @@ test("renders image-only prompts, steering attachments, and Agent Markdown image
   const { document } = parseHTML(data.answer.html);
   const image = (alt: string) => route(document.querySelector(`img[alt="${alt}"]`)!.getAttribute("src")!);
   expect(data.promptImages).toHaveLength(1);
-  expect(data.messages[0]).toMatchObject({ id: "steer-image", role: "user", text: "", images: [expect.any(String), null] });
-  expect(data.messages[1].rich.html).toContain('alt="进度"');
+  expect(data.timeline[0]).toMatchObject({ id: "steer-image", kind: "user", text: "", images: [expect.any(String), null] });
+  expect(data.timeline[1].rich.html).toContain('alt="进度"');
   expect(data.answer.html).not.toContain('src="https://example.test/');
   expect(document.querySelector('img[alt="内嵌"]')?.getAttribute("src")).toBe(`data:image/png;base64,${png}`);
   expect(document.body.textContent || document.toString()).toContain("图片不可用：项目外");
   const attachment = route(data.promptImages[0]);
   expect((await f.get(attachment, false)).status).toBe(401);
   expect((await f.get(attachment, true, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
-  for (const resource of [attachment, route(data.messages[0].images[0]), image("相对路径")]) {
+  for (const resource of [attachment, route(data.timeline[0].images[0]), image("相对路径")]) {
     const response = await f.get(resource);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("image/png");
@@ -366,21 +366,82 @@ test("renders image-only prompts, steering attachments, and Agent Markdown image
   expect((await f.get(attachment)).status).toBe(401);
 });
 
-test("keeps tool output out of conversation and execution summaries; reads selected output on demand", async () => {
+test("preserves message and execution order without sending reasoning bodies or tool output until requested", async () => {
   const f = await fixture();
   const state = f.turn("task-a", "with-tool");
-  state.activities = [{ kind: "tool", id: "tool-a", tool: { id: "tool-a", status: "completed", title: "Tool", kind: "command", output: "x".repeat(40_000) } }];
+  state.finalResponse = "Final result";
+  state.plan = [{ text: "Check changes", status: "completed" }];
+  state.fileSummary = [{ path: "file.txt" }];
+  state.reasoningItems = [
+    { itemId: "r1", afterActivityId: "commentary:a", summary: ["**Inspect the project**\n\nSummary detail."], content: ["Saved reasoning detail."], completed: true },
+    { itemId: "r2", afterActivityId: "steer:1", summary: [], content: ["Reasoning without a summary."], completed: true },
+  ];
+  state.activities = [
+    { kind: "assistant", id: "commentary:a", text: "First, inspect the project." },
+    { kind: "tool", id: "tool-a", tool: { id: "tool-a", status: "completed", title: "Inspect", kind: "command", command: "git status", output: "x".repeat(40_000) } },
+    { kind: "reasoning", id: "reasoning:r1:0", text: "**Inspect the project**\n\nSummary detail." },
+    { kind: "tool", id: "tool-b", tool: { id: "tool-b", status: "failed", title: "Validate", kind: "command" } },
+    { kind: "assistant", id: "commentary:b", text: "I found changes." },
+    { kind: "user", id: "steer:1", text: "Continue, please." },
+    { kind: "tool", id: "tool-c", tool: { id: "tool-c", status: "completed", title: "Continue", kind: "command" } },
+    { kind: "assistant", id: "commentary:c", text: "Last check." },
+    { kind: "tool", id: "tool-d", tool: { id: "tool-d", status: "completed", title: "Check", kind: "command" } },
+    { kind: "assistant", id: "commentary:final", text: "Final result" },
+  ];
   f.store.previews.seed(state);
   f.store.previews.flush(state.turnId);
   f.store.saveTurnSnapshot(state.turnId, "task-a", { ...state, previewJournal: true });
   await f.login();
-  const summary = await (await f.get("/detail?task=task-a&turn=with-tool")).json();
-  expect(summary.tools).toEqual([{ id: "tool-a", title: "Tool", status: "completed", hasOutput: true }]);
-  expect(await (await f.get("/task?task=task-a")).text()).not.toContain("xxxxx");
-  const output = await (await f.get("/tool?task=task-a&turn=with-tool&tool=tool-a")).json();
-  expect(output.output).toHaveLength(32_000);
-  expect(output.truncated).toBe(true);
+  const root = "/task?task=task-a", params = "?task=task-a&turn=with-tool";
+  const snapshot = await (await f.get(root)).text();
+  for (const heavy of ["Saved reasoning detail", "Summary detail", "Reasoning without a summary", "xxxxx", "git status"]) {
+    expect(snapshot).not.toContain(heavy);
+  }
+  const turn = JSON.parse(snapshot).turns[0];
+  expect(turn.timeline.map((item: { id: string }) => item.id)).toEqual([
+    "commentary:a", "reasoning:r1", "commentary:b", "steer:1", "reasoning:r2", "commentary:c", "tools:tool-d",
+  ]);
+  expect(turn.timeline[1]).toMatchObject({ title: "Inspect the project", tools: [{ id: "tool-a", status: "completed" }, { id: "tool-b", status: "failed" }] });
+  expect(turn.timeline[4]).toMatchObject({ title: "思考过程", tools: [{ id: "tool-c" }] });
+  expect(turn.timeline[6]).toMatchObject({ title: "工具执行", tools: [{ id: "tool-d" }] });
+  expect(turn.answer.html).toContain("Final result");
+  expect(turn.hasDetails).toBe(true);
+  const summary = await (await f.get("/detail" + params)).json();
+  expect(summary).toMatchObject({ plan: state.plan, changes: [{ name: "file.txt", entry: "file.txt" }] });
+  expect(summary.tools).toBeUndefined();
+  const reasoning = await (await f.get("/reasoning" + params + "&item=r1")).json();
+  expect(reasoning.rich.html).toContain("Saved reasoning detail");
+  expect(reasoning.rich.html).toContain("Summary detail");
+  expect(reasoning.rich.html).not.toContain("Inspect the project");
+  expect((await (await f.get("/reasoning" + params + "&item=r2")).json()).rich.html).toContain("Reasoning without a summary");
+  const tool = await (await f.get("/tool" + params + "&tool=tool-a")).json();
+  expect(tool.command).toBe("git status");
+  expect(tool.output).toHaveLength(32_000);
+  expect(tool.truncated).toBe(true);
+  expect((await f.get("/reasoning?task=task-b&turn=with-tool&item=r1")).status).toBe(404);
   expect((await f.get("/tool?task=task-b&turn=with-tool&tool=tool-a")).status).toBe(404);
+});
+
+test("reconstructs older reasoning groups from their saved summary activities", async () => {
+  const f = await fixture();
+  const state = f.turn("task-a", "legacy-thought");
+  state.activities = [
+    { kind: "reasoning", id: "commentary:legacy", text: "Visible progress" },
+    { kind: "reasoning", id: "reasoning:legacy:0", text: "### Explore\n\nLegacy detail" },
+    { kind: "tool", id: "read", tool: { id: "read", status: "completed", title: "Read", kind: "command" } },
+    { kind: "assistant", id: "model-queue:old", text: "Queue ended" },
+  ];
+  f.store.saveTurnSnapshot(state.turnId, "task-a", state);
+  await f.login();
+  const turn = (await (await f.get("/task?task=task-a")).json()).turns[0];
+  expect(turn.timeline).toMatchObject([
+    { id: "commentary:legacy", rich: { html: expect.stringContaining("Visible progress") } },
+    { id: "reasoning:legacy", title: "Explore", tools: [{ id: "read" }] },
+    { id: "model-queue:old", kind: "system", text: "Queue ended" },
+  ]);
+  const detail = await (await f.get("/reasoning?task=task-a&turn=legacy-thought&item=legacy")).json();
+  expect(detail.rich.html).toContain("Legacy detail");
+  expect(detail.rich.html).not.toContain("Explore");
 });
 
 test("deduplicates side effects through durable operation IDs and binds stop to the requested turn", async () => {

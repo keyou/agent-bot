@@ -1353,15 +1353,27 @@ export class StateStore {
       json_extract(snapshot_json, '$.status') AS status,
       json_extract(snapshot_json, '$.startedAt') AS startedAt,
       json_extract(snapshot_json, '$.historyDetail') AS detail,
-      (SELECT json_group_array(json_object('kind', kind, 'id', id, 'text', body, 'images', json(images))) FROM (
-        SELECT json_extract(value, '$.kind') AS kind, json_extract(value, '$.id') AS id,
-          substr(json_extract(value, '$.text'), 1, 4000) AS body,
-          value -> '$.localImagePaths' AS images
-        FROM json_each(snapshot_json, '$.activities')
-        WHERE json_extract(value, '$.kind') IN ('user', 'assistant') LIMIT 30)) AS dialogue
+      (coalesce(json_array_length(snapshot_json, '$.plan'), 0) > 0
+        OR coalesce(json_array_length(snapshot_json, '$.fileSummary'), 0) > 0) AS hasDetails,
+      (coalesce(json_extract(snapshot_json, '$.activitiesTruncated'), 0)
+        OR coalesce(json_array_length(snapshot_json, '$.activities'), 0) > 80) AS compact,
+      (SELECT json_group_array(json_object('kind', kind, 'id', id, 'text', body, 'images', json(images),
+          'title', title, 'status', status) ORDER BY ordinal) FROM (
+        SELECT key AS ordinal, json_extract(value, '$.kind') AS kind, json_extract(value, '$.id') AS id,
+          substr(json_extract(value, '$.text'), 1, 4000) AS body, value -> '$.localImagePaths' AS images,
+          substr(json_extract(value, '$.tool.title'), 1, 240) AS title, json_extract(value, '$.tool.status') AS status
+        FROM json_each(snapshot_json, '$.activities') ORDER BY key DESC LIMIT 80)) AS activities,
+      (SELECT json_group_array(json_object('id', id, 'after', after, 'summary', summary, 'completed', completed)
+          ORDER BY ordinal) FROM (
+        SELECT item.key AS ordinal, json_extract(item.value, '$.itemId') AS id,
+          json_extract(item.value, '$.afterActivityId') AS after, json_extract(item.value, '$.completed') AS completed,
+          (SELECT substr(CAST(part.value AS TEXT), 1, 512) FROM json_each(item.value, '$.summary') AS part
+            WHERE part.type = 'text' AND trim(part.value) != '' ORDER BY part.key LIMIT 1) AS summary
+        FROM json_each(snapshot_json, '$.reasoningItems') AS item ORDER BY item.key DESC LIMIT 32)) AS reasoning
       FROM turn_snapshots WHERE turn_id = ?`).get(turnId) as {
       revision: string; prompt: string | null; promptImages: string | null; answer: string | null; live: string | null;
-      error: string | null; notice: string | null; status: string; startedAt: number; detail: string | null; dialogue: string;
+      error: string | null; notice: string | null; status: string; startedAt: number; detail: string | null;
+      hasDetails: number; compact: number; activities: string; reasoning: string;
     } | undefined;
   }
 

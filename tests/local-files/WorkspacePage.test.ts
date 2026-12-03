@@ -352,6 +352,58 @@ test.each(["files", "tasks", "chat"])("Preview mounts the task file panel before
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("keeps the chat composer compact with inline actions and a floating jump to latest", async () => {
+  const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const f = client(null, "", workspace + "&task=chat-task&pane=chat", async (url) => ({ ok: true, json: async () => {
+    if (url.pathname === appBase + "/session") return { csrf: "test-grant" };
+    if (url.pathname === appBase + "/tasks") return { groups: [] };
+    if (url.pathname === appBase + "/task") return {
+      task: { id: "chat-task", title: "Chat task", project: { name: "project", root: "/project" }, workspace }, turns: [],
+    };
+    return { entries: [], total: 0, page: 0, totalPages: 1 };
+  } }), "/project", undefined, appBase);
+  try {
+    const app = f.document.querySelector("agentbot-workspace")!;
+    await vi.waitFor(() => expect(app.getAttribute("data-has-task")).toBe("true"));
+    const editor = app.querySelector<HTMLTextAreaElement>(".session-composer-field > textarea")!;
+    const form = editor.closest("form")!;
+    expect(form.className).toBe("session-composer");
+    expect(editor.rows).toBe(1);
+    expect(editor.disabled).toBe(false);
+    const actions = editor.parentElement?.nextElementSibling;
+    expect(actions?.className).toBe("session-composer-actions");
+    expect(actions?.querySelector('button[type="submit"][aria-label="发送"] svg')).not.toBeNull();
+    const jump = app.querySelector<HTMLButtonElement>(".session-jump")!;
+    expect(jump.parentElement).toBe(form.parentElement);
+    expect(jump.getAttribute("aria-label")).toBe("回到最新");
+    expect(jump.textContent).toBe("");
+    expect(jump.querySelector("svg")).not.toBeNull();
+
+    const body = app.querySelector<HTMLElement>(".session-chat-body")!;
+    const observer = f.resizeObservers.find(observer => observer.target === body)!;
+    let height = 400, top = 0;
+    Object.defineProperties(body, {
+      clientHeight: { get: () => height }, scrollHeight: { value: 1600 },
+      scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, 1600 - height); } },
+    });
+    observer.fire();
+    await vi.waitFor(() => expect(body.scrollTop).toBe(1200));
+    height = 240;
+    body.onscroll?.(new f.document.defaultView!.Event("scroll"));
+    observer.fire();
+    await vi.waitFor(() => expect(body.scrollTop).toBe(1360));
+    expect(jump.hidden).toBe(true);
+    body.scrollTop = 480;
+    body.onscroll?.(new f.document.defaultView!.Event("scroll"));
+    expect(jump.hidden).toBe(false);
+    jump.click();
+    await vi.waitFor(() => {
+      expect(body.scrollTop).toBe(1360);
+      expect(jump.hidden).toBe(true);
+    });
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("Preview preserves a Diff opened while the conversation is loading", async () => {
   const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   let finish!: (value: WorkspaceResponse) => void;

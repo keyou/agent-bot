@@ -6,6 +6,10 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Simplify Workspace chat by removing repeated speaker labels and showing commentary and collapsible tool groups in execution order. Use saved reasoning summaries as group titles, and load reasoning and command output on demand.
+
+- Keep the Workspace chat composer to one line until its text wraps or adds a line break. Share one rounded border with the inline action buttons, and float the jump-to-latest arrow above the composer without reducing the space for messages.
+
 ## [0.1.27-alpha.3] - 2026-12-02
 
 - Add previous/next change-block arrows to standalone Git diff previews. Jump without reloading, keep horizontal scrolling, and record the selected block in the URL.

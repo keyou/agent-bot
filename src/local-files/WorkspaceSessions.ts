@@ -12,6 +12,8 @@ import type { ProxySessionController } from "../proxy/ProxySessionController.js"
 import { displayRuntimeError } from "../runtime/responseErrors.js";
 import type { SessionRecord, StateStore } from "../state/StateStore.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
+import { turnReasoningItems } from "../presentation/turnReasoning.js";
+import { reasoningGroupTitle, workspaceTimeline, type WorkspaceActivity, type WorkspaceReasoning } from "./WorkspaceTimeline.js";
 import type { LocalFileViewerServer, LocalFileViewerService } from "./LocalFileViewerServer.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
 import { highlightPreviewCode } from "./PreviewSyntaxHighlight.js";
@@ -22,8 +24,8 @@ import type { TerminalWorkspaceAccess } from "../terminal/TerminalServer.js";
 const TTL = 8 * 60 * 60_000;
 const MAX_HISTORY = 20;
 const HISTORY_BYTES = 512 * 1024;
-const MAX_TOOL_CHARS = 32_000;
-const MAX_TOOL_JOURNAL_BYTES = 4 * 1024 * 1024;
+const MAX_EXECUTION_CHARS = 32_000;
+const MAX_DETAIL_JOURNAL_BYTES = 4 * 1024 * 1024;
 const id = z.string().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/u);
 const key = z.uuid();
 const imageEntry = z.string().min(1).max(4096).regex(/^[^\x00-\x1f\x7f]+$/u);
@@ -187,7 +189,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       stream.task = task?.localSessionId; stream.generation = input.generation; stream.tail = undefined;
       this.json(response, 200, { ...(task && this.history(task, origin, undefined, input.anchor)), version: stream.version, generation: stream.generation }); return;
     }
-    if ((route === "/detail" || route === "/tool") && request.method === "GET") {
+    if ((route === "/detail" || route === "/tool" || route === "/reasoning") && request.method === "GET") {
       const task = this.task(parse(id, url.searchParams.get("task")));
       const turn = parse(id, url.searchParams.get("turn"));
       const head = this.head(task);
@@ -196,28 +198,37 @@ export class WorkspaceSessions implements LocalFileViewerService {
       }
       const state = this.options.store.getTurnSnapshot(turn) as TurnViewState | undefined;
       if (!state) throw new RequestError(404, "执行记录已不可用。");
-      const tools = (state.activities ?? []).filter((item) => item.kind === "tool");
       if (route === "/tool") {
         const toolId = parse(id, url.searchParams.get("tool"));
-        const tool = tools.find((item) => item.id === toolId)?.tool;
-        if (!tool) throw new RequestError(404, "该工具的执行记录已不可用。");
-        const journal = this.options.store.previews, journalId = state.previewTurnId ?? turn;
-        const journalSize = statSync(journal.file(journalId), { throwIfNoEntry: false })?.size ?? 0;
-        // Do not replay a very large journal inside a browser request.
-        const full = journalSize && journalSize <= MAX_TOOL_JOURNAL_BYTES ? journal.load(journalId, `tool:${toolId}`) : undefined;
+        const activity = state.activities?.find((item) => item.kind === "tool" && item.id === toolId);
+        if (activity?.kind !== "tool") throw new RequestError(404, "该工具的执行记录已不可用。");
+        const tool = activity.tool;
+        const full = this.loadExecution(state, `tool:${toolId}`);
         const detail = full?.activities.find((item) => item.kind === "tool" && item.id === toolId);
+        const command = (detail?.kind === "tool" ? detail.tool.command : tool.command) || "";
         const output = full?.fullToolOutputs?.[toolId] || (detail?.kind === "tool" ? detail.tool.output : tool.output) || "";
         const error = full?.fullToolErrors?.[toolId] || (detail?.kind === "tool" ? detail.tool.error : tool.error) || "";
-        this.json(response, 200, { output: output.slice(0, MAX_TOOL_CHARS), error: error.slice(0, MAX_TOOL_CHARS),
-          truncated: output.length > MAX_TOOL_CHARS || error.length > MAX_TOOL_CHARS || Boolean(state.previewJournal && !full) });
+        this.json(response, 200, { command: command.slice(0, MAX_EXECUTION_CHARS), output: output.slice(0, MAX_EXECUTION_CHARS),
+          error: error.slice(0, MAX_EXECUTION_CHARS), truncated: Math.max(command.length, output.length, error.length) > MAX_EXECUTION_CHARS
+            || Boolean(state.previewJournal && !full) });
+        return;
+      }
+      if (route === "/reasoning") {
+        const reasoningId = parse(id, url.searchParams.get("item"));
+        const saved = turnReasoningItems(state).find((item) => item.itemId === reasoningId);
+        if (!saved) throw new RequestError(404, "该思考记录已不可用。");
+        const full = this.loadExecution(state, `reasoning:${reasoningId}`);
+        const item = (full && turnReasoningItems(full).find((item) => item.itemId === reasoningId)) ?? saved;
+        let text = [...item.summary, ...item.content].filter((part) => part?.trim()).join("\n\n").trim();
+        const firstLine = text.split(/\r?\n/u, 1)[0]!;
+        const title = reasoningGroupTitle(saved.summary.find((part) => part?.trim()) ?? null);
+        if (firstLine.length <= 140 && !/[\[<`]/u.test(firstLine) && reasoningGroupTitle(firstLine) === title) text = text.slice(firstLine.length).trimStart();
+        this.json(response, 200, { rich: text ? this.render(task, text.slice(0, MAX_EXECUTION_CHARS)) : undefined,
+          truncated: text.length > MAX_EXECUTION_CHARS || Boolean(state.previewJournal && !full) });
         return;
       }
       this.json(response, 200, {
         plan: (state.plan ?? []).slice(0, 30),
-        tools: tools.slice(-30).map(({ id, tool }) => ({ id,
-          title: tool.title?.slice(0, 300), status: tool.status, command: tool.command?.slice(0, 2000),
-          hasOutput: Boolean(tool.output || tool.error || state.previewJournal),
-        })),
         changes: (state.fileSummary ?? []).slice(0, 30).map((file) => ({
           name: file.path, entry: this.fileEntry(task, path.resolve(task.cwd, file.path)),
         })),
@@ -308,20 +319,28 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private turn(task: SessionRecord, turnId: string) {
     const row = this.options.store.workspaceTurnText(turnId);
     if (!row) return undefined;
-    const dialogue = JSON.parse(row.dialogue) as { kind: "assistant" | "user"; id: string; text: string | null; images: unknown }[];
-    const answer = row.answer || (row.status === "completed" || !dialogue.some((item) => item.kind === "assistant") ? row.live : undefined);
+    const activities = JSON.parse(row.activities) as WorkspaceActivity[];
+    const reasoning = JSON.parse(row.reasoning) as WorkspaceReasoning[];
+    const answer = row.answer || row.live;
     return { id: turnId, status: row.status, startedAt: row.startedAt, prompt: row.prompt?.slice(0, 24_000),
       promptImages: this.attachments(task, row.promptImages ? JSON.parse(row.promptImages) : undefined),
       answer: answer ? this.render(task, answer) : undefined,
-      messages: dialogue.flatMap((item) => {
+      timeline: workspaceTimeline(activities, reasoning, answer).map((item) => {
+        if (item.kind === "execution") return item;
         const images = item.kind === "user" ? this.attachments(task, item.images) : undefined;
-        if ((!item.text && !images?.length) || (item.kind === "assistant" && item.text === answer)) return [];
-        const rich = item.kind === "assistant" && item.text?.includes("![") ? this.render(task, item.text, true) : undefined;
-        return [{ id: item.id, role: item.kind, text: rich ? undefined : item.text, images, rich }];
+        const rich = item.text && (item.kind === "assistant" || item.kind === "reasoning") ? this.render(task, item.text, true) : undefined;
+        return { id: item.id, kind: item.kind, text: rich ? undefined : item.text, images, rich };
       }),
+      hasDetails: Boolean(row.hasDetails), compact: Boolean(row.compact),
       error: row.error || row.notice ? displayRuntimeError(row.error || row.notice!) : undefined, summary: row.detail === "summary",
       delivered: row.status === "completed" && row.answer ? Boolean(this.options.store.getTurnDelivery(turnId)?.finalDelivered) : undefined,
     };
+  }
+  private loadExecution(state: TurnViewState, key: string): TurnViewState | undefined {
+    const journal = this.options.store.previews, journalId = state.previewTurnId ?? state.turnId;
+    const bytes = statSync(journal.file(journalId), { throwIfNoEntry: false })?.size ?? 0;
+    // Large journals remain available in Turn Preview; chat requests stay bounded.
+    return bytes && bytes <= MAX_DETAIL_JOURNAL_BYTES ? journal.load(journalId, key) : undefined;
   }
   private fileEntry(task: SessionRecord, file: string): string | undefined {
     const { root } = this.project(task);

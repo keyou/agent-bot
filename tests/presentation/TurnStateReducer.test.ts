@@ -50,6 +50,20 @@ describe("TurnStateReducer", () => {
     expect(input).toEqual(original);
   });
 
+  test("keeps bounded reasoning anchors and titles out of full-body persistence", () => {
+    const input = createTurnViewState("s1", "turn_1", 1000);
+    input.reasoningItems = Array.from({ length: 40 }, (_, index) => ({
+      itemId: `r:${index}`, afterActivityId: `tool:${index}`, completed: true,
+      summary: ["x".repeat(1000), "2", "3", "4", "5"], content: ["Full reasoning body"],
+    }));
+    const compacted = compactTurnView(input);
+    expect(compacted.reasoningItems).toHaveLength(32);
+    expect(compacted.reasoningItems?.[0]).toEqual({ itemId: "r:8", afterActivityId: "tool:8", completed: true,
+      summary: ["x".repeat(512), "2", "3", "4"], content: [] });
+    expect(input.reasoningItems[0]?.content).toEqual(["Full reasoning body"]);
+    expect(compactTurnView(compacted).reasoningItems).toEqual(compacted.reasoningItems);
+  });
+
   test("records model queue episodes in place without changing execution or usage", () => {
     const initial = reduceTurnEvent(createTurnViewState("s1", "turn_1", 1000), event("turn_started", { startedAt: 1000 }));
     const queue = { state: "waiting" as const, position: 0, operation: "contextCompaction" as const };

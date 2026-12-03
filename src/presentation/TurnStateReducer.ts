@@ -874,7 +874,10 @@ export function compactTurnView(state: TurnViewState): TurnViewState {
     completedTools: state.completedTools.slice(-20).map(boundTool), failedTools: state.failedTools.slice(-5).map(boundTool),
     fileSummary: state.fileSummary.slice(-30),
     activitiesTruncated: state.activitiesTruncated || state.activities.length > 80,
-    reasoningItems: [], fullToolOutputs: {}, fullToolErrors: {},
+    // Keep only the reasoning anchors and summary headings in the hot snapshot; the body stays in the journal.
+    reasoningItems: state.reasoningItems?.slice(-32).map((item) => ({
+      ...item, summary: item.summary.slice(0, 4).map((text) => text?.slice(0, 512) ?? ""), content: [],
+    })) ?? [], fullToolOutputs: {}, fullToolErrors: {},
     toolStatuses: Object.fromEntries(Object.entries(state.toolStatuses ?? {}).filter(([id]) => ids.has(id))),
   };
 }

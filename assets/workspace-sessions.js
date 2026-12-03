@@ -8,8 +8,28 @@
   const button = (text, handler, className) => {
     const node = make('button',className,text); node.type = 'button'; node.onclick = handler; return node;
   };
+  const labelButton = (node,label,title = label) => { node.setAttribute('aria-label',label); node.title = title; };
+  const iconButton = (label,path,className,handler) => {
+    const node = button('',handler,className);
+    labelButton(node,label);
+    node.innerHTML = '<svg class="workspace-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+path+'"/></svg>';
+    return node;
+  };
   const labels = {ready:'空闲',starting:'启动中',running:'执行中',tool_running:'执行中',waiting_for_approval:'等待确认',completed:'已完成',failed:'失败',cancelled:'已停止',unknown:'待核实',closed:'已归档'};
   const status = value => labels[value] || '空闲';
+  const syncRows = (container, before, rows) => {
+    for (const [key,row] of before) if (rows.get(key) !== row) row.node.remove();
+    let next = container.firstChild;
+    for (const {node} of rows.values()) {
+      if (node !== next) container.insertBefore(node,next);
+      next = node.nextSibling;
+    }
+  };
+  const disclosure = (className, title) => {
+    const node = make('details',className), summary = make('summary'), label = make('span',null,title), body = make('div','session-execution-body');
+    summary.append(label); node.append(summary,body);
+    return {node,summary,label,body};
+  };
   const activeTurn = value => ['running','tool_running','waiting_for_approval'].includes(value);
   const read = (key,fallback,storage = 'localStorage') => { try { return JSON.parse(window[storage]?.getItem(key)) ?? fallback; } catch { return fallback; } };
   const save = (key,value,storage = 'localStorage') => { try { window[storage]?.setItem(key,JSON.stringify(value)); } catch {} };
@@ -360,40 +380,49 @@
       this.chatHeader = make('header','session-chat-header');
       this.chatTitle = make('h2',null,'聊天'); this.chatTitle.tabIndex = -1; this.chatMeta = make('div','session-chat-meta'); this.chatHeader.append(this.chatTitle,this.chatMeta);
       this.chatError = make('div','session-chat-error'); this.chatError.setAttribute('role','status'); this.chatError.hidden = true;
-      this.body = make('div','chat-body session-chat-body'); this.body.tabIndex = 0; this.body.setAttribute('role','region'); this.body.setAttribute('aria-label','对话记录');
+      const body = this.body = make('div','chat-body session-chat-body'); body.tabIndex = 0; body.setAttribute('role','region'); body.setAttribute('aria-label','对话记录');
       this.older = button('加载更早的对话',() => this.loadOlder(),'session-more session-older'); this.older.hidden = true;
       this.timeline = make('div','session-timeline'); this.turnNodes = new Map();
       this.timelineObserver?.disconnect();
       this.timelineObserver = new ResizeObserver(() => {
-        if (!this.task || !this.body.clientHeight) return;
+        if (!this.task || !body.clientHeight) return;
         this.pendingPosition ||= this.lastPosition;
-        this.restorePosition();
+        if (body.clientHeight === this.chatBodyHeight) this.restorePosition();
+        else window.requestAnimationFrame(() => { if (this.body === body && body.isConnected) this.restorePosition(); });
       });
       this.timelineObserver.observe(this.timeline);
+      this.timelineObserver.observe(body);
       this.timeline.addEventListener('error', event => {
         const image = event.target;
         if (image instanceof HTMLImageElement) image.replaceWith(make('span','session-image-unavailable',image.alt ? `图片不可用：${image.alt}` : '图片不可用'));
       }, true);
       this.timeline.append(make('div','session-empty','从左侧选择一个任务，查看对话并继续工作。'));
       this.body.append(this.older,this.timeline);
-      this.jump = button('回到最新',() => this.refreshConversation(false,true),'session-jump'); this.jump.hidden = true;
-      this.body.onscroll = () => {
-        if (!this.task || !this.body.clientHeight) return;
-        if (!this.pendingPosition) this.lastPosition = this.position(true);
+      this.jump = iconButton('回到最新','M12 4v16m-6-6 6 6 6-6','session-jump',() => this.refreshConversation(false,true));
+      this.jump.hidden = true;
+      body.onscroll = () => {
+        // A growing editor changes the scroll range before the resize observer restores the reading position.
+        if (!this.task || !this.chatBodyHeight || body.clientHeight !== this.chatBodyHeight || this.pendingPosition) return;
+        this.lastPosition = this.position(true);
         if (!this.anchored) this.jump.hidden = this.atBottom();
       };
-      const form = this.composer = make('form','chat-composer session-composer');
-      this.input = make('textarea'); this.input.rows = 2; this.input.maxLength = 24_000; this.input.setAttribute('aria-label','发送给 Agent 的消息');
+      const form = make('form','session-composer'), field = make('div','session-composer-field');
+      this.composerMirror = window.CSS?.supports('field-sizing','content') ? undefined : field;
+      this.input = make('textarea'); this.input.rows = 1; this.input.maxLength = 24_000; this.input.setAttribute('aria-label','发送给 Agent 的消息');
+      field.append(this.input);
       this.input.oninput = () => { if (this.task) this.setDraft(this.task.id,this.input.value); this.updateComposer(); };
       this.input.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing && !this.composing && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void this.submit('send'); } };
       this.input.oncompositionstart = () => { this.composing = true; }; this.input.oncompositionend = () => { this.composing = false; };
       this.opNote = make('div','session-operation'); this.opNote.setAttribute('role','status'); this.opNote.hidden = true;
-      const actions = make('div','session-composer-actions'); this.queue = button('排队',() => this.submit('queue'),'session-quiet');
-      this.stop = button('停止',() => this.submit('stop'),'session-stop'); this.stop.hidden = true;
-      this.send = make('button','session-primary','发送'); this.send.type = 'submit'; this.send.title = 'Ctrl / ⌘ + Enter';
-      this.queueCount = make('small','session-queued'); actions.append(this.queueCount,this.stop,this.queue,this.send); form.append(this.input,actions);
+      const actions = make('div','session-composer-actions');
+      this.queue = iconButton('排队','M12 7v5l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z','session-queue',() => this.submit('queue'));
+      this.stop = iconButton('停止','M6 6h12v12H6Z','session-stop',() => this.submit('stop')); this.stop.hidden = true;
+      this.send = iconButton('发送','M12 20V4m-6 6 6-6 6 6','session-primary'); this.send.type = 'submit';
+      this.queueCount = make('small','session-queued'); this.queueCount.setAttribute('aria-hidden','true'); this.queue.append(this.queueCount);
+      actions.append(this.stop,this.queue,this.send); form.append(field,actions);
       form.onsubmit = event => { event.preventDefault(); void this.submit('send'); };
-      this.chat.replaceChildren(this.chatHeader,this.chatError,this.body,this.jump,this.opNote,form);
+      const footer = make('div','session-chat-footer'); footer.append(this.jump,this.opNote,form);
+      this.chat.replaceChildren(this.chatHeader,this.chatError,this.body,footer);
       this.updateComposer();
     }
     setChatError(message, retry = false, action) {
@@ -435,24 +464,24 @@
       let entry = this.turnNodes.get(turn.id);
       if (!entry) {
         const node = make('article','session-turn'); node.dataset.turn = turn.id;
-        const header = make('div','session-turn-meta'), content = make('div','session-turn-content'), details = make('details','session-turn-details');
-        const summary = make('summary',null,'执行过程'), body = make('div','session-detail-body');
-        details.append(summary,body); node.append(header,content,details);
-        entry = {node,header,content,details,body,rows:new Map()}; this.turnNodes.set(turn.id,entry);
-        details.ontoggle = () => { if (details.open && !entry.loaded) void this.loadDetail(turn.id,entry); };
+        const header = make('div','session-turn-meta'), content = make('div','session-turn-content');
+        node.append(header,content);
+        entry = {node,header,content,rows:new Map()}; this.turnNodes.set(turn.id,entry);
       }
       const signature = JSON.stringify(turn);
       if (entry.signature === signature) return entry.node;
       entry.signature = signature;
       const time = Number.isFinite(turn.startedAt) && turn.startedAt > 0 ? new Date(turn.startedAt).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
-      entry.header.textContent = [time,status(turn.status),turn.summary?'仅有摘要':null,turn.delivered === false?'飞书待投递':null].filter(Boolean).join(' · ');
+      entry.header.textContent = [time,turn.status === 'completed' ? null : status(turn.status),turn.summary?'仅有摘要':null,turn.delivered === false?'飞书待投递':null].filter(Boolean).join(' · ');
+      entry.header.hidden = !entry.header.textContent;
       const rows = new Map();
       const place = (key, value, build) => {
         const old = entry.rows.get(key), signature = JSON.stringify(value);
         rows.set(key,old?.signature === signature ? old : {signature,node:build()});
       };
-      const message = (key, name, role, text, images, answer) => place(key,[role,text,images,answer],() => {
-        const node = make('section','session-message '+role); node.append(make('div','session-message-label',name));
+      const message = (key, role, text, images, answer, note) => place(key,[role,text,images,answer,note],() => {
+        const node = make('section','session-message '+role+(note?' '+note:''));
+        node.setAttribute('aria-label',role === 'user' ? '你的消息' : note === 'session-commentary' ? '进展说明' : note ? '运行提示' : 'Agent 回答');
         if (text) node.append(make('div','session-message-text',text));
         if (images?.length) {
           const attachments = make('div','session-message-images');
@@ -464,72 +493,117 @@
           node.append(attachments);
         }
         if (answer) {
-          const rich = make('div','markdown-body'); rich.innerHTML = answer.html;
-          rich.onclick = event => {
-            const a = event.target.closest('[data-chat-file]'); if (!a || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-            event.preventDefault(); this.app.openChatFile(a.dataset.chatFile,'file',a.getAttribute('href')?.slice(1)?a.getAttribute('href'):undefined);
-          };
-          node.append(rich); if (answer.truncated) node.append(make('small','session-muted','回答较长，此处只显示前一部分。'));
+          node.append(this.markdown(answer));
+          if (answer.truncated) node.append(make('small','session-muted','内容较长，此处只显示前一部分。'));
         }
         return node;
       });
-      if (turn.prompt || turn.promptImages?.length) message('prompt','你','user',turn.prompt,turn.promptImages);
-      for (const item of turn.messages) message('message:'+item.id,item.role === 'user'?'你 · 追加':'Agent',item.role,item.text,item.images,item.rich);
-      if (turn.answer) message('answer','Agent','assistant',undefined,undefined,turn.answer);
+      if (turn.prompt || turn.promptImages?.length) message('prompt','user',turn.prompt,turn.promptImages);
+      for (const item of turn.timeline) {
+        const key = 'activity:'+item.id;
+        if (item.kind === 'execution') rows.set(key,this.executionGroup(turn,item,entry.rows.get(key)));
+        else if (item.kind === 'user') message(key,'user',item.text,item.images);
+        else message(key,'assistant',item.text,undefined,item.rich,item.kind === 'system'?'session-system':'session-commentary');
+      }
+      if (turn.hasDetails) rows.set('overview',this.executionOverview(turn,entry.rows.get('overview')));
+      if (turn.compact) place('compact',true,() => make('p','session-muted session-compact','仅显示已保存的部分活动，完整记录请查看 Turn Preview。'));
+      if (turn.answer) message('answer','assistant',undefined,undefined,turn.answer);
       if (turn.error) place('error',turn.error,() => make('p','session-error session-turn-error',turn.error));
       if (turn.status === 'waiting_for_approval') place('approval',true,() => make('p','session-waiting','请到任务原来的飞书会话确认。'));
       if (!rows.size) place('waiting',true,() => make('div','session-muted','正在等待 Agent 的输出…'));
-      for (const [key,old] of entry.rows) if (rows.get(key) !== old) old.node.remove();
-      let next = entry.content.firstChild;
-      for (const {node} of rows.values()) {
-        if (node !== next) entry.content.insertBefore(node,next);
-        next = node.nextSibling;
-      }
+      syncRows(entry.content,entry.rows,rows);
       entry.rows = rows;
-      if (entry.details.open && entry.loaded && entry.loadedStatus !== turn.status) { entry.loaded = false; void this.loadDetail(turn.id,entry); }
-      entry.status = turn.status; return entry.node;
+      return entry.node;
     }
-    async loadDetail(id, entry) {
-      if (entry.loading || !this.task) return;
-      const task = this.task.id, generation = this.generation; entry.loading = true;
-      entry.body.replaceChildren(make('span','session-muted','正在读取执行过程…'));
+    markdown(data) {
+      const rich = make('div','markdown-body'); rich.innerHTML = data.html;
+      rich.onclick = event => {
+        const a = event.target.closest('[data-chat-file]'); if (!a || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault(); this.app.openChatFile(a.dataset.chatFile,'file',a.hash || undefined);
+      };
+      return rich;
+    }
+    executionGroup(turn,item,existing) {
+      let group = existing;
+      if (!group) {
+        group = disclosure('session-execution',''); group.node.dataset.executionGroup = item.id;
+        group.badge = make('span','session-execution-badge'); group.summary.append(group.badge);
+        group.thought = make('div','session-thought'); group.tools = make('div','session-tools'); group.rows = new Map();
+        group.body.append(group.thought,group.tools);
+        group.node.ontoggle = () => this.refreshExecutionGroup(group);
+      }
+      group.label.textContent = item.title; group.label.title = item.title;
+      const failed = item.tools.filter(tool => tool.status === 'failed').length;
+      const running = item.tools.filter(tool => tool.status === 'running').length;
+      group.badge.textContent = [item.tools.length ? `${item.tools.length} 项工具` : '', failed ? `${failed} 项失败` : running ? `${running} 项执行中` : ''].filter(Boolean).join(' · ');
+      group.badge.dataset.status = failed ? 'failed' : running ? 'running' : '';
+      group.thought.hidden = !item.reasoning;
+      group.reasoning = item.reasoning && { route:'/reasoning', params:{turn:turn.id,item:item.reasoning.id},
+        revision:JSON.stringify([item.title,item.reasoning.completed,turn.status]) };
+      const rows = new Map();
+      for (const tool of item.tools) rows.set(tool.id,this.executionTool(turn,tool,group));
+      syncRows(group.tools,group.rows,rows); group.rows = rows;
+      this.refreshExecutionGroup(group);
+      return group;
+    }
+    refreshExecutionGroup(group) {
+      if (!group.node.open) return;
+      if (group.reasoning) void this.loadExecution(group.thought,group.reasoning);
+      for (const row of group.rows.values()) if (row.node.open) void this.loadExecution(row.body,row.request);
+    }
+    executionTool(turn,tool,group) {
+      let row = group.rows.get(tool.id);
+      if (!row) {
+        row = disclosure('session-tool',''); row.node.dataset.tool = tool.id;
+        row.badge = make('span','session-execution-badge'); row.summary.append(row.badge);
+        row.node.ontoggle = () => { if (group.node.open && row.node.open) void this.loadExecution(row.body,row.request); };
+      }
+      row.label.textContent = tool.title || '工具'; row.label.title = row.label.textContent;
+      row.badge.textContent = status(tool.status); row.badge.dataset.status = tool.status;
+      row.request = {route:'/tool',params:{turn:turn.id,tool:tool.id},revision:`${tool.status}:${turn.status}`};
+      return row;
+    }
+    executionOverview(turn,existing) {
+      const row = existing || disclosure('session-execution session-overview','计划与文件变更');
+      row.request = {route:'/detail',params:{turn:turn.id},revision:turn.status};
+      row.node.ontoggle = () => { if (row.node.open) void this.loadExecution(row.body,row.request); };
+      if (row.node.open) void this.loadExecution(row.body,row.request);
+      return row;
+    }
+    async loadExecution(body, request) {
+      if (!this.task || !request || body.loading === request.revision || body.loaded === request.revision) return;
+      const generation = this.generation, task = this.task.id;
+      body.loading = request.revision;
+      if (!body.firstChild) body.append(make('p','session-muted','正在读取…'));
+      const current = () => body.isConnected && generation === this.generation && body.loading === request.revision;
       try {
-        const data = await this.fetch('/detail',{params:{task,turn:id}});
-        if (generation !== this.generation || this.turnNodes.get(id) !== entry) return;
-        entry.body.replaceChildren();
-        if (data.plan.length) {
-          const list = make('ol','session-plan'); for (const item of data.plan) list.append(make('li',null,`${item.status === 'completed'?'✓ ':''}${item.text}`)); entry.body.append(list);
+        const data = await this.fetch(request.route,{params:{task,...request.params}});
+        if (!current()) return;
+        const nodes = [];
+        if (request.route === '/reasoning') {
+          if (data.rich) nodes.push(this.markdown(data.rich));
+        } else if (request.route === '/tool') {
+          if (data.command) nodes.push(make('pre','session-tool-command',data.command));
+          const text = [...new Set([data.output,data.error].filter(Boolean))].join('\n\n');
+          if (text) nodes.push(make('pre',null,text));
+          if (!nodes.length) nodes.push(make('p','session-muted','该工具暂无输出。'));
+        } else {
+          if (data.plan.length) {
+            const list = make('ol','session-plan');
+            for (const step of data.plan) list.append(make('li',null,`${step.status === 'completed'?'✓ ':''}${step.text}`));
+            nodes.push(list);
+          }
+          for (const change of data.changes) {
+            nodes.push(change.entry ? button(change.name,() => this.app.openChatFile(change.entry,'diff'),'session-quiet') : make('div','session-muted',change.name));
+          }
         }
-        for (const tool of data.tools) {
-          const details = make('details','session-tool'), summary = make('summary',null,`${tool.title || '工具'} · ${status(tool.status)}`), output = make('div','session-tool-output');
-          details.append(summary); if (tool.command) details.append(make('pre',null,tool.command)); details.append(output); entry.body.append(details);
-          if (!tool.hasOutput) continue;
-          let loading = false, loaded = false;
-          const fetchOutput = async () => {
-            if (loading || loaded || generation !== this.generation) return;
-            loading = true; output.replaceChildren(make('span','session-muted','正在读取工具输出…'));
-            try {
-              const result = await this.fetch('/tool',{params:{task,turn:id,tool:tool.id}});
-              if (!output.isConnected || generation !== this.generation) return;
-              loaded = tool.status !== 'running'; output.replaceChildren();
-              const text = [result.output,result.error].filter(Boolean).join('\n\n');
-              if (text) output.append(make('pre',null,text)); else output.append(make('span','session-muted','该工具暂无输出。'));
-              if (result.truncated) output.append(make('p','session-muted','仅显示部分输出。完整记录请在原飞书会话打开 Turn Preview。'));
-            } catch (error) {
-              if (output.isConnected && generation === this.generation) output.replaceChildren(make('span','session-error',error.message),button('重试',fetchOutput,'session-quiet'));
-            } finally { loading = false; }
-          };
-          details.ontoggle = () => { if (details.open) void fetchOutput(); };
-        }
-        for (const change of data.changes) {
-          entry.body.append(change.entry ? button(change.name,() => this.app.openChatFile(change.entry,'diff'), 'session-quiet') : make('div','session-muted',change.name));
-        }
-        if (data.changes.length) entry.body.append(make('div','session-muted','文件名来自本轮记录，打开的是当前 Git 工作区的变更。'));
-        if (!entry.body.firstChild || data.compact) entry.body.append(make('div','session-muted',entry.body.firstChild?'此处显示已保存的执行摘要。':'暂无可显示的执行过程。'));
-        entry.loaded = true; entry.loadedStatus = entry.status;
+        if (data.truncated) nodes.push(make('p','session-muted','仅显示部分内容，完整记录请查看 Turn Preview。'));
+        body.replaceChildren(...nodes); body.loaded = request.revision;
       } catch (error) {
-        if (generation === this.generation) entry.body.replaceChildren(make('span','session-error',error.message),button('重试',() => this.loadDetail(id,entry),'session-quiet'));
-      } finally { entry.loading = false; }
+        if (current()) body.replaceChildren(make('span','session-error',error.message),button('重试',() => this.loadExecution(body,request),'session-quiet'));
+      } finally {
+        if (body.loading === request.revision) body.loading = undefined;
+      }
     }
     async loadOlder() {
       if (!this.task || !this.more || !this.turns.length || this.older.disabled) return;
@@ -564,7 +638,8 @@
       return {bottom:true};
     }
     restorePosition() {
-      if (!this.pendingPosition || !this.body?.clientHeight) return;
+      this.chatBodyHeight = this.body?.clientHeight;
+      if (!this.pendingPosition || !this.chatBodyHeight) return;
       const position = this.pendingPosition; this.pendingPosition = undefined;
       if (position.bottom) this.body.scrollTop = this.body.scrollHeight;
       else {
@@ -587,10 +662,14 @@
       this.input.disabled = !task || archived || Boolean(this.selecting);
       this.input.placeholder = archived ? '任务已归档' : !task ? '选择任务后继续' : '输入消息…';
       this.send.disabled = this.queue.disabled = blocked || !this.input.value.trim();
-      this.send.textContent = running ? '追加' : '发送';
+      const sendLabel = running ? '追加' : '发送';
+      labelButton(this.send,sendLabel,`${sendLabel}（Ctrl / ⌘ + Enter）`);
       this.stop.hidden = !running || archived;
       this.stop.disabled = blocked;
-      this.queueCount.textContent = task?.queued ? `${task.queued} 条排队` : '';
+      const queued = task?.queued || 0;
+      labelButton(this.queue,queued ? `排队（${queued} 条待处理）` : '排队');
+      this.queueCount.textContent = queued ? (queued > 99 ? '99+' : String(queued)) : '';
+      if (this.composerMirror && this.composerMirror.dataset.value !== this.input.value) this.composerMirror.dataset.value = this.input.value;
       this.opNote.replaceChildren(); this.opNote.hidden = !op?.message;
       if (op?.message) {
         this.opNote.append(make('span',op.status === 'unknown' || op.status === 'failed'?'session-error':null,op.message));
