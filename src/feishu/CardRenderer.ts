@@ -316,6 +316,8 @@ export interface AppServerReleaseCardView {
 }
 
 export class CardRenderer {
+  constructor(private readonly fileChangeUrl?: (filePath: string) => string | undefined) {}
+
   renderThreadWriterConflict(view: ThreadWriterConflictCardView): Record<string, unknown> {
     if (view.status === "released") {
       return sectionCard("任务占用已解除", [markdown([
@@ -1281,7 +1283,7 @@ export class CardRenderer {
   }
 
   renderTurn(state: TurnViewState, previewUrl?: string): Record<string, unknown> {
-    const elements = renderGroupedTurnElements(state, "hidden");
+    const elements = renderGroupedTurnElements(state, "hidden", this.fileChangeUrl);
     const footerActions: TaskListCardAction[] = [];
     if (isTurnStoppable(state.status)) {
       footerActions.push({
@@ -1382,7 +1384,7 @@ export class CardRenderer {
     } else if (state.historyDetail === "summary") {
       elements.push(markdown("当前仅保存轮次摘要，尚未加载历史执行详情。"));
     }
-    elements.push(...renderGroupedTurnElements(state, "always"));
+    elements.push(...renderGroupedTurnElements(state, "always", this.fileChangeUrl));
     if (previewUrl) elements.push(taskActionRow([turnPreviewAction(previewUrl)]));
     return turnCard(title, "blue", elements, renderTurnSubtitle(state));
   }
@@ -1777,6 +1779,7 @@ function isTurnStoppable(status: TurnViewStatus): boolean {
 function renderGroupedTurnElements(
   state: TurnViewState,
   assistantTextMode: "hidden" | "always",
+  fileChangeUrl?: (filePath: string) => string | undefined,
 ): Record<string, unknown>[] {
   const elements: Record<string, unknown>[] = [];
   const allActivities = turnActivities(state);
@@ -1800,7 +1803,7 @@ function renderGroupedTurnElements(
     ? [{ kind: "gap", id: "gap:truncated" }, ...visible.groups]
     : visible.groups;
   elements.push(...renderGroupedActivityGroups(visibleGroups, state.projectCwd));
-  if (state.fileSummary.length > 0) elements.push(fileSummaryPanel(state));
+  if (state.fileSummary.length > 0) elements.push(fileSummaryPanel(state, fileChangeUrl));
 
   if (state.approval) elements.push(...renderApprovalElements(state, state.approval));
   if (state.statusMessage) elements.push(markdown(codeBlock(state.statusMessage, 2_000)));
@@ -1909,11 +1912,24 @@ function planPanel(plan: TurnViewState["plan"]): Record<string, unknown> {
   });
 }
 
-function fileSummaryPanel(state: TurnViewState): Record<string, unknown> {
+function fileSummaryPanel(state: TurnViewState, fileChangeUrl?: (filePath: string) => string | undefined): Record<string, unknown> {
   return collapsiblePanel(
     `文件变更 · ${state.fileSummary.length}`,
     state.fileSummary
-      .map((file) => `- ${escapeMarkdownFilePath(displayFilePath(file.path, state.projectCwd))}  +${file.additions ?? 0} -${file.deletions ?? 0}`)
+      .map((file) => {
+        let label = escapeMarkdownFilePath(displayFilePath(file.path, state.projectCwd));
+        const pathApi = usesWindowsPaths(file.path, state.projectCwd ?? "") ? path.win32 : path;
+        const absolutePath = pathApi.isAbsolute(file.path) ? pathApi.normalize(file.path)
+          : state.projectCwd ? pathApi.resolve(state.projectCwd, file.path) : undefined;
+        const target = absolutePath && fileChangeUrl?.(absolutePath);
+        if (target) {
+          const url = new URL(target);
+          if (url.protocol === "http:" || url.protocol === "https:") {
+            label = `[${escapeCardHtml(label)}](${url.toString()})`;
+          }
+        }
+        return `- ${label}  +${file.additions ?? 0} -${file.deletions ?? 0}`;
+      })
       .join("\n"),
     { elementId: "turn_files" },
   );

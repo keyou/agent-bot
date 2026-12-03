@@ -1,4 +1,6 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+import path from "node:path";
+import { parseHTML } from "linkedom";
 import MarkdownIt from "markdown-it";
 import type { RuntimeSession } from "../../src/acp/AcpSessionManager.js";
 import { CardRenderer } from "../../src/feishu/CardRenderer.js";
@@ -2242,6 +2244,63 @@ describe("CardRenderer", () => {
     expect(markdownContents).toContain("D:\\dev\\shared\\config.ts  +0 -1");
     expect(markdownContents).toContain("E:\\external\\other.ts  +3 -0");
     expect(markdownContents).not.toContain("D:\\dev\\agent-bot\\src\\index.ts");
+  });
+
+  test("links trailing file summaries to resolved Diff previews without changing labels or counts", () => {
+    const running = state();
+    running.projectCwd = "D:/dev/agent-bot";
+    running.fileSummary = [
+      { path: "src/[draft]_file (x) #中文.ts", additions: 5, deletions: 2 },
+      { path: "../shared/deleted.ts", additions: 0, deletions: 3 },
+      { path: "E:/external/config.json", additions: 1 },
+    ];
+    const original = structuredClone(running);
+    const resolver = vi.fn((filePath: string) => {
+      const url = new URL("https://viewer.test/preview/file(test)");
+      url.searchParams.set("path", filePath);
+      url.searchParams.set("diff", "1");
+      return url.toString();
+    });
+    const renderer = new CardRenderer(resolver);
+    for (const card of [renderer.renderTurn(running), renderer.renderTurnDetails(running)]) {
+      const panel = collectObjects(card).find((item) => panelTitle(item).startsWith("文件变更"));
+      const content = String((panel?.elements as Array<{ content?: string }> | undefined)?.[0]?.content ?? "");
+      const { document } = parseHTML(new MarkdownIt().render(content));
+      const links = [...document.querySelectorAll("a")];
+      expect(links).toHaveLength(3);
+      expect(links.map((link) => link.textContent)).toEqual([
+        path.win32.normalize(running.fileSummary[0]!.path),
+        path.win32.resolve(running.projectCwd, "../shared/deleted.ts"),
+        path.win32.normalize("E:/external/config.json"),
+      ]);
+      for (const [index, link] of links.entries()) {
+        const url = new URL(link.getAttribute("href")!);
+        expect(url.searchParams.get("diff")).toBe("1");
+        expect(url.searchParams.get("path")).toBe(path.win32.resolve(running.projectCwd, running.fileSummary[index]!.path));
+      }
+      expect(document.querySelector("ul")?.textContent).toContain("+5 -2");
+      expect(document.querySelector("ul")?.textContent).toContain("+0 -3");
+      expect(panel).toMatchObject({ element_id: "turn_files", expanded: false });
+      expect(links[0]?.getAttribute("href")).toContain("/file(test)");
+    }
+    expect(resolver).toHaveBeenCalledWith(path.win32.resolve(running.projectCwd, running.fileSummary[1]!.path));
+    expect(running).toEqual(original);
+  });
+
+  test("keeps file summary text when the viewer is unavailable or a relative path has no project", () => {
+    const running = state();
+    expect(new CardRenderer(() => undefined).renderTurn(running)).toEqual(new CardRenderer().renderTurn(running));
+    running.projectCwd = undefined;
+    running.fileSummary = [{ path: "src/file.ts", additions: 2 }];
+    const resolver = vi.fn(() => "https://viewer.test/preview/file");
+    expect(new CardRenderer(resolver).renderTurn(running)).toEqual(new CardRenderer().renderTurn(running));
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  test("does not turn non-HTTP file resolver targets into clickable links", () => {
+    const running = state();
+    running.projectCwd = "D:/dev/agent-bot";
+    expect(new CardRenderer(() => "javascript:alert(1)").renderTurn(running)).toEqual(new CardRenderer().renderTurn(running));
   });
 
   test("preserves the Windows separator before a dot directory in the file summary", () => {
