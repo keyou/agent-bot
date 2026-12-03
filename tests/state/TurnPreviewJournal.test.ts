@@ -294,6 +294,120 @@ test("full seeded history stays available and repeated detail reads do not resca
   expect(parse).not.toHaveBeenCalled();
 });
 
+test("reuses summary checkpoints without reparsing and only replays appended records", async () => {
+  const journal = setup();
+  journal.event({ ...identity, type: "tool_output_delta", toolId: "cmd", delta: "first" });
+  const first = await journal.loadAsync("t");
+  const parse = vi.spyOn(JSON, "parse");
+  expect(await journal.loadAsync("t")).toEqual(first);
+  expect(parse).not.toHaveBeenCalled();
+  journal.event({ ...identity, type: "tool_output_delta", toolId: "cmd", delta: " second" });
+  const second = journal.load("t", false)!;
+  expect(parse).toHaveBeenCalledOnce();
+  expect(second.fullToolOutputs?.cmd).toBe("first second");
+  expect(first?.fullToolOutputs?.cmd).toBe("first");
+  expect(first?.activities.find((a) => a.kind === "tool")?.tool.output).toBe("first");
+});
+
+test("forks independent SSE checkpoints with matching revisions and complete future deltas", () => {
+  const journal = setup();
+  journal.event({ ...identity, type: "tool_output_delta", toolId: "cmd", delta: "first" });
+  const saved = journal.load("t", false)!;
+  const projection = journal.cachedProjection("t", saved.previewCursor!)!;
+  expect(journal.cachedProjection("t", saved.previewCursor! - 1)).toBeUndefined();
+  projection.apply({ kind: "event", event: { ...identity, type: "tool_output_delta", toolId: "cmd", delta: "" },
+    texts: [{ key: "tool:cmd:output", field: "delta", append: true, text: " streamed" }] }, ++projection.revision);
+  expect(projection.state?.fullToolOutputs?.cmd).toBe("first streamed");
+  expect(journal.load("t", false)?.fullToolOutputs?.cmd).toBe("first");
+  expect(saved.fullToolOutputs?.cmd).toBe("first");
+});
+
+test("replays full output deltas without rebuilding tool accounting and preserves terminal states", () => {
+  const journal = setup();
+  const statuses = journal.load("t", false)!.toolStatuses;
+  const projection = journal.cachedProjection("t", journal.load("t", false)!.previewCursor!)!;
+  const accounting = projection.state!.toolStatuses;
+  for (let i = 0; i < 1000; i++) projection.apply({ kind: "event",
+    event: { ...identity, type: "tool_output_delta", toolId: "cmd", delta: "" },
+    texts: [{ key: "tool:cmd:output", field: "delta", append: true, text: "result " }] }, ++projection.revision);
+  expect(projection.state!.toolStatuses).toBe(accounting);
+  expect(projection.state).toMatchObject({ totalToolCount: 1, completedToolCount: 0, failedToolCount: 0 });
+  expect(projection.state!.fullToolOutputs?.cmd).toHaveLength(6000);
+  expect(projection.state!.activities.find((a) => a.kind === "tool")?.tool.previewRevision).toBe(projection.revision);
+  expect(statuses).toEqual(accounting);
+  projection.apply({ kind: "event", event: { ...identity, type: "turn_completed", finalResponse: "done" }, texts: [] }, ++projection.revision);
+  const before = structuredClone(projection.state);
+  projection.apply({ kind: "event", event: { ...identity, type: "tool_output_delta", toolId: "cmd", delta: "" },
+    texts: [{ key: "tool:cmd:output", field: "delta", append: true, text: "late" }] }, ++projection.revision);
+  expect(projection.state).toEqual(before);
+});
+
+test("async cold replay yields to other requests and retains all completed output", async () => {
+  const journal = setup();
+  for (let i = 0; i < 2000; i++) journal.event({ ...identity, type: "tool_output_delta", toolId: "cmd", delta: "x".repeat(1024) });
+  journal.event({ ...identity, type: "tool_updated", tool: { ...tool, status: "completed" } });
+  journal.event({ ...identity, type: "turn_completed", finalResponse: "done" });
+  journal.flush();
+  const clock = vi.spyOn(performance, "now");
+  let tick = 0;
+  clock.mockImplementation(() => tick += 10);
+  let finished = false;
+  const pending = journal.loadAsync("t", true);
+  void pending.then(() => { finished = true; });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(finished).toBe(false);
+  const state = await pending;
+  expect(state?.fullToolOutputs?.cmd).toHaveLength(2000 * 1024);
+  expect(state).toMatchObject({ status: "completed", finalResponse: "done", totalToolCount: 1, completedToolCount: 1 });
+});
+
+test("keeps complete output and marks a bounded summary when a delta crosses exactly 6000 characters", () => {
+  const journal = setup();
+  journal.event({ ...identity, type: "tool_output_delta", toolId: "cmd", delta: "x".repeat(6000) });
+  journal.event({ ...identity, type: "tool_output_delta", toolId: "cmd", delta: "more" });
+  const state = journal.load("t")!;
+  expect(state.fullToolOutputs?.cmd).toBe("x".repeat(6000) + "more");
+  expect(state.activeTool?.output).toBe("x".repeat(5999) + "…");
+});
+
+test("concurrent async readers do not share mutable projections", async () => {
+  const journal = setup();
+  journal.load("t", false);
+  for (let i = 0; i < 1000; i++) journal.event({ ...identity, type: "tool_output_delta", toolId: "cmd", delta: "result" });
+  const [first, second] = await Promise.all([journal.loadAsync("t"), journal.loadAsync("t")]);
+  expect(first).toEqual(second);
+  expect(first?.fullToolOutputs?.cmd).toBe("result".repeat(1000));
+  expect(journal.load("t", false)).toEqual(first);
+});
+
+test("drops a summary checkpoint when its journal is removed", () => {
+  const journal = setup();
+  journal.close();
+  const reopened = new TurnPreviewJournal(journal.directory);
+  journals.push(reopened);
+  expect(reopened.load("t", false)).toBeDefined();
+  fs.unlinkSync(reopened.file("t"));
+  expect(reopened.load("t", false)).toBeUndefined();
+});
+
+test("bounds every seeded summary container without losing requested full details", () => {
+  const journal = setup();
+  const state = createTurnViewState("s", "large-seed", 1000);
+  const long = "complete ".repeat(10000);
+  const completed = { ...tool, status: "completed" as const, command: long, output: long };
+  state.activities = [{ kind: "tool", id: tool.id, tool: completed }];
+  state.completedTools = [completed];
+  state.reasoningItems = [{ itemId: "r", summary: [long], content: [long], completed: true }];
+  journal.seed(state);
+  const summary = journal.load(state.turnId, false)!;
+  expect(summary.completedTools[0]?.output).toHaveLength(6000);
+  expect(summary.activities.find((a) => a.kind === "tool")?.tool.command).toHaveLength(6000);
+  expect(summary.reasoningItems?.[0]?.content[0]).toHaveLength(6000);
+  expect(journal.load(state.turnId, "tool:cmd")?.fullToolOutputs?.cmd).toBe(long);
+  expect(journal.load(state.turnId, "reasoning:r")?.reasoningItems?.[0]?.content[0]).toBe(long);
+  expect(state.completedTools[0]?.output).toBe(long);
+});
+
 
 test("flushes batched records and fsyncs already-written data at a critical boundary", async () => {
   vi.useFakeTimers();

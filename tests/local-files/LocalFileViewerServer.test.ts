@@ -150,6 +150,34 @@ describe("LocalFileViewerServer", () => {
     } finally { controller.abort(); }
   }, 10_000);
 
+  test("starts live updates from the page checkpoint without replaying its history", async () => {
+    const directory = createTemporaryDirectory();
+    const journal = new TurnPreviewJournal(path.join(directory, "journal"));
+    const identity = { sessionId: "s", turnId: "t" };
+    journal.seed(createTurnViewState("s", "t", Date.now()));
+    journal.event({ ...identity, type: "progress", text: "old commentary", activityId: "commentary:old" });
+    const server = new LocalFileViewerServer({ host: "127.0.0.1", port: 0, stateDirectory: directory,
+      previewJournal: journal, getTurnSnapshot: () => undefined, turnPreviewPollIntervalMs: 50 });
+    servers.push(server);
+    await server.start();
+    const abort = new AbortController();
+    try {
+      const html = await (await fetch(server.createTurnPreviewUrl("t")!)).text();
+      const { document } = parseHTML(html);
+      const url = document.body.dataset.eventsUrl!;
+      const cursor = Number(new URL(url).searchParams.get("after"));
+      const read = vi.spyOn(journal, "read");
+      const events = createServerSentEventReader(await fetch(url, { signal: abort.signal }));
+      journal.event({ ...identity, type: "progress", text: "new commentary", activityId: "commentary:new" });
+      journal.flush();
+      const patch = JSON.parse(await events.next("patch")) as { content: string };
+      expect(patch.content).toContain("new commentary");
+      expect(patch.content).not.toContain("old commentary");
+      expect(read.mock.calls.length).toBeGreaterThan(0);
+      expect(read.mock.calls.every((call) => call[1]! >= cursor)).toBe(true);
+    } finally { abort.abort(); journal.close(); }
+  });
+
   test("streams only changed journal blocks, resumes at a byte cursor and serves complete lazy details", async () => {
     const directory = createTemporaryDirectory();
     const journal = new TurnPreviewJournal(path.join(directory, "journal"));

@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, type Hash } from "node:crypto";
+import { setImmediate as yieldEventLoop } from "node:timers/promises";
 import type { AgentEvent, ToolState } from "../runtime/types.js";
 import { approvalActivityId, continueTurnView, reduceTurnEvent } from "../presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
 import { normalizeTurnActivity } from "../presentation/turnActivity.js";
+import { canApplyTurnEvent } from "../presentation/turnStatus.js";
 
 type TextChange = { key: string; field: string; append: boolean; text: string };
 export type PreviewRecord =
@@ -15,12 +17,13 @@ export type PreviewRecord =
   | { kind: "event"; event: AgentEvent; texts: TextChange[] };
 type Stream = { length: number; hash: Hash };
 type Writer = { seeded?: boolean; pending: string[]; bytes: number; dirtyDisk?: boolean; streams: Map<string, Stream>; timings: Map<string, number>; timer?: NodeJS.Timeout; error?: unknown };
+type Reader = { projection: TurnPreviewProjection; offset: number; accessed: number };
 
 /** A presentation journal, not an agent/tool replay mechanism. All paths are local to this store. */
 export class TurnPreviewJournal {
   private readonly writers = new Map<string, Writer>();
   private detailExpiry?: NodeJS.Timeout;
-  private readonly detailReaders = new Map<string, { projection: TurnPreviewProjection; offset: number; accessed: number }>();
+  private readonly detailReaders = new Map<string, Reader>();
   constructor(readonly directory: string, private readonly onError: (error: unknown) => void = () => {}) {}
 
   file(turnId: string): string {
@@ -184,30 +187,64 @@ export class TurnPreviewJournal {
   }
 
   load(turnId: string, details: boolean | string = true): TurnViewState | undefined {
+    const reader = this.loadReader(turnId, details);
+    for (;;) {
+      const batch = this.read(turnId, reader.offset);
+      for (const record of batch.records) reader.projection.apply(record, ++reader.projection.revision);
+      const done = batch.end || batch.offset === reader.offset;
+      reader.offset = batch.offset;
+      if (done) return this.finishRead(turnId, details, reader);
+    }
+  }
+
+  async loadAsync(turnId: string, details: boolean | string = false): Promise<TurnViewState | undefined> {
+    const reader = this.loadReader(turnId, details);
+    let yieldedAt = performance.now();
+    for (;;) {
+      const batch = this.read(turnId, reader.offset);
+      for (const record of batch.records) reader.projection.apply(record, ++reader.projection.revision);
+      const done = batch.end || batch.offset === reader.offset;
+      reader.offset = batch.offset;
+      if (done) return this.finishRead(turnId, details, reader);
+      if (performance.now() - yieldedAt >= 8) {
+        await yieldEventLoop();
+        yieldedAt = performance.now();
+      }
+    }
+  }
+
+  cachedProjection(turnId: string, offset: number): TurnPreviewProjection | undefined {
+    const reader = this.detailReaders.get(`${turnId}:false`);
+    return reader?.offset === offset ? reader.projection.copy() : undefined;
+  }
+
+  private loadReader(turnId: string, details: boolean | string): Reader {
     this.flush(turnId);
     const cacheKey = `${turnId}:${String(details)}`;
-    const cached = typeof details === "string" ? this.detailReaders.get(cacheKey) : undefined;
-    const projection = cached?.projection ?? new TurnPreviewProjection(details);
-    let offset = cached?.offset ?? 0;
-    for (;;) {
-      const batch = this.read(turnId, offset);
-      for (const record of batch.records) projection.apply(record, ++projection.revision);
-      if (batch.end || batch.offset === offset) {
-        if (typeof details === "string") {
-          const now = Date.now();
-          for (const [key, value] of this.detailReaders) if (now - value.accessed > 60_000) this.detailReaders.delete(key);
-          this.detailReaders.delete(cacheKey);
-          if (projection.retainedTextBytes() < 16 * 1024 * 1024)
-            this.detailReaders.set(cacheKey, { projection, offset: batch.offset, accessed: now });
-          if (this.detailExpiry) clearTimeout(this.detailExpiry);
-          this.detailExpiry = setTimeout(() => this.detailReaders.clear(), 60_000);
-          this.detailExpiry.unref();
-          while (this.detailReaders.size > 4) this.detailReaders.delete(this.detailReaders.keys().next().value!);
-        }
-        return projection.state ? { ...projection.state, previewCursor: batch.offset } : undefined;
-      }
-      offset = batch.offset;
+    let cached = details !== true ? this.detailReaders.get(cacheKey) : undefined;
+    if (cached && (!fs.existsSync(this.file(turnId)) || fs.statSync(this.file(turnId)).size < cached.offset)) {
+      this.detailReaders.delete(cacheKey);
+      cached = undefined;
     }
+    // Async readers and live connections must never mutate another request's checkpoint.
+    return cached ? { ...cached, projection: cached.projection.copy() }
+      : { projection: new TurnPreviewProjection(details), offset: 0, accessed: Date.now() };
+  }
+
+  private finishRead(turnId: string, details: boolean | string, reader: Reader): TurnViewState | undefined {
+    if (details !== true) {
+      const now = Date.now();
+      for (const [key, value] of this.detailReaders) if (now - value.accessed > 60_000) this.detailReaders.delete(key);
+      const cacheKey = `${turnId}:${String(details)}`;
+      this.detailReaders.delete(cacheKey);
+      if (reader.projection.retainedTextBytes() < 16 * 1024 * 1024)
+        this.detailReaders.set(cacheKey, { ...reader, accessed: now });
+      if (this.detailExpiry) clearTimeout(this.detailExpiry);
+      this.detailExpiry = setTimeout(() => this.detailReaders.clear(), 60_000);
+      this.detailExpiry.unref();
+      while (this.detailReaders.size > 4) this.detailReaders.delete(this.detailReaders.keys().next().value!);
+    }
+    return reader.projection.state ? { ...reader.projection.state, previewCursor: reader.offset } : undefined;
   }
 
   outputAppend(turnId: string, toolId: string, after: number, through: number): string | undefined {
@@ -296,9 +333,18 @@ export class TurnPreviewProjection {
   readonly changed = new Set<string>();
   readonly removed = new Set<string>();
   private readonly text = new Map<string, string>();
+  private readonly toolPositions = new Map<string, number>();
   constructor(private readonly details: boolean | string = false) {}
+  copy(): TurnPreviewProjection {
+    const copy = new TurnPreviewProjection(this.details);
+    copy.state = this.state && structuredClone(this.state);
+    copy.revision = this.revision;
+    for (const [key, value] of this.text) copy.text.set(key, value);
+    return copy;
+  }
   retainedTextBytes(): number {
-    let bytes = 0;
+    let bytes = ((this.state?.prompt?.length ?? 0) + (this.state?.finalResponse?.length ?? 0)
+      + (this.state?.assistantText.length ?? 0)) * 2;
     for (const value of this.text.values()) bytes += value.length * 2;
     return bytes;
   }
@@ -308,11 +354,20 @@ export class TurnPreviewProjection {
 
   apply(record: PreviewRecord, revision: number): void {
     if (record.kind === "seed") {
-      this.state = { ...record.state, activities: record.state.activities.map(normalizeTurnActivity), activitiesTruncated: false };
+      this.toolPositions.clear();
+      this.state = { ...record.state, fullToolOutputs: { ...record.state.fullToolOutputs },
+        activities: record.state.activities.map(normalizeTurnActivity), activitiesTruncated: false };
       for (const change of seedTexts(record.state)) this.text.set(change.key, this.wantsFull(change.key) ? change.text : change.text.slice(0, 6000));
       if (this.details !== true) {
+        const summarizeTool = (tool: ToolState): ToolState => this.wantsFull(`tool:${tool.id}:`) ? tool : { ...tool,
+          title: tool.title.slice(0, 6000), command: tool.command?.slice(0, 6000),
+          output: tool.output?.slice(0, 6000), error: tool.error?.slice(0, 6000) };
         this.state = { ...this.state, fullToolOutputs: {}, fullToolErrors: {}, activities: this.state.activities.map((a) => a.kind === "tool"
-          ? { ...a, tool: { ...a.tool, output: a.tool.output?.slice(0, 6000), error: a.tool.error?.slice(0, 6000) } } : a) };
+          ? { ...a, tool: summarizeTool(a.tool) } : a),
+          activeTool: this.state.activeTool && summarizeTool(this.state.activeTool),
+          completedTools: this.state.completedTools.map(summarizeTool), failedTools: this.state.failedTools.map(summarizeTool),
+          reasoningItems: this.state.reasoningItems?.map((item) => this.wantsFull(`reasoning:${item.itemId}:`) ? item : { ...item,
+            summary: item.summary.map((text) => text.slice(0, 6000)), content: item.content.map((text) => text.slice(0, 6000)) }) };
       }
       if (typeof this.details === "string" && this.details.startsWith("tool:")) {
         const id = this.details.slice(5);
@@ -343,6 +398,7 @@ export class TurnPreviewProjection {
       this.changed.add(record.id);
       return;
     }
+    if (record.event.type === "tool_output_delta" && this.applyToolOutput(record, revision)) return;
     let event = { ...record.event } as AgentEvent;
     if (event.type === "tool_started" || event.type === "tool_updated") event.tool = { ...event.tool };
     if (event.type === "reasoning_completed") event = { ...event, summary: [...event.summary], content: [...event.content] };
@@ -393,6 +449,37 @@ export class TurnPreviewProjection {
     if (this.details !== true && this.state.reasoningItems) this.state.reasoningItems = this.state.reasoningItems.map((r) => ({ ...r,
       summary: r.summary.map((t) => this.wantsFull(`reasoning:${r.itemId}:`) ? t : t.slice(0, 6000)), content: r.content.map((t) => this.wantsFull(`reasoning:${r.itemId}:`) ? t : t.slice(0, 6000)) }));
     this.state.activitiesTruncated = false;
+  }
+
+  private applyToolOutput(record: Extract<PreviewRecord, { kind: "event" }>, revision: number): boolean {
+    const event = record.event;
+    const state = this.state!;
+    if (event.type !== "tool_output_delta" || !canApplyTurnEvent(state, event)
+      || state.status !== "tool_running" || state.activeTool?.id !== event.toolId) return false;
+    let index = this.toolPositions.get(event.toolId);
+    if (index === undefined || state.activities[index]?.id !== event.toolId) {
+      index = state.activities.findIndex((a) => a.kind === "tool" && a.id === event.toolId);
+      this.toolPositions.set(event.toolId, index);
+    }
+    const activity = state.activities[index];
+    if (activity?.kind !== "tool" || activity.tool.status !== "running") return false;
+    const change = record.texts[0];
+    if (record.texts.length !== 1 || change?.key !== `tool:${event.toolId}:output`) return false;
+    const previous = change.append ? this.text.get(change.key) ?? "" : "";
+    const full = this.wantsFull(change.key);
+    const output = full ? previous + change.text
+      : previous.length >= 6000 ? previous : (previous + change.text).slice(0, 6000);
+    this.text.set(change.key, output);
+    const tool = { ...activity.tool, output, previewRevision: revision };
+    state.activities[index] = { ...activity, tool };
+    state.fullToolOutputs ??= {};
+    state.fullToolOutputs[event.toolId] = output;
+    const summary = previous.length > 6000 ? state.activeTool.output
+      : output.length <= 6000 ? output : output.slice(0, 5999) + "…";
+    state.activeTool = { ...state.activeTool, output: summary,
+      previewRevision: revision };
+    this.changed.add(event.toolId);
+    return true;
   }
 }
 

@@ -614,7 +614,7 @@ export class LocalFileViewerServer {
       }
       const detailKey = requestUrl.searchParams.get("detail");
       let snapshot = recorded
-        ? journal!.load(journalId, detailKey ?? false)
+        ? await journal!.loadAsync(journalId, detailKey ?? false)
         : this.options.getTurnSnapshot?.(turnId);
       if (!recorded && this.options.loadTurnSnapshot && request.method !== "HEAD"
         && requestUrl.searchParams.get("events") !== "1" && !requestUrl.searchParams.has("detail")) {
@@ -983,14 +983,16 @@ export class LocalFileViewerServer {
     if (request.method === "HEAD") { response.end(); return; }
     response.flushHeaders();
     const language = detectTurnPreviewLanguage(request.headers["accept-language"]);
-    const projection = new TurnPreviewProjection(false);
+    let projection = new TurnPreviewProjection(false);
     let offset = 0;
     let closed = false;
     let initial = true;
     const cursor = request.headers["last-event-id"] ?? new URL(request.url!, "http://localhost").searchParams.get("after");
     if (typeof cursor === "string" && /^\d+$/u.test(cursor) && Number.isSafeInteger(Number(cursor)) && Number(cursor) > 0
       && Number(cursor) <= fs.statSync(journal.file(turnId)).size) {
-      while (offset < Number(cursor)) {
+      const cached = journal.cachedProjection(turnId, Number(cursor));
+      if (cached) { projection = cached; offset = Number(cursor); }
+      while (!cached && offset < Number(cursor)) {
         const batch = journal.read(turnId, offset, 256 * 1024, Number(cursor));
         for (const record of batch.records) projection.apply(record, ++projection.revision);
         if (batch.offset === offset) break;
