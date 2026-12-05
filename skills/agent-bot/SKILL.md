@@ -76,6 +76,7 @@ agentbot task title "<title>"
 
 - `prompt` posts the Prompt to the task's Feishu conversation before submitting it.
 - `queue` creates a later turn instead of steering the active turn. `nosteer` is an alias.
+- `task status` lists pending Prompts from the same persistent task queue used by Workspace and Feishu. Workspace and CLI enqueues refresh open Feishu queue cards.
 - The Feishu `/status` card includes `Preview` for the active or latest Turn when a saved preview and the file viewer are available; opening it does not switch or control the task.
 - `stop` requests an Agent interrupt; it does not kill the Agent process.
 - `release` sends a Lark confirmation card for releasing the Agent's shared App Server. It never releases automatically; the user must click **Release** or **Release Now** on the card.
@@ -165,7 +166,8 @@ agentbot schedule edit <schedule-id> --cron "0 10 * * 1-5" --prompt "Check the b
 - `add` may omit `--task` inside an Agent Bot Agent. Bind the requested existing task; never fork or replace it to create a schedule.
 - Creation/editing sends a draft confirmation card to the task's original conversation. Wait for the owner to confirm; do not activate drafts on their behalf.
 - Plan details contain plan-editing controls; run history only contains per-run detail and verification actions. Use the card's navigation to switch views or refresh the current view.
-- `edit` replaces the entire specification. Preserve unchanged fields from `show`. Specify exactly one of five-field `--cron` and offset-aware ISO `--at`; Prompts are limited to 1,000 characters.
+- `edit` replaces the timing and Prompt specification and retains saved attachments. Preserve unchanged fields from `show`. Specify exactly one of five-field `--cron` and offset-aware ISO `--at`. Recurring plans accept optional offset-aware `--starts-at` and `--ends-at`. CLI and Workspace accept up to 24,000 Prompt characters. Feishu's editing form accepts 1,000 replacement characters and can retain a longer existing Prompt.
+- The Workspace clock uses the same scheduled jobs and run history. A Workspace chat draft can include images, files, and annotations. The schedule stores copies of those attachments for later runs, including across restarts.
 - Agent Bot persists timezone and reply route, uses the task's execution-time settings, queues without steering, skips overlap, and expires starts after `--max-delay` minutes (default 60).
 - At execution start, Agent Bot posts the original Prompt to the saved conversation/topic before the thinking card and model submission. Queueing alone sends nothing; recovery and approved-plan continuation do not repost it. Failed Prompt delivery prevents submission and pauses enabled plans.
 - Missed slots are skipped by default. Use `--catch-up <minutes>` only when requested; it permits only the latest missed slot within the window and maximum start deadline.
@@ -203,6 +205,19 @@ agentbot task shell "<command>"
 
 Paths are resolved from the selected task's working directory; `~` means the operating-system user's home directory. `file` sends the file to the task's Feishu conversation. `shell` runs in the task directory.
 
+### Record directories used by the task
+
+When a conversation spans multiple projects, identify directories the user asks you to work in or that you actually use for the task. Verify each path on disk and record each distinct top-level Git worktree or project root. Git roots take precedence over nested project markers such as `package.json` or `.vscode`. Use `--user-directory` only for a specific user document or data folder relevant to the task that has no project marker. Skip paths mentioned only as examples, the home directory itself, system or repo temporary directories, scratch trees, dependency caches and tool output directories. Record only the narrow directory needed for the work.
+
+```powershell
+agentbot task metadata directory add "<project root>"
+agentbot task metadata directory add "<user folder>" --user-directory
+agentbot task metadata directory list --json
+agentbot task metadata directory remove <id>
+```
+
+Use `--task <task>` when targeting a task explicitly. Repeatedly adding the same resolved root keeps one record. These records appear under **Task directories** in Workspace's right-side **+** tab. Recording a directory does not change the task's working directory.
+
 For group mention-only mode (ordinary @ Prompts also receive bounded recent text/images from the current group or topic; scan newest to oldest and stop at the first message already submitted to the current task/branch, without reading older pages; requires Feishu history/group-message access; `/mute off` disables enrichment):
 
 ```powershell
@@ -230,6 +245,12 @@ In Feishu, `/update` checks npm’s latest stable and Alpha releases and display
 
 `update` is only for npm-installed Agent Bot packages. It verifies the new package, sends a safe-restart card, waits for active tasks, and restarts immediately when the service is already idle. It automatically restores the prior version if activation fails. It refuses source checkouts and `npm link` installations.
 
+Outside Agent Bot, `agentbot update` stays attached to progress until installation and service-readiness checks finish; failure or rollback returns a nonzero exit code with a concrete reason. `--json` outputs the final result on stdout and progress on stderr. `--background` returns after scheduling and prints log/result paths. Inside Agent Bot, updates always return after scheduling so the current task can finish without blocking its own safe update. Feishu `/update` updates its original card through preparation, installation and rollback, including failure reasons even while the service is offline. Never perform a real global update merely to test updater code; use isolated fixtures.
+
+Update handoff allows 10 seconds for recorded old processes to exit, then force-terminates the remaining recorded PIDs and verifies exit before installation. Normal safe scheduling still waits for active tasks; this timeout applies after handoff, not while waiting for tasks. An installation attempt starts the new service on success or the restored old/backup service on failure, including previously offline Profiles. Update checkpoints restore interrupted tasks in their original conversations without the ordinary 20-minute recovery limit, while preserving user Stop and verified execution safeguards. Do not implement this with process-tree killing: the old Worker is also the updater's parent.
+
+Download, candidate installation, validation and backup failures after acquiring the update lock also schedule a safe restart of the current version, or start it if offline, while reporting the original error. Invalid requests, unsupported installations and lock conflicts do not restart the service.
+
 The Feishu service also checks stable npm `latest` once daily at a persisted random time between 10:00 and 17:00 (server local time). A new version sends the owner a private release-notes card with 60 seconds to cancel. If not cancelled, preparation runs in the background and activation waits for tasks, final deliveries, and the quiet inbound window before restarting. Each version is notified once per Profile; cancellation survives restarts. An interrupted countdown resumes with a fresh minute on the same card. No private recipient, unconfirmed notification delivery, or missing release notes means no automatic installation. Source/npm-link protections still apply. Set `updates.enabled: false` in the Profile config and safely restart to disable checks. Do not bypass the countdown or idle gate.
 
 Autostart is Profile-specific. Use `server autostart enable` for login startup, `server autostart enable --linger` on Linux only when the user explicitly requests startup before login, and `server autostart disable` to remove registration without stopping the current Server. Disabling Agent Bot autostart must not disable Linux user lingering because other services may use it.
@@ -238,7 +259,7 @@ macOS LaunchAgents use `ProcessType=Standard`, never `Background`, because Agent
 
 Use safe restart by default. Prefer `agentbot task restart` when hosted so the current task is resolved automatically. Use `--immediate` or `task restart --force` only when the user explicitly accepts interruption.
 
-Safe restart waits for incoming-message handlers and card actions as well as tasks and deliveries, and rechecks activity after notifications before pausing dispatch. Late handoff messages are persisted with their routing and attachments. Only recent, provably unprocessed ordinary messages with unchanged task/Stop boundaries and no newer conversation/shared-task message resume automatically within twenty minutes; the guards are rechecked after asynchronous preparation. A provably unprocessed Stop is honored before Turn recovery. Already handed-off work uses existing Turn/queue recovery. Ambiguous messages and commands are not blindly replayed. Do not delete deduplication records or resend old instructions to force recovery.
+Safe restart waits for incoming-message handlers and card actions as well as tasks and deliveries, and rechecks activity after notifications before pausing dispatch. Feishu and Workspace still accept manual messages while waiting; new messages delay the restart and reset the quiet window. Feishu messages received during the final handoff are persisted with their routing and attachments. Workspace submissions rejected at handoff can be retried after the service returns. Only recent, provably unprocessed ordinary messages with unchanged task/Stop boundaries and no newer conversation/shared-task message resume automatically within twenty minutes; the guards are rechecked after asynchronous preparation. A provably unprocessed Stop is honored before Turn recovery. Already handed-off work uses existing Turn/queue recovery. Ambiguous messages and commands are not blindly replayed. Do not delete deduplication records or resend old instructions to force recovery.
 
 The safe-restart card has matching `Cancel` and `ForceRestart` actions. Clicking `ForceRestart` explicitly accepts interruption and immediately executes the pending restart (including an already-prepared update), bypassing task, final-delivery, and quiet-window waits. Do not click it without the user's explicit request. Stale or already-triggered plans are rejected.
 

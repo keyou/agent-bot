@@ -6,9 +6,21 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- Simplify Workspace chat by removing repeated speaker labels and showing commentary and collapsible tool groups in execution order. Use saved reasoning summaries as group titles, and load reasoning and command output on demand.
+- Expand Workspace task workflows with deferred new-task creation, model and reasoning selection, turn-scoped Fork/Reset, shared queue editing, task metrics, and Markdown answer copy/download/share actions. Keep the original Feishu task and conversation routing intact.
 
-- Keep the Workspace chat composer to one line until its text wraps or adds a line break. Share one rounded border with the inline action buttons, and float the jump-to-latest arrow above the composer without reducing the space for messages.
+- Support Workspace draft images, ordinary files and selection annotations, including attachment-only submissions. Preserve drafts across refreshes and safe restarts, retain request IDs on retries, and reject steering when its original Turn has ended.
+
+- Manage the same Agent Bot schedules from Workspace, including recurrence, start/end windows, attachments, run history and shared queue behavior. Validate attachments before dispatch and keep the default latest-start deadline at sixty minutes.
+
+- Stream commentary and execution groups into existing Workspace rows, preserve reading positions and expanded tools, and page large command/output/error logs on demand. Reconcile missed Turns without displaying a live tail across a history gap.
+
+- Refresh file trees and visible previews through bounded caches and lightweight change notifications, with conservative preloading on mobile and metered connections. Add directory tabs, file/command search, embedded-terminal search shortcuts and task-directory metadata with an existing-database migration.
+
+- Share live Markdown updates, answer export controls and readable tool-command formatting between previews. Preserve recorded file patches and reliable tool timestamps, improve syntax highlighting and code fonts, and avoid fabricating durations from zero timestamps.
+
+- Show a compact plain-text model and reasoning line before the Agent waiting message on new thinking cards. Simplify safe-restart blockers to task titles and current Prompts, mark queued image attachments, and improve changed-file labels and local image links.
+
+- Make CLI and Feishu updates report preparation, installation, service-readiness and rollback results. Use a SQLite-free observer on Windows, verify recorded old processes exit before replacing native modules, restore and start the previous version on failure, and preserve guarded update-recovery checkpoints without overriding user Stop.
 
 ## [0.1.27-alpha.3] - 2026-12-02
 
