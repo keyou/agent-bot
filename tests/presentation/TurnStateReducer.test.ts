@@ -22,6 +22,34 @@ function event(type: AgentEvent["type"], fields: Record<string, unknown>): Agent
 }
 
 describe("TurnStateReducer", () => {
+  test("preserves the turn's execution settings through hydration and snapshot compaction", () => {
+    const initial = createTurnViewState("s1", "turn_1", 1000, undefined, undefined, undefined,
+      "Prompt", "TraeX", "selected-model", undefined, "trae", "high");
+    const settings = { agentLabel: "TraeX", model: "selected-model", modelProvider: "trae", reasoningEffort: "high" };
+    expect(initial).toMatchObject(settings);
+    const hydrated = hydrateTurnViewState(initial, { turnId: "turn_1", status: "completed", items: [], finalResponse: "Done" });
+    expect(hydrated).toMatchObject(settings);
+    expect(compactTurnView(hydrated)).toMatchObject(settings);
+  });
+
+  test("measures zero-timestamp tools from receipt time and preserves that start on completion", () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1796304850000);
+    try {
+      let state = createTurnViewState("s1", "turn_1", 1796304840000);
+      state = reduceTurnEvent(state, event("tool_started", { tool: tool("read", "Read", "running", { startedAt: 0, completedAt: 0 }) }));
+      expect(state.activeTool).toMatchObject({ startedAt: 1796304850000, completedAt: undefined });
+      now.mockReturnValue(1796304853707);
+      state = reduceTurnEvent(state, event("tool_updated", { tool: tool("read", "Read", "completed", { startedAt: 0, completedAt: 0 }) }));
+      expect(state.completedTools[0]).toMatchObject({ startedAt: 1796304850000, completedAt: 1796304853707 });
+    } finally { now.mockRestore(); }
+  });
+
+  test("does not invent the missing start of a historical zero-timestamp tool", () => {
+    let state = createTurnViewState("s1", "turn_1", 1796304840000);
+    state = reduceTurnEvent(state, event("tool_started", { tool: tool("read", "Read", "running", { startedAt: 0 }) }), true, true);
+    state = reduceTurnEvent(state, event("tool_updated", { tool: tool("read", "Read", "completed", { startedAt: 0, completedAt: 1796304853707 }) }), true, true);
+    expect(state.completedTools[0]).toMatchObject({ startedAt: undefined, completedAt: 1796304853707 });
+  });
   test.each([false, true])("keeps three genuine commentaries outside the recent activity window (legacy systems=%s)", (legacy) => {
     const input = createTurnViewState("s1", "turn_1", 1000);
     input.activities = [

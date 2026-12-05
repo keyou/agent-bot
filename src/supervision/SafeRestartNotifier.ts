@@ -143,12 +143,15 @@ export class SafeRestartNotifier {
       ? []
       : this.store.listAllSessions()
         .filter((session) => this.store.sessionBlocksSafeRestart(session.localSessionId))
-        .map((session) => ({
-          id: session.remoteSessionId ?? session.localSessionId,
-          localSessionId: session.localSessionId,
-          isRunning: session.status === "running",
-          title: session.title,
-        }));
+        .map((session) => {
+          const isRunning = session.status === "running";
+          const attempt = isRunning ? this.store.findIncompleteTurnAttemptForSession(session.localSessionId) : undefined;
+          const turnId = attempt ? attempt.turnId ?? attempt.pendingTurnId : session.lastTurnId;
+          const summary = isRunning && turnId ? this.store.getTurnPromptSummary(turnId) : undefined;
+          const prompt = summary && !["completed", "cancelled", "failed"].includes(summary.status ?? "")
+            ? summary.prompt ?? attempt?.promptText : attempt?.promptText;
+          return { localSessionId: session.localSessionId, isRunning, title: session.title, prompt };
+        });
     await Promise.all(targets.map(async ({ contextKey, replyMessageId, reason }) => {
       const card = this.renderer.renderSafeRestartStatus({
         scheduleId: status.scheduleId,

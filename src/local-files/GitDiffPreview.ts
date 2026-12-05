@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { highlightPreviewCode, highlightTextLines, MAX_PREVIEW_HIGHLIGHT_BYTES, syntaxLanguageFor } from "./PreviewSyntaxHighlight.js";
 
 const runFile = promisify(execFile);
 const MAX_DIFF_BYTES = 1024 * 1024;
@@ -56,6 +57,35 @@ export async function readGitFileDiff(filePath: string): Promise<string | undefi
 }
 
 type DiffLine = { kind: "context" | "addition" | "deletion"; text: string; oldNumber?: number; newNumber?: number };
+
+const PATCH_HUNK_START = /(?=^@@(?:[ \t]|$))/mu;
+
+export function highlightRecordedPatch(patch: string, filePath: string, originalPath: string): string | undefined {
+  if (Buffer.byteLength(patch, "utf8") > MAX_PREVIEW_HIGHLIGHT_BYTES) return undefined;
+  const normalized = patch.replace(/\r\n?/gu, "\n");
+  if (!PATCH_HUNK_START.test(normalized)) {
+    const language = normalized.startsWith("diff --git ") ? "diff" : syntaxLanguageFor(filePath) ?? "diff";
+    return highlightPreviewCode(normalized, language) || undefined;
+  }
+  return normalized.split(PATCH_HUNK_START).map((block) => {
+    if (!block.startsWith("@@")) return highlightPreviewCode(block, "diff") || escapeHtml(block);
+    const [header, ...lines] = block.split("\n");
+    // Each side gets its own syntax state, including context shared by both sides of the hunk.
+    const before = highlightTextLines(lines.filter((line) => /^[ -]/u.test(line)).map((line) => line.slice(1)).join("\n"), originalPath);
+    const after = highlightTextLines(lines.filter((line) => /^[ +]/u.test(line)).map((line) => line.slice(1)).join("\n"), filePath);
+    let oldLine = 0;
+    let newLine = 0;
+    const rows = lines.map((line) => {
+      switch (line[0]) {
+        case "-": return `<span class="hljs-deletion">-${before[oldLine++]}</span>`;
+        case "+": return `<span class="hljs-addition">+${after[newLine++]}</span>`;
+        case " ": oldLine++; return ` ${after[newLine++]}`;
+        default: return escapeHtml(line);
+      }
+    });
+    return [`<span class="hljs-meta">${escapeHtml(header!)}</span>`, ...rows].join("\n");
+  }).join("");
+}
 
 export function renderGitFileDiff(diff: string, currentText: string, highlight?: (text: string) => string[]): string | undefined {
   const source = splitLines(currentText.replace(/^\uFEFF/u, ""));
@@ -117,7 +147,9 @@ export function renderGitFileDiff(diff: string, currentText: string, highlight?:
     const text = row.kind === "deletion" ? before?.[row.oldNumber! - 1] : after?.[row.newNumber! - 1];
     return `<span class="line diff-${row.kind}" id="${id}">${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${text ?? escapeHtml(row.text)}</span></span>`;
   }).join("");
-  return `<pre class="code git-diff" aria-label="Git diff"><code>${content}</code></pre>`;
+  const oldNumberWidth = Math.max(2, String(oldLine - 1).length);
+  const newNumberWidth = Math.max(2, String(newLine - 1).length);
+  return `<pre class="code git-diff" aria-label="Git diff" style="--old-line-number-width:${oldNumberWidth}ch;--new-line-number-width:${newNumberWidth}ch"><code>${content}</code></pre>`;
 }
 
 function splitLines(value: string): string[] {
@@ -130,15 +162,11 @@ function escapeHtml(value: string): string {
 
 export const GIT_DIFF_PREVIEW_CSS = `
 .git-diff .line { display:flex; width:max-content; min-width:100%; padding-right:16px; }
-.git-diff .diff-number { display:inline-block; flex:0 0 4.5em; width:4.5em; padding:0 10px; text-align:right; color:#6e7781; border-right:1px solid #d8dee4; text-decoration:none; user-select:none; }
+.git-diff .diff-number { display:inline-block; flex:none; box-sizing:content-box; width:var(--new-line-number-width, 2ch); padding:0 6px; text-align:right; color:var(--git-diff-gutter-text, light-dark(#6e7781, #8b949e)); border-right:1px solid var(--git-diff-gutter-border, light-dark(#d8dee4, #3a3b3d)); text-decoration:none; user-select:none; }
+.git-diff .diff-number:first-child { width:var(--old-line-number-width, 2ch); }
 .git-diff .diff-marker { flex:0 0 2em; width:2em; text-align:center; user-select:none; }
 .git-diff .diff-text { white-space:pre; }
-.git-diff .diff-addition { background:#dafbe1; color:#116329; }
-.git-diff .diff-deletion { background:#ffebe9; color:#a40e26; }
-@media (max-width:640px) { .git-diff .diff-number { flex-basis:3.5em; width:3.5em; padding:0 6px; } }
-@media (prefers-color-scheme:dark) {
-  .git-diff .diff-number { color:#8b949e; border-color:#3a3b3d; }
-  .git-diff .diff-addition { background:#033a16; color:#aff5b4; }
-  .git-diff .diff-deletion { background:#67060c; color:#ffdcd7; }
-}
+.git-diff .diff-addition { background:var(--git-diff-added-bg, light-dark(#dafbe1, #033a16)); color:var(--git-diff-added-text, light-dark(#116329, #aff5b4)); }
+.git-diff .diff-deletion { background:var(--git-diff-removed-bg, light-dark(#ffebe9, #67060c)); color:var(--git-diff-removed-text, light-dark(#a40e26, #ffdcd7)); }
+@media (max-width:640px) { .git-diff .diff-number { padding:0 4px; } }
 `;

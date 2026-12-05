@@ -55,7 +55,7 @@ export interface ToolState {
   startedAt?: number;
   completedAt?: number;
   imagePath?: string;
-  files?: Array<{ path: string; additions?: number; deletions?: number }>;
+  files?: Array<{ path: string; moveTo?: string; additions?: number; deletions?: number; patch?: string; patchTruncated?: true }>;
 }
 
 export interface ApprovalRequest {
@@ -319,6 +319,7 @@ export interface AgentRuntime {
   listRemoteSessions?(input?: { searchTerm?: string; cursor?: string; limit?: number }): Promise<RemoteSessionPage>;
   readRemoteSession?(remoteSessionId: string, view?: "metadata" | "latest" | "latest-full"): Promise<RemoteSessionSummary>;
   readRemoteSessionMetrics?(remoteSessionId: string): Promise<RemoteSessionMetrics>;
+  getSessionStorageBytes?(localSessionId: string): number | undefined;
   readRemoteForkSource?(remoteSessionId: string): Promise<RemoteSessionSummary>;
   listRemoteTurnSummaries?(remoteSessionId: string, input: { cursor?: string; limit: number }): Promise<RemoteTurnPage>;
   readConversation?(remoteSessionId: string, throughTurnId?: string): AsyncIterable<ConversationTurn>;

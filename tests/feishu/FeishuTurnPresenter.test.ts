@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TurnPreviewJournal } from "../../src/state/TurnPreviewJournal.js";
+import { OutboundRouter } from "../../src/presentation/OutboundRouter.js";
 
 function completed(finalResponse = "answer"): AgentEvent {
   return { type: "turn_completed", sessionId: "s1", turnId: "turn_1", finalResponse, durationMs: 1_000 };
@@ -676,7 +677,10 @@ describe("FeishuTurnPresenter", () => {
     expect(historyCard).toContain("http://127.0.0.1:3210/view/log?sig=signed");
   });
 
-  test.each([false, true])("resolves relative report links in cards and final replies (topic: %s)", async (topic) => {
+  test.each([
+    [false, "outputs/jev-ultrafast-vs-aha-bua.md"], [true, "outputs/jev-ultrafast-vs-aha-bua.md"],
+    [false, ".tmp/workspace-compact-tools.png"], [true, ".tmp/workspace-compact-tools.png"],
+  ] as const)("resolves relative file links in cards and final replies (topic: %s, file: %s)", async (topic, file) => {
     const { outbound } = createFixture();
     const store = new MemoryStore();
     const viewerUrl = "http://127.0.0.1:3210/preview/report?path=report.md";
@@ -688,7 +692,7 @@ describe("FeishuTurnPresenter", () => {
     presenter.registerSession("s1", "chat_id:c1", undefined, projectCwd);
     const replyTarget = { messageId: "topic_root", replyInThread: true } as const;
     if (topic) await presenter.startPendingTurn("s1", "chat_id:c1", undefined, replyTarget);
-    const markdown = "[查看研究报告](outputs/jev-ultrafast-vs-aha-bua.md)";
+    const markdown = `[查看文件](${file})`;
     await presenter.onEvent({ type: "turn_started", sessionId: "s1", turnId: "turn_1", startedAt: Date.now() });
     await presenter.onEvent({
       type: "progress", sessionId: "s1", turnId: "turn_1", activityId: "commentary:report", text: markdown,
@@ -696,14 +700,14 @@ describe("FeishuTurnPresenter", () => {
     await presenter.flushAll();
     expect(JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1)?.[1])).toContain(viewerUrl);
     await presenter.onEvent(completed(markdown));
-    const normalized = `[查看研究报告](${viewerUrl})`;
+    const normalized = `[查看文件](${viewerUrl})`;
     if (topic) {
       expect(outbound.replyMarkdown).toHaveBeenCalledExactlyOnceWith("chat_id:c1", replyTarget, normalized, expect.any(String));
       expect(outbound.sendMarkdown).not.toHaveBeenCalled();
     } else {
       expect(outbound.sendMarkdown).toHaveBeenCalledExactlyOnceWith("chat_id:c1", normalized, expect.any(String));
     }
-    expect(localFileUrl).toHaveBeenCalledWith(`${projectCwd}\\outputs\\jev-ultrafast-vs-aha-bua.md`, undefined);
+    expect(localFileUrl).toHaveBeenCalledWith(projectCwd + String.fromCharCode(92) + file.replaceAll("/", String.fromCharCode(92)), undefined);
     expect(store.getTurnSnapshot("turn_1")).toMatchObject({ finalResponse: markdown, projectCwd });
     expect(JSON.stringify(store.getTurnSnapshot("turn_1"))).not.toContain(viewerUrl);
     await presenter.showDetails("chat_id:c1", "turn_1");
@@ -854,9 +858,10 @@ describe("FeishuTurnPresenter", () => {
     );
   });
 
-  test("reuses the immediate starting card when the real turn id arrives", async () => {
+  test("reuses the immediate starting card and Workspace request ID when the real turn id arrives", async () => {
     const { presenter, outbound, store } = createFixture();
-    await presenter.startPendingTurn("s1", "chat_id:c1");
+    const request = "b9da5eec-3f50-453d-88ba-713049707947";
+    await presenter.startPendingTurn("s1", "chat_id:c1", undefined, undefined, "Workspace prompt", undefined, request);
     const pendingTurnId = (store.saveTurnSnapshot as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as string;
     await presenter.onEvent({ type: "turn_started", sessionId: "s1", turnId: "turn_1", startedAt: Date.now() - 1_000 });
     expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
@@ -864,7 +869,7 @@ describe("FeishuTurnPresenter", () => {
       pendingTurnId,
       "turn_1",
       "s1",
-      expect.objectContaining({ turnId: "turn_1", status: "running" }),
+      expect.objectContaining({ turnId: "turn_1", status: "running", promptRequestId: request, prompt: "Workspace prompt" }),
       "chat_id:c1",
     );
     await vi.waitFor(() => expect(outbound.updateInteractiveCard).toHaveBeenCalled());
@@ -900,28 +905,34 @@ describe("FeishuTurnPresenter", () => {
       .toContain("正在连接 TraeX…");
   });
 
-  test("updates pending model and Provider snapshots without relabeling running or completed turns", async () => {
+  test("updates pending execution settings without relabeling running or completed turns", async () => {
     const { outbound } = createFixture();
     const store = new MemoryStore();
     const presenter = new FeishuTurnPresenter(outbound, store, undefined, { criticalGapMs: 0 });
-    presenter.registerSession("s1", "chat_id:c1", undefined, undefined, "Codex", "old-model", "openai");
+    const router = new OutboundRouter([{ matches: () => true, outbound, presenter }]);
+    router.registerSession("s1", "chat_id:c1", undefined, undefined, "Codex", "old-model", "openai", "high");
     const pendingId = await presenter.startPendingTurn("s1", "chat_id:c1");
-    expect(store.getTurnSnapshot(pendingId!)).toMatchObject({ model: "old-model", modelProvider: "openai" });
-    presenter.updateSessionModel("s1", "new-model");
-    presenter.updateSessionModel("s1", undefined, "azure");
-    expect(store.getTurnSnapshot(pendingId!)).toMatchObject({ model: "new-model", modelProvider: "azure" });
+    expect(store.getTurnSnapshot(pendingId!)).toMatchObject({ model: "old-model", modelProvider: "openai", reasoningEffort: "high" });
+    expect(JSON.stringify(vi.mocked(outbound.sendInteractiveCard).mock.calls[0]?.[1])).toContain("Model: old-model · high");
+    router.updateSessionModel("s1", "old-model", "openai", "xhigh");
+    expect(store.getTurnSnapshot(pendingId!)).toMatchObject({ model: "old-model", modelProvider: "openai", reasoningEffort: "xhigh" });
+    router.updateSessionModel("s1", "new-model", undefined, "high");
+    router.updateSessionModel("s1", undefined, "azure", "xhigh");
+    expect(store.getTurnSnapshot(pendingId!)).toMatchObject({ model: "new-model", modelProvider: "azure", reasoningEffort: "xhigh" });
     await presenter.onEvent({ type: "turn_started", sessionId: "s1", turnId: "turn_1", startedAt: Date.now() });
-    presenter.updateSessionModel("s1", "next-model", "other");
-    expect(store.getTurnSnapshot("turn_1")).toMatchObject({ model: "new-model", modelProvider: "azure" });
+    router.updateSessionModel("s1", "next-model", "other", "low");
+    expect(store.getTurnSnapshot("turn_1")).toMatchObject({ model: "new-model", modelProvider: "azure", reasoningEffort: "xhigh" });
     await presenter.onEvent(completed());
     const nextPendingId = await presenter.startPendingTurn("s1", "chat_id:c1");
-    expect(store.getTurnSnapshot(nextPendingId!)).toMatchObject({ model: "next-model", modelProvider: "other" });
-    expect(store.getTurnSnapshot("turn_1")).toMatchObject({ model: "new-model", modelProvider: "azure", status: "completed" });
+    expect(store.getTurnSnapshot(nextPendingId!)).toMatchObject({ model: "next-model", modelProvider: "other", reasoningEffort: "low" });
+    router.updateSessionModel("s1", "next-model", "other", undefined);
+    expect(store.getTurnSnapshot(nextPendingId!)).toMatchObject({ reasoningEffort: undefined });
+    expect(store.getTurnSnapshot("turn_1")).toMatchObject({ model: "new-model", modelProvider: "azure", reasoningEffort: "xhigh", status: "completed" });
     await presenter.failPendingTurn("s1", "test cleanup");
     presenter.unregisterSession("s1");
     presenter.registerSession("s1", "chat_id:c1");
     const unknownId = await presenter.startPendingTurn("s1", "chat_id:c1");
-    expect(store.getTurnSnapshot(unknownId!)).toMatchObject({ model: undefined, modelProvider: undefined });
+    expect(store.getTurnSnapshot(unknownId!)).toMatchObject({ model: undefined, modelProvider: undefined, reasoningEffort: undefined });
     await presenter.failPendingTurn("s1", "test cleanup");
   });
 

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ModelQueueStatus, PlanStep, ToolState } from "../runtime/types.js";
+import { toolTimestamp } from "../utils/toolTimestamp.js";
 import { readTaskNotification, readTaskNotifications, type TaskNotificationActivity } from "./TraeTaskNotification.js";
 
 // Optional TraeX extension; ordinary Codex notifications need no queue fields.
@@ -235,7 +236,7 @@ export function mapCodexNotification(method: string, params: unknown): MappedCod
       return { kind: "agent_message_phase", threadId, turnId, itemId, phase };
     }
     const phase = method === "item/started" ? "started" : "updated";
-    const tool = mapTool(params.item, phase, numberValue(params.startedAtMs), numberValue(params.completedAtMs));
+    const tool = mapTool(params.item, phase, toolTimestamp(params.startedAtMs), toolTimestamp(params.completedAtMs));
     if (!tool) return undefined;
     return {
       kind: "tool",
@@ -315,11 +316,19 @@ function mapTool(
     };
   }
   if (type === "fileChange") {
+    let patchBudget = 16_000;
     const files = Array.isArray(item.changes)
       ? item.changes.flatMap((change): NonNullable<ToolState["files"]> => {
           if (!isRecord(change) || typeof change.path !== "string") return [];
-          const diff = stringValue(change.diff) ?? "";
-          return [{ path: change.path, additions: countDiff(diff, "+"), deletions: countDiff(diff, "-") }];
+          const kind = isRecord(change.kind) ? change.kind : undefined;
+          const file = { path: change.path, moveTo: stringValue(kind?.move_path) };
+          const diff = stringValue(change.diff);
+          if (diff === undefined) return [file];
+          const limit = Math.min(patchBudget, 4_000);
+          const patch = diff.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
+          patchBudget -= patch.length;
+          return [{ ...file, ...countDiff(diff, kind?.type), patch: patch || undefined,
+            patchTruncated: diff.length > patch.length ? true : undefined }];
         })
       : [];
     return { id, title: `修改 ${files.length} 个文件`, kind: "file_change", status, files, startedAt, completedAt };
@@ -502,8 +511,19 @@ function mapToolStatus(value: unknown, phase: "started" | "updated"): ToolState[
   return phase === "updated" ? "completed" : "running";
 }
 
-function countDiff(diff: string, prefix: "+" | "-"): number {
-  return diff.split("\n").filter((line) => line.startsWith(prefix) && !line.startsWith(`${prefix}${prefix}${prefix}`)).length;
+function countDiff(diff: string, kind: unknown): { additions: number; deletions: number } {
+  const lines = diff.split("\n");
+  if (kind === "add" || kind === "delete") {
+    const length = diff ? lines.length - Number(diff.endsWith("\n")) : 0;
+    return kind === "add" ? { additions: length, deletions: 0 } : { additions: 0, deletions: length };
+  }
+  let additions = 0, deletions = 0, hunk = false;
+  for (const line of lines) {
+    if (line.startsWith("@@ ")) hunk = true;
+    else if (line[0] === "+" && (hunk || !line.startsWith("+++"))) additions++;
+    else if (line[0] === "-" && (hunk || !line.startsWith("---"))) deletions++;
+  }
+  return { additions, deletions };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

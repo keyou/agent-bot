@@ -25,6 +25,15 @@ function state(tool?: Partial<ToolState>): TurnViewState {
 }
 
 describe("Turn Preview", () => {
+  test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])("shows unknown timing for saved invalid tool starts (%s)", (startedAt) => {
+    const { content } = renderTurnPreviewSnapshot(state({ startedAt, completedAt: 1796304853707 }));
+    expect(content).toContain('class="tool-header-timing">?</span>');
+    expect(content).toContain('class="tool-footer-timing">?</span>');
+    expect(content).toContain('title="开始时间">未知</span>');
+    expect(content).not.toContain("1970-");
+    expect(content).not.toContain("29938414");
+    expect(content).not.toContain("data-live-tool-duration");
+  });
   test.each(["zh", "en"] as const)("quotes system notices but leaves steer messages unquoted with a user icon (%s)", (language) => {
     const input = state();
     input.activities = [

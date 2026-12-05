@@ -335,6 +335,16 @@ export class FeishuMessageClient implements FeishuOutbound {
     return this.sendMessage(contextKey, "file", { file_key: fileKey });
   }
 
+  async sendPromptImages(contextKey: string, text: string, files: string[], target?: MessageReplyTarget, onPosting?: () => void): Promise<string | undefined> {
+    const keys = await Promise.all(files.map((file) => this.uploadImageCached(file)));
+    const content = { zh_cn: { content: [
+      ...(text ? [[{ tag: "text", text }]] : []),
+      ...keys.map((image_key) => [{ tag: "img", image_key }]),
+    ] } };
+    onPosting?.();
+    return target ? this.replyMessage(contextKey, target, "post", content) : this.sendMessage(contextKey, "post", content);
+  }
+
   async sendMarkdown(contextKey: string, markdown: string, idempotencyKey?: string): Promise<string | undefined> {
     const normalizedMarkdown = normalizeFeishuMarkdown(markdown);
     const elements = this.renderFinalAnswerElements(normalizedMarkdown);

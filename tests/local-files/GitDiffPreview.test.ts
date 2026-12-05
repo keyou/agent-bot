@@ -92,17 +92,17 @@ function separatedDiff() {
   return renderGitFileDiff("diff --git a/file.ts b/file.ts\n@@ -121 +121 @@\n-line 121\n+changed\n@@ -221 +221 @@\n-line 221\n+later\n", source.join("\n") + "\n")!;
 }
 
-test("centers contiguous change blocks, keeps horizontal scrolling and records jumps without SSE", async () => {
+test("centers the first line of contiguous changes, keeps horizontal scrolling and records jumps without SSE", async () => {
   const f = previewClient(await previewScript(), separatedDiff());
-  expect(f.window.scrollTo).toHaveBeenCalledExactlyOnceWith(0, 2050);
+  expect(f.window.scrollTo).toHaveBeenCalledExactlyOnceWith(0, 2040);
   expect(f.previous!.disabled).toBe(true); expect(f.next!.disabled).toBe(false);
   f.window.scrollX = 130;
   f.next!.click();
-  expect(f.window.scrollTo).toHaveBeenLastCalledWith(130, 4070);
+  expect(f.window.scrollTo).toHaveBeenLastCalledWith(130, 4060);
   expect(f.window.location.hash).toBe("#diff-D221");
   expect(f.previous!.disabled).toBe(false); expect(f.next!.disabled).toBe(true);
   f.previous!.click();
-  expect(f.window.scrollTo).toHaveBeenLastCalledWith(130, 2050);
+  expect(f.window.scrollTo).toHaveBeenLastCalledWith(130, 2040);
   expect(f.window.location.hash).toBe("#diff-D121");
   expect(f.previous!.disabled).toBe(true); expect(f.next!.disabled).toBe(false);
   expect(f.window.history.pushState).toHaveBeenCalledTimes(2);
@@ -111,13 +111,13 @@ test("centers contiguous change blocks, keeps horizontal scrolling and records j
 
 test("supports scroll-relative navigation and opening a copied block URL", async () => {
   const f = previewClient(await previewScript(), separatedDiff(), "#diff-D221");
-  expect(f.window.scrollY).toBe(4070);
+  expect(f.window.scrollY).toBe(4060);
   expect(f.document.querySelector(".is-target-line")?.id).toBe("D221");
   f.window.scrollY = 3000; f.listeners.get("scroll")!();
   expect(f.previous!.disabled).toBe(false); expect(f.next!.disabled).toBe(false);
-  f.previous!.click(); expect(f.window.scrollY).toBe(2050);
+  f.previous!.click(); expect(f.window.scrollY).toBe(2040);
   f.window.location.hash = "#diff-D221"; f.listeners.get("hashchange")!(); f.flush();
-  expect(f.window.scrollY).toBe(4070);
+  expect(f.window.scrollY).toBe(4060);
   expect(f.document.querySelector(".is-target-line")?.id).toBe("D221");
 });
 

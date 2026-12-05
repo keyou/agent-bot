@@ -7,12 +7,16 @@ import MarkdownIt from "markdown-it";
 import { highlightPreviewCode, PREVIEW_SYNTAX_CSS } from "./PreviewSyntaxHighlight.js";
 import type { ApprovalRequest, ToolState } from "../runtime/types.js";
 import type { FileSummary, TurnActivity, TurnReasoningItem, TurnViewState, TurnViewStatus } from "../presentation/turnViewTypes.js";
-import { displayFilePath, displayToolCommand, formatShellCommandForDisplay, toolStatusIcon } from "../feishu/CardRenderer.js";
+import { displayFilePath, toolStatusIcon } from "../feishu/CardRenderer.js";
+import { isReplTool, normalizeToolOutput, previewToolHeading, renderableToolCommand } from "./ToolCommandDisplay.js";
 import { turnReasoningItems } from "../presentation/turnReasoning.js";
 import { visibleTurnActivities } from "../presentation/visibleTurnActivities.js";
 import { formatModelQueueDuration, liveModelQueueActivity, systemActivityQuote, USER_ACTIVITY_ICON } from "../presentation/turnActivity.js";
 import { displayRuntimeError } from "../runtime/responseErrors.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
+import { toolTimestamp } from "../utils/toolTimestamp.js";
+import { MARKDOWN_EXPORT_CLIENT_SCRIPT, turnAnswerFilename } from "./MarkdownExport.js";
+import { LIVE_MARKUP_CLIENT_SCRIPT } from "./LiveMarkup.js";
 
 type PreviewFileUrl = (filePath: string, options?: { diff?: boolean }) => string | undefined;
 
@@ -149,7 +153,7 @@ export function detectTurnPreviewLanguage(
   return /^zh(?:[-_]|$)/iu.test(candidates[0]?.tag ?? "") ? "zh" : "en";
 }
 
-export const TURN_PREVIEW_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
+export const TURN_PREVIEW_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + MARKDOWN_EXPORT_CLIENT_SCRIPT + LIVE_MARKUP_CLIENT_SCRIPT + `(() => {
   const eventsUrl = document.body.dataset.eventsUrl;
   const content = document.getElementById("turn-content");
   const metadata = document.getElementById("turn-metadata");
@@ -172,35 +176,6 @@ export const TURN_PREVIEW_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() =
     copyFailed: isChinese ? "复制失败，请检查浏览器剪贴板权限后重试。" : "Copy failed. Check clipboard permissions and retry.",
     downloadFailed: isChinese ? "下载失败，请重试。" : "Download failed. Please retry.",
   };
-  const copyMarkdownFallback = (text) => {
-    const active = document.activeElement;
-    const selection = window.getSelection?.();
-    const ranges = selection ? Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i).cloneRange()) : [];
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.readOnly = true;
-    textarea.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none";
-    document.body.append(textarea);
-    try {
-      textarea.focus({ preventScroll: true });
-      textarea.select();
-      textarea.setSelectionRange(0, text.length);
-      if (!document.execCommand?.("copy")) throw new Error("Clipboard unavailable");
-    } finally {
-      textarea.remove();
-      active?.focus?.({ preventScroll: true });
-      if (selection) {
-        selection.removeAllRanges();
-        for (const range of ranges) selection.addRange(range);
-      }
-    }
-  };
-  const copyMarkdown = async (text) => {
-    if (window.navigator?.clipboard?.writeText) {
-      try { await window.navigator.clipboard.writeText(text); return; } catch {}
-    }
-    copyMarkdownFallback(text);
-  };
   const answerActionsInFlight = new WeakSet();
   content.addEventListener("click", async (event) => {
     const button = event.target.closest?.("button[data-answer-action]");
@@ -214,21 +189,8 @@ export const TURN_PREVIEW_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() =
     button.disabled = true;
     try {
       const markdown = new TextDecoder("utf-8", { ignoreBOM: true }).decode(Uint8Array.from(atob(section.dataset.answerMarkdown), (char) => char.charCodeAt(0)));
-      if (action === "copy") await copyMarkdown(markdown);
-      else {
-        const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
-        const link = document.createElement("a");
-        try {
-          link.href = url;
-          link.download = section.dataset.answerFilename;
-          link.hidden = true;
-          document.body.append(link);
-          link.click();
-        } finally {
-          link.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }
-      }
+      if (action === "copy") await window.agentBotMarkdown.copy(markdown);
+      else window.agentBotMarkdown.download(markdown, section.dataset.answerFilename);
       if (feedback) feedback.textContent = action === "copy" ? labels.copied : labels.downloaded;
     } catch {
       if (feedback) feedback.textContent = action === "copy" ? labels.copyFailed : labels.downloadFailed;
@@ -258,7 +220,7 @@ export const TURN_PREVIEW_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() =
     document.querySelectorAll("[data-live-tool-duration]").forEach((element) => {
       const startedAt = Number(element.dataset.startedAt);
       const completedAt = Number(element.dataset.completedAt) || Date.now();
-      if (!Number.isFinite(startedAt)) return;
+      if (!Number.isFinite(startedAt) || startedAt <= 0) return;
       const seconds = Math.max(0, Math.floor((completedAt - startedAt) / 1000));
       const hours = Math.floor(seconds / 3600);
       const minutes = Math.floor((seconds % 3600) / 60);
@@ -316,106 +278,7 @@ export const TURN_PREVIEW_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() =
     }
   };
 
-  const nodeKey = (node) => {
-    if (node.nodeType !== 1) return undefined;
-    for (const attribute of ["data-preview-key", "data-activity", "data-activity-id", "data-scroll-id", "data-reasoning-field", "data-reasoning-part"]) {
-      if (node.hasAttribute(attribute)) return attribute + ":" + node.getAttribute(attribute);
-    }
-    if (node.tagName === "IMG") return "image:" + node.getAttribute("src");
-    // Keep Markdown image paragraphs/links anchored when text is inserted before them.
-    if (["P", "A", "FIGURE", "PICTURE"].includes(node.tagName)) {
-      const image = node.querySelector("img");
-      if (image) return node.tagName + ":image:" + image.getAttribute("src");
-    }
-    for (const name of ["markdown", "tool-command", "tool-image", "files", "tool-header", "tool-body", "tool-footer"]) {
-      if (node.classList.contains(name)) return node.tagName + ":" + name;
-    }
-    return undefined;
-  };
-  const compatible = (current, next) => current.nodeType === next.nodeType && current.nodeName === next.nodeName;
-  const patchNode = (current, next) => {
-    if (!compatible(current, next)) {
-      current.replaceWith(next.cloneNode(true));
-      return;
-    }
-    // Summary snapshots never own a detail body that has already been fetched.
-    if (current.nodeType === 1 && current.hasAttribute("data-detail-body") && next.hasAttribute("data-detail-body")) return;
-    if (current.isEqualNode(next)) return;
-    if (current.nodeType !== 1) {
-      if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;
-      return;
-    }
-    if (current.hasAttribute("data-diagram") && next.hasAttribute("data-diagram")) {
-      const code = current.querySelector(".diagram-source code");
-      const nextCode = next.querySelector(".diagram-source code");
-      if (code && nextCode && code.textContent !== nextCode.textContent) {
-        code.textContent = nextCode.textContent;
-        window.agentBotDiagrams.refresh(current);
-      }
-      return;
-    }
-    const preserveOpen = current.tagName === "DETAILS";
-    for (const attribute of Array.from(current.attributes)) {
-      if (preserveOpen && attribute.name === "open") continue;
-      if (!next.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
-    }
-    for (const attribute of Array.from(next.attributes)) {
-      if (preserveOpen && attribute.name === "open") continue;
-      if (current.getAttribute(attribute.name) !== attribute.value) current.setAttribute(attribute.name, attribute.value);
-    }
-    patchChildren(current, next);
-  };
-  const patchChildren = (parent, next) => {
-    const nextChildren = Array.from(next.childNodes);
-    const nextKeys = new Set(nextChildren.map(nodeKey).filter((key) => key !== undefined));
-    const remaining = new Set(Array.from(parent.childNodes));
-    const keyed = new Map();
-    for (const child of remaining) {
-      const key = nodeKey(child);
-      if (key === undefined) continue;
-      if (!nextKeys.has(key)) {
-        child.remove();
-        remaining.delete(child);
-        continue;
-      }
-      const matches = keyed.get(key) || [];
-      matches.push(child);
-      keyed.set(key, matches);
-    }
-    let cursor = parent.firstChild;
-    for (const child of nextChildren) {
-      const key = nodeKey(child);
-      const matches = key === undefined ? undefined : keyed.get(key);
-      const current = key === undefined
-        ? cursor && nodeKey(cursor) === undefined && compatible(cursor, child) ? cursor : undefined
-        : matches?.find((candidate) => remaining.has(candidate) && compatible(candidate, child));
-      if (current) {
-        remaining.delete(current);
-        // Drop obsolete text/markup before a retained block without detaching that block.
-        while (cursor && cursor !== current && nodeKey(cursor) === undefined) {
-          const obsolete = cursor;
-          cursor = cursor.nextSibling;
-          remaining.delete(obsolete);
-          obsolete.remove();
-        }
-        if (current !== cursor) {
-          if (typeof parent.moveBefore === "function" && current.isConnected) parent.moveBefore(current, cursor);
-          else parent.insertBefore(current, cursor);
-        }
-        patchNode(current, child);
-        cursor = current.nextSibling;
-      } else {
-        const added = child.cloneNode(true);
-        parent.insertBefore(added, cursor);
-      }
-    }
-    for (const child of remaining) child.remove();
-  };
-  const patchMarkup = (element, markup) => {
-    const template = document.createElement("template");
-    template.innerHTML = markup;
-    patchChildren(element, template.content);
-  };
+  const { nodeKey, patchNode, patchMarkup } = window.agentBotLiveMarkup;
   const detailStates = new WeakMap();
   const detailState = (details) => {
     if (!detailStates.has(details)) detailStates.set(details, {});
@@ -791,7 +654,7 @@ function renderApprovalNotice(request: ApprovalRequest, renderText: (value: stri
 
 function renderFinalAnswer(markdown: string, turnId: string, renderText: (value: string) => string, language: TurnPreviewLanguage): string {
   const labels = previewLabels(language);
-  const filename = `turn-${turnId.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 80) || "answer"}.md`;
+  const filename = turnAnswerFilename(turnId);
   const icon = (paths: string): string => `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${paths}</svg>`;
   const button = (action: string, label: string, paths: string): string => `<button type="button" class="answer-action" data-answer-action="${action}" title="${escapeAttribute(label)}" aria-label="${escapeAttribute(label)}">${icon(paths)}</button>`;
   const actions = button("download", labels.downloadMarkdown, '<path d="M12 3v12m-5-5 5 5 5-5M5 16v5h14v-5"/>')
@@ -978,15 +841,8 @@ function renderToolActivity(
   deferDetails = false,
 ): string {
   const labels = previewLabels(language);
-  const command = tool.command ? (displayToolCommand(tool.command) || tool.command.trim()) : undefined;
-  const repl = isReplTool(tool);
-  const displayCommand = repl
-    ? formatReplCommand(command ?? "")
-    : command
-      ? formatToolCommand(command)
-      : undefined;
-  const title = displayCommand ? summarizeToolCommand(displayCommand) : toolTitle(tool, command, repl, language);
-  const titleMarkup = displayCommand
+  const { title, command } = previewToolHeading(tool, labels.command);
+  const titleMarkup = command
     ? `<code class="tool-command-title">${escapeHtml(title)}</code>`
     : `<span class="tool-title">${escapeHtml(title)}</span>`;
   const timing = renderToolTiming(tool, "header");
@@ -1010,13 +866,12 @@ function renderToolBody(
   projectCwd?: string,
 ): string {
   const labels = previewLabels(language);
-  const command = tool.command ? (displayToolCommand(tool.command) || tool.command.trim()) : undefined;
   const repl = isReplTool(tool);
-  const displayCommand = repl ? formatReplCommand(command ?? "") : command ? formatToolCommand(command) : undefined;
+  const displayCommand = renderableToolCommand(tool.command, repl);
   const status = `<span class="tool-state ${tool.status}">${escapeHtml(toolStatusLabel(tool.status, language))}</span>`;
   const output = fullToolOutputs?.[tool.id] ?? tool.output;
   const error = fullToolErrors?.[tool.id] ?? tool.error;
-  const sameError = Boolean(output && error && normalizeOutput(output) === normalizeOutput(error));
+  const sameError = Boolean(output && error && normalizeToolOutput(output) === normalizeToolOutput(error));
   const displayOutput = output && repl && !sameError ? formatReplOutput(output) : output;
   const displayError = sameError ? undefined : error;
   const detailParts = [
@@ -1039,103 +894,16 @@ function renderToolBody(
 export function renderToolFooter(tool: ToolState, characterCount: number, language: TurnPreviewLanguage): string {
   const labels = previewLabels(language);
   const status = `<span class="tool-state ${tool.status}">${escapeHtml(toolStatusLabel(tool.status, language))}</span>`;
-  const startedAt = tool.startedAt === undefined ? undefined : new Date(tool.startedAt);
+  const timestamp = toolTimestamp(tool.startedAt);
+  const startedAt = timestamp === undefined ? undefined : new Date(timestamp);
   const startTime = startedAt
     ? `<time datetime="${startedAt.toISOString()}" title="${escapeAttribute(labels.startingTime)}">${new Intl.DateTimeFormat(language === "zh" ? "zh-CN" : "en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).format(startedAt)}</time>`
     : `<span title="${escapeAttribute(labels.startingTime)}">${escapeHtml(labels.unknown)}</span>`;
   return `${status}${startTime}${renderToolTiming(tool, "footer")}<span>${formatNumber(characterCount)} ${escapeHtml(labels.characters)}</span>`;
 }
 
-function toolTitle(tool: ToolState, command?: string, repl = false, language: TurnPreviewLanguage = "zh"): string {
-  if (repl) return "REPL";
-  if (command) return tool.kind === "command" ? previewLabels(language).command : tool.kind;
-  const title = tool.title.trim();
-  return title || tool.kind;
-}
-
-function summarizeToolCommand(command: string): string {
-  const summary = command.replace(/[\\`^][ \t]*\r?\n/gu, " ").replace(/\s+/gu, " ").trim();
-  if (summary.length <= 160) return summary;
-  return `${summary.slice(0, 157).trimEnd()}…`;
-}
-
-function isReplTool(tool: ToolState): boolean {
-  const title = tool.title.trim();
-  const titleLooksLikeToolName = title.length <= 120 && !/[\s"'`]/u.test(title);
-  return tool.kind.toLowerCase().includes("repl")
-    || (titleLooksLikeToolName && /(?:^|[._-])repl(?:$|[._-])/iu.test(title));
-}
-
-function formatReplCommand(command: string): string {
-  const normalized = command.trim();
-  const newline = normalized.indexOf("\n");
-  if (newline >= 0) {
-    const payload = normalized.slice(newline + 1).trim();
-    try {
-      const parsed: unknown = JSON.parse(payload);
-      if (parsed && typeof parsed === "object") {
-        for (const key of ["input", "code", "script", "javascript", "source"]) {
-          const value = (parsed as Record<string, unknown>)[key];
-          if (typeof value === "string" && value.trim()) return formatReplSource(value);
-        }
-      }
-    } catch {
-      // Keep the original payload when a provider uses a non-JSON argument format.
-    }
-  }
-  return formatReplSource(newline >= 0 ? normalized.slice(0, newline) : normalized);
-}
-
-function formatToolCommand(command: string): string {
-  const normalized = command.replace(/\r\n?/gu, "\n").trim();
-  const newline = normalized.indexOf("\n");
-  if (newline >= 0) {
-    const name = normalized.slice(0, newline).trim();
-    const payload = normalized.slice(newline + 1).trim();
-    const formattedPayload = formatJsonPayload(payload);
-    if (name && formattedPayload) return `${name}\n${formattedPayload}`;
-  }
-  return formatShellCommandForDisplay(normalized);
-}
-
-function formatJsonPayload(value: string): string | undefined {
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (parsed && typeof parsed === "object") return JSON.stringify(parsed, null, 2);
-  } catch {
-    // Keep non-JSON tool arguments in their original readable form.
-  }
-  return undefined;
-}
-
-function formatReplSource(source: string): string {
-  const normalized = source.replace(/\r\n?/gu, "\n").trim();
-  if (normalized.includes("\n")) return normalized;
-  const lines: string[] = [];
-  let current = "";
-  let quote: "'" | "\"" | "`" | undefined;
-  let escaped = false;
-  for (const character of normalized) {
-    current += character;
-    if (escaped) { escaped = false; continue; }
-    if (character === "\\" && quote) { escaped = true; continue; }
-    if (quote) { if (character === quote) quote = undefined; continue; }
-    if (character === "'" || character === "\"" || character === "`") { quote = character; continue; }
-    if (character === ";") {
-      lines.push(current.trim());
-      current = "";
-    }
-  }
-  if (current.trim()) lines.push(current.trim());
-  return lines.join("\n");
-}
-
-function normalizeOutput(value: string): string {
-  return value.replace(/\r\n?/gu, "\n").trim();
-}
-
 function formatReplOutput(value: string): string {
-  const normalized = normalizeOutput(value);
+  const normalized = normalizeToolOutput(value);
   if (!normalized) return normalized;
   try {
     const parsed: unknown = JSON.parse(normalized);
@@ -1183,7 +951,7 @@ function renderToolTiming(tool: ToolState, placement: "header" | "footer"): stri
   if (duration === undefined) {
     return `<span class="${className}">?</span>`;
   }
-  const live = tool.status === "running" && tool.completedAt === undefined;
+  const live = tool.status === "running" && toolTimestamp(tool.completedAt) === undefined;
   return `<span class="${className}"${live ? ` data-live-tool-duration data-started-at="${tool.startedAt}" data-short-duration="1"` : ""}>${formatShortDuration(duration)}</span>`;
 }
 
@@ -1350,9 +1118,10 @@ function toolStatusLabel(status: ToolState["status"], language: TurnPreviewLangu
 }
 
 function toolDuration(tool: ToolState): string | undefined {
-  if (tool.startedAt === undefined) return undefined;
-  const end = tool.completedAt ?? (tool.status === "running" ? Date.now() : undefined);
-  return end === undefined ? undefined : formatDuration(end - tool.startedAt);
+  const start = toolTimestamp(tool.startedAt);
+  if (start === undefined) return undefined;
+  const end = toolTimestamp(tool.completedAt) ?? (tool.status === "running" ? Date.now() : undefined);
+  return end === undefined ? undefined : formatDuration(end - start);
 }
 
 function formatDuration(durationMs: number): string {

@@ -7,6 +7,8 @@ import { approvalActivityId, continueTurnView, reduceTurnEvent } from "../presen
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
 import { normalizeTurnActivity } from "../presentation/turnActivity.js";
 import { canApplyTurnEvent } from "../presentation/turnStatus.js";
+import { toolTimestamp } from "../utils/toolTimestamp.js";
+import { TurnToolTextReader } from "./TurnToolText.js";
 
 type TextChange = { key: string; field: string; append: boolean; text: string };
 export type PreviewRecord =
@@ -24,6 +26,7 @@ export class TurnPreviewJournal {
   private readonly writers = new Map<string, Writer>();
   private detailExpiry?: NodeJS.Timeout;
   private readonly detailReaders = new Map<string, Reader>();
+  private readonly toolText = new TurnToolTextReader();
   constructor(readonly directory: string, private readonly onError: (error: unknown) => void = () => {}) {}
 
   file(turnId: string): string {
@@ -76,10 +79,10 @@ export class TurnPreviewJournal {
       texts.push({ key, field, append: incremental, text: suffix });
     };
     if (copy.type === "tool_started" || copy.type === "tool_updated") {
-      const startedAt = copy.tool.startedAt ?? writer.timings.get(copy.tool.id) ?? Date.now();
+      const startedAt = toolTimestamp(copy.tool.startedAt) ?? writer.timings.get(copy.tool.id) ?? Date.now();
       writer.timings.set(copy.tool.id, startedAt);
       copy.tool = { ...copy.tool, startedAt,
-        completedAt: copy.tool.status === "running" ? copy.tool.completedAt : copy.tool.completedAt ?? Date.now() };
+        completedAt: copy.tool.status === "running" ? toolTimestamp(copy.tool.completedAt) : toolTimestamp(copy.tool.completedAt) ?? Date.now() };
       for (const field of ["title", "command", "output", "error"] as const) {
         const text = copy.tool[field];
         if (text === undefined) continue;
@@ -149,18 +152,28 @@ export class TurnPreviewJournal {
       for (const writer of this.writers.values()) if (writer.timer) clearTimeout(writer.timer);
       this.writers.clear();
       this.detailReaders.clear();
+      this.toolText.clear();
       if (this.detailExpiry) clearTimeout(this.detailExpiry);
     }
   }
 
+  async toolTextPage(turnId: string, toolId: string, offset: number, limit: number) {
+    this.flush(turnId);
+    const file = fs.statSync(this.file(turnId), { throwIfNoEntry: false, bigint: true });
+    if (!file) return;
+    const fileId = `${file.dev}:${file.ino}:${file.birthtimeNs}`;
+    return this.toolText.page(JSON.stringify([turnId, toolId]), toolId,
+      (start, through) => this.read(turnId, start, 256 * 1024, through), Number(file.size), fileId, offset, limit);
+  }
+
   /** Bounded byte cursor; a partial final record is ignored until its newline is present. */
-  read(turnId: string, offset = 0, maxBytes = 256 * 1024, through = Infinity): { records: PreviewRecord[]; offset: number; end: boolean } {
+  read(turnId: string, offset = 0, maxBytes = 256 * 1024, through = Infinity): { records: PreviewRecord[]; starts: number[]; offset: number; end: boolean } {
     const file = this.file(turnId);
-    if (!fs.existsSync(file)) return { records: [], offset, end: true };
+    if (!fs.existsSync(file)) return { records: [], starts: [], offset, end: true };
     const fd = fs.openSync(file, "r");
     try {
       const size = Math.min(fs.fstatSync(fd).size, through);
-      const records: PreviewRecord[] = [];
+      const records: PreviewRecord[] = [], starts: number[] = [];
       const start = offset;
       let position = offset;
       let parts: Buffer[] = [];
@@ -175,14 +188,16 @@ export class TurnPreviewJournal {
           parts.push(chunk.subarray(begin, newline));
           const line = Buffer.concat(parts);
           records.push(JSON.parse(line.toString("utf8")) as PreviewRecord);
+          starts.push(offset);
           offset += line.length + 1;
+          if (offset - start >= maxBytes) return { records, starts, offset, end: offset >= size };
           parts = [];
           begin = newline + 1;
         }
         if (begin < count) parts.push(chunk.subarray(begin, count));
         if (records.length && position - start >= maxBytes) break;
       }
-      return { records, offset, end: position >= size };
+      return { records, starts, offset, end: position >= size };
     } finally { fs.closeSync(fd); }
   }
 
@@ -292,8 +307,10 @@ export class TurnPreviewJournal {
           if (record.kind === "event") {
             for (const change of record.texts) this.track(writer, change);
             const event = record.event;
-            if ((event.type === "tool_started" || event.type === "tool_updated") && event.tool.startedAt !== undefined)
-              writer.timings.set(event.tool.id, event.tool.startedAt);
+            if (event.type === "tool_started" || event.type === "tool_updated") {
+              const startedAt = toolTimestamp(event.tool.startedAt);
+              if (startedAt !== undefined) writer.timings.set(event.tool.id, startedAt);
+            }
           }
           if (record.kind === "seed") {
             writer.seeded = true;
@@ -435,7 +452,7 @@ export class TurnPreviewProjection {
     else if (event.type === "agent_text_delta" && event.replacesActivityId) this.removed.add(event.replacesActivityId);
     if (event.type === "reasoning_delta" || event.type === "reasoning_completed") this.changed.add(`reasoning:${event.itemId}`);
     const old = this.state;
-    this.state = reduceTurnEvent(old, event, true);
+    this.state = reduceTurnEvent(old, event, true, true);
     if (["completed", "failed", "cancelled"].includes(old.status) && !event.type.startsWith("turn_")) this.state.status = old.status;
     const reasoningId = event.type === "reasoning_delta" || event.type === "reasoning_completed" ? event.itemId
       : event.type === "progress" ? event.reasoning?.itemId : undefined;

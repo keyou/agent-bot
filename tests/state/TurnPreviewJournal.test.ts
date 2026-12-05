@@ -26,6 +26,47 @@ function setup() {
   return journal;
 }
 
+test("pages journal tool fields across UTF-16 deltas and follows replacements without replaying the Turn", async () => {
+  const journal = setup();
+  journal.event({ ...identity, type: "tool_output_delta", toolId: tool.id, delta: "ab\ud83d" });
+  journal.event({ ...identity, type: "tool_output_delta", toolId: tool.id, delta: "\ude00cd" });
+  journal.event({ ...identity, type: "tool_updated", tool: { ...tool, error: "ab😀cd" } });
+  const head = await journal.toolTextPage("t", tool.id, 0, 3);
+  expect(head).toMatchObject({ command: "run", output: "ab\ud83d", error: "", remaining: ["output"], next: 3 });
+  const tail = await journal.toolTextPage("t", tool.id, 3, 3);
+  expect(tail).toMatchObject({ output: "\ude00cd", error: "", remaining: [] });
+  expect(tail).not.toHaveProperty("next", 6);
+  journal.event({ ...identity, type: "tool_updated", tool: { ...tool, status: "completed", output: "replacement", error: "Check input" } });
+  const final = await journal.toolTextPage("t", tool.id, 0, 50);
+  expect(final).toMatchObject({ command: "run", output: "replacement", error: "Check input", remaining: [] });
+  expect(final).not.toMatchObject({ revision: head && "revision" in head ? head.revision : "" });
+  expect(await journal.toolTextPage("t", "not-this-tool", 0, 50)).toBeUndefined();
+});
+
+test("persists local timing for zero-timestamp tools instead of an epoch start", () => {
+  const journal = setup();
+  const now = vi.spyOn(Date, "now").mockReturnValue(1796304850000);
+  const read = { ...tool, id: "read", title: "Read workspace.js", startedAt: 0, completedAt: 0 };
+  journal.event({ ...identity, type: "tool_started", tool: read });
+  now.mockReturnValue(1796304853707);
+  journal.event({ ...identity, type: "tool_updated", tool: { ...read, status: "completed" } });
+  const activity = journal.load("t")?.activities.find((item) => item.id === "read");
+  expect(activity).toMatchObject({ kind: "tool", tool: { startedAt: 1796304850000, completedAt: 1796304853707 } });
+});
+
+test("keeps old zero starts unknown on replay and does not reuse them after restart", () => {
+  const journal = setup();
+  journal.close();
+  const read = { ...tool, id: "read", title: "Read workspace.js", startedAt: 0 };
+  fs.appendFileSync(journal.file("t"), JSON.stringify({ kind: "event", event: { ...identity, type: "tool_started", tool: read }, texts: [] }) + "\n");
+  const reopened = new TurnPreviewJournal(journal.directory);
+  journals.push(reopened);
+  expect(reopened.load("t")?.activities.find((item) => item.id === "read")).toMatchObject({ tool: { startedAt: undefined } });
+  vi.spyOn(Date, "now").mockReturnValue(1796304853707);
+  reopened.event({ ...identity, type: "tool_updated", tool: { ...read, completedAt: 0, status: "completed" } });
+  expect(reopened.load("t")?.activities.find((item) => item.id === "read")).toMatchObject({ tool: { startedAt: 1796304853707, completedAt: 1796304853707 } });
+});
+
 test("persists optional model queue events and clears them through journal replay", () => {
   const journal = setup();
   journal.event({ ...identity, type: "model_queue_updated", queue: { state: "waiting", position: 7 } });

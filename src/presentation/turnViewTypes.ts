@@ -50,9 +50,11 @@ export interface TurnViewState {
   agentLabel?: string;
   model?: string;
   modelProvider?: string;
+  reasoningEffort?: string;
   taskTitle?: string;
   prompt?: string;
   promptImagePaths?: string[];
+  promptRequestId?: string;
   projectCwd?: string;
   replyTarget?: MessageReplyTarget;
   status: TurnViewStatus;

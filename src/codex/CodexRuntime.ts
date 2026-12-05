@@ -432,6 +432,10 @@ export class CodexRuntime implements AgentRuntime {
     return this.decorateRemoteSession(remoteSessionId, remoteSessionSummary({ ...response.thread, turns }));
   }
 
+  getSessionStorageBytes(localSessionId: string): number | undefined {
+    return rolloutStorageBytes(this.sessions.get(localSessionId)?.rolloutPath);
+  }
+
   async readRemoteSessionMetrics(remoteSessionId: string): Promise<RemoteSessionMetrics> {
     const client = await this.client();
     const metadata = await client.request<ThreadReadResponse>(

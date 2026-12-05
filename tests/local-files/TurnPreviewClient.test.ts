@@ -1007,6 +1007,19 @@ describe("Turn Preview incremental client", () => {
     expect(client.element("#turn-live").textContent).toBe("暂时不可用");
   });
 
+  test("does not start a live epoch timer for an invalid saved tool start", () => {
+    const input = initialState();
+    const activity = input.activities[0]!;
+    if (activity.kind !== "tool") throw new Error("Expected tool");
+    activity.tool.startedAt = 0;
+    const client = startClient(input);
+    expect(client.document.querySelector("[data-live-tool-duration]")).toBeNull();
+    expect(client.element(".tool-header-timing").textContent).toBe("?");
+    const tick = client.setInterval.mock.calls[0]![0] as () => void;
+    tick();
+    expect(client.element(".tool-header-timing").textContent).toBe("?");
+  });
+
   test("keeps a collapsed step collapsed, handles empty timelines, and follows the bottom only when appropriate", () => {
     const input = initialState();
     const client = startClient({ ...input, activities: [] });

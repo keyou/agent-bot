@@ -48,6 +48,8 @@ export const DIAGRAM_PREVIEW_CLIENT_SCRIPT = String.raw`(() => {
   const states = new WeakMap();
   let library;
   let sequence = 0;
+  const workspaceTheme = () => document.documentElement.dataset.workspaceTheme;
+  const isRendered = (state) => state.rendered === state.source && state.renderedTheme === workspaceTheme();
   const loadLibrary = () => {
     if (!library) library = new Promise((resolve, reject) => {
       const url = document.body.dataset.diagramScript;
@@ -84,20 +86,21 @@ export const DIAGRAM_PREVIEW_CLIENT_SCRIPT = String.raw`(() => {
     block.querySelector(".diagram-source").hidden = mode !== "source";
     block.dataset.diagramSize = state.size;
     const sizeButton = block.querySelector("[data-diagram-size-toggle]");
-    sizeButton.hidden = mode !== "preview" || state.rendered !== state.source;
+    const ready = isRendered(state);
+    sizeButton.hidden = mode !== "preview" || !ready;
     sizeButton.textContent = state.size === "actual" ? (zh ? "适应" : "Fit") : (zh ? "原大" : "Actual size");
     sizeButton.setAttribute("aria-label", state.size === "actual"
       ? (zh ? "适应容器宽度" : "Fit diagram to width")
       : (zh ? "按原始尺寸查看图表" : "View diagram at actual size"));
     const notice = block.querySelector(".diagram-notice");
-    notice.hidden = !state.error && (state.rendered === state.source || mode === "source");
+    notice.hidden = !state.error && (ready || mode === "source");
     notice.textContent = state.error ? failed : loading;
     block.querySelectorAll("[data-diagram-mode]").forEach((button) => {
       button.setAttribute("aria-pressed", String(button.dataset.diagramMode === mode));
     });
   };
   const render = async (block, state, revision) => {
-    const source = state.source;
+    const source = state.source, theme = workspaceTheme();
     let container;
     try {
       // Keep model-authored Mermaid config from weakening the renderer's safety policy.
@@ -109,7 +112,8 @@ export const DIAGRAM_PREVIEW_CLIENT_SCRIPT = String.raw`(() => {
       container = document.createElement("div");
       container.style.cssText = "position:absolute;left:-100000px;top:0;width:1000px;visibility:hidden;pointer-events:none";
       document.body.appendChild(container);
-      const result = await mermaid.render("agentbot-diagram-" + (++sequence), source, container);
+      const themedSource = theme ? "---\nconfig:\n  theme: " + (theme === "dark" ? "dark" : "default") + "\n---\n" + source : source;
+      const result = await mermaid.render("agentbot-diagram-" + (++sequence), themedSource, container);
       if (!block.isConnected || state.revision !== revision) return;
       const template = document.createElement("template");
       template.innerHTML = result.svg;
@@ -128,6 +132,7 @@ export const DIAGRAM_PREVIEW_CLIENT_SCRIPT = String.raw`(() => {
       }
       block.querySelector(".diagram-preview").replaceChildren(template.content);
       state.rendered = source;
+      state.renderedTheme = theme;
       state.error = false;
       show(block, state);
     } catch {
@@ -137,7 +142,7 @@ export const DIAGRAM_PREVIEW_CLIENT_SCRIPT = String.raw`(() => {
   const schedule = (block, state) => {
     clearTimeout(state.timer);
     state.revision += 1;
-    if (state.mode !== "preview" || state.rendered === state.source) return;
+    if (state.mode !== "preview" || isRendered(state)) return;
     const revision = state.revision;
     state.timer = setTimeout(() => void render(block, state, revision), 180);
   };
@@ -162,7 +167,7 @@ export const DIAGRAM_PREVIEW_CLIENT_SCRIPT = String.raw`(() => {
           schedule(block, state);
         });
       });
-    } else if (state.source === source && (state.mode !== "preview" || state.rendered === source || state.error)) { return; }
+    } else if (state.source === source && (state.mode !== "preview" || isRendered(state) || state.error)) { return; }
     else { state.source = source; state.error = false; }
     show(block, state);
     schedule(block, state);

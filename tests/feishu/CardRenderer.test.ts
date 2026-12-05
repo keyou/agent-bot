@@ -789,6 +789,27 @@ describe("CardRenderer", () => {
     });
   });
 
+  test.each(["active", "superseded"] as const)("marks image prompts after their text without truncating the marker (%s)", (phase) => {
+    const card = new CardRenderer().renderPromptQueue({
+      sessionId: "session_1", contextKey: "chat_id:c1", phase,
+      prompts: [
+        { id: "with-image", text: "查看这张图片", hasImages: true },
+        { id: "text-only", text: "运行测试", hasImages: false },
+        { id: "long", text: "很长的 Prompt ".repeat(100), hasImages: true },
+        { id: "image-only", text: "", hasImages: true },
+      ],
+    });
+    const rows = (card.body as { elements: Array<{ columns: Array<{ elements: Array<{ content: string }> }> }> }).elements.slice(0, 4)
+      .map((row) => row.columns[0]!.elements[0]!.content);
+    expect(rows[0]).toBe("1. 查看这张图片 [图片]");
+    expect(rows[1]).toBe("2. 运行测试");
+    expect(rows[2]).toMatch(/ \[图片\]$/);
+    expect(rows[2]!.length).toBeLessThan(200);
+    expect(rows[3]).toContain("[图片]");
+    const { document } = parseHTML(new MarkdownIt().render(rows[0]!));
+    expect(document.querySelector("li")?.textContent).toBe("查看这张图片 [图片]");
+  });
+
   test("renders a superseded prompt queue without active callbacks", () => {
     const card = new CardRenderer().renderPromptQueue({
       sessionId: "session_1",
@@ -975,7 +996,7 @@ describe("CardRenderer", () => {
       reason: "更新卡片分页",
       phase: "waiting_tasks",
       pendingFinalDeliveries: 1,
-      waitingTasks: [{ id: "thread_1", localSessionId: "session_1", isRunning: true, title: "Long build" }],
+      waitingTasks: [{ prompt: "Compile the application", localSessionId: "session_1", isRunning: true, title: "Long build" }],
     });
     const countdown = renderer.renderSafeRestartStatus({
       scheduleId: 7,
@@ -988,7 +1009,7 @@ describe("CardRenderer", () => {
 
     expect(JSON.stringify(waiting)).toContain("等待任务完成");
     expect(JSON.stringify(waiting)).toContain("Long build");
-    expect(JSON.stringify(waiting)).toContain("thread_1");
+    expect(JSON.stringify(waiting)).toContain("Compile the application");
     expect(JSON.stringify(waiting)).toContain("等待阻塞项清空后开始");
     expect(JSON.stringify(waiting)).toContain("<font color='blue'>Cancel</font>");
     expect(JSON.stringify(waiting)).toContain('"action":"safe_restart_cancel","scheduleId":"7"');
@@ -1032,6 +1053,33 @@ describe("CardRenderer", () => {
     expect(JSON.stringify(restarting)).not.toContain(">Cancel</font>");
   });
 
+  test("shortens safe restart prompts after collapsing whitespace and escapes HTML", () => {
+    const renderer = new CardRenderer();
+    const prompt = `  第一行\n第二行\t${"测试".repeat(50)}  `;
+    const card = renderer.renderSafeRestartStatus({
+      scheduleId: 1, reason: "test", phase: "waiting_tasks", pendingFinalDeliveries: 0,
+      waitingTasks: [
+        { localSessionId: "s1", isRunning: true, title: "开发任务", prompt },
+        { localSessionId: "s2", isRunning: true, prompt: "检查 <img src=x> 和 **文本**" },
+        { localSessionId: "s3", isRunning: true, prompt: "短 Prompt" },
+        { localSessionId: "s4", isRunning: true, prompt: "  \n  " },
+        { localSessionId: "s5", isRunning: false },
+      ],
+    });
+    const labels = collectObjects(card).filter((item) => item.tag === "markdown").map((item) => String(item.content));
+    const normalized = prompt.replace(/\s+/gu, " ").trim();
+    const firstLabel = "1. **开发任务** · " + normalized.slice(0, 37) + "...";
+    expect(labels).toContain(firstLabel);
+    const { document } = parseHTML(new MarkdownIt().render(firstLabel));
+    expect(document.querySelector("strong")?.textContent).toBe("开发任务");
+    expect(document.querySelector("code")).toBeNull();
+    expect(labels).not.toContain(normalized);
+    expect(labels).toContain("2. 检查 &lt;img src=x&gt; 和 &#42;&#42;文本&#42;&#42;");
+    expect(labels).toContain("3. 短 Prompt");
+    expect(labels).toContain("4. Prompt 暂不可用");
+    expect(labels).toContain("5. 等待执行");
+  });
+
   test.each(["waiting_tasks", "cancelled", "restarting", "superseded"] as const)("lists terminal activity and commands with scoped close buttons during %s", (phase) => {
     const terminals = [
       { terminalId: "a".repeat(32), token: "Ab_-1234", cwd: "D:\\dev\\agent-bot", state: "running" as const,
@@ -1059,9 +1107,9 @@ describe("CardRenderer", () => {
     const card = new CardRenderer().renderSafeRestartStatus({
       scheduleId: 8, reason: "restart", phase, pendingFinalDeliveries: 0,
       waitingTasks: [
-        { id: "remote_1", localSessionId: "local_1", isRunning: true, title: "First task" },
-        { id: "remote_2", localSessionId: "local_2", isRunning: true, title: "Second task" },
-        { id: "remote_3", localSessionId: "local_3", isRunning: false, title: "Queued task" },
+        { prompt: "First prompt", localSessionId: "local_1", isRunning: true, title: "First task" },
+        { prompt: "Second prompt", localSessionId: "local_2", isRunning: true, title: "Second task" },
+        { localSessionId: "local_3", isRunning: false, title: "Queued task" },
       ],
     });
     const actions = collectObjects(card).filter((item) => item.tag === "interactive_container");
@@ -2239,10 +2287,10 @@ describe("CardRenderer", () => {
       .map((item) => String(item.content ?? ""))
       .join("\n");
 
-    expect(markdownContents).toContain("src\\index.ts  +1 -0");
-    expect(markdownContents).toContain("src\\relative.ts  +2 -0");
-    expect(markdownContents).toContain("D:\\dev\\shared\\config.ts  +0 -1");
-    expect(markdownContents).toContain("E:\\external\\other.ts  +3 -0");
+    expect(markdownContents).toContain("src\\index.ts  +1");
+    expect(markdownContents).toContain("src\\relative.ts  +2");
+    expect(markdownContents).toContain("D:\\dev\\shared\\config.ts  -1");
+    expect(markdownContents).toContain("E:\\external\\other.ts  +3");
     expect(markdownContents).not.toContain("D:\\dev\\agent-bot\\src\\index.ts");
   });
 
@@ -2269,8 +2317,8 @@ describe("CardRenderer", () => {
       const links = [...document.querySelectorAll("a")];
       expect(links).toHaveLength(3);
       expect(links.map((link) => link.textContent)).toEqual([
-        path.win32.normalize(running.fileSummary[0]!.path),
-        path.win32.resolve(running.projectCwd, "../shared/deleted.ts"),
+        path.win32.join("src", "[draft]_file (x) #中文.ts"),
+        path.win32.normalize("D:/dev/shared/deleted.ts"),
         path.win32.normalize("E:/external/config.json"),
       ]);
       for (const [index, link] of links.entries()) {
@@ -2279,12 +2327,89 @@ describe("CardRenderer", () => {
         expect(url.searchParams.get("path")).toBe(path.win32.resolve(running.projectCwd, running.fileSummary[index]!.path));
       }
       expect(document.querySelector("ul")?.textContent).toContain("+5 -2");
-      expect(document.querySelector("ul")?.textContent).toContain("+0 -3");
+      expect(document.querySelector("ul")?.textContent).toContain("-3");
       expect(panel).toMatchObject({ element_id: "turn_files", expanded: false });
       expect(links[0]?.getAttribute("href")).toContain("/file(test)");
     }
     expect(resolver).toHaveBeenCalledWith(path.win32.resolve(running.projectCwd, running.fileSummary[1]!.path));
     expect(running).toEqual(original);
+  });
+
+  test.each([
+    { cwd: "D:/dev/agent-bot", file: "src/cli/SelfUpdater.ts", label: "src/cli/SelfUpdater.ts" },
+    { cwd: "D:/dev/agent-bot", file: "src/_private/__init__.py", label: "src/_private/__init__.py" },
+    { cwd: "D:/dev/agent-bot", file: "C:/Users/Admin/.agent-bot/config.yaml", label: "C:/Users/Admin/.agent-bot/config.yaml" },
+    { cwd: "D:/dev/agent-bot", file: "//server/shared_dir/__init__.py", label: "//server/shared_dir/__init__.py" },
+    { cwd: undefined, file: "D:/dev/agent-bot/src/index.ts", label: "D:/dev/agent-bot/src/index.ts" },
+  ])("preserves single Windows separators in hyperlink labels for $file", ({ cwd, file, label }) => {
+    const running = state();
+    running.projectCwd = cwd;
+    const filePath = path.win32.normalize(file);
+    running.fileSummary = [{ path: filePath, additions: 12, deletions: 4 }];
+    const target = new URL("https://viewer.test/preview/file");
+    target.searchParams.set("path", cwd ? path.win32.resolve(cwd, filePath) : filePath);
+    target.searchParams.set("diff", "1");
+    const resolver = vi.fn(() => target.toString());
+    const renderer = new CardRenderer(resolver);
+    for (const card of [renderer.renderTurn(running), renderer.renderTurnDetails(running)]) {
+      const panel = collectObjects(card).find((item) => panelTitle(item).startsWith("文件变更"));
+      const content = String((panel?.elements as Array<{ content?: string }> | undefined)?.[0]?.content ?? "");
+      const rawLabel = content.slice(content.indexOf("[") + 1, content.indexOf("]("));
+      const expectedLabel = path.win32.normalize(label);
+      expect(rawLabel).toContain("&#92;");
+      expect(rawLabel).not.toContain(String.fromCharCode(92));
+      expect(parseHTML(`<span>${rawLabel}</span>`).document.querySelector("span")?.textContent).toBe(expectedLabel);
+      const { document } = parseHTML(new MarkdownIt().render(content));
+      expect(document.querySelector("a")?.textContent).toBe(expectedLabel);
+      expect(document.querySelector("a")?.getAttribute("href")).toBe(target.toString());
+      expect(document.querySelector("ul")?.textContent).toContain("+12 -4");
+      expect(document.querySelector("a")?.querySelector("em, strong, code")).toBeNull();
+    }
+    expect(resolver).toHaveBeenCalledWith(target.searchParams.get("path"));
+  });
+
+  test("uses the host system separator for linked project paths", () => {
+    const running = state();
+    running.projectCwd = path.resolve("project");
+    running.fileSummary = [{ path: "src/cli/file.ts", additions: 1 }];
+    const resolver = vi.fn(() => "https://viewer.test/preview/file");
+    const renderer = new CardRenderer(resolver);
+    for (const card of [renderer.renderTurn(running), renderer.renderTurnDetails(running)]) {
+      const panel = collectObjects(card).find((item) => panelTitle(item).startsWith("文件变更"));
+      const content = String((panel?.elements as Array<{ content?: string }> | undefined)?.[0]?.content ?? "");
+      const { document } = parseHTML(new MarkdownIt().render(content));
+      expect(document.querySelector("a")?.textContent).toBe(path.join("src", "cli", "file.ts"));
+      if (process.platform !== "win32") expect(content).toContain("[src/cli/file.ts](");
+    }
+    expect(resolver).toHaveBeenCalledWith(path.resolve(running.projectCwd, "src/cli/file.ts"));
+  });
+
+  test("omits zero or missing line counts in linked summaries and tool file details", () => {
+    const running = state();
+    running.fileSummary = [
+      { path: "noop.ts", additions: 0, deletions: 0 },
+      { path: "unknown.ts" },
+      { path: "added.ts", additions: 5, deletions: 0 },
+      { path: "deleted.ts", additions: 0, deletions: 3 },
+      { path: "changed.ts", additions: 2, deletions: 1 },
+    ];
+    const tool = { id: "files", title: "Update files", kind: "file_change", status: "completed" as const,
+      files: running.fileSummary };
+    running.activities = [{ kind: "tool", id: tool.id, tool }];
+    for (const renderer of [new CardRenderer(), new CardRenderer(() => "https://viewer.test/preview/file")]) {
+      for (const card of [renderer.renderTurn(running), renderer.renderTurnDetails(running)]) {
+        const objects = collectObjects(card);
+        const panel = objects.find((item) => panelTitle(item).startsWith("文件变更"));
+        const content = String((panel?.elements as Array<{ content?: string }> | undefined)?.[0]?.content ?? "");
+        const { document } = parseHTML(new MarkdownIt().render(content));
+        expect([...document.querySelectorAll("li")].map((item) => item.textContent)).toEqual([
+          "noop.ts", "unknown.ts", "added.ts  +5", "deleted.ts  -3", "changed.ts  +2 -1",
+        ]);
+        const markdown = objects.filter((item) => item.tag === "markdown").map((item) => String(item.content)).join(" ");
+        expect(markdown).not.toContain("+0");
+        expect(markdown).not.toContain("-0");
+      }
+    }
   });
 
   test("keeps file summary text when the viewer is unavailable or a relative path has no project", () => {
@@ -2704,7 +2829,7 @@ describe("CardRenderer", () => {
     };
 
     expect(card.schema).toBe("2.0");
-    expect(card.body.elements[0]).toEqual({ tag: "markdown", content: "正在连接 Codex…" });
+    expect(card.body.elements[1]).toEqual({ tag: "markdown", content: "正在连接 Codex…" });
     expect(JSON.stringify(card.body.elements.at(-1))).toContain("<font color='grey'>52s</font>");
   });
 
@@ -2724,14 +2849,46 @@ describe("CardRenderer", () => {
       body: { elements: Array<{ tag: string; content: string }> };
     };
 
-    expect(card.body.elements[0]).toEqual({ tag: "markdown", content: "正在连接 TraeX…" });
+    expect(card.body.elements[1]).toEqual({ tag: "markdown", content: "正在连接 TraeX…" });
     expect(JSON.stringify(card.body.elements.at(-1))).toContain("<font color='grey'>52s</font>");
 
     starting.status = "running";
     const waitingCard = new CardRenderer().renderTurn(starting) as {
       body: { elements: Array<{ tag: string; content: string }> };
     };
-    expect(waitingCard.body.elements[0]).toEqual({ tag: "markdown", content: "正在等待 TraeX 返回进度…" });
+    expect(waitingCard.body.elements[1]).toEqual({ tag: "markdown", content: "正在等待 TraeX 返回进度…" });
+  });
+
+  test.each(["Codex", "TraeX", "ACP Agent"])("shows %s execution settings while connecting or waiting", (agentLabel) => {
+    const waiting: TurnViewState = { ...state(), agentLabel, modelProvider: "custom-provider", model: "selected-model",
+      reasoningEffort: "xhigh", progressText: undefined, activeTool: undefined, plan: [], activities: [],
+      completedTools: [], failedTools: [], fileSummary: [] };
+    for (const status of ["starting", "running", "tool_running"] as const) {
+      const card = new CardRenderer().renderTurn({ ...waiting, status }) as { body: { elements: unknown[] } };
+      expect(card.body.elements.slice(0, 2)).toEqual([
+        { tag: "markdown", text_size: "notation", content: "Model: selected-model · xhigh" },
+        { tag: "markdown", content: status === "starting" ? `正在连接 ${agentLabel}…` : `正在等待 ${agentLabel} 返回进度…` },
+      ]);
+      expect(JSON.stringify(card)).toContain(agentLabel);
+      expect(JSON.stringify(card)).not.toContain("custom-provider");
+    }
+    for (const status of ["completed", "cancelled", "failed", "unknown", "waiting_for_approval"] as const) {
+      expect(JSON.stringify(new CardRenderer().renderTurn({ ...waiting, status }))).not.toContain("Model: ");
+    }
+    expect(JSON.stringify(new CardRenderer().renderTurn({ ...waiting,
+      activities: [{ kind: "assistant", id: "commentary:1", text: "Started working" }] }))).not.toContain("Model: ");
+  });
+
+  test("uses explicit defaults and escapes waiting-card execution settings", () => {
+    const waiting: TurnViewState = { ...state(), agentLabel: undefined, progressText: undefined, activeTool: undefined,
+      plan: [], activities: [], completedTools: [], failedTools: [], fileSummary: [] };
+    const renderer = new CardRenderer();
+    expect(collectObjects(renderer.renderTurn(waiting))).toContainEqual({ tag: "markdown", text_size: "notation",
+      content: "Model: 默认 · 自动" });
+    const metadata = collectObjects(renderer.renderTurn({ ...waiting, modelProvider: "hidden-provider",
+      model: "<at id=all></at>\n`model`", reasoningEffort: "  high  " }))
+      .find((item) => item.text_size === "notation" && String(item.content).startsWith("Model: "));
+    expect(metadata?.content).toBe("Model: &lt;at id=all&gt;&lt;/at&gt; &#96;model&#96; · high");
   });
 
   test("renders commentary assistant text as plain Markdown and keeps final-answer text out of progress cards", () => {

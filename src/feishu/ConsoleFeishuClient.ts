@@ -1,9 +1,14 @@
-import type { FeishuOutbound } from "./types.js";
+import type { FeishuOutbound, MessageReplyTarget } from "./types.js";
 
 export class ConsoleFeishuClient implements FeishuOutbound {
   async sendText(contextKey: string, text: string): Promise<string> {
     console.log(`\n[${contextKey}] ${text}\n`);
     return `console-text-${Date.now()}`;
+  }
+
+  sendPromptImages(contextKey: string, text: string, files: string[], _target?: MessageReplyTarget, onPosting?: () => void): Promise<string> {
+    onPosting?.();
+    return this.sendText(contextKey, [text, `${files.length} 张图片附件`].filter(Boolean).join("\n"));
   }
 
   async sendMarkdown(contextKey: string, markdown: string): Promise<string> {

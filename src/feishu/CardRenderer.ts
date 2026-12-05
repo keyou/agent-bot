@@ -75,7 +75,7 @@ export interface SafeRestartStatusView {
   remainingMs?: number;
   pendingFinalDeliveries: number;
   waitingTasks: Array<{
-    id: string;
+    prompt?: string;
     localSessionId: string;
     isRunning: boolean;
     title?: string;
@@ -89,6 +89,7 @@ export interface PromptQueueCardView {
   prompts: Array<{
     id: string;
     text: string;
+    hasImages?: boolean;
   }>;
 }
 
@@ -943,7 +944,7 @@ export class CardRenderer {
               vertical_align: "center",
               elements: [markdown(
                 escapeCardHtml(
-                  `${index + 1}. ${truncateText(prompt.text.replace(/\s+/g, " ").trim(), 180)}`,
+                  `${index + 1}. ${truncateText(prompt.text.replace(/\s+/g, " ").trim(), 180)}${prompt.hasImages ? " [图片]" : ""}`,
                 ),
               )],
             },
@@ -1098,7 +1099,8 @@ export class CardRenderer {
       const visible = view.waitingTasks.slice(0, 10);
       elements.push({ tag: "hr" }, markdown(`**当前等待的任务（${view.waitingTasks.length}）**`));
       for (const [index, task] of visible.entries()) {
-        const label = `${index + 1}. ${task.title ? `${inlineCode(truncateText(task.title, 80))} · ` : ""}${inlineCode(task.id)}`;
+        const prompt = task.prompt?.replace(/\s+/gu, " ").trim() || (task.isRunning ? "Prompt 暂不可用" : "等待执行");
+        const label = `${index + 1}. ${task.title ? `**${escapeCardMarkdownText(truncateText(task.title, 80))}** · ` : ""}${escapeCardMarkdownText(truncateText(prompt, 40))}`;
         elements.push({
           tag: "column_set",
           flex_mode: "none",
@@ -1814,7 +1816,17 @@ function renderGroupedTurnElements(
     const heading = state.status === "completed" ? "回答" : "回答生成中";
     elements.push(markdown(`**${heading}**\n${truncateText(state.assistantText, 3_000)}`));
   }
-  if (elements.length === 0) elements.push(markdown(emptyTurnText(state.status, state.agentLabel)));
+  if (elements.length === 0) {
+    if (state.status === "starting" || state.status === "running" || state.status === "tool_running") {
+      const value = (text: string | undefined, fallback: string): string =>
+        escapeCardMarkdownText(text?.trim().replace(/[\r\n]+/g, " ") || fallback);
+      elements.push({
+        ...markdown(`Model: ${value(state.model, "默认")} · ${value(state.reasoningEffort, "自动")}`),
+        text_size: "notation",
+      });
+    }
+    elements.push(markdown(emptyTurnText(state.status, state.agentLabel)));
+  }
   return elements;
 }
 
@@ -1826,8 +1838,8 @@ function renderApprovalElements(state: TurnViewState, request: ApprovalRequest):
     const reason = request.reason?.trim()
       || (request.title.trim() !== command ? request.title.trim() : "");
     if (reason && reason !== command) {
-      const preview = approvalTextPreview(reason, 1_000, escapeApprovalText);
-      elements.push(markdown(escapeApprovalText(preview)));
+      const preview = approvalTextPreview(reason, 1_000, escapeCardMarkdownText);
+      elements.push(markdown(escapeCardMarkdownText(preview)));
       if (preview !== reason) elements.push(markdown("<font color='grey'>说明较长，请在 Preview 中查看完整内容。</font>"));
     }
     const display = displayToolCommand(command) ?? command;
@@ -1891,7 +1903,7 @@ function approvalTextPreview(value: string, maxBytes: number, encode = (text: st
   return `${result}...`;
 }
 
-function escapeApprovalText(value: string): string {
+function escapeCardMarkdownText(value: string): string {
   return escapeCardHtml(value).replace(/[\\`*_[\]#]/gu, (character) => `&#${character.codePointAt(0)};`);
 }
 
@@ -1917,7 +1929,8 @@ function fileSummaryPanel(state: TurnViewState, fileChangeUrl?: (filePath: strin
     `文件变更 · ${state.fileSummary.length}`,
     state.fileSummary
       .map((file) => {
-        let label = escapeMarkdownFilePath(displayFilePath(file.path, state.projectCwd));
+        const displayPath = displayFilePath(file.path, state.projectCwd);
+        let label = escapeMarkdownFilePath(displayPath);
         const pathApi = usesWindowsPaths(file.path, state.projectCwd ?? "") ? path.win32 : path;
         const absolutePath = pathApi.isAbsolute(file.path) ? pathApi.normalize(file.path)
           : state.projectCwd ? pathApi.resolve(state.projectCwd, file.path) : undefined;
@@ -1925,14 +1938,20 @@ function fileSummaryPanel(state: TurnViewState, fileChangeUrl?: (filePath: strin
         if (target) {
           const url = new URL(target);
           if (url.protocol === "http:" || url.protocol === "https:") {
-            label = `[${escapeCardHtml(label)}](${url.toString()})`;
+            label = `[${escapeCardMarkdownText(pathApi.normalize(displayPath))}](${url.toString()})`;
           }
         }
-        return `- ${label}  +${file.additions ?? 0} -${file.deletions ?? 0}`;
+        return `- ${label}${fileChangeSuffix(file)}`;
       })
       .join("\n"),
     { elementId: "turn_files" },
   );
+}
+
+function fileChangeSuffix(file: { additions?: number; deletions?: number }): string {
+  const changes = [file.additions ? `+${file.additions}` : "", file.deletions ? `-${file.deletions}` : ""]
+    .filter(Boolean).join(" ");
+  return changes ? `  ${changes}` : "";
 }
 
 function renderPlanStep(step: TurnViewState["plan"][number]): string {
@@ -2432,7 +2451,7 @@ function renderToolDetails(tool: ToolState, projectCwd?: string): string {
   const command = tool.command ?? tool.title;
   const fileSummary = tool.files?.length
     ? tool.files
-      .map((file) => `${displayFilePath(file.path, projectCwd)}  +${file.additions ?? 0} -${file.deletions ?? 0}`)
+      .map((file) => `${displayFilePath(file.path, projectCwd)}${fileChangeSuffix(file)}`)
       .join("\n")
     : undefined;
   const result = tool.error ?? tool.output ?? fileSummary;

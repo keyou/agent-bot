@@ -2,6 +2,34 @@ import { describe, expect, test } from "vitest";
 import { mapCodexNotification } from "../../src/codex/CodexEventMapper.js";
 
 describe("mapCodexNotification", () => {
+  test("keeps bounded file-change patches and counts the full unified diff", () => {
+    const patch = "--- a/file.ts\n+++ b/file.ts\n@@ -1 +1 @@\n-old\n+++added";
+    const large = "@@ -0,0 +1,2 @@\n+" + "x".repeat(4_500) + "\n+last line";
+    const item = { type: "fileChange", id: "edit", status: "completed", changes: [
+      { path: "file.ts", diff: patch, kind: { type: "update", move_path: "moved.ts" } },
+      { path: "large.ts", diff: large },
+      { path: "no-patch.ts" },
+      { path: "created.ts", diff: "line one\n\nline three\n", kind: { type: "add" } },
+      { path: "deleted.ts", diff: "one\ntwo", kind: { type: "delete" } },
+    ] };
+    const event = mapCodexNotification("item/completed", { threadId: "thr_1", turnId: "turn_1", item });
+    expect(event).toMatchObject({ kind: "tool", tool: { kind: "file_change", files: [
+      { path: "file.ts", moveTo: "moved.ts", additions: 1, deletions: 1, patch },
+      { path: "large.ts", additions: 2, deletions: 0, patch: large.slice(0, 4_000), patchTruncated: true },
+      { path: "no-patch.ts" },
+      { path: "created.ts", additions: 3, deletions: 0, patch: "line one\n\nline three\n" },
+      { path: "deleted.ts", additions: 0, deletions: 2, patch: "one\ntwo" },
+    ] } });
+    if (event?.kind === "tool") expect(event.tool.files?.[2]).toEqual({ path: "no-patch.ts" });
+  });
+
+  test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])("treats invalid tool timestamps as unavailable (%s)", (timestamp) => {
+    const item = { type: "mcpToolCall", id: "read", tool: "Read" };
+    expect(mapCodexNotification("item/started", { threadId: "thr_1", turnId: "turn_1", startedAtMs: timestamp, completedAtMs: timestamp, item }))
+      .toMatchObject({ kind: "tool", tool: { startedAt: undefined, completedAt: undefined } });
+    expect(mapCodexNotification("item/completed", { threadId: "thr_1", turnId: "turn_1", startedAtMs: timestamp, completedAtMs: 1796304853707, item }))
+      .toMatchObject({ kind: "tool", tool: { startedAt: undefined, completedAt: 1796304853707 } });
+  });
   test.each(["queued", "waiting", "ready"] as const)("maps optional TraeX queue state %s", (state) => {
     expect(mapCodexNotification("queue/status", {
       threadId: "thr_1", turnId: "turn_1", state, position: null, message: null, operation: null,

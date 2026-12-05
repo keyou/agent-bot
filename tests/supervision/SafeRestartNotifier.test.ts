@@ -345,7 +345,8 @@ describe("SafeRestartNotifier", () => {
       cwd: process.cwd(),
       status: "running",
     });
-    store.updateRuntimeSession("session_1", { remoteSessionId: "thread_1", title: "Running build" });
+    store.updateRuntimeSession("session_1", { remoteSessionId: "thread_1", title: "Running build", lastTurnId: "turn_1" });
+    store.saveTurnSnapshot("turn_1", "session_1", { status: "running", prompt: "Build the current application" });
     const sendInteractiveCard = vi.fn(async (_contextKey: string, _card: Record<string, unknown>) => "om_restart");
     const updateInteractiveCard = vi.fn(async (_messageId: string, _card: Record<string, unknown>) => undefined);
     const outbound: FeishuOutbound = {
@@ -374,7 +375,8 @@ describe("SafeRestartNotifier", () => {
     expect(sendInteractiveCard).toHaveBeenCalledOnce();
     expect(sendInteractiveCard).toHaveBeenCalledWith("chat_id:private", expect.any(Object));
     expect(JSON.stringify(sendInteractiveCard.mock.calls[0]?.[1])).toContain("Running build");
-    expect(JSON.stringify(sendInteractiveCard.mock.calls[0]?.[1])).toContain("thread_1");
+    expect(JSON.stringify(sendInteractiveCard.mock.calls[0]?.[1])).toContain("Build the current application");
+    expect(JSON.stringify(sendInteractiveCard.mock.calls[0]?.[1])).not.toContain("thread_1");
     expect(JSON.stringify(sendInteractiveCard.mock.calls[0]?.[1])).toContain(
       '"action":"session_stop","sessionId":"session_1","cardView":"safe_restart"',
     );
@@ -415,6 +417,53 @@ describe("SafeRestartNotifier", () => {
     });
     expect(updateInteractiveCard).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(updateInteractiveCard.mock.calls.at(-1)?.[1])).toContain("9s");
+  });
+
+  test("uses current prompt summaries or in-flight attempts, never completed or queued work, and updates in place", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-restart-prompts-"));
+    directories.push(directory);
+    const store = new StateStore(path.join(directory, "state.sqlite"));
+    stores.push(store);
+    for (const id of ["current", "submitting", "unrecorded", "stale", "queued"]) {
+      store.createSession({ localSessionId: id, contextKey: "chat_id:group", agentName: "codex", cwd: directory,
+        status: id === "queued" ? "ready" : "running" });
+      store.updateRuntimeSession(id, { remoteSessionId: `remote_${id}`, title: `Task ${id}`, lastTurnId: `${id}_old` });
+      store.saveTurnSnapshot(`${id}_old`, id, { status: "completed", prompt: `Finished ${id}` });
+    }
+    store.updateRuntimeSession("current", { lastTurnId: "current_turn" });
+    store.saveTurnSnapshot("current_turn", "current", { status: "running", prompt: "Current display prompt" });
+    store.createTurnAttempt({ attemptId: "current_attempt", localSessionId: "current", contextKey: "chat_id:group",
+      promptText: "Runtime context must not replace display text", turnId: "current_turn" });
+    store.createTurnAttempt({ attemptId: "submitting_attempt", localSessionId: "submitting", contextKey: "chat_id:group",
+      promptText: "Prompt being submitted" });
+    store.createTurnAttempt({ attemptId: "unrecorded_attempt", localSessionId: "unrecorded", contextKey: "chat_id:group",
+      promptText: "Prompt without a snapshot", turnId: "unrecorded_turn" });
+    store.enqueuePrompt({ promptId: "queued_prompt", localSessionId: "queued", contextKey: "chat_id:group", text: "Not executing yet" });
+    const snapshot = vi.spyOn(store, "getTurnSnapshot");
+    const send = vi.fn(async (_context: string, _card: Record<string, unknown>) => "restart_card");
+    const update = vi.fn(async (_id: string, _card: Record<string, unknown>) => undefined);
+    const notifier = new SafeRestartNotifier(store, { sendText: vi.fn(), sendMarkdown: vi.fn(),
+      sendInteractiveCard: send, updateInteractiveCard: update }, new CardRenderer(), { warn: vi.fn() }, { initialCardDelayMs: 0 });
+    const status: SafeRestartStatus = { scheduleId: 1, reason: "test", phase: "waiting_tasks",
+      notificationTargets: [{ contextKey: "chat_id:requester" }], activity: { runningSessions: 4, pendingFinalDeliveries: 0 } };
+    await notifier.update(status);
+    const content = JSON.stringify(send.mock.calls[0]?.[1]);
+    for (const prompt of ["Current display prompt", "Prompt being submitted", "Prompt without a snapshot", "Prompt 暂不可用", "等待执行"]) {
+      expect(content).toContain(prompt);
+    }
+    expect(content).not.toContain("Finished");
+    expect(content).not.toContain("Runtime context");
+    expect(content).not.toContain("Not executing yet");
+    expect(content).not.toContain("remote_");
+    expect(snapshot).not.toHaveBeenCalled();
+    await notifier.update(status);
+    expect(update).not.toHaveBeenCalled();
+    store.saveTurnSnapshot("current_turn", "current", { status: "running", prompt: "Updated current prompt" });
+    await notifier.update(status);
+    expect(update).toHaveBeenCalledExactlyOnceWith("restart_card", expect.any(Object));
+    expect(JSON.stringify(update.mock.calls[0]?.[1])).toContain("Updated current prompt");
+    expect(send).toHaveBeenCalledOnce();
+    expect(snapshot).not.toHaveBeenCalled();
   });
 
   test("stops the previous card before sending a new card for a repeated request", async () => {

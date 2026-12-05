@@ -8,9 +8,8 @@ interface FenceState {
 }
 
 const FENCE_OPENER = /^([ \t]*)((?:`{3,})|(?:~{3,}))(.*)$/;
-const MARKDOWN_LINK = /(!?)\[([^\]\r\n]*)\]\((<[^>\r\n]+>|[^)\r\n]+)\)/g;
+const MARKDOWN_LINK = /(!?)\[([^\[\]\r\n]*)\]\((<[^>\r\n]+>|[^)\r\n]+)\)/g;
 const LOCAL_FILE_LINE_REFERENCE = /(:\d+(?::\d+)?)$/;
-const LOCAL_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".tiff", ".bmp", ".ico"]);
 
 export type LocalFileUrlResolver = (filePath: string, reference?: string) => string | undefined;
 
@@ -61,7 +60,7 @@ function includeLocalFileLineReferences(
     const target = unwrapMarkdownTarget(rawTarget.trim());
     if (!isLocalFileTarget(target)) {
       const relative = resolveRelativeFileTarget(target, projectCwd);
-      if (!relative || isLocalImageTarget(relative.filePath)) return link;
+      if (!relative) return link;
       const viewerUrl = localFileUrl?.(relative.filePath, relative.reference);
       if (!viewerUrl) {
         const displayPath = displayAbsolutePath(relative.filePath) + (relative.reference ?? "");
@@ -73,8 +72,6 @@ function includeLocalFileLineReferences(
         ? `${label}${relative.reference}` : label;
       return `[${normalizedLabel}](${url.toString()})`;
     }
-    if (isLocalImageTarget(target)) return link;
-
     const reference = LOCAL_FILE_LINE_REFERENCE.exec(target)?.[1];
     const targetWithoutReference = reference ? target.slice(0, -reference.length) : target;
     const filePath = localFilePath(targetWithoutReference);
@@ -206,15 +203,6 @@ function inlineCode(value: string): string {
 
 function usesWindowsPaths(...values: string[]): boolean {
   return values.some((value) => /^\/?[a-z]:[\\/]/i.test(value) || /^\\\\/.test(value));
-}
-
-function isLocalImageTarget(target: string): boolean {
-  const reference = LOCAL_FILE_LINE_REFERENCE.exec(target)?.[1];
-  const targetWithoutReference = reference ? target.slice(0, -reference.length) : target;
-  const filePath = localFilePath(targetWithoutReference);
-  if (!filePath) return false;
-  const pathApi = usesWindowsPaths(filePath) ? path.win32 : path.posix;
-  return LOCAL_IMAGE_EXTENSIONS.has(pathApi.extname(filePath).toLowerCase());
 }
 
 function unwrapMarkdownTarget(target: string): string {

@@ -90,6 +90,7 @@ export class FeishuTurnPresenter {
   private readonly sessionAgentLabels = new Map<string, string>();
   private readonly sessionModels = new Map<string, string>();
   private readonly sessionModelProviders = new Map<string, string>();
+  private readonly sessionReasoningEfforts = new Map<string, string>();
   private readonly entries = new Map<string, TurnEntry>();
   private readonly pendingEntries = new Map<string, TurnEntry>();
   private readonly renderer: CardRenderer;
@@ -114,24 +115,27 @@ export class FeishuTurnPresenter {
     agentLabel?: string,
     model?: string,
     modelProvider?: string,
+    reasoningEffort?: string,
   ): void {
     this.sessionContexts.set(sessionId, contextKey);
     if (taskTitle) this.sessionTitles.set(sessionId, taskTitle);
     if (projectCwd) this.sessionCwds.set(sessionId, projectCwd);
     if (agentLabel) this.sessionAgentLabels.set(sessionId, agentLabel);
-    if (model || modelProvider) {
-      this.updateSessionModel(sessionId, model, modelProvider);
-    }
+    this.updateSessionModel(sessionId, model, modelProvider, reasoningEffort);
   }
 
-  updateSessionModel(sessionId: string, model?: string, modelProvider?: string): void {
+  updateSessionModel(sessionId: string, model?: string, modelProvider?: string, reasoningEffort?: string): void {
     if (model) this.sessionModels.set(sessionId, model);
     if (modelProvider) this.sessionModelProviders.set(sessionId, modelProvider);
+    if (reasoningEffort) this.sessionReasoningEfforts.set(sessionId, reasoningEffort);
+    else this.sessionReasoningEfforts.delete(sessionId);
     const pending = this.pendingEntries.get(sessionId);
     const nextModel = this.sessionModels.get(sessionId);
     const nextProvider = this.sessionModelProviders.get(sessionId);
-    if (!pending || (pending.state.model === nextModel && pending.state.modelProvider === nextProvider)) return;
-    pending.state = { ...pending.state, model: nextModel, modelProvider: nextProvider };
+    const nextEffort = this.sessionReasoningEfforts.get(sessionId);
+    if (!pending || (pending.state.model === nextModel && pending.state.modelProvider === nextProvider
+      && pending.state.reasoningEffort === nextEffort)) return;
+    pending.state = { ...pending.state, model: nextModel, modelProvider: nextProvider, reasoningEffort: nextEffort };
     this.persist(pending.state.turnId, sessionId, pending.state, pending.contextKey);
     if (!pending.historySnapshot) pending.scheduler?.update(pending.state, "critical");
   }
@@ -153,6 +157,7 @@ export class FeishuTurnPresenter {
     this.sessionAgentLabels.delete(sessionId);
     this.sessionModels.delete(sessionId);
     this.sessionModelProviders.delete(sessionId);
+    this.sessionReasoningEfforts.delete(sessionId);
   }
 
   async startPendingTurn(
@@ -162,6 +167,7 @@ export class FeishuTurnPresenter {
     replyTarget?: MessageReplyTarget,
     prompt?: string,
     localImagePaths?: string[],
+    promptRequestId?: string,
   ): Promise<string | undefined> {
     const existing = this.pendingEntries.get(sessionId);
     if (existing) {
@@ -174,8 +180,10 @@ export class FeishuTurnPresenter {
         return existing.state.turnId;
       }
       const images = localImagePaths === undefined ? existing.state.promptImagePaths : [...new Set(localImagePaths)];
-      if ((prompt && existing.state.prompt !== prompt) || JSON.stringify(images) !== JSON.stringify(existing.state.promptImagePaths)) {
-        existing.state = { ...existing.state, ...(prompt ? { prompt } : {}), ...(images ? { promptImagePaths: images } : {}) };
+      if ((prompt && existing.state.prompt !== prompt) || JSON.stringify(images) !== JSON.stringify(existing.state.promptImagePaths)
+        || promptRequestId !== undefined && promptRequestId !== existing.state.promptRequestId) {
+        existing.state = { ...existing.state, ...(prompt ? { prompt } : {}), ...(images ? { promptImagePaths: images } : {}),
+          ...(promptRequestId ? { promptRequestId } : {}) };
         this.persist(existing.state.turnId, sessionId, existing.state, existing.contextKey);
         if (!existing.historySnapshot) existing.scheduler?.update(existing.state, "critical");
       }
@@ -195,7 +203,9 @@ export class FeishuTurnPresenter {
       this.sessionModels.get(sessionId),
       localImagePaths,
       this.sessionModelProviders.get(sessionId),
+      this.sessionReasoningEfforts.get(sessionId),
     );
+    if (promptRequestId) state.promptRequestId = promptRequestId;
     const entry = { contextKey, state, initializing: Promise.resolve() } as TurnEntry;
     this.entries.set(state.turnId, entry);
     this.pendingEntries.set(sessionId, entry);
@@ -310,6 +320,7 @@ export class FeishuTurnPresenter {
               this.sessionModels.get(sessionId),
               undefined,
               this.sessionModelProviders.get(sessionId),
+              this.sessionReasoningEfforts.get(sessionId),
             ),
             status: "running" as const,
           };
@@ -394,9 +405,11 @@ export class FeishuTurnPresenter {
             pending.state.model,
             pending.state.promptImagePaths,
             pending.state.modelProvider,
+            pending.state.reasoningEffort,
           ),
           event,
         );
+        if (pending.state.promptRequestId) state.promptRequestId = pending.state.promptRequestId;
         this.flushPersistence();
         this.store.previews?.seed(state);
         this.store.previews?.event(event);
@@ -593,6 +606,7 @@ export class FeishuTurnPresenter {
           this.sessionModels.get(event.sessionId),
           undefined,
           this.sessionModelProviders.get(event.sessionId),
+          this.sessionReasoningEfforts.get(event.sessionId),
         );
     this.store.previews?.seed(initial);
     event = presentationEvent(event, initial);

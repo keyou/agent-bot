@@ -1,3 +1,4 @@
+import path from "node:path";
 import hljs from "highlight.js/lib/common";
 import dockerfile from "highlight.js/lib/languages/dockerfile";
 import dos from "highlight.js/lib/languages/dos";
@@ -8,7 +9,26 @@ hljs.registerLanguage("dos", dos);
 hljs.registerLanguage("powershell", powershell);
 
 const LANGUAGE_ALIASES: Readonly<Record<string, string>> = { zsh: "bash", pwsh: "powershell" };
+const HIGHLIGHT_LANGUAGE_BY_EXTENSION: Readonly<Record<string, string>> = {
+  ".bash": "bash", ".bat": "dos", ".c": "c", ".cc": "cpp", ".cmd": "dos", ".cpp": "cpp",
+  ".cs": "csharp", ".css": "css", ".cxx": "cpp", ".diff": "diff", ".go": "go", ".h": "cpp",
+  ".hpp": "cpp", ".htm": "xml", ".html": "xml", ".ini": "ini", ".ipynb": "json", ".java": "java",
+  ".js": "javascript", ".json": "json", ".jsonl": "json", ".jsx": "javascript", ".kt": "kotlin",
+  ".kts": "kotlin", ".less": "less", ".lua": "lua", ".markdown": "markdown", ".md": "markdown",
+  ".mdown": "markdown", ".mkd": "markdown", ".mkdn": "markdown",
+  ".mjs": "javascript", ".patch": "diff", ".php": "php", ".pl": "perl", ".ps1": "powershell",
+  ".py": "python", ".r": "r", ".rb": "ruby", ".rs": "rust", ".scss": "scss", ".sh": "bash",
+  ".sql": "sql", ".swift": "swift", ".toml": "ini", ".ts": "typescript", ".tsx": "typescript",
+  ".vue": "xml", ".xml": "xml", ".yaml": "yaml", ".yml": "yaml", ".zsh": "bash",
+};
+const HIGHLIGHT_LANGUAGE_BY_FILENAME: Readonly<Record<string, string>> = {
+  ".env": "ini",
+  ".gitignore": "ini",
+  "dockerfile": "dockerfile",
+  "makefile": "makefile",
+};
 export const MAX_PREVIEW_HIGHLIGHT_BYTES = 64 * 1024;
+export const MAX_SYNTAX_HIGHLIGHT_BYTES = 512 * 1024;
 const MAX_CACHE_BYTES = 1024 * 1024;
 const MAX_CACHE_ENTRIES = 32;
 const cache = new Map<string, { html: string; bytes: number }>();
@@ -42,6 +62,61 @@ export function highlightPreviewCode(value: string, language: string): string {
   } catch {
     return "";
   }
+}
+
+export function syntaxLanguageFor(filePath: string): string | undefined {
+  const fileName = path.basename(filePath).toLowerCase();
+  return Object.hasOwn(HIGHLIGHT_LANGUAGE_BY_FILENAME, fileName) ? HIGHLIGHT_LANGUAGE_BY_FILENAME[fileName]
+    : HIGHLIGHT_LANGUAGE_BY_EXTENSION[path.extname(fileName)];
+}
+
+export function highlightTextLines(value: string, filePath: string): string[] {
+  const normalized = value.replace(/\r\n?/gu, "\n");
+  const language = syntaxLanguageFor(filePath);
+  return language && Buffer.byteLength(normalized, "utf8") <= MAX_SYNTAX_HIGHLIGHT_BYTES
+    ? highlightLines(normalized, language)
+    : normalized.split("\n").map(escapeHtml);
+}
+
+export function highlightLines(value: string, language: string): string[] {
+  try {
+    return splitHighlightedLines(hljs.highlight(value, { language, ignoreIllegals: true }).value);
+  } catch {
+    return value.split("\n").map(escapeHtml);
+  }
+}
+
+function splitHighlightedLines(value: string): string[] {
+  const lines: string[] = [];
+  const openTags: string[] = [];
+  const tokenPattern = /<span class="[^"]+">|<\/span>|\n/gu;
+  let current = "";
+  let offset = 0;
+  for (const match of value.matchAll(tokenPattern)) {
+    const token = match[0];
+    const index = match.index ?? offset;
+    current += value.slice(offset, index);
+    offset = index + token.length;
+    if (token === "\n") {
+      current += "</span>".repeat(openTags.length);
+      lines.push(current);
+      current = openTags.join("");
+    } else if (token === "</span>") {
+      current += token;
+      openTags.pop();
+    } else {
+      current += token;
+      openTags.push(token);
+    }
+  }
+  current += value.slice(offset);
+  current += "</span>".repeat(openTags.length);
+  lines.push(current);
+  return lines;
+}
+
+function escapeHtml(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
 export const PREVIEW_SYNTAX_CSS = `

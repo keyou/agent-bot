@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
+import path from "node:path";
 import { normalizeFeishuMarkdown } from "../../src/feishu/FeishuMarkdown.js";
 
 describe("normalizeFeishuMarkdown", () => {
@@ -211,8 +212,8 @@ describe("normalizeFeishuMarkdown", () => {
   test.each([
     'https://example.com/report.md', 'http://outputs/report.md', '//example.com/report.md',
     'mailto:user@example.com', 'vscode:42', '#section', '?page=2', 'javascript:alert(1)',
-    'outputs/bad%ZZ.md', 'outputs/bad%00.md', 'outputs/preview.png', 'outputs/preview.png#image',
-  ])('does not reinterpret non-file, invalid, or image targets: %s', (target) => {
+    'outputs/bad%ZZ.md', 'outputs/bad%00.md',
+  ])('does not reinterpret non-file or invalid targets: %s', (target) => {
     const resolver = vi.fn(() => 'http://viewer.test/preview/signed');
     const markdown = '[Link](' + target + ')';
     expect(normalizeFeishuMarkdown(markdown, '/work/project', resolver)).toBe(markdown);
@@ -224,17 +225,41 @@ describe("normalizeFeishuMarkdown", () => {
     const code = '[Code](outputs/report.md)';
     const markdown = [
       '![Image](outputs/diagram.png)',
+      '[![Screenshot](.tmp/screenshot.png)](https://example.com)',
       '`' + code + '` [Report](outputs/report.md)',
       '``' + code + ' with ` delimiter``',
       '```markdown', code, '```',
     ].join('\n');
     const normalized = normalizeFeishuMarkdown(markdown, '/work/project', resolver);
     expect(normalized).toContain('![Image](outputs/diagram.png)');
+    expect(normalized).toContain('[![Screenshot](.tmp/screenshot.png)](https://example.com)');
     expect(normalized).toContain('`' + code + '`');
     expect(normalized).toContain('``' + code + ' with ` delimiter``');
     expect(normalized).toContain('```markdown\n' + code + '\n```');
     expect(normalized).toContain('[Report](http://viewer.test/preview/signed)');
     expect(resolver).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ["D:/dev/agent-bot", ".tmp/workspace-compact-tools.png", path.win32.resolve("D:/dev/agent-bot/.tmp/workspace-compact-tools.png")],
+    ["/work/project", "outputs/screenshot%20final.PNG", "/work/project/outputs/screenshot final.PNG"],
+    ["/work/project", "outputs/preview.webp#image", "/work/project/outputs/preview.webp"],
+    ["D:/dev/agent-bot", "D:/dev/agent-bot/.tmp/screenshot.jpg", "D:/dev/agent-bot/.tmp/screenshot.jpg"],
+    ["/work/project", "/work/project/screenshot.gif", "/work/project/screenshot.gif"],
+    ["D:/dev/agent-bot", "file:///D:/dev/agent-bot/.tmp/screenshot.png", "D:/dev/agent-bot/.tmp/screenshot.png"],
+  ])("converts ordinary screenshot links from %s: %s", (cwd, target, expected) => {
+    const viewerUrl = "http://viewer.test/preview/signed?path=image";
+    const resolver = vi.fn(() => viewerUrl);
+    const normalized = normalizeFeishuMarkdown("[查看实测截图](" + target + ")", cwd, resolver);
+    expect(resolver).toHaveBeenCalledExactlyOnceWith(expected, undefined);
+    expect(normalized).toContain("[查看实测截图](" + viewerUrl + (target.endsWith("#image") ? "#image" : "") + ")");
+    expect(normalizeFeishuMarkdown(normalized, cwd, resolver)).toBe(normalized);
+    expect(resolver).toHaveBeenCalledTimes(1);
+  });
+
+  test("does not leave a broken relative screenshot link when the image is missing", () => {
+    const normalized = normalizeFeishuMarkdown("[查看截图](.tmp/missing.png)", "/work/project", () => undefined);
+    expect(normalized).toBe("查看截图(`/work/project/.tmp/missing.png`)");
   });
 
 });

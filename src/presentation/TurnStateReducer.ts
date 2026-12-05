@@ -2,6 +2,7 @@ import { TASK_NOTIFICATION_ACTIVITY_PREFIX, type AgentEvent, type ApprovalDecisi
 import { appendGeneratedImageMarkdown } from "../utils/generatedImageMarkdown.js";
 import type { MessageReplyTarget } from "../feishu/types.js";
 import { formatStorageSize } from "../utils/formatStorageSize.js";
+import { toolTimestamp } from "../utils/toolTimestamp.js";
 import type { FileSummary, TurnActivity, TurnReasoningItem, TurnViewState } from "./turnViewTypes.js";
 import { turnReasoningItems } from "./turnReasoning.js";
 import { canApplyTurnEvent, modelQueueLabel } from "./turnStatus.js";
@@ -24,6 +25,7 @@ export function createTurnViewState(
   model?: string,
   promptImagePaths?: string[],
   modelProvider?: string,
+  reasoningEffort?: string,
 ): TurnViewState {
   return {
     sessionId,
@@ -31,6 +33,7 @@ export function createTurnViewState(
     agentLabel,
     model,
     modelProvider,
+    reasoningEffort,
     taskTitle,
     prompt,
     ...(promptImagePaths?.length ? { promptImagePaths: [...new Set(promptImagePaths)] } : {}),
@@ -59,7 +62,7 @@ export function hydrateTurnViewState(summary: TurnViewState, details: RemoteTurn
     ...summary,
     ...createTurnViewState(summary.sessionId, summary.turnId, details.startedAt ?? summary.startedAt,
       summary.taskTitle, summary.replyTarget, summary.projectCwd, summary.prompt,
-      summary.agentLabel, summary.model, summary.promptImagePaths, summary.modelProvider),
+      summary.agentLabel, summary.model, summary.promptImagePaths, summary.modelProvider, summary.reasoningEffort),
     historyDetail: "full",
     historyDetailError: undefined,
     statusMessage: undefined,
@@ -82,7 +85,8 @@ export function hydrateTurnViewState(summary: TurnViewState, details: RemoteTurn
       }
     } else if (item.kind === "tool") {
       state = reduceToolUpdate(state, item.tool, undefined, true);
-      state.activities = state.activities.map((a) => a.kind === "tool" && a.id === item.tool.id ? { ...a, tool: item.tool } : a);
+      state.activities = state.activities.map((a) => a.kind === "tool" && a.id === item.tool.id
+        ? { ...a, tool: { ...item.tool, startedAt: a.tool.startedAt, completedAt: a.tool.completedAt } } : a);
     } else if (item.kind === "reasoning") {
       for (const [summaryIndex, text] of item.summary.entries()) {
         state = reduceTurnEvent(state, { ...identity, type: "progress", text,
@@ -112,7 +116,7 @@ export function hydrateTurnViewState(summary: TurnViewState, details: RemoteTurn
   };
 }
 
-export function reduceTurnEvent(state: TurnViewState, event: AgentEvent, complete = false): TurnViewState {
+export function reduceTurnEvent(state: TurnViewState, event: AgentEvent, complete = false, historical = false): TurnViewState {
   if (!canApplyTurnEvent(state, event)) return state;
   const endingQueue = state.modelQueue && (event.type === "turn_completed" || event.type === "turn_cancelled"
     || event.type === "turn_failed" || event.type === "turn_status_unknown");
@@ -120,7 +124,7 @@ export function reduceTurnEvent(state: TurnViewState, event: AgentEvent, complet
     type: "model_queue_updated", sessionId: state.sessionId, turnId: state.turnId, queue: { state: "ready" },
     reason: event.type === "turn_status_unknown" ? "disconnected" : "turn_ended",
   }) : state;
-  const next = reduceEvent(input, event);
+  const next = reduceEvent(input, event, historical);
   if (!complete) return next;
   if (event.type === "turn_completed") next.finalResponse = event.finalResponse;
   if (event.type === "agent_text_delta") next.assistantText = state.assistantText + event.text;
@@ -140,15 +144,15 @@ export function reduceTurnEvent(state: TurnViewState, event: AgentEvent, complet
   }
   if (event.type === "tool_started" || event.type === "tool_updated") {
     next.activities = next.activities.map((a) => a.kind === "tool" && a.id === event.tool.id
-      ? { ...a, tool: { ...a.tool, ...event.tool } } : a);
+      ? { ...a, tool: { ...a.tool, ...event.tool, startedAt: a.tool.startedAt, completedAt: a.tool.completedAt } } : a);
     const files = new Map(state.fileSummary.map((f) => [f.path, f]));
-    for (const file of event.tool.files ?? []) files.set(file.path, file);
+    for (const { path, additions, deletions } of event.tool.files ?? []) files.set(path, { path, additions, deletions });
     next.fileSummary = [...files.values()];
   }
   return next;
 }
 
-function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
+function reduceEvent(state: TurnViewState, event: AgentEvent, historical: boolean): TurnViewState {
   if (event.sessionId !== state.sessionId || event.turnId !== state.turnId) return state;
 
   switch (event.type) {
@@ -330,7 +334,7 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
     case "plan_updated":
       return { ...state, plan: event.steps.slice(0, 30).map((step) => ({ ...step, text: bound(step.text) })) };
     case "tool_started": {
-      const tool = withToolTiming(state, event.tool);
+      const tool = withToolTiming(state, event.tool, historical);
       const bounded = boundTool(tool);
       const activityUpdate = upsertToolActivity(state.activities ?? [], bounded);
       const tracking = trackToolStatus(state, tool);
@@ -345,9 +349,9 @@ function reduceEvent(state: TurnViewState, event: AgentEvent): TurnViewState {
       };
     }
     case "tool_updated":
-      return reduceToolUpdate(state, event.tool);
+      return reduceToolUpdate(state, event.tool, undefined, historical);
     case "tool_output_delta":
-      return reduceToolOutputDelta(state, event.toolId, event.delta);
+      return reduceToolOutputDelta(state, event.toolId, event.delta, historical);
     case "approval_requested":
       return { ...state, status: event.request.automatic ? state.activeTool ? "tool_running" : "running" : "waiting_for_approval", approval: event.request,
         activities: [...state.activities.filter((a) => a.id !== approvalActivityId(event.turnId, event.request.id)), {
@@ -502,7 +506,7 @@ export function appendSteerMessage(state: TurnViewState, id: string, text: strin
   };
 }
 
-function reduceToolOutputDelta(state: TurnViewState, toolId: string, delta: string): TurnViewState {
+function reduceToolOutputDelta(state: TurnViewState, toolId: string, delta: string, historical: boolean): TurnViewState {
   if (!delta) return state;
   const tool = findTool(state, toolId);
   if (!tool || tool.status !== "running" || tool.kind !== "command") return state;
@@ -510,7 +514,7 @@ function reduceToolOutputDelta(state: TurnViewState, toolId: string, delta: stri
   return reduceToolUpdate(state, {
     ...tool,
     output: appendBoundedOutput(tool.output, delta),
-  }, fullOutput);
+  }, fullOutput, historical);
 }
 
 function findTool(state: TurnViewState, toolId: string): ToolState | undefined {
@@ -522,14 +526,16 @@ function findTool(state: TurnViewState, toolId: string): ToolState | undefined {
     ?? state.completedTools.find((tool) => tool.id === toolId);
 }
 
-function withToolTiming(state: TurnViewState, tool: ToolState): ToolState {
+function withToolTiming(state: TurnViewState, tool: ToolState, historical: boolean): ToolState {
   const previous = findTool(state, tool.id);
-  const now = Date.now();
-  const startedAt = tool.startedAt ?? previous?.startedAt ?? tool.completedAt ?? now;
+  const now = historical ? undefined : Date.now();
+  const completedAt = toolTimestamp(tool.completedAt);
+  const startedAt = toolTimestamp(tool.startedAt) ?? toolTimestamp(previous?.startedAt)
+    ?? (historical ? undefined : completedAt ?? now);
   return {
     ...tool,
     startedAt,
-    completedAt: tool.status === "running" ? tool.completedAt : tool.completedAt ?? now,
+    completedAt: tool.status === "running" ? completedAt : completedAt ?? toolTimestamp(previous?.completedAt) ?? now,
   };
 }
 
@@ -540,7 +546,7 @@ function appendBoundedOutput(previous: string | undefined, delta: string): strin
 }
 
 function reduceToolUpdate(state: TurnViewState, tool: ToolState, fullOutput?: string, historical = false): TurnViewState {
-  if (!historical) tool = withToolTiming(state, tool);
+  tool = withToolTiming(state, tool, historical);
   const nextFullOutput = fullOutput ?? tool.output;
   const fullToolOutputs = nextFullOutput === undefined
     ? state.fullToolOutputs

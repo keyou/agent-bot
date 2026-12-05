@@ -431,6 +431,26 @@ describe("FeishuMessageClient", () => {
     });
   });
 
+  test("posts text and uploaded images together in the originating topic", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-workspace-post-"));
+    temporaryDirectories.push(directory);
+    const file = path.join(directory, "draft.png");
+    fs.writeFileSync(file, Buffer.from("89504e470d0a1a0a", "hex"));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ code: 0, msg: "ok", tenant_access_token: "token", expire: 7200 }))
+      .mockResolvedValueOnce(response({ code: 0, msg: "ok", data: { image_key: "img_draft" } }))
+      .mockResolvedValueOnce(response({ code: 0, msg: "ok", data: { message_id: "om_draft" } }));
+    globalThis.fetch = fetchMock;
+    const client = new FeishuMessageClient(config(), logger());
+    await expect(client.sendPromptImages("chat_id:c1:thread_id:omt_topic", "Look here", [file],
+      { messageId: "om_previous", replyInThread: true })).resolves.toBe("om_draft");
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain("/im/v1/images");
+    expect(String(fetchMock.mock.calls[2]?.[0])).toContain("/messages/om_previous/reply");
+    const post = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body));
+    expect(post).toMatchObject({ msg_type: "post", reply_in_thread: true });
+    expect(JSON.parse(post.content)).toEqual({ zh_cn: { content: [[{ tag: "text", text: "Look here" }], [{ tag: "img", image_key: "img_draft" }]] } });
+  });
+
   test("adds an OnIt reaction to acknowledge an incoming message", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response({ code: 0, msg: "ok", tenant_access_token: "token", expire: 7200 }))

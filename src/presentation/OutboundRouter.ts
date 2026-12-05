@@ -20,8 +20,9 @@ export interface TurnPresenter {
     agentLabel?: string,
     model?: string,
     modelProvider?: string,
+    reasoningEffort?: string,
   ): void;
-  updateSessionModel(sessionId: string, model?: string, modelProvider?: string): void;
+  updateSessionModel(sessionId: string, model?: string, modelProvider?: string, reasoningEffort?: string): void;
   updateSessionTitle(sessionId: string, taskTitle: string): void;
   unregisterSession(sessionId: string): void;
   startPendingTurn(
@@ -31,6 +32,7 @@ export interface TurnPresenter {
     replyTarget?: MessageReplyTarget,
     prompt?: string,
     localImagePaths?: string[],
+    promptRequestId?: string,
   ): Promise<string | undefined>;
   failPendingTurn(
     sessionId: string,
@@ -76,12 +78,13 @@ export class OutboundRouter {
     agentLabel?: string,
     model?: string,
     modelProvider?: string,
+    reasoningEffort?: string,
   ): void {
     const route = this.route(contextKey);
     this.sessionRoutes.set(sessionId, route);
     this.sessionContextKeys.set(sessionId, contextKey);
     route.presenter.registerSession(sessionId, contextKey, taskTitle, projectCwd, agentLabel);
-    if (model || modelProvider) route.presenter.updateSessionModel(sessionId, model, modelProvider);
+    route.presenter.updateSessionModel(sessionId, model, modelProvider, reasoningEffort);
   }
 
   getSessionContextKey(sessionId: string): string | undefined {
@@ -100,8 +103,8 @@ export class OutboundRouter {
     this.sessionRoutes.get(sessionId)?.presenter.updateSessionTitle(sessionId, taskTitle);
   }
 
-  updateSessionModel(sessionId: string, model?: string, modelProvider?: string): void {
-    this.sessionRoutes.get(sessionId)?.presenter.updateSessionModel(sessionId, model, modelProvider);
+  updateSessionModel(sessionId: string, model?: string, modelProvider?: string, reasoningEffort?: string): void {
+    this.sessionRoutes.get(sessionId)?.presenter.updateSessionModel(sessionId, model, modelProvider, reasoningEffort);
   }
 
   unregisterSession(sessionId: string): void {
@@ -119,12 +122,14 @@ export class OutboundRouter {
     replyTarget?: MessageReplyTarget,
     prompt?: string,
     localImagePaths?: string[],
+    promptRequestId?: string,
   ): Promise<string | undefined> {
     const route = this.route(contextKey);
     this.sessionRoutes.set(sessionId, route);
     this.sessionContextKeys.set(sessionId, contextKey);
     if (replyTarget) this.sessionReplyTargets.set(sessionId, replyTarget);
     else this.sessionReplyTargets.delete(sessionId);
+    if (promptRequestId) return route.presenter.startPendingTurn(sessionId, contextKey, taskTitle, replyTarget, prompt, localImagePaths, promptRequestId);
     return route.presenter.startPendingTurn(sessionId, contextKey, taskTitle, replyTarget, prompt, ...(localImagePaths ? [localImagePaths] : []));
   }
 
@@ -271,6 +276,12 @@ export class OutboundRouter {
     }
     if (!outbound.sendFile) throw new Error("当前消息通道不支持发送文件。");
     return outbound.sendFile(contextKey, filePath);
+  }
+
+  sendPromptImages(contextKey: string, text: string, files: string[], onPosting?: () => void): Promise<string | undefined> {
+    const outbound = this.route(contextKey).outbound;
+    if (!outbound.sendPromptImages) throw new Error("当前消息通道不支持发送图片附件。");
+    return outbound.sendPromptImages(contextKey, text, files, this.currentReplyTarget(contextKey), onPosting);
   }
 
   sendMarkdown(contextKey: string, markdown: string): Promise<string | undefined> {
