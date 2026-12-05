@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
 import { truncateText } from "../utils/markdown.js";
 import { compareSemver } from "../cli/SelfUpdater.js";
+import { sanitizeUpdateDiagnostic } from "../cli/SelfUpdateRunner.js";
 import { CardRenderer, type TaskListCardAction } from "../feishu/CardRenderer.js";
 import type { CardAction, MessageReplyTarget } from "../feishu/types.js";
 import type { OutboundRouter } from "../presentation/OutboundRouter.js";
@@ -17,7 +18,7 @@ interface ManualUpdateOptions {
   readReleases(): Promise<PublishedRelease[]>;
   checkSupport(): Promise<void>;
   hasPendingUpdate(): boolean;
-  applyUpdate(version: string, contextKey: string, replyTarget?: MessageReplyTarget): Promise<void>;
+  applyUpdate(version: string, contextKey: string, replyTarget?: MessageReplyTarget, progress?: { messageId: string; update(message: string): Promise<void> }): Promise<void>;
   now?(): number;
 }
 
@@ -95,10 +96,14 @@ export class ManualUpdateController {
     try {
       this.options.store.retainCardActionBindings(action.messageId!, []);
       await this.options.outbound.sendText(action.contextKey, `正在下载并校验 Agent Bot ${version}，请稍后；完成后将安排安全更新。`);
-      await this.options.applyUpdate(version, action.contextKey, replyTarget);
+      await this.showResult(action, version, "正在准备更新……");
+      await this.options.applyUpdate(version, action.contextKey, replyTarget, {
+        messageId: action.messageId!, update: (message) => this.showResult(action, version, message),
+      });
       await this.showResult(action, version, "更新已就绪，等待任务与结果投递完成后自动安装并重启。");
     } catch (error) {
-      await this.showResult(action, version, "更新未完成，当前服务继续运行。请重新发送 /update 后重试。");
+      const reason = truncateText(sanitizeUpdateDiagnostic(error instanceof Error ? error.message : String(error)), 3000);
+      await this.showResult(action, version, "更新未完成，当前服务继续运行。请重新发送 /update 后重试。\n失败原因：" + reason);
       throw error;
     } finally {
       this.selecting = false;

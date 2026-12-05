@@ -81,6 +81,7 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
   --allow-downgrade                 明确允许安装较旧版本
 
 重启选项：
+  --background                     仅安排更新后返回；默认等待最终结果
   --task <任务>                     覆盖自动识别的来源任务或默认私聊
   --reason <原因>                   设置重启原因
   --immediate                       立即重启，可能中断任务
@@ -185,6 +186,7 @@ Update options:
 Restart options:
   --task <task>                     Override the inferred source task or default private chat
   --reason <reason>                 Set the restart reason
+  --background                     Return after scheduling instead of waiting for the final result
   --immediate                       Restart immediately and possibly interrupt tasks
 
 Autostart actions:

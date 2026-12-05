@@ -2638,14 +2638,14 @@ export class ProxySessionController {
     }
   }
 
-  async recoverInterruptedTasks(): Promise<void> {
+  async recoverInterruptedTasks(updateRecoveryAttemptIds: readonly string[] = []): Promise<void> {
     if (this.startupRecovery) return this.startupRecovery;
-    const recovery = this.runStartupRecovery();
+    const recovery = this.runStartupRecovery(new Set(updateRecoveryAttemptIds));
     this.startupRecovery = recovery;
     return recovery;
   }
 
-  private async runStartupRecovery(): Promise<void> {
+  private async runStartupRecovery(updateRecoveryAttempts: ReadonlySet<string>): Promise<void> {
     await this.recoverUnprocessedMessages();
     await this.finishPersistedCancellationRequests();
     await this.recoverShellCommandJobs();
@@ -2659,7 +2659,7 @@ export class ProxySessionController {
     }
     this.backfillTurnAttemptsForUpgrade();
     const attempts = this.store.listIncompleteTurnAttempts();
-    const recentAttempts = attempts.filter((attempt) => isRecoveryAttemptRecent(attempt, recoveryCutoff));
+    const recentAttempts = attempts.filter((attempt) => updateRecoveryAttempts.has(attempt.attemptId) || isRecoveryAttemptRecent(attempt, recoveryCutoff));
     if (recentAttempts.length > 0) {
       this.logger.warn(
         { attemptIds: recentAttempts.map((attempt) => attempt.attemptId) },
@@ -2667,7 +2667,7 @@ export class ProxySessionController {
       );
     }
     for (const attempt of attempts) {
-      if (!isRecoveryAttemptRecent(attempt, recoveryCutoff)) {
+      if (!updateRecoveryAttempts.has(attempt.attemptId) && !isRecoveryAttemptRecent(attempt, recoveryCutoff)) {
         await this.expireStaleTurnAttempt(attempt);
         continue;
       }
@@ -2768,6 +2768,13 @@ export class ProxySessionController {
           session.cwd,
           this.agentLabel(session.agentName),
           session.model,
+    for (const attemptId of updateRecoveryAttempts) {
+      const attempt = this.store.getTurnAttempt(attemptId);
+      const session = attempt && this.store.getSession(attempt.localSessionId);
+      if (attempt && session && this.canContinueAfterRestart(attempt, session)) {
+        this.store.prepareInterruptedTurnAttemptRecovery(attemptId, new Date(0).toISOString());
+      }
+    }
           session.modelProvider,
         );
       }

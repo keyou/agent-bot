@@ -4,6 +4,12 @@ import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   applySelfUpdatePlan,
+  runNpmCommand,
+  resolveNpmCli,
+  notifySelfUpdateProgress,
+  sanitizeUpdateDiagnostic,
+  readSelfUpdateRecoveryAttemptIds,
+  SELF_UPDATE_RECOVERY_ATTEMPTS_ENV,
   SELF_UPDATE_PLAN_VERSION,
   type SelfUpdatePlan,
   type SelfUpdateRunnerDependencies,
@@ -12,12 +18,221 @@ import {
 const temporaryDirectories: string[] = [];
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   for (const directory of temporaryDirectories.splice(0)) {
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
 describe("self-update runner", () => {
+  test("preserves both the handoff failure and backup startup failure", async () => {
+    const plan = createPlan();
+    const dependencies = createDependencies();
+    vi.mocked(dependencies.waitForProcesses).mockRejectedValue(new Error("exit timeout"));
+    vi.mocked(dependencies.forceTerminateProcesses).mockRejectedValue(new Error("termination denied"));
+    vi.mocked(dependencies.waitForServer).mockResolvedValue(false);
+    vi.mocked(dependencies.startSupervisor).mockRejectedValue(new Error("backup startup denied"));
+    await expect(applySelfUpdatePlan(plan, [10], dependencies)).resolves.toMatchObject({
+      status: "failed", error: "termination denied", rollbackError: "backup startup denied",
+    });
+    expect(JSON.parse(fs.readFileSync(plan.resultPath, "utf8"))).toMatchObject({
+      status: "failed", error: "termination denied", rollbackError: "backup startup denied",
+    });
+    expect(dependencies.runNpm).not.toHaveBeenCalled();
+    expect(fs.existsSync(plan.lockPath)).toBe(false);
+  });
+
+  test("does not restore the database or reinstall over an updated service that cannot be stopped", async () => {
+    const plan = createPlan();
+    fs.writeFileSync(plan.databasePath, "old database");
+    const dependencies = createDependencies();
+    vi.mocked(dependencies.startSupervisor).mockImplementation(() => { fs.writeFileSync(plan.databasePath, "live migrated database"); return 123; });
+    vi.mocked(dependencies.waitForServer).mockResolvedValue(false);
+    vi.mocked(dependencies.stopServer).mockRejectedValue(new Error("termination denied"));
+    await expect(applySelfUpdatePlan(plan, [], dependencies)).resolves.toMatchObject({ status: "failed", rollbackError: expect.stringContaining("termination denied") });
+    expect(dependencies.runNpm).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(plan.databasePath, "utf8")).toBe("live migrated database");
+  });
+
+  test("does not claim a successful restart when forced termination was denied and the old service is still online", async () => {
+    const plan = createPlan();
+    const dependencies = createDependencies();
+    vi.mocked(dependencies.waitForProcesses).mockRejectedValue(new Error("timeout"));
+    vi.mocked(dependencies.forceTerminateProcesses).mockRejectedValue(new Error("termination denied"));
+    await expect(applySelfUpdatePlan(plan, [10], dependencies)).resolves.toMatchObject({ status: "failed", serviceReady: true, error: "termination denied" });
+    expect(dependencies.runNpm).not.toHaveBeenCalled();
+    expect(dependencies.startSupervisor).not.toHaveBeenCalled();
+  });
+  test("an updated service spawn failure rolls back and restarts the previous package", async () => {
+    const plan = createPlan();
+    const dependencies = createDependencies();
+    vi.mocked(dependencies.startSupervisor).mockRejectedValueOnce(new Error("spawn permission denied")).mockResolvedValueOnce(456);
+    const result = await applySelfUpdatePlan(plan, [], dependencies);
+    expect(result).toMatchObject({ status: "rolled-back", activeVersion: plan.fromVersion, serviceReady: true, error: "spawn permission denied" });
+    expect(dependencies.startSupervisor).toHaveBeenCalledTimes(2);
+  });
+
+  test("stops an unhealthy restored service before starting the complete backup", async () => {
+    const plan = createPlan();
+    const dependencies = createDependencies();
+    vi.mocked(dependencies.runNpm).mockReturnValueOnce({ status: 1, stdout: "", stderr: "candidate install failed" });
+    vi.mocked(dependencies.startSupervisor).mockReturnValueOnce(111).mockReturnValueOnce(222);
+    vi.mocked(dependencies.waitForServer).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const result = await applySelfUpdatePlan(plan, [], dependencies);
+    expect(result).toMatchObject({ status: "rolled-back", fallback: "backup", serviceReady: true });
+    expect(dependencies.stopServer).toHaveBeenLastCalledWith(plan.controlEndpoint, 111);
+    expect(vi.mocked(dependencies.stopServer).mock.invocationCallOrder.at(-1)).toBeLessThan(vi.mocked(dependencies.startSupervisor).mock.invocationCallOrder[1]!);
+    expect(dependencies.startSupervisor).toHaveBeenLastCalledWith(plan.backupPackageRoot, plan.workingDirectory);
+  });
+  test("a slow progress notification does not delay ten-second forced termination", async () => {
+    vi.useFakeTimers();
+    const plan = createPlan();
+    const dependencies = createDependencies();
+    vi.mocked(dependencies.waitForProcesses).mockImplementationOnce((_pids, timeout) => new Promise((_resolve, reject) => {
+      setTimeout(() => reject(new Error("old process timeout")), timeout);
+    }));
+    let release!: () => void;
+    dependencies.notifyProgress = vi.fn().mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    const pending = applySelfUpdatePlan(plan, [20, 10], dependencies);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(dependencies.forceTerminateProcesses).toHaveBeenCalledExactlyOnceWith([20, 10]);
+    expect(dependencies.runNpm).not.toHaveBeenCalled();
+    release();
+    await expect(pending).resolves.toMatchObject({ status: "updated", serviceReady: true });
+  });
+  test("forces the recorded old processes after ten seconds and verifies exit before installing", async () => {
+    const plan = createPlan();
+    const dependencies = createDependencies();
+    vi.mocked(dependencies.waitForProcesses).mockRejectedValueOnce(new Error("exit timeout"));
+    const result = await applySelfUpdatePlan(plan, [20, 10, 30], dependencies);
+    expect(result).toMatchObject({ status: "updated", serviceReady: true });
+    expect(dependencies.waitForProcesses).toHaveBeenNthCalledWith(1, [20, 10, 30], 10_000);
+    expect(dependencies.forceTerminateProcesses).toHaveBeenCalledExactlyOnceWith([20, 10, 30]);
+    expect(dependencies.waitForProcesses).toHaveBeenNthCalledWith(2, [20, 10, 30], 5_000);
+    expect(vi.mocked(dependencies.forceTerminateProcesses).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(dependencies.runNpm).mock.invocationCallOrder[0]!);
+    expect(fs.readFileSync(plan.logPath, "utf8")).toContain("old_processes_force_terminated");
+  });
+
+  test.each([true, false])("passes update recovery checkpoints to the restarted service (install success=%s)", async (success) => {
+    const plan = createPlan();
+    plan.recoveryAttemptIds = ["running-attempt"];
+    const dependencies = createDependencies();
+    if (!success) vi.mocked(dependencies.runNpm).mockReturnValueOnce({ status: 1, stdout: "", stderr: "install failed" });
+    vi.mocked(dependencies.startSupervisor).mockImplementation(() => {
+      expect(readSelfUpdateRecoveryAttemptIds(process.env[SELF_UPDATE_RECOVERY_ATTEMPTS_ENV])).toEqual(["running-attempt"]);
+      return 123;
+    });
+    await expect(applySelfUpdatePlan(plan, [], dependencies)).resolves.toMatchObject({ status: success ? "updated" : "rolled-back", serviceReady: true });
+    expect(dependencies.startSupervisor).toHaveBeenCalledOnce();
+  });
+
+  test("ignores malformed recovery checkpoint values and removes duplicates", () => {
+    expect(readSelfUpdateRecoveryAttemptIds(undefined)).toEqual([]);
+    expect(readSelfUpdateRecoveryAttemptIds("not JSON")).toEqual([]);
+    expect(readSelfUpdateRecoveryAttemptIds('{"attemptId":"a"}')).toEqual([]);
+    expect(readSelfUpdateRecoveryAttemptIds('["a",false,null,"","a","b"]')).toEqual(["a", "b"]);
+  });
+  test.each(["rollback", "preinstall recovery"])("holds the update reservation until %s finishes", async (phase) => {
+    const plan = createPlan();
+    const dependencies = createDependencies();
+    if (phase === "rollback") vi.mocked(dependencies.runNpm).mockReturnValueOnce({ status: 1, stdout: "", stderr: "npm EPERM" });
+    else {
+      vi.mocked(dependencies.waitForProcesses).mockRejectedValueOnce(new Error("old process still running"));
+      vi.mocked(dependencies.forceTerminateProcesses).mockRejectedValueOnce(new Error("termination denied"));
+    }
+    let ready!: (value: boolean) => void;
+    vi.mocked(dependencies.waitForServer).mockImplementationOnce(() => new Promise<boolean>((resolve) => { ready = resolve; }));
+    const pending = applySelfUpdatePlan(plan, [], dependencies);
+    await vi.waitFor(() => expect(dependencies.waitForServer).toHaveBeenCalledOnce());
+    expect(fs.existsSync(plan.lockPath)).toBe(true);
+    expect(fs.existsSync(plan.pendingMarkerPath)).toBe(true);
+    expect(fs.existsSync(plan.resultPath)).toBe(false);
+    ready(true);
+    await expect(pending).resolves.toMatchObject({ status: phase === "rollback" ? "rolled-back" : "failed" });
+    expect(fs.existsSync(plan.resultPath)).toBe(true);
+    expect(fs.existsSync(plan.lockPath)).toBe(false);
+  });
+  test("waits for the preparation CLI as well as the old service to release native files", async () => {
+    const plan = createPlan();
+    plan.preparationPid = 456;
+    const dependencies = createDependencies();
+    await applySelfUpdatePlan(plan, [123, 123], dependencies);
+    expect(dependencies.waitForProcesses).toHaveBeenCalledWith([123, 456], 10_000);
+  });
+  test("publishes progress before installation and preserves the failure after rollback", async () => {
+    const plan = createPlan();
+    const dependencies = createDependencies();
+    const notify = vi.fn(async () => undefined);
+    dependencies.notifyProgress = notify;
+    vi.mocked(dependencies.runNpm).mockReturnValueOnce({ status: 1, stdout: "", stderr: "npm EACCES permission denied" });
+    const result = await applySelfUpdatePlan(plan, [], dependencies);
+    expect(result).toMatchObject({ status: "rolled-back", error: "npm EACCES permission denied" });
+    expect(notify.mock.invocationCallOrder[2]).toBeLessThan(vi.mocked(dependencies.runNpm).mock.invocationCallOrder[0]!);
+    expect(notify).toHaveBeenLastCalledWith(plan, expect.stringContaining("已恢复"), result);
+    expect(fs.readFileSync(plan.logPath, "utf8")).toContain("正在安装");
+  });
+
+  test("notification failures never undo an installation or hide its result", async () => {
+    const plan = createPlan();
+    const dependencies = createDependencies();
+    dependencies.notifyProgress = vi.fn(async () => { throw new Error("Feishu offline"); });
+    await expect(applySelfUpdatePlan(plan, [], dependencies)).resolves.toMatchObject({ status: "updated" });
+    expect(JSON.parse(fs.readFileSync(plan.resultPath, "utf8"))).toMatchObject({ status: "updated" });
+    expect(fs.readFileSync(plan.logPath, "utf8")).toContain("update_notification_failed");
+  });
+
+  test("updates the original Feishu card even when the service cannot recover", async () => {
+    const plan = createPlan();
+    plan.notificationMessageId = "card/id";
+    vi.stubEnv("AGENT_BOT_UPDATE_APP_ID", "app");
+    vi.stubEnv("AGENT_BOT_UPDATE_APP_SECRET", "private-secret");
+    const request = vi.fn(async () => new Response(JSON.stringify({ code: 0 })));
+    request.mockResolvedValueOnce(new Response(JSON.stringify({ code: 0, tenant_access_token: "access-token", expire: 60 })));
+    vi.stubGlobal("fetch", request);
+    await notifySelfUpdateProgress(plan, "更新失败", { status: "failed", fromVersion: plan.fromVersion, toVersion: plan.toVersion, error: "npm EPERM private-secret", rollbackError: "backup start failed", completedAt: new Date().toISOString() });
+    expect(request).toHaveBeenCalledTimes(2);
+    const calls = request.mock.calls as unknown as Array<[string, RequestInit]>;
+    expect(calls[1]![0]).toContain("card%2Fid");
+    const body = String(calls[1]![1].body);
+    expect(body).toContain("npm EPERM");
+    expect(body).toContain("backup start failed");
+    expect(body).not.toContain("private-secret");
+    expect(body).not.toContain("access-token");
+  });
+
+  test("preserves spaces and shell metacharacters by invoking npm-cli.js without a shell", () => {
+    const plan = createPlan();
+    const directory = path.join(plan.workingDirectory, "node & npm files");
+    fs.mkdirSync(directory);
+    const entry = path.join(directory, "npm-cli.js");
+    fs.writeFileSync(entry, "process.stdout.write(JSON.stringify(process.argv.slice(2)))");
+    vi.stubEnv("npm_execpath", entry);
+    const args = ["pack", "D:/A B/candidate.tgz", "D:/A&B/archive.tgz", "D:/你好/100%^(test).tgz"];
+    const result = runNpmCommand(args, plan.workingDirectory);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual(args);
+  });
+
+  test("finds portable npm on PATH and ignores npm.cmd in npm_execpath", () => {
+    const plan = createPlan();
+    const directory = path.join(plan.workingDirectory, "portable node");
+    const entry = path.join(directory, "node_modules", "npm", "bin", "npm-cli.js");
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, "");
+    const shim = path.join(plan.workingDirectory, "npm.cmd");
+    fs.writeFileSync(shim, "");
+    expect(resolveNpmCli({ npm_execpath: shim, Path: directory }, path.join(plan.workingDirectory, "other-node.exe"))).toBe(entry);
+    expect(resolveNpmCli({ npm_execpath: shim }, path.join(plan.workingDirectory, "other-node.exe"))).toBeUndefined();
+  });
+
+  test("redacts credentials without losing actionable npm error codes", () => {
+    vi.stubEnv("FEISHU_APP_SECRET", "private-app-secret");
+    const message = sanitizeUpdateDiagnostic("npm EACCES https://user:pass@registry.local/ token=abcdef private-app-secret");
+    expect(message).toContain("npm EACCES");
+    expect(message).not.toMatch(/user:pass|abcdef|private-app-secret/);
+  });
   test("installs the verified candidate and restores the running service", async () => {
     const plan = createPlan();
     const dependencies = createDependencies();
@@ -32,7 +247,7 @@ describe("self-update runner", () => {
     });
     expect(dependencies.waitForProcesses).toHaveBeenCalledWith(
       [10, 20],
-      60_000,
+      10_000,
     );
     expect(dependencies.runNpm).toHaveBeenCalledTimes(1);
     expect(dependencies.validatePackage).toHaveBeenCalledWith(
@@ -131,12 +346,13 @@ describe("self-update runner", () => {
     );
   });
 
-  test("does not touch npm when the old processes fail to exit", async () => {
+  test("does not touch npm when forced termination cannot release the old processes", async () => {
     const plan = createPlan();
     const dependencies = createDependencies();
     vi.mocked(dependencies.waitForProcesses).mockRejectedValue(
       new Error("old Supervisor still running"),
     );
+    vi.mocked(dependencies.forceTerminateProcesses).mockRejectedValue(new Error("forced termination denied"));
     vi.mocked(dependencies.waitForServer)
       .mockResolvedValueOnce(false)
       .mockResolvedValueOnce(true);
@@ -148,7 +364,7 @@ describe("self-update runner", () => {
       activeVersion: "1.2.3",
       fallback: "backup",
       serviceReady: true,
-      error: "old Supervisor still running",
+      error: "forced termination denied",
     });
     expect(dependencies.runNpm).not.toHaveBeenCalled();
     expect(dependencies.startSupervisor).toHaveBeenCalledWith(
@@ -192,6 +408,7 @@ describe("self-update runner", () => {
 });
 
 function createPlan(): SelfUpdatePlan {
+  vi.stubEnv(SELF_UPDATE_RECOVERY_ATTEMPTS_ENV, undefined);
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), "agent-bot-update-runner-"),
   );
@@ -239,6 +456,7 @@ function createDependencies(): SelfUpdateRunnerDependencies {
     waitForServer: vi.fn(async () => true),
     stopServer: vi.fn(async () => undefined),
     waitForProcesses: vi.fn(async () => undefined),
+    forceTerminateProcesses: vi.fn(async () => undefined),
     now: vi.fn(() => new Date("2026-08-08T12:00:00.000Z")),
   };
 }

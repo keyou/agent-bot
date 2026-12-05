@@ -44,6 +44,7 @@ import { SessionMetadataHydrator } from "./startup/SessionMetadataHydrator.js";
 import { startFeishu } from "./startup/startFeishu.js";
 import { STOP_EXIT_CODE } from "./supervision/restartPolicy.js";
 import {
+import { readSelfUpdateRecoveryAttemptIds, SELF_UPDATE_RECOVERY_ATTEMPTS_ENV } from "./cli/SelfUpdateRunner.js";
   RESTART_GROUP_CONTEXTS_ENV,
   RESTART_NOTIFICATION_TARGETS_ENV,
   replacementSupervisorEnvironment,
@@ -70,10 +71,13 @@ import {
   readPendingSelfUpdate,
   releaseSelfUpdatePlan,
 } from "./cli/SelfUpdater.js";
+  SelfUpdatePreparationError,
 
 const processStartedAt = new Date();
 const agentBotVersion = readPackageVersion();
 const supervised = process.env.AGENT_BOT_SUPERVISED === "1";
+const updateRecoveryAttemptIds = readSelfUpdateRecoveryAttemptIds(process.env[SELF_UPDATE_RECOVERY_ATTEMPTS_ENV]);
+delete process.env[SELF_UPDATE_RECOVERY_ATTEMPTS_ENV];
 const startupReason = process.env.AGENT_BOT_RESTART_REASON?.trim()
   || (supervised ? "Supervisor 启动" : "直接启动");
 const restartNotificationTargets = mergeRestartNotificationTargets(
@@ -209,20 +213,20 @@ const manualUpdates = new ManualUpdateController({
   readReleases: readPublishedReleases,
   checkSupport: () => checkAutomaticUpdateSupport({ home: agentBotHome(), configPath: activeConfigPath }),
   hasPendingUpdate: () => preparingSelfUpdate || shuttingDown || restartRequested || !!pendingSelfUpdatePlanPath || safeRestart.scheduled,
-  applyUpdate: (version, contextKey, replyTarget) => prepareAndScheduleUpdate(version, {
+  applyUpdate: (version, contextKey, replyTarget, progress) => prepareAndScheduleUpdate(version, {
     contextKey,
     ...(replyTarget ? { replyMessageId: replyTarget.messageId } : {}),
-  }, true),
+  }, true, progress),
 });
 
-async function prepareAndScheduleUpdate(version: string, target: RestartNotificationTarget, manual = false): Promise<void> {
+async function prepareAndScheduleUpdate(version: string, target: RestartNotificationTarget, manual = false, progress?: { messageId: string; update(message: string): Promise<void> }): Promise<void> {
   if (preparingSelfUpdate || shuttingDown || restartRequested || pendingSelfUpdatePlanPath || safeRestart.scheduled) {
     throw new Error("已有更新或重启正在进行，请稍后重试。");
   }
   preparingSelfUpdate = true;
   try {
     const prepare = manual ? prepareSelectedUpdate : prepareAutomaticUpdate;
-    const prepared = await prepare(version, { home: agentBotHome(), configPath: activeConfigPath });
+    const prepared = await prepare(version, { home: agentBotHome(), configPath: activeConfigPath }, undefined, progress?.update);
     try {
       if (shuttingDown || restartRequested || pendingSelfUpdatePlanPath || safeRestart.scheduled) {
         throw new Error("服务正在停止或已有更新/重启等待执行，本次更新已停止。");
@@ -235,6 +239,7 @@ async function prepareAndScheduleUpdate(version: string, target: RestartNotifica
           restartService: true,
           notificationTarget: target,
         });
+          notificationMessageId: progress?.messageId ?? (!manual ? store.getUpdateNotice(version)?.messageId : undefined),
         pendingSelfUpdatePlanPath = prepared.planPath;
       }
       safeRestart.schedule(`Agent Bot ${manual ? "更新" : "自动更新"}到 ${version}`, target);
@@ -246,6 +251,12 @@ async function prepareAndScheduleUpdate(version: string, target: RestartNotifica
       throw error;
     }
   } finally {
+  } catch (error) {
+    if (error instanceof SelfUpdatePreparationError && !shuttingDown && !restartRequested && !pendingSelfUpdatePlanPath && !safeRestart.scheduled) {
+      safeRestart.schedule("更新准备失败，重启当前版本", target);
+      throw new Error(`更新准备失败，已安排安全重启。\n${error.message}`, { cause: error });
+    }
+    throw error;
     preparingSelfUpdate = false;
   }
 }
@@ -386,7 +397,7 @@ taskScheduler = new TaskScheduler({
   drain: (sessionId) => controller.drainScheduledPrompts(sessionId),
   notify: (job, text) => controller.notifySchedule(job, text),
 });
-await controller.recoverInterruptedTasks().catch((error: unknown) => {
+await controller.recoverInterruptedTasks(updateRecoveryAttemptIds).catch((error: unknown) => {
   logger.error({ error }, "Startup task recovery failed; the server will remain available.");
 });
 consoleConnector?.start();
@@ -510,13 +521,29 @@ async function initiateSelfUpdate(
   if (!commitRestart(force, activity.latestInboundAt)) return false;
   try {
     assertSelfUpdatePlanPath(planPath, agentBotHome());
-    launchSelfUpdateRunner(planPath, {
-      waitPids: [process.pid, ...(supervised ? [process.ppid] : [])],
-      environment: replacementSupervisorEnvironment(
+    const recoveryAttemptIds = store.listIncompleteTurnAttempts().filter((attempt) => {
+      const session = store.getSession(attempt.localSessionId);
+      return session && (session.status === "starting" || session.status === "running")
+        && attempt.executionGeneration === store.executionGeneration(attempt.localSessionId)
+        && store.isLatestTurnAttempt(attempt.attemptId) && !store.hasCancellationRequestedForSession(attempt.localSessionId);
+    }).map((attempt) => attempt.attemptId);
+    finalizeSelfUpdatePlan(planPath, {
+      controlEndpoint: controlEndpoint(config.storage.sqlitePath), databasePath: config.storage.sqlitePath,
+      restartService: true, recoveryAttemptIds,
+    });
+    await launchSelfUpdateRunner(planPath, {
+      waitPids: [
+        ...(supervised ? [process.ppid] : []), process.pid,
+        ...runtimes.entries().flatMap(([, runtime]) => {
+          const pid = runtime.getProcessInfo?.().pid;
+          return pid ? [pid] : [];
+        }),
+      ],
+      environment: { ...replacementSupervisorEnvironment(
         reason,
         environmentRefresh.environment,
         allNotificationTargets,
-      ),
+      ), AGENT_BOT_UPDATE_APP_ID: config.feishu.appId, AGENT_BOT_UPDATE_APP_SECRET: config.feishu.appSecret },
     });
   } catch (error) {
     restartRequested = false;
@@ -561,6 +588,7 @@ async function handleControlRequest(request: ControlRequest): Promise<ControlRes
             const processInfo = runtime.getProcessInfo?.() ?? {};
             return {
               name,
+          supervisorPid: supervised ? process.ppid : null,
               title: config.agents[name]?.title ?? name,
               kind: config.agents[name]?.kind ?? runtime.kind,
               pid: processInfo.pid ?? null,

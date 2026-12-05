@@ -1,10 +1,48 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { EventEmitter } from "node:events";
 import { checkAutomaticUpdateSupport, prepareAutomaticUpdate, prepareSelectedUpdate } from "../../src/updates/AutomaticUpdatePreparer.js";
+import { SelfUpdatePreparationError } from "../../src/cli/SelfUpdater.js";
 import type { ExecFileOptionsWithStringEncoding } from "node:child_process";
 
-afterEach(() => vi.unstubAllEnvs());
+const subprocess = vi.hoisted(() => ({ execute: vi.fn() }));
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...await importOriginal<typeof import("node:child_process")>(),
+  execFile: subprocess.execute,
+}));
+
+afterEach(() => { vi.unstubAllEnvs(); subprocess.execute.mockReset(); });
 
 describe("automatic update preparation", () => {
+  test.each([true, false])("preserves preparation failure classification across the child process: %s", async (preparationFailed) => {
+    const stderr = new EventEmitter();
+    subprocess.execute.mockImplementation((_file: string, _args: string[], _options: ExecFileOptionsWithStringEncoding, callback: (error: Error, stdout: string, stderr: string) => void) => {
+      queueMicrotask(() => {
+        stderr.emit("data", 'AGENT_BOT_UPDATE_PROGRESS "download"\n');
+        callback(new Error("Command failed"), preparationFailed ? JSON.stringify({ status: "preparation_failed" }) : "", 'AGENT_BOT_UPDATE_PROGRESS "download"\nDownload failed: token=private-secret\n');
+      });
+      return { stderr };
+    });
+    const progress = vi.fn(async () => {});
+    const result = prepareSelectedUpdate("0.1.24", { home: "profile", configPath: "config.yaml" }, undefined, progress);
+    await expect(result).rejects.toThrow("Download failed: token=[redacted]");
+    if (preparationFailed) await expect(result).rejects.toBeInstanceOf(SelfUpdatePreparationError);
+    else await expect(result).rejects.not.toBeInstanceOf(SelfUpdatePreparationError);
+    expect(progress).toHaveBeenCalledWith("download");
+  });
+
+  test("streams preparation stages in order and drains card writes before returning", async () => {
+    const events: string[] = [];
+    const run = vi.fn(async (_file: string, _args: string[], _options: ExecFileOptionsWithStringEncoding, progress?: (message: string) => void) => {
+      progress!("download");
+      progress!("validate");
+      return { stdout: JSON.stringify({ status: "prepared", planPath: "plan.json", targetVersion: "0.1.24" }) };
+    });
+    await prepareSelectedUpdate("0.1.24", { home: "profile", configPath: "config.yaml" }, run, async (message) => {
+      await Promise.resolve();
+      events.push(message);
+    });
+    expect(events).toEqual(["download", "validate"]);
+  });
   test("checks installation support in a separate process before starting a countdown", async () => {
     const run = vi.fn(async () => ({ stdout: JSON.stringify({ status: "supported" }) }));
     await checkAutomaticUpdateSupport({ home: "profile", configPath: "config.yaml" }, run);

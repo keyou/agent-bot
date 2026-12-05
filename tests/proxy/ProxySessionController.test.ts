@@ -1506,6 +1506,51 @@ describe("crash recovery", () => {
         const session = f.sessions.get(id)!;
         session.activeTurnId = undefined;
         for (const listener of f.listeners) listener({ type: "turn_cancelled", sessionId: id, turnId: "old-turn" });
+  test.each([false, true])("restores an update-checkpointed task beyond twenty minutes (terminal=%s)", async (terminal) => {
+    vi.useFakeTimers();
+    const interruptedAt = Date.now();
+    const f = recoveryFixture("not_loaded");
+    try {
+      if (terminal) {
+        f.store.markTurnAttemptTerminal("old-turn", "cancelled");
+        f.store.updateSession("crashed", { status: "ready" });
+      }
+      interruptOnSync(f);
+      vi.setSystemTime(interruptedAt + 45 * 60_000);
+      await f.controller.recoverInterruptedTasks(["recover"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.runtime.startTurn).toHaveBeenCalledExactlyOnceWith("crashed", expect.stringContaining("继续"));
+      expect(f.runtime.startTurn).not.toHaveBeenCalledWith("crashed", "finish work");
+      expect(f.runtime.forkSession).not.toHaveBeenCalled();
+    } finally { f.controller.close(); vi.useRealTimers(); }
+  });
+
+  test("an update checkpoint never overrides a persisted user Stop", async () => {
+    vi.useFakeTimers();
+    const f = recoveryFixture("not_loaded");
+    try {
+      f.store.requestSessionExecutionStop("crashed");
+      interruptOnSync(f);
+      vi.setSystemTime(Date.now() + 45 * 60_000);
+      await f.controller.recoverInterruptedTasks(["recover"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.runtime.startTurn).not.toHaveBeenCalled();
+      expect(f.store.getTurnAttempt("recovery_continuation:crashed:old-turn")).toBeUndefined();
+    } finally { f.controller.close(); vi.useRealTimers(); }
+  });
+
+  test("an update checkpoint does not revive unrelated stale work", async () => {
+    vi.useFakeTimers();
+    const f = recoveryFixture("not_loaded");
+    try {
+      interruptOnSync(f);
+      vi.setSystemTime(Date.now() + 45 * 60_000);
+      await f.controller.recoverInterruptedTasks(["another-attempt"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.runtime.startTurn).not.toHaveBeenCalled();
+    } finally { f.controller.close(); vi.useRealTimers(); }
+  });
+
         return session;
       });
       await f.controller.recoverInterruptedTasks();

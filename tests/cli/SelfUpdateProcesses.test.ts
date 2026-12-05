@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { runNpmCommand, validateInstalledPackage } from "../../src/cli/SelfUpdateRunner.js";
+import { forceTerminateUpdateProcesses, runNpmCommand, validateInstalledPackage } from "../../src/cli/SelfUpdateRunner.js";
 
 vi.mock("node:child_process", async (importOriginal) => ({
   ...await importOriginal<typeof import("node:child_process")>(),
@@ -28,6 +28,21 @@ afterEach(() => {
 });
 
 describe("hidden self-update commands", () => {
+  test("force terminates only the recorded PIDs, never its own process or the entire tree", async () => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    vi.spyOn(process, "kill").mockReturnValue(true);
+    await forceTerminateUpdateProcesses([200, 100, 200, process.pid, 0, -1]);
+    expect(spawnSync).toHaveBeenCalledTimes(2);
+    expect(spawnSync).toHaveBeenNthCalledWith(1, "taskkill.exe", ["/F", "/PID", "200"], expect.objectContaining({ windowsHide: true, shell: false }));
+    expect(spawnSync).toHaveBeenNthCalledWith(2, "taskkill.exe", ["/F", "/PID", "100"], expect.any(Object));
+  });
+
+  test("reports force termination permission failures rather than installing over live files", async () => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    vi.spyOn(process, "kill").mockReturnValue(true);
+    vi.mocked(spawnSync).mockReturnValue({ pid: 123, status: 1, signal: null, output: [], stdout: "", stderr: "Access is denied" });
+    await expect(forceTerminateUpdateProcesses([200])).rejects.toThrow("Access is denied");
+  });
   test.each([
     ["view", "@keyou007/agent-bot@latest", "version", "--json"],
     ["install", "--global", path.join(cwd, "candidate package.tgz")],
@@ -44,16 +59,23 @@ describe("hidden self-update commands", () => {
     });
   });
 
-  test.each(["win32", "linux"] as const)("hides the npm fallback on %s without changing shell selection", (platform) => {
-    Object.defineProperty(process, "platform", { value: platform });
+  test("fails clearly on Windows without an npm JS entry instead of using an unsafe shell", () => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    vi.spyOn(fs, "existsSync").mockReturnValue(false);
+    expect(runNpmCommand(["root", "--global"], cwd)).toMatchObject({ status: 1, stderr: expect.stringContaining("Cannot locate npm-cli.js") });
+    expect(spawnSync).not.toHaveBeenCalled();
+  });
+
+  test("keeps the non-Windows npm fallback hidden and shell-free", () => {
+    Object.defineProperty(process, "platform", { value: "linux" });
     vi.spyOn(fs, "existsSync").mockReturnValue(false);
     const args = ["root", "--global"];
 
     runNpmCommand(args, cwd);
 
-    expect(spawnSync).toHaveBeenCalledExactlyOnceWith(platform === "win32" ? "npm.cmd" : "npm", args, {
+    expect(spawnSync).toHaveBeenCalledExactlyOnceWith("npm", args, {
       cwd, env: process.env, encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
-      windowsHide: true, shell: platform === "win32",
+      windowsHide: true,
     });
   });
 
@@ -75,6 +97,7 @@ describe("hidden self-update commands", () => {
   });
 
   test.each([true, false])("preserves spawn failures when npm has a JS entry: %s", (hasEntry) => {
+    Object.defineProperty(process, "platform", { value: hasEntry ? "win32" : "linux" });
     vi.spyOn(fs, "existsSync").mockImplementation((candidate) => hasEntry && candidate === npmCli);
     const error = new Error("spawn failed");
     vi.mocked(spawnSync).mockReturnValue({
@@ -85,5 +108,11 @@ describe("hidden self-update commands", () => {
       status: 1, stdout: "", stderr: "permission denied", error,
     });
     expect(spawnSync).toHaveBeenCalledWith(expect.any(String), expect.any(Array), expect.objectContaining({ windowsHide: true }));
+  });
+
+  test("never treats a signal-terminated command as successful", () => {
+    vi.spyOn(fs, "existsSync").mockImplementation((candidate) => candidate === npmCli);
+    vi.mocked(spawnSync).mockReturnValue({ pid: 123, status: null, signal: "SIGTERM", output: [], stdout: "", stderr: "" });
+    expect(runNpmCommand(["install", "--global", "candidate.tgz"], cwd)).toMatchObject({ status: 1, error: expect.objectContaining({ message: "Command terminated by SIGTERM." }) });
   });
 });

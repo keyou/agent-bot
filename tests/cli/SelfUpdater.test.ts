@@ -10,6 +10,7 @@ import {
   parseSelfUpdateOptions,
   prepareSelfUpdate,
   readPendingSelfUpdate,
+  SelfUpdatePreparationError,
   type SelfUpdaterDependencies,
 } from "../../src/cli/SelfUpdater.js";
 
@@ -22,6 +23,9 @@ afterEach(() => {
 });
 
 describe("self-update options", () => {
+  test("supports explicit background updates", () => {
+    expect(parseSelfUpdateOptions(["--background", "--json"])).toMatchObject({ background: true, json: true });
+  });
   test("parses release channel, task, JSON, and downgrade confirmation", () => {
     expect(
       parseSelfUpdateOptions([
@@ -50,6 +54,10 @@ describe("self-update options", () => {
 });
 
 describe("npm installation detection", () => {
+  test("reports npm lookup failures instead of disguising them as source installs", () => {
+    expect(() => inspectNpmInstallation(temporaryDirectory(), () => ({ status: 1, stdout: "", stderr: "npm EPERM access denied" }))).toThrow("npm EPERM access denied");
+    expect(() => inspectNpmInstallation(temporaryDirectory(), () => ({ status: 1, stdout: "", stderr: "", error: new Error("spawn npm ENOENT") }))).toThrow("spawn npm ENOENT");
+  });
   test("accepts a real global npm package directory", () => {
     const root = temporaryDirectory();
     const globalRoot = path.join(root, "global", "node_modules");
@@ -84,6 +92,42 @@ describe("npm installation detection", () => {
 });
 
 describe("self-update preparation", () => {
+  test.each(["download", "install", "candidate validation", "backup validation", "rollback archive"])("classifies %s failures and releases the update lock", async (stage) => {
+    const root = temporaryDirectory();
+    const globalRoot = path.join(root, "global", "node_modules");
+    const packageRoot = path.join(globalRoot, "@keyou007", "agent-bot");
+    const home = path.join(root, "home");
+    fs.mkdirSync(packageRoot, { recursive: true });
+    fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({ version: "1.2.3" }));
+    const validatePackage = vi.fn((_root: string, _name: string, version: string) => {
+      if ((stage === "candidate validation" && version === "1.2.4") || (stage === "backup validation" && version === "1.2.3")) {
+        throw new Error(`${stage} failed`);
+      }
+    });
+    const runNpm = vi.fn((args: string[]) => {
+      if (args[0] === "root") return command(globalRoot);
+      if (args[0] === "view") return command('"1.2.4"');
+      if (args[0] === "install") return command(`${stage} failed`, stage === "install" ? 1 : 0);
+      if (args[0] === "pack") {
+        if ((stage === "download" && args[1] !== packageRoot) || (stage === "rollback archive" && args[1] === packageRoot)) {
+          return command(`${stage} failed`, 1);
+        }
+        const destination = args[args.indexOf("--pack-destination") + 1]!;
+        fs.writeFileSync(path.join(destination, "package.tgz"), "archive");
+        return command("package.tgz");
+      }
+      throw new Error(`Unexpected npm command: ${args.join(" ")}`);
+    });
+    const result = prepareSelfUpdate({}, {
+      packageRoot, home, runNpm, validatePackage, runnerEntry: path.join(root, "runner.js"),
+      now: () => new Date(), randomId: () => "operation",
+    });
+    await expect(result).rejects.toBeInstanceOf(SelfUpdatePreparationError);
+    await expect(result).rejects.toThrow(`${stage} failed`);
+    expect(fs.existsSync(path.join(globalRoot, ".agent-bot-update.lock"))).toBe(false);
+    expect(readPendingSelfUpdate(home)).toBeUndefined();
+  });
+
   test("stages and validates the candidate before creating an update plan", async () => {
     const root = temporaryDirectory();
     const globalRoot = path.join(root, "global", "node_modules");
@@ -128,7 +172,10 @@ describe("self-update preparation", () => {
       randomId: () => "operation",
     };
 
-    const result = await prepareSelfUpdate({}, dependencies);
+    const onProgress = vi.fn();
+    const result = await prepareSelfUpdate({ onProgress }, dependencies);
+    expect(onProgress).toHaveBeenCalledTimes(7);
+    expect(onProgress.mock.invocationCallOrder[2]).toBeLessThan(runNpm.mock.invocationCallOrder[2]!);
 
     expect(result).toMatchObject({
       status: "prepared",
@@ -168,20 +215,20 @@ describe("self-update preparation", () => {
     );
     const runNpm = vi.fn(() => command(globalRoot));
 
-    await expect(
-      prepareSelfUpdate(
-        {},
-        {
-          packageRoot: sourceRoot,
-          home: path.join(root, "home"),
-          runnerEntry: path.join(root, "runner.js"),
-          runNpm,
-          validatePackage: vi.fn(),
-          now: () => new Date(),
-          randomId: () => "operation",
-        },
-      ),
-    ).rejects.toThrow("npm link");
+    const result = prepareSelfUpdate(
+      {},
+      {
+        packageRoot: sourceRoot,
+        home: path.join(root, "home"),
+        runnerEntry: path.join(root, "runner.js"),
+        runNpm,
+        validatePackage: vi.fn(),
+        now: () => new Date(),
+        randomId: () => "operation",
+      },
+    );
+    await expect(result).rejects.toThrow("npm link");
+    await expect(result).rejects.not.toBeInstanceOf(SelfUpdatePreparationError);
     expect(runNpm).toHaveBeenCalledTimes(1);
   });
 
@@ -203,20 +250,20 @@ describe("self-update preparation", () => {
       args[0] === "root" ? command(globalRoot) : command('"1.2.4"'),
     );
 
-    await expect(
-      prepareSelfUpdate(
-        {},
-        {
-          packageRoot,
-          home: path.join(root, "home"),
-          runnerEntry: path.join(root, "runner.js"),
-          runNpm,
-          validatePackage: vi.fn(),
-          now: () => new Date(),
-          randomId: () => "operation",
-        },
-      ),
-    ).rejects.toThrow("already prepared or running");
+    const result = prepareSelfUpdate(
+      {},
+      {
+        packageRoot,
+        home: path.join(root, "home"),
+        runnerEntry: path.join(root, "runner.js"),
+        runNpm,
+        validatePackage: vi.fn(),
+        now: () => new Date(),
+        randomId: () => "operation",
+      },
+    );
+    await expect(result).rejects.toThrow("already prepared or running");
+    await expect(result).rejects.not.toBeInstanceOf(SelfUpdatePreparationError);
     expect(fs.readFileSync(lockPath, "utf8")).toContain("another-update");
   });
 });

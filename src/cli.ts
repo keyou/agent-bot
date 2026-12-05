@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { observeSelfUpdateCommand } from "./cli/SelfUpdateObserver.js";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { loadConfig, loadConfigWithoutEnvironmentMutation } from "./config/loadConfig.js";
@@ -130,6 +131,7 @@ import {
   releaseSelfUpdatePlan,
   requireNpmSelfUpdateInstallation,
 } from "./cli/SelfUpdater.js";
+  SelfUpdatePreparationError,
 import { createCurrentAutostartManager } from "./cli/AutostartManager.js";
 import {
   formatAutostartStatus,
@@ -200,6 +202,20 @@ async function updateCommand(input: string[]): Promise<void> {
   const options = parseSelfUpdateOptions(input);
   requireNpmSelfUpdateInstallation();
   const config = loadConfig();
+  if (!options.background && process.env.AGENT_BOT !== "1") {
+    const result = await observeSelfUpdateCommand(fileURLToPath(import.meta.url), input, (text) => process.stderr.write(text));
+    if (options.json) printJson(result);
+    else if (result.status === "current") process.stdout.write(cliText(`Agent Bot ${result.currentVersion} is already current.\n`, `Agent Bot ${result.currentVersion} 已是当前版本。\n`));
+    else if (result.status === "updated") process.stdout.write(cliText(`Agent Bot updated to ${result.activeVersion}.\n`, `Agent Bot 已更新到 ${result.activeVersion}。\n`));
+    else if (result.status === "failed" || result.status === "rolled-back") {
+      process.stderr.write(result.status === "rolled-back"
+        ? cliText(`Update failed; restored Agent Bot ${result.activeVersion}.\n`, `更新失败，已恢复 Agent Bot ${result.activeVersion}。\n`)
+        : cliText("Update failed; automatic recovery did not succeed.\n", "更新失败，自动恢复未成功。\n"));
+      process.stderr.write([result.error, result.rollbackError].filter(Boolean).join("\n") + "\n");
+    }
+    if (result.status === "failed" || result.status === "rolled-back") process.exitCode = 1;
+    return;
+  }
   const endpoint = controlEndpoint(config.storage.sqlitePath);
   const serverRunning = await isServerReachable(endpoint);
   if (!options.json) process.stdout.write(cliText(
@@ -212,6 +228,22 @@ async function updateCommand(input: string[]): Promise<void> {
     allowDowngrade: options.allowDowngrade,
   });
   if (prepared.status === "current") {
+    onProgress: (message) => process.stderr.write(message + "\n"),
+  }).catch(async (error: unknown) => {
+    if (!(error instanceof SelfUpdatePreparationError)) throw error;
+    try {
+      if (serverRunning) {
+        const notificationSessionId = resolveRestartNotificationSessionId(config.storage.sqlitePath, options.taskReference ? ["--task", options.taskReference] : []);
+        ensureOk(await sendControlRequest(endpoint, { action: "server_restart", mode: "safe", reason: "更新准备失败，重启当前版本", notificationSessionId }));
+        process.stderr.write(cliText("Preparation failed; a safe restart of the current version is scheduled.\n", "更新准备失败，已安排当前版本安全重启。\n"));
+      } else {
+        await startServer(config);
+        process.stderr.write(cliText("Preparation failed; the current Agent Bot service has been started.\n", "更新准备失败，已启动当前 Agent Bot 服务。\n"));
+      }
+    } catch (restartError) {
+      throw new Error(`${error.message}\nCould not restart the current service: ${restartError instanceof Error ? restartError.message : String(restartError)}`, { cause: error });
+    }
+    throw error;
     if (options.json) printJson(prepared);
     else process.stdout.write(cliText(
       `Agent Bot ${prepared.currentVersion} is already current on the ${prepared.channel} channel.\n`,
@@ -234,7 +266,7 @@ async function updateCommand(input: string[]): Promise<void> {
     finalizeSelfUpdatePlan(prepared.planPath, {
       controlEndpoint: endpoint,
       databasePath: config.storage.sqlitePath,
-      restartService: serverRunning,
+      restartService: true,
       workingDirectory: process.cwd(),
       reason,
       notificationSessionId,
@@ -247,7 +279,7 @@ async function updateCommand(input: string[]): Promise<void> {
         notificationSessionId,
       }, 15_000));
     } else {
-      launchSelfUpdateRunner(prepared.planPath, { waitPids: [process.pid] });
+      await launchSelfUpdateRunner(prepared.planPath, { waitPids: [process.pid] });
     }
   } catch (error) {
     releaseSelfUpdatePlan(prepared.planPath);
@@ -264,6 +296,7 @@ async function updateCommand(input: string[]): Promise<void> {
     resultPath: prepared.resultPath,
   };
   if (options.json) printJson(result);
+    planPath: prepared.planPath,
   else {
     process.stdout.write(serverRunning
       ? cliText(
@@ -276,6 +309,7 @@ async function updateCommand(input: string[]): Promise<void> {
         ));
     process.stdout.write(`${cliText("Update log: ", "更新日志：")}${prepared.logPath}\n`);
   }
+    if (process.env.AGENT_BOT === "1") process.stdout.write(cliText("Agent-hosted updates return after scheduling so the current task can finish safely.\n", "Agent 内调用只等待更新安排完成，避免当前任务等待自身结束造成死锁。\n"));
 }
 
 type FeishuInitializationStatus = "created" | "existing" | "skipped";

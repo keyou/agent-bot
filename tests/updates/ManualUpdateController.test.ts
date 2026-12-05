@@ -29,7 +29,7 @@ function fixture() {
     outbound: {
       sendText: vi.fn(async () => "text"),
       sendInteractiveCard: vi.fn(async (_contextKey: string, _card: Record<string, unknown>) => "update-card" as string | undefined),
-      updateInteractiveCard: vi.fn(async () => undefined),
+      updateInteractiveCard: vi.fn(async (_contextKey: string, _messageId: string, _card: Record<string, unknown>) => undefined),
     },
     logger: { warn: vi.fn() },
     currentVersion: "0.1.23",
@@ -40,7 +40,7 @@ function fixture() {
     ]),
     checkSupport: vi.fn(async () => undefined),
     hasPendingUpdate: vi.fn(() => false),
-    applyUpdate: vi.fn(async (_version: string, _contextKey: string, _replyTarget?: { messageId: string; replyInThread?: boolean }): Promise<void> => undefined),
+    applyUpdate: vi.fn(async (_version: string, _contextKey: string, _replyTarget?: { messageId: string; replyInThread?: boolean }, _progress?: { messageId: string; update(message: string): Promise<void> }): Promise<void> => undefined),
     now: vi.fn(() => 1000),
   };
   const controller = new ManualUpdateController(options);
@@ -52,6 +52,24 @@ function fixture() {
 }
 
 describe("manual updates", () => {
+  test("updates the same card for preparation stages and includes bounded, redacted failures", async () => {
+    const { controller, options, action } = fixture();
+    await controller.show("chat_id:c1", "owner");
+    options.applyUpdate.mockImplementationOnce(async (_version, _context, _reply, progress) => {
+      await progress!.update("正在安装候选版本依赖……");
+      throw new Error("npm EACCES: registry token=private-token " + "错误".repeat(8000));
+    });
+    await expect(controller.select(action())).rejects.toThrow("npm EACCES");
+    const writes = options.outbound.updateInteractiveCard.mock.calls;
+    expect(writes.every((call) => call[0] === "chat_id:c1" && call[1] === "update-card")).toBe(true);
+    expect(JSON.stringify(writes)).toContain("正在安装候选版本依赖");
+    const failure = JSON.stringify(writes.at(-1));
+    expect(failure).toContain("失败原因");
+    expect(failure).toContain("npm EACCES");
+    expect(failure).not.toContain("private-token");
+    expect(Buffer.byteLength(failure)).toBeLessThan(30 * 1024);
+    expect(options.outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+  });
   test("announces first, shows both channels with release notes, and never installs while checking", async () => {
     const { controller, options, store, card } = fixture();
     await controller.show("chat_id:c1", "owner");
@@ -95,7 +113,7 @@ describe("manual updates", () => {
     alpha.value.version = "99.0.0";
     const replyTarget = { messageId: "topic-anchor", replyInThread: true as const };
     await controller.select(alpha, replyTarget);
-    expect(options.applyUpdate).toHaveBeenCalledExactlyOnceWith("0.1.25-alpha.2", "chat_id:c1", replyTarget);
+    expect(options.applyUpdate).toHaveBeenCalledExactlyOnceWith("0.1.25-alpha.2", "chat_id:c1", replyTarget, { messageId: "update-card", update: expect.any(Function) });
     expect(options.outbound.sendText.mock.invocationCallOrder.at(-1)).toBeLessThan(options.applyUpdate.mock.invocationCallOrder[0]!);
     expect(JSON.stringify(options.outbound.updateInteractiveCard.mock.calls.at(-1))).toContain("等待任务与结果投递");
     await expect(controller.select(stable)).rejects.toThrow("失效");
@@ -165,6 +183,7 @@ describe("manual updates", () => {
     fail(new Error("Download failed"));
     await expect(pending).rejects.toThrow("Download failed");
     expect(JSON.stringify(options.outbound.updateInteractiveCard.mock.calls.at(-1))).toContain("当前服务继续运行");
+    expect(JSON.stringify(options.outbound.updateInteractiveCard.mock.calls.at(-1))).toContain("Download failed");
     await controller.select(second);
     expect(options.applyUpdate).toHaveBeenCalledTimes(2);
   });

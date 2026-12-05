@@ -8,12 +8,16 @@ import { cliText } from "./i18n.js";
 import { readPackageVersion } from "./packageVersion.js";
 import {
   runNpmCommand,
+  sanitizeUpdateDiagnostic,
   SELF_UPDATE_PLAN_VERSION,
   validateInstalledPackage,
+  writeSelfUpdateJson,
   type SelfUpdatePlan,
 } from "./SelfUpdateRunner.js";
 
 export const AGENT_BOT_PACKAGE_NAME = "@keyou007/agent-bot";
+
+export class SelfUpdatePreparationError extends Error {}
 
 export type SelfUpdateChannel = "alpha" | "latest";
 
@@ -21,6 +25,7 @@ export interface SelfUpdateOptions {
   channel?: SelfUpdateChannel;
   version?: string;
   allowDowngrade?: boolean;
+  onProgress?(message: string): void;
 }
 
 export interface PendingSelfUpdate {
@@ -69,12 +74,17 @@ export interface SelfUpdaterDependencies {
 
 export function parseSelfUpdateOptions(input: string[]): SelfUpdateOptions & {
   json: boolean;
+  background?: boolean;
   taskReference?: string;
 } {
-  const options: SelfUpdateOptions & { json: boolean; taskReference?: string } =
+  const options: SelfUpdateOptions & { json: boolean; background?: boolean; taskReference?: string } =
     { json: false };
   for (let index = 0; index < input.length; index += 1) {
     const value = input[index]!;
+    if (value === "--background") {
+      options.background = true;
+      continue;
+    }
     if (value === "--json") {
       options.json = true;
       continue;
@@ -127,6 +137,7 @@ export async function prepareSelfUpdate(
   options: SelfUpdateOptions = {},
   dependencies: SelfUpdaterDependencies = defaultDependencies(),
 ): Promise<PrepareSelfUpdateResult> {
+  options.onProgress?.(cliText("Checking the npm installation...", "正在检查 npm 安装方式……"));
   const currentVersion = readVersionFromRoot(dependencies.packageRoot);
   const installation = requireNpmSelfUpdateInstallation(
     dependencies.packageRoot,
@@ -134,6 +145,7 @@ export async function prepareSelfUpdate(
   );
 
   const channel = options.channel ?? defaultUpdateChannel(currentVersion);
+  options.onProgress?.(cliText("Resolving the target version...", "正在查询目标版本……"));
   const targetVersion = options.version
     ? normalizeVersion(options.version)
     : resolvePublishedVersion(
@@ -174,12 +186,14 @@ export async function prepareSelfUpdate(
     fs.mkdirSync(candidateInstallRoot, { recursive: true });
     fs.mkdirSync(path.dirname(backupPackageRoot), { recursive: true });
 
+    options.onProgress?.(cliText(`Downloading Agent Bot ${targetVersion}...`, `正在下载 Agent Bot ${targetVersion}……`));
     const candidateTarball = packPackage(
       `${AGENT_BOT_PACKAGE_NAME}@${targetVersion}`,
       downloadRoot,
       dependencies.packageRoot,
       dependencies.runNpm,
     );
+    options.onProgress?.(cliText("Installing candidate dependencies for validation...", "正在安装候选版本依赖以进行预检……"));
     runRequiredNpm(
       [
         "install",
@@ -199,12 +213,14 @@ export async function prepareSelfUpdate(
       "node_modules",
       ...AGENT_BOT_PACKAGE_NAME.split("/"),
     );
+    options.onProgress?.(cliText("Validating the candidate CLI...", "正在校验候选版本 CLI……"));
     dependencies.validatePackage(
       candidatePackageRoot,
       AGENT_BOT_PACKAGE_NAME,
       targetVersion,
     );
 
+    options.onProgress?.(cliText("Backing up the installed package...", "正在备份已安装的版本……"));
     fs.cpSync(dependencies.packageRoot, backupPackageRoot, {
       recursive: true,
       dereference: false,
@@ -215,6 +231,7 @@ export async function prepareSelfUpdate(
       AGENT_BOT_PACKAGE_NAME,
       currentVersion,
     );
+    options.onProgress?.(cliText("Packing the rollback archive...", "正在生成回滚包……"));
     const backupTarball = packPackage(
       dependencies.packageRoot,
       downloadRoot,
@@ -244,10 +261,11 @@ export async function prepareSelfUpdate(
       controlEndpoint: "pending",
       workingDirectory: process.cwd(),
       restartService: false,
+      preparationPid: process.pid,
       resultPath,
       logPath,
     };
-    fs.writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+    writeSelfUpdateJson(planPath, plan);
     fs.writeFileSync(
       pendingMarkerPath,
       `${JSON.stringify(
@@ -281,7 +299,7 @@ export async function prepareSelfUpdate(
   } catch (error) {
     releaseSelfUpdateLock(lockPath, lockToken);
     releasePendingMarker(pendingMarkerPath, lockToken);
-    throw error;
+    throw new SelfUpdatePreparationError(sanitizeUpdateDiagnostic(error instanceof Error ? error.message : String(error)), { cause: error });
   }
 }
 
@@ -317,6 +335,8 @@ export function finalizeSelfUpdatePlan(
     reason?: string;
     notificationSessionId?: string;
     notificationTarget?: SelfUpdatePlan["notificationTarget"];
+    notificationMessageId?: string;
+    recoveryAttemptIds?: string[];
   },
 ): void {
   const plan = readSelfUpdatePlan(planPath);
@@ -326,9 +346,11 @@ export function finalizeSelfUpdatePlan(
   if (values.workingDirectory) plan.workingDirectory = values.workingDirectory;
   if (values.reason) plan.reason = values.reason;
   if (values.notificationTarget) plan.notificationTarget = values.notificationTarget;
+  if (values.notificationMessageId) plan.notificationMessageId = values.notificationMessageId;
+  if (values.recoveryAttemptIds) plan.recoveryAttemptIds = values.recoveryAttemptIds;
   if (values.notificationSessionId)
     plan.notificationSessionId = values.notificationSessionId;
-  fs.writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+  writeSelfUpdateJson(planPath, plan);
 }
 
 export function readSelfUpdatePlan(planPath: string): SelfUpdatePlan {
@@ -405,7 +427,7 @@ export function assertSelfUpdatePlanPath(
 export function launchSelfUpdateRunner(
   planPath: string,
   options: { waitPids?: number[]; environment?: NodeJS.ProcessEnv } = {},
-): number | undefined {
+): Promise<number> {
   const runnerPath = path.join(path.dirname(planPath), "update-runner.mjs");
   const waitArguments = (options.waitPids ?? []).flatMap((pid) => [
     "--wait-pid",
@@ -418,12 +440,27 @@ export function launchSelfUpdateRunner(
       cwd: path.dirname(planPath),
       detached: true,
       windowsHide: true,
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
       env: options.environment ?? process.env,
     },
   );
-  child.unref();
-  return child.pid;
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => finish(new Error("Update runner did not acknowledge startup within 5 seconds.")), 5_000);
+    const finish = (error?: Error): void => {
+      clearTimeout(timeout);
+      child.removeAllListeners("exit");
+      child.removeAllListeners("message");
+      if (child.connected) child.disconnect();
+      child.unref();
+      if (error) reject(error); else resolve(child.pid!);
+    };
+    child.once("error", finish);
+    child.once("exit", (code, signal) => finish(new Error(`Update runner exited before startup (code ${code}, signal ${signal}).`)));
+    child.once("message", (message) => {
+      if (typeof message === "object" && message !== null && "status" in message && message.status === "ready") finish();
+      else finish(new Error("Update runner returned an invalid startup acknowledgement."));
+    });
+  });
 }
 
 export function inspectNpmInstallation(
@@ -432,9 +469,9 @@ export function inspectNpmInstallation(
 ): { kind: "global" | "linked" | "source"; packageRoot: string } {
   const result = runNpm(["root", "--global"], packageRoot);
   if (result.error || result.status !== 0)
-    return { kind: "source", packageRoot };
+    throw new Error(sanitizeUpdateDiagnostic(`Could not inspect the npm global installation: ${result.error?.message || result.stderr.trim() || result.stdout.trim() || `npm exited with ${result.status}.`}`));
   const globalRoot = lastMatchingLine(result.stdout, () => true);
-  if (!globalRoot) return { kind: "source", packageRoot };
+  if (!globalRoot) throw new Error("npm root --global did not return an installation directory.");
   const expected = path.join(globalRoot, ...AGENT_BOT_PACKAGE_NAME.split("/"));
   if (!fs.existsSync(expected)) return { kind: "source", packageRoot };
   const linked = fs.lstatSync(expected).isSymbolicLink();
@@ -487,10 +524,10 @@ function resolvePublishedVersion(
     ["view", `${AGENT_BOT_PACKAGE_NAME}@${channel}`, "version", "--json"],
     cwd,
   );
-  if (result.error) throw result.error;
+  if (result.error) throw new Error(sanitizeUpdateDiagnostic(result.error.message));
   if (result.status !== 0)
     throw new Error(
-      result.stderr.trim() || `npm view exited with ${result.status}.`,
+      sanitizeUpdateDiagnostic(result.stderr.trim() || `npm view exited with ${result.status}.`),
     );
   let value: unknown;
   try {
@@ -535,12 +572,12 @@ function runRequiredNpm(
   runNpm: (args: string[], cwd: string) => CommandResult,
 ): CommandResult {
   const result = runNpm(args, cwd);
-  if (result.error) throw result.error;
+  if (result.error) throw new Error(sanitizeUpdateDiagnostic(result.error.message));
   if (result.status !== 0) {
     throw new Error(
-      result.stderr.trim() ||
+      sanitizeUpdateDiagnostic(result.stderr.trim() ||
         result.stdout.trim() ||
-        `npm exited with ${result.status}.`,
+        `npm exited with ${result.status}.`),
     );
   }
   return result;
@@ -625,7 +662,7 @@ function writeUpdateLock(
   lockPath: string,
   value: Record<string, unknown>,
 ): void {
-  fs.writeFileSync(lockPath, `${JSON.stringify(value, null, 2)}\n`);
+  writeSelfUpdateJson(lockPath, value);
 }
 
 function releaseSelfUpdateLock(lockPath: string, token: string): void {
