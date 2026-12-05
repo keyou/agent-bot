@@ -45,7 +45,7 @@ function requestWithHost(url: string, method: string, headers: Record<string, st
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { await Promise.all(cleanup.splice(0).map((close) => close())); });
 async function fixture(options: { publicBaseUrl?: string; storageBytes?: number } = {}) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-workspace-sessions-")));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-workspace-sessions-")));
   const cwd = path.join(root, "project");
   fs.mkdirSync(cwd);
   fs.writeFileSync(path.join(cwd, "file.txt"), "example");
