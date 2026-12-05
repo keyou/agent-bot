@@ -1,4 +1,8 @@
 export const migrations = [
+  `CREATE TABLE IF NOT EXISTS task_metadata (
+    local_session_id TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+    PRIMARY KEY (local_session_id, kind, key)
+  );`,
   `CREATE TABLE IF NOT EXISTS workspace_requests (
     id TEXT PRIMARY KEY, local_session_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
     status TEXT NOT NULL, posted INTEGER NOT NULL DEFAULT 0, message TEXT, created_at INTEGER NOT NULL

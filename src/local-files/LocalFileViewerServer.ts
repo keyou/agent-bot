@@ -1,5 +1,5 @@
 import { TurnPreviewProjection, type TurnPreviewJournal } from "../state/TurnPreviewJournal.js";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -7,14 +7,14 @@ import type { Duplex } from "node:stream";
 import path from "node:path";
 import { z } from "zod";
 import hljs from "highlight.js/lib/common";
-import dos from "highlight.js/lib/languages/dos";
-import dockerfile from "highlight.js/lib/languages/dockerfile";
-import powershell from "highlight.js/lib/languages/powershell";
 import MarkdownIt from "markdown-it";
 import { CSV_PREVIEW_CSS, renderCsvPreview, csvSourcePreview } from "./CsvPreview.js";
 import { GIT_DIFF_PREVIEW_CSS, readGitFileDiff, renderGitFileDiff } from "./GitDiffPreview.js";
-import { renderWorkspacePage, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
+import { renderWorkspacePage, WORKSPACE_ICON, WORKSPACE_ICON_NAME, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
+import { PREVIEW_CODE_FONT, PREVIEW_CODE_FONT_NAME, previewCodeFontCss } from "./PreviewCodeFont.js";
+import { highlightLines, highlightTextLines, MAX_SYNTAX_HIGHLIGHT_BYTES, syntaxLanguageFor } from "./PreviewSyntaxHighlight.js";
 import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
+import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
 import { readWebPageTitle } from "./WebPageTitle.js";
 import { WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceGitStatus, readWorkspaceChanges, readWorkspaceFileVersions, createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
@@ -42,21 +42,17 @@ const SHORT_TOKEN_BYTES = 12;
 const SHORT_TOKEN_LENGTH = 16;
 const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
 const MAX_CONTENT_SAMPLE_BYTES = 64 * 1024;
-const MAX_SYNTAX_HIGHLIGHT_BYTES = 512 * 1024;
 const DIRECTORY_PAGE_SIZE = 100;
 const WORKSPACE_QUERY = z.object({
   api: z.string().optional(), entry: z.string().default(""),
   page: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
   mode: z.enum(["all", "staged", "unstaged"]).default("all"), original: z.string().optional(),
   prefetch: z.enum(["0", "1"]).optional(), query: z.string().trim().max(160).optional(),
+  refresh: z.enum(["1"]).optional(),
   instance: z.string().regex(/^[a-f0-9]{16}$/u).optional(),
 });
 const MARKDOWN_EXTENSIONS = new Set([".markdown", ".md", ".mdown", ".mkd", ".mkdn"]);
 const HTML_EXTENSIONS = new Set([".html", ".htm"]);
-hljs.registerLanguage("dos", dos);
-hljs.registerLanguage("dockerfile", dockerfile);
-hljs.registerLanguage("powershell", powershell);
-
 const MARKDOWN_RENDERER = new MarkdownIt({
   breaks: false,
   html: false,
@@ -73,29 +69,20 @@ const MARKDOWN_RENDERER = new MarkdownIt({
   },
 });
 enableDiagramFences(MARKDOWN_RENDERER);
-MARKDOWN_RENDERER.renderer.rules.table_open = () =>
-  '<div class="markdown-table-scroll" role="region" aria-label="Markdown 表格" tabindex="0"><table>\n';
+MARKDOWN_RENDERER.renderer.rules.table_open = (tokens, index, _options, _env, renderer) =>
+  '<div class="markdown-table-scroll" role="region" aria-label="Markdown 表格" tabindex="0"><table' + renderer.renderAttrs(tokens[index]!) + '>\n';
 MARKDOWN_RENDERER.renderer.rules.table_close = () => '</table></div>\n';
+for (const kind of ["fence", "code_block"] as const) {
+  const render = MARKDOWN_RENDERER.renderer.rules[kind]!;
+  MARKDOWN_RENDERER.renderer.rules[kind] = (tokens, index, options, env, renderer) => {
+    const html = render(tokens, index, options, env, renderer), token = tokens[index]!;
+    const start = token.attrGet("data-source-start"), end = token.attrGet("data-source-end");
+    return start === null ? html : `<div data-source-start="${start}" data-source-end="${end}">${html}</div>\n`;
+  };
+}
 const validateMarkdownLink = MARKDOWN_RENDERER.validateLink.bind(MARKDOWN_RENDERER);
 MARKDOWN_RENDERER.validateLink = (url) => isFileUrl(url) || validateMarkdownLink(url);
 
-const HIGHLIGHT_LANGUAGE_BY_EXTENSION: Readonly<Record<string, string>> = {
-  ".bash": "bash", ".bat": "dos", ".c": "c", ".cc": "cpp", ".cmd": "dos", ".cpp": "cpp",
-  ".cs": "csharp", ".css": "css", ".cxx": "cpp", ".diff": "diff", ".go": "go", ".h": "cpp",
-  ".hpp": "cpp", ".htm": "xml", ".html": "xml", ".ini": "ini", ".ipynb": "json", ".java": "java",
-  ".js": "javascript", ".json": "json", ".jsonl": "json", ".jsx": "javascript", ".kt": "kotlin",
-  ".kts": "kotlin", ".less": "less", ".lua": "lua", ".markdown": "markdown", ".md": "markdown",
-  ".mjs": "javascript", ".patch": "diff", ".php": "php", ".pl": "perl", ".ps1": "powershell",
-  ".py": "python", ".r": "r", ".rb": "ruby", ".rs": "rust", ".scss": "scss", ".sh": "bash",
-  ".sql": "sql", ".swift": "swift", ".toml": "ini", ".ts": "typescript", ".tsx": "typescript",
-  ".vue": "xml", ".xml": "xml", ".yaml": "yaml", ".yml": "yaml", ".zsh": "bash",
-};
-const HIGHLIGHT_LANGUAGE_BY_FILENAME: Readonly<Record<string, string>> = {
-  ".env": "ini",
-  ".gitignore": "ini",
-  "dockerfile": "dockerfile",
-  "makefile": "makefile",
-};
 const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
   const eventsUrl = document.body.dataset.eventsUrl;
   const content = document.getElementById("viewer-content");
@@ -143,9 +130,9 @@ const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
   const diffBlocks = [];
   if (diffPrevious && diffNext) {
     for (const line of content.querySelectorAll(".git-diff .diff-addition, .git-diff .diff-deletion")) {
-      const previous = diffBlocks.at(-1);
-      if (previous && line.previousElementSibling === previous.last) previous.last = line;
-      else diffBlocks.push({ first: line, last: line, hash: "#diff-" + line.id });
+      if (!line.previousElementSibling?.matches(".diff-addition, .diff-deletion")) {
+        diffBlocks.push({ first: line, hash: "#diff-" + line.id });
+      }
     }
   }
   let diffPositions = [], selectedDiff = -1;
@@ -175,8 +162,9 @@ const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
     const height = window.innerHeight;
     const readerCenter = (header.getBoundingClientRect().height + height) / 2;
     const maxTop = Math.max(0, document.documentElement.scrollHeight - height);
-    diffPositions = diffBlocks.map(({ first, last }) => {
-      const center = (first.getBoundingClientRect().top + last.getBoundingClientRect().bottom) / 2;
+    diffPositions = diffBlocks.map(({ first }) => {
+      const line = first.getBoundingClientRect();
+      const center = (line.top + line.bottom) / 2;
       return Math.min(maxTop, Math.max(0, window.scrollY + center - readerCenter));
     });
     updateDiffNavigation();
@@ -379,6 +367,7 @@ export class LocalFileViewerServer {
   private address?: LocalFileViewerAddress;
   private basePath = "";
   private readonly services = new Map<string, LocalFileViewerService>();
+  private readonly workspaceFileEvents = new WorkspaceFileEvents();
   private workspaceAppBase?: string;
 
   enableWorkspaceApp(base: string): void { this.workspaceAppBase = base; }
@@ -466,6 +455,7 @@ export class LocalFileViewerServer {
   async close(): Promise<void> {
     await Promise.all([...this.services.values()].map((service) => service.close()));
     this.services.clear();
+    this.workspaceFileEvents.close();
     const server = this.server;
     this.server = undefined;
     this.address = undefined;
@@ -557,7 +547,20 @@ export class LocalFileViewerServer {
 
     const requestUrl = new URL(request.url ?? "/", "http://127.0.0.1");
     const route = routeWithinBasePath(requestUrl.pathname, this.basePath);
+    const workspaceIcon = route === "/assets/" + WORKSPACE_ICON_NAME;
+    if (workspaceIcon || route === "/assets/" + PREVIEW_CODE_FONT_NAME) {
+      const asset = workspaceIcon ? WORKSPACE_ICON : PREVIEW_CODE_FONT;
+      setSecurityHeaders(response);
+      response.statusCode = 200;
+      response.setHeader("Content-Type", workspaceIcon ? "image/x-icon" : "font/woff2");
+      response.setHeader("Cache-Control", "public, max-age=86400");
+      response.setHeader("Content-Length", asset.length);
+      response.end(request.method === "HEAD" ? undefined : asset);
+      return;
+    }
     if (route === "/assets/workspace.js") {
+      response.setHeader(WORKSPACE_REVISION_HEADER, WORKSPACE_REVISION);
+      response.setHeader(WORKSPACE_INSTANCE_HEADER, WORKSPACE_INSTANCE);
       this.sendJavascript(response, request.method === "HEAD", WORKSPACE_SCRIPT);
       return;
     }
@@ -571,8 +574,7 @@ export class LocalFileViewerServer {
       }
       try { await this.handleWorkspace(request, response, requestUrl, root); }
       catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        this.sendWorkspaceJson(response, error instanceof WorkspaceError ? error.status : code === "ENOENT" ? 404 : code === "EACCES" || code === "EPERM" ? 403 : 500,
+        this.sendWorkspaceJson(response, this.workspaceErrorStatus(error),
           { error: error instanceof Error ? error.message : String(error) }, request.method === "HEAD");
       }
       return;
@@ -1097,32 +1099,77 @@ export class LocalFileViewerServer {
     response.once("close", cleanup);
   }
 
-  private sendWorkspaceJson(response: ServerResponse, status: number, value: unknown, headOnly: boolean): void {
+  private sendWorkspaceJson(response: ServerResponse, status: number, value: unknown, headOnly: boolean, request?: IncomingMessage): void {
     const body = Buffer.from(JSON.stringify(value), "utf8");
     setSecurityHeaders(response);
+    if (request) {
+      const etag = '"' + createHash("sha256").update(body).digest("base64url") + '"';
+      response.setHeader("ETag", etag);
+      if (request.headers["if-none-match"] === etag) {
+        response.writeHead(304, { "Cache-Control": "no-store" }); response.end(); return;
+      }
+    }
     response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Content-Length": body.length });
     response.end(headOnly ? undefined : body);
   }
 
-  private async handleWorkspace(request: IncomingMessage, response: ServerResponse, url: URL, root: string): Promise<void> {
-    resolveWorkspacePath(root);
+  async serveTaskDirectory(request: IncomingMessage, response: ServerResponse, url: URL, root: string, base: URL): Promise<void> {
+    try {
+      await this.handleWorkspace(request, response, url, root, base);
+    } catch (error) {
+      if (response.headersSent) throw error;
+      const status = this.workspaceErrorStatus(error);
+      const message = status < 500 && error instanceof Error ? error.message : "暂时无法打开此目录，请重试。";
+      if (url.searchParams.has("api")) this.sendWorkspaceJson(response, status, { error: message }, request.method === "HEAD");
+      else this.sendHtml(response, status, errorPage("无法打开任务目录", message), request.method === "HEAD", "embedded");
+    }
+  }
+
+  private workspaceErrorStatus(error: unknown): number {
+    if (error instanceof WorkspaceError) return error.status;
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return code === "ENOENT" || code === "ENOTDIR" ? 404 : code === "EACCES" || code === "EPERM" ? 403 : 500;
+  }
+
+  private async handleWorkspace(request: IncomingMessage, response: ServerResponse, url: URL, root: string, scopedBase?: URL): Promise<void> {
+    if (!fs.statSync(resolveWorkspacePath(root)).isDirectory()) throw new WorkspaceError("目录已不可用。", 404);
     const headOnly = request.method === "HEAD";
     const published = new URL(this.address!.publicBaseUrl);
-    const origin = request.headers.host === published.host ? published.origin : directWorkspaceOrigin(request);
-    const workspaceUrl = this.createWorkspaceUrl(root, origin)!;
-    if (!url.searchParams.has("api")) {
-      this.sendHtml(response, 200, renderWorkspacePage(root, workspaceUrl, this.basePath + "/assets/workspace.js", this.workspaceAppBase), headOnly, true);
+    const origin = scopedBase?.origin ?? (request.headers.host === published.host ? published.origin : directWorkspaceOrigin(request));
+    const workspaceUrl = scopedBase?.href ?? this.createWorkspaceUrl(root, origin)!;
+    if (!url.searchParams.get("api")) {
+      this.sendHtml(response, 200, renderWorkspacePage(root, workspaceUrl, this.basePath + "/assets/workspace.js",
+        scopedBase ? undefined : this.workspaceAppBase, Boolean(scopedBase)), headOnly, scopedBase ? "embedded" : true);
       return;
     }
     const parsed = WORKSPACE_QUERY.safeParse(Object.fromEntries(url.searchParams));
     if (!parsed.success) throw new WorkspaceError("工作台参数无效：" + parsed.error.issues.map((issue) => issue.message).join("；"));
-    const { api, entry, page, mode, original, prefetch, query, instance } = parsed.data;
-    if (!api) {
-      this.sendHtml(response, 200, renderWorkspacePage(root, workspaceUrl, this.basePath + "/assets/workspace.js", this.workspaceAppBase), headOnly, true);
+    const { api, entry, page, mode, original, prefetch, query, instance, refresh } = parsed.data;
+    if (scopedBase && (api === "terminal" || api === "web-title")) throw new WorkspaceError("该目录只支持文件浏览。", 404);
+    if (api === "events") {
+      if (request.headers["sec-fetch-site"] === "cross-site" || (request.headers.origin && request.headers.origin !== origin)) {
+        throw new WorkspaceError("项目实时连接来源不受信任。", 403);
+      }
+      if (headOnly) this.sendWorkspaceJson(response, 200, {}, true);
+      else this.workspaceFileEvents.subscribe(root, response);
       return;
     }
-    if (api === "tree") {
-      this.sendWorkspaceJson(response, 200, await readWorkspaceEntries(root, entry, page, { prefetch: prefetch === "1", query }), headOnly);
+    if (api === "tree" || api === "changes") {
+      if (refresh) this.workspaceFileEvents.invalidateGit(root);
+      const read = api === "tree" ? readWorkspaceEntries : readWorkspaceChanges;
+      const data = await read(root, entry, page, {
+        prefetch: prefetch === "1" && request.headers["save-data"] !== "on", query, readGitStatus: () => this.workspaceFileEvents.gitStatus(root),
+      });
+      if (!headOnly && !query && page === 0) {
+        this.workspaceFileEvents.watchDirectory(root, entry);
+        if ("preloaded" in data && data.preloaded) for (const item of data.preloaded) if (item.directory) this.workspaceFileEvents.watchDirectory(root, item.path);
+      }
+      this.sendWorkspaceJson(response, 200, data, headOnly, request);
+      return;
+    }
+    if (api === "changes-summary") {
+      const { changes, repository, branch, notice } = await this.workspaceFileEvents.gitStatus(root);
+      this.sendWorkspaceJson(response, 200, { totalChanges: changes.length, repository, branch, notice }, headOnly, request);
       return;
     }
     if (api === "address") {
@@ -1131,10 +1178,6 @@ export class LocalFileViewerServer {
     }
     if (api === "web-title") {
       this.sendWorkspaceJson(response, 200, headOnly ? {} : await readWebPageTitle(entry), headOnly);
-      return;
-    }
-    if (api === "changes") {
-      this.sendWorkspaceJson(response, 200, await readWorkspaceChanges(root, entry, page, { prefetch: prefetch === "1", query }), headOnly);
       return;
     }
     if (api === "terminal") {
@@ -1154,7 +1197,7 @@ export class LocalFileViewerServer {
         const previous = decodeText(versions.before, before.encoding, true), current = decodeText(versions.after, after.encoding, true);
         html = renderWorkspaceDiff(await createWorkspaceDiff(root, previous, current), current, (value) => highlightTextLines(value, file));
       }
-      this.sendWorkspaceJson(response, 200, { html, canViewFile: versions.canViewFile }, headOnly);
+      this.sendWorkspaceJson(response, 200, { html, canViewFile: versions.canViewFile }, headOnly, request);
       return;
     }
     if (api !== "file" && api !== "raw") throw new WorkspaceError("工作台接口不存在。", 404);
@@ -1188,11 +1231,17 @@ export class LocalFileViewerServer {
       const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
       change = (await readWorkspaceGitStatus(root)).changes.find(item => normalize(item.path) === normalize(relative));
     } catch (error) { gitError = error instanceof Error ? error.message : String(error); }
-    this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), change, gitError }, headOnly);
+    this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), change, gitError }, headOnly, request);
   }
 
   private renderWorkspaceMarkdown(root: string, file: string, value: string, workspaceUrl: string): string {
     const environment = {}, tokens = MARKDOWN_RENDERER.parse(value, environment), targets = new Map<string, string>();
+    for (const token of tokens) {
+      if (token.map && !token.hidden && token.tag && token.nesting >= 0) {
+        token.attrSet("data-source-start", String(token.map[0] + 1));
+        token.attrSet("data-source-end", String(token.map[1]));
+      }
+    }
     rewriteMarkdownFileLinks(tokens, file, (target) => {
       const entry = path.relative(root, target).split(path.sep).join("/");
       try {
@@ -1317,12 +1366,12 @@ export class LocalFileViewerServer {
     stream.pipe(response);
   }
 
-  private sendHtml(response: ServerResponse, status: number, html: string, headOnly = false, workspace = false): void {
+  private sendHtml(response: ServerResponse, status: number, html: string, headOnly = false, workspace: boolean | "embedded" = false): void {
     const body = Buffer.from(html, "utf8");
     setSecurityHeaders(response);
     // External frame redirects must not expose privileged viewer documents.
-    response.setHeader("X-Frame-Options", "DENY");
-    if (workspace) response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    response.setHeader("X-Frame-Options", workspace === "embedded" ? "SAMEORIGIN" : "DENY");
+    if (workspace) response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data: blob:; media-src 'self'; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors " + (workspace === "embedded" ? "'self'" : "'none'"));
     else response.setHeader("Content-Security-Policy", String(response.getHeader("Content-Security-Policy")).replace("frame-ancestors 'self'", "frame-ancestors 'none'"));
     response.statusCode = status;
     response.setHeader("Cache-Control", "no-store");
@@ -1379,8 +1428,8 @@ function renderViewerPage(input: {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(input.title)} · Agent Bot</title>
-  <style>${input.diagramScriptPath ? DIAGRAM_PREVIEW_CSS : ""}
-    :root { --viewer-header-offset: 56px; --viewer-code-font: "Cascadia Mono", "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", "Sarasa Mono SC", "Noto Sans Mono CJK SC", "Microsoft YaHei Mono", NSimSun, monospace; color-scheme: light dark; font-family: Inter, "Segoe UI", system-ui, sans-serif; }
+  <style>${input.scriptPath ? previewCodeFontCss(input.scriptPath) : ""}${input.diagramScriptPath ? DIAGRAM_PREVIEW_CSS : ""}
+    :root { --viewer-header-offset: 56px; color-scheme: light dark; font-family: Inter, "Segoe UI", system-ui, sans-serif; }
     * { box-sizing: border-box; }
     body { margin: 0; background: #f5f7fa; color: #1f2329; }
     header { position: sticky; top: 0; z-index: 2; padding: 7px 12px; background: rgba(255,255,255,.96); border-bottom: 1px solid #dfe3e8; }
@@ -1403,10 +1452,10 @@ function renderViewerPage(input: {
     main { padding: 0; }
     .notice, .unsupported { margin: 8px; padding: 10px 12px; border: 1px solid #f3cf8f; background: #fff7e6; border-radius: 5px; }
     .code { margin: 0; padding: 6px 0; overflow: auto; border: 0; border-radius: 0; background: #fff; color: #1f2329; font-size: 13px; line-height: 1.5; tab-size: 2; }
-    .code, .code code, .code .line, .code .line * { font-family: var(--viewer-code-font) !important; font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+    .code, .code code, .code .line, .code .line * { font-family: var(--preview-code-font); font-variant-ligatures: none; }
     .line { display: block; min-height: 1.55em; padding-right: 16px; scroll-margin-top: var(--viewer-header-offset); }
     .line:target, .line.is-target-line { background: #fff1b8; box-shadow: inset 4px 0 #e6a700; }
-    .line-number { display: inline-block; width: 4.5em; margin-right: 12px; padding-right: 12px; text-align: right; color: #8f959e; border-right: 1px solid #eceff3; text-decoration: none; user-select: none; }
+    .line-number { display: inline-block; box-sizing: content-box; width: var(--line-number-width, 2ch); margin-right: 8px; padding: 0 6px; text-align: right; color: #8f959e; border-right: 1px solid #eceff3; text-decoration: none; user-select: none; }
     .hljs-comment, .hljs-quote { color: #6a737d; font-style: italic; }
     .hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-section, .hljs-link { color: #a626a4; }
     .hljs-string, .hljs-regexp, .hljs-title, .hljs-name, .hljs-type, .hljs-attribute, .hljs-symbol, .hljs-bullet, .hljs-addition, .hljs-variable, .hljs-template-tag, .hljs-template-variable { color: #087f5b; }
@@ -1430,7 +1479,7 @@ function renderViewerPage(input: {
     .markdown-body blockquote { margin-left: 0; padding: .15em 1em; border-left: 4px solid #c9d0db; color: #646a73; }
     .markdown-body a { color: #1456f0; text-decoration: none; }
     .markdown-body a:hover { text-decoration: underline; }
-    .markdown-body code { padding: .14em .35em; border-radius: 4px; background: #f2f3f5; font-family: var(--viewer-code-font); font-size: .9em; }
+    .markdown-body code { padding: .14em .35em; border-radius: 4px; background: #f2f3f5; font-family: var(--preview-code-font); font-size: .9em; }
     .markdown-body .markdown-code-block { margin: 0 0 1em; padding: 14px 16px; overflow: auto; border-radius: 6px; background: #f6f8fa; line-height: 1.55; }
     .markdown-body .markdown-code-block code { padding: 0; background: transparent; font-size: 13px; }
     .markdown-body .diagram-source { padding: 14px 16px; }
@@ -1783,18 +1832,11 @@ function hasTextLikeCharacters(value: string): boolean {
 function renderText(value: string, filePath: string): string {
   const language = syntaxLanguageFor(filePath), lines = highlightTextLines(value, filePath);
   const languageClass = language ? ` class="language-${escapeAttribute(language)}"` : "";
-  return `<pre class="code hljs"><code${languageClass}>${lines.map((line, index) => {
+  const numberWidth = Math.max(2, String(lines.length).length);
+  return `<pre class="code hljs" style="--line-number-width:${numberWidth}ch"><code${languageClass}>${lines.map((line, index) => {
     const lineNumber = index + 1;
-    return `<span class="line" id="L${lineNumber}"><a class="line-number" href="#L${lineNumber}">${lineNumber}</a>${line}</span>`;
+    return `<span class="line" id="L${lineNumber}"><a class="line-number" href="#L${lineNumber}">${lineNumber}</a><span class="line-text">${line}</span></span>`;
   }).join("")}</code></pre>`;
-}
-
-function highlightTextLines(value: string, filePath: string): string[] {
-  const normalized = value.replace(/\r\n?/gu, "\n");
-  const language = syntaxLanguageFor(filePath);
-  return language && Buffer.byteLength(normalized, "utf8") <= MAX_SYNTAX_HIGHLIGHT_BYTES
-    ? highlightLines(normalized, language)
-    : normalized.split("\n").map(escapeHtml);
 }
 
 function renderMarkdownDocument(value: string, filePath: string, createPreviewUrl: (filePath: string) => URL): string {
@@ -1807,50 +1849,6 @@ function renderMarkdownDocument(value: string, filePath: string, createPreviewUr
 
 function isMarkdownFile(filePath: string): boolean {
   return MARKDOWN_EXTENSIONS.has(path.extname(filePath).toLowerCase());
-}
-
-function syntaxLanguageFor(filePath: string): string | undefined {
-  if (isMarkdownFile(filePath)) return "markdown";
-  const fileName = path.basename(filePath).toLowerCase();
-  return Object.hasOwn(HIGHLIGHT_LANGUAGE_BY_FILENAME, fileName) ? HIGHLIGHT_LANGUAGE_BY_FILENAME[fileName]
-    : HIGHLIGHT_LANGUAGE_BY_EXTENSION[path.extname(fileName)];
-}
-
-function highlightLines(value: string, language: string): string[] {
-  try {
-    return splitHighlightedLines(hljs.highlight(value, { language, ignoreIllegals: true }).value);
-  } catch {
-    return value.split("\n").map(escapeHtml);
-  }
-}
-
-function splitHighlightedLines(value: string): string[] {
-  const lines: string[] = [];
-  const openTags: string[] = [];
-  const tokenPattern = /<span class="[^"]+">|<\/span>|\n/gu;
-  let current = "";
-  let offset = 0;
-  for (const match of value.matchAll(tokenPattern)) {
-    const token = match[0];
-    const index = match.index ?? offset;
-    current += value.slice(offset, index);
-    offset = index + token.length;
-    if (token === "\n") {
-      current += "</span>".repeat(openTags.length);
-      lines.push(current);
-      current = openTags.join("");
-    } else if (token === "</span>") {
-      current += token;
-      openTags.pop();
-    } else {
-      current += token;
-      openTags.push(token);
-    }
-  }
-  current += value.slice(offset);
-  current += "</span>".repeat(openTags.length);
-  lines.push(current);
-  return lines;
 }
 
 function contentTypeFor(extension: string): string {
@@ -1929,7 +1927,7 @@ function writeServerSentEvent(response: ServerResponse, event: string, data: str
 }
 
 function setSecurityHeaders(response: ServerResponse): void {
-  response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; object-src 'self'; frame-src 'self'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
+  response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; object-src 'self'; frame-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
   response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Content-Type-Options", "nosniff");

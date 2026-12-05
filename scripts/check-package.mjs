@@ -38,9 +38,13 @@ const packagedFiles = new Set(manifest.files.map((entry) => entry.path));
 const requiredFiles = [
   ".env.example",
   "assets/agent-bot-logo.png",
+  "assets/agent-bot.ico",
   "assets/workspace.js",
   "assets/workspace-sessions.js",
+  "assets/workspace-drafts.js",
   "assets/workspace.css",
+  "assets/roboto-mono-latin.woff2",
+  "assets/roboto-mono-OFL.txt",
   "CHANGELOG.md",
   "LICENSE",
   "README.md",

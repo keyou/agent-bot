@@ -1,19 +1,26 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { request } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseHTML } from "linkedom";
 import pino from "pino";
 import { WebSocket } from "ws";
 import { afterEach, expect, test, vi } from "vitest";
 import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
+import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
+import { TurnNotSubmittedError } from "../../src/runtime/submissionErrors.js";
 import { StateStore } from "../../src/state/StateStore.js";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
+import { WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER } from "../../src/local-files/WorkspacePage.js";
 import { WorkspaceSessions } from "../../src/local-files/WorkspaceSessions.js";
+import { renderTurnPreviewSnapshot } from "../../src/local-files/TurnPreviewPage.js";
 import { inboundImageDirectory } from "../../src/config/paths.js";
 import { DEFAULT_TERMINAL_PASSWORD } from "../../src/config/schema.js";
 import { TerminalServer } from "../../src/terminal/TerminalServer.js";
+import { SafeRestartScheduler } from "../../src/supervision/SafeRestartScheduler.js";
 
 // Simulate a reverse proxy forwarding the published Host to the local listener.
 function requestWithHost(url: string, method: string, headers: Record<string, string>, body?: string): Promise<Response> {
@@ -37,7 +44,7 @@ function requestWithHost(url: string, method: string, headers: Record<string, st
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { await Promise.all(cleanup.splice(0).map((close) => close())); });
-async function fixture(options: { publicBaseUrl?: string } = {}) {
+async function fixture(options: { publicBaseUrl?: string; storageBytes?: number } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-workspace-sessions-")));
   const cwd = path.join(root, "project");
   fs.mkdirSync(cwd);
@@ -46,22 +53,58 @@ async function fixture(options: { publicBaseUrl?: string } = {}) {
   const images = inboundImageDirectory(sqlitePath);
   const store = new StateStore(sqlitePath);
   let terminal: TerminalServer | undefined;
-  const viewer = new LocalFileViewerServer({ host: "127.0.0.1", port: 0, stateDirectory: root, ...options,
+  const viewer = new LocalFileViewerServer({ host: "127.0.0.1", port: 0, stateDirectory: root, publicBaseUrl: options.publicBaseUrl,
+    getTurnSnapshot: id => store.getTurnSnapshot(id) as TurnViewState | undefined,
     createWorkspaceTerminalUrl: (cwd, instance, request) => terminal!.createWorkspaceUrl(cwd, instance, request),
   });
   const app = await viewer.start();
+  const reasoningOptions = [{ value: "high" }];
+  const models = [{ id: "model-a", isDefault: true, supportedReasoningEfforts: reasoningOptions }];
   const controller = {
+    controlWorkspaceAgents: vi.fn(() => ({ agents: [{ name: "test-agent", title: "Test Agent" }], defaultAgent: "test-agent" })),
+    controlWorkspaceDraftSettings: vi.fn(async (_agent: string) => ({ model: "model-a", provider: undefined, thinking: undefined, models })),
+    controlCreateWorkspaceTask: vi.fn((localSessionId: string, owner: string, title: string, agentName: string, directory?: string, model?: string, thinking?: string) => {
+      store.createSession({ localSessionId, contextKey: `open_id:${owner}`, agentName, cwd: directory ?? cwd, status: "ready" });
+      store.updateRuntimeSession(localSessionId, { runtimeKind: "codex", title, model, reasoningEffort: thinking });
+      return store.getSession(localSessionId)!;
+    }),
+    controlTaskSettings: vi.fn(async (task: string, setting?: string, value?: string, _options?: { quiet?: boolean }) => {
+      if (setting === "model") store.updateRuntimeSession(task, { model: value });
+      if (setting === "thinking") store.updateRuntimeSession(task, { reasoningEffort: value });
+      return { session: store.getSession(task)!, models, reasoningOptions, providers: [], permissionModes: [] };
+    }),
     controlStopTask: vi.fn(async (_task: string, _turn?: string) => "stale"),
-    controlQueueTaskPrompt: vi.fn(async () => ({ promptId: "queue", queued: 1 })),
-    controlSendTaskPrompt: vi.fn(async (_task: string, _text: string, hooks?: { onPosting(): void; onPosted(): void }) => {
+    controlResetTaskToTurn: vi.fn(async (task: string, turn: string) => {
+      store.updateRuntimeSession(task, { lastTurnId: turn, lastTurnStatus: "completed" });
+      return store.getSession(task)!;
+    }),
+    controlForkWorkspaceTask: vi.fn(async (task: string, _turn: string) => ({ ...store.getSession(task)!, localSessionId: "branch" })),
+    controlQueueTaskPrompt: vi.fn(async (task: string, text: string, localImagePaths?: string[], request?: string) => {
+      const promptId = `workspace:${request}`;
+      store.enqueuePrompt({ promptId, localSessionId: task, contextKey: "chat_id:private", text, localImagePaths });
+      return { promptId, queued: store.countQueuedPrompts(task) };
+    }),
+    controlCancelWorkspaceQueue: vi.fn(async (task: string, prompt: string, request: string) => store.cancelWorkspaceQueuedPrompt(prompt, task, request).cancelled),
+    controlEditWorkspaceQueue: vi.fn(async (...args: Parameters<StateStore["updateQueuedPrompt"]>) => store.updateQueuedPrompt(...args)),
+    controlCreateWorkspaceSchedule: vi.fn((task: string, input: import("../../src/scheduling/types.js").ScheduleInput, request: string,
+      upload?: Parameters<typeof store.schedules.create>[4]) =>
+      store.schedules.create(input, {localSessionId:task, contextKey:"chat_id:private", ownerId:"owner"}, undefined, request, upload)),
+    controlEditWorkspaceSchedule: vi.fn((job: import("../../src/scheduling/types.js").ScheduledJob, input: import("../../src/scheduling/types.js").ScheduleInput) =>
+      store.schedules.edit(job.id, job.revision, input, undefined, job.status === "enabled" ? "enabled" : "paused")),
+    controlWorkspaceScheduleAction: vi.fn(async (job: import("../../src/scheduling/types.js").ScheduledJob, action: "confirm" | "pause" | "resume" | "delete" | "run") =>
+      action === "run" ? store.schedules.dispatch(job, Date.now(), Date.now(), { manual:true }) : store.schedules.change(job.id,job.revision,action)),
+    controlSendTaskPrompt: vi.fn(async (_task: string, _text: string, hooks?: {
+      localImagePaths?: string[]; files?: Array<{ fileName: string; filePath: string }>; onPosting(): void; onPosted(): void;
+    }) => {
       hooks?.onPosting(); hooks?.onPosted(); return "accepted";
     }),
   };
   let owner: string | undefined = "owner";
   let password: string | undefined = "isolated-workspace-password";
   const browserPassword = () => password ?? DEFAULT_TERMINAL_PASSWORD;
+  let acceptingInbound = true;
   const service = new WorkspaceSessions(viewer, { store, controller, inboundImageDirectory: images, owner: () => owner, password: browserPassword,
-    logger: pino({ level: "silent" }), canSubmit: () => true });
+    logger: pino({ level: "silent" }), canSubmit: () => acceptingInbound, sessionStorageBytes: () => options.storageBytes });
   const basePath = service.start(); viewer.enableWorkspaceApp(basePath);
   const origin = new URL(app.publicBaseUrl).origin;
   const base = `http://127.0.0.1:${app.port}${basePath}`;
@@ -132,7 +175,8 @@ async function fixture(options: { publicBaseUrl?: string } = {}) {
     }, body);
     return { terminal, spawn, pty, requestApproval, readJob, locator, getPage, postTerminal, connect };
   }
-  return { store, viewer, base, origin, cwd, turn, get, post, login, controller, root, images, mountTerminal,
+  return { store, viewer, service, base, origin, cwd, turn, get, post, login, controller, root, images, mountTerminal,
+    pauseInbound: () => { acceptingInbound = false; },
     setPassword: (value?: string) => { password = value; }, setOwner: (value?: string) => { owner = value; } };
 }
 
@@ -150,13 +194,189 @@ test("signed file authority does not expose task metadata or allow mutations", a
   f.setOwner("other-owner"); expect((await f.get("/tasks")).status).toBe(401);
 });
 
+test("opens typed local paths at their Git root or ordinary directory within the current login", async () => {
+  const f = await fixture();
+  const repo = path.join(f.root, "separate-repo"), nested = path.join(repo, "src");
+  const plain = path.join(f.root, "Documents", "notes"), file = path.join(plain, "note #1.txt");
+  fs.mkdirSync(nested, { recursive: true });
+  fs.mkdirSync(plain, { recursive: true });
+  execFileSync("git", ["-C", repo, "init", "-q"]);
+  fs.writeFileSync(path.join(plain, "..", "package.json"), "{}");
+  const tracked = path.join(nested, "source.txt");
+  fs.writeFileSync(tracked, "repo content");
+  fs.writeFileSync(file, "private note");
+  const open = (address: string) => f.post("/directory", { address });
+  expect((await open(tracked)).status).toBe(401);
+  await f.login();
+  expect((await f.post("/directory", { address: tracked }, { "x-workspace-csrf": "invalid" })).status).toBe(403);
+  const project = await (await open(tracked)).json();
+  expect(project).toMatchObject({ name: "separate-repo", path: repo, entry: "src/source.txt" });
+  expect(await (await open(nested)).json()).toEqual({ id: project.id, name: project.name, path: repo });
+  const ordinary = await (await open(pathToFileURL(file).href)).json();
+  expect(ordinary).toMatchObject({ name: "notes", path: plain, entry: "note #1.txt" });
+  expect(await (await open(plain)).json()).toEqual({ id: ordinary.id, name: ordinary.name, path: plain });
+  expect((await open(path.join(repo, ".git", "config"))).status).toBe(403);
+  expect((await open(path.join(plain, "missing.txt"))).status).toBe(404);
+  const route = "/directory?local=" + ordinary.id;
+  expect(await (await f.get(route + "&info=1")).json()).toEqual({ id: ordinary.id, name: ordinary.name, path: plain });
+  expect((await f.get(route + "&api=tree", false)).status).toBe(401);
+  expect((await (await f.get(route + "&api=tree")).json()).entries).toMatchObject([{ path: "note #1.txt" }]);
+  expect((await f.get(route + "&api=file&entry=../../project/file.txt")).status).toBe(403);
+  await f.login();
+  expect((await f.get(route + "&api=tree")).status).toBe(404);
+});
+
+test("recorded directories use the file and Git preview APIs within the authenticated task scope", async () => {
+  const f = await fixture();
+  const directory = "a".repeat(32), root = path.join(f.root, "other-project");
+  fs.mkdirSync(root);
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", ...args], {
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, "absent-global-config") },
+  });
+  git("init", "-q");
+  const file = path.join(root, "code.txt");
+  fs.writeFileSync(file, "old line\n");
+  git("add", "code.txt");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial");
+  fs.writeFileSync(file, "new line\n");
+  f.store.setTaskMetadata("task-a", "directory", directory, root);
+  const route = `/directory?task=task-a&directory=${directory}`;
+  expect((await f.get(route + "&api=tree", false)).status).toBe(401);
+  await f.login();
+  const page = await f.get(route);
+  expect(page.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+  expect(await page.text()).toContain("data-workspace-embedded");
+  const task = await (await f.get("/task?task=task-a")).json();
+  expect(task.task.directories).toEqual([{ id: directory, name: "other-project", path: root }]);
+  const tree = await (await f.get(route + "&api=tree")).json();
+  expect(tree.entries.map((entry: { path: string }) => entry.path)).toEqual(["code.txt"]);
+  const changes = await (await f.get(route + "&api=changes")).json();
+  expect(changes.entries).toMatchObject([{ path: "code.txt", worktree: "M" }]);
+  const diff = await (await f.get(route + "&api=diff&entry=code.txt")).json();
+  expect(diff.html).toContain("new line");
+  const { rawUrl } = await (await f.get(route + "&api=file&entry=code.txt")).json();
+  expect(new URL(rawUrl).searchParams.get("directory")).toBe(directory);
+  expect((await fetch(rawUrl)).status).toBe(401);
+  expect((await f.get(route + "&api=file&entry=../project/file.txt")).status).toBe(403);
+  expect((await f.get(route + "&api=terminal")).status).toBe(404);
+  expect((await f.get(route.replace("task-a", "task-b") + "&api=tree")).status).toBe(404);
+  f.store.removeTaskMetadata("task-a", "directory", directory);
+  expect((await f.get(route + "&api=tree")).status).toBe(404);
+}, 20_000);
+
+test("reads draft model choices without creating a task and reserves the first Prompt's task once", async () => {
+  const f = await fixture();
+  await f.login();
+  const settings = await f.get("/draft-settings?agent=test-agent");
+  expect((await settings.json()).models).toMatchObject([{ id: "model-a" }]);
+  expect(f.controller.controlCreateWorkspaceTask).not.toHaveBeenCalled();
+  const request = randomUUID(), input = { request, title: "New task", agent: "test-agent", directory: f.cwd, model: "model-a", thinking: "high" };
+  const created = await f.post("/tasks", input);
+  expect(created.status).toBe(201);
+  const { id } = await created.json();
+  expect((await (await f.post("/tasks", input)).json()).id).toBe(id);
+  expect(f.controller.controlCreateWorkspaceTask).toHaveBeenCalledExactlyOnceWith(id, "owner", "New task", "test-agent", f.cwd, "model-a", "high");
+  expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
+  expect(await (await f.get("/task-settings?task=" + id)).json()).toMatchObject({ model: "model-a", thinking: "high" });
+  expect((await f.post("/task-settings", { task: id, setting: "thinking", value: "high" })).status).toBe(200);
+  expect(f.controller.controlTaskSettings).toHaveBeenLastCalledWith(id, "thinking", "high", { quiet: true });
+});
+
+test("uploads arbitrary file bytes with a Prompt and exposes a task-scoped download in history", async () => {
+  const f = await fixture();
+  await f.login();
+  const request = randomUUID(), contents = Buffer.from([0x00, 0xff, 0xa1, 0x23]);
+  const operation = await f.post("/operation", { action: "send", task: "task-a", request, text: "",
+    files: [{ name: "..\\sample.bin", data: contents.toString("base64") }] });
+  expect(await operation.json()).toMatchObject({ status: "accepted" });
+  const [file] = f.controller.controlSendTaskPrompt.mock.calls[0]![2]!.files!;
+  expect(file?.fileName).toBe("sample.bin");
+  expect(fs.readFileSync(file!.filePath)).toEqual(contents);
+  const state = f.turn("task-a", "turn-attachment");
+  state.promptRequestId = request;
+  f.store.saveTurnSnapshot("turn-attachment", "task-a", state);
+  const history = await (await f.get("/task?task=task-a")).json();
+  const [attachment] = history.turns[0].promptFiles;
+  expect(attachment.name).toBe("sample.bin");
+  const route = new URL(attachment.url, f.base).search;
+  expect((await f.get("/attachment" + route, false)).status).toBe(401);
+  expect((await f.get("/attachment" + route.replace("task-a", "task-b"))).status).toBe(404);
+  const download = await f.get("/attachment" + route);
+  expect(download.headers.get("content-disposition")).toContain("attachment");
+  expect(Buffer.from(await download.arrayBuffer())).toEqual(contents);
+});
+
+test("persists directory panel tabs per task across logins and keeps closed-tab file previews available", async () => {
+  const f = await fixture();
+  const parent = path.join(f.root, "other-project"), notes = path.join(parent, "notes");
+  fs.mkdirSync(notes, { recursive: true });
+  fs.writeFileSync(path.join(notes, "notes.txt"), "workspace notes");
+  execFileSync("git", ["-C", parent, "init", "-q"]);
+  f.store.setTaskMetadata("task-a", "directory", "a".repeat(32), parent);
+  const change = (input: object, headers?: Record<string, string>) => f.post("/directory-panel", { task: "task-a", ...input }, headers);
+  const panel = async (task: string) => (await (await f.get("/task?task=" + task)).json()).task.directoryPanel;
+  expect((await change({ action: "open-path", address: notes })).status).toBe(401);
+  await f.login();
+  expect((await change({ action: "open-path", address: notes }, { "x-workspace-csrf": "invalid" })).status).toBe(403);
+  expect((await change({ action: "open-path", address: path.join(notes, "notes.txt") })).status).toBe(400);
+  expect((await change({ action: "open-path", address: path.join(parent, ".git") })).status).toBe(403);
+  const registered = await (await change({ action: "open-recorded", directory: "a".repeat(32) })).json();
+  expect(registered.tabs).toMatchObject([{ path: parent }]);
+  const opened = await (await change({ action: "open-path", address: pathToFileURL(notes).href })).json();
+  expect(opened.tabs.map((tab: { path: string }) => tab.path)).toEqual([parent, notes]);
+  const directory: string = opened.active;
+  expect(opened.tabs[1].id).toBe(directory);
+  expect(await (await change({ action: "open-path", address: notes })).json()).toEqual(opened);
+  expect(await (await change({ action: "open-path", address: f.cwd })).json()).toEqual({ ...opened, active: null });
+  expect(await (await change({ action: "activate", directory })).json()).toEqual(opened);
+  await f.login();
+  expect(await panel("task-a")).toEqual(opened);
+  expect(await panel("task-b")).toEqual({ tabs: [], active: null, directories: [] });
+  const changes = await (await f.get(`/directory?task=task-a&directory=${directory}&api=changes`)).json();
+  expect(changes.entries).toMatchObject([{ path: "notes.txt", untracked: true }]);
+  const preview = (task: string) => f.get(`/directory?task=${task}&directory=${directory}&api=file&entry=notes.txt`);
+  expect((await (await preview("task-a")).json()).html).toContain("workspace notes");
+  expect((await preview("task-b")).status).toBe(404);
+  const closed = await (await change({ action: "close", directory })).json();
+  expect(closed.tabs).toEqual(registered.tabs);
+  expect(closed.active).toBe(registered.active);
+  expect(await panel("task-a")).toEqual(closed);
+  expect((await preview("task-a")).status).toBe(200);
+});
+
+test("ends a task directory live stream when its registration is removed", async () => {
+  const f = await fixture();
+  const directory = "b".repeat(32);
+  f.store.setTaskMetadata("task-a", "directory", directory, f.cwd);
+  const route = `/directory?task=task-a&directory=${directory}&api=events`;
+  expect((await f.get(route, false)).status).toBe(401);
+  const { sessionCookie } = await f.login();
+  const stream = await fetch(f.base + route, { headers: { Cookie: sessionCookie.split(";")[0]! }, signal: AbortSignal.timeout(5000) });
+  expect(stream.status).toBe(200);
+  const reader = stream.body!.getReader();
+  try {
+    const decoder = new TextDecoder();
+    let buffered = "";
+    while (!buffered.includes("event: ready\n")) {
+      const item = await reader.read();
+      if (item.done) throw new Error("Task directory live stream ended before ready");
+      buffered += decoder.decode(item.value, { stream: true });
+    }
+    f.store.removeTaskMetadata("task-a", "directory", directory);
+    while (!(await reader.read()).done) { /* Allow an in-flight filesystem notification. */ }
+    expect((await f.get(route)).status).toBe(404);
+  } finally { await reader.cancel(); }
+}, 10_000);
+
 test.each([
   ["loopback", undefined, undefined],
   ["LAN address", "http://192.168.4.20:1423/work", DEFAULT_TERMINAL_PASSWORD],
   ["HTTPS reverse proxy", "https://workspace.example.test/work", DEFAULT_TERMINAL_PASSWORD],
 ])("logs in automatically through %s with no password while preserving CSRF and origin checks", async (_label, publicBaseUrl, password) => {
   const f = await fixture({ publicBaseUrl }); f.setPassword(password);
-  expect(await (await f.get("/session")).json()).toEqual({ available: true, auth: "automatic" });
+  const status = await f.get("/session");
+  expect(status.headers.get(WORKSPACE_REVISION_HEADER)).toBe(WORKSPACE_REVISION);
+  expect(await status.json()).toEqual({ available: true, auth: "automatic" });
   expect((await f.get("/tasks")).status).toBe(401);
   expect((await f.post("/login", {}, { Origin: "https://other.example.test" })).status).toBe(403);
   expect((await f.post("/login", {}, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
@@ -274,23 +494,66 @@ test("enabling a password revokes automatic sessions and invalid settings never 
 });
 
 test("pages the current branch without including reset siblings and protects turn details", async () => {
-  const f = await fixture(); const time = Date.now();
+  const f = await fixture({ storageBytes: 12 * 1024 * 1024 }); const time = Date.now();
   for (let i = 0; i < 24; i++) f.turn("task-a", `turn-${i}`, i ? `turn-${i-1}` : undefined, "completed", time+i);
-  f.turn("task-a", "abandoned", "turn-23", "completed", time+25);
+  const previous = f.store.getTurnSnapshot("turn-23") as TurnViewState;
+  f.store.saveTurnSnapshot(previous.turnId, "task-a", { ...previous, tokenUsageTotalCumulative: 1_250_000 });
+  const abandoned = f.turn("task-a", "abandoned", "turn-23", "completed", time+25);
+  f.store.saveTurnSnapshot(abandoned.turnId, "task-a", { ...abandoned, tokenUsageTotalCumulative: 16_000_000 });
   f.turn("task-a", "new-branch", "turn-23", "failed", time+26);
   f.turn("task-b", "private-other", undefined, "completed", time+27);
   await f.login();
   const data = await (await f.get("/task?task=task-a")).json();
   expect(data.turns).toHaveLength(20); expect(data.more).toBe(true);
+  expect(data.task.metrics).toEqual({turnCount:25,totalTokens:1_250_000,storageSize:"12 MB"});
   expect(data.turns.at(-1).id).toBe("new-branch");
   expect(data.turns.some((turn: { id: string }) => turn.id === "abandoned")).toBe(false);
   const html = data.turns.at(-2).answer.html as string;
   expect(html).toContain('<strong>answer</strong>'); expect(html).toContain('data-chat-file="file.txt"');
+  expect(html).toContain('data-tooltip="file.txt:1"');
   expect(html).not.toMatch(/<script>|<img/u);
   const older = await (await f.get(`/task?task=task-a&before=${data.turns[0].id}`)).json();
   expect(older.turns[0].id).toBe("turn-0"); expect(older.more).toBe(false);
+  expect(older.task.metrics).toEqual(data.task.metrics);
   expect((await f.get("/detail?task=task-a&turn=private-other")).status).toBe(404);
   expect((await f.get("/detail?task=task-a&turn=abandoned")).status).toBe(404);
+});
+
+test("pages newer turns from the anchor in order through count and byte limits", async () => {
+  const f = await fixture(), time = Date.now();
+  const ids = Array.from({ length: 48 }, (_, index) => `turn-${index}`);
+  for (const [index, id] of ids.entries()) {
+    const turn = f.turn("task-a", id, ids[index-1], "completed", time+index);
+    if (index >= 22 && index <= 37) {
+      turn.finalResponse = "中".repeat(47_000);
+      f.store.saveTurnSnapshot(id, "task-a", turn);
+    }
+  }
+  f.turn("task-a", "unused-sibling", ids[20], "completed", time+48);
+  f.store.updateRuntimeSession("task-a", { lastTurnId: ids.at(-1) });
+  f.turn("task-b", "other-task");
+  await f.login();
+  const initial = await (await f.get("/task?task=task-a&anchor=turn-1")).json();
+  expect(initial).toMatchObject({ head: "turn-47", anchored: true, more: false });
+  expect(initial.turns.map((turn: { id: string }) => turn.id)).toEqual(ids.slice(0, 2));
+  const loaded = initial.turns.map((turn: { id: string }) => turn.id) as string[];
+  let sawByteLimit = false;
+  for (let page = 0; page < 20 && loaded.at(-1) !== initial.head; page++) {
+    const response = await f.get(`/task?task=task-a&after=${loaded.at(-1)}`);
+    expect(response.status).toBe(200);
+    const data = await response.json();
+    expect(data.turns.length).toBeGreaterThan(0);
+    expect(data.turns.length).toBeLessThanOrEqual(20);
+    if (data.more && data.turns.length < 20) sawByteLimit = true;
+    loaded.push(...data.turns.map((turn: { id: string }) => turn.id));
+    expect(data.more).toBe(loaded.at(-1) !== initial.head);
+  }
+  expect(loaded).toEqual(ids);
+  expect(sawByteLimit).toBe(true);
+  expect(await (await f.get("/task?task=task-a&after=turn-47")).json()).toMatchObject({ turns: [], more: false });
+  expect((await f.get("/task?task=task-a&after=unused-sibling")).status).toBe(409);
+  expect((await f.get("/task?task=task-a&after=other-task")).status).toBe(409);
+  expect((await f.get("/task?task=task-a&after=turn-1&before=turn-2")).status).toBe(400);
 });
 
 test("renders each conversation table inside its own keyboard-accessible scroll region", async () => {
@@ -374,11 +637,13 @@ test("preserves message and execution order without sending reasoning bodies or 
   state.fileSummary = [{ path: "file.txt" }];
   state.reasoningItems = [
     { itemId: "r1", afterActivityId: "commentary:a", summary: ["**Inspect the project**\n\nSummary detail."], content: ["Saved reasoning detail."], completed: true },
-    { itemId: "r2", afterActivityId: "steer:1", summary: [], content: ["Reasoning without a summary."], completed: true },
+    { itemId: "r2", afterActivityId: "tool-a", summary: ["### Review the changes"], content: ["Another saved thought."], completed: true },
+    { itemId: "r3", afterActivityId: "steer:1", summary: [], content: ["Reasoning without a summary."], completed: true },
+    { itemId: "r4", afterActivityId: "commentary:final", summary: ["Do not show ungrouped reasoning"], content: [], completed: true },
   ];
   state.activities = [
     { kind: "assistant", id: "commentary:a", text: "First, inspect the project." },
-    { kind: "tool", id: "tool-a", tool: { id: "tool-a", status: "completed", title: "Inspect", kind: "command", command: "git status", output: "x".repeat(40_000) } },
+    { kind: "tool", id: "tool-a", tool: { id: "tool-a", status: "completed", title: "Inspect", kind: "command", startedAt: 1_000, completedAt: 3_400, command: "git status", output: "x".repeat(40_000), error: "check details" } },
     { kind: "reasoning", id: "reasoning:r1:0", text: "**Inspect the project**\n\nSummary detail." },
     { kind: "tool", id: "tool-b", tool: { id: "tool-b", status: "failed", title: "Validate", kind: "command" } },
     { kind: "assistant", id: "commentary:b", text: "I found changes." },
@@ -394,32 +659,268 @@ test("preserves message and execution order without sending reasoning bodies or 
   await f.login();
   const root = "/task?task=task-a", params = "?task=task-a&turn=with-tool";
   const snapshot = await (await f.get(root)).text();
-  for (const heavy of ["Saved reasoning detail", "Summary detail", "Reasoning without a summary", "xxxxx", "git status"]) {
+  for (const heavy of ["Saved reasoning detail", "Summary detail", "Reasoning without a summary", "Do not show ungrouped", "xxxxx", '"command":"git status"']) {
     expect(snapshot).not.toContain(heavy);
   }
   const turn = JSON.parse(snapshot).turns[0];
   expect(turn.timeline.map((item: { id: string }) => item.id)).toEqual([
-    "commentary:a", "reasoning:r1", "commentary:b", "steer:1", "reasoning:r2", "commentary:c", "tools:tool-d",
+    "commentary:a", "tools:tool-a", "commentary:b", "steer:1", "tools:tool-c", "commentary:c", "tools:tool-d",
   ]);
-  expect(turn.timeline[1]).toMatchObject({ title: "Inspect the project", tools: [{ id: "tool-a", status: "completed" }, { id: "tool-b", status: "failed" }] });
-  expect(turn.timeline[4]).toMatchObject({ title: "思考过程", tools: [{ id: "tool-c" }] });
+  expect(turn.timeline[1]).toMatchObject({ title: "Review the changes", tools: [{ id: "tool-a", title: "git status", status: "completed", startedAt: 1_000, completedAt: 3_400 }, { id: "tool-b", status: "failed" }] });
+  expect(turn.timeline[4]).toMatchObject({ title: "工具执行", tools: [{ id: "tool-c" }] });
   expect(turn.timeline[6]).toMatchObject({ title: "工具执行", tools: [{ id: "tool-d" }] });
   expect(turn.answer.html).toContain("Final result");
   expect(turn.hasDetails).toBe(true);
   const summary = await (await f.get("/detail" + params)).json();
   expect(summary).toMatchObject({ plan: state.plan, changes: [{ name: "file.txt", entry: "file.txt" }] });
   expect(summary.tools).toBeUndefined();
-  const reasoning = await (await f.get("/reasoning" + params + "&item=r1")).json();
-  expect(reasoning.rich.html).toContain("Saved reasoning detail");
-  expect(reasoning.rich.html).toContain("Summary detail");
-  expect(reasoning.rich.html).not.toContain("Inspect the project");
-  expect((await (await f.get("/reasoning" + params + "&item=r2")).json()).rich.html).toContain("Reasoning without a summary");
-  const tool = await (await f.get("/tool" + params + "&tool=tool-a")).json();
-  expect(tool.command).toBe("git status");
+  const toolUrl = "/tool" + params + "&tool=tool-a";
+  const tool = await (await f.get(toolUrl)).json();
+  expect(tool).toMatchObject({ command: "git status", error: "check details", next: 32_000, partial: false });
   expect(tool.output).toHaveLength(32_000);
-  expect(tool.truncated).toBe(true);
-  expect((await f.get("/reasoning?task=task-b&turn=with-tool&item=r1")).status).toBe(404);
+  const tail = await (await f.get(`${toolUrl}&offset=${tool.next}`)).json();
+  expect(tail.next).toBeUndefined();
+  expect(tool.output + tail.output).toBe("x".repeat(40_000));
+  expect((await f.get(toolUrl + "&offset=-1")).status).toBe(400);
+  expect((await f.get("/reasoning" + params + "&item=r1")).status).toBe(404);
   expect((await f.get("/tool?task=task-b&turn=with-tool&tool=tool-a")).status).toBe(404);
+});
+
+test("uses the latest native heading in each execution group as reasoning sections arrive", async () => {
+  const f = await fixture();
+  const row = f.turn("task-a", "headings");
+  row.reasoningItems = [{ itemId:"thought", summary:["**Inspect**\n\nPrivate body", "### Validate", "**Continue**", "", "**Finish**"], content:[] }];
+  const reasoning = (index: number, text: string) => ({ kind: "reasoning" as const, id: `reasoning:thought:${index}`, text });
+  row.activities = [
+    reasoning(0,"**Inspect**\n\nPrivate body"),
+    { kind: "tool", id: "first", tool: { id: "first", title: "Read", kind: "command", status: "completed" } },
+    reasoning(1,"### Validate"),
+    { kind: "user", id: "steer:1", text: "Continue." },
+    reasoning(2,"**Continue**"),
+    { kind: "tool", id: "second", tool: { id: "second", title: "Edit", kind: "command", status: "completed" } },
+    reasoning(4,"**Finish**"),
+    reasoning(5,"**Streaming an unfinished title"),
+  ];
+  f.store.saveTurnSnapshot(row.turnId,"task-a",{...row,previewJournal:true});
+  await f.login();
+  const timeline = async () => (await (await f.get("/task?task=task-a")).json()).turns[0].timeline;
+  const first = await timeline();
+  expect(first).toEqual([
+    expect.objectContaining({ id:"tools:first", title:"Validate" }),
+    expect.objectContaining({ id:"steer:1", kind:"user" }),
+    expect.objectContaining({ id:"tools:second", title:"Finish" }),
+  ]);
+  expect(JSON.stringify(first)).not.toContain("Private body");
+  row.activities[7] = reasoning(5,"**Verify delivery**\n\nMore summary text");
+  f.store.saveTurnSnapshot(row.turnId,"task-a",{...row,previewJournal:true});
+  expect((await timeline())[2]).toMatchObject({ id:"tools:second", title:"Verify delivery" });
+});
+
+test("streams the latest reported thinking title before the first tool starts", async () => {
+  const f = await fixture(), row = f.turn("task-a","live-thinking",undefined,"running");
+  const thinking = (text: string) => ({id:"reasoning:r:0",kind:"reasoning" as const,text});
+  row.activities = [thinking("Inspect")];
+  f.store.saveTurnSnapshot(row.turnId,"task-a",row);
+  await f.login();
+  const page = randomUUID(), response = await f.get(`/events?page=${page}`);
+  const reader = response.body!.getReader(), decoder = new TextDecoder();
+  const next = async (text: string) => {
+    let buffer = "";
+    while (!buffer.includes(text)) {
+      const packet = await reader.read();
+      if (packet.done) throw new Error("Workspace stopped streaming before the expected update");
+      buffer += decoder.decode(packet.value,{stream:true});
+    }
+    return buffer;
+  };
+  try {
+    await next("event: sync");
+    const focused = await (await f.post("/focus",{page,task:"task-a",generation:1})).json();
+    expect(focused.turns[0].timeline).toEqual([expect.objectContaining({id:"workspace:thinking",kind:"reasoning",rich:expect.objectContaining({html:expect.stringContaining("<p>Inspect</p>")})})]);
+    row.activities = [thinking("Inspect the project")];
+    f.store.saveTurnSnapshot(row.turnId,"task-a",row);
+    expect(await next("Inspect the project</p>")).toContain('"id":"workspace:thinking"');
+
+    row.activities.push({ id: "read", kind: "tool", tool: { id: "read", kind: "command", status: "running", title: "Read" } });
+    f.store.saveTurnSnapshot(row.turnId,"task-a",row);
+    expect(await next('"title":"Inspect the project"')).toContain('"id":"tools:read"');
+  } finally { await reader.cancel(); }
+});
+
+test("serves live plans, normalized file stats, full Markdown and actions for the selected branch", async () => {
+  const f = await fixture();
+  const earlier = f.turn("task-a", "earlier");
+  earlier.finalResponse = "\uFEFF# Earlier\r\n" + "a".repeat(52_000) + "\r\n";
+  earlier.fileSummary = [
+    { path: path.join(f.cwd, "file.txt"), additions: 4, deletions: 2 },
+    { path: "../external/notes.txt", additions: 3 },
+  ];
+  earlier.activities = [{ kind: "tool", id: "edit", tool: { id: "edit", kind: "file_change", title: "Edit", status: "completed",
+    files: [{ path: "file.txt", additions: 2, deletions: 1 }] } }];
+  f.store.saveTurnSnapshot(earlier.turnId, "task-a", earlier);
+  const latest = f.turn("task-a", "latest", earlier.turnId);
+  latest.plan = [{ text: "Read", status: "completed" }, { text: "Edit", status: "in_progress" }];
+  f.store.saveTurnSnapshot(latest.turnId, "task-a", latest);
+  const params = "?task=task-a&turn=earlier";
+  expect((await f.get("/answer" + params)).status).toBe(401);
+  await f.login();
+  const recent = await (await f.get("/task?task=task-a")).json();
+  expect(recent.plan).toEqual(latest.plan);
+  expect(recent.turns[1].hasDetails).toBe(false);
+  expect(recent.turns[0]).toMatchObject({ hasDetails: true, fileChangeCount: 2, answerExport: true, previewUrl: expect.stringContaining("/turn-preview/") });
+  const detail = await (await f.get("/detail" + params)).json();
+  expect(detail.changes).toEqual([
+    { name: "file.txt", entry: "file.txt", additions: 2, deletions: 1 },
+    { name: path.resolve(f.cwd, "../external/notes.txt"), additions: 3 },
+  ]);
+  expect(await (await f.get("/answer" + params)).json()).toEqual({ markdown: earlier.finalResponse, filename: "turn-earlier.md" });
+  expect((await f.get("/answer" + params.replace("task-a","task-b"))).status).toBe(404);
+
+  const action = (action: string, task = "task-a", turn = "earlier") => f.post("/turn-action", { task, turn, action });
+  expect((await action("fork","task-b")).status).toBe(404);
+  expect(await (await action("fork")).json()).toEqual({ id: "branch" });
+  expect(f.controller.controlForkWorkspaceTask).toHaveBeenCalledExactlyOnceWith("task-a", "earlier");
+  expect(f.store.getSession("task-a")?.lastTurnId).toBe("latest");
+  expect(await (await action("reset")).json()).toEqual({ id: "task-a" });
+  expect(f.controller.controlResetTaskToTurn).toHaveBeenCalledExactlyOnceWith("task-a", "earlier", { quiet: true });
+  expect((await action("fork", "task-a", "latest")).status).toBe(404);
+});
+
+test.each([false, true])("returns a tool's own file paths and highlights available patches with journal=%s", async (journal) => {
+  const f = await fixture(), row = f.turn("task-a", "file-change");
+  const patch = '@@ -1 +1 @@\n-const message = "old";\n+const message = "<img src=x>";';
+  const files = [
+    { path: path.join(f.cwd, "file.ts"), additions: 1, deletions: 1, patch },
+    { path: "deleted.txt", additions: 0, deletions: 3 },
+    { path: "previous.txt", moveTo: "renamed.txt", additions: 1, deletions: 1 },
+    { path: "../outside.txt" },
+  ];
+  const edit = { id: "edit", kind: "file_change", title: "Edit", status: "completed" as const };
+  row.fileSummary = [{ path: "changed-in-another-tool.txt" }];
+  row.activities = [{ kind: "tool", id: edit.id, tool: journal ? edit : { ...edit, files } }];
+  if (journal) {
+    f.store.previews.seed(row);
+    f.store.previews.event({ sessionId: "task-a", turnId: row.turnId, type: "tool_updated", tool: { ...edit, files } });
+    f.store.previews.flush(row.turnId);
+  }
+  f.store.saveTurnSnapshot(row.turnId, "task-a", { ...row, previewJournal: journal });
+  await f.login();
+  const url = "/tool?task=task-a&turn=file-change&tool=edit";
+  const response = await f.get(url);
+  expect(response.status).toBe(200);
+  const details = (await response.json()).files;
+  expect(details).toEqual([
+    { name: "file.ts", entry: "file.ts", additions: 1, deletions: 1, patch, patchHtml: expect.any(String) },
+    { name: "deleted.txt", entry: "deleted.txt", additions: 0, deletions: 3 },
+    { name: "renamed.txt", entry: "renamed.txt", original: "previous.txt", additions: 1, deletions: 1 },
+    { name: path.resolve(f.cwd, "../outside.txt") },
+  ]);
+  const { document } = parseHTML(`<pre><code>${details[0].patchHtml}</code></pre>`);
+  expect(document.querySelector("code")?.textContent).toBe(patch);
+  expect(document.querySelector(".hljs-meta")?.textContent).toBe("@@ -1 +1 @@");
+  expect(document.querySelector(".hljs-deletion .hljs-keyword")?.textContent).toBe("const");
+  expect(document.querySelector(".hljs-addition .hljs-string")?.textContent).toBe('"<img src=x>"');
+  expect(document.querySelector("img")).toBeNull();
+  expect(await (await f.get(url + "&offset=1")).json()).not.toHaveProperty("files");
+});
+
+test.each([false, true])("matches Turn Preview's shell formatting and raw output with journal=%s", async (journal) => {
+  const f = await fixture(), row = f.turn("task-a", "shell-display");
+  const command = String.raw`pwsh -NoProfile -Command 'Get-Content D:\dev\release\report.txt | Select-String "a|b"; git status'`;
+  const output = "First line\n\tunchanged  <literal> " + "long output ".repeat(100);
+  const error = "First line\r\n" + output.split("\n")[1]!.trimEnd();
+  const tool = { id: "shell", kind: "command", title: command, command, output, error, status: "failed" as const };
+  const wrapped = '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command \'' + 'Get-Content report.txt; '.repeat(20) + "Get-ChildItem'";
+  const largeTool = { id: "long", kind: "command", title: wrapped, command: wrapped, status: "completed" as const };
+  const clippedTool = { id: "clipped", kind: "command", title: wrapped.slice(0, -1) + "…", status: "completed" as const };
+  const repl = { id: "repl", kind: "mcp", title: "node.repl", command: 'node.repl\n{"code":"console.log(1);"}', status: "completed" as const };
+  row.activities = [tool, { id: "other", kind: "mcp", title: "Other tool", command: "a | b", status: "completed" as const },largeTool,clippedTool,repl]
+    .map(tool => ({kind:"tool",id:tool.id,tool}));
+  const preview = parseHTML(renderTurnPreviewSnapshot(row).content).document;
+  const expected = preview.querySelector(".command-block")!.textContent;
+  expect(expected).toBe([String.raw`Get-Content D:\dev\release\report.txt |`, '  Select-String "a|b";', '  git status'].join(" \\\n"));
+  if (journal) { f.store.previews.seed(row); f.store.previews.flush(row.turnId); }
+  f.store.saveTurnSnapshot(row.turnId, "task-a", { ...row, previewJournal: journal });
+  await f.login();
+  const summary = await (await f.get("/task?task=task-a")).json();
+  const headings = summary.turns[0].timeline[0].tools as Array<{title:string;kind:string;command?:true}>;
+  expect(headings.map(heading => heading.title)).toEqual([...preview.querySelectorAll(".tool-command-title")].map(node => node.textContent));
+  expect(headings[0]).toMatchObject({kind:"command",command:true});
+  expect(headings[2]?.title).toMatch(/^Get-Content report\.txt/);
+  expect(headings[2]?.title).not.toContain("pwsh.exe");
+  expect(headings[3]?.title).toBe(headings[2]?.title);
+  expect(headings[4]).toMatchObject({kind:"repl",command:true,title:"console.log(1);"});
+  const base = `/tool?task=task-a&turn=${row.turnId}&tool=`;
+  const shell = await (await f.get(base + tool.id)).json();
+  expect(shell).toMatchObject({ command, displayCommand: expected, output, error: "", outputIsError: true });
+  const other = await (await f.get(base + "other")).json();
+  expect(other.command).toBe("a | b");
+  expect(other).not.toHaveProperty("displayCommand");
+});
+
+test("serves complete tool pages from journals above the old size cutoff, with bounded reads and authorized scope", async () => {
+  const f = await fixture();
+  const row = f.turn("task-a", "large-log", undefined, "running");
+  const journal = f.store.previews;
+  const tool = { id:"large-tool", kind:"command", title:"Large output", status:"running" as const, command:"run report" };
+  const identity = { sessionId:"task-a", turnId:row.turnId };
+  journal.seed(row);
+  journal.event({ ...identity, type:"tool_started", tool });
+  const chunk = "结果：Report row with length and whitespace.\n".repeat(6_000), copies = 72;
+  for (let i = 0; i < copies; i++) journal.event({ ...identity, type:"tool_output_delta", toolId:tool.id, delta:chunk });
+  journal.event({ ...identity, type:"tool_output_delta", toolId:tool.id, delta:"END-OF-JOURNAL" });
+  journal.flush(row.turnId);
+  const end = copies * chunk.length;
+  expect(end).toBeGreaterThan(16 * 1024 * 1024);
+  expect(fs.statSync(journal.file(row.turnId)).size).toBeGreaterThan(16 * 1024 * 1024);
+  row.activities = [{ kind:"tool", id:tool.id, tool:{...tool, output:"compact output"} }];
+  f.store.saveTurnSnapshot(row.turnId, "task-a", { ...row, previewJournal:true });
+  const url = "/tool?task=task-a&turn=large-log&tool=large-tool";
+  expect((await f.get(url)).status).toBe(401);
+  await f.login();
+  const projection = vi.spyOn(journal,"loadAsync"), reads = vi.spyOn(journal,"read");
+  try {
+    const first = await (await f.get(url)).json();
+    expect(first).toMatchObject({ command:"run report", output:chunk.slice(0,32_000), partial:false, next:32_000, remaining:["output"] });
+    reads.mockClear();
+    const tail = await (await f.get(`${url}&offset=${end-12}&revision=${first.revision}`)).json();
+    expect(tail).toMatchObject({ output:chunk.slice(-12)+"END-OF-JOURNAL", partial:false, remaining:[] });
+    expect(tail.next).toBeUndefined();
+    expect(reads.mock.calls.every(([, offset]) => Number(offset) > 16 * 1024 * 1024)).toBe(true);
+    expect(projection).not.toHaveBeenCalled();
+    expect((await f.get(`${url}&offset=32000&revision=wrong`)).status).toBe(409);
+    expect((await f.get(url.replace("task-a","task-b"))).status).toBe(404);
+  } finally { projection.mockRestore(); reads.mockRestore(); }
+}, 15_000);
+
+test("does not reformat individual pages of an oversized shell command", async () => {
+  const f = await fixture();
+  const row = f.turn("task-a", "long-command");
+  const command = `bash -lc 'echo ${"x".repeat(32_000)} | wc -c'`;
+  const tool = { id:"long", kind:"command", title:"Long command", command, status:"completed" as const };
+  row.activities = [{ kind:"tool", id:tool.id, tool }];
+  f.store.previews.seed(row); f.store.previews.flush(row.turnId);
+  f.store.saveTurnSnapshot(row.turnId, "task-a", { ...row, previewJournal:true });
+  await f.login();
+  const url = "/tool?task=task-a&turn=long-command&tool=long";
+  const first = await (await f.get(url)).json();
+  expect(first).toMatchObject({ next:32_000, remaining:["command"] });
+  expect(first).not.toHaveProperty("displayCommand");
+  const tail = await (await f.get(`${url}&offset=${first.next}&revision=${first.revision}`)).json();
+  expect(tail).not.toHaveProperty("displayCommand");
+  expect(first.command + tail.command).toBe(command);
+  expect(tail.next).toBeUndefined();
+});
+
+test("distinguishes genuinely missing journal history from large logs", async () => {
+  const f = await fixture();
+  const row = f.turn("task-a", "missing-log");
+  row.activities = [{ kind:"tool", id:"old-tool", tool:{ id:"old-tool", kind:"command", title:"Old tool", status:"completed", output:"Saved excerpt" } }];
+  f.store.saveTurnSnapshot(row.turnId, "task-a", { ...row, previewJournal:true });
+  await f.login();
+  const data = await (await f.get("/tool?task=task-a&turn=missing-log&tool=old-tool")).json();
+  expect(data).toMatchObject({ partial:true, output:"Saved excerpt" });
+  expect(data).not.toHaveProperty("preview");
 });
 
 test("reconstructs older reasoning groups from their saved summary activities", async () => {
@@ -436,12 +937,192 @@ test("reconstructs older reasoning groups from their saved summary activities", 
   const turn = (await (await f.get("/task?task=task-a")).json()).turns[0];
   expect(turn.timeline).toMatchObject([
     { id: "commentary:legacy", rich: { html: expect.stringContaining("Visible progress") } },
-    { id: "reasoning:legacy", title: "Explore", tools: [{ id: "read" }] },
+    { id: "tools:read", title: "Explore", tools: [{ id: "read" }] },
     { id: "model-queue:old", kind: "system", text: "Queue ended" },
   ]);
-  const detail = await (await f.get("/reasoning?task=task-a&turn=legacy-thought&item=legacy")).json();
-  expect(detail.rich.html).toContain("Legacy detail");
-  expect(detail.rich.html).not.toContain("Explore");
+  expect(JSON.stringify(turn)).not.toContain("Legacy detail");
+});
+
+test("submits image-only and queued prompts from authenticated uploads without trusting names or paths", async () => {
+  const f = await fixture();
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lTUAAAAASUVORK5CYII=";
+  const body = { request: randomUUID(), task: "task-a", action: "send", text: "", images: [png] };
+  expect((await f.post("/operation", body)).status).toBe(401);
+  await f.login();
+  expect((await f.post("/operation", body, { "x-workspace-csrf": "bad" })).status).toBe(403);
+  expect((await f.post("/operation", { ...body, images: [Buffer.from("<svg/>").toString("base64")] })).status).toBe(415);
+  expect((await f.post("/operation", { ...body, images: ["../other.png"] })).status).toBe(415);
+  expect((await f.post("/operation", { ...body, images: Array(5).fill(png) })).status).toBe(400);
+  expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
+  const [first, retry] = await Promise.all([f.post("/operation", body), f.post("/operation", body)]);
+  expect((await first.json()).status).toMatch(/accepted|pending/u);
+  expect((await retry.json()).status).toMatch(/accepted|pending/u);
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledTimes(1);
+  const [task, text, hooks] = f.controller.controlSendTaskPrompt.mock.calls[0]!;
+  const file = hooks!.localImagePaths![0]!;
+  expect([task, text]).toEqual(["task-a", ""]);
+  expect(path.relative(f.images, file)).toMatch(/^workspace-[\w-]+[/\\]1\.png$/u);
+  expect(fs.readFileSync(file).toString("base64")).toBe(png);
+  const row = f.turn("task-a", "uploaded"); row.promptImagePaths = [file];
+  f.store.saveTurnSnapshot(row.turnId, "task-a", row);
+  const result = (await (await f.get("/task?task=task-a")).json()).turns[0];
+  const image = new URL(result.promptImages[0], f.origin);
+  const fetched = await f.get(image.pathname.slice(new URL(f.base).pathname.length) + image.search);
+  expect(fetched.headers.get("content-type")).toBe("image/png");
+  expect(Buffer.from(await fetched.arrayBuffer()).toString("base64")).toBe(png);
+  const queue = await f.post("/operation", { ...body, request: randomUUID(), action: "queue", text: "later" });
+  expect((await queue.json()).status).toBe("accepted");
+  const [queueTask, queueText, queueImages] = f.controller.controlQueueTaskPrompt.mock.calls[0]!;
+  expect([queueTask, queueText]).toEqual(["task-a", "later"]);
+  expect(fs.readFileSync(queueImages![0]!).toString("base64")).toBe(png);
+});
+
+test("restores a Workspace queued prompt idempotently within its task", async () => {
+  const f = await fixture(); await f.login();
+  f.store.enqueuePrompt({promptId:"queued-a",localSessionId:"task-a",contextKey:"chat_id:private",text:"Restore this message"});
+  expect((await (await f.get("/task?task=task-a")).json()).task.queuedPrompts).toEqual([{id:"queued-a",text:"Restore this message"}]);
+  expect((await f.get("/queue?task=task-b&prompt=queued-a")).status).toBe(404);
+  const preview = await (await f.get("/queue?task=task-a&prompt=queued-a")).json();
+  expect(preview).toMatchObject({text:"Restore this message",revision:expect.any(String)});
+  const cancel = {task:"task-a",prompt:"queued-a",request:randomUUID(),revision:preview.revision};
+  expect(await (await f.post("/queue",cancel)).json()).toEqual({cancelled:true});
+  expect(await (await f.post("/queue",cancel)).json()).toEqual({cancelled:true});
+  expect(f.store.countQueuedPrompts("task-a")).toBe(0);
+  expect((await f.post("/queue",{...cancel,task:"task-b"})).status).toBe(409);
+});
+
+test("edits queued messages in place while retaining files, images and the original order", async () => {
+  const f = await fixture(); await f.login();
+  const request = randomUUID(), prompt = `workspace:${request}`, localImagePaths = [path.join(f.images,"fixture.png")];
+  const suffix = "\n\n参考文件（已下载到本地）：\n[文件 1：notes.txt] /test/notes.txt";
+  const original = f.store.enqueuePrompt({ promptId: prompt, localSessionId: "task-a", contextKey: "chat_id:private",
+    text: "Original" + suffix, displayPrompt: "Original", localImagePaths, replyMessageId: "original-route" });
+  f.store.setTaskMetadata("task-a", "workspace-prompt-files", request, JSON.stringify([{name:"notes.txt",entry:"notes.txt"}]));
+  f.store.enqueuePrompt({ promptId: "following", localSessionId: "task-a", contextKey: "chat_id:private", text: "Following" });
+  const pathForEdit = `/queue/edit?task=task-a&prompt=${prompt}`;
+  expect((await f.get(`/queue/edit?task=task-b&prompt=${prompt}`)).status).toBe(404);
+  const data = await (await f.get(pathForEdit)).json();
+  expect(data.text).toBe("Original");
+  const body = { task:"task-a", prompt, revision:data.revision, text:"Edited" };
+  const edited = await f.post("/queue/edit", body);
+  expect(await edited.json()).toEqual({id:prompt,text:"Edited",hasAttachments:true});
+  expect(f.store.listQueuedPrompts("task-a")).toMatchObject([
+    { ...original, text:"Edited"+suffix, displayPrompt:"Edited" }, { promptId:"following" },
+  ]);
+  expect((await f.post("/queue/edit", body)).status).toBe(200);
+  expect((await f.post("/queue/edit", { ...body, text:"Stale edit" })).status).toBe(409);
+  expect((await f.post("/queue", {task:"task-a",prompt,request:randomUUID(),revision:data.revision})).status).toBe(409);
+  const queue = (await (await f.get("/task?task=task-a")).json()).task.queuedPrompts;
+  expect(queue).toEqual([{id:prompt,text:"Edited",hasAttachments:true},{id:"following",text:"Following"}]);
+  expect(await (await f.get(`/queue?task=task-a&prompt=${prompt}`)).json()).toMatchObject({text:"Edited",files:[{name:"notes.txt"}]});
+  f.store.takeNextQueuedPrompt("task-a");
+  expect((await f.post("/queue/edit", body)).status).toBe(404);
+  expect(f.store.listQueuedPrompts("task-a").map(item => item.promptId)).toEqual(["following"]);
+});
+
+test("streams the shared task queue after local and Workspace enqueues and cancellation", async () => {
+  const f = await fixture();
+  await f.login();
+  const page = randomUUID(), response = await f.get(`/events?page=${page}`);
+  const reader = response.body!.getReader(), decoder = new TextDecoder();
+  const expectEvent = async (fragment: string) => {
+    let buffer = "";
+    while (!buffer.includes(fragment)) {
+      const packet = await reader.read();
+      if (packet.done) throw new Error("Workspace stopped streaming before the queue update");
+      buffer += decoder.decode(packet.value, { stream: true });
+    }
+  };
+  try {
+    await expectEvent("event: sync");
+    expect((await f.post("/focus", { page, task: "task-a", generation: 1 })).status).toBe(200);
+    const local = { id: "local-prompt", text: "From the Agent Bot queue" };
+    f.store.enqueuePrompt({ promptId: local.id, text: local.text, localSessionId: "task-a", contextKey: "chat_id:private" });
+    await expectEvent(`"queuedPrompts":${JSON.stringify([local])}`);
+
+    const request = randomUUID(), workspace = { id: `workspace:${request}`, text: "From the Workspace composer" };
+    const queued = await f.post("/operation", { task: "task-a", request, action: "queue", text: workspace.text });
+    expect(await queued.json()).toMatchObject({ status: "accepted", queued: true });
+    await expectEvent(`"queuedPrompts":${JSON.stringify([local, workspace])}`);
+    expect(f.store.listQueuedPrompts("task-a").map(prompt => prompt.promptId)).toEqual([local.id, workspace.id]);
+
+    const cancelled = await f.post("/queue", { task: "task-a", prompt: workspace.id, request: randomUUID() });
+    expect(await cancelled.json()).toEqual({ cancelled: true });
+    await expectEvent(`"queuedPrompts":${JSON.stringify([local])}`);
+    expect(f.store.listQueuedPrompts("task-a").map(prompt => prompt.promptId)).toEqual([local.id]);
+  } finally { await reader.cancel(); }
+});
+
+test("enables and lists schedules scoped to the selected Workspace task", async () => {
+  const f = await fixture(); await f.login();
+  const at = new Date(Date.now()+3600_000).toISOString();
+  const input = {task:"task-a",request:randomUUID(),schedule:{name:"Build check",prompt:"Check build",at,timeZone:"UTC"}};
+  const response = await f.post("/schedules",input);
+  expect(response.status).toBe(201);
+  const job = await response.json();
+  expect(job).toMatchObject({name:"Build check",prompt:"Check build",status:"enabled",nextRunAt:Date.parse(at)});
+  expect(await (await f.post("/schedules",input)).json()).toEqual(job);
+  expect(await (await f.get("/schedules?task=task-a")).json()).toEqual({jobs:[job],more:false});
+  expect(await (await f.get("/schedules?task=task-b")).json()).toEqual({jobs:[],more:false});
+  expect(f.store.schedules.get(job.id)).toMatchObject({localSessionId:"task-a",contextKey:"chat_id:private",ownerId:"owner"});
+});
+
+test("persists a scheduled attachment-only Prompt, deduplicates uploads, and exposes the same schedule and files across its runs", async () => {
+  const f = await fixture(); await f.login();
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lTUAAAAASUVORK5CYII=";
+  const content = "# 文件批注\n\n检查这行。";
+  const body = {task:"task-a", request:randomUUID(), schedule:{name:"批注",prompt:"",cron:"0 9 * * 1-5",timeZone:"Asia/Singapore"},
+    images:[png], files:[{name:"批注.md",data:Buffer.from(content).toString("base64")}]};
+  const [first, second] = await Promise.all([f.post("/schedules",body),f.post("/schedules",body)]);
+  expect(first.status).toBe(201); expect(second.status).toBe(201);
+  const job = await first.json(); expect(await second.json()).toEqual(job);
+  expect(job).toMatchObject({images:1,files:["批注.md"],prompt:"请查看附带的图片和文件"});
+  expect((await f.post("/schedules",{...body,files:[{name:"批注.md",data:Buffer.from("different").toString("base64")}]})).status).toBe(409);
+  expect(fs.readdirSync(f.images)).toHaveLength(1);
+  const saved = f.store.schedules.get(job.id)!;
+  expect(fs.readFileSync(saved.attachments!.images[0]!).toString("base64")).toBe(png);
+  expect(fs.readFileSync(saved.attachments!.files[0]!.filePath,"utf8")).toBe(content);
+  const edit = {task:"task-a",job:job.id,revision:job.revision,action:"edit",schedule:{...body.schedule,prompt:"请逐条核对。".repeat(400)}};
+  expect((await f.post("/schedules/action",{...edit,task:"task-b"})).status).toBe(404);
+  expect((await f.post("/schedules/action",edit)).status).toBe(200);
+  expect((await f.post("/schedules/action",edit)).status).toBe(409);
+  const updated = f.store.schedules.get(job.id)!;
+  expect(updated.attachments).toEqual(saved.attachments);
+  const run = f.store.schedules.dispatch(updated, Date.now(), Date.now(), {manual:true})!;
+  const queue = await (await f.get(`/queue?task=task-a&prompt=${run.id}`)).json();
+  expect(queue.text).toBe(edit.schedule.prompt);
+  expect(queue.images[0]).toBeTruthy();
+  expect(await (await f.get(queue.files[0].url.slice(new URL(f.base).pathname.length))).text()).toBe(content);
+  expect(await (await f.get(`/schedules/runs?task=task-a&job=${job.id}`)).json()).toMatchObject({runs:[{id:run.id,status:"queued"}]});
+  const occurrence = await (await f.get(`/queue/edit?task=task-a&prompt=${run.id}`)).json();
+  expect(occurrence.text).toBe(edit.schedule.prompt);
+  const update = await f.post("/queue/edit", {task:"task-a",prompt:run.id,revision:occurrence.revision,text:"Only this scheduled run"});
+  expect(update.status).toBe(200);
+  expect(await update.json()).toMatchObject({id:run.id,text:expect.stringContaining("Only this scheduled run"),hasAttachments:true});
+  expect(f.store.schedules.require(job.id).spec.prompt).toBe(edit.schedule.prompt);
+  const queued = f.store.takeNextQueuedPrompt("task-a")!;
+  expect(queued.localImagePaths).toEqual(saved.attachments!.images);
+  expect(queued.text).toContain("Only this scheduled run");
+  expect(queued.text).toContain(saved.attachments!.files[0]!.filePath);
+  expect(f.store.getTurnAttempt(run.id)?.localImagePaths).toEqual(saved.attachments!.images);
+});
+
+test("binds a steer to its turn and retains a stale outcome without resubmitting", async () => {
+  const f = await fixture();
+  await f.login();
+  const prompt = {task:"task-a",request:randomUUID(),action:"steer",text:"late instruction"};
+  expect((await f.post("/operation",prompt)).status).toBe(400);
+  f.controller.controlSendTaskPrompt.mockImplementationOnce(async (_task,_text,hooks) => {
+    hooks?.onPosting(); hooks?.onPosted();
+    throw new TurnNotSubmittedError("Original turn ended.");
+  });
+  const input = {...prompt,turn:"original-turn"};
+  const result = await (await f.post("/operation",input)).json();
+  expect(result).toMatchObject({status:"stale",posted:true,message:"Original turn ended."});
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledWith("task-a","late instruction",expect.objectContaining({expectedTurnId:"original-turn"}));
+  expect(await (await f.post("/operation?retry=1",input)).json()).toEqual(result);
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledTimes(1);
+  expect(f.controller.controlQueueTaskPrompt).not.toHaveBeenCalled();
 });
 
 test("deduplicates side effects through durable operation IDs and binds stop to the requested turn", async () => {
@@ -458,8 +1139,150 @@ test("deduplicates side effects through durable operation IDs and binds stop to 
   const failure = await (await f.post("/operation", { ...body, request: uncertain })).json();
   expect(failure).toMatchObject({ status: "unknown", posted: true, message: "Provider did not respond" });
   expect(await (await f.get(`/operation?request=${uncertain}`)).json()).toEqual(failure);
+  expect(await (await f.post("/operation?retry=1", { ...body, request: uncertain })).json()).toEqual(failure);
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledTimes(2);
   const stop = await (await f.post("/operation", { task: "task-a", request: randomUUID(), action: "stop", turn: "original" })).json();
   expect(stop.status).toBe("stale"); expect(f.controller.controlStopTask).toHaveBeenCalledWith("task-a", "original");
+});
+
+test("explicitly retries a proven unsubmitted request once and exposes its message identity", async () => {
+  const f = await fixture(); await f.login();
+  const request = randomUUID(), steer = randomUUID();
+  const body = { request, task: "task-a", action: "send", text: "try once more" };
+  f.controller.controlSendTaskPrompt.mockRejectedValueOnce(new Error("Upload unavailable"));
+  expect(await (await f.post("/operation", body)).json()).toMatchObject({ status: "failed", posted: false });
+  expect(await (await f.post("/operation", body)).json()).toMatchObject({ status: "failed" });
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledTimes(1);
+  expect((await f.post("/operation?retry=1", { ...body, text: "different" })).status).toBe(409);
+  await Promise.all([f.post("/operation?retry=1", body), f.post("/operation?retry=1", body)]);
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledTimes(2);
+  expect(await (await f.get(`/operation?request=${request}`)).json()).toMatchObject({ status: "accepted" });
+
+  const turn = f.turn("task-a", "confirmed");
+  turn.promptRequestId = request;
+  turn.activities = [{ kind: "user", id: `steer:workspace:${steer}`, text: "follow up" }];
+  f.store.saveTurnSnapshot(turn.turnId, "task-a", turn);
+  const history = await (await f.get("/task?task=task-a")).json();
+  expect(history.turns[0]).toMatchObject({ promptRequestId: request, timeline: [{ kind: "user", requestId: steer, text: "follow up" }] });
+});
+
+test("Workspace messages postpone a safe restart until the final handoff pauses inbound work", async () => {
+  const f = await fixture(); await f.login();
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  f.controller.controlSendTaskPrompt.mockImplementationOnce(async (_task, _text, hooks) => {
+    await waiting; hooks?.onPosting(); hooks?.onPosted(); return "accepted";
+  });
+  const onReady = vi.fn(() => f.pauseInbound());
+  const readActivity = () => ({ runningSessions: 0, pendingFinalDeliveries: 0,
+    pendingInboundMessages: f.service.preparingActions, latestInboundAt: f.service.latestInboundAt });
+  const body = { request: randomUUID(), task: "task-a", action: "send", text: "send while waiting" };
+  const late = { ...body, request: randomUUID(), text: "send during the restart notice" };
+  let lateSubmission: Promise<Response> | undefined;
+  const phases: string[] = [];
+  const scheduler = new SafeRestartScheduler({
+    readActivity, onReady, quietPeriodMs: 40, pollIntervalMs: 10,
+    onStatus: async ({ phase }) => {
+      phases.push(phase);
+      if (phase === "restarting" && !lateSubmission) {
+        lateSubmission = f.post("/operation", late);
+        await lateSubmission;
+      }
+    },
+  });
+  const send = f.post("/operation", body);
+  try {
+    await vi.waitFor(() => expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledOnce());
+    scheduler.schedule("wait for Workspace");
+    await vi.waitFor(() => expect(readActivity().pendingInboundMessages).toBe(1));
+    expect(onReady).not.toHaveBeenCalled(); expect(scheduler.scheduled).toBe(true);
+    release();
+    expect(await (await send).json()).toMatchObject({ status: "accepted" });
+    const firstInbound = readActivity().latestInboundAt;
+    expect(firstInbound).toBeDefined();
+    await vi.waitFor(() => expect(lateSubmission).toBeDefined());
+    expect(await (await lateSubmission!).json()).toMatchObject({ status: "accepted" });
+    expect(readActivity().latestInboundAt! > firstInbound!).toBe(true);
+    await vi.waitFor(() => expect(onReady).toHaveBeenCalledOnce());
+    expect(phases.slice(phases.indexOf("restarting") + 1, -1)).toContain("countdown");
+    expect(phases.at(-1)).toBe("restarting");
+
+    const rejected = { ...body, request: randomUUID() };
+    expect((await f.post("/operation", rejected)).status).toBe(503);
+    expect(f.store.workspaceRequest(rejected.request)).toBeUndefined();
+    const lastInbound = readActivity().latestInboundAt;
+    expect(await (await f.post("/operation?retry=1", late)).json()).toMatchObject({ status: "accepted" });
+    expect(readActivity().latestInboundAt).toBe(lastInbound);
+    expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledTimes(2);
+  } finally {
+    release(); await send; await lateSubmission; scheduler.cancel();
+  }
+});
+
+test("uses a short latest Prompt for the Workspace title even when opening older history", async () => {
+  const f = await fixture(); await f.login();
+  f.turn("task-a", "earlier");
+  const latest = f.turn("task-a", "latest", "earlier");
+  const start = "开头 <原样> " + "😀".repeat(40);
+  latest.prompt = "  开头\n <原样>  " + "😀".repeat(40) + "后文";
+  f.store.saveTurnSnapshot(latest.turnId, "task-a", latest);
+  const older = await (await f.get("/task?task=task-a&anchor=earlier")).json();
+  expect(older.turns.map((turn: { id: string }) => turn.id)).toEqual(["earlier"]);
+  expect(older.task.promptPreview).toBe(start + "…");
+  const noPrompt = await (await f.get("/task?task=task-b")).json();
+  expect(noPrompt.task.promptPreview).toBeNull();
+  const catalogue = await (await f.get("/tasks?project=" + encodeURIComponent(noPrompt.task.project.id))).json();
+  expect(catalogue.items).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: "task-a", promptPreview: start + "…", updatedAt: f.store.getSession("task-a")!.updatedAt }),
+    expect.objectContaining({ id: "task-b", promptPreview: null }),
+  ]));
+
+  const cwd = path.join(f.root, "Documents", "Codex", "2026-12-01", "new-chat");
+  f.store.createSession({ localSessionId: "untitled", contextKey: "chat_id:private", agentName: "test-agent", cwd, status: "ready" });
+  f.store.updateRuntimeSession("untitled", { runtimeKind: "codex" });
+  const missing = await (await f.get("/task?task=untitled")).json();
+  expect(missing.task).toMatchObject({ title: null, promptPreview: null, project: { id: "", name: "无项目" } });
+  expect(missing.task.project).not.toHaveProperty("root");
+});
+
+test("task rows use the active turn's prompt and reflect approval state", async () => {
+  const f = await fixture(); await f.login();
+  f.turn("task-a", "previous");
+  f.store.updateSession("task-a", { status: "running" });
+  f.store.updateRuntimeSession("task-a", { lastTurnId: "pending", lastTurnStatus: "running" });
+  const group = (await (await f.get("/tasks")).json()).groups[0];
+  const row = async () => (await (await f.get("/tasks?project=" + encodeURIComponent(group.id))).json()).items
+    .find((item: { id: string }) => item.id === "task-a");
+  expect(await row()).toMatchObject({ status: "running", promptPreview: null });
+
+  const active = f.turn("task-a", "pending", "previous", "running");
+  active.status = "waiting_for_approval";
+  f.store.saveTurnSnapshot(active.turnId, "task-a", active);
+  expect(await row()).toMatchObject({ status: "waiting_for_approval", promptPreview: "prompt-pending" });
+});
+
+test("shows the active turn's execution settings even when viewing an older turn", async () => {
+  const f = await fixture();
+  const previous = f.turn("task-a", "previous", undefined, "completed", Date.now()-240_000);
+  const running = f.turn("task-a", "running", previous.turnId, "running", Date.now()-120_000);
+  running.model = "snapshot-model"; running.reasoningEffort = "low";
+  f.store.saveTurnSnapshot(running.turnId, "task-a", running);
+  f.store.updateRuntimeSession("task-a", { model: "next-model", reasoningEffort: "minimal" });
+  await f.login();
+  const older = async () => (await (await f.get("/task?task=task-a&anchor=previous")).json());
+  const first = await older();
+  expect(first.turns.map((turn: { id: string }) => turn.id)).toEqual(["previous"]);
+  expect(first.execution).toEqual({ startedAt: running.startedAt, model: "snapshot-model", thinking: "low" });
+
+  const submission = f.store.provenance.recordSubmission({ attemptId: "attempt-fixture", localSessionId: "task-a", trigger: "user",
+    settings: { agentName: "test-agent", cwd: f.cwd, model: "active-model", reasoningEffort: "xhigh", permissionMode: "auto" } });
+  f.store.provenance.bindTurn(submission.submissionId, running.turnId);
+  expect((await older()).execution).toEqual({ startedAt: running.startedAt, model: "active-model", thinking: "xhigh" });
+
+  running.status = "completed";
+  f.store.saveTurnSnapshot(running.turnId, "task-a", running);
+  f.store.updateRuntimeSession("task-a", { lastTurnStatus: "completed" });
+  expect(await older()).not.toHaveProperty("execution");
 });
 
 test("multiplexes changes and refocuses in-place; reconnects require resync", async () => {
@@ -472,9 +1295,14 @@ test("multiplexes changes and refocuses in-place; reconnects require resync", as
     f.turn("task-a", "live-a", undefined, "running");
     const focused = await (await f.post("/focus", { page, task: "task-a", generation: 1 })).json();
     expect(focused.head).toBe("live-a");
+    expect(focused.task.promptPreview).toBe("prompt-live-a");
+    expect(focused.task.metrics).toEqual({turnCount:1});
+    expect(focused.execution.startedAt).toBeGreaterThan(0);
     let state = "";
     while (!state.includes('"taskId":"task-a"')) state += decoder.decode((await reader.read()).value);
     expect(state).toContain('"generation":1');
+    expect(state).toContain('"promptPreview":"prompt-live-a"');
+    expect(state).toContain('"execution":{"startedAt":');
     f.turn("task-b", "live-b", undefined, "running");
     expect((await f.post("/focus", { page, task: "task-b", generation: 2 })).status).toBe(200);
     expect((await f.post("/focus", { page, task: "task-a", generation: 1 })).status).toBe(409);

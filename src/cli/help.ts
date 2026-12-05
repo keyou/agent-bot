@@ -49,6 +49,8 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
   task reset [任务] <Turn ID>       将对话上下文 Reset 到指定 Turn
   task mute [任务] [on|off]         设置群聊仅 @ 响应模式；不传值等同于 on
   task dir [任务] [目录]            浏览任务目录；支持 --page、--json
+  task metadata [任务] directory add <路径> [--user-directory] | list | remove <ID>
+                                   管理工作台新标签页中的任务目录；支持 --task、--json
   task file [任务] <路径>           将文件发送到任务绑定的飞书会话
   task shell [任务] <命令>          在任务目录执行本地命令
   task stop [任务]                  停止任务
@@ -79,9 +81,9 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
   --version <版本>                  更新到指定版本
   --task <任务>                     将更新和重启状态发回任务所在会话
   --allow-downgrade                 明确允许安装较旧版本
+  --background                     仅安排更新后返回；默认等待最终结果
 
 重启选项：
-  --background                     仅安排更新后返回；默认等待最终结果
   --task <任务>                     覆盖自动识别的来源任务或默认私聊
   --reason <原因>                   设置重启原因
   --immediate                       立即重启，可能中断任务
@@ -152,6 +154,8 @@ Task commands:
   task reset [task] <Turn ID>       Reset conversation context to a Turn
   task mute [task] [on|off]         Set group mention-only mode; omitted means on
   task dir [task] [directory]       Browse task files; supports --page and --json
+  task metadata [task] directory add <path> [--user-directory] | list | remove <id>
+                                   Manage directories in Workspace new tabs; supports --task and --json
   task file [task] <path>           Send a file to the task's Lark conversation
   task shell [task] <command>       Run a local command in the task directory
   task stop [task]                  Stop a task
@@ -182,11 +186,11 @@ Update options:
   --version <version>               Update to an exact version
   --task <task>                     Return update and restart status to the task's conversation
   --allow-downgrade                 Explicitly allow an older version
+  --background                     Return after scheduling instead of waiting for the final result
 
 Restart options:
   --task <task>                     Override the inferred source task or default private chat
   --reason <reason>                 Set the restart reason
-  --background                     Return after scheduling instead of waiting for the final result
   --immediate                       Restart immediately and possibly interrupt tasks
 
 Autostart actions:

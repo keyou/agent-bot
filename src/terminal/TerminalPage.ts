@@ -253,6 +253,11 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
   window.addEventListener('offline', () => { offline = true; suspend(); });
   window.addEventListener('online', () => { offline = false; resume(); });
   window.addEventListener('focus', resume);
+  if (workspace && window.parent !== window) window.addEventListener('keydown', event => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.isComposing || event.key?.toLowerCase() !== 'p') return;
+    event.preventDefault(); event.stopPropagation();
+    if (!event.repeat) window.parent.postMessage({type:'agentbot-workspace-open-file-search',commands:event.shiftKey === true},location.origin);
+  }, true);
   window.addEventListener('message', event => {
     if (window.parent === window || event.source !== window.parent || event.origin !== location.origin || event.data?.type !== 'agentbot-workspace-visibility' || typeof event.data.visible !== 'boolean') return;
     if (workspace && event.data.start === true) startRequested = true;

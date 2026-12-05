@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { observeSelfUpdateCommand } from "./cli/SelfUpdateObserver.js";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { loadConfig, loadConfigWithoutEnvironmentMutation } from "./config/loadConfig.js";
 import { sendControlRequest, isServerReachable } from "./cli/LocalControlClient.js";
 import {
@@ -62,6 +63,7 @@ import {
 } from "./cli/FeishuConfigurationFeatures.js";
 import { renderCliHelp } from "./cli/help.js";
 import { cliLanguage, cliText, localizeCliErrorMessage } from "./cli/i18n.js";
+import type { listTaskDirectories, TaskMetadataCommand } from "./proxy/TaskMetadata.js";
 import {
   inspectSupportedAgent,
   inspectSupportedAgents,
@@ -129,9 +131,9 @@ import {
   parseSelfUpdateOptions,
   prepareSelfUpdate,
   releaseSelfUpdatePlan,
+  SelfUpdatePreparationError,
   requireNpmSelfUpdateInstallation,
 } from "./cli/SelfUpdater.js";
-  SelfUpdatePreparationError,
 import { createCurrentAutostartManager } from "./cli/AutostartManager.js";
 import {
   formatAutostartStatus,
@@ -200,8 +202,6 @@ async function main(input: string[]): Promise<void> {
 
 async function updateCommand(input: string[]): Promise<void> {
   const options = parseSelfUpdateOptions(input);
-  requireNpmSelfUpdateInstallation();
-  const config = loadConfig();
   if (!options.background && process.env.AGENT_BOT !== "1") {
     const result = await observeSelfUpdateCommand(fileURLToPath(import.meta.url), input, (text) => process.stderr.write(text));
     if (options.json) printJson(result);
@@ -216,6 +216,8 @@ async function updateCommand(input: string[]): Promise<void> {
     if (result.status === "failed" || result.status === "rolled-back") process.exitCode = 1;
     return;
   }
+  requireNpmSelfUpdateInstallation();
+  const config = loadConfig();
   const endpoint = controlEndpoint(config.storage.sqlitePath);
   const serverRunning = await isServerReachable(endpoint);
   if (!options.json) process.stdout.write(cliText(
@@ -226,8 +228,6 @@ async function updateCommand(input: string[]): Promise<void> {
     channel: options.channel,
     version: options.version,
     allowDowngrade: options.allowDowngrade,
-  });
-  if (prepared.status === "current") {
     onProgress: (message) => process.stderr.write(message + "\n"),
   }).catch(async (error: unknown) => {
     if (!(error instanceof SelfUpdatePreparationError)) throw error;
@@ -244,6 +244,8 @@ async function updateCommand(input: string[]): Promise<void> {
       throw new Error(`${error.message}\nCould not restart the current service: ${restartError instanceof Error ? restartError.message : String(restartError)}`, { cause: error });
     }
     throw error;
+  });
+  if (prepared.status === "current") {
     if (options.json) printJson(prepared);
     else process.stdout.write(cliText(
       `Agent Bot ${prepared.currentVersion} is already current on the ${prepared.channel} channel.\n`,
@@ -294,9 +296,9 @@ async function updateCommand(input: string[]): Promise<void> {
     serviceWasRunning: serverRunning,
     logPath: prepared.logPath,
     resultPath: prepared.resultPath,
+    planPath: prepared.planPath,
   };
   if (options.json) printJson(result);
-    planPath: prepared.planPath,
   else {
     process.stdout.write(serverRunning
       ? cliText(
@@ -307,9 +309,9 @@ async function updateCommand(input: string[]): Promise<void> {
           `Agent Bot ${prepared.targetVersion} is verified. Installation will continue after this command exits.\n`,
           `Agent Bot ${prepared.targetVersion} 已通过预检。本命令退出后将继续安装。\n`,
         ));
+    if (process.env.AGENT_BOT === "1") process.stdout.write(cliText("Agent-hosted updates return after scheduling so the current task can finish safely.\n", "Agent 内调用只等待更新安排完成，避免当前任务等待自身结束造成死锁。\n"));
     process.stdout.write(`${cliText("Update log: ", "更新日志：")}${prepared.logPath}\n`);
   }
-    if (process.env.AGENT_BOT === "1") process.stdout.write(cliText("Agent-hosted updates return after scheduling so the current task can finish safely.\n", "Agent 内调用只等待更新安排完成，避免当前任务等待自身结束造成死锁。\n"));
 }
 
 type FeishuInitializationStatus = "created" | "existing" | "skipped";
@@ -1623,6 +1625,26 @@ async function taskCommand(input: string[]): Promise<void> {
       if (result.exitCode && result.exitCode !== 0) process.exitCode = result.exitCode;
       return;
     }
+    if (action === "metadata") {
+      const target = resolveTaskCommandTarget(allSessions, rest, action, { preferCurrent: true });
+      const json = target.args.includes("--json");
+      const userDirectory = target.args.includes("--user-directory");
+      const [kind, operation, value, ...extra] = target.args.filter((arg) => arg !== "--json" && arg !== "--user-directory");
+      let command: TaskMetadataCommand;
+      if (kind === "directory" && !extra.length && !value?.startsWith("--") && (operation === "add" || !userDirectory)) {
+        if (operation === "add" && value) command = { kind, operation, directory: value, userDirectory };
+        else if (operation === "remove" && value) command = { kind, operation, key: value };
+        else if (operation === "list" && value === undefined) command = { kind, operation };
+        else throw new Error("Usage: task metadata directory add <path> [--user-directory] | list | remove <id>");
+      } else throw new Error("Usage: task metadata directory add <path> [--user-directory] | list | remove <id>");
+      const result = controlData<{ directories: ReturnType<typeof listTaskDirectories> }>(await sendControlRequest(
+        controlEndpoint(config.storage.sqlitePath), { action: "task_metadata", localSessionId: target.session.localSessionId, command },
+      ));
+      if (json) printJson(result);
+      else if (!result.directories.length) process.stdout.write(cliText("No task directories recorded.\n", "任务尚未登记目录。\n"));
+      else for (const directory of result.directories) process.stdout.write(`${directory.id}  ${directory.path}\n`);
+      return;
+    }
     if (action === "dir") {
       const target = resolveTaskCommandTarget(allSessions, rest, action);
       const parsedDirectory = parseTaskDirectoryArgs([target.session.localSessionId, ...target.args]);
@@ -1990,9 +2012,14 @@ async function outputTaskStatus(
   const statusSession = live?.session ?? session;
   const snapshot = live?.snapshot
     ?? (statusSession.lastTurnId ? store.getTurnSnapshot(statusSession.lastTurnId) : undefined);
-  const result = { ...statusSession, snapshot, ...(live?.remote ? { remote: live.remote } : {}) };
+  const queuedPrompts = store.listQueuedPrompts(session.localSessionId).map(prompt => ({
+    id: prompt.promptId,
+    text: stripVTControlCharacters(prompt.displayPrompt ?? prompt.text).replace(/\s+/gu, " ").trim().slice(0, 180),
+  }));
+  const result = { ...statusSession, snapshot, queued: queuedPrompts.length, queuedPrompts,
+    ...(live?.remote ? { remote: live.remote } : {}) };
   if (json) printJson(result);
-  else printTaskStatus(statusSession, snapshot, live?.remote);
+  else printTaskStatus(statusSession, snapshot, queuedPrompts, live?.remote);
 }
 
 function filterSessions(sessions: SessionRecord[], args: string[], aliasSearchTerm?: string): SessionRecord[] {
@@ -2030,7 +2057,8 @@ function printTaskList(sessions: SessionRecord[]): void {
   process.stdout.write(formatTaskList(sessions, cliLanguage, currentAppServerThreadIds(process.env)));
 }
 
-function printTaskStatus(session: SessionRecord, snapshot: unknown, remote?: TaskStatusControlData["remote"]): void {
+function printTaskStatus(session: SessionRecord, snapshot: unknown, queuedPrompts: Array<{ text: string }>,
+  remote?: TaskStatusControlData["remote"]): void {
   process.stdout.write(`${cliText("Title: ", "标题：")}${session.title ?? cliText("Untitled task", "未命名任务")}\n`);
   process.stdout.write(`${cliText("Agent: ", "Agent：")}${session.agentName}\n`);
   process.stdout.write(`${cliText("Task ID: ", "任务 ID：")}${session.remoteSessionId ?? session.acpSessionId ?? session.localSessionId}\n`);
@@ -2039,6 +2067,10 @@ function printTaskStatus(session: SessionRecord, snapshot: unknown, remote?: Tas
   process.stdout.write(`${cliText("Status: ", "状态：")}${taskStateLabel(session.status)} / ${taskStateLabel(session.lastTurnStatus)}\n`);
   process.stdout.write(`${cliText("Directory: ", "目录：")}${session.cwd}\n`);
   process.stdout.write(`${cliText("Last turn: ", "上一轮：")}${session.lastTurnId ?? "-"}\n`);
+  process.stdout.write(`${cliText("Queued prompts: ", "排队消息：")}${queuedPrompts.length}\n`);
+  for (const [index, prompt] of queuedPrompts.entries()) {
+    process.stdout.write(`  ${index + 1}. ${prompt.text || cliText("Attachment", "附件")}\n`);
+  }
   let displayedFinalResponse: string | undefined;
   if (snapshot && typeof snapshot === "object") {
     const state = snapshot as Record<string, unknown>;

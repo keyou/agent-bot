@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { renderGitFileDiff } from "./GitDiffPreview.js";
 
 const runFile = promisify(execFile);
@@ -123,7 +124,7 @@ export async function readWorkspaceAddress(root: string, entry: string, query?: 
   return { exact, entries: entries.slice(0, 20), truncated: data.truncated || matches.length > 20 };
 }
 
-async function readOnlyGit(cwd: string) {
+async function readOnlyGit(cwd: string, configureFilters = true) {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
   for (const name of Object.keys(env)) {
     if (/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG.*)$/u.test(name)) delete env[name];
@@ -148,6 +149,7 @@ async function readOnlyGit(cwd: string) {
       throw new WorkspaceError("Git 读取失败：" + (error instanceof Error ? error.message : String(error)), 502);
     }
   };
+  if (!configureFilters) return git;
   const filters = await git(["config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"]);
   if (filters.code !== 0 && filters.code !== 1) throw new WorkspaceError("读取 Git 配置失败：" + filters.stderr, 502);
   const names = gitText(filters.stdout).split("\0").filter(Boolean);
@@ -158,6 +160,65 @@ async function readOnlyGit(cwd: string) {
 }
 
 function gitText(value: Buffer): string { return new TextDecoder("utf-8", { fatal: true }).decode(value); }
+
+export async function resolveWorkspaceDirectoryAddress(input: string, { directoryOnly = false } = {}): Promise<{ root: string; entry?: string }> {
+  let requested = input;
+  if (/^file:/iu.test(requested)) {
+    try { requested = fileURLToPath(requested); }
+    catch { throw new WorkspaceError("本地文件网址无效。"); }
+  }
+  if (!path.isAbsolute(requested)
+    || (process.platform === "win32" && !/^(?:[a-z]:[\\/]|[\\/]{2}[^.?\\/])/iu.test(requested))) {
+    throw new WorkspaceError(directoryOnly ? "请输入主机上的绝对目录路径。" : "请输入主机上的绝对文件或目录路径。");
+  }
+  const check = (value: string) => {
+    if (gitInternal(path.parse(value).root, value)) throw new WorkspaceError("不能打开 Git 内部文件或目录。", 403);
+    if (process.platform === "win32" && value.slice(path.parse(value).root.length).includes(":")) {
+      throw new WorkspaceError("本地路径无效。");
+    }
+  };
+  check(requested);
+  let directory: string, file: string | undefined;
+  try {
+    const physical = await fs.promises.realpath(requested);
+    check(physical);
+    const stat = await fs.promises.stat(physical);
+    if (!stat.isFile() && !stat.isDirectory()) throw new WorkspaceError("该路径不是普通文件或目录。");
+    if (directoryOnly && !stat.isDirectory()) throw new WorkspaceError("请输入目录路径。");
+    directory = stat.isDirectory() ? physical : path.dirname(physical);
+    if (stat.isFile()) file = physical;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw new WorkspaceError("文件或目录不存在。", 404);
+    if (code === "EACCES" || code === "EPERM") throw new WorkspaceError("没有读取该路径的权限。", 403);
+    throw error;
+  }
+  if (directoryOnly) return { root: directory };
+  let root = directory;
+  // An ordinary folder can still be opened on a host without Git installed.
+  for (let ancestor = directory;; ancestor = path.dirname(ancestor)) {
+    if (fs.existsSync(path.join(ancestor, ".git"))) {
+      const git = await readOnlyGit(directory, false);
+      const result = await git(["rev-parse", "--show-toplevel"]);
+      if (result.code === 0) {
+        const top = await fs.promises.realpath(gitText(result.stdout).replace(/\r?\n$/u, ""));
+        if (within(top, directory)) root = top;
+      } else if (!result.stderr.includes("not a git repository")) {
+        throw new WorkspaceError("无法确定 Git 仓库根目录：" + result.stderr.trim(), 502);
+      }
+      break;
+    }
+    if (path.dirname(ancestor) === ancestor) break;
+  }
+  return { root, ...(file ? { entry: path.relative(root, file).split(path.sep).join("/") } : {}) };
+}
+
+export async function readWorkspaceGitDirectories(root: string): Promise<string[]> {
+  const git = await readOnlyGit(root);
+  const resolved = await git(["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]);
+  if (resolved.code !== 0) return [];
+  return [...new Set(gitText(resolved.stdout).trimEnd().split(/\r?\n/u).slice(0, 2).filter((value) => path.isAbsolute(value)))];
+}
 
 interface WorkspaceLineStats {
   additions?: number;
@@ -307,10 +368,16 @@ export async function readWorkspaceGitStatus(root: string, options: { lineStats?
   return { changes, repository: true, branch: branch.code === 0 ? gitText(branch.stdout).trimEnd() : "分离 HEAD", ...(lineStatsError ? { lineStatsError } : {}) };
 }
 
-export async function readWorkspaceEntries(root: string, entry: string, page: number, options: { prefetch?: boolean; query?: string } = {}) {
+interface WorkspaceTreeOptions {
+  prefetch?: boolean;
+  query?: string;
+  readGitStatus?: () => ReturnType<typeof readWorkspaceGitStatus>;
+}
+
+export async function readWorkspaceEntries(root: string, entry: string, page: number, options: WorkspaceTreeOptions = {}) {
   const data = options.query ? await readWorkspaceTree(root, options.query) : { ...readWorkspaceDirectory(root, entry, page), ...(options.prefetch && !entry && page === 0 ? await readWorkspaceTree(root) : {}) };
   let status: Awaited<ReturnType<typeof readWorkspaceGitStatus>>;
-  try { status = await readWorkspaceGitStatus(root, { lineStats: true }); }
+  try { status = await (options.readGitStatus?.() ?? readWorkspaceGitStatus(root, { lineStats: true })); }
   catch (error) { return { ...data, gitError: error instanceof Error ? error.message : String(error) }; }
   const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
   const ignored = new Set<string>();
@@ -334,11 +401,11 @@ export async function readWorkspaceEntries(root: string, entry: string, page: nu
   return { ...data, ...(gitError ? { gitError } : {}), ...(options.query ? { ignoredPaths: [...ignored], directoryChanges } : {}), ...("entries" in data && data.entries ? { entries: data.entries.map(decorate) } : {}), ...("preloaded" in data && data.preloaded ? { preloaded: data.preloaded.map(decorate) } : {}) };
 }
 
-export async function readWorkspaceChanges(root: string, entry: string, page: number, options: { prefetch?: boolean; query?: string } = {}) {
+export async function readWorkspaceChanges(root: string, entry: string, page: number, options: WorkspaceTreeOptions = {}) {
   const directory = resolveWorkspacePath(root, entry, true), stat = fs.statSync(directory, { throwIfNoEntry: false });
   if (stat && !stat.isDirectory()) throw new WorkspaceError("这不是目录。");
   const directoryEntry = path.relative(root, directory).split(path.sep).join("/");
-  const status = await readWorkspaceGitStatus(root, { lineStats: true }), changes = status.changes;
+  const status = await (options.readGitStatus?.() ?? readWorkspaceGitStatus(root, { lineStats: true })), changes = status.changes;
   if (!status.repository) return { ...paginate<WorkspaceChangeNode>([], page), ...(options.prefetch ? { preloaded: [] as WorkspaceChangeNode[] } : {}), totalChanges: 0, repository: false, notice: status.notice };
   const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
   const counts = workspaceDirectoryChanges(changes);

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
+import { appendDownloadedFiles, defaultResourcePromptFromCounts } from "../utils/promptAttachments.js";
 import {
   nextScheduleTime,
+  scheduleDisplayPrompt,
   scheduleInputSchema,
   type ScheduleInput,
   type ScheduledJob,
@@ -17,6 +19,10 @@ const active = "'queued','dispatching','submitting','running','unknown'";
 export class ScheduledTaskStore {
   constructor(private readonly db: Database.Database) {}
 
+  getByRequest(request: string): ScheduledJob | undefined {
+    return this.get(`sched_${request.replaceAll("-", "")}`);
+  }
+
   create(
     input: ScheduleInput,
     target: Pick<
@@ -24,28 +30,51 @@ export class ScheduledTaskStore {
       "localSessionId" | "contextKey" | "replyMessageId" | "ownerId"
     >,
     now = Date.now(),
+    enableRequest?: string,
+    upload?: { attachments?: ScheduledJob["attachments"]; fingerprint: string },
   ): ScheduledJob {
     const spec = scheduleInputSchema.parse(input);
-    if (!nextScheduleTime(spec, now)) throw new Error("执行时间必须在将来。");
+    const id = `sched_${enableRequest ? enableRequest.replaceAll("-", "") : randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const existing = enableRequest ? this.get(id) : undefined;
+    if (existing) {
+      const matches = existing.creationFingerprint
+        ? existing.creationFingerprint === upload?.fingerprint
+        : !upload?.attachments && JSON.stringify(existing.spec) === JSON.stringify(spec);
+      if (existing.localSessionId !== target.localSessionId || existing.ownerId !== target.ownerId || !matches) {
+        throw new Error("该请求标识已用于另一项计划。");
+      }
+      return existing;
+    }
+    if (!spec.prompt) {
+      const attachments = upload?.attachments;
+      if (!attachments || (!attachments.images.length && !attachments.files.length)) throw new Error("请输入 Prompt 或添加附件。");
+      spec.prompt = defaultResourcePromptFromCounts(attachments.images.length, attachments.files.length);
+    }
+    const nextRunAt = nextScheduleTime(spec, now);
+    if (nextRunAt === undefined) throw new Error("执行时间必须在将来。");
     const job: ScheduledJob = {
-      id: `sched_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+      id,
       revision: 1,
-      status: "draft",
+      status: enableRequest ? "enabled" : "draft",
+      ...(enableRequest ? { nextRunAt } : {}),
       ...target,
       spec,
+      ...(upload?.attachments ? { attachments: upload.attachments } : {}),
+      ...(upload ? { creationFingerprint: upload.fingerprint } : {}),
       createdAt: now,
       updatedAt: now,
     };
     this.db
       .prepare(
         `INSERT INTO scheduled_jobs (id, local_session_id, context_key, status, next_run_at, revision, value_json)
-      VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+      VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         job.id,
         job.localSessionId,
         job.contextKey,
         job.status,
+        job.nextRunAt ?? null,
         job.revision,
         JSON.stringify(job),
       );
@@ -71,6 +100,13 @@ export class ScheduledTaskStore {
         Math.min(100, limit),
         offset,
       ) as JsonRow[];
+    return rows.map((row) => JSON.parse(row.value_json) as ScheduledJob);
+  }
+
+  listForSession(localSessionId: string, ownerId: string, limit: number, offset: number): ScheduledJob[] {
+    const rows = this.db.prepare(`SELECT value_json FROM scheduled_jobs WHERE local_session_id = ?
+      AND status != 'deleted' AND json_extract(value_json, '$.ownerId') = ? ORDER BY rowid DESC LIMIT ? OFFSET ?`)
+      .all(localSessionId, ownerId, limit, offset) as JsonRow[];
     return rows.map((row) => JSON.parse(row.value_json) as ScheduledJob);
   }
 
@@ -138,15 +174,21 @@ export class ScheduledTaskStore {
     revision: number,
     input: ScheduleInput,
     now = Date.now(),
+    status: "draft" | "enabled" | "paused" = "draft",
   ): ScheduledJob {
     const spec = scheduleInputSchema.parse(input);
-    if (nextScheduleTime(spec, now) === undefined)
+    const nextRunAt = nextScheduleTime(spec, now);
+    if (nextRunAt === undefined)
       throw new Error("执行时间必须在将来。");
     return this.db.transaction(() => {
       const job = this.require(id, revision);
+      if (!spec.prompt) {
+        if (!job.attachments) throw new Error("请输入 Prompt 或添加附件。");
+        spec.prompt = defaultResourcePromptFromCounts(job.attachments.images.length, job.attachments.files.length);
+      }
       this.cancelPending(id, "计划已编辑，等待重新确认。");
       return this.update(
-        { ...job, spec, status: "draft", nextRunAt: undefined },
+        { ...job, spec, notice: undefined, status, nextRunAt: status === "enabled" ? nextRunAt : undefined },
         now,
       );
     })();
@@ -247,17 +289,20 @@ export class ScheduledTaskStore {
         );
       if (!inserted.changes) return undefined;
       if (!detail) {
+        const files = job.attachments?.files ?? [];
+        const images = job.attachments?.images ?? [];
         this.db
           .prepare(
             `INSERT INTO queued_prompts (prompt_id, local_session_id, context_key, prompt_text,
-          display_prompt, local_image_paths_json, reply_message_id, created_at) VALUES (?, ?, ?, ?, ?, '[]', ?, ?)`,
+          display_prompt, local_image_paths_json, reply_message_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             run.id,
             job.localSessionId,
             job.contextKey,
-            job.spec.prompt,
-            `[定时任务：${job.spec.name} · ${new Date(scheduledFor).toISOString()}]\n${job.spec.prompt}`,
+            files.length ? appendDownloadedFiles(job.spec.prompt, files) : job.spec.prompt,
+            `[定时任务：${job.spec.name} · ${new Date(scheduledFor).toISOString()}]\n${scheduleDisplayPrompt(job)}`,
+            JSON.stringify(images),
             job.replyMessageId ?? null,
             new Date(now).toISOString(),
           );

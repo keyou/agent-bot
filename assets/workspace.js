@@ -2,15 +2,66 @@
   const apiBase = document.body.dataset.workspaceUrl;
   const project = document.body.dataset.project;
   const root = document.body.dataset.root || '';
+  const workspacePageTitle = document.title;
+  const workspaceRevision = document.body.dataset.workspaceRevision;
+  const workspaceInstance = document.body.dataset.workspaceInstance;
+  const workspaceScript = document.getElementById('workspace-script')?.getAttribute('src');
   const appBase = document.body.dataset.workspaceApp;
+  const applePlatform = /^(?:Mac|iPhone|iPad|iPod)/iu.test(navigator.userAgentData?.platform || navigator.platform || '');
+  const embedded = document.body.hasAttribute('data-workspace-embedded');
   const historyScope = appBase ? new URL(appBase,window.location.href).href : apiBase;
   const isWindowsRoot = base => /^[a-z]:/iu.test(base) || base.startsWith(String.fromCharCode(92));
   const projectPath = (value, base = root) => isWindowsRoot(base) ? value?.replaceAll('\\','/').toLowerCase() : value;
   const stored = key => { try { return JSON.parse(window.localStorage?.getItem(key) || 'null'); } catch { return null; } };
-  const chatAnchor = value => value?.bottom === true ? {bottom:true} :
-    typeof value?.turn === 'string' && value.turn.length <= 200 && Number.isSafeInteger(value.offset) && Math.abs(value.offset) < 10_000_000
-      ? {turn:value.turn,offset:value.offset} : undefined;
+  const chatOffset = value => Number.isSafeInteger(value) && Math.abs(value) < 10_000_000;
+  const chatAnchor = value => {
+    if (value?.bottom === true) return {bottom:true};
+    if (typeof value?.turn !== 'string' || value.turn.length > 200 || !chatOffset(value.offset)) return;
+    const anchor = {turn:value.turn,offset:value.offset}, target = value.target;
+    if (typeof target?.row === 'string' && target.row.length <= 512 && chatOffset(target.offset)) {
+      const part = Number.isSafeInteger(target.part) && target.part >= 0 && target.part < 4096 ? target.part : undefined;
+      anchor.target = {row:target.row,offset:target.offset,part};
+    }
+    return anchor;
+  };
   const put = (key,value) => { try { window.localStorage?.setItem(key,JSON.stringify(value)); } catch {} };
+  const themeKey = 'agentbot-workspace-theme';
+  const treeCacheKey = 'agentbot-workspace-directory-cache-v1', treeCacheAge = 30 * 60_000;
+  const conserveData = () => {
+    const network = window.navigator?.connection;
+    return Boolean(network?.saveData || network?.type === 'cellular' || ['slow-2g','2g','3g'].includes(network?.effectiveType)
+      || window.matchMedia?.('(pointer: coarse)').matches);
+  };
+  class DirectoryCache {
+    constructor() {
+      this.pages = new Map(); this.size = 0;
+      if (embedded) return;
+      try {
+        const saved = window.sessionStorage?.getItem(treeCacheKey);
+        if (saved && saved.length <= 600_000) for (const [key,item] of JSON.parse(saved)) {
+          if (item?.at > Date.now()-treeCacheAge && Array.isArray(item.data?.entries)) this.set(key,item.data,item.at,item.etag);
+        }
+      } catch {}
+    }
+    get(key) {
+      const item = this.pages.get(key); if (!item || item.at <= Date.now()-treeCacheAge) return;
+      this.pages.delete(key); this.pages.set(key,item); return item;
+    }
+    set(key,data,at = Date.now(),etag) {
+      const size = JSON.stringify([key,{data,at,etag}]).length;
+      if (size > 200_000) return;
+      this.size += size - (this.pages.get(key)?.size || 0);
+      this.pages.delete(key); this.pages.set(key,{data,at,etag,size});
+      while (this.pages.size > 160 || this.size > 550_000) {
+        const first = this.pages.keys().next().value; this.size -= this.pages.get(first).size; this.pages.delete(first);
+      }
+    }
+    persist() {
+      if (embedded) return;
+      try { window.sessionStorage?.setItem(treeCacheKey,JSON.stringify([...this.pages].map(([key,{data,at,etag}]) => [key,{data,at,etag}]))); } catch {}
+    }
+    clear() { this.pages.clear(); this.size = 0; this.persist(); }
+  }
   const choice = (value, values, fallback) => {
     if (value === undefined || value === null) return fallback;
     if (!values.includes(value)) throw new Error('页面状态中的选项无效。'); return value;
@@ -22,7 +73,13 @@
   const relativePath = (value, empty = false) => {
     if (typeof value !== 'string' || (!empty && !value) || value.includes('\0') || /^[\\/]|^[a-z]:/iu.test(value) || value.split(/[\\/]/u).includes('..')) throw new Error('页面状态中的路径无效。'); return value;
   };
-  const tabKinds = ['file','diff','new','web','terminal'];
+  const tabKinds = embedded ? ['file','diff'] : ['file','diff','new','web','terminal','directory'];
+  const localDirectoryPrefix = 'local-';
+  const isLocalDirectory = id => id.startsWith(localDirectoryPrefix);
+  const directoryEntry = (kind, value) => kind === 'directory' && value != null ? relativePath(value) : undefined;
+  const previewSource = (kind,value) => appBase && ['file','diff'].includes(kind) && /^[a-f0-9]{32}$/u.test(value || '') ? value : undefined;
+  const previewKey = (kind,path,source) => (source ? source+':' : '')+kind+':'+path;
+  const localAddress = value => /^(?:file:|[a-z]:[\\/]|\\\\|\/(?!\/))/iu.test(value);
   const webAddress = value => {
     const url = new URL(value);
     if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.origin === window.location.origin || value.length > 4096) throw new Error('仅支持不含账号密码的外部 HTTP / HTTPS 网址。');
@@ -35,21 +92,31 @@
     const local = /^localhost$|[.]localhost$|^\[[a-f0-9:]+\]$|^[0-9]+(?:[.][0-9]+){3}$/iu.test(host);
     return webAddress((local?'http://':'https://')+value.replace(/^\/\//u,''));
   };
+  const parseAddressLine = value => {
+    const suffix = /:(\d+)$/u.exec(value);
+    if (!suffix) return;
+    const line = Number(suffix[1]);
+    if (Number.isSafeInteger(line) && line > 0) return {path:value.slice(0,suffix.index),hash:'#L'+line};
+  };
   const fileAddress = (value, root) => {
     const windowsRoot = isWindowsRoot(root);
-    if (/^https?:|^\/\//iu.test(value) || /^[^\s/\\:@]+:[0-9]+(?:[/?#]|$)|^\[[a-f0-9:]+\](?::[0-9]+)?(?:[/?#]|$)/iu.test(value)) return;
-    if (/^[a-z][a-z0-9+.-]*:/iu.test(value) && !/^file:|^[a-z]:[\\/]/iu.test(value)) throw new Error('仅支持项目文件或 HTTP / HTTPS 网址。');
-    const hashIndex = value.indexOf('#'), hash = hashIndex < 0?undefined:value.slice(hashIndex);
-    let path = hashIndex < 0?value:value.slice(0,hashIndex);
+    if (/^https?:|^\/\/|^\[[a-f0-9:]+\](?::[0-9]+)?(?:[/?#]|$)/iu.test(value)) return;
+    const hashIndex = value.indexOf('#'), line = hashIndex < 0 && !value.startsWith(':') ? parseAddressLine(value) : undefined;
+    if (!line && /^[^\s/\\:@]+:[0-9]+(?:[/?#]|$)/u.test(value)) return;
+    let path = line?.path ?? (hashIndex < 0 ? value : value.slice(0,hashIndex));
+    if (/^[a-z][a-z0-9+.-]*:/iu.test(path) && !/^file:|^[a-z]:[\\/]/iu.test(path)) throw new Error('仅支持项目文件或 HTTP / HTTPS 网址。');
+    const suffix = value.slice(path.length), hash = line?.hash ?? (suffix || undefined);
     if (/^file:/iu.test(path)) { const url = new URL(path); if (url.host && url.host !== 'localhost') throw new Error('仅支持项目内的本地文件。'); path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:)/iu,'$1'); }
     path = path.replaceAll('\\','/'); const base = root.replaceAll('\\','/').replace(/\/$/u,'');
     if (/^[a-z]:|^\//iu.test(path)) {
       if (!projectPath(path,root).startsWith(projectPath(base,root)+'/')) throw new Error('文件必须位于当前项目目录内。'); path = path.slice(base.length+1);
     }
     relativePath(path,true); if (windowsRoot && /[<>:"|?*]/u.test(path)) return; const trailing = path.endsWith('/'); path = path.split('/').filter(part => part && part !== '.').join('/'); if (trailing && path) path += '/';
-    return {path,hash,literal:hash && !/^file:/iu.test(value) && (!windowsRoot || !/[<>:"|?*]/u.test(path+hash))?path+hash:undefined};
+    const literal = suffix && !/^file:/iu.test(value) && (!windowsRoot || !/[<>:"|?*]/u.test(path+suffix)) ? path+suffix : undefined;
+    return {path,hash,literal,query:line ? path : literal || path};
   };
   const tabPath = (value, kind) => {
+    if (kind === 'directory') { if (!/^(?:local-)?[a-f0-9]{32}$/u.test(value)) throw new Error('目录标识无效。'); return value; }
     if (kind === 'web') return webAddress(value);
     if (kind === 'new' || kind === 'terminal') { if (typeof value !== 'string' || !/^[a-f0-9]{16}$/u.test(value)) throw new Error('标签标识无效。'); return value; }
     return relativePath(value);
@@ -74,6 +141,8 @@
     const url = new URL(href), params = url.searchParams;
     const entry = params.get('entry'), kind = choice(params.get('kind'),tabKinds,'file'), mode = choice(params.get('mode'),['all','staged','unstaged'],'all');
     const route = {pane:choice(params.get('pane'),['tasks','chat','files'],'files'),listMode:choice(params.get('list'),['files','changes'],'files'),view:choice(params.get('view'),['list','content'],entry?'content':'list'),tab:entry?{id:params.has('tab')?tabId(params.get('tab')):undefined,path:tabPath(entry,kind),kind,mode,original:params.has('original')?relativePath(params.get('original')):undefined}:null};
+    if (route.tab) route.tab.directoryEntry = directoryEntry(kind,params.get('directoryFile'));
+    if (route.tab) route.tab.source = previewSource(kind,params.get('sourceDir'));
     let extra = {v:1}; const encoded = url.hash.startsWith('#workspace=');
     if (encoded) {
       extra = JSON.parse(decodeURIComponent(url.hash.slice(11)));
@@ -86,15 +155,17 @@
         if (!value || typeof value !== 'object') throw new Error('链接中的文件标签无效。');
         const kind = choice(value.kind,tabKinds,'file');
         const path = tabPath(value.path,kind);
-        const tab = {id:value.id===undefined?resolveId?.(kind,path) || instanceId():tabId(value.id),path,kind,mode:choice(value.mode,['all','staged','unstaged'],'all'),original:value.original===undefined?undefined:relativePath(value.original),scrollTop:offset(value.scrollTop),scrollLeft:offset(value.scrollLeft),hash:undefined,requestedHash:undefined};
+        const source = previewSource(kind,value.source);
+        const tab = {id:value.id===undefined?resolveId?.(kind,path,source) || instanceId():tabId(value.id),path,kind,source,mode:choice(value.mode,['all','staged','unstaged'],'all'),original:value.original===undefined?undefined:relativePath(value.original),scrollTop:offset(value.scrollTop),scrollLeft:offset(value.scrollLeft),hash:undefined,requestedHash:undefined};
+        tab.directoryEntry = directoryEntry(kind,value.directoryEntry);
         for (const key of ['hash','requestedHash']) if (value[key] !== undefined) { if (typeof value[key] !== 'string' || !value[key].startsWith('#')) throw new Error('链接中的文件锚点无效。'); tab[key] = value[key]; }
         tabs.push(tab);
       }
     }
     if (route.tab) {
-      let active = tabs.find(tab => route.tab.id?tab.id===route.tab.id:tab.path === route.tab.path && tab.kind === route.tab.kind);
-      if (!active) { active = {...route.tab,id:route.tab.id || resolveId?.(kind,route.tab.path) || instanceId(),scrollTop:0,scrollLeft:0}; tabs.push(active); }
-      Object.assign(active,{path:route.tab.path,kind:route.tab.kind,mode:route.tab.mode,original:route.tab.original}); route.tab.id = active.id;
+      let active = tabs.find(tab => route.tab.id?tab.id===route.tab.id:tab.path === route.tab.path && tab.kind === route.tab.kind && tab.source === route.tab.source);
+      if (!active) { active = {...route.tab,id:route.tab.id || resolveId?.(kind,route.tab.path,route.tab.source) || instanceId(),scrollTop:0,scrollLeft:0}; tabs.push(active); }
+      Object.assign(active,route.tab,{id:active.id}); route.tab.id = active.id;
       if (!encoded && url.hash) active.hash = active.requestedHash = url.hash;
       route.tab.hash = active.hash;
     }
@@ -111,10 +182,10 @@
     const layout = {};
     for (const key of ['sidebar','chat','explorer']) if (extra.layout?.[key] !== undefined) { const value = offset(extra.layout[key]); if (value > 4000) throw new Error('面板宽度无效。'); layout[key] = value; }
     for (const key of ['sidebarCollapsed','filesCollapsed','explorerCollapsed']) if (extra.layout?.[key] !== undefined) { if (typeof extra.layout[key] !== 'boolean') throw new Error('面板折叠状态无效。'); layout[key] = extra.layout[key]; }
-    const recentTabs = extra.recentTabs ?? [], keys = new Map(tabs.flatMap(tab => [[tab.id,tab.id],[tab.kind+':'+tab.path,tab.id]]));
+    const recentTabs = extra.recentTabs ?? [], keys = new Map(tabs.flatMap(tab => [[tab.id,tab.id],[previewKey(tab.kind,tab.path,tab.source),tab.id]]));
     if (new Set(tabs.map(tab => tab.id)).size !== tabs.length) throw new Error('链接中的标签标识重复。');
     if (!Array.isArray(recentTabs) || recentTabs.some(key => typeof key !== 'string' || !keys.has(key))) throw new Error('链接中的标签浏览顺序无效。');
-    return {route,tabs,trees,scroll,layout,recentTabs:[...new Set(recentTabs.map(key => keys.get(key)))]};
+    return {route,tabs,trees,treeDirectory:previewSource('file',extra.treeDirectory),scroll,layout,recentTabs:[...new Set(recentTabs.map(key => keys.get(key)))]};
   };
   const element = (tag, text, className) => {
     const node = document.createElement(tag);
@@ -125,6 +196,7 @@
   const icons = {
     tasks: '<path d="m3 6 2 2 4-4M12 6h9M3 13h3M12 13h9M3 20h3M12 20h9"/>',
     chat: '<path d="M21 11a8 8 0 0 1-8 8H8l-5 3V11a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8Z"/>',
+    annotation: '<path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M9 10h6m-3-3v6"/>',
     folder: '<path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
     tree: '<rect x="3" y="2" width="6" height="5" rx="1"/><path d="M6 7v13h6M6 12h6"/><rect x="12" y="9" width="9" height="6" rx="1"/><rect x="12" y="17" width="9" height="6" rx="1"/>',
     file: '<path d="M14 2H5a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9Z M14 2v7h7M8 13h8M8 17h8"/>',
@@ -136,6 +208,7 @@
     up: '<path d="M12 20V4m-6 6 6-6 6 6"/>',
     down: '<path d="M12 4v16m-6-6 6 6 6-6"/>',
     close: '<path d="m6 6 12 12M6 18 18 6"/>',
+    check: '<path d="m5 12 4 4L19 6"/>',
     download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
     send: '<path d="m22 2-7 20-4-9-9-4Z M22 2 11 13"/>',
     lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V6a4 4 0 0 1 8 0v4M12 14v3"/>',
@@ -146,8 +219,15 @@
     explorer: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>',
     web: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a17 17 0 0 1 0 18 17 17 0 0 1 0-18Z"/>',
     terminal: '<rect x="2" y="3" width="20" height="18" rx="2"/><path d="m6 8 4 4-4 4M13 16h5"/>',
+    pencil: '<path d="m14 6 4 4M4 20l4.5-1 11-11a2.8 2.8 0 0 0-4-4l-11 11Z"/>',
+    trash: '<path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 3v7m4-7v7"/>',
+    plug: '<path d="M9 3v5m6-5v5M6 8h12v3a6 6 0 0 1-12 0Zm6 9v4"/>',
+    tool: '<path d="M14 6l4 4 3-3a6 6 0 0 1-7 8l-5 5a2.8 2.8 0 1 1-4-4l5-5a6 6 0 0 1 8-7Z"/>',
     external: '<path d="M14 3h7v7M21 3 10 14M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/>',
     locate: '<circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>',
+    search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
+    moon: '<path d="M21 14a9 9 0 0 1-11-11 9 9 0 1 0 11 11Z"/>',
     'file-javascript': '<g stroke="none"><g transform="matrix(0.5 0 0 0.5 3 -16)"><g><path fill="currentColor" stroke="none" d="M 12.65625 59.96094 Q 12.65625 64.94141 10.1953125 67.70508 Q 7.734375 70.46875 3.6328125 70.46875 Q 1.7187501 70.46875 0.48828125 70.01953 L 0.48828125 65.64453 Q 1.6015626 66.40625 3.359375 66.40625 Q 8.0078125 66.40625 8.0078125 59.21875 L 8.0078125 41.992188 L 12.65625 41.992188 L 12.65625 59.96094 Z M 18.027344 68.88672 L 18.027344 64.10156 Q 18.671875 64.6875 19.560547 65.15625 Q 20.449219 65.625 21.445313 65.947266 Q 22.441406 66.26953 23.437498 66.44531 Q 24.433596 66.62109 25.27344 66.62109 Q 28.203125 66.62109 29.638672 65.64453 Q 31.074219 64.66797 31.074219 62.812496 Q 31.074219 61.816406 30.595705 61.083984 Q 30.117188 60.351566 29.257813 59.746094 Q 28.398438 59.140625 27.236328 58.58398 Q 26.074219 58.027348 24.746094 57.421875 Q 23.320313 56.660156 22.089844 55.878906 Q 20.859375 55.097656 19.951172 54.15039 Q 19.042969 53.203125 18.52539 52.01172 Q 18.007813 50.820313 18.007813 49.21875 Q 18.007813 47.246094 18.896484 45.791016 Q 19.785156 44.335938 21.240234 43.38867 Q 22.69531 42.441406 24.550781 41.98242 Q 26.406248 41.523438 28.339842 41.523438 Q 32.734375 41.523438 34.746094 42.51953 L 34.746094 47.109375 Q 32.36328 45.39062 28.613281 45.39062 Q 27.578125 45.39062 26.552734 45.585934 Q 25.527344 45.781246 24.716797 46.230465 Q 23.90625 46.679684 23.398438 47.382816 Q 22.890623 48.085938 22.890623 49.08203 Q 22.890623 50.01953 23.28125 50.703125 Q 23.671875 51.386723 24.423828 51.953125 Q 25.175783 52.51953 26.259766 53.05664 Q 27.34375 53.59375 28.769531 54.218754 Q 30.234375 54.98047 31.533201 55.820313 Q 32.83203 56.660156 33.81836 57.67578 Q 34.804688 58.691406 35.38086 59.931644 Q 35.95703 61.171875 35.95703 62.753906 Q 35.95703 64.88281 35.097656 66.34766 Q 34.23828 67.8125 32.783203 68.73047 Q 31.328125 69.64844 29.433596 70.05859 Q 27.539063 70.46875 25.429688 70.46875 Q 24.72656 70.46875 23.701172 70.36133 Q 22.675781 70.25391 21.601563 70.04883 Q 20.527344 69.84375 19.570313 69.55078 Q 18.613281 69.25781 18.027344 68.88672 Z" /></g></g></g>',
     'file-typescript': '<g stroke="none"><g transform="matrix(0.46511627906976744 0 0 0.46511627906976744 2 -14.046511627906975)"><g><path fill="currentColor" stroke="none" d="M 21.425781 45.9375 L 13.378907 45.9375 L 13.378907 70 L 8.730469 70 L 8.730469 45.9375 L 0.70312494 45.9375 L 0.70312494 41.992188 L 21.425781 41.992188 L 21.425781 45.9375 Z M 24.238283 68.88672 L 24.238283 64.10156 Q 24.882813 64.6875 25.771484 65.15625 Q 26.660158 65.625 27.65625 65.947266 Q 28.652344 66.26953 29.648438 66.44531 Q 30.644531 66.62109 31.484375 66.62109 Q 34.414063 66.62109 35.84961 65.64453 Q 37.285156 64.66797 37.285156 62.812496 Q 37.285156 61.816406 36.80664 61.083984 Q 36.328125 60.351566 35.46875 59.746094 Q 34.609375 59.140625 33.447266 58.58398 Q 32.285156 58.027348 30.957031 57.421875 Q 29.531252 56.660156 28.300781 55.878906 Q 27.070313 55.097656 26.16211 54.15039 Q 25.253906 53.203125 24.736328 52.01172 Q 24.21875 50.820313 24.21875 49.21875 Q 24.21875 47.246094 25.107422 45.791016 Q 25.996094 44.335938 27.451172 43.38867 Q 28.90625 42.441406 30.761717 41.98242 Q 32.617188 41.523438 34.55078 41.523438 Q 38.945313 41.523438 40.95703 42.51953 L 40.95703 47.109375 Q 38.57422 45.39062 34.82422 45.39062 Q 33.789063 45.39062 32.76367 45.585934 Q 31.738281 45.781246 30.927734 46.230465 Q 30.117188 46.679684 29.609375 47.382816 Q 29.101563 48.085938 29.101563 49.08203 Q 29.101563 50.01953 29.492188 50.703125 Q 29.882813 51.386723 30.634766 51.953125 Q 31.386719 52.51953 32.470703 53.05664 Q 33.554688 53.59375 34.98047 54.218754 Q 36.445313 54.98047 37.74414 55.820313 Q 39.04297 56.660156 40.029297 57.67578 Q 41.015625 58.691406 41.591797 59.931644 Q 42.16797 61.171875 42.16797 62.753906 Q 42.16797 64.88281 41.308594 66.34766 Q 40.44922 67.8125 38.99414 68.73047 Q 37.539063 69.64844 35.64453 70.05859 Q 33.75 70.46875 31.640625 70.46875 Q 30.9375 70.46875 29.91211 70.36133 Q 28.88672 70.25391 27.8125 70.04883 Q 26.738281 69.84375 25.78125 69.55078 Q 24.824217 69.25781 24.238283 68.88672 Z" /></g></g></g>',
     'file-cpp': '<g stroke="none"><g transform="matrix(0.5333333333333333 0 0 0.5333333333333333 1.8000000000000007 -17.866666666666667)"><g><path fill="currentColor" stroke="none" d="M 22.988281 68.828125 Q 19.824219 70.46875 15.1171875 70.46875 Q 9.0234375 70.46875 5.3515625 66.62109 Q 1.6796875 62.773438 1.6796875 56.523438 Q 1.6796875 49.804688 5.8105464 45.664063 Q 9.941406 41.523438 16.25 41.523438 Q 20.3125 41.523438 22.988281 42.67578 L 22.988281 47.285156 Q 20.15625 45.60547 16.738281 45.60547 Q 12.187499 45.60547 9.365234 48.515625 Q 6.5429688 51.42578 6.5429688 56.289066 Q 6.5429688 60.91797 9.1796875 63.66211 Q 11.816405 66.40625 16.113281 66.40625 Q 20.078125 66.40625 22.988281 64.53125 L 22.988281 68.828125 Z" /></g></g><path d="M16.3 10.2v4.2m-1.45-2.1h2.9M21.3 10.2v4.2m-1.45-2.1h2.9" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
@@ -188,7 +268,332 @@
   };
   const iconControl = (tag, name, label, className = '') => {
     const node = element(tag,undefined,'icon-control '+className); node.append(icon(name));
-    node.title = label; node.setAttribute('aria-label',label); return node;
+    node.dataset.tooltip = label; node.setAttribute('aria-label',label); return node;
+  };
+  const selectionElement = node => node.nodeType === 1 ? node : node.parentElement;
+  const sameRange = (a,b) => a.startContainer === b.startContainer && a.endContainer === b.endContainer
+    && a.startOffset === b.startOffset && a.endOffset === b.endOffset;
+  const annotationAnchor = (range,root,kind) => {
+    const prefix = document.createRange(); prefix.selectNodeContents(root);
+    prefix.setEnd(range.startContainer,range.startOffset);
+    return {kind,start:prefix.toString().length,text:range.toString()};
+  };
+  const restoreAnnotationRange = (root,anchor) => {
+    if (!root || typeof anchor?.text !== 'string' || !anchor.text || anchor.text.length > 100_000) return;
+    const text = root.textContent;
+    let start = anchor.start;
+    if (!Number.isSafeInteger(start) || start < 0 || !text.startsWith(anchor.text,start)) {
+      start = text.indexOf(anchor.text);
+      if (start < 0 || start !== text.lastIndexOf(anchor.text)) return;
+    }
+    const range = document.createRange(), end = start+anchor.text.length;
+    const nodes = document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+    let offset = 0, node, started = false;
+    while ((node = nodes.nextNode())) {
+      const next = offset+node.length;
+      if (!started && start < next) { range.setStart(node,start-offset); started = true; }
+      if (started && end <= next) { range.setEnd(node,end-offset); return range; }
+      offset = next;
+    }
+  };
+  const lineSpan = (first,last) => first === last ? String(first) : `${first}–${last}`;
+  const annotationPath = (directory,entry) => {
+    const path = directory.replace(/[\\/]$/u,'')+'/'+entry;
+    return isWindowsRoot(directory) ? path.replaceAll('/','\\') : path;
+  };
+  const annotationQuote = ({range,preview,selectedText,directory,tab}) => {
+    let quote, line, originalLine;
+    if (preview.matches('.code')) {
+      const selectedRows = [];
+      for (const source of preview.querySelectorAll('.line-text,.diff-text')) {
+        if (!range.intersectsNode(source)) continue;
+        const portion = range.cloneRange(); portion.selectNodeContents(source);
+        if (source.contains(range.startContainer)) portion.setStart(range.startContainer,range.startOffset);
+        if (source.contains(range.endContainer)) portion.setEnd(range.endContainer,range.endOffset);
+        selectedRows.push({row:source.parentElement,text:portion.toString()});
+      }
+      const rows = selectedRows.slice(selectedRows.findIndex(row => row.text),selectedRows.findLastIndex(row => row.text)+1);
+      quote = rows.map(row => row.text).join('\n');
+      const current = rows.map(({row}) => /^L(\d+)$/u.exec(row.id)?.[1]).filter(Boolean);
+      if (current.length) line = lineSpan(current[0],current.at(-1));
+      if (rows.some(({row}) => row.classList.contains('diff-deletion'))) {
+        const original = rows.map(({row}) => row.querySelector('.diff-number')?.textContent).filter(Boolean);
+        originalLine = lineSpan(original[0],original.at(-1));
+      }
+    } else {
+      const start = selectionElement(range.startContainer)?.closest('[data-source-start]');
+      const end = selectionElement(range.endContainer)?.closest('[data-source-end]');
+      if (!start || !end) return;
+      line = lineSpan(start.dataset.sourceStart,end.dataset.sourceEnd);
+      quote = selectedText;
+    }
+    if (!quote.trim() || !line && !originalLine) return;
+    return {path:annotationPath(directory,tab.path),line,originalLine,quote,
+      ...(originalLine && tab.original ? {originalPath:annotationPath(directory,tab.original)} : {})};
+  };
+  class WorkspaceAnnotations {
+    constructor(app) {
+      this.app = app;
+      this.draftAnnotations = [];
+      const button = this.button = iconControl('button','annotation','添加批注','workspace-annotation');
+      button.type = 'button'; button.hidden = true;
+      button.onpointerdown = event => event.preventDefault();
+      button.onclick = () => this.open();
+      const form = this.form = element('form',undefined,'workspace-annotation-editor');
+      form.hidden = true; form.setAttribute('aria-label','添加批注');
+      const input = this.input = element('textarea'); input.rows = 1; input.maxLength = 8000;
+      input.placeholder = '写批注…'; input.setAttribute('aria-label','批注内容');
+      const actions = this.actions = element('div',undefined,'workspace-annotation-actions');
+      const cancel = iconControl('button','close','取消批注'); cancel.type = 'button'; cancel.onclick = () => this.cancel();
+      const submit = this.submit = iconControl('button','check','添加到聊天'); submit.type = 'submit';
+      const status = this.status = element('small'); status.setAttribute('role','status');
+      const measure = this.measure = element('span',undefined,'workspace-annotation-measure'); measure.setAttribute('aria-hidden','true');
+      actions.append(cancel,submit); form.append(input,actions,status,measure);
+      input.oninput = () => { this.status.textContent = ''; this.grow(); };
+      input.onkeydown = event => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.cancel(); }
+        if (event.key !== 'Enter') return;
+        event.preventDefault(); event.stopPropagation();
+        if (event.shiftKey || event.ctrlKey || event.metaKey) {
+          if (input.value.length - (input.selectionEnd-input.selectionStart) < input.maxLength) {
+            input.setRangeText('\n',input.selectionStart,input.selectionEnd,'end'); this.grow();
+          }
+        } else this.commit();
+      };
+      form.onsubmit = event => { event.preventDefault(); this.commit(); };
+      form.addEventListener('focusout',event => {
+        if (!form.contains(event.relatedTarget)) this.saveOnBlur();
+      });
+      app.append(button,form);
+      this.listeners = new AbortController(); const {signal} = this.listeners;
+      document.addEventListener('selectionchange',this.selectionChanged,{signal});
+      document.addEventListener('pointerdown',this.beginSelection,{capture:true,signal});
+      window.addEventListener('pointerup',this.endSelection,{signal});
+      window.addEventListener('pointercancel',this.endSelection,{signal});
+      window.addEventListener('blur',this.endSelection,{signal});
+      document.addEventListener('keydown',this.extendSelection,{signal});
+      document.addEventListener('keyup',this.finishKeyboardSelection,{signal});
+      app.addEventListener('scroll',this.refresh,{capture:true,signal});
+      window.addEventListener('resize',this.refresh,{signal});
+      window.visualViewport?.addEventListener('resize',this.refresh,{signal});
+      window.visualViewport?.addEventListener('scroll',this.refresh,{signal});
+      if (embedded) window.addEventListener('message',this.result,{signal});
+      if (window.CSS?.highlights && typeof MutationObserver === 'function') {
+        this.observer = new MutationObserver(records => {
+          const preview = this.app.filesPanel?.content, chat = this.app.sessions?.body;
+          if (this.draftAnnotations.length && records.some(({target}) => preview?.contains(target) || chat?.contains(target))) this.paintDrafts();
+        });
+        this.observer.observe(app,{subtree:true,childList:true,characterData:true});
+      }
+    }
+    hideOffer() {
+      clearTimeout(this.offerTimer); this.offer = undefined; this.button.hidden = true;
+    }
+    beginSelection = event => {
+      if (event.button !== 0 || this.button.contains(event.target) || this.form.contains(event.target)) return;
+      clearTimeout(this.settleTimer); this.touchSettling = event.pointerType === 'touch';
+      this.pointer = event.pointerId; this.dismissedRange = undefined; this.hideOffer();
+    };
+    endSelection = event => {
+      if (event.type !== 'blur' && this.pointer !== event.pointerId) return;
+      this.pointer = undefined;
+      if (event.type === 'blur') {
+        clearTimeout(this.settleTimer); this.keyboard = this.touchSettling = false; this.hideOffer(); this.saveOnBlur();
+        return;
+      }
+      this.selectionChanged();
+    };
+    extendSelection = event => {
+      if (!event.shiftKey || !['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(event.key)
+        || event.target.closest?.('textarea,input,[contenteditable=true]')) return;
+      this.keyboard = true; this.dismissedRange = undefined; this.hideOffer();
+    };
+    finishKeyboardSelection = event => {
+      if (event.key !== 'Shift' || !this.keyboard) return;
+      this.keyboard = false; this.selectionChanged();
+    };
+    selectionChanged = () => {
+      if (this.entry || this.pointer !== undefined || this.keyboard) return;
+      if (!this.touchSettling && !window.matchMedia?.('(pointer:coarse)').matches) { this.offerSelection(); return; }
+      this.hideOffer(); clearTimeout(this.settleTimer);
+      this.settleTimer = setTimeout(() => { this.touchSettling = false; this.offerSelection(); },210);
+    };
+    offerSelection() {
+      if (this.entry) return;
+      const selected = this.selection();
+      if (selected && (this.offer && sameRange(selected.range,this.offer.range)
+        || this.dismissedRange && sameRange(selected.range,this.dismissedRange))) return;
+      this.hideOffer();
+      this.dismissedRange = undefined;
+      if (!selected) return;
+      this.offer = {...selected,range:selected.range.cloneRange(),selectedText:window.getSelection().toString()};
+      this.refresh();
+      this.offerTimer = setTimeout(() => { this.dismissedRange = this.offer?.range; this.hideOffer(); },3000);
+    }
+    selection() {
+      const sessions = this.app.sessions, task = embedded ? this.hostTask : sessions?.annotationTask(), selection = window.getSelection?.();
+      if (!selection?.rangeCount || selection.isCollapsed || !task) return;
+      const range = selection.getRangeAt(0);
+      const start = selectionElement(range.startContainer), end = selectionElement(range.endContainer);
+      const chat = sessions?.body;
+      if (chat?.contains(range.commonAncestorContainer) && start?.closest('.session-turn-content,.session-outbox') && end?.closest('.session-turn-content,.session-outbox')) {
+        const label = start.closest('.session-message')?.getAttribute('aria-label') || (start.closest('[data-tool]') ? '工具输出' : '对话记录');
+        const scope = selectionElement(range.commonAncestorContainer)?.closest('.session-turn-content,.session-outbox');
+        const turns = [...new Set([start,end].map(node => node.closest('[data-turn]')?.dataset.turn).filter(Boolean))];
+        return {range,content:chat,preview:scope || chat,anchorKind:scope?.classList.contains('session-turn-content') ? 'turn' : scope ? 'outbox' : 'chat',
+          task,label:'聊天 · '+label,turn:turns.join(' → ') || undefined};
+      }
+      const files = this.app.filesPanel, tab = files?.tabs.get(files.activeKey);
+      if (files?.dataset.view !== 'content' || files.renderedKey !== tab?.key || !['file','diff'].includes(tab?.kind)) return;
+      const content = files.content, directory = files.previewRoot(tab.source);
+      if (!directory || !content.contains(range.commonAncestorContainer)) return;
+      const preview = start?.closest('pre.code,.markdown-body');
+      if (!preview || end?.closest('pre.code,.markdown-body') !== preview) return;
+      return {range,content,preview,anchorKind:tab.kind,tab,directory,task};
+    }
+    open() {
+      const selected = this.offer;
+      if (!selected || this.entry || this.button.hidden) return;
+      const {label,turn,selectedText,task,content,range,tab,preview,anchorKind} = selected;
+      const annotation = label ? {label,turn,quote:selectedText} : annotationQuote(selected);
+      if (!annotation?.quote.trim()) return;
+      const anchor = annotationAnchor(range,preview,anchorKind);
+      this.entry = {annotation:{...annotation,anchor},task,content,range,tab};
+      this.highlight('workspace-annotation-selection',[range]);
+      this.hideOffer(); this.form.hidden = false;
+      this.grow(); this.input.focus({preventScroll:true});
+    }
+    grow() {
+      this.measure.textContent = this.input.value;
+      this.submit.disabled = !this.input.value.trim() || Boolean(this.pending);
+      this.refresh();
+    }
+    saveOnBlur() {
+      if (!this.entry || this.pending) return;
+      if (this.input.value.trim()) this.commit(); else this.cancel();
+    }
+    commit() {
+      const note = this.input.value.trim(), entry = this.entry;
+      if (!entry || !note || this.pending) return;
+      const annotation = {...entry.annotation,note};
+      if (annotation.quote.length > 100_000) { this.finish('选中的文字过长，请缩小选区后再添加批注。'); return; }
+      if (embedded) {
+        const request = this.pending = instanceId();
+        this.submit.disabled = true;
+        this.replyTimer = setTimeout(() => this.finish('未能添加批注，请重试。'),3000);
+        window.parent.postMessage({type:'agentbot-workspace-annotate',request,annotation,task:entry.task},window.location.origin);
+      } else {
+        const error = this.app.sessions.addAnnotation(annotation,entry.task);
+        this.finish(error);
+      }
+    }
+    result = event => {
+      if (event.source !== window.parent || event.origin !== window.location.origin) return;
+      if (event.data?.type === 'agentbot-workspace-annotation-result' && this.pending && event.data.request === this.pending) this.finish(event.data.error);
+      if (event.data?.type === 'agentbot-workspace-annotation-drafts') {
+        this.hostTask = event.data.task;
+        this.draftAnnotations = event.data.annotations;
+        this.paintDrafts();
+      }
+    };
+    finish(error) {
+      clearTimeout(this.replyTimer); this.pending = undefined;
+      if (!error) {
+        const selection = window.getSelection();
+        if (selection?.rangeCount && this.entry && sameRange(selection.getRangeAt(0),this.entry.range)) selection.removeAllRanges();
+        this.cancel(); return;
+      }
+      this.status.textContent = error; this.grow();
+    }
+    cancel() {
+      if (this.entry) this.dismissedRange = this.entry.range;
+      clearTimeout(this.replyTimer); this.pending = this.entry = undefined;
+      this.form.hidden = true; this.input.value = this.status.textContent = '';
+      this.hideOffer(); this.highlight('workspace-annotation-selection',[]);
+    }
+    highlight(name,ranges) {
+      if (!window.CSS?.highlights || typeof Highlight !== 'function') return;
+      if (ranges.length) CSS.highlights.set(name,new Highlight(...ranges)); else CSS.highlights.delete(name);
+    }
+    updateDrafts(task,attachments) {
+      this.draftTask = task;
+      this.draftAnnotations = attachments.flatMap(({annotation}) => annotation?.anchor ? [annotation] : []);
+      this.paintDrafts();
+      for (const tab of this.app.filesPanel?.tabs.values() || []) this.syncFrame(tab);
+    }
+    syncFrame(tab) {
+      if (tab.kind !== 'directory' || !tab.frameReady) return;
+      const annotations = this.draftAnnotations.filter(item => item.path).map(({path,anchor}) => ({path,anchor}));
+      tab.frame.contentWindow?.postMessage({type:'agentbot-workspace-annotation-drafts',task:this.draftTask,
+        annotations},window.location.origin);
+    }
+    paintDrafts() {
+      if (!window.CSS?.highlights) return;
+      const files = this.app.filesPanel, tab = files?.tabs.get(files.activeKey), sessions = this.app.sessions;
+      const directory = files?.renderedKey === tab?.key && ['file','diff'].includes(tab?.kind) && files.previewRoot(tab.source);
+      const file = directory && annotationPath(directory,tab.path);
+      const ranges = [];
+      for (const {path,turn,anchor} of this.draftAnnotations) {
+        let root;
+        if (path) {
+          if (file !== path || tab.kind !== anchor.kind) continue;
+          root = files.content.querySelector('pre.code,.markdown-body');
+        } else if (anchor.kind === 'turn') root = sessions?.turnNodes.get(turn)?.content;
+        else root = anchor.kind === 'outbox' ? sessions?.outbox : sessions?.body;
+        const range = restoreAnnotationRange(root,anchor);
+        if (range) ranges.push(range);
+      }
+      this.highlight('workspace-annotation-draft',ranges);
+    }
+    hasDraft() {
+      if (this.entry) return true;
+      for (const tab of this.app.filesPanel?.tabs.values() || []) {
+        if (tab.kind === 'directory' && tab.frame?.contentDocument?.querySelector('.workspace-annotation-editor:not([hidden])')) return true;
+      }
+      return false;
+    }
+    refresh = () => {
+      const entry = this.entry;
+      if (entry) {
+        this.form.hidden = !entry.content.isConnected || !entry.content.clientHeight
+          || Boolean(entry.tab && this.app.filesPanel.tabs.get(this.app.filesPanel.activeKey) !== entry.tab);
+        if (!this.form.hidden) this.position(this.form,entry,true);
+      } else if (this.offer) this.position(this.button,this.offer,false);
+    };
+    position(node,{content,range},editing) {
+      const bounds = content.getBoundingClientRect(), rect = range.getBoundingClientRect();
+      if (!editing && (!rect.width || !rect.height || rect.bottom <= bounds.top || rect.top >= bounds.bottom
+        || rect.right <= bounds.left || rect.left >= bounds.right)) { node.hidden = true; return; }
+      const viewport = window.visualViewport, gap = 5;
+      const leftEdge = viewport?.offsetLeft || 0, topEdge = viewport?.offsetTop || 0;
+      const rightEdge = leftEdge+(viewport?.width || document.documentElement.clientWidth);
+      const bottomEdge = topEdge+(viewport?.height || document.documentElement.clientHeight);
+      node.hidden = false;
+      const minLeft = Math.max(bounds.left,leftEdge), maxRight = Math.min(bounds.right,rightEdge);
+      const minTop = Math.max(bounds.top,topEdge), maxBottom = Math.min(bounds.bottom,bottomEdge);
+      if (editing) {
+        const width = Math.min(maxRight-minLeft,Math.max(220,this.measure.scrollWidth+this.actions.offsetWidth+22));
+        node.style.width = `${width}px`;
+        this.input.style.height = '0px'; this.input.style.height = `${this.input.scrollHeight}px`;
+      }
+      const {width,height} = node.getBoundingClientRect();
+      const left = Math.max(minLeft,Math.min(editing ? rect.left : rect.right-width,maxRight-width));
+      const after = rect.bottom+gap, before = rect.top-height-gap;
+      const top = after+height <= maxBottom || before < minTop ? after : before;
+      node.style.left = `${left}px`;
+      node.style.top = `${Math.max(minTop,Math.min(top,maxBottom-height))}px`;
+    }
+    disconnect() {
+      this.listeners.abort(); this.observer?.disconnect(); clearTimeout(this.settleTimer); this.cancel();
+      this.highlight('workspace-annotation-draft',[]);
+      this.button.remove(); this.form.remove();
+    }
+  }
+  const toolIcons = {
+    command:'terminal',execute:'terminal',repl:'terminal',read:'file',edit:'pencil',write:'pencil',file_change:'diff',
+    delete:'trash',move:'forward',search:'search',web_search:'search',fetch:'web',mcp:'plug',
+    image_view:'file-image',image_generation:'file-image',think:'chat',switch_mode:'branch',
   };
   const fileIcon = path => {
     const name = path.replaceAll('\\','/').split('/').pop().toLowerCase(), extension = name.split('.').pop();
@@ -204,22 +609,23 @@
     const names = {M:'修改',A:'新增',D:'删除',R:'重命名',C:'复制',T:'类型变化'};
     const labels = item.conflict ? ['冲突'] : item.untracked ? ['未跟踪'] : [index !== ' ' ? '已暂存 · '+(names[index] || index) : '',worktree !== ' ' ? '未暂存 · '+(names[worktree] || worktree) : ''].filter(Boolean);
     const status = element('span',item.conflict?'!':item.untracked?'U':index === 'D' || worktree === 'D'?'D':index !== ' '?index:worktree,'change-status');
-    status.title = labels.join(' / '); status.setAttribute('aria-hidden','true'); status.dataset.kind = item.conflict?'conflict':item.untracked?'untracked':index === 'D' || worktree === 'D'?'deleted':'changed'; return status;
+    status.dataset.tooltip = labels.join(' / '); status.setAttribute('aria-hidden','true'); status.dataset.kind = item.conflict?'conflict':item.untracked?'untracked':index === 'D' || worktree === 'D'?'deleted':'changed'; return status;
   };
   const lineStats = item => {
     const stats = element('span',undefined,'tree-line-stats');
     if (Number.isSafeInteger(item.additions) && Number.isSafeInteger(item.deletions)) {
       stats.append(element('span','+'+item.additions,'line-additions'),element('span','−'+item.deletions,'line-deletions'));
-      stats.title = (item.directory?'目录累计':'')+'增加 '+item.additions+' 行，删除 '+item.deletions+' 行'+(item.lineStatsIncomplete?'（部分文件无可用行数，仅累计已统计文本文件）':'');
-    } else { stats.textContent = '—'; stats.title = '无可用文本行数统计（二进制、超过 2 MiB、读取超时或失败）。'; }
+      stats.dataset.tooltip = (item.directory?'目录累计':'')+'增加 '+item.additions+' 行，删除 '+item.deletions+' 行'+(item.lineStatsIncomplete?'（部分文件无可用行数，仅累计已统计文本文件）':'');
+    } else { stats.textContent = '—'; stats.dataset.tooltip = '无可用文本行数统计（二进制、超过 2 MiB、读取超时或失败）。'; }
     stats.setAttribute('aria-hidden','true'); return stats;
   };
   const directoryGitStatus = (summary,item) => {
     if (item.ignored) { summary.classList.add('is-git-ignored'); summary.setAttribute('aria-label',item.name+'，Git 已忽略'); }
     if (!item.changes) return;
     const count = element('span',String(item.changes),'directory-git-status count-badge'), label = '目录内 '+item.changes+' 个文件有 Git 变更', stats = lineStats(item), metadata = element('span',undefined,'tree-git-meta');
-    count.title = label; count.setAttribute('aria-hidden','true'); metadata.append(stats,count); summary.append(metadata); summary.setAttribute('aria-label',item.name+(item.ignored?'，Git 已忽略':'')+'，'+label+'，'+stats.title);
+    count.dataset.tooltip = label; count.setAttribute('aria-hidden','true'); metadata.append(stats,count); summary.append(metadata); summary.setAttribute('aria-label',item.name+(item.ignored?'，Git 已忽略':'')+'，'+label+'，'+stats.dataset.tooltip);
   };
+  const tabStripSelector = '.file-tabs,.explorer-directory-tabs';
   class WorkspaceScrollbars {
     constructor(host) {
       this.host = host; this.hovered = new Set(); this.recent = new Map(); this.entries = new Map(); this.targets = new WeakMap();
@@ -276,7 +682,7 @@
     wheel = event => {
       const target = this.targets.get(event.target.closest('.scrollbar-track')); if (!target || event.ctrlKey) return;
       let x = event.deltaX, y = event.deltaY;
-      if (target.node.classList.contains('file-tabs') && Math.abs(y) > Math.abs(x) || event.shiftKey && x === 0) { x = y; y = 0; }
+      if (target.node.matches(tabStripSelector) && Math.abs(y) > Math.abs(x) || event.shiftKey && x === 0) { x = y; y = 0; }
       let moved = false;
       for (const [axis,delta] of [['x',x],['y',y]]) {
         if (!delta) continue;
@@ -330,7 +736,7 @@
         if (!entry) {
           const box = element('div',undefined,'workspace-scrollbar'), x = element('span',undefined,'scrollbar-x'), y = element('span',undefined,'scrollbar-y');
           const trackX = element('div',undefined,'scrollbar-track scrollbar-track-x'), trackY = element('div',undefined,'scrollbar-track scrollbar-track-y');
-          box.dataset.region = node.classList.contains('file-tabs') ? 'tabs' : node.classList.contains('content-body') ? 'content' : node.classList.contains('file-navigation') ? 'tree' : 'other';
+          box.dataset.region = node.matches(tabStripSelector) ? 'tabs' : node.classList.contains('content-body') ? 'content' : node.classList.contains('file-navigation') ? 'tree' : 'other';
           box.append(trackX,trackY,x,y); this.layer.append(box); entry = {box,x,y,trackX,trackY}; this.entries.set(node,entry);
           this.targets.set(trackX,{node,axis:'x'}); this.targets.set(trackY,{node,axis:'y'});
         }
@@ -362,6 +768,134 @@
       this.hovered.clear(); this.recent.clear(); this.entries.clear();
     }
   }
+  const tooltipControls = '[data-tooltip], [data-tooltip-shortcut], [data-tooltip-overflow]';
+  function tooltipShortcut(node) {
+    if (node.dataset.tooltipShortcut) return node.dataset.tooltipShortcut;
+    const shortcuts = (node.getAttribute('aria-keyshortcuts') || '').split(/\s+/u).filter(Boolean);
+    const preferred = applePlatform ? 'Meta' : 'Control', alternate = applePlatform ? 'Control' : 'Meta';
+    const keys = {Escape:'Esc',ArrowLeft:'←',ArrowRight:'→',ArrowUp:'↑',ArrowDown:'↓',
+      ...(applePlatform ? {Control:'⌃',Meta:'⌘',Alt:'⌥',Shift:'⇧'} : {Control:'Ctrl'})};
+    return shortcuts.map(shortcut => shortcut.split('+')).filter(parts => !parts.includes(alternate)
+      || !shortcuts.includes(parts.map(key => key === alternate ? preferred : key).join('+')))
+      .map(parts => parts.map(key => keys[key] || key).join(applePlatform ? '' : '+')).join(' / ');
+  }
+  class WorkspaceTooltips {
+    constructor(host) {
+      this.host = host;
+      const tip = this.tip = element('div',undefined,'workspace-tooltip');
+      tip.id = 'workspace-tooltip-'+instanceId(); tip.setAttribute('role','tooltip'); tip.hidden = true;
+      this.topLayer = typeof tip.showPopover === 'function';
+      if (this.topLayer) tip.setAttribute('popover','manual');
+      this.label = element('span'); this.detail = element('small',undefined,'workspace-tooltip-detail');
+      this.shortcut = element('kbd'); tip.append(this.label,this.shortcut,this.detail); host.append(tip);
+      this.events = new AbortController();
+      const {signal} = this.events;
+      for (const type of ['pointerover','pointerout']) host.addEventListener(type,this.pointer,{capture:true,signal});
+      host.addEventListener('focusin',this.focus,{signal}); host.addEventListener('focusout',this.blur,{signal});
+      host.addEventListener('pointerdown',this.dismiss,{capture:true,signal});
+      host.addEventListener('scroll',this.scroll,{capture:true,signal});
+      host.addEventListener('click',this.dismiss,{signal});
+      window.addEventListener('resize',this.dismiss,{signal}); window.addEventListener('blur',this.dismiss,{signal});
+      window.addEventListener('keydown',this.key,{signal});
+      this.size = new ResizeObserver(this.render);
+      this.changes = new window.MutationObserver(records => {
+        if (this.visible && records.some(record => !tip.contains(record.target))) this.render();
+      });
+      this.changes.observe(host,{subtree:true,childList:true,attributes:true,attributeFilter:['aria-label','aria-keyshortcuts','data-tooltip','data-tooltip-shortcut','data-tooltip-overflow','hidden']});
+    }
+    control(node) {
+      if (!node) return;
+      if (this.tip.contains(node)) return this.tip;
+      const control = node.closest?.(tooltipControls), nativeTitle = node.closest?.('[title]');
+      if (control && this.host.contains(control) && !(nativeTitle && control.contains(nativeTitle))) return control;
+    }
+    pointer = event => {
+      if (event.pointerType === 'touch') return;
+      const node = this.control(event.type === 'pointerout' ? event.relatedTarget : event.target);
+      if (node === this.pointed) return;
+      this.pointed = node;
+      if (node === this.tip || node && node === this.visible) { clearTimeout(this.timer); return; }
+      const target = node || this.focused;
+      if (target) this.schedule(target,node ? 400 : 0);
+      else { clearTimeout(this.timer); this.timer = setTimeout(this.dismiss,140); }
+    };
+    focus = event => {
+      const node = this.control(event.target);
+      if (node && node !== this.tip && node.matches(':focus-visible')) {
+        this.focused = node; this.schedule(node,0);
+      }
+    };
+    blur = event => {
+      if (this.focused !== event.target) return;
+      this.focused = undefined;
+      if (this.pointed && this.pointed !== this.tip) this.schedule(this.pointed,400);
+      else if (this.pointed !== this.tip) this.dismiss();
+    };
+    key = event => { if (event.key === 'Escape') this.dismiss(); };
+    scroll = event => {
+      const target = this.visible || this.focused;
+      if (target && event.target.contains(target)) this.dismiss();
+    };
+    schedule(node,delay) {
+      this.hide(); this.timer = setTimeout(() => {
+        this.visible = node; this.render();
+        if (this.visible) {
+          this.size.observe(node);
+          this.autoHide = setTimeout(this.dismiss,2500);
+        }
+      },delay);
+    }
+    render = () => {
+      const node = this.visible;
+      if (!node) return;
+      if (!this.host.contains(node) || !node.matches(tooltipControls) || !node.getClientRects().length) { this.dismiss(); return; }
+      const label = (node.dataset.tooltip || node.getAttribute('aria-label') || node.textContent).trim();
+      if (!label) { this.dismiss(); return; }
+      const shortcut = tooltipShortcut(node), detail = node.tooltipDetail?.() || '';
+      const overflow = node.dataset.tooltipOverflow;
+      if (!shortcut && !detail && overflow !== undefined) {
+        const targets = overflow ? [...node.querySelectorAll(overflow)] : [node];
+        if (!targets.some(target => target.scrollWidth > target.clientWidth || target.scrollHeight > target.clientHeight)) {
+          this.dismiss(); return;
+        }
+      }
+      if (this.label.textContent !== label) this.label.textContent = label;
+      if (this.detail.textContent !== detail) this.detail.textContent = detail;
+      this.tip.toggleAttribute('data-annotation',node.hasAttribute('data-annotation-tooltip'));
+      this.detail.toggleAttribute('hidden',!detail);
+      if (this.shortcut.textContent !== shortcut) this.shortcut.textContent = shortcut;
+      this.shortcut.toggleAttribute('hidden',!shortcut);
+      if (this.tip.hidden) {
+        const dialog = this.topLayer && node.closest('dialog[open]');
+        if (dialog) dialog.append(this.tip);
+        this.tip.hidden = false;
+        if (this.topLayer) this.tip.showPopover();
+      }
+      if (shortcut || detail || node.dataset.tooltip && label !== node.getAttribute('aria-label') && label !== node.textContent.trim()) {
+        const ids = (node.getAttribute('aria-describedby') || '').split(/\s+/u).filter(Boolean);
+        if (!ids.includes(this.tip.id)) node.setAttribute('aria-describedby',[...ids,this.tip.id].join(' '));
+      }
+      const anchor = node.getBoundingClientRect(), bubble = this.tip.getBoundingClientRect();
+      const left = Math.max(8,Math.min(window.innerWidth-bubble.width-8,anchor.left+(anchor.width-bubble.width)/2));
+      const above = anchor.top-bubble.height-7;
+      const top = Math.max(8,Math.min(window.innerHeight-bubble.height-8,above >= 8 ? above : anchor.bottom+7));
+      if (this.tip.style.left !== left+'px') this.tip.style.left = left+'px';
+      if (this.tip.style.top !== top+'px') this.tip.style.top = top+'px';
+    };
+    dismiss = () => { this.focused = undefined; this.hide(); };
+    hide() {
+      clearTimeout(this.timer); clearTimeout(this.autoHide);
+      const node = this.visible;
+      if (!node) return;
+      if (this.topLayer && this.tip.matches(':popover-open')) this.tip.hidePopover();
+      this.visible = undefined; this.size.disconnect(); this.tip.hidden = true;
+      if (this.tip.parentElement !== this.host) this.host.append(this.tip);
+      const ids = (node.getAttribute('aria-describedby') || '').split(/\s+/u).filter(id => id && id !== this.tip.id);
+      if (ids.length) node.setAttribute('aria-describedby',ids.join(' '));
+      else node.removeAttribute('aria-describedby');
+    }
+    disconnect() { this.dismiss(); this.changes.disconnect(); this.events.abort(); this.tip.remove(); }
+  }
   class WorkspaceTaskList extends HTMLElement {
     connectedCallback() {
       this.replaceChildren(element('h2','项目任务','pane-heading'),element('div',project,'workspace-project'),element('div','任务列表将在后续接入。当前页面只浏览这个项目，不创建或切换任务。','workspace-placeholder'));
@@ -378,14 +912,297 @@
       this.replaceChildren(element('h2','聊天','pane-heading'),body,composer);
     }
   }
+  const commandPaletteFileLimit = 40;
+  const recentCommandLimit = 5, recentCommandKey = 'agentbot-workspace-recent-commands';
+  const commandPrefix = /^[>＞]/u;
+  const paletteShortcuts = {files:'P',commands:'Shift+P'};
+  const normalizeCommandText = text => text.normalize('NFKC').trim().toLowerCase();
+  class WorkspaceCommandPalette {
+    constructor(app) {
+      this.app = app;
+      this.chinese = /^zh(?:[-_]|$)/iu.test(navigator.language || document.documentElement.lang);
+      this.applePlatform = applePlatform;
+      this.recentCommandIds = [];
+      const dialog = this.dialog = element('dialog',undefined,'workspace-command-palette');
+      const close = this.closeButton = iconControl('button','close','关闭命令面板','command-palette-close');
+      close.setAttribute('aria-keyshortcuts','Escape'); close.onclick = () => this.close();
+      const search = element('div',undefined,'command-palette-search');
+      const input = this.input = element('input');
+      input.placeholder = '搜索文件名或路径'; input.maxLength = 160; input.autocomplete = 'off'; input.spellcheck = false;
+      input.setAttribute('autofocus','');
+      input.setAttribute('role','combobox'); input.setAttribute('aria-label','搜索文件'); input.setAttribute('aria-autocomplete','list');
+      const body = this.body = element('div',undefined,'command-palette-body');
+      const results = this.results = element('div',undefined,'command-palette-results'); results.setAttribute('role','listbox');
+      const notice = this.notice = element('div',undefined,'command-palette-notice'); notice.setAttribute('role','status');
+      dialog.id = 'command-palette-'+instanceId(); results.id = dialog.id+'-results';
+      const shortcuts = Object.values(paletteShortcuts).flatMap(keys => ['Control+'+keys,'Meta+'+keys]);
+      dialog.setAttribute('aria-keyshortcuts',shortcuts.join(' ')); input.setAttribute('aria-controls',results.id);
+      search.append(input,close);
+      body.append(results,notice); dialog.append(search,body);
+      dialog.addEventListener('cancel',event => { event.preventDefault(); this.close(); });
+      dialog.onpointerdown = event => { this.onBackdrop = event.target === dialog; };
+      dialog.onclick = event => { if (this.onBackdrop && event.target === dialog) this.close(); };
+      window.visualViewport?.addEventListener('resize',this.updateViewport);
+      input.oninput = event => { if (!event.isComposing) this.updateQuery(); };
+      input.oncompositionend = () => this.updateQuery();
+      input.onkeydown = this.onInputKey;
+      app.append(dialog);
+      window.addEventListener('keydown',this.onShortcut,true);
+    }
+    onShortcut = event => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.isComposing || event.key?.toLowerCase() !== 'p') return;
+      event.preventDefault(); event.stopPropagation();
+      if (!event.repeat) this.open(event.shiftKey ? 'commands' : 'files');
+    };
+    open(mode = 'files') {
+      const opening = !this.dialog.open, commands = commandPrefix.test(this.input.value.trimStart());
+      const reset = opening || (mode === 'commands' ? !commands : commands || this.mode !== mode);
+      if (reset) {
+        this.mode = mode === 'overview' ? 'overview' : 'files';
+        this.input.value = mode === 'commands' ? '>' : ''; this.onBackdrop = false;
+      }
+      if (opening) {
+        this.dialog.showModal();
+        this.updateViewport();
+      }
+      if (reset) this.updateQuery();
+      this.input.focus({preventScroll:true});
+      if (reset && mode === 'commands') this.input.setSelectionRange?.(1,1);
+    }
+    close() {
+      clearTimeout(this.timer); this.search?.abort(); this.search = undefined;
+      if (this.dialog.open) this.dialog.close();
+    }
+    disconnect() {
+      window.removeEventListener('keydown',this.onShortcut,true);
+      window.visualViewport?.removeEventListener('resize',this.updateViewport);
+      this.close();
+    }
+    updateViewport = () => {
+      if (this.dialog.open && window.visualViewport) this.dialog.style.setProperty('--palette-viewport',`${window.visualViewport.height}px`);
+    };
+    commands() {
+      const {filesPanel:files,sessions,themeToggle} = this.app;
+      const commands = [{id:'find-file',zh:'查找文件',en:'Go to File',common:true,shortcut:paletteShortcuts.files,run:() => this.open()}];
+      const add = (id,zh,en,action,common = false) => commands.push({id,zh,en,run:() => { this.close(); action(); },common});
+      if (!embedded) add('new-tab','新建标签','New Tab',() => this.showFiles(panel => panel.openNew()),true);
+      if (files.directoryPanel && !files.directoryPending) add('open-folder','打开目录','Open Folder',() => this.showFiles(panel => {
+        panel.showList(); panel.showDirectoryChooser(true,true);
+      },true),true);
+      if (files.treeApi && !files.choosingDirectory) {
+        const showList = mode => this.showFiles(panel => { panel.selectList(mode); panel.showList(); },true);
+        add('files','查看项目文件','Show File Explorer',() => showList('files'));
+        add('git-changes','查看未提交改动','View Git Changes',() => showList('changes'),true);
+        add('refresh-files','刷新文件','Refresh Files',() => files.querySelector('.refresh').click());
+      }
+      if (!files.locateButton.disabled) add('reveal-file','定位当前文件','Reveal Active File in Explorer',
+        () => this.showFiles(panel => { void panel.revealCurrentFile(); },true));
+      if (!embedded && sessions?.csrf) add('new-task','新建任务','New Task',() => sessions.openNewTask(),true);
+      if (!embedded && sessions) {
+        add('tasks','打开任务列表','Show Tasks',() => this.app.navigate(() => {
+          this.app.selectPane('tasks');
+          if (this.app.layout.sidebarCollapsed) { this.app.layout.sidebarCollapsed = false; this.app.applyLayout(); }
+        }));
+        add('chat','打开聊天','Show Chat',() => this.app.navigate(() => this.app.selectPane('chat')));
+      }
+      const dark = document.documentElement.dataset.workspaceTheme === 'dark';
+      add('color-theme',themeToggle.getAttribute('aria-label'),dark ? 'Switch to Light Theme' : 'Switch to Dark Theme',() => themeToggle.click(),true);
+      return commands;
+    }
+    readRecentCommands() {
+      const saved = stored(recentCommandKey);
+      return Array.isArray(saved) ? saved.filter(id => typeof id === 'string').slice(0,recentCommandLimit) : this.recentCommandIds;
+    }
+    searchCommands(query) {
+      const commands = this.commands(), byId = new Map(commands.map(command => [command.id,command]));
+      const recent = [...new Set(this.readRecentCommands())].map(id => byId.get(id)).filter(Boolean);
+      const words = normalizeCommandText(query).split(/\s+/u);
+      const matches = command => {
+        const text = normalizeCommandText(command.en+' '+(this.chinese ? command.zh : ''));
+        return words.every(word => text.includes(word));
+      };
+      const all = commands.filter(matches);
+      const primary = query ? [...new Set([...recent,...commands.filter(command => command.common)])].filter(matches) : recent;
+      const primaryLabel = query ? (this.chinese ? '常用命令' : 'Common Commands') : (this.chinese ? '最近使用' : 'Recently Used');
+      const allLabel = query ? (this.chinese ? '全局命令' : 'Global Commands') : (this.chinese ? '所有命令' : 'All Commands');
+      this.render([
+        {items:primary,label:primaryLabel,className:'command-palette-primary'},
+        {items:all,label:allLabel,className:'command-palette-all'},
+      ],all.length ? '' : (this.chinese ? '没有匹配的命令' : 'No matching commands'),true);
+    }
+    describeMode(commands) {
+      const overview = this.mode === 'overview';
+      const dialogLabel = overview ? '命令面板' : '打开文件';
+      this.dialog.setAttribute('aria-label',commands ? (this.chinese ? '搜索命令' : 'Search Commands') : dialogLabel);
+      this.results.setAttribute('aria-label',commands ? (this.chinese ? '命令列表' : 'Commands') : (overview ? '常用命令与文件' : '匹配文件'));
+      const searchLabel = commands ? (this.chinese ? '搜索命令' : 'Search commands') : '搜索文件';
+      this.input.setAttribute('aria-label',searchLabel);
+      this.input.placeholder = commands ? searchLabel : '搜索文件名或路径';
+      const closeLabel = commands && !this.chinese ? 'Close command palette' : '关闭命令面板';
+      this.closeButton.dataset.tooltip = closeLabel; this.closeButton.setAttribute('aria-label',closeLabel);
+      this.dialog.lang = commands && !this.chinese ? 'en' : document.documentElement.lang;
+    }
+    updateQuery() {
+      clearTimeout(this.timer); this.search?.abort();
+      const input = this.input.value.trim(), commands = commandPrefix.test(input);
+      this.describeMode(commands);
+      if (commands) { this.searchCommands(input.slice(1).trim()); return; }
+      const files = this.app.filesPanel, query = input.replaceAll('\\','/');
+      if (!query) {
+        const recent = files.readRecentFiles();
+        if (this.mode === 'overview') {
+          const common = this.commands().filter(command => command.common);
+          common.splice(1,0,{zh:'显示并运行命令',shortcut:paletteShortcuts.commands,run:() => this.open('commands')});
+          this.render([{items:common,label:'常用命令',className:'command-palette-commands'},
+            {items:recent,label:'最近打开的文件',className:'command-palette-recent'}],recent.length ? '' : '没有最近打开的文件');
+        } else this.renderFiles(recent,recent.length ? '' : '没有最近打开的文件');
+        return;
+      }
+      const sources = [...new Set([files.explorerDirectory || undefined,undefined,...(files.directoryPanel?.tabs || []).map(tab => tab.id)])]
+        .filter(source => files.previewApi(source));
+      if (!sources.length) { this.renderFiles([],'请先打开一个项目或目录。'); return; }
+      this.renderFiles([],'正在搜索…');
+      const search = this.search = new AbortController();
+      this.timer = setTimeout(() => this.searchFiles(files,sources,query,search),160);
+    }
+    async searchFiles(files,sources,query,search) {
+      const items = [];
+      let failed = 0, truncated = false;
+      for (let start = 0; start < sources.length && !search.signal.aborted; start += 3) {
+        const batch = sources.slice(start,start+3);
+        const responses = await Promise.allSettled(batch.map(source => files.request(
+          'address',{query},undefined,undefined,undefined,files.previewApi(source),search.signal)));
+        if (search.signal.aborted || this.app.filesPanel !== files) return;
+        for (const [index,result] of responses.entries()) {
+          if (result.status === 'rejected' || !Array.isArray(result.value.entries)) { failed++; continue; }
+          truncated ||= result.value.truncated;
+          for (const entry of result.value.entries) items.push({path:entry.path,source:batch[index],kind:'file'});
+        }
+      }
+      const normalized = query.toLowerCase();
+      const rank = item => {
+        const path = item.path.toLowerCase(), name = path.split('/').at(-1);
+        return name === normalized || path === normalized ? 0 : name.startsWith(normalized) ? 1 : name.includes(normalized) ? 2 : 3;
+      };
+      items.sort((a,b) => rank(a)-rank(b));
+      const incomplete = truncated || failed || items.length > commandPaletteFileLimit;
+      if (failed === sources.length) this.renderFiles([],'暂时无法搜索文件，请修改查询后重试。');
+      else if (!items.length) this.renderFiles([],incomplete ? '没有匹配的文件，请输入更具体的路径。' : '没有匹配的文件');
+      else this.renderFiles(items.slice(0,commandPaletteFileLimit),incomplete ? '结果可能不完整，请输入更具体的文件名或路径。' : '');
+    }
+    renderFiles(items,status) { this.render([{items}],status); }
+    render(sections,status,localizeCommands = false) {
+      this.items = sections.flatMap(section => section.items);
+      this.options = []; this.results.replaceChildren(); this.body.scrollTop = 0;
+      const hasItems = this.items.length > 0;
+      this.results.hidden = !hasItems;
+      this.notice.hidden = !status;
+      this.notice.textContent = status;
+      this.input.setAttribute('aria-expanded',String(hasItems));
+      for (const {items,label,className} of sections) {
+        if (!items.length) continue;
+        let group = this.results;
+        if (label) {
+          group = element('div',undefined,className); this.results.append(group);
+          group.setAttribute('role','group'); group.setAttribute('aria-label',label);
+        }
+        for (const item of items) {
+          const option = this.renderOption(item,this.options.length,localizeCommands);
+          this.options.push(option); group.append(option);
+        }
+      }
+      this.select(hasItems ? 0 : -1);
+    }
+    renderOption(item,index,localized) {
+      const option = element('button',undefined,'command-palette-option');
+      option.type = 'button'; option.tabIndex = -1; option.setAttribute('role','option'); option.id = this.results.id+'-'+index;
+      if (item.run) {
+        const label = element('span',undefined,'command-palette-command-label');
+        const name = localized && !this.chinese ? item.en : item.zh;
+        label.append(element('span',name,'command-palette-command-name'));
+        if (localized && this.chinese) {
+          const translation = element('span',item.en,'command-palette-translation'); translation.lang = 'en';
+          label.append(translation);
+        }
+        option.append(label);
+        if (item.shortcut) {
+          const keys = this.applePlatform ? ('⌘'+item.shortcut).replace('⌘Shift+','⇧⌘') : 'Ctrl+'+item.shortcut;
+          const badge = element('kbd',keys,'command-palette-shortcut'); badge.setAttribute('aria-hidden','true');
+          option.setAttribute('aria-keyshortcuts',(this.applePlatform ? 'Meta+' : 'Control+')+item.shortcut);
+          option.append(badge);
+        }
+      } else {
+        const files = this.app.filesPanel;
+        const parts = item.path.split('/'), name = parts.pop();
+        const root = files.previewRoot(item.source), scope = files.directoryPanel?.tabs.length || item.source
+          ? root?.split(/[\\/]/u).filter(Boolean).at(-1) : undefined;
+        const path = [scope,...parts].filter(Boolean).join('/');
+        option.dataset.tooltip = root ? root+' · '+item.path : item.path;
+        const label = element('span',undefined,'command-palette-label');
+        label.append(element('span',name,'command-palette-name'));
+        if (path) label.append(element('span',path,'command-palette-path'));
+        option.append(fileIcon(item.path),label);
+        if (item.kind === 'diff') option.append(element('span','改动','command-palette-kind'));
+      }
+      option.onpointerdown = event => { if (event.button === 0 && event.pointerType !== 'touch') event.preventDefault(); };
+      option.onpointerenter = event => { if (event.pointerType !== 'touch') this.select(index); };
+      option.onclick = () => this.accept(index);
+      return option;
+    }
+    select(index,scroll = false) {
+      this.index = index;
+      for (const [position,option] of this.options.entries()) option.setAttribute('aria-selected',String(position === index));
+      const option = this.options[index];
+      if (option) {
+        this.input.setAttribute('aria-activedescendant',option.id);
+        if (scroll) option.scrollIntoView({block:'nearest'});
+      } else this.input.removeAttribute('aria-activedescendant');
+    }
+    onInputKey = event => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter') { event.preventDefault(); this.accept(this.index); }
+      else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && this.items.length) {
+        event.preventDefault();
+        const direction = event.key === 'ArrowDown' ? 1 : -1;
+        this.select((this.index+direction+this.items.length)%this.items.length,true);
+      }
+    };
+    accept(index) {
+      const item = this.items[index];
+      if (!item) return;
+      if (item.run) {
+        if (item.id) {
+          this.recentCommandIds = [...new Set([item.id,...this.readRecentCommands()])].slice(0,recentCommandLimit);
+          put(recentCommandKey,this.recentCommandIds);
+        }
+        item.run(); return;
+      }
+      this.close();
+      this.showFiles(files => files.openFile(item.path,item.kind,item.original,undefined,undefined,item.source));
+      this.app.filesPanel.content.focus({preventScroll:true});
+    }
+    showFiles(action, showExplorer = false) {
+      this.app.navigate(() => {
+        this.app.selectPane('files');
+        const layout = this.app.layout;
+        if (layout.filesCollapsed || (showExplorer && layout.explorerCollapsed)) {
+          layout.filesCollapsed = false;
+          if (showExplorer) layout.explorerCollapsed = false;
+          this.app.applyLayout();
+        }
+        action(this.app.filesPanel);
+      });
+    }
+  }
   class WorkspaceFiles extends HTMLElement {
     connectedCallback() {
-      this.dataset.noProject = String(!this.fileApi);
-      this.controllers = new Set(); this.tabs = new Map(); this.views = new Map(); this.activeKey = undefined; this.recentTabs = [];
+      this.dataset.noProject = String(!this.fileApi && !appBase);
+      this.dataset.noPrimary = String(!this.fileApi);
+      this.controllers = new Set(); this.tabs = new Map(); this.views = new Map(); this.localDirectories = new Map(); this.activeKey = undefined; this.recentTabs = [];
       this.renderedKey = undefined;
       this.dataset.view = 'list'; this.listScrollTop = 0;
       this.generation = 0; this.navigationGeneration = 0; this.navigationSequence = 0; this.listMode = 'files';
-      this.innerHTML = '<div class="file-tabs" role="tablist" aria-label="已打开文件"></div><div class="content-toolbar" hidden></div><div class="file-layout"><section class="file-main"><div class="content-body" role="region" aria-label="文件内容" tabindex="0"><div class="content-empty">从右侧文件树选择文件，或在改动列表中查看 Git 变更。</div></div></section><aside class="file-explorer" aria-label="文件浏览"><div class="file-toolbar"><div class="file-list-switch" role="group" aria-label="文件浏览方式"><button data-list="files" aria-pressed="true">文件</button><button data-list="changes" aria-pressed="false">未提交</button></div><button class="refresh" title="刷新列表和当前文件">刷新</button></div><nav class="file-navigation" aria-label="项目文件"></nav></aside></div>';
+      this.innerHTML = '<div class="file-tabs" role="tablist" aria-label="已打开文件"></div><div class="content-toolbar" hidden></div><div class="file-layout"><section class="file-main"><div class="content-body" role="region" aria-label="文件内容" tabindex="0"><div class="content-empty">从右侧文件树选择文件，或在改动列表中查看 Git 变更。</div></div></section><aside class="file-explorer" aria-label="文件浏览"><div class="file-toolbar"><div class="file-list-switch" role="group" aria-label="文件浏览方式"><button data-list="files" aria-pressed="true">文件</button><button data-list="changes" aria-pressed="false">未提交</button></div><button class="refresh" data-tooltip="刷新列表和当前文件">刷新</button></div><nav class="file-navigation" aria-label="项目文件"></nav></aside></div>';
       this.navigation = this.querySelector('.file-navigation'); this.tabBar = this.querySelector('.file-tabs');
       const strip = element('div',undefined,'file-tab-strip'); this.tabBar.before(strip); strip.append(this.tabBar);
       const actions = element('div',undefined,'tab-actions'), add = iconControl('button','plus','新标签','new-tab');
@@ -411,26 +1228,40 @@
       this.navigationForward = iconControl('button','forward','前进','navigation-forward'); this.navigationForward.onclick = () => this.closest('agentbot-workspace').traverseHistory(1);
       this.content.addEventListener('scroll',() => this.updateDiffNavigation());
       this.diffResize = () => this.updateDiffNavigation(); window.addEventListener('resize',this.diffResize);
+      this.caretResize = new ResizeObserver(() => this.positionPreviewCaret());
+      this.previewSelectionChanged = () => {
+        if (!this.previewCaret) return;
+        const selection = window.getSelection();
+        if (selection && !selection.isCollapsed && (this.content.contains(selection.anchorNode) || this.content.contains(selection.focusNode))) this.clearPreviewCaret();
+      };
+      document.addEventListener('selectionchange',this.previewSelectionChanged);
       this.content.onclick = event => {
         if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-        const link = event.target.closest('a'); if (!link) return;
-        if (link.dataset.workspaceEntry !== undefined) { event.preventDefault(); this.openFile(link.dataset.workspaceEntry,'file',undefined,new URL(link.href).hash); }
+        const link = event.target.closest('a');
+        if (!link) { this.placePreviewCaret(event); return; }
+        this.clearPreviewCaret();
+        if (link.dataset.workspaceEntry !== undefined) { event.preventDefault(); this.openFile(link.dataset.workspaceEntry,'file',undefined,new URL(link.href).hash,undefined,this.tabs.get(this.activeKey)?.source); }
         else if (link.getAttribute('href')?.startsWith('#')) {
           event.preventDefault(); this.navigate(() => { const tab = this.tabs.get(this.activeKey); tab.hash = tab.requestedHash = link.getAttribute('href'); this.restoreHash(tab); });
         }
       };
-      this.navigationViews = new Map([['files',{node:this.navigation,scrollTop:0,pending:0,ready:false,expanded:new Set(),pages:new Map(),restorePages:new Map(),observers:new Set()}]]);
+      this.navigationViews = new Map([['files',this.createNavigationView(this.navigation)]]);
       this.addEventListener('click',this.keepTreeRow,true);
       this.addEventListener('mousedown',this.startTreeToggle,true);
       this.addEventListener('keydown',this.clearTreePointerFocus,true);
       this.addEventListener('scroll',this.trimTreeScroll,true);
+      this.toolbar.onfocusout = () => Promise.resolve().then(() => {
+        const tab = this.tabs.get(this.activeKey);
+        if (tab?.stale) void this.refreshLivePreview(tab);
+      });
       const filesButton = this.querySelector('[data-list=files]'), changesButton = this.querySelector('[data-list=changes]');
-      filesButton.replaceChildren(icon('tree')); filesButton.classList.add('icon-control'); filesButton.title = '项目文件'; filesButton.setAttribute('aria-label','项目文件');
+      filesButton.replaceChildren(icon('tree')); filesButton.classList.add('icon-control'); filesButton.dataset.tooltip = '项目文件'; filesButton.setAttribute('aria-label','项目文件');
       const count = element('span',undefined,'count-badge'); count.hidden = true; count.setAttribute('aria-hidden','true');
-      changesButton.replaceChildren(icon('diff'),count); changesButton.classList.add('icon-control'); changesButton.title = '未提交改动'; changesButton.setAttribute('aria-label','未提交改动');
-      const refresh = this.querySelector('.refresh'); refresh.replaceChildren(icon('refresh')); refresh.classList.add('icon-control'); refresh.setAttribute('aria-label',refresh.title);
+      changesButton.replaceChildren(icon('diff'),count); changesButton.classList.add('icon-control'); changesButton.dataset.tooltip = '未提交改动'; changesButton.setAttribute('aria-label','未提交改动');
+      const refresh = this.querySelector('.refresh'); refresh.replaceChildren(icon('refresh')); refresh.classList.add('icon-control'); refresh.setAttribute('aria-label',refresh.dataset.tooltip);
       this.locateButton = iconControl('button','locate','在列表中定位当前文件','locate-current-file'); refresh.before(this.locateButton); this.locateButton.onclick = () => this.revealCurrentFile();
       this.revealMessage = element('div',undefined,'reveal-message'); this.revealMessage.hidden = true; this.revealMessage.setAttribute('role','status'); this.navigation.before(this.revealMessage);
+      if (this.taskId && appBase && !embedded) this.createDirectoryPanel(refresh);
       for (const button of this.querySelectorAll('[data-list]')) {
         button.onclick = () => this.selectList(button.dataset.list);
       }
@@ -438,9 +1269,258 @@
         this.saveScroll(); this.loadNavigation(this.listMode,true); const tab = this.tabs.get(this.activeKey); if (tab) this.loadTab(tab,true);
       };
       this.renderTabs();
-      if (!this.fileApi) this.content.replaceChildren(element('div','此任务没有可浏览的项目目录。','content-empty'));
+      if (!this.fileApi) {
+        this.content.replaceChildren(element('div','此任务没有主项目目录。','content-empty'));
+        this.notice(this.navigation,'在新标签中输入路径或选择任务目录。');
+      }
+    }
+    placePreviewCaret(event) {
+      this.clearPreviewCaret();
+      const selection = window.getSelection();
+      if (!selection?.isCollapsed || event.detail > 1 || this.renderedKey !== this.activeKey
+        || event.target.closest('button,input,select,textarea,summary,img,svg,.diff-number,.diff-marker')) return;
+      const codeLine = event.target.closest('.code .line'), markdown = event.target.closest('.markdown-body');
+      if (!codeLine && !markdown) return;
+      const {clientX:x,clientY:y} = event;
+      const point = document.caretPositionFromPoint?.(x,y);
+      const range = document.createRange();
+      if (point) { range.setStart(point.offsetNode,point.offset); range.collapse(true); }
+      else {
+        const hit = document.caretRangeFromPoint?.(x,y);
+        if (hit) { range.setStart(hit.startContainer,hit.startOffset); range.collapse(true); }
+      }
+      const text = codeLine?.querySelector('.line-text,.diff-text');
+      if (text && !text.contains(range.startContainer)) {
+        range.selectNodeContents(text);
+        range.collapse(x <= text.getBoundingClientRect().left);
+      }
+      const line = codeLine ?? selectionElement(range.startContainer)?.closest('p,pre,h1,h2,h3,h4,h5,h6,li,td,th,blockquote');
+      if (!line || (!text && (!markdown?.contains(line) || !line.contains(event.target)))) return;
+      this.content.focus({preventScroll:true});
+      selection.removeAllRanges(); selection.addRange(range);
+      this.previewCaret = {line,range,text};
+      line.classList.add('preview-caret-line');
+      this.positionPreviewCaret();
+      this.caretResize.observe(line);
+    }
+    positionPreviewCaret() {
+      const caret = this.previewCaret;
+      if (!caret) return;
+      const {line,range,text} = caret, bounds = line.getBoundingClientRect();
+      if (!this.content.contains(line) || !bounds.height) { this.clearPreviewCaret(); return; }
+      const hit = range.getBoundingClientRect();
+      const rect = hit.height ? hit : text?.getBoundingClientRect();
+      if (!rect?.height) { this.clearPreviewCaret(); return; }
+      const top = rect.top-bounds.top-line.clientTop+line.scrollTop;
+      const left = !hit.height && range.startOffset > 0 ? rect.right : rect.left;
+      line.style.setProperty('--preview-caret-x',`${left-bounds.left-line.clientLeft+line.scrollLeft}px`);
+      line.style.setProperty('--preview-caret-y',`${top}px`);
+      line.style.setProperty('--preview-caret-height',`${rect.height}px`);
+      if (!text) {
+        const height = Math.max(rect.height,parseFloat(getComputedStyle(line).lineHeight) || 0);
+        line.style.setProperty('--preview-band-y',`${top-(height-rect.height)/2}px`);
+        line.style.setProperty('--preview-band-height',`${height}px`);
+      }
+    }
+    clearPreviewCaret() {
+      const caret = this.previewCaret;
+      if (!caret) return;
+      this.previewCaret = undefined;
+      this.caretResize.disconnect();
+      caret.line.classList.remove('preview-caret-line');
+      for (const property of ['--preview-caret-x','--preview-caret-y','--preview-caret-height','--preview-band-y','--preview-band-height']) caret.line.style.removeProperty(property);
+    }
+    directoryApi(directory) {
+      const url = new URL(appBase+'/directory',window.location.href);
+      url.searchParams.set('task',this.taskId); url.searchParams.set('directory',directory);
+      return url.href;
+    }
+    previewApi(source) { return source ? this.directoryApi(source) : this.fileApi; }
+    previewRoot(source) { return source ? this.directoryPanel?.directories.find(item => item.id === source)?.path : this.projectRoot; }
+    get recentFileStorageKey() {
+      return 'agentbot-workspace-recent-files:'+JSON.stringify([embedded ? apiBase : this.taskId || '',projectPath(this.projectRoot,this.projectRoot)]);
+    }
+    readRecentFiles() {
+      const history = this.recentFiles ?? stored(this.recentFileStorageKey);
+      const entries = Array.isArray(history) ? history : [...this.recentTabs].reverse().map(key => this.tabs.get(key));
+      const valid = [];
+      for (const item of entries.slice(0,commandPaletteFileLimit)) {
+        if (!item || !['file','diff'].includes(item.kind) || (item.source && (!previewSource(item.kind,item.source) || !this.previewRoot(item.source)))
+          || !this.previewApi(item.source)) continue;
+        try {
+          valid.push({path:relativePath(item.path),kind:item.kind,source:item.source,original:item.original === undefined?undefined:relativePath(item.original)});
+        } catch {}
+      }
+      return valid;
+    }
+    rememberRecentFile({path,kind,source,original}) {
+      const root = this.previewRoot(source), key = projectPath(path,root);
+      const previous = this.readRecentFiles();
+      this.recentFiles = [{path,kind,source,original},...previous.filter(item => item.source !== source || projectPath(item.path,root) !== key)].slice(0,commandPaletteFileLimit);
+      put(this.recentFileStorageKey,this.recentFiles);
+    }
+    get treeApi() { return this.previewApi(this.explorerDirectory); }
+    get treeRoot() { return this.directoryPanel?.tabs.find(tab => tab.id === this.explorerDirectory)?.path || this.projectRoot; }
+    createDirectoryPanel(refresh) {
+      this.directoryStrip = element('div',undefined,'explorer-directory-tabs');
+      const strip = this.directoryStrip;
+      strip.hidden = true; strip.setAttribute('role','group'); strip.setAttribute('aria-label','目录标签');
+      strip.addEventListener('wheel',event => {
+        if (event.ctrlKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+        const left = strip.scrollLeft, scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1;
+        strip.scrollLeft = left+event.deltaY*scale;
+        if (strip.scrollLeft !== left) event.preventDefault();
+      },{passive:false});
+      this.addDirectory = iconControl('button','plus','添加目录','add-explorer-directory');
+      this.addDirectory.hidden = true; this.addDirectory.onclick = () => this.showDirectoryChooser(true,true);
+      refresh.before(this.directoryStrip,this.addDirectory);
+      this.addDirectory.after(this.locateButton);
+      this.directoryChooser = element('section',undefined,'explorer-directory-chooser');
+      this.directoryChooser.hidden = true; this.directoryChooser.setAttribute('aria-label','选择目录');
+      const form = element('form',undefined,'explorer-directory-form');
+      this.directoryInput = element('input'); this.directoryInput.placeholder = '输入绝对目录路径'; this.directoryInput.maxLength = 4096; this.directoryInput.required = true;
+      this.directoryInput.autocomplete = 'off'; this.directoryInput.spellcheck = false;
+      this.directoryInput.setAttribute('aria-label','目录路径');
+      this.directorySubmit = element('button','打开'); this.directorySubmit.type = 'submit';
+      form.append(this.directoryInput,this.directorySubmit);
+      form.onsubmit = event => { event.preventDefault(); const address = this.directoryInput.value.trim().replace(/^"(.+)"$/u,'$1'); if (address) void this.directoryAction('open-path',{address}); };
+      this.directoryError = element('div',undefined,'explorer-directory-error'); this.directoryError.setAttribute('role','status'); this.directoryError.hidden = true;
+      this.directoryChoices = element('div',undefined,'explorer-directory-choices');
+      this.directoryChooser.append(form,this.directoryError,element('h3','任务关联目录'),this.directoryChoices);
+      this.directoryChooser.onkeydown = event => {
+        if (event.key === 'Escape' && this.treeApi && !this.directoryPending) {
+          event.preventDefault(); this.showDirectoryChooser(false); this.restoreScroll(); this.addDirectory.focus();
+        }
+      };
+      this.revealMessage.before(this.directoryChooser);
+    }
+    showDirectoryChooser(show, focus = false) {
+      if (!this.directoryPanel) return;
+      this.choosingDirectory = show;
+      this.directoryChooser.hidden = !show; this.directoryError.hidden = true;
+      this.dataset.directoryChooser = String(show);
+      for (const button of this.querySelectorAll('.file-list-switch button')) button.disabled = show;
+      this.renderDirectoryPanel();
+      if (show && focus) this.directoryInput.focus();
+    }
+    renderDirectoryPanel() {
+      if (!this.directoryPanel) return;
+      const {tabs,directories} = this.directoryPanel, strip = this.directoryStrip, left = strip.scrollLeft;
+      const directoryCount = tabs.length + (this.fileApi ? 1 : 0);
+      strip.hidden = directoryCount < 2 && !this.choosingDirectory;
+      this.addDirectory.hidden = Boolean(this.choosingDirectory); strip.replaceChildren();
+      this.addDirectory.disabled = Boolean(this.directoryPending);
+      this.directorySubmit.disabled = Boolean(this.directoryPending);
+      if (strip.hidden) return;
+      const appendTab = (directory, selected, action, close) => {
+        const row = element('div',undefined,'explorer-directory-tab');
+        const button = element('button',directory.name); button.type = 'button';
+        if (directory.path && directory.path !== directory.name) button.dataset.tooltip = directory.path;
+        button.setAttribute('aria-pressed',String(selected)); button.disabled = Boolean(this.directoryPending); button.onclick = action;
+        row.append(button);
+        if (close) {
+          const dismiss = iconControl('button','close','关闭 '+directory.name,'close-explorer-directory');
+          dismiss.disabled = Boolean(this.directoryPending); dismiss.onclick = close; row.append(dismiss);
+        }
+        row.classList.toggle('is-active',selected); strip.append(row);
+      };
+      const activate = directory => {
+        if (directory === this.explorerDirectory) { this.showDirectoryChooser(false); this.restoreScroll(); }
+        else void this.directoryAction('activate',{directory});
+      };
+      if (this.fileApi) appendTab({name:this.projectRoot.split(/[\\/]/u).filter(Boolean).at(-1) || '主目录',path:this.projectRoot},
+        !this.choosingDirectory && !this.explorerDirectory,() => activate(null));
+      for (const tab of tabs) appendTab(tab,!this.choosingDirectory && tab.id === this.explorerDirectory,
+        () => activate(tab.id),() => this.directoryAction('close',{directory:tab.id}));
+      if (this.choosingDirectory) appendTab({name:'选择目录'},true,() => this.directoryInput.focus(),
+        this.treeApi ? () => { this.showDirectoryChooser(false); this.restoreScroll(); } : undefined);
+      strip.scrollLeft = left;
+      const active = strip.querySelector('.is-active');
+      if (active && active.offsetLeft+active.offsetWidth > strip.scrollLeft+strip.clientWidth) strip.scrollLeft = active.offsetLeft+active.offsetWidth-strip.clientWidth;
+      else if (active && active.offsetLeft < strip.scrollLeft) strip.scrollLeft = active.offsetLeft;
+      if (!this.choosingDirectory) return;
+      const choices = new Map([...directories,...(this.taskDirectories || [])].map(item => [item.id,item]));
+      this.directoryChoices.replaceChildren();
+      for (const directory of choices.values()) {
+        if (!directory.path || projectPath(directory.path,this.projectRoot) === projectPath(this.projectRoot,this.projectRoot)) continue;
+        const button = element('button',undefined,'launch-directory'); button.type = 'button';
+        button.dataset.tooltip = directory.path; button.dataset.tooltipOverflow = '.launch-directory-path';
+        const label = element('span',undefined,'launch-directory-label');
+        label.append(element('strong',directory.name),element('span',directory.path,'launch-directory-path'));
+        button.append(icon('folder'),label);
+        if (tabs.some(tab => tab.id === directory.id)) button.append(element('span','已打开','explorer-directory-open'));
+        button.disabled = Boolean(this.directoryPending); button.onclick = () => this.directoryAction('open-recorded',{directory:directory.id});
+        this.directoryChoices.append(button);
+      }
+      if (!this.directoryChoices.childElementCount) this.directoryChoices.append(element('p','暂无关联目录，可输入路径打开。'));
+    }
+    setDirectoryPanel(panel) {
+      if (!panel || !this.directoryStrip) return;
+      const app = this.closest('agentbot-workspace');
+      const changed = (this.explorerDirectory || null) !== panel.active;
+      if (changed && app?.filesPanel === this) { this.saveScroll(); app.persistTrees(); }
+      this.directoryPanel = panel;
+      if (changed) this.switchExplorerDirectory(panel.active);
+      else this.explorerDirectory = panel.active;
+      if (!this.treeApi) this.showDirectoryChooser(true);
+      else this.renderDirectoryPanel();
+    }
+    async directoryAction(action, params) {
+      if (this.directoryPending) return false;
+      const app = this.closest('agentbot-workspace');
+      this.directoryPending = true; this.directoryError.hidden = true; this.renderDirectoryPanel();
+      try {
+        const panel = await app.sessions.fetch('/directory-panel',{body:{task:this.taskId,action,...params}});
+        if (!this.isConnected) return false;
+        this.setDirectoryPanel(panel);
+        if (action === 'open-path') this.directoryInput.value = '';
+        if (action !== 'close' || !this.treeApi) this.showDirectoryChooser(!this.treeApi);
+        this.restoreScroll(); this.queuePersist();
+        return true;
+      } catch (error) {
+        if (!this.isConnected) return false;
+        if (this.choosingDirectory) { this.directoryError.hidden = false; this.directoryError.textContent = error.message; }
+        else { this.revealMessage.hidden = false; this.notice(this.revealMessage,error.message); }
+        return false;
+      } finally {
+        this.directoryPending = false;
+        if (this.isConnected) this.renderDirectoryPanel();
+      }
+    }
+    switchExplorerDirectory(directory) {
+      const app = this.closest('agentbot-workspace'), mode = this.listMode;
+      this.explorerDirectory = directory;
+      this.dataset.noPrimary = String(!this.treeApi);
+      clearTimeout(this.searchTimer); this.searchController?.abort(); this.searchSequence = (this.searchSequence || 0)+1;
+      clearTimeout(this.syncTimer); this.syncTimer = undefined; this.fileChanges = undefined;
+      clearTimeout(this.warmTimer); this.warmTimer = undefined;
+      this.liveReady = false; this.usedDirectoryCache = false; this.summaryRequest = this.changesSummary = undefined;
+      this.revealing = this.pendingFilterTarget = this.pendingTreeTarget = undefined;
+      this.locateButton.removeAttribute('aria-busy'); this.revealMessage.hidden = true;
+      for (const view of this.navigationViews.values()) {
+        view.generation = ++this.navigationSequence;
+        for (const observer of view.observers) observer.disconnect();
+      }
+      const node = this.navigation.cloneNode(false); this.navigation.replaceWith(node); this.navigation = node;
+      this.navigationViews = new Map([[mode,this.createNavigationView(node)]]);
+      this.listScrollTop = 0; this.search.value = ''; this.applyChangesMetadata({totalChanges:0});
+      if (!this.activeKey && this.directoryPanel) this.showExplorerEmpty();
+      if (app?.filesPanel !== this) return;
+      app.initTreeStorage(this.treeRoot,this.taskId);
+      this.restoreTrees(app.treeStates);
+      const view = this.navigationView(mode);
+      this.listScrollTop = (view.query?view.filterScrollTop:view.scrollTop) || 0;
+      this.selectList(mode,false);
+      if (this.treeApi && mode !== 'changes') void this.updateChangesCount();
+      this.updateCurrentFile();
+      app.watchFiles(this);
+    }
+    showExplorerEmpty() {
+      this.content.replaceChildren(element('div',this.treeApi?'选择一个文件或改动。':'此任务没有可浏览的目录。','content-empty'));
     }
     disconnectedCallback() {
+      document.removeEventListener('selectionchange',this.previewSelectionChanged);
+      this.clearPreviewCaret();
       this.removeEventListener('click',this.keepTreeRow,true);
       this.removeEventListener('mousedown',this.startTreeToggle,true);
       this.removeEventListener('keydown',this.clearTreePointerFocus,true);
@@ -452,13 +1532,14 @@
       for (const view of this.navigationViews.values()) for (const observer of view.observers) observer.disconnect();
       this.tabs.clear(); this.views.clear();
       clearTimeout(this.searchTimer); this.searchController?.abort();
+      clearTimeout(this.syncTimer); clearTimeout(this.warmTimer);
     }
     navigate(action, replace = false) {
       const app = this.closest('agentbot-workspace');
       if (app?.filesPanel === this) app.navigate(action,replace);
     }
     queuePersist() { const app = this.closest('agentbot-workspace'); if (app?.filesPanel === this) app.queuePersist(); }
-    pathKey(value) { return projectPath(value,this.projectRoot); }
+    pathKey(value) { return projectPath(value,this.treeRoot); }
     startTreeToggle = event => {
       if (event.button !== 0) return;
       const summary = event.target.closest('summary'); if (!summary || !this.navigation.contains(summary)) return;
@@ -473,15 +1554,22 @@
       const summary = event.target.closest('summary'); if (!summary || !this.navigation.contains(summary)) return;
       this.reserveTreeScroll(this.navigation.scrollTop);
     };
-    trimTreeScroll = event => { if (event.target === this.navigation) this.reserveTreeScroll(this.navigation.scrollTop); };
+    trimTreeScroll = event => {
+      if (event.target !== this.navigation) return;
+      this.reserveTreeScroll(this.navigation.scrollTop);
+      if (this.liveReady) this.resumeDirtyDirectories();
+    };
     reserveTreeScroll(top) {
       const navigation = this.navigation; if (!navigation.clientHeight) return;
       const tree = navigation.querySelector(':scope > .navigation-tree');
       if (tree) tree.style.minHeight = top > 0 ? 'calc(100% + '+top+'px)' : '';
     }
+    createNavigationView(node) {
+      return {node,scrollTop:0,pending:0,ready:false,expanded:new Set(),pages:new Map(),restorePages:new Map(),observers:new Set(),directories:new Map()};
+    }
     navigationView(mode) {
       let view = this.navigationViews.get(mode);
-      if (!view) { view = {node:this.navigation.cloneNode(false),scrollTop:0,pending:0,ready:false,expanded:new Set(),pages:new Map(),restorePages:new Map(),observers:new Set()}; this.navigationViews.set(mode,view); }
+      if (!view) { view = this.createNavigationView(this.navigation.cloneNode(false)); this.navigationViews.set(mode,view); }
       return view;
     }
     restoreTrees(trees) {
@@ -489,7 +1577,7 @@
         const saved = trees[mode], view = this.navigationViews.get(mode) || (saved ? this.navigationView(mode) : undefined); if (!view) continue;
         const expanded = new Set(saved?.expanded || []);
         const changed = [...view.expanded].some(path => !expanded.has(path)) || [...expanded].some(path => !view.expanded.has(path));
-        const pages = new Map(saved?.pages || []), needsPages = [...pages].some(([entry,count]) => count > (view.pages.get(entry) || 0));
+        const pages = new Map(conserveData() ? [] : saved?.pages || []), needsPages = [...pages].some(([entry,count]) => count > (view.pages.get(entry) || 0));
         view.expanded = expanded; view.restorePages = pages; view.scrollTop = saved?.scrollTop || 0;
         view.filterScrollTop = saved?.filterScrollTop || 0; view.filterCollapsed = new Set(saved?.filterCollapsed || []);
         for (const details of view.node.querySelectorAll('details[data-directory]')) details.open = expanded.has(details.dataset.directory);
@@ -498,13 +1586,13 @@
         if ((view.query || '') !== (saved?.query || '')) { view.query = saved?.query || ''; if (view.query && !view.filterNode) view.filterNode = view.node.cloneNode(false); }
       }
     }
-    selectList(mode) {
-      this.navigate(() => {
+    selectList(mode, record = true) {
+      const apply = () => {
         if (mode === this.listMode) {
           const view = this.navigationView(mode), node = view.query?view.filterNode:view.node;
           if (this.navigation !== node) { this.navigation.replaceWith(node); this.navigation = node; }
           this.search.value = view.query || ''; if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
-          if (this.fileApi && !view.ready && !view.pending) this.loadNavigation(mode);
+          if (this.treeApi && !view.ready && !view.pending) this.loadNavigation(mode);
           return;
         }
         this.saveScroll(); const previous = this.navigationViews.get(this.listMode);
@@ -515,57 +1603,113 @@
         if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
         this.navigationGeneration = view.generation; this.listScrollTop = view.query ? view.filterScrollTop || 0 : view.scrollTop; this.dataset.view = 'list';
         for (const button of this.querySelectorAll('[data-list]')) button.setAttribute('aria-pressed',String(button.dataset.list === mode));
-        if (this.fileApi && !view.ready && !view.pending) this.loadNavigation(); this.restoreScroll(); this.syncFrames();
+        if (this.treeApi && !view.ready && !view.pending) this.loadNavigation(); this.restoreScroll(); this.syncFrames();
+        if (view.needsSync) this.queueFileSync({reset:true});
         this.updateCurrentFile();
-      });
+      };
+      if (record) this.navigate(apply); else apply();
     }
-    async request(api, params = {}, controller = new AbortController()) {
-      if (!this.fileApi) throw new Error('此任务没有可浏览的项目目录。');
-      const url = new URL(this.fileApi); url.searchParams.set('api',api);
+    async request(api, params = {}, controller = new AbortController(), conditional, onEtag, base = this.fileApi, signal) {
+      if (!base) throw new Error('此任务没有可浏览的项目目录。');
+      const url = new URL(base); url.searchParams.set('api',api);
       for (const [key,value] of Object.entries(params)) if (value !== undefined) url.searchParams.set(key,String(value));
       this.controllers.add(controller);
+      const abort = () => controller.abort();
+      if (signal?.aborted) abort(); else signal?.addEventListener('abort',abort,{once:true});
       const timer = setTimeout(() => controller.abort(),15000);
       try {
-        const response = await fetch(url,{signal:controller.signal,credentials:api === 'terminal'?'same-origin':'omit',cache:'no-store'});
+        const response = await fetch(url,{signal:controller.signal,credentials:embedded || api === 'terminal' || base !== this.fileApi?'same-origin':'omit',cache:'no-store',
+          ...(conditional?.etag?{headers:{'if-none-match':conditional.etag}}:{})});
+        if (response.status === 304 && conditional) { onEtag?.(conditional.etag); return conditional.data; }
         let data;
         try { data = await response.json(); }
         catch { throw new Error('服务器返回无效 JSON（HTTP '+response.status+'）'); }
         if (!response.ok) throw Object.assign(new Error(data.error || '读取失败（HTTP '+response.status+'）'),{status:response.status});
+        onEtag?.(response.headers?.get('etag') || undefined);
         return data;
       } catch (error) {
         if (error.name === 'AbortError') throw new Error('读取超时，请重试。');
         if (error.name === 'TypeError') throw new Error('网络不可用：'+error.message);
         throw error;
-      } finally { clearTimeout(timer); this.controllers.delete(controller); }
+      } finally { clearTimeout(timer); signal?.removeEventListener('abort',abort); this.controllers.delete(controller); }
+    }
+    requestTree(api, params, controller, conditional, onEtag) {
+      return this.request(api,params,controller,conditional,onEtag,this.treeApi);
     }
     notice(container, text, retry) {
       const message = element('div',text,'navigation-message'+(retry?' error':'')); container.replaceChildren(message);
       if (retry) { const button = iconControl('button','refresh','重试'); button.onclick = retry; container.append(button); }
     }
     async updateChangesCount() {
-      const generation = this.navigationGeneration;
+      if (conserveData()) { await this.updateChangesSummary(); return; }
+      const view = this.navigationView('changes');
       try {
-        const data = await this.request('changes',{prefetch:1});
-        if (!this.isConnected || generation !== this.navigationGeneration) return;
-        const view = this.navigationView('changes'); if (!view.ready && !view.pending && Array.isArray(data.preloaded)) { view.rootData = data; this.cacheMetadata(view,data); }
+        const cached = this.cachedDirectory('changes','',0);
+        const data = cached?.data || await this.requestTree('changes',{prefetch:1});
+        if (this.navigationViews.get('changes') !== view) return;
+        if (cached) this.recheckCachedDirectory(cached,'');
+        if (!this.isConnected || view.ready || view.pending) return;
+        if (!cached && Array.isArray(data.preloaded)) {
+          const app = this.closest('agentbot-workspace');
+          app.directoryCache.set(this.directoryKey('changes','',0),data); app.scheduleCacheSave();
+        }
         this.applyChangesMetadata(data);
       } catch (error) {
-        if (this.isConnected && generation === this.navigationGeneration) this.showChangesCountError(error);
+        if (this.isConnected && this.navigationViews.get('changes') === view && !view.ready && !view.pending) this.showChangesCountError(error);
       }
+    }
+    updateChangesSummary() {
+      if (this.summaryRequest) return this.summaryRequest;
+      let etag;
+      const pending = this.requestTree('changes-summary',{},undefined,this.changesSummary,value => { etag = value; })
+        .then(data => {
+          if (this.summaryRequest === pending && this.isConnected && this.listMode !== 'changes') {
+            this.changesSummary = {data,etag}; this.applyChangesMetadata(data);
+          }
+        }).catch(error => { if (this.summaryRequest === pending && this.isConnected && !this.changesSummary && this.listMode !== 'changes') this.showChangesCountError(error); })
+        .finally(() => { if (this.summaryRequest === pending) this.summaryRequest = undefined; });
+      this.summaryRequest = pending;
+      return pending;
+    }
+    directoryKey(mode,entry,page) { return JSON.stringify([this.treeApi,mode,entry,page]); }
+    cachedDirectory(mode,entry,page) {
+      return this.closest('agentbot-workspace').directoryCache.get(this.directoryKey(mode,entry,page));
+    }
+    recheckCachedDirectory(cached,entry) {
+      if (!this.liveReady) { this.usedDirectoryCache = true; return; }
+      if (cached.at < (this.lastFileChange || 0) || Date.now()-cached.at > 15_000) this.queueFileSync(entry?{paths:[entry]}:{reset:true});
+    }
+    fetchDirectory(mode,entry,page,force = false) {
+      const key = this.directoryKey(mode,entry,page), app = this.closest('agentbot-workspace');
+      this.directoryReads ??= new Map();
+      if (!force && this.directoryReads.has(key)) return this.directoryReads.get(key);
+      let etag;
+      const lean = conserveData(), cached = this.cachedDirectory(mode,entry,page);
+      const conditional = lean && cached?.data.preloaded ? undefined : cached;
+      const pending = this.requestTree(mode === 'changes'?'changes':'tree',
+        {entry,page,prefetch:!lean && !entry && page === 0?1:undefined,refresh:force?1:undefined},undefined,conditional,value => { etag = value; })
+        .then(data => {
+          if (this.directoryReads.get(key) === pending && this.isConnected && data.page === page && Array.isArray(data.entries)) {
+            app.directoryCache.set(key,data,Date.now(),etag); app.scheduleCacheSave();
+          }
+          return data;
+        }).finally(() => { if (this.directoryReads.get(key) === pending) this.directoryReads.delete(key); });
+      this.directoryReads.set(key,pending);
+      return pending;
     }
     showChangesCountError(error) {
       const button = this.querySelector('[data-list=changes]');
       const count = button.querySelector('.count-badge'); count.textContent = '!'; count.hidden = false;
-      button.title = '读取未提交改动失败：'+error.message; button.setAttribute('aria-label',button.title);
+      button.dataset.tooltip = '读取未提交改动失败：'+error.message; button.setAttribute('aria-label',button.dataset.tooltip);
     }
     applyChangesMetadata(data) {
       const button = this.querySelector('[data-list=changes]'), count = button.querySelector('.count-badge');
       count.textContent = String(data.totalChanges); count.hidden = data.totalChanges === 0;
-      button.title = '未提交改动，'+data.totalChanges+' 个'+(data.notice?' · '+data.notice:''); button.setAttribute('aria-label',button.title);
+      button.dataset.tooltip = '未提交改动，'+data.totalChanges+' 个'+(data.notice?' · '+data.notice:''); button.setAttribute('aria-label',button.dataset.tooltip);
       this.dispatchEvent(new CustomEvent('workspace-status',{bubbles:true,detail:{label:data.branch || data.notice || '只读工作台',repository:data.repository === true}}));
     }
     cacheMetadata(view, data) {
-      if (!Array.isArray(data.preloaded)) return;
+      if (!Array.isArray(data.preloaded)) { view.preloaded = view.directoryCache = undefined; return; }
       view.preloaded = data.preloaded; view.directoryCache = new Map([['',[]]]);
       for (const item of data.preloaded) {
         const parent = item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):'';
@@ -579,22 +1723,26 @@
       button.dataset.filePath = item.path;
       button.append(fileIcon(item.path),element('span',item.name,changed?'change-name':undefined));
       const title = item.originalPath ? item.originalPath+' → '+item.path : item.path;
-      button.title = item.error || title; button.disabled = item.blocked;
+      button.dataset.tooltip = item.error || title; button.disabled = item.blocked;
+      if (!item.error && !item.originalPath) button.dataset.tooltipOverflow = ':scope > span:first-of-type';
       if (item.ignored) { button.classList.add('is-git-ignored'); button.setAttribute('aria-label',title+' · Git 已忽略'); }
       const status = gitStatus(item);
       if (status) {
         const stats = lineStats(item), metadata = element('span',undefined,'tree-git-meta');
-        metadata.append(stats,status); button.setAttribute('aria-label',title+' · '+status.title+' · '+stats.title); button.append(metadata);
+        metadata.append(stats,status); button.setAttribute('aria-label',title+' · '+status.dataset.tooltip+' · '+stats.dataset.tooltip); button.append(metadata);
       }
       button.onclick = event => {
         const selection = window.getSelection();
         if (event.detail > 0 && selection && !selection.isCollapsed && selection.containsNode(button,true)) return;
-        this.openFile(item.path,changed?'diff':'file',item.originalPath);
+        this.openFile(item.path,changed?'diff':'file',item.originalPath,undefined,undefined,this.explorerDirectory || undefined);
       }; return button;
     }
     updateCurrentFile() {
-      const tab = this.tabs.get(this.activeKey), path = tab && ['file','diff'].includes(tab.kind) ? tab.path : undefined, currentPath = this.pathKey(path);
-      this.locateButton.disabled = !path || this.revealing;
+      const tab = this.tabs.get(this.activeKey);
+      const hasFile = tab && ['file','diff'].includes(tab.kind);
+      const path = hasFile && tab.source === (this.explorerDirectory || undefined) ? tab.path : undefined;
+      const currentPath = this.pathKey(path);
+      this.locateButton.disabled = !hasFile || this.revealing || (!path && !this.previewRoot(tab.source));
       for (const view of this.navigationViews.values()) for (const node of [view.node,view.filterNode]) if (node) {
         for (const button of node.querySelectorAll('[data-file-path]')) {
           const active = this.pathKey(button.dataset.filePath) === currentPath; button.classList.toggle('is-current-file',active);
@@ -606,11 +1754,19 @@
         }
       }
     }
-    async revealCurrentFile(keepView = false) {
-      const tab = this.tabs.get(this.activeKey); if (this.revealing || !tab || !['file','diff'].includes(tab.kind)) return;
+    async revealCurrentFile(keepView = false, replacePending = false, switchDirectory = !keepView) {
+      const tab = this.tabs.get(this.activeKey);
+      if ((this.revealing && !replacePending) || !tab || !['file','diff'].includes(tab.kind)) return;
+      if (tab.source !== (this.explorerDirectory || undefined)) {
+        if (!switchDirectory || !this.directoryPanel || !this.previewRoot(tab.source)) return;
+        const open = tab.source && !this.directoryPanel.tabs.some(directory => directory.id === tab.source);
+        const selected = await this.directoryAction(open?'open-recorded':'activate',{directory:tab.source || null});
+        if (!selected || this.hidden || this.tabs.get(this.activeKey) !== tab) return;
+        if (keepView) this.navigate(() => this.prepareAddressFile(),true);
+      }
       const mode = keepView?this.listMode:tab.kind === 'diff' ? 'changes' : 'files';
       if (keepView && this.navigationView(mode).query) { this.pendingFilterTarget = {key:tab.key,mode,path:tab.path,query:this.navigationView(mode).query}; this.revealFilteredFile(); return; }
-      this.revealing = true; this.revealMessage.hidden = true; this.locateButton.setAttribute('aria-busy','true'); this.updateCurrentFile();
+      const reveal = this.revealing = {}; this.revealMessage.hidden = true; this.locateButton.setAttribute('aria-busy','true'); this.updateCurrentFile();
       if (!keepView) this.navigate(() => {
         this.saveScroll(); this.selectList(mode);
         if (this.navigationView(mode).query) { this.search.value = ''; this.setFilter(''); }
@@ -618,7 +1774,7 @@
         const app = this.closest('agentbot-workspace'); app.selectPane('files'); if (app.layout.explorerCollapsed) { app.layout.explorerCollapsed = false; app.applyLayout(); }
       });
       const view = this.navigationView(mode), generation = view.generation;
-      const current = () => this.isConnected && this.activeKey === tab.key && this.listMode === mode && (keepView || this.dataset.view === 'list' && this.closest('agentbot-workspace').dataset.pane === 'files') && this.navigation === view.node && generation === view.generation && !view.query;
+      const current = () => this.isConnected && this.revealing === reveal && this.tabs.get(this.activeKey) === tab && this.listMode === mode && (keepView || this.dataset.view === 'list' && this.closest('agentbot-workspace').dataset.pane === 'files') && this.navigation === view.node && generation === view.generation && !view.query;
       const find = async (container, path) => {
         let loaded;
         while (current()) {
@@ -636,22 +1792,24 @@
         let container = view.node.firstElementChild; const parts = this.pathKey(tab.path).split('/');
         for (let index = 1; index < parts.length; index++) {
           const path = parts.slice(0,index).join('/'), directory = await find(container,path); if (!directory || !current()) return;
-          if (!directory.dataset.directory) throw new Error('父目录不是可访问目录：'+directory.title);
+          if (!directory.dataset.directory) throw new Error('父目录不是可访问目录：'+directory.dataset.tooltip);
           if (directory.firstElementChild.getAttribute('aria-disabled') === 'true') throw new Error(directory.textContent);
           view.expanded.add(directory.dataset.directory); directory.open = true; await directory.loadChildren(); if (!current() || !directory.open) return; container = directory.lastElementChild;
         }
         const target = await find(container,tab.path); if (!target || !current()) return;
         for (let parent = target.closest('details'); parent; parent = parent.parentElement.closest('details')) if (!parent.open) return;
         if (!target.dataset.filePath) throw new Error('当前路径已变成目录，无法定位原文件。');
-        if (target.disabled) throw new Error(target.title);
+        if (target.disabled) throw new Error(target.dataset.tooltip);
         this.updateCurrentFile();
         this.pendingTreeTarget = {key:tab.key,mode,node:target}; this.centerTreeTarget();
         if (!keepView) target.focus({preventScroll:true}); this.saveScroll(); this.queuePersist();
       } catch (error) {
         if (current()) { this.revealMessage.hidden = false; this.notice(this.revealMessage,'定位失败：'+error.message,() => { this.loadNavigation(mode,true).then(() => this.revealCurrentFile(keepView)); }); }
       } finally {
-        this.revealing = false;
-        if (this.isConnected) { this.locateButton.removeAttribute('aria-busy'); this.updateCurrentFile(); }
+        if (this.revealing === reveal) {
+          this.revealing = undefined;
+          if (this.isConnected) { this.locateButton.removeAttribute('aria-busy'); this.updateCurrentFile(); }
+        }
       }
     }
     centerTreeTarget() {
@@ -676,8 +1834,10 @@
       const view = this.navigationView(this.listMode); if (!view.query) this.saveScroll();
       if (view.query !== query.trim()) { view.filterScrollTop = 0; view.filterCollapsed = new Set(); }
       view.query = query.trim(); this.searchController?.abort(); this.searchSequence = (this.searchSequence || 0)+1; clearTimeout(this.searchTimer);
-      if (!view.query) { this.navigation.replaceWith(view.node); this.navigation = view.node; this.navigation.scrollTop = view.scrollTop; this.listScrollTop = view.scrollTop; }
-      else {
+      if (!view.query) {
+        this.navigation.replaceWith(view.node); this.navigation = view.node; this.navigation.scrollTop = view.scrollTop; this.listScrollTop = view.scrollTop;
+        if (this.liveReady) this.resumeDirtyDirectories();
+      } else {
         if (!view.filterNode) view.filterNode = view.node.cloneNode(false);
         if (this.navigation !== view.filterNode) { this.navigation.replaceWith(view.filterNode); this.navigation = view.filterNode; }
         this.notice(view.filterNode,'正在过滤…'); view.filterNode.scrollTop = this.listScrollTop = 0;
@@ -685,18 +1845,24 @@
       }
       this.queuePersist();
     }
-    async filterNavigation(mode) {
+    async filterNavigation(mode,background = false) {
       const view = this.navigationView(mode), query = view.query; if (!query) return;
       if (!view.filterNode) view.filterNode = view.node.cloneNode(false);
       if (mode !== this.listMode) return;
       const sequence = this.searchSequence = (this.searchSequence || 0)+1;
       if (mode === this.listMode && this.navigation !== view.filterNode) { this.navigation.replaceWith(view.filterNode); this.navigation = view.filterNode; }
-      const node = view.filterNode; this.notice(node,'正在过滤…');
+      const node = view.filterNode;
+      if (!background || view.filterQuery !== query) this.notice(node,'正在过滤…');
       this.searchController?.abort(); const controller = this.searchController = new AbortController();
       try {
         const normalized = query.replaceAll('\\','/').toLowerCase();
-        const data = view.preloaded ? {entries:view.preloaded.filter(item => item.path.toLowerCase().includes(normalized)),truncated:false,gitError:view.gitError} : await this.request(mode === 'changes'?'changes':'tree',{query},controller);
+        const cached = view.filterResponse?.query === query ? view.filterResponse : undefined;
+        let etag;
+        const data = view.preloaded ? {entries:view.preloaded.filter(item => item.path.toLowerCase().includes(normalized)),truncated:false,gitError:view.gitError}
+          : await this.requestTree(mode === 'changes'?'changes':'tree',{query},controller,cached,value => { etag = value; });
         if (!this.isConnected || sequence !== this.searchSequence || query !== view.query) return;
+        view.filterResponse = etag ? {query,data,etag} : undefined;
+        if (background && view.filterQuery === query && data === cached?.data) { node.querySelector('.filter-failure')?.remove(); return; }
         view.filterQuery = query;
         const flat = new Map(), ignored = new Set((data.ignoredPaths || view.preloaded?.filter(item => item.directory && item.ignored).map(item => item.path) || []).map(value => this.pathKey(value)));
         const directoryChanges = new Map((data.directoryChanges || view.preloaded?.filter(item => item.directory) || []).map(item => [this.pathKey(item.path),item]));
@@ -711,7 +1877,8 @@
         for (const item of entries) {
           const parent = folders.get(item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):'');
           if (item.directory) {
-            const details = element('details'), summary = element('summary'), children = element('div'); summary.append(element('span',item.name)); summary.title = item.path;
+            const details = element('details'), summary = element('summary'), children = element('div'); summary.append(element('span',item.name));
+            summary.dataset.tooltip = item.path; summary.dataset.tooltipOverflow = ':scope > span:first-of-type';
             directoryGitStatus(summary,item);
             details.dataset.filterDirectory = item.path;
             details.open = !view.filterCollapsed?.has(item.path); details.append(summary,children); parent.append(details); folders.set(item.path,children);
@@ -728,11 +1895,19 @@
         this.updateCurrentFile();
         this.revealFilteredFile();
       } catch (error) {
-        if (this.isConnected && sequence === this.searchSequence && query === view.query) this.notice(node,'过滤失败：'+error.message,() => this.filterNavigation(mode));
+        if (this.isConnected && sequence === this.searchSequence && query === view.query) {
+          if (background && view.filterQuery === query) {
+            node.querySelector('.filter-failure')?.remove();
+            const failure = element('div',undefined,'filter-failure'); node.append(failure);
+            this.notice(failure,'过滤结果未更新：'+error.message,() => this.filterNavigation(mode,true));
+          } else this.notice(node,'过滤失败：'+error.message,() => this.filterNavigation(mode));
+        }
       }
     }
     async loadNavigation(mode = this.listMode, refresh = false) {
-      const generation = ++this.navigationSequence, view = this.navigationView(mode);
+      const view = this.navigationView(mode);
+      if (refresh && view.ready) { await this.refreshTree(mode,{reset:true},true); return; }
+      const generation = ++this.navigationSequence;
       if (mode === this.listMode) this.navigationGeneration = generation;
       for (const details of view.node.querySelectorAll('details[data-directory]')) {
         if (details.open) view.expanded.add(details.dataset.directory); else view.expanded.delete(details.dataset.directory);
@@ -740,14 +1915,15 @@
       for (const observer of view.observers) observer.disconnect(); view.observers.clear();
       if (!view.restorePages.size) view.restorePages = new Map(view.pages); view.pages.clear();
       view.generation = generation; view.ready = false;
-      if (refresh) view.preloaded = view.directoryCache = view.rootData = undefined;
+      view.preloaded = view.directoryCache = undefined; view.directories.clear(); view.failures = new Set();
       view.node.setAttribute('aria-label',mode === 'changes'?'未提交改动目录树':'项目文件');
       const list = element('div',undefined,'navigation-tree'); view.node.replaceChildren(list);
-      view.loading = this.loadDirectory(list,'',0,generation,mode); await view.loading;
-      if (generation === view.generation) {
+      view.loading = this.loadDirectory(list,'',0,generation,mode,false,refresh); await view.loading;
+      if (this.isConnected && generation === view.generation) {
         view.ready = true;
         if (view.query) this.filterNavigation(mode);
         if (this.navigation === view.node) { this.listScrollTop = view.scrollTop; this.restoreScroll(); }
+        this.warmDirectories();
       }
     }
     expandSingleDirectory(container) {
@@ -755,98 +1931,346 @@
       while (parent) { if (!parent.open) return; parent = parent.parentElement.closest('details'); }
       return container.expandSingle?.();
     }
-    loadDirectory(container, entry, page, generation, mode, expandChain = false) {
-      const pending = this.readDirectory(container,entry,page,generation,mode,expandChain); container.loading = pending; return pending;
+    loadDirectory(container,entry,page,generation,mode,expandChain = false,force = false) {
+      const pending = this.readDirectory(container,entry,page,generation,mode,expandChain,force);
+      container.loading = pending; return pending;
     }
-    async readDirectory(container, entry, page, generation, mode, expandChain = false) {
-      const view = this.navigationViews.get(mode), rootPage = !entry && page === 0; view.pending++;
-      const loading = element('div','正在读取…','navigation-message'); loading.setAttribute('role','status'); container.append(loading);
+    async readDirectory(container,entry,page,generation,mode,expandChain,force) {
+      const view = this.navigationView(mode), rootPage = !entry && page === 0;
+      const directory = container.directoryState ??= {container,entry,records:[],rows:new Map(),pending:0};
+      view.directories.set(entry,directory); view.pending++; directory.pending++;
+      const current = () => this.isConnected && generation === view.generation && view.directories.get(entry) === directory;
+      let loading;
+      const timer = setTimeout(() => {
+        if (!current() || directory.rows.size) return;
+        loading = element('div','正在读取…','navigation-message'); loading.setAttribute('role','status'); container.append(loading);
+      },250);
       try {
-        let data = view.directoryCache?.get(entry) || (rootPage ? view.rootData : undefined);
-        if (!data) data = await this.request(mode === 'changes'?'changes':'tree',{entry,page,prefetch:rootPage?1:undefined});
-        if (!this.isConnected || generation !== view.generation) return;
-        if (data.preloaded) { this.cacheMetadata(view,data); data = view.directoryCache.get(entry); }
+        const preloaded = !force && page === 0 && view.directoryCache?.get(entry);
+        const cached = !force && !preloaded && this.cachedDirectory(mode,entry,page);
+        const data = preloaded || cached?.data || await this.fetchDirectory(mode,entry,page,force);
+        if (!current()) return;
         if (data.page !== page) throw new Error('目录内容发生变化，请刷新后重试。');
-        loading.remove();
-        view.gitError = data.gitError; if (data.gitError && page === 0) container.append(element('div','读取 Git 信息失败：'+data.gitError,'navigation-message error'));
-        if (mode === 'changes') this.applyChangesMetadata(data);
-        if (!data.total) container.append(element('div',data.notice || (mode === 'changes'?'没有尚未提交的改动。':'空目录'),'navigation-message'));
-        const expandedLoads = [];
-        for (const item of data.entries) {
-          if (item.directory) {
-            const details = element('details'), summary = element('summary'); summary.append(element('span',item.name)); summary.title = item.path;
-            details.dataset.directory = item.path;
-            directoryGitStatus(summary,item);
-            const children = element('div'); details.append(summary,children); let loaded = false;
-            const expandChildren = chain => {
-              if (generation !== view.generation) return;
-              if (!loaded && !item.blocked) { loaded = true; return this.loadDirectory(children,item.path,0,generation,mode,chain); }
-              if (chain) return this.expandSingleDirectory(children);
-            };
-            details.loadChildren = () => expandChildren(false) || children.loading;
-            if (page === 0 && data.total === 1 && data.entries.length === 1 && !item.blocked) {
-              container.expandSingle = () => {
-                if (generation !== view.generation) return;
-                details.open = true; view.expanded.add(item.path); return expandChildren(true);
-              };
-            }
-            if (item.blocked) { summary.setAttribute('aria-disabled','true'); this.notice(children,item.error); }
-            details.addEventListener('toggle',() => {
-              if (generation !== view.generation) return;
-              const changed = view.expanded.has(item.path) !== details.open;
-              if (details.open) view.expanded.add(item.path); else view.expanded.delete(item.path);
-              if (details.open) expandChildren(changed);
-              const app = this.closest('agentbot-workspace');
-              if (changed && app?.filesPanel === this && !app.restoring) app.persistHistory(); else this.queuePersist();
-            });
-            container.append(details);
-            if (view.expanded.has(item.path)) {
-              details.open = true;
-              if (!item.blocked) expandedLoads.push(expandChildren(expandChain));
-            }
-          } else container.append(this.createFileButton(item,mode));
-        }
-        view.pages.set(entry,data.page+1);
-        if (data.page+1<data.totalPages && data.page+1<(view.restorePages.get(entry) || 1)) {
-          expandedLoads.push(this.loadDirectory(container,entry,data.page+1,generation,mode));
-        } else if (data.page+1<data.totalPages) {
+        if (cached) this.recheckCachedDirectory(cached,entry);
+        if (rootPage) this.cacheMetadata(view,data);
+        directory.records[page] = rootPage && view.directoryCache ? view.directoryCache.get('') : data;
+        view.failures.delete(entry);
+        const next = page+1, restore = next < data.totalPages && next < (view.restorePages.get(entry) || 1)
+          && (!conserveData() || Boolean(this.cachedDirectory(mode,entry,next)));
+        if (!restore) {
+          if (next < (view.restorePages.get(entry) || 1)) view.clampRestoredScroll = true;
           view.restorePages.delete(entry);
-          const continuation = element('div',Math.min((data.page+1)*100,data.total)+'/'+data.total+' · 向下滚动加载','navigation-message navigation-continuation');
-          continuation.setAttribute('role','status'); container.append(continuation);
-          const observer = new IntersectionObserver(entries => {
-            if (!entries.some(item => item.isIntersecting) || !this.isConnected || !continuation.isConnected || generation !== view.generation || this.navigation !== view.node || view.node.clientHeight <= 0) return;
-            let parent = continuation.parentElement.closest('details');
-            while (parent) { if (!parent.open) return; parent = parent.parentElement.closest('details'); }
-            continuation.loadNext();
-          },{root:view.node,rootMargin:'120px 0px'});
-          continuation.loadNext = () => {
-            if (continuation.loading) return continuation.loading;
-            if (!continuation.isConnected || generation !== view.generation) return;
-            observer.disconnect(); view.observers.delete(observer); continuation.remove();
-            return continuation.loading = this.loadDirectory(container,entry,data.page+1,generation,mode);
-          };
-          view.observers.add(observer); observer.observe(continuation);
-        } else view.restorePages.delete(entry);
-        if (expandChain) expandedLoads.push(this.expandSingleDirectory(container));
-        await Promise.all(expandedLoads);
-        this.updateCurrentFile();
-        this.queuePersist();
-      } catch (error) {
-        if (this.isConnected && generation === view.generation) {
-          if (mode === 'changes' && rootPage) this.showChangesCountError(error);
-          loading.remove(); const failure = element('div'); container.append(failure);
-          this.notice(failure,(mode === 'changes'?'读取未提交改动失败：':'')+error.message,() => { failure.remove(); this.loadDirectory(container,entry,page,generation,mode,expandChain); });
         }
-      } finally { view.pending--; }
+        const loads = this.renderDirectory(view,directory,mode,expandChain);
+        if (restore) loads.push(this.loadDirectory(container,entry,next,generation,mode));
+        if (expandChain) loads.push(this.expandSingleDirectory(container));
+        await Promise.all(loads);
+        this.updateCurrentFile(); this.queuePersist();
+      } catch (error) {
+        if (current()) {
+          if (mode === 'changes' && rootPage && !directory.records.length) this.showChangesCountError(error);
+          this.directoryFailure(view,directory,error,() => this.loadDirectory(container,entry,page,generation,mode,expandChain,true));
+        }
+      } finally { clearTimeout(timer); loading?.remove(); view.pending--; directory.pending--; }
+    }
+    directoryFailure(view,directory,error,retry) {
+      directory.failure?.remove(); view.failures.add(directory.entry);
+      directory.failure = element('div',undefined,'directory-failure'); directory.container.append(directory.failure);
+      this.notice(directory.failure,'读取目录失败：'+error.message,() => { directory.failure.remove(); retry(); });
+    }
+    forgetDirectory(view,container) {
+      const directory = container.directoryState; if (!directory) return;
+      if (directory.observer) { directory.observer.disconnect(); view.observers.delete(directory.observer); }
+      view.directories.delete(directory.entry); view.pages.delete(directory.entry); view.failures.delete(directory.entry);
+      for (const row of directory.rows.values()) if (row.dataset.directory) this.forgetDirectory(view,row.lastElementChild);
+    }
+    renderDirectory(view,directory,mode,expandChain = false) {
+      const {container,entry,records} = directory, data = records.at(-1), first = records[0];
+      const generation = view.generation, loads = [], rows = new Map();
+      const active = document.activeElement, top = view.node.scrollTop;
+      let focus;
+      if (!entry && mode === 'changes') this.applyChangesMetadata(first);
+      if (!entry) view.gitError = first.gitError;
+      const messages = [];
+      if (!entry && first.gitError) messages.push(element('div','读取 Git 信息失败：'+first.gitError,'navigation-message error'));
+      if (!first.total) messages.push(element('div',first.notice || (mode === 'changes'?'没有尚未提交的改动。':'空目录'),'navigation-message'));
+      container.expandSingle = undefined;
+      for (const item of records.flatMap(page => page.entries)) {
+        if (rows.has(item.path)) continue;
+        const old = directory.rows.get(item.path), signature = JSON.stringify(item);
+        let row;
+        if (item.directory) {
+          row = old?.dataset.directory ? old : this.createDirectoryRow(view,item.path,mode,generation);
+          if (row.signature !== signature) {
+            const summary = row.firstElementChild;
+            summary.replaceChildren(element('span',item.name)); summary.classList.remove('is-git-ignored'); summary.removeAttribute('aria-label'); directoryGitStatus(summary,item);
+            summary.toggleAttribute('aria-disabled',Boolean(item.blocked));
+            if (item.blocked) { this.forgetDirectory(view,row.lastElementChild); row.lastElementChild.directoryState = undefined; this.notice(row.lastElementChild,item.error); }
+            else if (row.blocked) row.lastElementChild.replaceChildren();
+            row.blocked = item.blocked; row.signature = signature;
+          }
+          if (!old && view.expanded.has(item.path)) row.open = true;
+          if (!item.blocked && first.total === 1) container.expandSingle = () => {
+            row.open = true; view.expanded.add(item.path); return row.loadChildren(true);
+          };
+          if (row.open && !item.blocked && !row.lastElementChild.directoryState) {
+            if (!conserveData() || expandChain || view.directoryCache?.has(item.path) || this.cachedDirectory(mode,item.path,0)) loads.push(() => row.loadChildren(expandChain));
+            else if (!row.openObserver) {
+              const observer = row.openObserver = new IntersectionObserver(entries => {
+                if (!entries.some(value => value.isIntersecting) || !row.open || this.navigation !== view.node) return;
+                observer.disconnect(); view.observers.delete(observer); row.openObserver = undefined; row.loadChildren();
+              },{root:view.node});
+              view.observers.add(observer); observer.observe(row.firstElementChild);
+            }
+          }
+        } else {
+          row = old?.signature === signature ? old : this.createFileButton(item,mode);
+          row.signature = signature;
+          if (old && old !== row && old === active) focus = row;
+        }
+        rows.set(item.path,row);
+      }
+      for (const [key,row] of directory.rows) if (rows.get(key) !== row && row.dataset.directory) {
+        if (row.openObserver) { row.openObserver.disconnect(); view.observers.delete(row.openObserver); }
+        this.forgetDirectory(view,row.lastElementChild);
+      }
+      directory.rows = rows;
+      view.pages.set(entry,records.length);
+      if (directory.observer) { directory.observer.disconnect(); view.observers.delete(directory.observer); directory.observer = undefined; }
+      if (records.length < data.totalPages && records.length >= (view.restorePages.get(entry) || 1)) {
+        const continuation = element('div',Math.min(records.length*100,data.total)+'/'+data.total+' · 向下滚动加载','navigation-message navigation-continuation');
+        continuation.setAttribute('role','status');
+        const observer = directory.observer = new IntersectionObserver(entries => {
+          if (!entries.some(item => item.isIntersecting) || this.navigation !== view.node || view.node.clientHeight <= 0) return;
+          for (let parent = continuation.parentElement?.closest('details'); parent; parent = parent.parentElement.closest('details')) if (!parent.open) return;
+          continuation.loadNext();
+        },{root:view.node,rootMargin:conserveData()?'0px':'120px 0px'});
+        continuation.loadNext = () => {
+          if (continuation.loading) return continuation.loading;
+          if (!continuation.isConnected || generation !== view.generation) return;
+          observer.disconnect(); view.observers.delete(observer); continuation.remove();
+          return continuation.loading = this.loadDirectory(container,entry,records.length,generation,mode);
+        };
+        view.observers.add(observer); observer.observe(continuation); messages.push(continuation);
+      }
+      directory.failure = undefined;
+      const nodes = [...rows.values(),...messages], keep = new Set(nodes);
+      for (const child of [...container.children]) if (!keep.has(child)) child.remove();
+      let next = container.firstElementChild;
+      for (const node of nodes) { if (node !== next) container.insertBefore(node,next); next = node.nextElementSibling; }
+      if (view.node === this.navigation && view.node.clientHeight > 0) { this.reserveTreeScroll(top); view.node.scrollTop = top; }
+      (focus || (active && container.contains(active) && document.activeElement !== active ? active : undefined))?.focus({preventScroll:true});
+      return loads.map(load => load());
+    }
+    createDirectoryRow(view,entry,mode,generation) {
+      const details = element('details'), summary = element('summary'), children = element('div');
+      details.dataset.directory = entry; summary.dataset.tooltip = entry; summary.dataset.tooltipOverflow = ':scope > span:first-of-type'; details.append(summary,children);
+      details.loadChildren = (chain = false) => {
+        if (generation !== view.generation || details.blocked) return;
+        if (details.openObserver) { details.openObserver.disconnect(); view.observers.delete(details.openObserver); details.openObserver = undefined; }
+        if (!children.directoryState) return this.loadDirectory(children,entry,0,generation,mode,chain);
+        if (children.directoryState.dirty) this.queueFileSync({paths:[entry]});
+        if (chain && !children.directoryState.pending) return this.expandSingleDirectory(children);
+        return children.loading;
+      };
+      details.addEventListener('toggle',() => {
+        if (generation !== view.generation || !view.node.contains(details)) return;
+        const changed = view.expanded.has(entry) !== details.open;
+        if (details.open) {
+          view.expanded.add(entry);
+          if (changed || !details.openObserver) details.loadChildren(changed);
+        } else view.expanded.delete(entry);
+        const app = this.closest('agentbot-workspace');
+        if (changed && app?.filesPanel === this && !app.restoring) app.persistHistory(); else this.queuePersist();
+      });
+      const warm = () => this.warmDirectory(mode,entry);
+      summary.addEventListener('pointerenter',warm); summary.addEventListener('focus',warm);
+      return details;
+    }
+    warmDirectory(mode,entry) {
+      const view = this.navigationView(mode);
+      if (conserveData() || !this.liveReady || this.hidden || !this.isConnected || view.directoryCache || this.cachedDirectory(mode,entry,0)) return;
+      if (this.directoryReads?.has(this.directoryKey(mode,entry,0)) || (this.warming || 0) >= 3) return;
+      this.warming = (this.warming || 0)+1;
+      void this.fetchDirectory(mode,entry,0).catch(() => {}).finally(() => { this.warming--; });
+    }
+    warmDirectories() {
+      if (conserveData() || !this.liveReady || this.hidden || this.warmTimer) return;
+      this.warmTimer = setTimeout(() => {
+        this.warmTimer = undefined;
+        if (this.hidden || !this.isConnected || !this.liveReady || document.hidden || this.navigation.clientHeight <= 0) return;
+        this.warmChildren(this.navigationView(this.listMode),this.listMode);
+      },220);
+    }
+    warmChildren(view,mode) {
+      if (view.directoryCache || this.warmedMode === mode) return;
+      const root = view.directories.get(''); if (!root?.records.length) return;
+      this.warmedMode = mode;
+      for (const row of [...root.rows.values()].filter(row => row.dataset.directory && !row.blocked && !row.open).slice(0,3)) this.warmDirectory(mode,row.dataset.directory);
+    }
+    directoryVisible(view,directory) {
+      if (!directory.entry) return true;
+      if (this.navigation !== view.node || view.node.clientHeight <= 0) return false;
+      for (let parent = directory.container.closest('details'); parent; parent = parent.parentElement.closest('details')) if (!parent.open) return false;
+      const region = directory.container.parentElement.getBoundingClientRect(), viewport = view.node.getBoundingClientRect();
+      return region.bottom >= viewport.top && region.top <= viewport.bottom;
+    }
+    pageVisible(view,directory,page) {
+      const entries = directory.records[page].entries, first = directory.rows.get(entries[0]?.path), last = directory.rows.get(entries.at(-1)?.path);
+      if (!first || !last) return false;
+      const viewport = view.node.getBoundingClientRect();
+      return first.getBoundingClientRect().top <= viewport.bottom && last.getBoundingClientRect().bottom >= viewport.top;
+    }
+    resumeDirtyDirectories() {
+      const view = this.navigationView(this.listMode);
+      const paths = [...view.directories.values()].filter(directory => this.directoryVisible(view,directory)
+        && (directory.dirty || [...directory.dirtyPages || []].some(page => this.pageVisible(view,directory,page)))).map(directory=>directory.entry);
+      if (paths.length || view.needsSync) this.queueFileSync(view.needsSync?{reset:true}:{paths});
+    }
+    queueFileSync(change) {
+      const queued = this.fileChanges ??= {paths:new Set(),git:false,reset:false};
+      queued.git ||= Boolean(change.git); queued.reset ||= Boolean(change.reset);
+      for (const entry of change.paths || []) { if (queued.paths.size >= 64) { queued.reset = true; queued.paths.clear(); break; } queued.paths.add(entry); }
+      if (this.syncTimer || this.syncingFiles || this.hidden || !this.isConnected || document.hidden) return;
+      const delay = conserveData() ? Math.max(350,2000-(Date.now()-(this.lastFileSync || 0))) : 350;
+      this.syncTimer = setTimeout(async () => {
+        this.syncTimer = undefined;
+        if (this.hidden || !this.isConnected || document.hidden) return;
+        const update = this.fileChanges, nav = this.navigationViews;
+        this.fileChanges = undefined; this.syncingFiles = true; this.lastFileSync = Date.now();
+        try {
+          const mode = this.listMode;
+          this.navigationView(mode === 'files'?'changes':'files').needsSync = true;
+          if (this.navigation.clientHeight > 0) {
+            await this.refreshTree(mode,update);
+            if (nav === this.navigationViews && !this.hidden && this.isConnected && this.listMode === 'files') await this.updateChangesSummary();
+          } else this.navigationView(mode).needsSync = true;
+          if (nav !== this.navigationViews || this.hidden || !this.isConnected) return;
+          this.updateChangedPreviews(update);
+          this.warmDirectories();
+        } finally {
+          this.syncingFiles = false;
+          if (this.fileChanges) this.queueFileSync({});
+        }
+      },350);
+    }
+    async refreshTree(mode,change,manual = false) {
+      const view = this.navigationView(mode);
+      if (view.refreshing) { if (!manual) await view.refreshing; else { await view.refreshing; if (this.isConnected && this.navigationViews.get(mode) === view) return this.refreshTree(mode,change,true); } return; }
+      const work = async () => {
+        if (!view.ready && view.loading) await view.loading;
+        if (!this.isConnected || this.navigationViews.get(mode) !== view) return;
+        const generation = view.generation;
+        const current = () => this.isConnected && view.generation === generation;
+        const root = view.directories.get(''), lean = !manual && conserveData();
+        let rootData;
+        try {
+          rootData = await this.fetchDirectory(mode,'',0,manual);
+          if (!current()) return;
+          if (!root) { if (mode === 'changes') this.applyChangesMetadata(rootData); view.needsSync = false; return; }
+          this.cacheMetadata(view,rootData);
+        } catch (error) {
+          if (current() && root) this.directoryFailure(view,root,error,() => this.refreshTree(mode,change,true));
+          else if (current() && mode === 'changes' && !this.querySelector('[data-list=changes] .count-badge').textContent) this.showChangesCountError(error);
+          return;
+        }
+        const matches = entry => change.reset || change.git || mode === 'changes' || !entry || [...change.paths].some(value => {
+          const key = this.pathKey(value), folder = this.pathKey(entry);
+          return key === folder || key.startsWith(folder+'/') || folder.startsWith(key+'/');
+        });
+        const directories = [...view.directories.values()].filter(directory => {
+          if (!directory.dirty && !matches(directory.entry)) return false;
+          if (!manual && !this.directoryVisible(view,directory)) { directory.dirty = true; return false; }
+          return true;
+        });
+        const refresh = async directory => {
+          const {entry,container} = directory;
+          if (directory.pending) await container.loading;
+          if (!current() || view.directories.get(entry) !== directory) return;
+          try {
+            const full = view.directoryCache?.get(entry);
+            if (view.directoryCache && !full) return;
+            const first = full || (!entry ? rootData : await this.fetchDirectory(mode,entry,0));
+            const records = [first], count = Math.min(first.totalPages,Math.max(directory.records.length,view.restorePages.get(entry) || 1));
+            directory.dirtyPages = new Set();
+            for (let page = 1; page < count; page++) {
+              if (!current() || view.directories.get(entry) !== directory) return;
+              const previous = directory.records[page];
+              if (!manual && previous && !this.pageVisible(view,directory,page)) {
+                records.push(previous); directory.dirtyPages.add(page); continue;
+              }
+              const data = await this.fetchDirectory(mode,entry,page);
+              if (data.page !== page) break;
+              records.push(data);
+            }
+            if (!current() || view.directories.get(entry) !== directory) return;
+            directory.dirty = false;
+            const unchanged = !directory.failure && directory.records.length === records.length && records.every((data,index) => data === directory.records[index]);
+            if (!unchanged) {
+              directory.records = records; view.failures.delete(entry); view.restorePages.delete(entry);
+              await Promise.all(this.renderDirectory(view,directory,mode));
+            }
+          } catch (error) {
+            if (current() && view.directories.get(entry) === directory && error.status !== 404) this.directoryFailure(view,directory,error,() => this.refreshTree(mode,change,true));
+          }
+        };
+        if (root) await refresh(root);
+        let next = 1;
+        await Promise.all(Array.from({length:Math.min(lean?1:3,directories.length-1)},async () => {
+          while (current() && next < directories.length) await refresh(directories[next++]);
+        }));
+        if (!current()) return;
+        view.needsSync = false;
+        if (view.query) void this.filterNavigation(mode,true);
+        this.updateCurrentFile(); this.queuePersist();
+      };
+      view.refreshing = work();
+      try { await view.refreshing; } finally { view.refreshing = undefined; }
+    }
+    updateChangedPreviews(change) {
+      const matches = tab => change.reset || change.git || [...change.paths].some(value => {
+        const key = this.pathKey(value), entry = this.pathKey(tab.path);
+        return entry === key || entry.startsWith(key+'/');
+      });
+      const revision = {};
+      for (const views of this.views.values()) for (const tab of views.values()) if (['file','diff'].includes(tab.kind) && tab.source === (this.explorerDirectory || undefined) && matches(tab)) tab.stale = revision;
+      const tab = this.tabs.get(this.activeKey);
+      if (tab?.stale) void this.refreshLivePreview(tab);
+    }
+    async refreshLivePreview(tab) {
+      const visible = () => this.isConnected && !this.hidden && !document.hidden && this.content.clientHeight > 0;
+      if (!visible() || !tab.preview || this.loadingTab || this.livePreview || this.toolbar.contains(document.activeElement)) return;
+      const generation = this.generation, revision = tab.stale, preview = tab.preview;
+      this.livePreview = true;
+      const current = () => visible() && generation === this.generation && tab.stale === revision && this.tabs.get(this.activeKey) === tab;
+      const hint = this.toolbar.querySelector('.launch-hint');
+      try {
+        let etag;
+        const data = await this.request(tab.kind,{entry:tab.path,mode:tab.mode,original:tab.original},undefined,
+          {etag:preview.etag,data:preview}, value => { etag = value; },this.previewApi(tab.source));
+        if (!current() || this.toolbar.contains(document.activeElement)) return;
+        if (data.html === preview.html && JSON.stringify(data.change) === JSON.stringify(preview.change)
+          && data.gitError === preview.gitError && data.canViewFile === preview.canViewFile) {
+          preview.etag = etag; tab.stale = undefined;
+          if (hint) { hint.textContent = data.gitError ? '读取 Git 状态失败：'+data.gitError : ''; hint.hidden = !data.gitError; }
+        } else { this.saveScroll(); await this.loadTab(tab,true,{...data,etag}); }
+      } catch (error) {
+        if (current() && hint) { hint.textContent = error.status === 404 ? '该文件已移动或删除，下方保留上一次预览。' : '预览暂未更新：'+error.message; hint.hidden = false; }
+      } finally {
+        this.livePreview = false;
+        const active = this.tabs.get(this.activeKey);
+        if (active?.stale && active.stale !== revision) void this.refreshLivePreview(active);
+      }
     }
     activateTab(key) {
+      if (key !== this.activeKey) this.clearPreviewCaret();
       this.activeKey = key; this.recentTabs = this.recentTabs.filter(current => current !== key && this.tabs.has(current));
       if (key) this.recentTabs.push(key);
     }
-    tabView(key, path, kind, original) {
+    tabView(key, path, kind, original, source) {
       let views = this.views.get(key); if (!views) { views = new Map(); this.views.set(key,views); }
-      const viewKey = kind+':'+path; let tab = views.get(viewKey);
-      if (!tab) { tab = {key,path,kind,original,mode:'all',scrollTop:0,scrollLeft:0}; views.set(viewKey,tab); }
+      const viewKey = previewKey(kind,path,source); let tab = views.get(viewKey);
+      if (!tab) { tab = {key,path,kind,original,source,mode:'all',scrollTop:0,scrollLeft:0}; views.set(viewKey,tab); }
       return tab;
     }
     showTab(tab) {
@@ -855,14 +2279,15 @@
       this.renderTabs(); this.restoreScroll(); this.loadTab(tab);
     }
     closeViews(key) { for (const tab of this.views.get(key)?.values() || []) { tab.titleController?.abort(); tab.frame?.remove(); tab.frame = tab.preview = undefined; } this.views.delete(key); }
-    openFile(path, kind, original, hash, replaceKey) {
+    openFile(path, kind, original, hash, replaceKey, source) {
       this.navigate(() => {
         this.saveScroll(); this.dataset.view = 'content';
-        let tab = [...this.tabs.values()].find(tab => this.pathKey(tab.path) === this.pathKey(path) && tab.kind === kind);
-        if (tab && ['file','diff'].includes(kind)) { if (original !== undefined) tab.original = original; if (hash) tab.hash = tab.requestedHash = hash; this.showTab(tab); this.revealActiveTab(); return; }
+        const root = this.previewRoot(source);
+        let tab = [...this.tabs.values()].find(tab => tab.kind === kind && tab.source === source && projectPath(tab.path,root) === projectPath(path,root));
+        if (tab && ['file','diff','directory'].includes(kind)) { if (original !== undefined) tab.original = original; if (hash) tab.hash = tab.requestedHash = hash; this.showTab(tab); this.revealActiveTab(); return; }
         const replace = replaceKey === this.activeKey && this.tabs.get(replaceKey)?.kind === 'new';
         if (!tab || replace) {
-          tab ??= this.tabView(replace?replaceKey:kind==='new'?path:instanceId(),path,kind,original);
+          tab ??= this.tabView(replace?replaceKey:kind==='new'?path:instanceId(),path,kind,original,source);
           const key = tab.key;
           const tabs = new Map();
           for (const [currentKey,current] of this.tabs) {
@@ -881,46 +2306,111 @@
       });
     }
     openNew() { this.openFile(instanceId(),'new'); }
-    navigateAddress(path, kind, tabKey, hash) {
+    prepareAddressFile() {
+      if (this.choosingDirectory && this.treeApi) this.showDirectoryChooser(false);
+      this.selectList('files');
+      if (this.navigationView('files').query) { this.search.value = ''; this.setFilter(''); }
+    }
+    openAndRevealFile(path) {
+      this.navigate(() => { this.prepareAddressFile(); this.openFile(path,'file'); });
+      void this.revealCurrentFile(true,true);
+    }
+    addressSource(tab) { return tab?.kind === 'new' ? this.explorerDirectory || undefined : tab?.source; }
+    navigateAddress(path, kind, tabKey, hash, source) {
       this.navigate(() => {
         const current = this.tabs.get(tabKey);
         if (kind === 'file') {
-          const existing = [...this.tabs.values()].find(tab => tab.kind === 'file' && this.pathKey(tab.path) === this.pathKey(path));
-          if (existing) { current.draft = existing.draft = undefined; this.openFile(path,kind,undefined,hash); return; }
+          if (source === (this.explorerDirectory || undefined)) this.prepareAddressFile();
+          const root = this.previewRoot(source);
+          const existing = [...this.tabs.values()].find(tab => tab.kind === kind && tab.source === source && projectPath(tab.path,root) === projectPath(path,root));
+          if (existing) { current.draft = existing.draft = undefined; this.openFile(path,kind,undefined,hash,undefined,source); return; }
         }
-        this.saveScroll(); const tab = this.tabView(tabKey,path,kind); current.draft = tab.draft = undefined;
+        this.saveScroll(); const tab = this.tabView(tabKey,path,kind,undefined,source); current.draft = tab.draft = undefined;
         if (kind === 'file') tab.hash = tab.requestedHash = hash;
         this.showTab(tab);
+      });
+      if (kind === 'file') void this.revealCurrentFile(true,true,true);
+    }
+    navigateDirectoryAddress(path, tabKey, entry) {
+      this.navigate(() => {
+        this.saveScroll();
+        const current = this.tabs.get(tabKey);
+        const tab = [...this.tabs.values()].find(tab => tab.kind === 'directory' && tab.path === path) || this.tabView(tabKey,path,'directory');
+        current.draft = tab.draft = undefined;
+        tab.directoryEntry = entry;
+        tab.pendingDirectoryEntry = true;
+        this.showTab(tab); this.revealActiveTab();
       });
     }
     async openAddress(value, source, tabKey, selectedPath) {
       const current = this.tabs.get(tabKey), picker = this.addressPicker; if (!current || tabKey !== this.activeKey || !picker) return;
+      current.draft = value;
       picker.lookupController?.abort(); const submission = picker.submission = (picker.submission || 0)+1;
       const pane = this.closest('agentbot-workspace').dataset.pane, view = this.dataset.view;
       const active = () => this.addressPicker === picker && picker.submission === submission && picker.input.isConnected && picker.input.value === value && this.activeKey === tabKey && this.tabs.get(tabKey) === current && this.dataset.view === view && this.closest('agentbot-workspace').dataset.pane === pane;
       this.hideAddressSuggestions(picker);
       try {
-        const input = value.trim(); if (!input) throw new Error('请输入项目文件路径或 HTTP / HTTPS 网址。');
+        const input = value.trim().replace(/^"(.+)"$/u,'$1'); if (!input) throw new Error('请输入本地文件、目录路径或 HTTP / HTTPS 网址。');
 
-        if (input.startsWith('#')) {
-          if (['file','diff'].includes(current.kind)) { this.navigate(() => { current.draft = undefined; current.hash = current.requestedHash = input; this.restoreHash(current); }); return; }
-          if (current.kind === 'web') { this.navigateAddress(webAddress(new URL(input,current.path).toString()),'web',tabKey); return; }
+        const scope = this.addressSource(current), api = this.previewApi(scope);
+        const base = current.kind === 'directory' ? this.directory(current.path)?.path : this.previewRoot(scope);
+        if (['file','diff'].includes(current.kind)) {
+          const line = parseAddressLine(input);
+          const sameFile = line && (!line.path || projectPath(line.path.replaceAll('\\','/'),base) === projectPath(current.path,base));
+          const hash = input.startsWith('#') ? input : sameFile ? line.hash : undefined;
+          if (hash) { this.navigate(() => { current.draft = undefined; current.hash = current.requestedHash = hash; this.restoreHash(current); }); return; }
         }
-        const target = fileAddress(input,this.projectRoot);
-        if (selectedPath !== undefined) { this.navigateAddress(selectedPath,'file',tabKey,this.pathKey(target?.path) === this.pathKey(selectedPath)?target?.hash:undefined); return; }
+        if (input.startsWith('#') && current.kind === 'web') { this.navigateAddress(webAddress(new URL(input,current.path).toString()),'web',tabKey); return; }
+        const hostPath = localAddress(input) ? input : base && /^\.{1,2}(?:[\\/]|$)/u.test(input)
+          ? base.replace(/[\\/]+$/u,'')+'/'+input.replaceAll('\\','/') : undefined;
+        const canOpenLocal = Boolean(hostPath && (appBase || embedded && window.parent !== window));
+        let target;
+        try { if (api && base && current.kind !== 'directory') target = fileAddress(input,base); }
+        catch (error) { if (!canOpenLocal) throw error; }
+        if (selectedPath !== undefined) { this.navigateAddress(selectedPath,'file',tabKey,projectPath(target?.path,base) === projectPath(selectedPath,base)?target?.hash:undefined,scope); return; }
         if (target) {
           picker.lookupController = new AbortController(); picker.input.setAttribute('aria-busy','true');
           let entry = target.path; if (target.literal) try { entry = relativePath(target.literal); } catch {}
-          let data = await this.request('address',{entry},picker.lookupController), hash = entry === target.path?target.hash:undefined;
+          let data = await this.request('address',{entry},picker.lookupController,undefined,undefined,api), hash = entry === target.path?target.hash:undefined;
           if (!active()) return;
           if (data.exact === undefined && entry !== target.path) {
-            data = await this.request('address',{entry:target.path},picker.lookupController); hash = target.hash;
+            data = await this.request('address',{entry:target.path},picker.lookupController,undefined,undefined,api); hash = target.hash;
             if (!active()) return;
           }
-          if (data.exact !== undefined) { this.navigateAddress(data.exact,'file',tabKey,hash); return; }
+          if (data.exact !== undefined) { this.navigateAddress(data.exact,'file',tabKey,hash,scope); return; }
         }
+        if (canOpenLocal) {
+          if (!active()) return;
+          if (embedded) {
+            window.parent.postMessage({type:'agentbot-workspace-open-local-directory',address:hostPath},window.location.origin);
+            return;
+          }
+          const sessions = this.closest('agentbot-workspace').sessions;
+          picker.lookupController = new AbortController(); picker.input.setAttribute('aria-busy','true');
+          await sessions?.sessionCheck;
+          if (!active()) return;
+          if (!sessions?.csrf) throw Object.assign(new Error('登录工作台后即可打开外部路径。'),{login:true});
+          const {entry,...directory} = await sessions.fetch('/directory',{body:{address:hostPath},signal:picker.lookupController.signal});
+          if (!active()) return;
+          const id = localDirectoryPrefix+directory.id; this.localDirectories.set(id,directory);
+          this.navigateDirectoryAddress(id,tabKey,entry);
+          return;
+        }
+        if (embedded) throw new Error('未找到对应的目录内文件。');
         if (active()) this.navigateAddress(addressTarget(input),'web',tabKey);
-      } catch (error) { if (active()) { source.textContent = error.message; source.hidden = false; source.classList.add('workspace-address-error'); } }
+      } catch (error) {
+        if (active()) {
+          source.textContent = error.message; source.hidden = false; source.classList.add('workspace-address-error');
+          if (error.login) {
+            const login = element('button','登录'); login.type = 'button';
+            login.onclick = () => {
+              const app = this.closest('agentbot-workspace');
+              app.sessions.showLogin(() => app.navigate(() => app.selectPane('files')));
+            };
+            source.append(' ',login);
+          }
+        }
+      }
       finally { if (this.addressPicker === picker && picker.submission === submission) picker.input.removeAttribute('aria-busy'); }
     }
     hideAddressSuggestions(picker = this.addressPicker) {
@@ -946,8 +2436,10 @@
     }
     async suggestAddress(picker, direction) {
       this.hideAddressSuggestions(picker); const value = picker.input.value, input = value.trim();
-      let target; try { target = input && !input.startsWith('#') ? fileAddress(input,this.projectRoot) : undefined; } catch { return; }
-      const query = (target?.literal || target?.path)?.replaceAll('\\','/'); if (!query) return; try { relativePath(query); } catch { return; }
+      const tab = this.tabs.get(picker.key), source = this.addressSource(tab), root = this.previewRoot(source), api = this.previewApi(source);
+      if (tab?.kind === 'directory') return;
+      let target; try { target = api && root && input && !input.startsWith('#') ? fileAddress(input,root) : undefined; } catch { return; }
+      const query = target?.query; if (!query) return; try { relativePath(query); } catch { return; }
       const sequence = picker.sequence, active = () => this.addressPicker === picker && sequence === picker.sequence && picker.input.isConnected && picker.input.value === value;
       picker.value = value;
       const show = (items, message, error = false) => {
@@ -955,7 +2447,8 @@
         picker.items = items; picker.list.replaceChildren(); picker.list.hidden = false; picker.input.setAttribute('aria-expanded','true'); picker.input.removeAttribute('aria-busy');
         for (const [index,item] of items.entries()) {
           const option = element('button',undefined,'address-option'); option.type = 'button'; option.tabIndex = -1; option.id = picker.list.id+'-'+index;
-          option.setAttribute('role','option'); option.setAttribute('aria-selected','false'); option.title = item.path; option.append(fileIcon(item.path),element('span',item.path));
+          option.setAttribute('role','option'); option.setAttribute('aria-selected','false'); option.dataset.tooltip = item.path;
+          option.dataset.tooltipOverflow = ':scope > span'; option.append(fileIcon(item.path),element('span',item.path));
           option.onpointerdown = event => { if (event.button === 0) event.preventDefault(); };
           option.onclick = () => { if (active() && option.isConnected && !picker.list.hidden) this.openAddress(value,picker.hint,picker.key,item.path); };
           picker.list.append(option);
@@ -964,7 +2457,7 @@
         if (direction && items.length) this.selectAddressOption(picker,direction > 0?0:items.length-1);
       };
       if (query.length > 160) { show([],'路径较长，请输入完整路径后按回车。'); return; }
-      const preloaded = this.navigationViews.get('files')?.preloaded;
+      const preloaded = api === this.treeApi ? this.navigationViews.get('files')?.preloaded : undefined;
       if (preloaded) {
         const matches = preloaded.filter(item => !item.directory && !item.blocked && item.path.toLowerCase().includes(query.toLowerCase())).sort((a,b) => a.path.localeCompare(b.path,undefined,{numeric:true}));
         show(matches.slice(0,20),matches.length > 20?'还有更多匹配，请继续输入路径。':matches.length?'':'没有匹配的文件；按回车打开输入地址。'); return;
@@ -974,13 +2467,14 @@
         if (!active()) return;
         picker.controller = new AbortController();
         try {
-          const data = await this.request('address',{entry:query,query},picker.controller);
+          const data = await this.request('address',{entry:query,query},picker.controller,undefined,undefined,api);
           if (!active()) return;
           show(data.entries,data.truncated?'匹配结果未完整显示，请继续输入路径。':data.entries.length?'':'没有匹配的文件；按回车打开输入地址。');
         } catch (error) { if (active()) show([],'读取匹配文件失败：'+error.message,true); }
       },180);
     }
-    tabTitle(tab) { return tab.kind === 'new'?'新标签':tab.kind === 'terminal'?'Terminal':tab.kind === 'web'?tab.pageTitle || tab.path:tab.path.split('/').pop(); }
+    directory(id) { return isLocalDirectory(id) ? this.localDirectories.get(id) : this.taskDirectories?.find(item => item.id === id); }
+    tabTitle(tab) { return tab.kind === 'directory'?this.directory(tab.path)?.name || '任务目录':tab.kind === 'new'?'新标签':tab.kind === 'terminal'?'Terminal':tab.kind === 'web'?tab.pageTitle || tab.path:tab.path.split('/').pop(); }
     async loadWebTitle(tab, refresh = false) {
       if (tab.titleRead && !refresh) return;
       tab.titleRead = true; tab.titleController?.abort(); const controller = tab.titleController = new AbortController();
@@ -997,13 +2491,13 @@
       const current = this.tabs.get(this.activeKey), framed = Boolean(current?.frame);
       this.dataset.fileTab = String(Boolean(current && ['file','diff'].includes(current.kind)));
       if (this.dataset.fileTab === 'false') this.explorerToggle.remove();
-      this.dataset.specialTab = String(Boolean(current && ['new','web','terminal'].includes(current.kind)));
+      this.dataset.specialTab = String(Boolean(current && ['new','web','terminal','directory'].includes(current.kind)));
       this.frameLayer.hidden = !framed; this.content.hidden = framed;
       for (const views of this.views.values()) for (const tab of views.values()) if (tab.frame) {
         tab.frame.hidden = tab.frame !== current?.frame;
-        if (tab.kind === 'terminal') {
-          const visible = !tab.frame.hidden && tab.frame.clientHeight > 0;
-          const start = visible && tab.frameReady && tab.startTerminal === true;
+        if (tab.kind === 'terminal' || tab.kind === 'directory') {
+          const visible = !this.hidden && !tab.frame.hidden && tab.frame.clientHeight > 0;
+          const start = visible && tab.kind === 'terminal' && tab.frameReady && tab.startTerminal === true;
           tab.frame.contentWindow?.postMessage({type:'agentbot-workspace-visibility',visible,start},window.location.origin);
           if (start) tab.startTerminal = false;
         }
@@ -1013,7 +2507,7 @@
       this.disposeAddressPicker();
       const address = element('div',undefined,'workspace-address'), field = element('div',undefined,'workspace-address-field'), input = element('input'), list = element('div',undefined,'address-options');
       list.id = 'workspace-address-options-'+instanceId(); list.setAttribute('role','listbox'); list.setAttribute('aria-label','匹配的项目文件'); list.hidden = true;
-      input.placeholder = '文件路径或 https://…'; input.setAttribute('aria-label','文件路径或网页地址'); input.maxLength = 4096; input.autocomplete = 'off'; input.spellcheck = false;
+      input.placeholder = embedded ? '文件或目录路径' : '文件、目录或 https://…'; input.setAttribute('aria-label',embedded ? '文件路径' : '文件路径或网页地址'); input.maxLength = 4096; input.autocomplete = 'off'; input.spellcheck = false;
       input.setAttribute('role','combobox'); input.setAttribute('aria-autocomplete','list'); input.setAttribute('aria-controls',list.id); input.setAttribute('aria-expanded','false');
       this.addressInput = input; this.updateAddress();
       const picker = this.addressPicker = {input,list,field,hint,key:tab.key,sequence:0,items:[],index:-1};
@@ -1036,10 +2530,96 @@
       };
       field.append(input,list); address.append(this.navigationBack,this.navigationForward,field); this.toolbar.append(address); return input;
     }
-    updateAddress() { const tab = this.tabs.get(this.activeKey); if (this.addressInput && tab) this.addressInput.value = tab.draft ?? (['file','diff'].includes(tab.kind)?tab.path+(tab.hash || ''):tab.kind==='web'?tab.path:''); }
+    updateAddress() {
+      const tab = this.tabs.get(this.activeKey); if (!this.addressInput || !tab) return;
+      const suffix = (tab.hash || '').replace(/^#L(\d+)$/u,':$1');
+      this.addressInput.value = tab.draft ?? (['file','diff'].includes(tab.kind)?tab.path+suffix:tab.kind==='web'?tab.path:tab.kind==='directory'?this.directory(tab.path)?.path || '':'');
+    }
+    setTaskDirectories(directories = []) {
+      if (JSON.stringify(this.taskDirectories) === JSON.stringify(directories)) return;
+      this.taskDirectories = directories;
+      if (this.choosingDirectory) this.renderDirectoryPanel();
+      for (const views of this.views.values()) for (const tab of views.values()) {
+        if (tab.kind === 'directory' && !isLocalDirectory(tab.path) && !this.directory(tab.path) && tab.frame) {
+          tab.frame.remove(); tab.frame = undefined;
+        }
+      }
+      this.renderTabs();
+      const current = this.tabs.get(this.activeKey);
+      if (current?.kind === 'new' && current.launch) this.renderTaskDirectories(current);
+      else if (current?.kind === 'directory' && !isLocalDirectory(current.path)) this.loadDirectoryTab(current);
+    }
+    renderTaskDirectories(tab) {
+      tab.launch.querySelector('.launch-directories')?.remove();
+      if (!this.taskDirectories?.length) return;
+      const section = element('section',undefined,'launch-directories'), list = element('ul');
+      section.append(element('h3','任务目录'),list);
+      for (const directory of this.taskDirectories) {
+        const row = element('li'), button = element('button',undefined,'launch-directory');
+        const label = element('span',undefined,'launch-directory-label');
+        label.append(element('strong',directory.name),element('span',directory.path,'launch-directory-path'));
+        button.append(icon('folder'),label);
+        button.dataset.tooltip = directory.path; button.dataset.tooltipOverflow = '.launch-directory-path';
+        button.onclick = () => this.openFile(directory.id,'directory',undefined,undefined,tab.key);
+        row.append(button); list.append(row);
+      }
+      tab.launch.append(section);
+    }
+    syncDirectoryEntry(tab) {
+      if (!tab.frameReady || !tab.frame || !tab.pendingDirectoryEntry && tab.frameEntry === tab.directoryEntry) return;
+      tab.frame.contentWindow?.postMessage({type:'agentbot-workspace-directory-entry',entry:tab.directoryEntry},window.location.origin);
+      tab.frameEntry = tab.directoryEntry; tab.pendingDirectoryEntry = false;
+    }
+    async loadDirectoryTab(tab, controller) {
+      this.toolbar.hidden = false; this.toolbar.replaceChildren();
+      const hint = element('p',undefined,'launch-hint'); hint.hidden = true; hint.setAttribute('role','status');
+      const input = this.renderAddress(tab,hint);
+      const list = iconControl('button','tree','返回主文件列表','mobile-list'); list.onclick = () => this.showList();
+      this.toolbar.append(list,hint);
+      this.content.replaceChildren();
+      const local = isLocalDirectory(tab.path);
+      let directory = this.directory(tab.path);
+      const current = () => input.isConnected && this.tabs.get(this.activeKey) === tab && !controller?.signal.aborted;
+      if (local && !directory && appBase) {
+        this.notice(this.content,'正在打开目录…');
+        const sessions = this.closest('agentbot-workspace').sessions;
+        try {
+          await sessions?.sessionCheck;
+          if (!current()) return;
+          if (!sessions?.csrf) throw new Error('登录工作台后可在地址栏重新打开此目录。');
+          directory = await sessions.fetch('/directory',{params:{local:tab.path.slice(localDirectoryPrefix.length),info:1},signal:controller?.signal});
+          if (!current()) return;
+          this.localDirectories.set(tab.path,directory); this.renderTabs();
+          this.updateAddress(); this.content.replaceChildren();
+        } catch (error) {
+          if (current()) this.notice(this.content,error.message);
+          return;
+        }
+      }
+      if (!directory || !appBase || !local && !this.taskId) {
+        this.content.append(element('div',this.taskDirectories === undefined ? '登录并打开任务后可浏览此目录。' : '此目录已从当前任务移除。','content-empty'));
+      } else if (!tab.frame) {
+        const url = new URL(appBase+'/directory',window.location.href);
+        if (local) url.searchParams.set('local',directory.id);
+        else { url.searchParams.set('task',this.taskId); url.searchParams.set('directory',directory.id); }
+        if (tab.directoryEntry) {
+          url.searchParams.set('entry',tab.directoryEntry); url.searchParams.set('reveal','1');
+        }
+        const frame = element('iframe',undefined,'workspace-frame'); frame.title = '浏览目录 '+directory.name;
+        frame.referrerPolicy = 'no-referrer'; frame.src = url.href;
+        tab.frame = frame; tab.frameReady = false; tab.frameEntry = tab.directoryEntry; tab.pendingDirectoryEntry = false;
+        frame.addEventListener('load',() => {
+          tab.frameReady = true; this.syncFrames(); this.syncDirectoryEntry(tab);
+          this.closest('agentbot-workspace')?.annotations?.syncFrame(tab);
+        });
+        this.frameLayer.append(frame);
+      }
+      this.renderedKey = tab.key; this.syncFrames();
+      this.syncDirectoryEntry(tab);
+    }
     async loadSpecialTab(tab, forceRefresh, generation, controller) {
       this.toolbar.hidden = false; this.toolbar.replaceChildren();
-      const hint = element('p',tab.kind === 'web'?'网页仍可能受网站嵌入策略、第三方 Cookie 或混合内容限制，可在新窗口打开。':'输入项目内文件路径或 HTTP / HTTPS 网址。','launch-hint'), input = this.renderAddress(tab,hint);
+      const hint = element('p',tab.kind === 'web'?'网页仍可能受网站嵌入策略、第三方 Cookie 或混合内容限制，可在新窗口打开。':appBase?'输入文件、目录路径或 HTTP / HTTPS 网址。':'输入项目内文件路径或 HTTP / HTTPS 网址。','launch-hint'), input = this.renderAddress(tab,hint);
       const actions = element('div',undefined,'workspace-view-actions'); this.toolbar.append(actions);
       const list = iconControl('button','tree','返回文件列表','mobile-list'); list.onclick = () => this.showList(); actions.append(list);
       if (tab.kind === 'new') {
@@ -1047,12 +2627,14 @@
           const launch = element('div',undefined,'workspace-launchpad'), actions = element('div',undefined,'launch-actions');
           for (const [kind,label] of [['file','打开文件'],['web','打开网页'],['terminal','打开 Terminal']]) {
             const button = element('button'); button.append(icon(kind),element('span',label)); button.dataset.launch = kind;
+            if (!this.fileApi && (kind === 'terminal' || kind === 'file' && !appBase)) button.disabled = true;
             actions.append(button);
           }
           launch.append(element('h2','新标签'),actions); tab.launch = launch;
         }
-        for (const button of tab.launch.querySelectorAll('[data-launch]')) button.onclick = () => { if (button.dataset.launch === 'terminal') this.openFile(tab.path,'terminal',undefined,undefined,tab.key); else { input.placeholder = button.dataset.launch === 'file'?'项目内完整文件路径':'网址（自动补齐协议）'; input.focus(); this.suggestAddress(this.addressPicker); } };
-        tab.launch.querySelector('.launch-hint')?.remove(); tab.launch.append(hint); this.content.replaceChildren(tab.launch); this.renderedKey = tab.key; this.syncFrames(); return;
+        for (const button of tab.launch.querySelectorAll('[data-launch]')) button.onclick = () => { if (button.dataset.launch === 'terminal') this.openFile(tab.path,'terminal',undefined,undefined,tab.key); else { input.placeholder = button.dataset.launch === 'file'?(appBase?'文件或目录路径':'项目内完整文件路径'):'网址（自动补齐协议）'; input.focus(); this.suggestAddress(this.addressPicker); } };
+        tab.launch.querySelector('.launch-hint')?.remove(); tab.launch.append(hint); this.renderTaskDirectories(tab);
+        this.content.replaceChildren(tab.launch); this.renderedKey = tab.key; this.syncFrames(); return;
       }
       const refresh = iconControl('button','refresh','刷新视图'); refresh.onclick = () => this.loadTab(tab,true); actions.append(refresh);
       try {
@@ -1076,7 +2658,7 @@
         } else if (forceRefresh) tab.frame.src = tab.frame.src;
         if (tab.kind === 'web') this.loadWebTitle(tab,forceRefresh);
         const external = iconControl('a','external','新窗口打开'); external.href = tab.path; if (tab.kind === 'terminal') external.href = tab.frame.src; external.target = '_blank'; external.rel = 'noopener noreferrer'; actions.append(external);
-        if (tab.kind === 'web') { const label = element('span','无法内嵌时在新窗口打开','frame-hint'); label.title = hint.textContent; actions.append(label); }
+        if (tab.kind === 'web') { const label = element('span','无法内嵌时在新窗口打开','frame-hint'); label.dataset.tooltip = hint.textContent; actions.append(label); }
         this.renderedKey = tab.key; this.syncFrames(); this.queuePersist();
       } catch (error) {
         if (!this.isConnected || generation !== this.generation) return;
@@ -1105,8 +2687,20 @@
     restoreScroll() {
       const current = this.tabs.get(this.activeKey);
       if (current && this.content.clientHeight > 0) { this.content.scrollTop = current.scrollTop; this.content.scrollLeft = current.scrollLeft; }
-      if (this.navigation.clientHeight > 0) { this.reserveTreeScroll(this.listScrollTop); this.navigation.scrollTop = this.listScrollTop; }
-      if (current && this.renderedKey === this.activeKey) this.restoreHash(current);
+      if (this.navigation.clientHeight > 0) {
+        const view = this.navigationView(this.listMode);
+        if (view.clampRestoredScroll && this.navigation === view.node) {
+          view.clampRestoredScroll = false;
+          this.reserveTreeScroll(0);
+          this.listScrollTop = Math.min(this.listScrollTop,Math.max(0,this.navigation.scrollHeight-this.navigation.clientHeight));
+        }
+        this.reserveTreeScroll(this.listScrollTop); this.navigation.scrollTop = this.listScrollTop;
+        if (this.liveReady) this.resumeDirtyDirectories();
+      }
+      if (current && this.renderedKey === this.activeKey) {
+        this.restoreHash(current);
+        if (current.stale) void this.refreshLivePreview(current);
+      }
       this.centerTreeTarget();
       this.updateDiffNavigation();
     }
@@ -1129,10 +2723,9 @@
     showList() {
       this.navigate(() => { this.saveScroll(); this.dataset.view = 'list'; this.restoreScroll(); this.syncFrames(); });
     }
-    diffBlockScrollTop(block) {
-      let end = block;
-      while (end.nextElementSibling?.matches('.diff-addition,.diff-deletion')) end = end.nextElementSibling;
-      const center = (block.getBoundingClientRect().top+end.getBoundingClientRect().bottom)/2;
+    diffBlockScrollTop(firstLine) {
+      const line = firstLine.getBoundingClientRect();
+      const center = (line.top+line.bottom)/2;
       const top = this.content.scrollTop+center-this.content.getBoundingClientRect().top-this.content.clientHeight/2;
       return Math.min(Math.max(0,top),Math.max(0,this.content.scrollHeight-this.content.clientHeight));
     }
@@ -1172,7 +2765,7 @@
         this.restoreScroll(); if (!retained) this.loadTab(tab);
       } else {
         this.tabController?.abort(); this.generation++; this.activeKey = this.renderedKey = undefined;
-        this.toolbar.hidden = true; this.syncFrames(); this.content.replaceChildren(element('div',this.fileApi?'选择一个文件或改动。':'此任务没有可浏览的项目目录。','content-empty')); this.renderTabs(); this.restoreScroll();
+        this.toolbar.hidden = true; this.syncFrames(); this.showExplorerEmpty(); this.renderTabs(); this.restoreScroll();
       }
     }
     renderTabs() {
@@ -1190,14 +2783,19 @@
           if (tab.key === this.activeKey) addedActive = true;
         }
         const select = row.querySelector('[role=tab]'), close = row.querySelector('.close-tab');
-        if (select.title !== tab.path || row.dataset.kind !== tab.kind) {
-          select.replaceChildren(['file','diff'].includes(tab.kind)?fileIcon(tab.path):icon(tab.kind),element('span',this.tabTitle(tab),'tab-name'));
+        if (select.dataset.tabPath !== tab.path || row.dataset.kind !== tab.kind) {
+          select.replaceChildren(['file','diff'].includes(tab.kind)?fileIcon(tab.path):icon(tab.kind === 'directory'?'folder':tab.kind),element('span',this.tabTitle(tab),'tab-name'));
           if (tab.kind === 'diff') { const badge = element('span','±','tab-diff-badge'); badge.setAttribute('aria-hidden','true'); select.append(badge); }
-          select.title = tab.path; row.dataset.kind = tab.kind;
+          select.dataset.tabPath = tab.path; row.dataset.kind = tab.kind;
         }
         const name = select.querySelector('.tab-name'), title = this.tabTitle(tab); if (name.textContent !== title) name.textContent = title;
-        select.setAttribute('aria-label',(tab.kind === 'diff'?'查看改动 ':tab.kind === 'web'?'查看网页 ':tab.kind === 'terminal'?'查看终端 ':tab.kind === 'new'?'':'查看文件 ')+(tab.kind === 'new'?'新标签':tab.kind === 'web' && tab.pageTitle?tab.pageTitle+' · '+tab.path:tab.path));
-        const label = '关闭 '+this.tabTitle(tab)+(tab.kind === 'diff'?' 改动':''); close.title = label; close.setAttribute('aria-label',label);
+        const source = tab.source ? this.previewRoot(tab.source) : undefined;
+        const fullPath = source ? source+' · '+tab.path : tab.kind === 'directory' ? this.directory(tab.path)?.path : ['file','diff','web'].includes(tab.kind) ? tab.path : undefined;
+        if (fullPath && fullPath !== title) { select.dataset.tooltip = fullPath; delete select.dataset.tooltipOverflow; }
+        else { delete select.dataset.tooltip; select.dataset.tooltipOverflow = '.tab-name'; }
+        select.setAttribute('aria-label',tab.kind === 'directory'?'浏览目录 '+title:(tab.kind === 'diff'?'查看改动 ':tab.kind === 'web'?'查看网页 ':tab.kind === 'terminal'?'查看终端 ':tab.kind === 'new'?'':'查看文件 ')+(tab.kind === 'new'?'新标签':tab.kind === 'web' && tab.pageTitle?tab.pageTitle+' · '+tab.path:tab.path));
+        const label = '关闭 '+title+(tab.kind === 'diff'?' 改动':'');
+        if (close.getAttribute('aria-label') !== label) { close.dataset.tooltip = label; close.setAttribute('aria-label',label); }
         select.onclick = () => this.navigate(() => { this.saveScroll(); this.showTab(this.tabs.get(tab.key)); });
         close.onclick = () => this.navigate(() => {
             const keys = [...this.tabs.keys()], index = keys.indexOf(tab.key);
@@ -1246,15 +2844,16 @@
       this.tabWidth = width; this.tabBar.scrollLeft = this.tabScrollLeft;
     }
     resizeTabs() { this.scrollTabs(this.rememberTabsScroll()); }
-    async loadTab(tab, forceRefresh = false) {
-      if (!forceRefresh && this.loadingTab?.key === tab.key && this.loadingTab.path === tab.path && this.loadingTab.kind === tab.kind && this.loadingTab.mode === tab.mode && this.loadingTab.original === tab.original && !this.tabController.signal.aborted) return;
-      const generation = ++this.generation;
+    async loadTab(tab, forceRefresh = false, liveData) {
+      if (!forceRefresh && this.loadingTab?.key === tab.key && this.loadingTab.path === tab.path && this.loadingTab.kind === tab.kind && this.loadingTab.mode === tab.mode && this.loadingTab.original === tab.original && this.loadingTab.source === tab.source && !this.tabController.signal.aborted) return;
+      const generation = ++this.generation, revision = tab.stale;
       this.tabController?.abort(); const controller = new AbortController(); this.tabController = controller;
       this.syncFrames();
+      if (tab.kind === 'directory') { this.loadingTab = undefined; this.diffBlocks = []; this.diffControls = undefined; await this.loadDirectoryTab(tab,controller); return; }
       if (['new','web','terminal'].includes(tab.kind)) { this.loadingTab = undefined; this.diffBlocks = []; this.diffControls = undefined; await this.loadSpecialTab(tab,forceRefresh,generation,controller); return; }
       const cached = !forceRefresh && tab.preview?.mode === tab.mode && tab.preview.original === tab.original ? tab.preview : undefined;
       const focusFirstDiff = tab.kind === 'diff' && !tab.preview && !tab.hash && tab.scrollTop === 0;
-      this.loadingTab = cached ? undefined : {key:tab.key,path:tab.path,kind:tab.kind,mode:tab.mode,original:tab.original};
+      this.loadingTab = cached ? undefined : {key:tab.key,path:tab.path,kind:tab.kind,mode:tab.mode,original:tab.original,source:tab.source};
       this.diffBlocks = []; this.diffControls = undefined;
       if (!cached) tab.preview = undefined;
       this.toolbar.hidden = false; this.toolbar.replaceChildren();
@@ -1270,7 +2869,6 @@
         previous.disabled = next.disabled = true; previous.onclick = () => this.jumpDiff('previous'); next.onclick = () => this.jumpDiff('next');
         this.diffControls = {previous,next}; actions.append(previous,next);
         const select = element('select'); select.setAttribute('aria-label','Diff 范围');
-        select.title = 'Diff 范围：全部、已暂存、未暂存';
         for (const [value,label] of [['all','全部'],['staged','已暂存'],['unstaged','未暂存']]) {
           const option = element('option',label); option.value = value; option.selected = value === tab.mode; select.append(option);
         }
@@ -1281,16 +2879,21 @@
       const retained = this.renderedKey === tab.key;
       if (!retained && !cached) { this.renderedKey = undefined; this.content.replaceChildren(element('div','正在读取…','content-empty')); }
       try {
-        const data = cached || await this.request(tab.kind,{entry:tab.path,mode:tab.mode,original:tab.original},controller);
+        let etag = liveData?.etag;
+        const data = liveData || cached || await this.request(tab.kind,{entry:tab.path,mode:tab.mode,original:tab.original},controller,undefined,value => { etag = value; },this.previewApi(tab.source));
         if (!this.isConnected || generation !== this.generation || !this.tabs.has(tab.key)) return;
         const visible = retained && this.content.clientHeight > 0;
         const top = visible ? this.content.scrollTop : tab.scrollTop, left = visible ? this.content.scrollLeft : tab.scrollLeft;
-        if (cached) { if (!retained) this.content.replaceChildren(...cached.nodes); }
-        else {
+        if (cached) {
+          if (!retained) { this.clearPreviewCaret(); this.content.replaceChildren(...cached.nodes); }
+        } else {
+          this.clearPreviewCaret();
           this.content.innerHTML = data.html;
-          tab.preview = {mode:tab.mode,original:tab.original,nodes:[...this.content.childNodes],canViewFile:data.canViewFile,rawUrl:data.rawUrl,change:data.change,gitError:data.gitError};
+          tab.preview = {mode:tab.mode,original:tab.original,etag,html:data.html,nodes:[...this.content.childNodes],canViewFile:data.canViewFile,rawUrl:data.rawUrl,change:data.change,gitError:data.gitError};
+          if (tab.stale === revision) tab.stale = undefined;
         }
         this.renderedKey = tab.key;
+        if (!forceRefresh) this.rememberRecentFile(tab);
         if (tab.kind === 'diff') this.diffBlocks = [...this.content.querySelectorAll('.git-diff .diff-addition,.git-diff .diff-deletion')].filter(block => !block.previousElementSibling?.matches('.diff-addition,.diff-deletion'));
         this.content.scrollTop = top; this.content.scrollLeft = left;
         if (focusFirstDiff && this.diffBlocks.length) tab.hash = tab.requestedHash = '#'+this.diffBlocks[0].id;
@@ -1298,12 +2901,12 @@
         this.restoreHash(tab); this.updateDiffNavigation(); this.queuePersist();
         if (tab.kind === 'diff') {
           const file = iconControl('button','openFile','查看文件内容','file-content'); file.disabled = !data.canViewFile;
-          file.onclick = () => this.openFile(tab.path,'file'); refresh.before(file);
+          file.onclick = () => this.openFile(tab.path,'file',undefined,undefined,undefined,tab.source); refresh.before(file);
         } else if (data.rawUrl) {
           const download = iconControl('a','download','下载'), url = new URL(data.rawUrl); url.searchParams.set('download','1');
           download.href = url; download.target = '_blank'; download.rel = 'noopener noreferrer'; refresh.before(download);
         }
-        if (tab.kind === 'file' && data.change) { const changes = iconControl('button','diff','查看文件变更','file-changes'); changes.onclick = () => this.openFile(data.change.path,'diff',data.change.originalPath); refresh.before(changes); }
+        if (tab.kind === 'file' && data.change) { const changes = iconControl('button','diff','查看文件变更','file-changes'); changes.onclick = () => this.openFile(data.change.path,'diff',data.change.originalPath,undefined,undefined,tab.source); refresh.before(changes); }
         if (data.gitError) { hint.textContent = '读取 Git 状态失败：'+data.gitError; hint.hidden = false; }
       } catch (error) {
         if (this.isConnected && generation === this.generation) {
@@ -1311,16 +2914,28 @@
           this.updateDiffNavigation();
           this.notice(this.content,'读取'+(tab.kind === 'diff'?' Diff':'文件')+'失败：'+error.message,() => this.loadTab(tab,true));
         }
-      } finally { if (generation === this.generation) this.loadingTab = undefined; }
+      } finally {
+        if (generation === this.generation) {
+          this.loadingTab = undefined;
+          if (!liveData && tab.stale && tab.preview) void this.refreshLivePreview(tab);
+        }
+      }
     }
   }
   class AgentBotWorkspace extends HTMLElement {
+    toolIcon(kind) {
+      const glyph = icon(Object.hasOwn(toolIcons,kind) ? toolIcons[kind] : 'tool');
+      glyph.classList.add('session-tool-icon');
+      return glyph;
+    }
     connectedCallback() {
       this.positions = new Map(); this.historyRoutes = new Map(); this.paneScrollPositions = new Map(); this.navigating = this.restoring = false;
       this.taskPanels = new Map(); this.guestPanel = undefined;
+      if (embedded) this.embeddedHistory = new Map();
+      this.directoryCache = new DirectoryCache(); this.fileRevision = 0;
       const initialHref = window.location.href, initialTask = appBase ? this.taskFromUrl(initialHref) : undefined;
       this.guestUrl = root ? apiBase : historyScope;
-      const state = window.history.state; this.historyIndex = state?.workspace === historyScope ? state.index : 0;
+      const state = embedded ? undefined : window.history.state; this.historyIndex = state?.workspace === historyScope ? state.index : 0;
       this.historyMaximum = state?.workspace === historyScope ? state.maximum ?? state.index : 0;
       this.historyMaximumKnown = state?.workspace !== historyScope || state.maximum !== undefined;
       this.historyGuard = Boolean(state?.workspace === historyScope && state.guarded);
@@ -1334,22 +2949,94 @@
       this.showFilesPanel(files);
       const collapse = iconControl('button','sidebar','折叠任务侧栏','toggle-sidebar'); collapse.onclick = () => this.togglePanel('sidebar'); this.querySelector('.workspace-header').prepend(collapse);
       const collapseFiles = iconControl('button','explorer','折叠文件工作区','toggle-files'); collapseFiles.onclick = () => this.togglePanel('files'); this.querySelector('.workspace-header').append(collapseFiles);
+      this.themeToggle = iconControl('button','moon','切换到深色模式','toggle-theme');
+      this.themeToggle.type = 'button';
+      collapseFiles.before(this.themeToggle);
+      this.systemTheme = window.matchMedia?.('(prefers-color-scheme: dark)');
+      this.themePreference = stored(themeKey);
+      this.themeToggle.onclick = () => {
+        this.themePreference = document.documentElement.dataset.workspaceTheme === 'dark' ? 'light' : 'dark';
+        put(themeKey,this.themePreference);
+        this.applyTheme();
+      };
+      this.systemTheme?.addEventListener?.('change',this.applyTheme);
+      window.addEventListener('storage',this.syncTheme);
+      this.applyTheme();
       this.layoutResize = () => this.applyLayout(); window.addEventListener('resize',this.layoutResize);
       this.scrollbars = new WorkspaceScrollbars(this);
-      this.querySelector('.workspace-title').textContent = project+' · Workspace'; this.querySelector('.workspace-title').title = root;
-      const status = this.querySelector('.workspace-status'); status.replaceChildren(icon('lock'),element('span','只读')); status.title = '只读工作台';
+      this.tooltips = new WorkspaceTooltips(this);
+      this.commandPalette = new WorkspaceCommandPalette(this);
+      if (!embedded) {
+        const search = iconControl('button','search','打开命令面板','open-command-palette');
+        search.type = 'button'; search.setAttribute('aria-haspopup','dialog'); search.setAttribute('aria-controls',this.commandPalette.dialog.id);
+        search.setAttribute('aria-keyshortcuts','Control+P Meta+P');
+        search.onclick = () => this.commandPalette.open('overview');
+        collapse.after(search);
+      }
+      this.updateProjectHeading(project,root);
+      const status = this.querySelector('.workspace-status'); status.replaceChildren(icon('lock'),element('span','只读'));
       for (const button of this.querySelectorAll('[data-pane]')) {
         const pane = button.dataset.pane, label = {tasks:'任务',chat:'聊天',files:'文件与改动列表'}[pane];
-        button.replaceChildren(icon(pane === 'files'?'folder':pane)); button.classList.add('icon-control'); button.title = label; button.setAttribute('aria-label',label);
+        button.replaceChildren(icon(pane === 'files'?'folder':pane)); button.classList.add('icon-control'); button.dataset.tooltip = label; button.setAttribute('aria-label',label);
         button.onclick = () => this.navigate(() => {
           if (pane === 'files' && this.dataset.pane === pane) this.filesPanel.showList();
           else this.selectPane(pane);
         });
       }
       this.addEventListener('workspace-status',this.statusChanged);
+      this.saveDirectoryCache = () => { this.directoryCache.persist(); this.stopFileEvents(); };
+      this.resumeFileSync = () => { if (!document.hidden && this.filesPanel?.fileChanges) this.filesPanel.queueFileSync({}); };
+      this.resumeFileEvents = () => { if (this.filesPanel) this.watchFiles(this.filesPanel); };
+      this.embeddedVisibility = event => {
+        if (event.source !== window.parent || event.origin !== window.location.origin) return;
+        if (event.data?.type === 'agentbot-workspace-visibility') {
+          this.embeddedVisible = event.data.visible === true;
+          if (this.embeddedVisible) this.resumeFileEvents(); else this.stopFileEvents();
+        } else if (event.data?.type === 'agentbot-workspace-directory-entry') {
+          const files = this.filesPanel, entry = event.data.entry;
+          if (entry === undefined) { files.selectList('files'); files.showList(); }
+          else {
+            let path;
+            try { path = relativePath(entry); } catch { return; }
+            files.openAndRevealFile(path);
+          }
+        }
+      };
+      this.handleEmbeddedAction = event => {
+        const address = event.data?.address, files = this.filesPanel, tab = files?.tabs.get(files.activeKey);
+        if (event.origin !== window.location.origin) return;
+        if (event.data?.type === 'agentbot-workspace-annotate') {
+          const {annotation,request,task} = event.data;
+          const source = [...(files?.tabs.values() || [])].find(tab => tab.kind === 'directory' && tab.frame?.contentWindow === event.source);
+          if (!source || typeof request !== 'string' || request.length > 64 || !this.sessions || typeof annotation?.path !== 'string') return;
+          const error = this.sessions.addAnnotation(annotation,task);
+          event.source.postMessage({type:'agentbot-workspace-annotation-result',request,error},window.location.origin);
+          return;
+        }
+        if (!tab?.frame || event.source !== tab.frame.contentWindow || files.dataset.view !== 'content') return;
+        if (event.data?.type === 'agentbot-workspace-open-file-search' && tab.kind === 'terminal') {
+          this.commandPalette.open(event.data.commands === true ? 'commands' : 'files'); return;
+        }
+        if (event.data?.type !== 'agentbot-workspace-open-local-directory' || tab.kind !== 'directory'
+          || typeof address !== 'string' || address.length > 4096 || !localAddress(address)) return;
+        const picker = files.addressPicker;
+        if (!picker) return;
+        picker.input.value = address; tab.draft = address;
+        void files.openAddress(address,picker.hint,tab.key);
+      };
+      if (embedded) window.addEventListener('message',this.embeddedVisibility);
+      if (appBase) window.addEventListener('message',this.handleEmbeddedAction);
+      document.addEventListener('visibilitychange',this.resumeFileSync);
+      if (!embedded) {
+        document.addEventListener('visibilitychange',this.checkWorkspaceVersion);
+        window.addEventListener('online',this.checkWorkspaceVersion);
+        this.scheduleWorkspaceVersionCheck();
+      }
+      window.addEventListener('pagehide',this.saveDirectoryCache); window.addEventListener('pageshow',this.resumeFileEvents);
       window.addEventListener('popstate',this.historyChanged); window.addEventListener('pagehide',this.persistHistory);
       window.addEventListener('beforeunload',this.persistHistory);
       if (appBase) this.sessions = new window.AgentBotSessionWorkspace(this,appBase);
+      if (appBase || embedded) this.annotations = new WorkspaceAnnotations(this);
       // Reload may snapshot its URL before beforeunload saves the final reading position.
       const reload = state?.workspace === historyScope && window.performance?.getEntriesByType('navigation')[0]?.type === 'reload';
       if (root || !initialTask) this.restoreFilesPanel(reload?state.position:undefined,reload?state.url:undefined);
@@ -1361,7 +3048,7 @@
         this.applyLayout();
       }
       this.addEventListener('scroll',this.queuePersist,true);
-      if (appBase && !root && !initialTask) this.selectPane('tasks');
+      if (appBase && !root && !initialTask && !new URL(initialHref).searchParams.has('entry')) this.selectPane('tasks');
       window.addEventListener('hashchange',this.urlChanged);
       if (state?.workspace === historyScope && state.boundary) { this.syncedUrl = window.location.href; this.stepHistory(1,false,true); return; }
       if (state?.workspace !== historyScope && files.tabs.get(files.activeKey)?.kind === 'web') {
@@ -1369,17 +3056,45 @@
         window.history.replaceState({...initial,index:-1,boundary:true},'',initial.url); window.history.pushState(initial,'',initial.url);
       }
       this.persistHistory();
-      if (!this.savedTreeModes.has(files.listMode)) files.revealCurrentFile(true);
+      if ((embedded && new URL(initialHref).searchParams.get('reveal') === '1') || !this.savedTreeModes.has(files.listMode)) {
+        files.revealCurrentFile(true);
+      }
     }
     disconnectedCallback() {
       this.removeEventListener('workspace-status',this.statusChanged);
-      this.sessions?.dispose();
-      this.scrollbars.disconnect();
+      this.sessions?.dispose(); this.stopFileEvents();
+      this.annotations?.disconnect();
+      this.commandPalette.disconnect();
+      this.systemTheme?.removeEventListener?.('change',this.applyTheme);
+      window.removeEventListener('storage',this.syncTheme);
+      clearTimeout(this.cacheSaveTimer); this.directoryCache.persist();
+      document.removeEventListener('visibilitychange',this.resumeFileSync);
+      document.removeEventListener('visibilitychange',this.checkWorkspaceVersion);
+      window.removeEventListener('online',this.checkWorkspaceVersion);
+      clearTimeout(this.workspaceVersionTimer); this.workspaceVersionRequest?.abort();
+      window.removeEventListener('pagehide',this.saveDirectoryCache); window.removeEventListener('pageshow',this.resumeFileEvents); window.removeEventListener('message',this.embeddedVisibility);
+      if (appBase) window.removeEventListener('message',this.handleEmbeddedAction);
+      this.scrollbars.disconnect(); this.tooltips.disconnect();
       this.finishHistoryTraversal();
       window.removeEventListener('resize',this.layoutResize); this.endDrag?.();
       this.removeEventListener('scroll',this.queuePersist,true); window.removeEventListener('hashchange',this.urlChanged); clearTimeout(this.persistTimer);
       window.removeEventListener('popstate',this.historyChanged); window.removeEventListener('pagehide',this.persistHistory); window.removeEventListener('beforeunload',this.persistHistory);
     }
+    applyTheme = () => {
+      const dark = this.themePreference === 'dark' || (this.themePreference !== 'light' && this.systemTheme?.matches);
+      const theme = dark ? 'dark' : 'light', previousTheme = document.documentElement.dataset.workspaceTheme;
+      document.documentElement.dataset.workspaceTheme = theme;
+      const label = dark ? '切换到浅色模式' : '切换到深色模式';
+      this.themeToggle.replaceChildren(icon(dark ? 'sun' : 'moon'));
+      this.themeToggle.dataset.tooltip = label;
+      this.themeToggle.setAttribute('aria-label',label);
+      if (theme !== previousTheme) window.agentBotDiagrams?.scan();
+    };
+    syncTheme = event => {
+      if (event.key !== themeKey && event.key !== null) return;
+      this.themePreference = stored(themeKey);
+      this.applyTheme();
+    };
     selectPane(pane) {
       if (pane === this.dataset.pane) return;
       const files = this.filesPanel, scrollers = this.paneScrollers();
@@ -1393,14 +3108,14 @@
         const position = this.paneScrollPositions.get(node);
         if (position && node.clientHeight > 0) { node.scrollTop = position.top; if (node === files.tabBar) files.scrollTabs(position.left); else node.scrollLeft = position.left; }
       }
-      files.resizeTabs(); this.sessions?.restorePosition();
+      files.resizeTabs(); this.sessions?.restorePosition(); this.annotations?.refresh();
     }
     globalLayout() { const saved = stored('agentbot-workspace-layout') || {}; return {
       ...(typeof saved.sidebar === 'number' ? {sidebar:saved.sidebar} : {}),
       ...(typeof saved.sidebarCollapsed === 'boolean' ? {sidebarCollapsed:saved.sidebarCollapsed} : {}),
     }; }
     initTreeStorage(projectRoot, taskId) {
-      this.treeStorageKey = taskId ? 'agentbot-workspace-task-tree:'+taskId+':'+projectPath(projectRoot,projectRoot) : 'agentbot-workspace-tree:'+projectPath(projectRoot);
+      this.treeStorageKey = embedded ? 'agentbot-workspace-directory-tree:'+apiBase : taskId ? 'agentbot-workspace-task-tree:'+taskId+':'+projectPath(projectRoot,projectRoot) : 'agentbot-workspace-tree:'+projectPath(projectRoot);
       this.treeStates = {};
       try { const saved = stored(this.treeStorageKey); if (saved?.v === 1) this.treeStates = readTreeState(saved.trees); } catch {}
       this.savedTreeModes = new Set(Object.keys(this.treeStates));
@@ -1427,20 +3142,75 @@
     showFilesPanel(files) {
       const previous = this.filesPanel;
       if (previous === files) return;
+      this.commandPalette?.close();
       if (previous?.isConnected) {
         previous.saveScroll(); previous.panelLayout = this.rightLayout();
+        this.persistTrees();
+        previous.liveReady = false;
         previous.hidden = true; previous.setAddressPickerVisible(false); previous.syncFrames();
       }
       this.filesPanel = files;
-      this.initTreeStorage(files.projectRoot,files.taskId);
+      this.initTreeStorage(files.treeRoot,files.taskId);
       if (files.panelLayout) this.layout = {...this.globalLayout(),...files.panelLayout};
       files.hidden = false; files.setAddressPickerVisible(true);
       this.statusChanged({target:files,detail:files.lastStatus || {label:'只读',repository:false}});
+      this.watchFiles(files);
+    }
+    scheduleCacheSave() {
+      if (this.cacheSaveTimer) return;
+      this.cacheSaveTimer = setTimeout(() => { this.cacheSaveTimer = undefined; this.directoryCache.persist(); },350);
+    }
+    stopFileEvents() {
+      this.fileStream?.close(); this.fileStream = undefined;
+      clearTimeout(this.filePoll); this.filePoll = undefined;
+      this.watchedFiles = undefined; this.fileStreamReady = false;
+    }
+    watchFiles(files) {
+      if (this.watchedFiles === files.treeApi) { if (this.fileStreamReady) this.filesConnected(files); return; }
+      this.stopFileEvents();
+      if (!files.treeApi || embedded && window.parent !== window && !this.embeddedVisible) return;
+      const api = this.watchedFiles = files.treeApi, url = new URL(api); url.searchParams.set('api','events');
+      const stream = this.fileStream = new EventSource(url);
+      const fallback = () => {
+        if (this.fileStream !== stream) return;
+        if (!document.hidden) this.filesPanel?.queueFileSync({reset:true});
+        if (stream.readyState === 2) { this.stopFileEvents(); this.watchFiles(this.filesPanel); }
+        else this.filePoll = setTimeout(fallback,15_000);
+      };
+      this.filePoll = setTimeout(fallback,15_000);
+      stream.addEventListener('ready',() => {
+        if (this.fileStream !== stream) return;
+        clearTimeout(this.filePoll); this.filePoll = undefined;
+        this.fileStreamReady = true; this.filesConnected(this.filesPanel);
+      });
+      stream.addEventListener('change',event => {
+        if (this.fileStream !== stream) return;
+        try {
+          const change = JSON.parse(event.data); this.filesPanel.liveRevision = ++this.fileRevision;
+          this.filesPanel.lastFileChange = Date.now(); this.filesPanel.queueFileSync(change);
+        } catch {}
+      });
+      stream.onerror = () => {
+        if (this.fileStream !== stream) return;
+        this.fileStreamReady = false;
+        this.scheduleWorkspaceVersionCheck(2000);
+        if (!this.filePoll) this.filePoll = setTimeout(fallback,5000);
+      };
+    }
+    filesConnected(files) {
+      if (!files?.isConnected) return;
+      const resumed = files.liveRevision !== undefined && (!files.liveReady || files.liveRevision !== this.fileRevision);
+      const reconnected = files.liveReady;
+      files.liveReady = true; files.liveRevision = this.fileRevision;
+      if (resumed || reconnected || files.usedDirectoryCache || files.fileChanges) {
+        files.usedDirectoryCache = false; files.lastFileChange = Date.now(); files.queueFileSync({reset:true});
+      }
+      files.warmDirectories();
     }
     restoreFilesPanel(position, href, pane) {
       const files = this.filesPanel;
       this.restoreUrl(false,position,href,false,pane);
-      if (files.fileApi && files.listMode !== 'changes') void files.updateChangesCount();
+      if (files.treeApi && files.listMode !== 'changes') void files.updateChangesCount();
     }
     activateTaskPanel(task, nav, render) {
       const apply = () => {
@@ -1452,10 +3222,12 @@
         }
         this.taskId = task.id;
         this.dataset.hasTask = 'true';
+        files.setTaskDirectories(task.directories);
         this.paneScrollPositions.delete(this.querySelector('.chat-body'));
         this.paneScrollPositions.delete(this.querySelector('workspace-chat textarea'));
         const pane = nav.history ? nav.pane || this.dataset.pane : nav.initial ? this.dataset.pane : 'chat';
         this.showFilesPanel(files);
+        files.setDirectoryPanel(task.directoryPanel);
         if (previous !== files && !files.panelLayout) {
           const saved = stored('agentbot-workspace-task:'+task.id), currentHref = window.location.href;
           let href = nav.initial && this.taskFromUrl(currentHref) === task.id ? currentHref : nav.href;
@@ -1470,8 +3242,7 @@
           this.restoreFilesPanel(nav.position,href || this.taskRouteUrl(task.id,list),pane);
           if (!this.savedTreeModes.has(files.listMode)) void files.revealCurrentFile(true);
         } else if (!nav.initial && (!nav.history || !this.restoreUrl(true,nav.position,nav.href,false,pane))) this.selectPane(pane);
-        this.querySelector('.workspace-title').textContent = task.project.name+' · Workspace';
-        this.querySelector('.workspace-title').title = task.project.root || '无项目';
+        this.updateProjectHeading(task.project.name,task.project.root);
         if (previous !== files) this.applyLayout();
         render();
       };
@@ -1490,38 +3261,102 @@
       if (!href) {
         if (this.taskId) this.persistHistory();
         for (const panel of this.taskPanels.values()) this.removeFilesPanel(panel);
-        this.taskPanels.clear();
+        this.taskPanels.clear(); this.directoryCache.clear();
         if (this.guestPanel) this.removeFilesPanel(this.guestPanel);
         this.guestPanel = undefined;
       }
       this.taskId = undefined; this.dataset.hasTask = 'false'; this.taskHistoryPending = false;
+      this.updateTaskTitle();
       const guest = this.getGuestPanel(), returning = this.filesPanel !== guest;
       this.showFilesPanel(guest);
       if (href) this.restoreFilesPanel(undefined,href,root ? 'files' : 'tasks');
       else if (returning && !guest.panelLayout) this.restoreFilesPanel(undefined,this.guestUrl,this.dataset.pane);
       this.applyLayout();
-      this.querySelector('.workspace-title').textContent = project+' · Workspace'; this.querySelector('.workspace-title').title = root;
+      this.updateProjectHeading(project,root);
+    }
+    updateProjectHeading(name, directory) {
+      const heading = this.querySelector('.workspace-title');
+      heading.textContent = name+' · Workspace';
+      if (directory) heading.dataset.tooltip = directory;
+      else delete heading.dataset.tooltip;
+    }
+    updateTaskTitle(task) {
+      const title = task ? [task.title,task.promptPreview,task.project.root && task.project.name,'AgentBot Workspace'].filter(Boolean).join(' · ') : workspacePageTitle;
+      if (document.title !== title) document.title = title;
     }
     updateSessionStatus(connected,label) {
       this.sessionConnection = label; this.dataset.liveConnection = String(connected);
       this.statusChanged({target:this.filesPanel,detail:this.filesPanel.lastStatus || {label:'只读',repository:false}});
     }
-    openChatFile(entry,kind,hash) {
-      if (!this.taskId || !this.filesPanel.fileApi) return;
+    scheduleWorkspaceVersionCheck(delay = 30_000) {
+      if (embedded || !workspaceRevision || !workspaceScript || this.reloadingWorkspace || !this.isConnected) return;
+      const due = Date.now()+delay;
+      if (this.workspaceVersionTimer !== undefined && this.workspaceVersionDue <= due) return;
+      clearTimeout(this.workspaceVersionTimer);
+      this.workspaceVersionDue = due;
+      this.workspaceVersionTimer = setTimeout(() => {
+        this.workspaceVersionTimer = undefined;
+        void this.checkWorkspaceVersion();
+      },delay);
+    }
+    checkWorkspaceVersion = async () => {
+      if (document.hidden || this.workspaceVersionRequest || this.reloadingWorkspace || !this.isConnected || !workspaceRevision || !workspaceScript) return;
+      const controller = this.workspaceVersionRequest = new AbortController();
+      const timeout = setTimeout(() => controller.abort(),5000);
+      let delay = 30_000;
+      try {
+        const response = await fetch(new URL(workspaceScript,window.location.href),{method:'HEAD',cache:'no-store',signal:controller.signal});
+        if (response.ok && !controller.signal.aborted) this.reloadWorkspaceIfUpdated(response.headers?.get('X-AgentBot-Workspace-Revision'),
+          response.headers?.get('X-AgentBot-Workspace-Instance'));
+        else delay = 5000;
+      } catch { delay = 5000; }
+      finally {
+        clearTimeout(timeout); this.workspaceVersionRequest = undefined;
+        this.scheduleWorkspaceVersionCheck(this.workspaceUpdatePending ? 3000 : delay);
+      }
+    };
+    reloadWorkspaceIfUpdated(revision,instance) {
+      if (this.reloadingWorkspace) return true;
+      if (!this.isConnected || !workspaceRevision) return false;
+      const updated = /^[a-f0-9]{64}$/u.test(revision || '') && revision !== workspaceRevision;
+      const restarted = workspaceInstance && /^[a-f0-9]{32}$/u.test(instance || '') && instance !== workspaceInstance;
+      this.workspaceUpdatePending ||= Boolean(updated || restarted);
+      if (!this.workspaceUpdatePending) return false;
+      if (this.sessions?.hasUnstoredDraft()) {
+        this.scheduleWorkspaceVersionCheck(3000);
+        return false;
+      }
+      this.reloadingWorkspace = true;
+      this.persistHistory();
+      window.location.reload();
+      return true;
+    }
+    chatDiffUrl({entry,source,original}) {
+      const url = new URL(this.taskRouteUrl(this.taskId));
+      url.searchParams.set('entry',entry);
+      url.searchParams.set('kind','diff');
+      if (source) url.searchParams.set('sourceDir',source);
+      if (original) url.searchParams.set('original',original);
+      return url.href;
+    }
+    openChatFile(entry,kind,hash,source,original) {
+      const files = this.filesPanel;
+      if (!this.taskId || !files.previewApi(source) || source && !files.previewRoot(source)) return;
       this.navigate(() => {
         this.selectPane('files');
         if (this.layout.filesCollapsed) { this.layout.filesCollapsed = false; this.applyLayout(); }
-        this.filesPanel.openFile(entry,kind,undefined,hash);
+        files.openFile(entry,kind,original,hash,undefined,source);
       });
     }
     paneScrollers() { return [...this.querySelectorAll('workspace-task-list,.chat-body,workspace-chat textarea'),this.filesPanel.tabBar]; }
     route() {
       const files = this.filesPanel, tab = files.tabs.get(files.activeKey);
-      return {task:files.taskId,pane:this.dataset.pane,listMode:files.listMode,view:files.dataset.view,tab:tab?{id:tab.key,path:tab.path,kind:tab.kind,original:tab.original,mode:tab.mode,hash:tab.hash}:null};
+      return {task:files.taskId,pane:this.dataset.pane,listMode:files.listMode,view:files.dataset.view,tab:tab?{id:tab.key,path:tab.path,kind:tab.kind,original:tab.original,mode:tab.mode,hash:tab.hash,directoryEntry:tab.directoryEntry,source:tab.source}:null};
     }
     separator(panel, label) {
       const node = element('div',undefined,'workspace-separator'); node.dataset.panel = panel; node.tabIndex = 0;
       node.setAttribute('role','separator'); node.setAttribute('aria-orientation','vertical'); node.setAttribute('aria-label',label);
+      node.dataset.tooltipShortcut = '← / →'; node.setAttribute('aria-keyshortcuts','ArrowLeft ArrowRight');
       const change = delta => {
         const current = panel === 'explorer' ? this.filesPanel.querySelector('.file-explorer').getBoundingClientRect().width : this.querySelector(panel === 'sidebar'?'workspace-task-list':'workspace-chat').getBoundingClientRect().width;
         this.layout[panel] = current + (panel === 'explorer'?-delta:delta); this.applyLayout(); this.queuePersist();
@@ -1565,14 +3400,14 @@
       }
       for (const panel of ['sidebar','files','explorer']) {
         const button = panel === 'explorer' ? files.explorerToggle : this.querySelector(panel === 'files'?'.toggle-files':'.toggle-sidebar'), collapsed = Boolean(this.layout[panel+'Collapsed']);
-        button.title = (collapsed?'展开':'折叠')+{sidebar:'任务侧栏',files:'文件工作区',explorer:'文件列表'}[panel]; button.setAttribute('aria-label',button.title); button.setAttribute('aria-pressed',String(!collapsed));
+        button.dataset.tooltip = (collapsed?'展开':'折叠')+{sidebar:'任务侧栏',files:'文件工作区',explorer:'文件列表'}[panel]; button.setAttribute('aria-label',button.dataset.tooltip); button.setAttribute('aria-pressed',String(!collapsed));
       }
       files.syncFrames();
       files.resizeTabs();
     }
     rememberPosition() {
       const files = this.filesPanel; files.saveScroll(); const tab = files.tabs.get(files.activeKey);
-      const position = {listScrollTop:files.listScrollTop,scrollTop:tab?.scrollTop || 0,scrollLeft:tab?.scrollLeft || 0,chat:this.taskId ? this.sessions?.position() : undefined};
+      const position = {listScrollTop:files.listScrollTop,treeDirectory:files.explorerDirectory || undefined,scrollTop:tab?.scrollTop || 0,scrollLeft:tab?.scrollLeft || 0,chat:this.taskId ? this.sessions?.position() : undefined};
       this.positions.set(this.historyIndex,position); return position;
     }
     historyState() { return {workspace:historyScope,index:this.historyIndex,maximum:this.historyMaximumKnown?this.historyMaximum:undefined,guarded:this.historyGuard,route:this.route(),position:this.rememberPosition(),url:this.stateUrl()}; }
@@ -1604,6 +3439,8 @@
         if (route.tab.kind !== 'file') url.searchParams.set('kind',route.tab.kind);
         if (route.tab.mode !== 'all') url.searchParams.set('mode',route.tab.mode);
         if (route.tab.original) url.searchParams.set('original',route.tab.original);
+        if (route.tab.directoryEntry) url.searchParams.set('directoryFile',route.tab.directoryEntry);
+        if (route.tab.source) url.searchParams.set('sourceDir',route.tab.source);
         if (route.view !== 'content') url.searchParams.set('view',route.view);
       } else if (route.view !== 'list') url.searchParams.set('view',route.view);
       const tabs = [...files.tabs.values()].map(tab => {
@@ -1611,6 +3448,8 @@
         if (tab.kind !== 'file') value.kind = tab.kind;
         if (tab.mode !== 'all') value.mode = tab.mode;
         if (tab.original) value.original = tab.original;
+        if (tab.directoryEntry) value.directoryEntry = tab.directoryEntry;
+        if (tab.source) value.source = tab.source;
         if (tab.scrollTop > 0) value.scrollTop = tab.scrollTop;
         if (tab.scrollLeft > 0) value.scrollLeft = tab.scrollLeft;
         if (tab.hash) value.hash = tab.hash;
@@ -1620,6 +3459,7 @@
       if (tabs.length !== (route.tab?1:0) || tabs.some(tab => tab.scrollTop || tab.scrollLeft || tab.hash || tab.requestedHash)) extra.tabs = tabs;
       if (files.recentTabs.length > 1) extra.recentTabs = files.recentTabs;
       const trees = {};
+      if (files.explorerDirectory) extra.treeDirectory = files.explorerDirectory;
       for (const [mode,view] of files.navigationViews) {
         if (view.query) trees[mode] = {query:view.query};
       }
@@ -1647,6 +3487,7 @@
       if (event && window.history.state?.workspace !== historyScope) return;
       clearTimeout(this.persistTimer); const state = this.historyState(), url = state.url;
       this.persistTrees();
+      if (embedded) this.embeddedHistory.set(this.historyIndex,state);
       if (this.taskId) put('agentbot-workspace-task:'+this.taskId,{root:this.filesPanel.projectRoot,href:url,chat:state.position.chat});
       if (window.history.state?.workspace !== historyScope || window.history.state.url !== url || window.history.state.index !== this.historyIndex) window.history.replaceState(state,'',url);
       this.syncedUrl = url; this.historyRoutes.set(this.historyIndex,state.route); this.updateNavigation();
@@ -1660,6 +3501,10 @@
       if (changed && !replace) {
         this.historyIndex++; this.historyMaximum = this.historyIndex; this.historyMaximumKnown = true;
         for (const index of this.historyRoutes.keys()) if (index >= this.historyIndex) this.historyRoutes.delete(index);
+        if (embedded) {
+          for (const index of this.embeddedHistory.keys()) if (index >= this.historyIndex) this.embeddedHistory.delete(index);
+          this.persistHistory(); return;
+        }
         const state = this.historyState(), url = state.url; window.history.pushState(state,'',url); this.syncedUrl = url;
         this.historyRoutes.set(this.historyIndex,state.route); this.updateNavigation();
       }
@@ -1687,6 +3532,15 @@
       const files = this.filesPanel, current = files.tabs.get(files.activeKey);
       this.updateNavigation(); if (!current || (direction < 0 ? files.navigationBack : files.navigationForward).disabled) return;
       files.revealActiveTab(); this.persistHistory();
+      if (embedded) {
+        for (let index = this.historyIndex+direction; index >= 0 && index <= this.historyMaximum; index += direction) {
+          const state = this.embeddedHistory.get(index);
+          if (state && this.restoreUrl(true,state.position,state.url,true)) {
+            this.historyIndex = index; this.persistHistory(); break;
+          }
+        }
+        return;
+      }
       if (direction < 0 && this.historyIndex === 0 && (!this.historyGuard || current?.kind !== 'web')) return;
       this.stepHistory(direction,true,false);
     }
@@ -1706,8 +3560,8 @@
       this.restoring = true;
       try {
         const files = this.filesPanel;
-        const resolveId = (kind,path) => {
-          const view = kind+':'+path;
+        const resolveId = (kind,path,source) => {
+          const view = previewKey(kind,path,source);
           if (files.views.get(files.activeKey)?.has(view)) return files.activeKey;
           for (const [key,views] of files.views) if (files.tabs.has(key) && views.has(view)) return key;
         };
@@ -1720,23 +3574,34 @@
         if (pane) saved.route.pane = pane;
         if (local && files.taskId) saved.route.pane = 'files';
         saved.route.task = files.taskId;
-        if (!files.fileApi) saved = {...saved,route:{...saved.route,listMode:'files',view:'list',tab:null},tabs:[],recentTabs:[],trees:{}};
+        if (!files.fileApi) {
+          const allowed = tab => appBase && (['new','web'].includes(tab.kind)
+            || tab.kind === 'directory' && (isLocalDirectory(tab.path) || files.taskDirectories?.length)
+            || tab.source && files.previewRoot(tab.source));
+          const tab = saved.route.tab;
+          saved = {...saved,route:{...saved.route,listMode:files.treeApi?saved.route.listMode:'files',...(tab && allowed(tab)?{}:{view:'list',tab:null})},tabs:saved.tabs.filter(allowed)};
+        } else if (!files.taskId && saved.tabs.some(tab => tab.source)) {
+          saved.tabs = saved.tabs.filter(tab => !tab.source);
+          if (saved.route.tab?.source) { saved.route.tab = null; saved.route.view = 'list'; }
+        }
         const activeKey = saved.route.tab?.id;
-        if (merge) this.historyRoutes.set(window.history.state.index,{...saved.route});
+        if (merge && !embedded) this.historyRoutes.set(window.history.state.index,{...saved.route});
         if (merge && (saved.route.tab && !files.tabs.has(activeKey) || local && (!saved.route.tab || saved.route.pane !== 'files' || saved.route.view !== 'content'))) return false;
         if (merge) {
           const tab = saved.tabs.find(tab => tab.id === activeKey), previous = files.tabs.get(activeKey);
           if (tab) {
-            if (files.activeKey === activeKey && (previous.path !== tab.path || previous.kind !== tab.kind || previous.mode !== tab.mode || previous.original !== tab.original)) files.renderedKey = undefined;
-            files.tabs.set(activeKey,Object.assign(files.tabView(activeKey,tab.path,tab.kind,tab.original),tab));
+            if (files.activeKey === activeKey && (previous.path !== tab.path || previous.kind !== tab.kind || previous.mode !== tab.mode
+              || previous.original !== tab.original || previous.directoryEntry !== tab.directoryEntry || previous.source !== tab.source)) files.renderedKey = undefined;
+            files.tabs.set(activeKey,Object.assign(files.tabView(activeKey,tab.path,tab.kind,tab.original,tab.source),tab));
           }
           if (local) saved.route.listMode = files.listMode;
         } else {
           this.layout = {...(appBase ? this.globalLayout() : {}),...saved.layout}; this.applyLayout();
-          files.tabs = new Map(saved.tabs.map(tab => [tab.id,Object.assign(files.tabView(tab.id,tab.path,tab.kind,tab.original),tab)])); files.recentTabs = saved.recentTabs || [];
+          files.tabs = new Map(saved.tabs.map(tab => [tab.id,Object.assign(files.tabView(tab.id,tab.path,tab.kind,tab.original,tab.source),tab)])); files.recentTabs = (saved.recentTabs || []).filter(key => files.tabs.has(key));
           const trees = {};
           for (const mode of ['files','changes']) {
-            const value = this.treeStates[mode] || {}, query = saved.trees[mode]?.query || '';
+            const value = this.treeStates[mode] || {};
+            const query = saved.treeDirectory === (files.explorerDirectory || undefined) && saved.trees[mode] ? saved.trees[mode].query : value.query || '';
             trees[mode] = {...value,query,...(query !== (value.query || '')?{filterCollapsed:[],filterScrollTop:0}:{})};
           }
           files.restoreTrees(trees); const view = files.navigationView(files.listMode); files.listScrollTop = (view.query?view.filterScrollTop:view.scrollTop) || 0;
@@ -1745,7 +3610,7 @@
         this.selectPane(saved.route.pane);
         const tree = files.navigationView(saved.route.listMode);
         const active = files.tabs.get(activeKey), target = {...(position || {listScrollTop:(tree?.query?tree.filterScrollTop:tree?.scrollTop) || 0,scrollTop:active?.scrollTop || 0,scrollLeft:active?.scrollLeft || 0})};
-        if (merge) { const view = files.navigationView(saved.route.listMode); target.listScrollTop = (view.query?view.filterScrollTop:view.scrollTop) || 0; }
+        if (merge || position?.treeDirectory !== (files.explorerDirectory || undefined)) target.listScrollTop = (tree.query?tree.filterScrollTop:tree.scrollTop) || 0;
         files.restoreView(saved.route,target);
         if (!merge) for (const [name,selector] of [['tasks','workspace-task-list'],['chat','.chat-body'],['composer','workspace-chat textarea'],['tabs','.file-tabs']]) {
           const node = name === 'tabs' ? files.tabBar : this.querySelector(selector), values = saved.scroll[name];
@@ -1785,7 +3650,8 @@
       if (event.target !== this.filesPanel) return;
       const status = this.querySelector('.workspace-status'), label = this.sessionConnection || event.detail.label;
       status.replaceChildren(icon(event.detail.repository?'branch':'lock'),element('span',label));
-      status.title = this.sessionConnection && event.detail.repository ? label+' · '+event.detail.label : label;
+      if (this.sessionConnection && event.detail.repository && label !== event.detail.label) status.dataset.tooltip = event.detail.label;
+      else delete status.dataset.tooltip;
     };
   }
   customElements.define('workspace-task-list',WorkspaceTaskList);

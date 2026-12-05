@@ -8,6 +8,7 @@ import { parseScheduleCommand } from "../../src/scheduling/ScheduleCommand.js";
 import {
   scheduleInputSchema,
   nextScheduleTime,
+  latestScheduleTime,
 } from "../../src/scheduling/types.js";
 import {
   renderSchedule,
@@ -55,6 +56,22 @@ function fixture() {
 }
 
 describe("scheduled task rules and persistence", () => {
+  test("keeps an enabled recurring Workspace plan anchored to its chosen start", () => {
+    const { store, target } = fixture();
+    const startsAt = "2026-10-31T09:00:00+08:00", first = Date.parse(startsAt);
+    const spec = { ...input, startsAt };
+    const request = "46554736-25bc-4bf1-a240-09ff84ca260f";
+    const enabled = store.schedules.create(spec,target,now,request);
+    expect(enabled).toMatchObject({ status:"enabled",nextRunAt:first });
+    expect(store.schedules.create(spec,target,now,request)).toEqual(enabled);
+    expect(store.schedules.due(first-1)).not.toContainEqual(enabled);
+    const run = store.schedules.dispatch(enabled,first,first);
+    expect(store.listQueuedPrompts(target.localSessionId)).toContainEqual(expect.objectContaining({
+      promptId:run?.id,text:input.prompt,contextKey:target.contextKey,
+    }));
+    expect(store.schedules.get(enabled.id)?.nextRunAt).toBe(first+86_400_000);
+  });
+
   test("defaults the start deadline and new-plan form to 60 minutes while preserving explicit limits", () => {
     expect(scheduleInputSchema.parse(input).maxDelayMinutes).toBe(60);
     expect(
@@ -161,6 +178,14 @@ describe("scheduled task rules and persistence", () => {
     expect(nextScheduleTime(dst, Date.parse("2026-03-07T20:00:00Z"))).toBe(
       Date.parse("2026-03-08T13:00:00Z"),
     );
+  });
+  test("includes the final occurrence and never schedules or catches up beyond the configured end", () => {
+    const start = "2026-10-28T09:00:00+08:00", end = "2026-10-30T09:00:00+08:00";
+    const spec = scheduleInputSchema.parse({...input, startsAt:start, endsAt:end});
+    expect(nextScheduleTime(spec,Date.parse(start)-86400_000)).toBe(Date.parse(start));
+    expect(nextScheduleTime(spec,Date.parse(end)-60_000)).toBe(Date.parse(end));
+    expect(nextScheduleTime(spec,Date.parse(end))).toBeUndefined();
+    expect(latestScheduleTime(spec,Date.parse(end)+86400_000)).toBe(Date.parse(end));
   });
   test("requires confirmation, rejects stale cards, and never enables a paused draft", () => {
     const { store, target } = fixture();

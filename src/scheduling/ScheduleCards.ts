@@ -1,5 +1,5 @@
 import type { ScheduledJob, ScheduledRun } from "./types.js";
-import { scheduleTime, nextScheduleTime } from "./types.js";
+import { scheduleTime, nextScheduleTime, scheduleDisplayPrompt } from "./types.js";
 
 const labels: Record<string, string> = {
   draft: "待确认",
@@ -159,15 +159,18 @@ export function renderSchedule(
     const time = job.spec.at
       ? `执行时间：${scheduleTime(Date.parse(job.spec.at), job.spec.timeZone)}`
       : `周期：${escape(job.spec.cron!)}\n下次执行：${scheduleTime(job.nextRunAt ?? (job.status === "draft" ? nextScheduleTime(job.spec, Date.now()) : undefined), job.spec.timeZone)}`;
+    const boundaries = [job.spec.startsAt && `从 ${scheduleTime(Date.parse(job.spec.startsAt), job.spec.timeZone)} 起`,
+      job.spec.endsAt && `至 ${scheduleTime(Date.parse(job.spec.endsAt), job.spec.timeZone)}`].filter(Boolean);
+    const prompt = scheduleDisplayPrompt(job);
     elements.push(
-      md(`${time}\n时区：${escape(job.spec.timeZone)}`),
+      md(`${time}\n时区：${escape(job.spec.timeZone)}${boundaries.length ? `\n${boundaries.join(" · ")}` : ""}`),
       {
         ...md(
           `最晚开始：计划时间后 ${job.spec.maxDelayMinutes} 分钟 · ${job.spec.catchUpMinutes ? `错过 ${job.spec.catchUpMinutes} 分钟内补跑最近一次` : "错过不补跑"}`,
         ),
         text_size: "notation",
       },
-      md(`**Prompt**\n${escape(job.spec.prompt)}`),
+      md(`**Prompt**\n${escape(prompt.slice(0, 2000))}${prompt.length > 2000 ? "…" : ""}`),
     );
   }
   if (job.notice) elements.push(md(escape(job.notice)));
@@ -251,6 +254,7 @@ export function renderScheduleForm(
   job?: ScheduledJob,
   localSessionId?: string,
 ): Record<string, unknown> {
+  const longPrompt = (job?.spec.prompt.length ?? 0) > 1000;
   const field = (
     name: string,
     label: string,
@@ -273,9 +277,11 @@ export function renderScheduleForm(
       name: "schedule_form",
       elements: [
         field("name", "名称", job?.spec.name ?? "定时任务", true, 120),
-        field("prompt", "Prompt", job?.spec.prompt ?? "", true),
+        field("prompt", longPrompt ? "Prompt（留空保留原文）" : "Prompt", longPrompt ? "" : job?.spec.prompt ?? "", !longPrompt && !job?.attachments),
         field("cron", "Cron（五段，与执行时间二选一）", job?.spec.cron ?? ""),
         field("at", "执行时间（ISO 格式，含时区）", job?.spec.at ?? ""),
+        field("startsAt", "重复计划开始时间（ISO，可选）", job?.spec.startsAt ?? ""),
+        field("endsAt", "重复计划结束时间（ISO，可选）", job?.spec.endsAt ?? ""),
         field(
           "timeZone",
           "时区",

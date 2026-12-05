@@ -9,7 +9,8 @@ import { migrations } from "./migrations.js";
 import { ExecutionProvenanceStore } from "./ExecutionProvenanceStore.js";
 import { InboundMessageStore } from "./InboundMessageStore.js";
 import type { UpdateCheckSchedule, UpdateNotice } from "../updates/types.js";
-import type { ConversationTurn, RuntimeExecutionSettings } from "../runtime/types.js";
+import type { ConversationTurn, PlanStep, RuntimeExecutionSettings } from "../runtime/types.js";
+import { previewToolHeading } from "../local-files/ToolCommandDisplay.js";
 
 export interface PendingProviderSettings {
   localSessionId: string;
@@ -303,6 +304,10 @@ export class StateStore {
     this.previews = new TurnPreviewJournal(path.join(path.dirname(sqlitePath), "turn-previews"), onPreviewError);
     fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
     this.db = new Database(sqlitePath);
+    this.db.function("workspace_tool_heading", { deterministic: true }, (title: string | null, kind: string | null, command: string | null) => {
+      const heading = previewToolHeading({ title: title ?? "", kind: kind ?? "工具", command: command ?? undefined }, "命令");
+      return JSON.stringify({ ...heading, title: heading.title.slice(0, 240) });
+    });
     this.db.pragma("journal_mode = WAL");
     for (const migration of migrations) {
       this.db.exec(migration);
@@ -648,6 +653,21 @@ export class StateStore {
     return rows.map(mapQueuedPrompt);
   }
 
+  getQueuedPrompt(localSessionId: string, promptId: string): QueuedPromptRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM queued_prompts WHERE local_session_id = ? AND prompt_id = ?")
+      .get(localSessionId, promptId) as QueuedPromptRow | undefined;
+    return row ? mapQueuedPrompt(row) : undefined;
+  }
+
+  updateQueuedPrompt(previous: QueuedPromptRecord, content: Pick<QueuedPromptRecord, "text" | "displayPrompt">): boolean {
+    const updated = this.db.prepare(`
+      UPDATE queued_prompts SET prompt_text = ?, display_prompt = ?
+      WHERE local_session_id = ? AND prompt_id = ? AND prompt_text = ? AND display_prompt IS ?
+    `).run(content.text, content.displayPrompt ?? null, previous.localSessionId, previous.promptId,
+      previous.text, previous.displayPrompt ?? null);
+    return updated.changes === 1;
+  }
+
   hasQueuedPrompt(promptId: string): boolean {
     return Boolean(this.db.prepare("SELECT 1 FROM queued_prompts WHERE prompt_id = ?").get(promptId));
   }
@@ -687,6 +707,7 @@ export class StateStore {
         if (!row) return undefined;
         this.db.prepare("DELETE FROM queued_prompts WHERE prompt_id = ?").run(row.prompt_id);
         if (!this.schedules.claimStart(row.prompt_id)) continue;
+        const prompt = mapQueuedPrompt(row);
         if (this.schedules.getRun(row.prompt_id)) {
           const existing = this.getTurnAttempt(row.prompt_id);
           if (existing) {
@@ -698,10 +719,11 @@ export class StateStore {
               executionGeneration: this.executionGeneration(localSessionId) });
           } else {
             this.createTurnAttempt({ attemptId: row.prompt_id, localSessionId, contextKey: row.context_key,
-              promptText: row.prompt_text, replyMessageId: row.reply_message_id ?? undefined });
+              promptText: row.prompt_text, localImagePaths: prompt.localImagePaths,
+              replyMessageId: row.reply_message_id ?? undefined });
           }
         }
-        return mapQueuedPrompt(row);
+        return prompt;
       }
     });
     return take();
@@ -719,6 +741,21 @@ export class StateStore {
       return mapQueuedPrompt(row);
     });
     return cancel();
+  }
+
+  cancelWorkspaceQueuedPrompt(promptId: string, localSessionId: string, request: string) {
+    return this.db.transaction(() => {
+      const fingerprint = JSON.stringify(["cancel-queued-prompt", localSessionId, promptId]);
+      const previous = this.workspaceRequest(request);
+      if (previous) {
+        if (previous.fingerprint !== fingerprint) throw new Error("该请求标识已用于另一项操作。");
+        return { cancelled: previous.status === "accepted", prompt: undefined };
+      }
+      this.beginWorkspaceRequest(request, localSessionId, fingerprint);
+      const prompt = this.cancelQueuedPrompt(promptId, localSessionId);
+      this.updateWorkspaceRequest(request, prompt ? "accepted" : "stale");
+      return { cancelled: Boolean(prompt), prompt };
+    })();
   }
 
   createTurnAttempt(input: {
@@ -1290,6 +1327,27 @@ export class StateStore {
     })();
   }
 
+  listTaskMetadata(localSessionId: string, kind: string): { key: string; value: string }[] {
+    return this.db.prepare("SELECT key, value FROM task_metadata WHERE local_session_id = ? AND kind = ? ORDER BY value")
+      .all(localSessionId, kind) as { key: string; value: string }[];
+  }
+
+  getTaskMetadata(localSessionId: string, kind: string, key: string): string | undefined {
+    const row = this.db.prepare("SELECT value FROM task_metadata WHERE local_session_id = ? AND kind = ? AND key = ?")
+      .get(localSessionId, kind, key) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  setTaskMetadata(localSessionId: string, kind: string, key: string, value: string): void {
+    this.db.prepare(`INSERT INTO task_metadata (local_session_id, kind, key, value) VALUES (?, ?, ?, ?)
+      ON CONFLICT (local_session_id, kind, key) DO UPDATE SET value = excluded.value`).run(localSessionId, kind, key, value);
+  }
+
+  removeTaskMetadata(localSessionId: string, kind: string, key: string): boolean {
+    return this.db.prepare("DELETE FROM task_metadata WHERE local_session_id = ? AND kind = ? AND key = ?")
+      .run(localSessionId, kind, key).changes > 0;
+  }
+
   workspaceRequest(id: string) {
     return this.db.prepare(`SELECT local_session_id AS localSessionId, fingerprint, status, posted, message
       FROM workspace_requests WHERE id = ?`).get(id) as
@@ -1318,34 +1376,71 @@ export class StateStore {
   workspaceTurnPage(localSessionId: string, head: string | undefined, before?: string, limit = 20): {
     ids: string[]; more: boolean; beforeMissing: boolean;
   } {
+    const ids: string[] = [];
+    let found = !before;
+    for (const id of this.workspaceTurnChain(localSessionId, head)) {
+      if (found) ids.push(id);
+      if (id === before) found = true;
+      if (ids.length > limit) break;
+    }
+    return { ids: ids.slice(0, limit), more: ids.length > limit, beforeMissing: !found };
+  }
+
+  workspaceTurnsAfter(localSessionId: string, head: string | undefined, after: string, limit: number): {
+    ids: string[]; more: boolean; cursorMissing: boolean;
+  } {
+    if (after === head) return { ids: [], more: false, cursorMissing: false };
+    // Walk the current branch from its head, retaining only the closest successors of the cursor.
+    const nearest: string[] = [];
+    for (const id of this.workspaceTurnChain(localSessionId, head)) {
+      if (id === after) return { ids: nearest.slice(-limit).reverse(), more: nearest.length > limit, cursorMissing: false };
+      if (nearest.length > limit) nearest.shift();
+      nearest.push(id);
+    }
+    return { ids: [], more: false, cursorMissing: true };
+  }
+
+  workspaceConversationMetrics(localSessionId: string, head: string | undefined) {
+    const readUsage = this.db.prepare(`SELECT json_extract(snapshot_json, '$.tokenUsageTotalCumulative') AS totalTokens
+      FROM turn_snapshots WHERE turn_id = ? AND local_session_id = ?`);
+    let turnCount = 0;
+    let totalTokens: number | undefined;
+    for (const id of this.workspaceTurnChain(localSessionId, head)) {
+      turnCount++;
+      if (totalTokens !== undefined || turnCount > 20) continue;
+      // Use the latest published total from this task, including while its next turn is starting.
+      const tokens = (readUsage.get(id, localSessionId) as { totalTokens?: unknown } | undefined)?.totalTokens;
+      if (typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens >= 0) totalTokens = tokens;
+    }
+    return { turnCount, totalTokens };
+  }
+
+  private *workspaceTurnChain(localSessionId: string, head: string | undefined): IterableIterator<string> {
     const read = this.db.prepare(`SELECT s.local_session_id AS owner, p.turn_id AS linked, p.parent_turn_id AS parent
       FROM turn_snapshots s LEFT JOIN turn_parent_links p ON p.turn_id = s.turn_id WHERE s.turn_id = ?`);
     type Node = { owner: string; linked: string | null; parent: string | null };
     let id = head;
-    let fallback = true;
-    const ids: string[] = [], seen = new Set<string>();
-    let found = !before;
-    while (id && !seen.has(id) && seen.size < 20_000 && ids.length <= limit) {
+    const seen = new Set<string>(), backfilled = new Set<string>();
+    while (id && !seen.has(id) && seen.size < 20_000) {
       seen.add(id);
       let node = read.get(id) as Node | undefined;
       if (!node || seen.size === 1 && node.owner !== localSessionId && !this.hasTaskHistoryTurn(localSessionId, id)) break;
-      if (fallback && !node.linked) {
+      if (!node.linked && !backfilled.has(node.owner)) {
         this.backfillTurnParents(node.owner);
+        backfilled.add(node.owner);
         node = read.get(id) as Node;
-        fallback = false;
       }
-      if (found) ids.push(id);
-      if (id === before) found = true;
+      yield id;
       id = node.parent ?? (seen.size === 1 && node.owner === localSessionId
         ? this.findForkSourceTurnId(localSessionId) : undefined);
     }
-    return { ids: ids.slice(0, limit), more: ids.length > limit, beforeMissing: !found };
   }
 
   workspaceTurnText(turnId: string) {
     return this.db.prepare(`SELECT updated_at AS revision,
       substr(json_extract(snapshot_json, '$.prompt'), 1, 24001) AS prompt,
       snapshot_json -> '$.promptImagePaths' AS promptImages,
+      json_extract(snapshot_json, '$.promptRequestId') AS promptRequestId,
       substr(json_extract(snapshot_json, '$.finalResponse'), 1, 48001) AS answer,
       substr(json_extract(snapshot_json, '$.assistantText'), 1, 48001) AS live,
       substr(json_extract(snapshot_json, '$.error'), 1, 3000) AS error,
@@ -1353,28 +1448,54 @@ export class StateStore {
       json_extract(snapshot_json, '$.status') AS status,
       json_extract(snapshot_json, '$.startedAt') AS startedAt,
       json_extract(snapshot_json, '$.historyDetail') AS detail,
-      (coalesce(json_array_length(snapshot_json, '$.plan'), 0) > 0
-        OR coalesce(json_array_length(snapshot_json, '$.fileSummary'), 0) > 0) AS hasDetails,
+      coalesce(json_array_length(snapshot_json, '$.fileSummary'), 0) AS changeCount,
+      snapshot_json -> '$.fileSummary' AS changeSummary,
       (coalesce(json_extract(snapshot_json, '$.activitiesTruncated'), 0)
         OR coalesce(json_array_length(snapshot_json, '$.activities'), 0) > 80) AS compact,
       (SELECT json_group_array(json_object('kind', kind, 'id', id, 'text', body, 'images', json(images),
-          'title', title, 'status', status) ORDER BY ordinal) FROM (
+          'heading', json(heading), 'toolKind', toolKind, 'status', status, 'startedAt', toolStart, 'completedAt', toolEnd) ORDER BY ordinal) FROM (
         SELECT key AS ordinal, json_extract(value, '$.kind') AS kind, json_extract(value, '$.id') AS id,
           substr(json_extract(value, '$.text'), 1, 4000) AS body, value -> '$.localImagePaths' AS images,
-          substr(json_extract(value, '$.tool.title'), 1, 240) AS title, json_extract(value, '$.tool.status') AS status
+          CASE WHEN json_extract(value, '$.kind') = 'tool' THEN workspace_tool_heading(json_extract(value, '$.tool.title'),
+            json_extract(value, '$.tool.kind'), json_extract(value, '$.tool.command')) END AS heading,
+          json_extract(value, '$.tool.kind') AS toolKind, json_extract(value, '$.tool.status') AS status,
+          json_extract(value, '$.tool.startedAt') AS toolStart, json_extract(value, '$.tool.completedAt') AS toolEnd
         FROM json_each(snapshot_json, '$.activities') ORDER BY key DESC LIMIT 80)) AS activities,
-      (SELECT json_group_array(json_object('id', id, 'after', after, 'summary', summary, 'completed', completed)
+      (SELECT json_group_array(json_object('id', id, 'after', after, 'parts', json(parts))
           ORDER BY ordinal) FROM (
         SELECT item.key AS ordinal, json_extract(item.value, '$.itemId') AS id,
-          json_extract(item.value, '$.afterActivityId') AS after, json_extract(item.value, '$.completed') AS completed,
-          (SELECT substr(CAST(part.value AS TEXT), 1, 512) FROM json_each(item.value, '$.summary') AS part
-            WHERE part.type = 'text' AND trim(part.value) != '' ORDER BY part.key LIMIT 1) AS summary
+          json_extract(item.value, '$.afterActivityId') AS after,
+          (SELECT json_group_array(json_object('index', section, 'text', snippet) ORDER BY section) FROM (
+            SELECT part.key AS section, substr(part.value, 1, 512) AS snippet
+            FROM json_each(item.value, '$.summary') AS part
+            WHERE part.type = 'text' AND trim(part.value) != '' ORDER BY part.key DESC LIMIT 16)) AS parts
         FROM json_each(snapshot_json, '$.reasoningItems') AS item ORDER BY item.key DESC LIMIT 32)) AS reasoning
       FROM turn_snapshots WHERE turn_id = ?`).get(turnId) as {
-      revision: string; prompt: string | null; promptImages: string | null; answer: string | null; live: string | null;
+      revision: string; prompt: string | null; promptImages: string | null; promptRequestId: string | null; answer: string | null; live: string | null;
       error: string | null; notice: string | null; status: string; startedAt: number; detail: string | null;
-      hasDetails: number; compact: number; activities: string; reasoning: string;
+      changeCount: number; changeSummary: string | null; compact: number; activities: string; reasoning: string;
     } | undefined;
+  }
+
+  workspaceTurnPlan(turnId: string): PlanStep[] {
+    const row = this.db.prepare("SELECT snapshot_json -> '$.plan' AS plan FROM turn_snapshots WHERE turn_id = ?")
+      .get(turnId) as { plan: string | null } | undefined;
+    return row?.plan ? JSON.parse(row.plan) ?? [] : [];
+  }
+
+  workspaceTurnExecution(turnId: string) {
+    return this.db.prepare(`SELECT
+      json_extract(snapshot_json, '$.startedAt') AS startedAt,
+      json_extract(snapshot_json, '$.model') AS model,
+      json_extract(snapshot_json, '$.reasoningEffort') AS thinking
+      FROM turn_snapshots WHERE turn_id = ?`).get(turnId) as
+      { startedAt: number | null; model: string | null; thinking: string | null } | undefined;
+  }
+
+  workspaceTurnAnswer(turnId: string): string | undefined {
+    const row = this.db.prepare("SELECT json_extract(snapshot_json, '$.finalResponse') AS answer FROM turn_snapshots WHERE turn_id = ?")
+      .get(turnId) as { answer: string | null } | undefined;
+    return row?.answer ?? undefined;
   }
 
   getTurnSnapshot(turnId: string): unknown {
@@ -2487,6 +2608,10 @@ export class StateStore {
             .run(canonical.local_session_id, duplicate.local_session_id);
           this.db.prepare("DELETE FROM context_sessions WHERE local_session_id = ?")
             .run(duplicate.local_session_id);
+          this.db.prepare(`INSERT OR IGNORE INTO task_metadata (local_session_id, kind, key, value)
+            SELECT ?, kind, key, value FROM task_metadata WHERE local_session_id = ?`)
+            .run(canonical.local_session_id, duplicate.local_session_id);
+          this.db.prepare("DELETE FROM task_metadata WHERE local_session_id = ?").run(duplicate.local_session_id);
           this.db.prepare("DELETE FROM sessions WHERE local_session_id = ?")
             .run(duplicate.local_session_id);
         }

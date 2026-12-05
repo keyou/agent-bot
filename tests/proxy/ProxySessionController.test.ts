@@ -993,6 +993,29 @@ describe("scheduled prompt integration", () => {
     expect(f.runtime.forkSession).not.toHaveBeenCalled();
   });
 
+  test("enables a Workspace plan silently and delivers it to its original task after switching tasks", async () => {
+    const f = fixture();
+    f.config.feishu.userOpenId = "ou_owner";
+    await f.controller.onMessage(message("/new Workspace schedule target"));
+    const context = "chat_id:c1";
+    const task = f.store.getOrCreateUserContext(context,"codex").currentSessionId!;
+    const at = new Date(Date.now()+60_000).toISOString();
+    vi.mocked(f.outbound.sendText).mockClear();
+    vi.mocked(f.outbound.sendInteractiveCard).mockClear();
+    const plan = f.controller.controlCreateWorkspaceSchedule(task,{prompt:"Workspace prompt",at},"46554736-25bc-4bf1-a240-09ff84ca260f");
+    expect(plan).toMatchObject({status:"enabled",nextRunAt:Date.parse(at),localSessionId:task,contextKey:context});
+    expect(f.outbound.sendText).not.toHaveBeenCalled();
+    expect(f.outbound.sendInteractiveCard).not.toHaveBeenCalled();
+    await f.controller.onMessage(message("/new Different current task"));
+    expect(f.store.getOrCreateUserContext(context,"codex").currentSessionId).not.toBe(task);
+    const due = Date.parse(at);
+    const run = f.store.schedules.dispatch(plan,due,due)!;
+    await f.controller.drainScheduledPrompts(task);
+    expect(f.runtime.startTurn).toHaveBeenCalledExactlyOnceWith(task,"Workspace prompt");
+    expect(f.store.schedules.getRun(run.id)?.status).toBe("running");
+    expect(f.outbound.sendText).toHaveBeenCalledWith(context,"Workspace prompt");
+  });
+
   test("the thinking card and model wait until the scheduled prompt has been posted", async () => {
     const f = await scheduledFixture();
     let release!: () => void;
@@ -1007,6 +1030,26 @@ describe("scheduled prompt integration", () => {
     release(); await starting;
     expect(f.presenter.startPendingTurn).toHaveBeenCalledTimes(1);
     expect(f.runtime.startTurn).toHaveBeenCalledTimes(1);
+  });
+
+  test("delivers an attached scheduled Prompt through the original chat and passes its assets to the runtime", async () => {
+    const f = await scheduledFixture();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(),"agentbot-scheduled-attachments-"));
+    tempDirs.push(root);
+    const image = path.join(root,"capture.png"), file = path.join(root,"annotation.md");
+    fs.writeFileSync(image,Buffer.from([137,80,78,71,13,10,26,10]));
+    fs.writeFileSync(file,"# 批注");
+    const send = f.outbound.sendPromptImages = vi.fn(async () => "image-message");
+    const job = f.controller.controlCreateWorkspaceSchedule(f.id,{prompt:"Review the marked line",at:new Date(Date.now()+60_000).toISOString()},
+      "86187120-8877-4ae3-a72a-a0b7dc9ee198",{fingerprint:"fixture",attachments:{images:[image],files:[{fileName:"annotation.md",filePath:file}]}});
+    const run = f.store.schedules.dispatch(job,Date.now(),Date.now(),{manual:true})!;
+    await f.controller.drainScheduledPrompts(f.id);
+    expect(send).toHaveBeenCalledWith(job.contextKey,expect.stringContaining("annotation.md"),[image],undefined,undefined);
+    expect(send.mock.calls.flat()).not.toContain(file);
+    expect(f.runtime.startTurn).toHaveBeenCalledOnce();
+    expect(f.runtime.startTurn).toHaveBeenCalledWith(f.id,{text:expect.stringContaining(file),localImagePaths:[image]});
+    expect(f.store.schedules.getRun(run.id)?.status).toBe("running");
+    expect(f.store.getTurnAttempt(run.id)?.localImagePaths).toEqual([image]);
   });
 
   test("a failed scheduled prompt delivery pauses the plan without creating a card or submitting work", async () => {
@@ -1463,49 +1506,6 @@ describe("crash recovery", () => {
     });
   }
 
-  test.each([
-    { minutes: 15, terminal: false, stopped: false, expected: 1 },
-    { minutes: 20, terminal: false, stopped: false, expected: 1 },
-    { minutes: 20.01, terminal: false, stopped: false, expected: 0 },
-    { minutes: 15, terminal: true, stopped: false, expected: 1 },
-    { minutes: 20, terminal: true, stopped: false, expected: 1 },
-    { minutes: 20.01, terminal: true, stopped: false, expected: 0 },
-    { minutes: 15, terminal: true, stopped: true, expected: 0 },
-    { minutes: 20, terminal: true, stopped: true, expected: 0 },
-  ])("recovers $minutes-minute interrupted work (terminal=$terminal, userStop=$stopped) only when eligible", async ({ minutes, terminal, stopped, expected }) => {
-    vi.useFakeTimers();
-    const interruptedAt = Date.now();
-    const f = recoveryFixture("not_loaded");
-    try {
-      if (stopped) f.store.requestSessionExecutionStop("crashed");
-      if (terminal) {
-        f.store.markTurnAttemptTerminal("old-turn", "cancelled");
-        f.store.updateSession("crashed", { status: "ready" });
-        f.store.updateRuntimeSession("crashed", { lastTurnStatus: "cancelled" });
-        f.store.saveTurnSnapshot("old-turn", "crashed", {
-          ...createTurnViewState("crashed", "old-turn", interruptedAt), status: "cancelled", prompt: "finish work",
-        }, "chat_id:c1");
-      }
-      interruptOnSync(f);
-      vi.setSystemTime(interruptedAt + minutes * 60_000);
-      await f.controller.recoverInterruptedTasks();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(f.runtime.startTurn).toHaveBeenCalledTimes(expected);
-      if (expected) expect(f.store.provenance.forTurn("turn_1", "crashed")?.trigger).toBe("recovery_continuation");
-      if (stopped) {
-        expect(f.store.getTurnAttempt("recovery_continuation:crashed:old-turn")).toBeUndefined();
-        expect(f.runtime.resumeSession).not.toHaveBeenCalled();
-      }
-    } finally { f.controller.close(); vi.useRealTimers(); }
-  });
-
-  test.each(["codex", "traex"])("automatically continues a verified interrupted %s turn on the same task without replaying its prompt", async (agentName) => {
-    const f = recoveryFixture("not_loaded", "chat_id:c1", agentName);
-    try {
-      vi.mocked(f.runtime.synchronizeSession).mockImplementation(async (id) => {
-        const session = f.sessions.get(id)!;
-        session.activeTurnId = undefined;
-        for (const listener of f.listeners) listener({ type: "turn_cancelled", sessionId: id, turnId: "old-turn" });
   test.each([false, true])("restores an update-checkpointed task beyond twenty minutes (terminal=%s)", async (terminal) => {
     vi.useFakeTimers();
     const interruptedAt = Date.now();
@@ -1551,6 +1551,49 @@ describe("crash recovery", () => {
     } finally { f.controller.close(); vi.useRealTimers(); }
   });
 
+  test.each([
+    { minutes: 15, terminal: false, stopped: false, expected: 1 },
+    { minutes: 20, terminal: false, stopped: false, expected: 1 },
+    { minutes: 20.01, terminal: false, stopped: false, expected: 0 },
+    { minutes: 15, terminal: true, stopped: false, expected: 1 },
+    { minutes: 20, terminal: true, stopped: false, expected: 1 },
+    { minutes: 20.01, terminal: true, stopped: false, expected: 0 },
+    { minutes: 15, terminal: true, stopped: true, expected: 0 },
+    { minutes: 20, terminal: true, stopped: true, expected: 0 },
+  ])("recovers $minutes-minute interrupted work (terminal=$terminal, userStop=$stopped) only when eligible", async ({ minutes, terminal, stopped, expected }) => {
+    vi.useFakeTimers();
+    const interruptedAt = Date.now();
+    const f = recoveryFixture("not_loaded");
+    try {
+      if (stopped) f.store.requestSessionExecutionStop("crashed");
+      if (terminal) {
+        f.store.markTurnAttemptTerminal("old-turn", "cancelled");
+        f.store.updateSession("crashed", { status: "ready" });
+        f.store.updateRuntimeSession("crashed", { lastTurnStatus: "cancelled" });
+        f.store.saveTurnSnapshot("old-turn", "crashed", {
+          ...createTurnViewState("crashed", "old-turn", interruptedAt), status: "cancelled", prompt: "finish work",
+        }, "chat_id:c1");
+      }
+      interruptOnSync(f);
+      vi.setSystemTime(interruptedAt + minutes * 60_000);
+      await f.controller.recoverInterruptedTasks();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.runtime.startTurn).toHaveBeenCalledTimes(expected);
+      if (expected) expect(f.store.provenance.forTurn("turn_1", "crashed")?.trigger).toBe("recovery_continuation");
+      if (stopped) {
+        expect(f.store.getTurnAttempt("recovery_continuation:crashed:old-turn")).toBeUndefined();
+        expect(f.runtime.resumeSession).not.toHaveBeenCalled();
+      }
+    } finally { f.controller.close(); vi.useRealTimers(); }
+  });
+
+  test.each(["codex", "traex"])("automatically continues a verified interrupted %s turn on the same task without replaying its prompt", async (agentName) => {
+    const f = recoveryFixture("not_loaded", "chat_id:c1", agentName);
+    try {
+      vi.mocked(f.runtime.synchronizeSession).mockImplementation(async (id) => {
+        const session = f.sessions.get(id)!;
+        session.activeTurnId = undefined;
+        for (const listener of f.listeners) listener({ type: "turn_cancelled", sessionId: id, turnId: "old-turn" });
         return session;
       });
       await f.controller.recoverInterruptedTasks();
@@ -11991,6 +12034,8 @@ describe("ProxySessionController", () => {
       localImagePaths: imagePaths,
       messageId: "queued-images",
     }]);
+    const queuedCard = vi.mocked(outbound.sendInteractiveCard!).mock.calls.at(-1)?.[1];
+    expect(JSON.stringify(queuedCard)).toContain("1. inspect both images [图片]");
     const reopened = new StateStore(config.storage.sqlitePath);
     try {
       expect(reopened.listQueuedPrompts(sessionId)[0]?.localImagePaths).toEqual(imagePaths);
@@ -12069,6 +12114,7 @@ describe("ProxySessionController", () => {
     }
     let card = (outbound.sendInteractiveCard as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[1];
     expect(JSON.stringify(card)).toContain("排队 Prompt · 3");
+    expect(JSON.stringify(card)).not.toContain("[图片]");
     expect(JSON.stringify(card).match(/Cancel/g)).toHaveLength(3);
 
     const cancelled = store.listQueuedPrompts(sessionId)[1]!;
@@ -12114,6 +12160,31 @@ describe("ProxySessionController", () => {
     await vi.waitFor(() => expect(runtime.startTurn).toHaveBeenCalledTimes(3));
     expect((runtime.startTurn as ReturnType<typeof vi.fn>).mock.calls[2]?.[1]).toBe("report result");
     expect(store.countQueuedPrompts(sessionId)).toBe(0);
+  });
+
+  test("refreshes the existing task queue card when Workspace and the CLI enqueue prompts", async () => {
+    const { controller, runtime, outbound, store } = fixture();
+    await controller.onMessage(message("active turn"));
+    const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    await controller.onMessage({ messageId: "existing-queue", contextKey: "chat_id:c1", text: "/queue first prompt" });
+
+    const workspace = await controller.controlQueueTaskPrompt(sessionId, "from Workspace", undefined, "workspace-request");
+    const cli = await controller.controlQueueTaskPrompt(sessionId, "from local CLI");
+    expect(workspace).toEqual({ promptId: "workspace:workspace-request", queued: 2 });
+    expect(cli.queued).toBe(3);
+    expect(store.listQueuedPrompts(sessionId).map(prompt => prompt.text)).toEqual(["first prompt", "from Workspace", "from local CLI"]);
+    expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+    const latestCard = () => JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1)?.[1]);
+    expect(latestCard()).toContain("排队 Prompt · 3");
+    expect(latestCard()).toContain("2. from Workspace");
+    expect(latestCard()).toContain("3. from local CLI");
+
+    expect(await controller.controlCancelWorkspaceQueue(sessionId, workspace.promptId, "cancel-workspace-request")).toBe(true);
+    expect(latestCard()).toContain("排队 Prompt · 2");
+    expect(latestCard()).not.toContain("from Workspace");
+    expect(latestCard()).toContain("2. from local CLI");
+    expect(runtime.startTurn).toHaveBeenCalledOnce();
+    expect(runtime.steerTurn).not.toHaveBeenCalled();
   });
 
   test("retries a queued prompt when its idle preflight check fails", async () => {
@@ -12406,6 +12477,43 @@ describe("ProxySessionController", () => {
     );
   });
 
+  test("posts Workspace image-only prompts to the task route before steering with local attachments", async () => {
+    const { controller, runtime, sessions, outbound, store, presenter } = fixture();
+    await controller.onMessage(groupMessage("origin", "start task before Workspace images"));
+    const task = store.getUserContext("chat_id:origin")!.currentSessionId!;
+    const turn = sessions.get(task)!.activeTurnId!;
+    const files = [path.resolve("workspace-image.png")];
+    const hooks = { requestId:"test", expectedTurnId:turn, localImagePaths:files, onPosting:vi.fn(), onPosted:vi.fn() };
+    outbound.sendPromptImages = vi.fn(async (_context, _text, _files, _target, posting) => { posting?.(); return "om_workspace_image"; });
+    await controller.controlSendTaskPrompt(task, "", hooks);
+    expect(outbound.sendPromptImages).toHaveBeenCalledWith("chat_id:origin", "", files, undefined, expect.any(Function));
+    expect(runtime.steerTurn).toHaveBeenLastCalledWith(task, turn, { text:"", localImagePaths:files });
+    expect(hooks.onPosting).toHaveBeenCalledOnce();
+    expect(hooks.onPosted).toHaveBeenCalledOnce();
+    expect(presenter.appendSteerMessage).toHaveBeenCalledWith(task, turn, "", "workspace:test", files);
+    const queued = await controller.controlQueueTaskPrompt(task, "", files, "queued-image");
+    expect(queued.promptId).toBe("workspace:queued-image");
+    expect(store.listQueuedPrompts(task)).toMatchObject([{ promptId: queued.promptId, text:"", localImagePaths:files }]);
+  });
+
+  test("does not retarget a Workspace steer when the selected turn ends during posting", async () => {
+    const { controller, runtime, sessions, outbound, store } = fixture();
+    await controller.onMessage(groupMessage("origin", "start the original turn"));
+    const task = store.getUserContext("chat_id:origin")!.currentSessionId!;
+    const session = sessions.get(task)!;
+    const expectedTurnId = session.activeTurnId!;
+    const hooks = { requestId:"late-steer", expectedTurnId, onPosting:vi.fn(), onPosted:vi.fn() };
+    vi.mocked(outbound.sendText).mockImplementationOnce(async () => {
+      session.activeTurnId = undefined;
+      return "om_late_steer";
+    });
+    await expect(controller.controlSendTaskPrompt(task, "late instruction", hooks)).rejects.toThrow("原轮次已结束");
+    expect(hooks.onPosted).toHaveBeenCalledOnce();
+    expect(runtime.steerTurn).not.toHaveBeenCalled();
+    expect(runtime.startTurn).toHaveBeenCalledOnce();
+    expect(store.listQueuedPrompts(task)).toEqual([]);
+  });
+
   test("does not start or steer a CLI prompt when posting it to the task route fails", async () => {
     const { controller, runtime, outbound, store } = fixture();
     await controller.onMessage(groupMessage("origin", "start task before failed CLI post"));
@@ -12623,6 +12731,24 @@ describe("ProxySessionController", () => {
       .toBe(created.task.localSessionId);
   });
 
+  test("reserves a Workspace task without starting the runtime until its first Prompt", async () => {
+    const { controller, runtime, outbound } = fixture();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-workspace-draft-"));
+    tempDirs.push(directory);
+    await controller.controlWorkspaceDraftSettings("codex");
+    const task = controller.controlCreateWorkspaceTask("sess_workspace", "owner", "Workspace task", "codex", directory, "gpt-test", "high");
+    expect(task).toMatchObject({ cwd: directory, contextKey: "open_id:owner", model: "gpt-test", reasoningEffort: "high" });
+    expect(runtime.createSession).not.toHaveBeenCalled();
+    const filePath = path.join(directory, "example.bin");
+    fs.writeFileSync(filePath, Buffer.from([0x00, 0xff]));
+    await controller.controlSendTaskPrompt(task.localSessionId, "Read this", {
+      requestId: "request-workspace", files: [{ fileName: "example.bin", filePath }], onPosting() {}, onPosted() {},
+    });
+    expect(runtime.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: directory, model: "gpt-test", reasoningEffort: "high" }));
+    expect(runtime.startTurn).toHaveBeenCalledWith(task.localSessionId, expect.stringContaining(filePath));
+    expect(outbound.sendText).toHaveBeenCalledWith("open_id:owner", "Read this\n\n附件：example.bin");
+  });
+
   test("supports targeted CLI new, queue, fork, and switch controls", async () => {
     const { controller, runtime, sessions, remoteSessions, store, listeners } = fixture();
     const project = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-cli-task-project-"));
@@ -12657,6 +12783,28 @@ describe("ProxySessionController", () => {
 
     await controller.controlSwitchTask(forked.task.localSessionId, created.localSessionId);
     expect(store.getUserContext("chat_id:origin")?.currentSessionId).toBe(created.localSessionId);
+  });
+
+  test("forks a Workspace task at the selected historical turn without switching the Feishu conversation", async () => {
+    const { controller, runtime, outbound, store } = fixture();
+    await controller.onMessage(groupMessage("origin", "/new Source"));
+    const source = store.getSession(store.getUserContext("chat_id:origin")!.currentSessionId!)!;
+    store.saveTurnSnapshot("older", source.localSessionId, {
+      sessionId: source.localSessionId, turnId: "older", status: "completed", prompt: "earlier work", startedAt: 100, completedAt: 150,
+    });
+    store.saveTurnRuntimeOrigin("older", source.localSessionId, source.agentName, "original-thread");
+    store.updateRuntimeSession(source.localSessionId, { lastTurnId: "running-turn", lastTurnStatus: "running", model: "gpt-test" });
+    store.updateSession(source.localSessionId, { status: "running" });
+    vi.mocked(outbound.sendText).mockClear();
+    const branch = await controller.controlForkWorkspaceTask(source.localSessionId, "older");
+    expect(runtime.forkSession).toHaveBeenCalledWith(expect.objectContaining({
+      remoteSessionId: "original-thread", lastTurnId: "older", localSessionId: branch.localSessionId, model: "gpt-test",
+    }));
+    expect(branch.localSessionId).not.toBe(source.localSessionId);
+    expect(store.getUserContext("chat_id:origin")?.currentSessionId).toBe(source.localSessionId);
+    expect(store.getSession(source.localSessionId)?.lastTurnId).toBe("running-turn");
+    expect(store.getForkHistorySource(branch.localSessionId)?.sourceTurnId).toBe("older");
+    expect(outbound.sendText).not.toHaveBeenCalled();
   });
 
   test("uses the selected Agent defaults when a new task does not inherit execution settings", async () => {
@@ -12948,7 +13096,7 @@ describe("ProxySessionController", () => {
     expect(store.getSession(id)).toMatchObject({ localSessionId: id, remoteSessionId: "replacement", modelProvider: "azure" });
     expect(store.getUserContext("chat_id:c1")?.currentSessionId).toBe(id);
     expect(persistAgentExecutionDefaults).not.toHaveBeenCalled();
-    expect(presenter.updateSessionModel).toHaveBeenCalledWith(id, original.model, "azure");
+    expect(presenter.updateSessionModel).toHaveBeenCalledWith(id, original.model, "azure", original.reasoningEffort);
     await controller.onMessage(message("first message after switching"));
     expect(runtime.startTurn).toHaveBeenLastCalledWith(id, "first message after switching");
     expect(runtime.getSession(id)?.remoteSessionId).toBe("replacement");
@@ -13233,11 +13381,11 @@ describe("ProxySessionController", () => {
     expect(runtime.getSession(id)?.modelProvider).toBe("azure");
     expect(config.agents.codex?.defaults).toEqual(defaults);
     expect(persistAgentExecutionDefaults).not.toHaveBeenCalled();
-    expect(presenter.updateSessionModel).toHaveBeenCalledWith(id, original.model, "azure");
+    expect(presenter.updateSessionModel).toHaveBeenCalledWith(id, original.model, "azure", original.reasoningEffort);
   });
 
   test.each(["model-card", "model-cli", "provider-card", "provider-cli"])(
-    "persists the execution model and Provider in the next Preview after %s changes",
+    "persists the execution model, Provider and reasoning effort after %s changes",
     async (entry) => {
       const { controller, runtime, store, presenter, outbound } = fixture();
       const actualPresenter = new FeishuTurnPresenter(outbound, store, undefined, { criticalGapMs: 0 });
@@ -13266,12 +13414,12 @@ describe("ProxySessionController", () => {
         });
       }
       const modelProvider = entry.startsWith("provider") ? "azure" : runtime.getSession(id)?.modelProvider;
-      expect(presenter.updateSessionModel).toHaveBeenLastCalledWith(id, "gpt-next", modelProvider);
+      expect(presenter.updateSessionModel).toHaveBeenLastCalledWith(id, "gpt-next", modelProvider, "medium");
       await controller.onMessage(message("run with the selected model"));
-      await vi.waitFor(() => expect(store.getTurnSnapshot("turn_1")).toMatchObject({ model: "gpt-next", modelProvider }));
+      await vi.waitFor(() => expect(store.getTurnSnapshot("turn_1")).toMatchObject({ model: "gpt-next", modelProvider, reasoningEffort: "medium" }));
       expect(runtime.getSession(id)?.model).toBe("gpt-next");
       await actualPresenter.onEvent({ type: "turn_completed", sessionId: id, turnId: "turn_1", finalResponse: "done" });
-      expect(store.getTurnSnapshot("turn_1")).toMatchObject({ model: "gpt-next", modelProvider, status: "completed" });
+      expect(store.getTurnSnapshot("turn_1")).toMatchObject({ model: "gpt-next", modelProvider, reasoningEffort: "medium", status: "completed" });
     },
   );
 
@@ -13281,10 +13429,11 @@ describe("ProxySessionController", () => {
     const id = store.getUserContext("chat_id:c1")!.currentSessionId!;
     runtime.getSession(id)!.model = "gpt-next";
     runtime.getSession(id)!.modelProvider = "azure";
+    runtime.getSession(id)!.reasoningEffort = "xhigh";
     vi.mocked(presenter.updateSessionModel).mockClear();
     vi.mocked(presenter.startPendingTurn).mockClear();
     await controller.onMessage(message("use current runtime settings"));
-    expect(presenter.updateSessionModel).toHaveBeenLastCalledWith(id, "gpt-next", "azure");
+    expect(presenter.updateSessionModel).toHaveBeenLastCalledWith(id, "gpt-next", "azure", "xhigh");
     expect(vi.mocked(presenter.updateSessionModel).mock.invocationCallOrder[0])
       .toBeLessThan(vi.mocked(presenter.startPendingTurn).mock.invocationCallOrder[0]!);
   });

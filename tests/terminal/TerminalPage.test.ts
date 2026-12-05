@@ -22,6 +22,21 @@ test("embedded terminal visibility accepts only the same-origin parent and repor
   expect(JSON.parse(ws.send.mock.lastCall![0] as string)).toEqual({ type: "visibility", foreground: false }); expect(ws.close).not.toHaveBeenCalled(); f.event("pagehide");
 });
 
+test("the embedded Workspace terminal forwards file and command search shortcuts without typing them into the shell", () => {
+  const origin = "https://preview.example";
+  const f = page(false, origin, undefined, false, false, undefined, false, true, true);
+  const event = { ctrlKey: true, key: "p", preventDefault: vi.fn(), stopPropagation: vi.fn() };
+  f.event("keydown", event);
+  expect(event.preventDefault).toHaveBeenCalledOnce();
+  expect(event.stopPropagation).toHaveBeenCalledOnce();
+  expect(f.parentMessage).toHaveBeenCalledExactlyOnceWith({ type: "agentbot-workspace-open-file-search", commands: false }, origin);
+  f.event("keydown", { ...event, key: "P", ctrlKey: false, metaKey: true, shiftKey: true });
+  expect(f.parentMessage).toHaveBeenLastCalledWith({ type: "agentbot-workspace-open-file-search", commands: true }, origin);
+  expect(event.preventDefault).toHaveBeenCalledTimes(2);
+  f.event("keydown", { ...event, shiftKey: true, altKey: true });
+  expect(f.parentMessage).toHaveBeenCalledTimes(2);
+});
+
 test("a Workspace terminal connects on an explicit same-origin launch without a password prompt", async () => {
   const origin = "https://preview.example";
   const f = page(false, origin, undefined, false, false, undefined, false, true, true);
@@ -139,16 +154,17 @@ function page(saved = false, origin = "https://preview.example", pathname = "/pr
   }
   const confirm = vi.fn((_message: string) => true);
   const browserWindow: { parent?: unknown; isSecureContext: boolean; addEventListener(name: string, listener: (event?: unknown) => void): void } = { isSecureContext: origin.startsWith("https:"), addEventListener: (name, listener) => { windowEvents.set(name, listener); } };
-  browserWindow.parent = embedded ? {} : browserWindow;
+  const parentMessage = vi.fn();
+  browserWindow.parent = embedded ? { postMessage: parentMessage } : browserWindow;
   runInNewContext(TERMINAL_SCRIPT, { document, window: browserWindow,
     location: { pathname, origin, protocol: new URL(origin).protocol },
     sessionStorage, crypto: webcrypto, fetch, URL, WebSocket: Socket, Terminal,
     FitAddon: { FitAddon: class { fit() {} } }, ResizeObserver: class { observe() {} disconnect() {} },
     setTimeout, clearTimeout, AbortController, confirm });
   return { document, fetch, sockets, stored, key, write, reset, instances, keyHandlers, confirm, select: (text: string) => { selection = text; },
-    parent: browserWindow.parent, message: (event: unknown) => windowEvents.get("message")?.(event),
+    parent: browserWindow.parent, parentMessage, message: (event: unknown) => windowEvents.get("message")?.(event),
     input: (data: string) => onInput(data), resize: (cols: number, rows: number) => onResize({ cols, rows }),
-    event: (name: string) => windowEvents.get(name)?.(),
+    event: (name: string, data?: unknown) => windowEvents.get(name)?.(data),
     visibility: (hidden: boolean) => { Object.defineProperty(document, "hidden", { configurable: true, value: hidden }); documentEvents.get("visibilitychange")?.(); },
   };
 }

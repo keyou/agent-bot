@@ -31,6 +31,7 @@ import { requireServerFeishuTransport } from "./feishu/transport.js";
 import { createLogger } from "./logging/logger.js";
 import { OutboundRouter, type OutboundRoute } from "./presentation/OutboundRouter.js";
 import { ProxySessionController } from "./proxy/ProxySessionController.js";
+import { recordTaskMetadata } from "./proxy/TaskMetadata.js";
 import type { AgentEnvironmentContext } from "./runtime/agentEnvironment.js";
 import { createAgentRuntimeRegistry } from "./runtime/createAgentRuntimeRegistry.js";
 import { StateStore } from "./state/StateStore.js";
@@ -43,8 +44,8 @@ import { StartupNotifier } from "./startup/StartupNotifier.js";
 import { SessionMetadataHydrator } from "./startup/SessionMetadataHydrator.js";
 import { startFeishu } from "./startup/startFeishu.js";
 import { STOP_EXIT_CODE } from "./supervision/restartPolicy.js";
-import {
 import { readSelfUpdateRecoveryAttemptIds, SELF_UPDATE_RECOVERY_ATTEMPTS_ENV } from "./cli/SelfUpdateRunner.js";
+import {
   RESTART_GROUP_CONTEXTS_ENV,
   RESTART_NOTIFICATION_TARGETS_ENV,
   replacementSupervisorEnvironment,
@@ -70,14 +71,14 @@ import {
   launchSelfUpdateRunner,
   readPendingSelfUpdate,
   releaseSelfUpdatePlan,
-} from "./cli/SelfUpdater.js";
   SelfUpdatePreparationError,
+} from "./cli/SelfUpdater.js";
 
 const processStartedAt = new Date();
 const agentBotVersion = readPackageVersion();
-const supervised = process.env.AGENT_BOT_SUPERVISED === "1";
 const updateRecoveryAttemptIds = readSelfUpdateRecoveryAttemptIds(process.env[SELF_UPDATE_RECOVERY_ATTEMPTS_ENV]);
 delete process.env[SELF_UPDATE_RECOVERY_ATTEMPTS_ENV];
+const supervised = process.env.AGENT_BOT_SUPERVISED === "1";
 const startupReason = process.env.AGENT_BOT_RESTART_REASON?.trim()
   || (supervised ? "Supervisor 启动" : "直接启动");
 const restartNotificationTargets = mergeRestartNotificationTargets(
@@ -238,8 +239,8 @@ async function prepareAndScheduleUpdate(version: string, target: RestartNotifica
           databasePath: config.storage.sqlitePath,
           restartService: true,
           notificationTarget: target,
-        });
           notificationMessageId: progress?.messageId ?? (!manual ? store.getUpdateNotice(version)?.messageId : undefined),
+        });
         pendingSelfUpdatePlanPath = prepared.planPath;
       }
       safeRestart.schedule(`Agent Bot ${manual ? "更新" : "自动更新"}到 ${version}`, target);
@@ -250,13 +251,13 @@ async function prepareAndScheduleUpdate(version: string, target: RestartNotifica
       }
       throw error;
     }
-  } finally {
   } catch (error) {
     if (error instanceof SelfUpdatePreparationError && !shuttingDown && !restartRequested && !pendingSelfUpdatePlanPath && !safeRestart.scheduled) {
       safeRestart.schedule("更新准备失败，重启当前版本", target);
       throw new Error(`更新准备失败，已安排安全重启。\n${error.message}`, { cause: error });
     }
     throw error;
+  } finally {
     preparingSelfUpdate = false;
   }
 }
@@ -289,7 +290,9 @@ function serverActivity() {
   const activity = store.getServerActivityState();
   const terminalBlockers = terminalServer?.listActiveTerminals() ?? [];
   const pendingInboundMessages = (controller?.pendingInboundMessages ?? 0) + (workspaceSessions?.preparingActions ?? 0);
-  return { ...activity, pendingInboundMessages, activeTerminals: terminalBlockers.length, terminalBlockers };
+  const workspaceInboundAt = workspaceSessions?.latestInboundAt;
+  const latestInboundAt = workspaceInboundAt && workspaceInboundAt > (activity.latestInboundAt ?? "") ? workspaceInboundAt : activity.latestInboundAt;
+  return { ...activity, latestInboundAt, pendingInboundMessages, activeTerminals: terminalBlockers.length, terminalBlockers };
 }
 
 controller = new ProxySessionController(config, store, runtimes, outbound, logger, {
@@ -342,11 +345,13 @@ loadTurnDetails = (turnId) => controller.loadTurnDetails(turnId);
 if (localFileViewer && feishuOutbound) {
   workspaceSessions = new WorkspaceSessions(localFileViewer, {
     store, controller, logger,
+    loadTurnDetails: (turnId) => controller.loadTurnDetails(turnId),
     inboundImageDirectory: inboundImageDirectory(config.storage.sqlitePath),
     owner: () => config.feishu.userOpenId,
     password: browserPassword,
     isAppServer: (name) => config.agents[name]?.kind === "app-server",
-    canSubmit: () => serverReady && !shuttingDown && !restartRequested && !safeRestart.scheduled,
+    sessionStorageBytes: (task) => runtimes.forAgent(task.agentName).getSessionStorageBytes?.(task.localSessionId),
+    canSubmit: () => serverReady && !shuttingDown && controller.acceptingInboundMessages,
   });
   localFileViewer.enableWorkspaceApp(workspaceSessions.start());
 }
@@ -583,12 +588,12 @@ async function handleControlRequest(request: ControlRequest): Promise<ControlRes
           pid: process.pid,
           startedAt: processStartedAt.toISOString(),
           supervised,
+          supervisorPid: supervised ? process.ppid : null,
           feishuAppId: config.feishu.appId ?? null,
           agents: runtimes.entries().map(([name, runtime]) => {
             const processInfo = runtime.getProcessInfo?.() ?? {};
             return {
               name,
-          supervisorPid: supervised ? process.ppid : null,
               title: config.agents[name]?.title ?? name,
               kind: config.agents[name]?.kind ?? runtime.kind,
               pid: processInfo.pid ?? null,
@@ -706,6 +711,8 @@ async function handleControlRequest(request: ControlRequest): Promise<ControlRes
       return { ok: true, data: controller.controlTaskMute(request.localSessionId, request.enabled) };
     case "task_shell":
       return { ok: true, data: await controller.controlRunTaskShell(request.localSessionId, request.command) };
+    case "task_metadata":
+      return { ok: true, data: recordTaskMetadata(store, request.localSessionId, request.command) };
     case "task_directory":
       return {
         ok: true,

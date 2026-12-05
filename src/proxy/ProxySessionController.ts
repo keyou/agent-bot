@@ -53,7 +53,8 @@ import { normalizeFeishuPostText } from "../feishu/InboundText.js";
 import { RECENT_CONTEXT_LIMIT, RECENT_CONTEXT_IMAGE_LIMIT, RECENT_CONTEXT_TEXT_LIMIT, recentContextPrompt } from "../feishu/RecentMessageContext.js";
 import { allowsFeishuUser } from "../feishu/ownerAccess.js";
 import type { ScheduleCommand, ScheduledJob, ScheduleInput } from "../scheduling/types.js";
-import { scheduleCommandSchema } from "../scheduling/types.js";
+import { scheduleCommandSchema, scheduleDisplayPrompt } from "../scheduling/types.js";
+import { appendDownloadedFiles, defaultResourcePromptFromCounts, queuedPromptContent } from "../utils/promptAttachments.js";
 import type { SettingsCatalog, SettingsSnapshot, SettingsStore } from "../config/SettingsStore.js";
 import { renderSettingsCard } from "../feishu/SettingsCard.js";
 import { renderSchedule, renderScheduleList, renderScheduleForm } from "../scheduling/ScheduleCards.js";
@@ -63,6 +64,7 @@ import type { OutboundRouter } from "../presentation/OutboundRouter.js";
 import type { TurnActivity, TurnViewState } from "../presentation/turnViewTypes.js";
 import { createTurnViewState, hydrateTurnViewState } from "../presentation/TurnStateReducer.js";
 import { buildTurnGraphRows } from "../presentation/turnGraph.js";
+import { splitMarkdown } from "../presentation/splitMarkdown.js";
 import type { AgentRuntimeRegistry } from "../runtime/AgentRuntimeRegistry.js";
 import { displayRuntimeError, isResponseContinuationError } from "../runtime/responseErrors.js";
 import { TurnNotSubmittedError, TurnStoppedBeforeSubmissionError } from "../runtime/submissionErrors.js";
@@ -132,6 +134,7 @@ interface StartTurnOptions {
   attemptId?: string;
   messageId?: string;
   displayPrompt?: string;
+  workspaceRequestId?: string;
   preserveAttemptOnFailure?: boolean;
   approvedPlanTurnId?: string;
   responseContinuationTurnId?: string;
@@ -441,6 +444,7 @@ interface ModelCardOptions {
   expectedProvider?: string;
   sessionId?: string;
   updateMessageId?: string;
+  quiet?: boolean;
 }
 
 interface ThinkingCardOptions extends ModelCardOptions {
@@ -670,8 +674,12 @@ export class ProxySessionController {
     }
     const currentId = this.store.getUserContext(message.contextKey)?.currentSessionId;
     if (!this.store.inboundMessages.claim(message, currentId, currentId ? this.store.executionGeneration(currentId) : 0)) return;
-    if (this.inboundPaused || this.recoveryClosed) return;
+    if (!this.acceptingInboundMessages) return;
     await this.processAcceptedMessage(message);
+  }
+
+  get acceptingInboundMessages(): boolean {
+    return !this.inboundPaused && !this.recoveryClosed;
   }
 
   get pendingInboundMessages(): number {
@@ -1650,14 +1658,20 @@ export class ProxySessionController {
   }
 
   async controlSendTaskPrompt(localSessionId: string, text: string, workspace?: {
-    requestId: string; onPosting(): void; onPosted(): void;
+    requestId: string; expectedTurnId?: string; localImagePaths?: string[]; files?: Array<{ fileName: string; filePath: string }>;
+    onPosting(): void; onPosted(): void;
   }): Promise<string> {
-    const promptText = text.trim();
-    if (!promptText) throw new Error("The Prompt cannot be empty.");
+    const images = workspace?.localImagePaths;
+    const files = workspace?.files;
+    const promptText = text.trim() || (files?.length ? defaultResourcePromptFromCounts(images?.length ?? 0, files.length) : "");
+    const echoedPrompt = files?.length ? `${promptText}\n\n附件：${files.map((file) => file.fileName).join("、")}` : promptText;
+    if (!promptText && !images?.length) throw new Error("The Prompt cannot be empty.");
     const record = this.store.getSession(localSessionId);
     if (!record || record.status === "closed") throw new Error(`Task not found: ${localSessionId}`);
     const runtime = this.runtimes.forAgent(record.agentName);
     const activeTurnId = runtime.getSession(localSessionId)?.activeTurnId;
+    const expectedTurnId = workspace?.expectedTurnId;
+    assertWorkspaceSteerTurn(expectedTurnId, activeTurnId);
     const routedContextKey = this.outbound.getSessionContextKey(localSessionId);
     const responseContextKey = (activeTurnId ? this.store.getTurnContextKey(activeTurnId) ?? routedContextKey : undefined)
       ?? (record.lastTurnId ? this.store.getTurnContextKey(record.lastTurnId) : undefined)
@@ -1689,21 +1703,32 @@ export class ProxySessionController {
         this.agentLabel(scopedRecord.agentName),
         scopedRecord.model,
         scopedRecord.modelProvider,
+        scopedRecord.reasoningEffort,
       );
       if (workspace && this.store.getSession(localSessionId)?.status === "closed") throw new Error("任务已归档。");
-      workspace?.onPosting();
+      assertWorkspaceSteerTurn(expectedTurnId, runtime.getSession(localSessionId)?.activeTurnId);
+      const executionGeneration = expectedTurnId ? this.store.executionGeneration(localSessionId) : undefined;
       const promptMessageId = await this.outbound.withReplyTarget(
         responseContextKey,
         existingReplyTarget,
-        () => this.outbound.sendText(responseContextKey, promptText),
+        () => {
+          if (images?.length) return this.outbound.sendPromptImages(responseContextKey, echoedPrompt, images, () => workspace?.onPosting());
+          workspace?.onPosting();
+          return this.outbound.sendText(responseContextKey, echoedPrompt);
+        },
       );
       workspace?.onPosted();
+      if (executionGeneration !== undefined) {
+        this.assertExecutionGeneration(localSessionId, executionGeneration);
+        assertWorkspaceSteerTurn(expectedTurnId, runtime.getSession(localSessionId)?.activeTurnId);
+      }
       const turnReplyTarget = isThreadContextKey(responseContextKey)
         ? promptMessageId
           ? { messageId: promptMessageId, replyInThread: true as const }
           : existingReplyTarget
         : undefined;
-      await this.promptSession(scopedRecord, responseContextKey, promptText, undefined, turnReplyTarget);
+      await this.promptSession(scopedRecord, responseContextKey, files?.length ? appendDownloadedFiles(promptText, files) : promptText,
+        undefined, turnReplyTarget, images, files?.length ? promptText : undefined, workspace);
       this.store.audit(responseContextKey, "task_prompt_sent", {
         localSessionId,
         source: workspace ? "workspace" : "cli",
@@ -1856,6 +1881,35 @@ export class ProxySessionController {
       ));
   }
 
+  controlWorkspaceAgents() {
+    const agents = Object.entries(this.config.agents).filter(([, agent]) => agent.kind === "app-server")
+      .map(([name, agent]) => ({ name, title: agent.title }));
+    return { agents, defaultAgent: agents.find(({ name }) => name === this.config.defaults.agent)?.name ?? agents[0]?.name };
+  }
+
+  async controlWorkspaceDraftSettings(agentName: string) {
+    const agent = this.ensureAgent(agentName);
+    if (agent.kind !== "app-server") throw new Error("请选择支持 Workspace 的 App Server Agent。");
+    const { model, modelProvider, reasoningEffort } = agent.defaults ?? {};
+    const models = await this.runtimes.forAgent(agentName).listModels(modelProvider, model);
+    return { model, provider: modelProvider, thinking: reasoningEffort, models };
+  }
+
+  controlCreateWorkspaceTask(localSessionId: string, owner: string, title: string, agentName: string, cwd?: string,
+    model?: string, reasoningEffort?: string): SessionRecord {
+    const agent = this.ensureAgent(agentName);
+    if (agent.kind !== "app-server") throw new Error("请选择支持 Workspace 的 App Server Agent。");
+    const settings = model
+      ? { ...agent.defaults, model, reasoningEffort }
+      : mergeExecutionSettings(agent.defaults ?? {}, { reasoningEffort });
+    const initialTitle = normalizeTaskTitle(title);
+    const contextKey = `open_id:${owner}`;
+    const root = cwd ?? createProjectlessWorkspace({ prompt: initialTitle }).cwd;
+    this.store.createSession({ localSessionId, contextKey, agentName, cwd: root, status: "ready" });
+    this.store.updateRuntimeSession(localSessionId, { ...settings, title: initialTitle, runtimeKind: this.runtimes.forAgent(agentName).kind });
+    return this.store.getSession(localSessionId)!;
+  }
+
   async controlForkTask(localSessionId: string): Promise<{
     sourceLocalSessionId: string;
     sourceTurnId: string;
@@ -1884,6 +1938,14 @@ export class ProxySessionController {
     };
   }
 
+  async controlForkWorkspaceTask(localSessionId: string, turnId: string): Promise<SessionRecord> {
+    const source = this.requireControlSession(localSessionId);
+    const plan = this.prepareForkSessionFromTurn(source, turnId, undefined, "当前任务");
+    const origin = this.store.getTurnRuntimeOrigin(turnId);
+    if (origin?.agentName === source.agentName) plan.remoteSessionId = origin.remoteSessionId;
+    return (await this.forkSessionIntoContext(this.controlSessionContextKey(source), plan, false)).record;
+  }
+
   async controlSwitchTask(
     localSessionId: string,
     targetLocalSessionId?: string,
@@ -1902,9 +1964,18 @@ export class ProxySessionController {
     await this.scheduleNextQueuedPrompt(localSessionId);
   }
 
-  async notifySchedule(job: ScheduledJob, text: string): Promise<void> {
+  async notifySchedule(job: ScheduledJob, text: string, images?: string[]): Promise<void> {
     const target = job.replyMessageId ? { messageId: job.replyMessageId, replyInThread: true as const } : undefined;
-    await this.outbound.withReplyTarget(job.contextKey, target, () => this.outbound.sendText(job.contextKey, text));
+    await this.outbound.withReplyTarget(job.contextKey, target, async () => {
+      const parts = splitMarkdown(text);
+      if (images?.length) {
+        const last = parts.pop() ?? "";
+        for (const part of parts) await this.outbound.sendText(job.contextKey, part);
+        await this.outbound.sendPromptImages(job.contextKey, last, images);
+      } else {
+        for (const part of parts) await this.outbound.sendText(job.contextKey, part);
+      }
+    });
   }
 
   async controlSchedule(command: ScheduleCommand, localSessionId?: string): Promise<unknown> {
@@ -1932,15 +2003,10 @@ export class ProxySessionController {
       await this.outbound.withReplyTarget(job.contextKey, target, () => this.showSchedule(updated));
       return updated;
     }
-    if (command.operation === "run") {
-      this.assertScheduleTarget(job);
-      const run = this.store.schedules.dispatch(job, Date.now(), Date.now(), { manual: true });
-      await this.drainScheduledPrompts(job.localSessionId);
-      return run;
+    if (command.operation === "run" || command.operation === "resume" || command.operation === "pause" || command.operation === "delete") {
+      return this.controlWorkspaceScheduleAction(job, command.operation);
     }
-    if (!["pause", "resume", "delete"].includes(command.operation)) throw new Error("无效的定时任务操作。");
-    if (command.operation === "resume") this.assertScheduleTarget(job);
-    return this.store.schedules.change(job.id, job.revision, command.operation as "pause" | "resume" | "delete");
+    throw new Error("无效的定时任务操作。");
   }
 
   private requireSettingsOwner(userId?: string): SettingsStore {
@@ -2009,11 +2075,33 @@ export class ProxySessionController {
     await this.outbound.updateInteractiveCard(action.contextKey, messageId, renderSettingsCard(snapshot, action.contextKey, notice));
   }
 
-  private createSchedule(input: ScheduleInput, localSessionId: string, contextKey: string, replyMessageId?: string): ScheduledJob {
+  controlCreateWorkspaceSchedule(localSessionId: string, input: ScheduleInput, request: string,
+    upload?: { attachments?: ScheduledJob["attachments"]; fingerprint: string }): ScheduledJob {
+    const task = this.requireControlSession(localSessionId);
+    return this.createSchedule(input, localSessionId, this.controlSessionContextKey(task), this.controlSessionReplyTarget(task)?.messageId, request, upload);
+  }
+
+  controlEditWorkspaceSchedule(job: ScheduledJob, input: ScheduleInput): ScheduledJob {
+    this.assertScheduleTarget(job);
+    const status = job.status === "paused" || job.status === "draft" ? job.status : "enabled";
+    return this.store.schedules.edit(job.id, job.revision, input, undefined, status);
+  }
+
+  async controlWorkspaceScheduleAction(job: ScheduledJob, action: "confirm" | "pause" | "resume" | "delete" | "run") {
+    if (action === "confirm" || action === "resume" || action === "run") this.assertScheduleTarget(job);
+    if (action !== "run") return this.store.schedules.change(job.id, job.revision, action);
+    const run = this.store.schedules.dispatch(job, Date.now(), Date.now(), { manual: true });
+    await this.drainScheduledPrompts(job.localSessionId);
+    return run;
+  }
+
+  private createSchedule(input: ScheduleInput, localSessionId: string, contextKey: string, replyMessageId?: string, enableRequest?: string,
+    upload?: { attachments?: ScheduledJob["attachments"]; fingerprint: string }): ScheduledJob {
     if (!this.config.feishu.userOpenId) throw new Error("请先配置 Agent Bot 所有者，才能创建定时任务。");
     this.requireSession(contextKey, localSessionId);
     if (isThreadContextKey(contextKey) && !replyMessageId) throw new Error("缺少话题回复位置，请在原话题中创建计划。");
-    return this.store.schedules.create(input, { localSessionId, contextKey, replyMessageId, ownerId: this.config.feishu.userOpenId });
+    if (enableRequest && !this.outbound.canRoute(contextKey)) throw new Error("任务的原始会话不可用，无法创建定时计划。");
+    return this.store.schedules.create(input, { localSessionId, contextKey, replyMessageId, ownerId: this.config.feishu.userOpenId }, undefined, enableRequest, upload);
   }
 
   private assertScheduleTarget(job: ScheduledJob): void {
@@ -2074,7 +2162,10 @@ export class ProxySessionController {
       const string = (key: string) => typeof form[key] === "string" ? form[key] as string : "";
       const input: ScheduleInput = { name: string("name"), prompt: string("prompt"), timeZone: string("timeZone"),
         maxDelayMinutes: Number(string("maxDelayMinutes")), catchUpMinutes: Number(string("catchUpMinutes")),
+        ...(string("startsAt").trim() ? { startsAt: string("startsAt") } : {}),
+        ...(string("endsAt").trim() ? { endsAt: string("endsAt") } : {}),
         ...(string("cron").trim() ? { cron: string("cron") } : {}), ...(string("at").trim() ? { at: string("at") } : {}) };
+      if (job?.spec.prompt && job.spec.prompt.length > 1000 && !input.prompt.trim()) input.prompt = job.spec.prompt;
       const updated = job ? this.store.schedules.edit(job.id, job.revision, input)
         : this.createSchedule(input, String(action.value.sessionId ?? ""), action.contextKey, replyTarget?.messageId);
       return this.showSchedule(updated, messageId);
@@ -2090,21 +2181,45 @@ export class ProxySessionController {
     await this.showSchedule(updated, messageId);
   }
 
-  async controlQueueTaskPrompt(localSessionId: string, text: string): Promise<{ promptId: string; queued: number }> {
-    const promptText = text.trim();
-    if (!promptText) throw new Error("The queued Prompt cannot be empty.");
+  async controlQueueTaskPrompt(localSessionId: string, text: string, localImagePaths?: string[], workspaceRequestId?: string,
+    files?: Array<{ fileName: string; filePath: string }>): Promise<{ promptId: string; queued: number }> {
+    const promptText = text.trim() || (files?.length ? defaultResourcePromptFromCounts(localImagePaths?.length ?? 0, files.length) : "");
+    if (!promptText && !localImagePaths?.length) throw new Error("The queued Prompt cannot be empty.");
     const record = this.requireControlSession(localSessionId);
     const contextKey = this.controlSessionContextKey(record);
     const replyTarget = this.controlSessionReplyTarget(record);
-    const queued = this.persistQueuedPrompt(record.localSessionId, contextKey, promptText, { replyTarget });
+    const queued = this.persistQueuedPrompt(record.localSessionId, contextKey, files?.length ? appendDownloadedFiles(promptText, files) : promptText, {
+      replyTarget, localImagePaths, promptId: workspaceRequestId ? `workspace:${workspaceRequestId}` : undefined,
+      displayPrompt: files?.length ? promptText : undefined,
+    });
     this.store.audit(contextKey, "queued_prompt_added", {
       promptId: queued.promptId,
       localSessionId: record.localSessionId,
-      source: "cli",
+      source: workspaceRequestId ? "workspace" : "cli",
     });
     const queuedCount = this.store.countQueuedPrompts(record.localSessionId);
     await this.scheduleNextQueuedPrompt(record.localSessionId);
+    if (this.store.hasQueuedPrompt(queued.promptId)) await this.refreshPromptQueueCards(record.localSessionId);
     return { promptId: queued.promptId, queued: queuedCount };
+  }
+
+  async controlCancelWorkspaceQueue(localSessionId: string, promptId: string, request: string): Promise<boolean> {
+    const task = this.requireControlSession(localSessionId);
+    const { cancelled, prompt } = this.store.cancelWorkspaceQueuedPrompt(promptId, localSessionId, request);
+    if (prompt) await this.finishQueuedPromptCancellation(prompt, this.controlSessionContextKey(task)).catch(error => {
+      this.logger.warn({ error, localSessionId, promptId }, "Failed to refresh a cancelled Workspace prompt.");
+    });
+    return cancelled;
+  }
+
+  async controlEditWorkspaceQueue(prompt: QueuedPromptRecord, content: Pick<QueuedPromptRecord, "text" | "displayPrompt">): Promise<boolean> {
+    this.requireControlSession(prompt.localSessionId);
+    if (!this.store.updateQueuedPrompt(prompt, content)) return false;
+    this.store.audit(prompt.contextKey, "queued_prompt_edited", {
+      promptId: prompt.promptId, localSessionId: prompt.localSessionId, source: "workspace",
+    });
+    await this.refreshPromptQueueCards(prompt.localSessionId);
+    return true;
   }
 
   controlTaskAgent(localSessionId: string, agentName?: string): {
@@ -2128,6 +2243,7 @@ export class ProxySessionController {
     localSessionId: string,
     setting?: "provider" | "model" | "thinking" | "permissions",
     value?: string,
+    options: { quiet?: boolean } = {},
   ): Promise<{
     session: SessionRecord;
     providers: Awaited<ReturnType<NonNullable<AgentRuntime["listModelProviders"]>>>;
@@ -2142,13 +2258,13 @@ export class ProxySessionController {
     if (setting && nextValue) {
       const contextKey = this.controlSessionContextKey(record);
       await this.outbound.withReplyTarget(contextKey, this.controlSessionReplyTarget(record), async () => {
-        const options = { sessionId: record.localSessionId };
-        if (setting === "provider") await this.selectProvider(contextKey, nextValue, options);
-        else if (setting === "model") await this.model(contextKey, nextValue, options);
-        else if (setting === "thinking") await this.thinking(contextKey, nextValue, options);
+        const target = { sessionId: record.localSessionId, quiet: options.quiet };
+        if (setting === "provider") await this.selectProvider(contextKey, nextValue, target);
+        else if (setting === "model") await this.model(contextKey, nextValue, target);
+        else if (setting === "thinking") await this.thinking(contextKey, nextValue, target);
         else {
           if (nextValue !== "auto" && nextValue !== "confirm") throw new Error("task permissions accepts auto or confirm.");
-          await this.permissions(contextKey, nextValue, options);
+          await this.permissions(contextKey, nextValue, target);
         }
       });
     }
@@ -2244,11 +2360,11 @@ export class ProxySessionController {
     };
   }
 
-  async controlResetTaskToTurn(localSessionId: string, turnId: string): Promise<SessionRecord> {
+  async controlResetTaskToTurn(localSessionId: string, turnId: string, options?: { quiet?: boolean }): Promise<SessionRecord> {
     const record = this.requireControlSession(localSessionId);
     const contextKey = this.controlSessionContextKey(record);
     await this.runSessionReset(record.localSessionId, async () => {
-      await this.outbound.sendText(contextKey, TURN_RESET_STARTED_MESSAGE);
+      if (!options?.quiet) await this.outbound.sendText(contextKey, TURN_RESET_STARTED_MESSAGE);
       await this.performSessionReset(contextKey, record, turnId, false);
     });
     return this.store.getSession(record.localSessionId) ?? record;
@@ -2608,6 +2724,7 @@ export class ProxySessionController {
         this.agentLabel(session.agentName),
         session.model,
         session.modelProvider,
+        session.reasoningEffort,
       );
       if (!session.lastTurnId) continue;
       void this.outbound.resumeDelivery(session.localSessionId, turnContextKey, session.lastTurnId).catch((error: unknown) => {
@@ -2651,6 +2768,13 @@ export class ProxySessionController {
     await this.recoverShellCommandJobs();
     const recoveryCutoff = Date.now() - RECOVERY_ACTIVITY_WINDOW_MS;
     const cutoff = new Date(recoveryCutoff).toISOString();
+    for (const attemptId of updateRecoveryAttempts) {
+      const attempt = this.store.getTurnAttempt(attemptId);
+      const session = attempt && this.store.getSession(attempt.localSessionId);
+      if (attempt && session && this.canContinueAfterRestart(attempt, session)) {
+        this.store.prepareInterruptedTurnAttemptRecovery(attemptId, new Date(0).toISOString());
+      }
+    }
     for (const attempt of this.store.listRecentlyInterruptedTurnAttempts(cutoff)) {
       const session = this.store.getSession(attempt.localSessionId);
       if (session && this.canContinueAfterRestart(attempt, session)) {
@@ -2768,14 +2892,8 @@ export class ProxySessionController {
           session.cwd,
           this.agentLabel(session.agentName),
           session.model,
-    for (const attemptId of updateRecoveryAttempts) {
-      const attempt = this.store.getTurnAttempt(attemptId);
-      const session = attempt && this.store.getSession(attempt.localSessionId);
-      if (attempt && session && this.canContinueAfterRestart(attempt, session)) {
-        this.store.prepareInterruptedTurnAttemptRecovery(attemptId, new Date(0).toISOString());
-      }
-    }
           session.modelProvider,
+          session.reasoningEffort,
         );
       }
       try {
@@ -2997,6 +3115,7 @@ export class ProxySessionController {
       this.agentLabel(session.agentName),
       session.model,
       session.modelProvider,
+      session.reasoningEffort,
     );
     if (announce) {
       await this.outbound.withReplyTarget(contextKey, replyTarget, () =>
@@ -3175,7 +3294,7 @@ export class ProxySessionController {
     if (this.store.schedules.getRun(attempt.attemptId)) this.store.schedules.finish(attempt.attemptId, "unknown", message);
     if (!session || session.status === "closed") return;
     this.outbound.registerSession(session.localSessionId, attempt.contextKey, session.title, session.cwd,
-      this.agentLabel(session.agentName), session.model, session.modelProvider);
+      this.agentLabel(session.agentName), session.model, session.modelProvider, session.reasoningEffort);
     const active = this.runtimes.forAgent(session.agentName).getSession(session.localSessionId)?.activeTurnId;
     if (!session.lastTurnId || session.lastTurnId === turnId || session.lastTurnId === attempt.recoveredFromTurnId
       || (!attempt.turnId && !active)) {
@@ -3425,15 +3544,20 @@ export class ProxySessionController {
     replyTarget?: MessageReplyTarget,
     localImagePaths?: string[],
     displayPrompt?: string,
+    workspace?: { requestId: string; expectedTurnId?: string },
   ): Promise<void> {
     this.recoverySupersededSessions.add(record.localSessionId);
     const executionGeneration = this.store.executionGeneration(record.localSessionId);
+    const workspaceRequestId = workspace?.requestId;
+    const workspaceMessageId = workspaceRequestId ? `workspace:${workspaceRequestId}` : undefined;
+    const startOptions = { messageId, displayPrompt, executionGeneration, workspaceRequestId };
     if (this.llmRetryingSessions.has(record.localSessionId) || this.planHandoffs.has(record.localSessionId)) {
       const queued = this.persistQueuedPrompt(record.localSessionId, contextKey, text, {
         localImagePaths,
         messageId,
         replyTarget,
         displayPrompt,
+        promptId: workspaceMessageId,
       });
       this.store.audit(contextKey, "queued_prompt_added_during_llm_retry", {
         promptId: queued.promptId,
@@ -3452,6 +3576,7 @@ export class ProxySessionController {
         this.agentLabel(record.agentName),
         record.model,
         record.modelProvider,
+        record.reasoningEffort,
       );
       await this.outbound.startPendingTurn(
         record.localSessionId,
@@ -3460,6 +3585,7 @@ export class ProxySessionController {
         replyTarget,
         displayPrompt ?? text,
         localImagePaths,
+        workspaceRequestId,
       );
     }
     let loaded: LoadedSession;
@@ -3487,8 +3613,9 @@ export class ProxySessionController {
       }
     }
     this.assertExecutionGeneration(record.localSessionId, executionGeneration);
-    this.store.acknowledgeUnknownTurnAttempts(record.localSessionId);
     const activeTurnId = loaded.session.activeTurnId;
+    assertWorkspaceSteerTurn(workspace?.expectedTurnId, activeTurnId);
+    this.store.acknowledgeUnknownTurnAttempts(record.localSessionId);
     if (activeTurnId) {
       const activeContextKey = this.store.getTurnContextKey(activeTurnId);
       const notificationTurn = Boolean(turnViewSnapshot(this.store.getTurnSnapshot(activeTurnId))?.taskNotificationCard);
@@ -3498,19 +3625,21 @@ export class ProxySessionController {
           messageId,
           replyTarget,
           displayPrompt,
+          promptId: workspaceMessageId,
         });
         if (notificationTurn) await this.presentPromptQueueCard(record.localSessionId, contextKey);
         return;
       }
       try {
         await loaded.runtime.steerTurn(record.localSessionId, activeTurnId, runtimePrompt(text, localImagePaths));
-        await this.presentSteerMessage(record.localSessionId, activeTurnId, displayPrompt ?? text, messageId, localImagePaths);
+        await this.presentSteerMessage(record.localSessionId, activeTurnId, displayPrompt ?? text, workspaceMessageId ?? messageId, localImagePaths);
         if (messageId) await this.bindMessageReactionToTurn(messageId, record.localSessionId, activeTurnId);
         return;
       } catch (error) {
         if (!(error instanceof TurnNotSubmittedError)) {
           throw new Error("追加消息的提交结果待核实，未自动重发或入队。请检查执行记录后继续。", { cause: error });
         }
+        if (workspace?.expectedTurnId) throw error;
         this.logger.debug({ error, sessionId: record.localSessionId, activeTurnId }, "Steering failed; reconciling the App Server thread.");
         let current = loaded.runtime.getSession(record.localSessionId);
         try {
@@ -3519,7 +3648,7 @@ export class ProxySessionController {
           this.logger.warn({ error: syncError, sessionId: record.localSessionId }, "Failed to synchronize after steering failure.");
         }
         if (!current?.activeTurnId) {
-          const turnId = await this.startTurn(loaded, text, replyTarget, localImagePaths, { messageId, displayPrompt, executionGeneration });
+          const turnId = await this.startTurn(loaded, text, replyTarget, localImagePaths, startOptions);
           if (messageId) await this.bindMessageReactionToTurn(messageId, record.localSessionId, turnId);
           return;
         }
@@ -3536,7 +3665,7 @@ export class ProxySessionController {
               record.localSessionId,
               current.activeTurnId,
               displayPrompt ?? text,
-              messageId,
+              workspaceMessageId ?? messageId,
               localImagePaths,
             );
             if (messageId) await this.bindMessageReactionToTurn(messageId, record.localSessionId, current.activeTurnId);
@@ -3556,12 +3685,13 @@ export class ProxySessionController {
           messageId,
           replyTarget,
           displayPrompt,
+          promptId: workspaceMessageId,
         });
         if (notificationTurn) await this.presentPromptQueueCard(record.localSessionId, contextKey);
         return;
       }
     }
-    const turnId = await this.startTurn(loaded, text, replyTarget, localImagePaths, { messageId, displayPrompt, executionGeneration });
+    const turnId = await this.startTurn(loaded, text, replyTarget, localImagePaths, startOptions);
     if (messageId) await this.bindMessageReactionToTurn(messageId, record.localSessionId, turnId);
   }
 
@@ -3609,10 +3739,11 @@ export class ProxySessionController {
       messageId?: string;
       replyTarget?: MessageReplyTarget;
       displayPrompt?: string;
+      promptId?: string;
     } = {},
   ): QueuedPromptRecord {
     return this.store.enqueuePrompt({
-      promptId: createId("prompt"),
+      promptId: options.promptId ?? createId("prompt"),
       localSessionId,
       contextKey,
       text,
@@ -3630,14 +3761,14 @@ export class ProxySessionController {
     this.requireSession(action.contextKey, sessionId);
     if (action.messageId) this.rememberPromptQueueCard(sessionId, action.contextKey, action.messageId);
     const cancelled = this.store.cancelQueuedPrompt(promptId, sessionId);
-    if (cancelled?.messageId) await this.finalizeStandaloneMessageReaction(cancelled.messageId, "cancelled");
-    if (cancelled) {
-      this.store.audit(action.contextKey, "queued_prompt_cancelled", {
-        promptId,
-        localSessionId: sessionId,
-      });
-    }
-    await this.refreshPromptQueueCards(sessionId);
+    if (cancelled) await this.finishQueuedPromptCancellation(cancelled, action.contextKey);
+    else await this.refreshPromptQueueCards(sessionId);
+  }
+
+  private async finishQueuedPromptCancellation(prompt: QueuedPromptRecord, contextKey: string): Promise<void> {
+    if (prompt.messageId) await this.finalizeStandaloneMessageReaction(prompt.messageId, "cancelled");
+    this.store.audit(contextKey, "queued_prompt_cancelled", { promptId: prompt.promptId, localSessionId: prompt.localSessionId });
+    await this.refreshPromptQueueCards(prompt.localSessionId);
   }
 
   private async presentPromptQueueCard(localSessionId: string, contextKey: string): Promise<void> {
@@ -3698,6 +3829,7 @@ export class ProxySessionController {
       prompts: this.store.listQueuedPrompts(localSessionId).map((prompt) => ({
         id: prompt.promptId,
         text: prompt.displayPrompt ?? prompt.text,
+        hasImages: Boolean(prompt.localImagePaths?.length),
       })),
     });
   }
@@ -3893,6 +4025,7 @@ export class ProxySessionController {
       this.agentLabel(source.agentName),
       source.model,
       source.modelProvider,
+      source.reasoningEffort,
     );
 
     try {
@@ -4212,6 +4345,7 @@ export class ProxySessionController {
   private async forkSessionIntoContext(
     contextKey: string,
     plan: ForkSessionPlan,
+    activate = true,
   ): Promise<ForkSessionResult> {
     const localSessionId = createId("sess");
     const record = this.store.createSession({
@@ -4256,6 +4390,7 @@ export class ProxySessionController {
         this.agentLabel(plan.agentName),
         forked.model ?? plan.model,
         forked.modelProvider ?? plan.modelProvider,
+        forked.reasoningEffort ?? plan.reasoningEffort,
       );
       this.store.audit(contextKey, "session_forked", {
         sourceLocalSessionId: plan.source?.localSessionId,
@@ -4268,7 +4403,7 @@ export class ProxySessionController {
         forkedLocalSessionId: localSessionId,
         forkedRemoteSessionId: forked.remoteSessionId,
       });
-      this.store.setCurrentSession(contextKey, localSessionId);
+      if (activate) this.store.setCurrentSession(contextKey, localSessionId);
       return {
         record: this.store.getSession(localSessionId) ?? record,
         session: forked,
@@ -4705,7 +4840,7 @@ export class ProxySessionController {
         let pendingTurnId: string | undefined;
         try {
           const session = loaded.runtime.getSession(loaded.record.localSessionId) ?? loaded.session;
-          this.outbound.updateSessionModel(loaded.record.localSessionId, session.model, session.modelProvider);
+          this.outbound.updateSessionModel(loaded.record.localSessionId, session.model, session.modelProvider, session.reasoningEffort);
           pendingTurnId = await this.outbound.startPendingTurn(
             loaded.record.localSessionId,
             loaded.record.contextKey,
@@ -4713,6 +4848,7 @@ export class ProxySessionController {
             replyTarget,
             cardPrompt,
             localImagePaths,
+            options.workspaceRequestId,
           );
         } catch (error) {
           if (options.scheduleRunId) {
@@ -4916,6 +5052,7 @@ export class ProxySessionController {
       this.agentLabel(agentName),
       resolvedExecutionSettings.model,
       resolvedExecutionSettings.modelProvider,
+      resolvedExecutionSettings.reasoningEffort,
     );
     const runtime = this.runtimes.forAgent(agentName);
     try {
@@ -4933,7 +5070,7 @@ export class ProxySessionController {
         permissionMode: resolvedExecutionSettings.permissionMode ?? "auto",
       });
       this.persistRuntimeSession(record, session, session.activeTurnId ? "running" : "ready");
-      this.outbound.updateSessionModel(localSessionId, session.model, session.modelProvider);
+      this.outbound.updateSessionModel(localSessionId, session.model, session.modelProvider, session.reasoningEffort);
       const saved = this.store.getSession(localSessionId) ?? record;
       if (prepareTurn) this.assertExecutionGeneration(localSessionId, executionGeneration);
       if (announce) {
@@ -5070,7 +5207,7 @@ export class ProxySessionController {
         // A live Turn keeps its original delivery route. The new group's next Turn
         // establishes its own route through startPendingTurn.
         if (task.status !== "running" && !runtime.getSession(task.localSessionId)?.activeTurnId) {
-          this.outbound.registerSession(task.localSessionId, group.contextKey, task.title, task.cwd, this.agentLabel(agentName), task.model, task.modelProvider);
+          this.outbound.registerSession(task.localSessionId, group.contextKey, task.title, task.cwd, this.agentLabel(agentName), task.model, task.modelProvider, task.reasoningEffort);
         }
         this.store.audit(sourceContextKey, "session_switch_group", {
           localSessionId: task.localSessionId, remoteSessionId, groupContextKey: group.contextKey,
@@ -5416,6 +5553,7 @@ export class ProxySessionController {
       this.agentLabel(record.agentName),
       record.model,
       record.modelProvider,
+      record.reasoningEffort,
     );
     const loading = this.sessionHydrationOperations.run(record.localSessionId, async (): Promise<LoadedSession> => {
       const latest = this.store.getSession(record.localSessionId);
@@ -5941,6 +6079,7 @@ export class ProxySessionController {
       prompt = this.store.takeNextQueuedPrompt(sessionId);
       if (!prompt) return;
       const scheduledRun = this.store.schedules.getRun(prompt.promptId);
+      let workspaceRequestId = prompt.promptId.startsWith("workspace:") ? prompt.promptId.slice("workspace:".length) : undefined;
       const record = this.store.getSessionForContext(sessionId, prompt.contextKey) ?? baseRecord;
       loaded = { ...loaded, record };
       await this.refreshPromptQueueCards(sessionId);
@@ -5948,16 +6087,23 @@ export class ProxySessionController {
         if (!this.store.schedules.canSubmit(scheduledRun.id)
           || this.lifecycle?.canStartScheduledTasks?.() === false) throw new Error("定时任务已取消、过期或正在安全重启。");
         const job = this.store.schedules.require(scheduledRun.jobId);
+        if (job.attachments?.files.length) workspaceRequestId = scheduledRun.id.slice("schedule_run_".length);
         this.assertScheduleTarget(job);
+        let missingAttachment = false;
         try {
-          await this.notifySchedule(job, prompt.text);
+          const attachmentPaths = [...(job.attachments?.images ?? []), ...(job.attachments?.files.map(file => file.filePath) ?? [])];
+          const available = await Promise.all(attachmentPaths.map(async file => (await fs.stat(file).catch(() => undefined))?.isFile()));
+          missingAttachment = available.some(value => !value);
+          if (missingAttachment) throw new Error("定时任务的附件已不可用。");
+          await this.notifySchedule(job, scheduleDisplayPrompt(job, queuedPromptContent(prompt).text), prompt.localImagePaths);
         } catch (error) {
+          const reason = missingAttachment ? "定时任务的附件已不可用" : "原会话的 Prompt 发送失败";
           const currentJob = this.store.schedules.get(job.id);
           if (currentJob?.status === "enabled") {
             const paused = this.store.schedules.change(job.id, currentJob.revision, "pause");
-            this.store.schedules.update({ ...paused, notice: "原会话的 Prompt 发送失败，计划已暂停。请修复后恢复。" });
+            this.store.schedules.update({ ...paused, notice: `${reason}，计划已暂停。请修复后恢复。` });
           }
-          this.store.schedules.finish(scheduledRun.id, "failed", "无法向原会话发送 Prompt，未提交模型。");
+          this.store.schedules.finish(scheduledRun.id, "failed", missingAttachment ? `${reason}，未提交模型。` : "无法向原会话发送 Prompt，未提交模型。");
           this.store.updateTurnAttempt(scheduledRun.id, { status: "failed" });
           throw error;
         }
@@ -5969,6 +6115,7 @@ export class ProxySessionController {
         prompt.localImagePaths,
         { messageId: prompt.messageId, displayPrompt: prompt.displayPrompt, executionGeneration,
           trigger: scheduledRun ? "schedule" : "queue", instructionId: prompt.promptId,
+          workspaceRequestId,
           ...(scheduledRun ? { attemptId: prompt.promptId, scheduleRunId: prompt.promptId } : {}) },
       );
       if (prompt.messageId) await this.bindMessageReactionToTurn(prompt.messageId, sessionId, turnId);
@@ -6418,6 +6565,7 @@ export class ProxySessionController {
       this.agentLabel(current.agentName),
       forked.model ?? current.model,
       forked.modelProvider ?? current.modelProvider,
+      forked.reasoningEffort ?? current.reasoningEffort,
     );
     this.store.audit(contextKey, "session_reset_to_turn", {
       localSessionId: current.localSessionId,
@@ -6773,7 +6921,7 @@ export class ProxySessionController {
     const session = await loaded.runtime.setExecutionSettings(loaded.record.localSessionId, settings, persist);
     loaded.record = this.store.getSession(loaded.record.localSessionId) ?? loaded.record;
     this.settingsOnlySessions.delete(loaded.record.localSessionId);
-    this.outbound.updateSessionModel(loaded.record.localSessionId, session.model, session.modelProvider);
+    this.outbound.updateSessionModel(loaded.record.localSessionId, session.model, session.modelProvider, session.reasoningEffort);
     return session;
   }
 
@@ -6822,7 +6970,7 @@ export class ProxySessionController {
     }
     if (options.updateMessageId) {
       await this.openExecutionSettingsNow(contextKey, activeTab, options);
-    } else {
+    } else if (!options.quiet) {
       await this.outbound.sendText(contextKey, this.pendingProviderNotice(pending).replaceAll("`", ""));
     }
   }
@@ -6848,7 +6996,7 @@ export class ProxySessionController {
       if (rolledBack) {
         loaded.session = restored!;
         this.store.deletePendingProviderSettings(pending.localSessionId);
-        this.outbound.updateSessionModel(pending.localSessionId, previous.model, previous.modelProvider);
+        this.outbound.updateSessionModel(pending.localSessionId, previous.model, previous.modelProvider, previous.reasoningEffort);
         notice = `切换到 Provider ${cardCode(pending.settings.modelProvider)}、模型 ${cardCode(pending.settings.model)} 失败：${runtimeErrorMessage(error)} 已回退到 Provider ${cardCode(previous.modelProvider ?? "Agent 默认")}、模型 ${cardCode(previous.model ?? "默认")}，后续轮次继续使用原设置。`;
       } else {
         failure = error;
@@ -6991,7 +7139,7 @@ export class ProxySessionController {
         await loaded.runtime.setReasoningEffort(loaded.record.localSessionId, nextEffort);
       }
       this.store.updateRuntimeSession(loaded.record.localSessionId, { model, reasoningEffort: nextEffort });
-      this.outbound.updateSessionModel(loaded.record.localSessionId, model, loaded.session.modelProvider);
+      this.outbound.updateSessionModel(loaded.record.localSessionId, model, loaded.session.modelProvider, nextEffort);
     });
     const effortMessage = nextEffort && nextEffort !== currentEffort
       ? `，思考强度已自动调整为 ${nextEffort}`
@@ -7004,6 +7152,7 @@ export class ProxySessionController {
       });
       return;
     }
+    if (options.quiet) return;
     await this.outbound.sendText(
       contextKey,
       `模型已切换为 ${model}${effortMessage}，只影响当前任务，从下一次请求生效。`,
@@ -7456,6 +7605,7 @@ export class ProxySessionController {
       });
       return;
     }
+    if (options.quiet) return;
     await this.outbound.sendText(
       contextKey,
       `思考强度已切换为 ${effort}，只影响当前任务，从下一次请求生效。`,
@@ -8436,6 +8586,7 @@ export class ProxySessionController {
         this.agentLabel(existing.agentName),
         existing.model,
         existing.modelProvider,
+        existing.reasoningEffort,
       );
       await this.outbound.sendText(contextKey, `已切换到任务：${existing.title ?? existing.remoteSessionId ?? taskId}`);
       return;
@@ -8471,6 +8622,7 @@ export class ProxySessionController {
       this.agentLabel(agentName),
       remote.model,
       remote.modelProvider,
+      remote.reasoningEffort,
     );
     await this.outbound.sendText(
       contextKey,
@@ -10314,6 +10466,10 @@ function latestRemoteTimestamp(...values: Array<number | undefined>): number | u
   return timestamps.length > 0 ? Math.max(...timestamps) : undefined;
 }
 
+function assertWorkspaceSteerTurn(expected: string | undefined, active: string | undefined): void {
+  if (expected && expected !== active) throw new TurnNotSubmittedError("原轮次已结束或切换，未追加消息。");
+}
+
 function isTurnStillRunning(status?: string): boolean {
   return status === "starting"
     || status === "running"
@@ -10624,22 +10780,8 @@ function renderLocalTurnReference(
     : undefined;
 }
 
-function appendDownloadedFiles(
-  prompt: string,
-  files: Array<{ fileName: string; filePath: string }>,
-): string {
-  return `${prompt}\n\n参考文件（已下载到本地）：\n${files.map((file, index) =>
-    `[文件 ${index + 1}：${file.fileName}] ${file.filePath}`).join("\n")}`;
-}
-
 function defaultResourcePrompt(message: IncomingMessage): string {
   return defaultResourcePromptFromCounts(message.images?.length ?? 0, message.files?.length ?? 0);
-}
-
-function defaultResourcePromptFromCounts(imageCount: number, fileCount: number): string {
-  if (imageCount > 0 && fileCount > 0) return "请查看附带的图片和文件";
-  if (fileCount > 0) return fileCount === 1 ? "请查看这个文件" : "请查看这些文件";
-  return imageCount === 1 ? "请查看这张图片" : "请查看这些图片";
 }
 
 function isCommandMessage(message: IncomingMessage): boolean {

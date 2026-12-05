@@ -32,6 +32,8 @@ export function parseScheduleCommand(args: string[]): ScheduleCommand {
       "--prompt",
       "--cron",
       "--at",
+      "--starts-at",
+      "--ends-at",
       "--timezone",
       "--max-delay",
       "--catch-up",
@@ -54,6 +56,8 @@ export function parseScheduleCommand(args: string[]): ScheduleCommand {
       ...(values["--name"] !== undefined ? { name: values["--name"] } : {}),
       ...(values["--cron"] !== undefined ? { cron: values["--cron"] } : {}),
       ...(values["--at"] !== undefined ? { at: values["--at"] } : {}),
+      ...(values["--starts-at"] !== undefined ? { startsAt: values["--starts-at"] } : {}),
+      ...(values["--ends-at"] !== undefined ? { endsAt: values["--ends-at"] } : {}),
       ...(values["--timezone"] !== undefined
         ? { timeZone: values["--timezone"] }
         : {}),

@@ -8,31 +8,156 @@
   const button = (text, handler, className) => {
     const node = make('button',className,text); node.type = 'button'; node.onclick = handler; return node;
   };
-  const labelButton = (node,label,title = label) => { node.setAttribute('aria-label',label); node.title = title; };
+  const plainLinkClick = event => event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
+  const headerNumbers = new Intl.NumberFormat('zh-CN');
+  const headerTokens = new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1});
+  const localDateTime = (date,timeZone) => new Intl.DateTimeFormat('sv-SE',{
+    timeZone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
+  }).format(date).replace(' ','T');
+  const scheduleDate = (value,timeZone) => {
+    const nominal = Date.parse(value+'Z');
+    let time = nominal;
+    for (let attempt = 0; attempt < 3 && Number.isFinite(time); attempt++) {
+      const formatted = localDateTime(time,timeZone);
+      if (formatted === value) return new Date(time);
+      time += nominal-Date.parse(formatted+'Z');
+    }
+    throw new Error('该时区中没有这个日期或时间。');
+  };
+  const scheduleStatuses = {draft:'草稿',enabled:'已启用',paused:'已暂停',completed:'已完成',deleted:'已删除'};
+  const scheduleFrequency = cron => {
+    if (!cron) return '仅一次';
+    const [minute,hour,day,month,week] = cron.split(/\s+/u);
+    if (/^\d+$/u.test(minute) && hour === '*' && day === '*' && month === '*' && week === '*') return '每小时';
+    if (!/^\d+$/u.test(minute) || !/^\d+$/u.test(hour)) return cron;
+    if (/^\d+$/u.test(day) && /^\d+$/u.test(month) && week === '*') return '每年';
+    if (month !== '*') return cron;
+    if (day === '*' && week === '*') return '每天';
+    if (day === '*' && week === '1-5') return '工作日';
+    if (day === '*' && /^[0-6]$/u.test(week)) return '每周';
+    if (/^\d+$/u.test(day) && week === '*') return '每月';
+    return cron;
+  };
+  const scheduleOptions = [['once','仅一次'],['hourly','每小时'],['daily','每天'],['weekdays','工作日'],
+    ['weekly','每周'],['monthly','每月'],['yearly','每年'],['cron','自定义 Cron']];
+  const scheduleRunStatuses = {queued:'排队中',dispatching:'准备中',submitting:'提交中',running:'运行中',completed:'已完成',
+    failed:'失败',cancelled:'已取消',expired:'已过期',skipped:'已跳过',unknown:'待核实'};
+  const labelButton = (node,label) => { if (node.getAttribute('aria-label') !== label) node.setAttribute('aria-label',label); };
+  const setText = (node,text) => { if (node.textContent !== text) node.textContent = text; };
   const iconButton = (label,path,className,handler) => {
     const node = button('',handler,className);
     labelButton(node,label);
     node.innerHTML = '<svg class="workspace-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+path+'"/></svg>';
     return node;
   };
+  const noImages = [];
+  const imageTypes = ['image/png','image/jpeg','image/gif','image/webp'];
+  const imageTypesByExtension = {png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp'};
+  const imageLimit = 5 * 1024 * 1024, draftLimit = 12 * 1024 * 1024, imageCount = 4;
+  const chatImageSizeLimit = 256;
+  const chatAnchorParts = '.session-message-text,.session-message-images > *,.session-message-files,.markdown-body > *';
+  const clipboardFiles = clipboard => {
+    const files = Array.from(clipboard?.files ?? []);
+    if (files.length) return files;
+    return Array.from(clipboard?.items ?? []).filter(item=>item.kind === 'file')
+      .map(item=>item.getAsFile()).filter(Boolean);
+  };
+  const previewImageType = file => {
+    if (imageTypes.includes(file.type)) return file.type;
+    if (file.type && file.type !== 'application/octet-stream') return;
+    const extension = /\.(png|jpe?g|gif|webp)$/iu.exec(file.name)?.[1].toLowerCase();
+    return imageTypesByExtension[extension];
+  };
+  const readAttachment = file => new Promise((resolve,reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',',2)[1]);
+    reader.onerror = reader.onabort = () => reject(new Error('无法读取附件，请移除后重新添加。'));
+    reader.readAsDataURL(file);
+  });
+  const effortLabel = value => ({none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'})[value] ?? value;
+  const revokeAttachment = attachment => { if (attachment.src) URL.revokeObjectURL(attachment.src); };
+  const draftAttachment = (file,annotation) => {
+    const type = file.size && previewImageType(file);
+    const preview = type ? (file.type === type ? file : file.slice(0,file.size,type)) : undefined;
+    return {id:uuid(),file,src:preview ? URL.createObjectURL(preview) : undefined,annotation};
+  };
+  const annotationLocation = item => [item.line && `第 ${item.line} 行`,item.originalLine && `变更前第 ${item.originalLine} 行`].filter(Boolean).join(' · ');
+  const annotationTitle = item => item.path ? `${item.path.split(/[\\/]/u).at(-1)}:${item.line || item.originalLine}` : item.label;
+  const annotationPrompt = (text,attachments) => text.trim() || (attachments.some(item => item.annotation) ? '请阅读所附批注，并处理其中提出的要求。' : '');
+  const annotationBlock = text => text.split('\n').map(line => '    '+line).join('\n');
+  const annotationMarkdown = item => {
+    const source = item.path ? ['# 文件批注',`文件路径\n\n${annotationBlock(item.path)}`,`行号\n\n${annotationBlock(annotationLocation(item))}`,
+      ...(item.originalPath ? [`变更前的文件路径\n\n${annotationBlock(item.originalPath)}`] : [])]
+      : ['# 聊天批注',`消息来源\n\n${annotationBlock(item.label)}`,...(item.turn ? [`轮次\n\n${annotationBlock(item.turn)}`] : [])];
+    return [...source,`选中的原文\n\n${annotationBlock(item.quote)}`,`用户批注\n\n${item.note}`].join('\n\n');
+  };
+  const encodeAttachments = async attachments => {
+    const entries = await Promise.all(attachments.map(async attachment => ({attachment,data:await readAttachment(attachment.file)})));
+    const images = entries.filter(({attachment})=>attachment.src).map(({data})=>data);
+    const files = entries.filter(({attachment})=>!attachment.src).map(({attachment,data})=>({name:attachment.file.name?.slice(0,255) || 'file',data}));
+    return {...(images.length?{images}:{}),...(files.length?{files}:{})};
+  };
+  const timeTool = tool => {
+    const start = tool.startedAt, end = tool.completedAt;
+    if (!start) return '';
+    const format = ms => ms < 1000 ? `${Math.round(ms)} 毫秒` : ms < 60_000 ? `${Number((ms/1000).toFixed(1))} 秒` : `${Math.floor(ms/60_000)} 分 ${Math.floor(ms/1000)%60} 秒`;
+    const clock = {hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false};
+    const startText = new Date(start).toLocaleTimeString('zh-CN',clock);
+    const elapsed = end && end >= start ? `耗时 ${format(end-start)}` : '';
+    return elapsed ? `开始 ${startText} · ${elapsed}` : `开始 ${startText}`;
+  };
+  const executionClock = seconds => {
+    const hours = Math.floor(seconds/3600);
+    const parts = [Math.floor(seconds/60)%60,seconds%60];
+    if (hours) parts.unshift(hours);
+    return parts.map(part=>String(part).padStart(2,'0')).join(':');
+  };
   const labels = {ready:'空闲',starting:'启动中',running:'执行中',tool_running:'执行中',waiting_for_approval:'等待确认',completed:'已完成',failed:'失败',cancelled:'已停止',unknown:'待核实',closed:'已归档'};
   const status = value => labels[value] || '空闲';
+  const taskProgress = {starting:'启动中',running:'正在执行',tool_running:'正在执行',waiting_for_approval:'等待确认'};
+  const taskClock = new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+  const taskDate = new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric'});
+  const taskFullDate = new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'long',day:'numeric'});
+  const taskDateLabel = (date, today = new Date()) => {
+    if (date.toDateString() === today.toDateString()) return taskClock.format(date);
+    const yesterday = new Date(today);
+    yesterday.setDate(yesterday.getDate()-1);
+    if (date.toDateString() === yesterday.toDateString()) return '昨天';
+    return (date.getFullYear() === today.getFullYear() ? taskDate : taskFullDate).format(date);
+  };
   const syncRows = (container, before, rows) => {
-    for (const [key,row] of before) if (rows.get(key) !== row) row.node.remove();
+    const retained = new Set(rows.values());
+    for (const row of before.values()) if (!retained.has(row) && row.node.parentNode === container) row.node.remove();
     let next = container.firstChild;
     for (const {node} of rows.values()) {
       if (node !== next) container.insertBefore(node,next);
       next = node.nextSibling;
     }
   };
-  const disclosure = (className, title) => {
-    const node = make('details',className), summary = make('summary'), label = make('span',null,title), body = make('div','session-execution-body');
-    summary.append(label); node.append(summary,body);
-    return {node,summary,label,body};
+  const keepOpenGroups = (previous, rows, visibleTools) => {
+    if (!visibleTools) return rows;
+    const current = new Map([...rows].map(([key,row]) => [row,key])), held = new Map();
+    let after = rows.has('prompt') ? 'prompt' : undefined;
+    for (const [key,row] of previous) {
+      if (current.has(row)) after = current.get(row);
+      else if (row.rows && row.node.open && ![...row.rows.keys()].some(id => visibleTools.has(id))) {
+        const earlier = held.get(after) || [];
+        earlier.push([key,row]); held.set(after,earlier);
+      }
+    }
+    if (!held.size) return rows;
+    const merged = new Map(held.get(undefined));
+    for (const [key,row] of rows) {
+      merged.set(key,row);
+      for (const [heldKey,heldRow] of held.get(key) || []) merged.set(heldKey,heldRow);
+    }
+    return merged;
   };
   const activeTurn = value => ['running','tool_running','waiting_for_approval'].includes(value);
   const read = (key,fallback,storage = 'localStorage') => { try { return JSON.parse(window[storage]?.getItem(key)) ?? fallback; } catch { return fallback; } };
-  const save = (key,value,storage = 'localStorage') => { try { window[storage]?.setItem(key,JSON.stringify(value)); } catch {} };
+  const save = (key,value,storage = 'localStorage') => {
+    try { window[storage].setItem(key,JSON.stringify(value)); return true; } catch { return false; }
+  };
   const uuid = () => {
     const bytes = crypto.getRandomValues(new Uint8Array(16)); bytes[6] = bytes[6]&15|64; bytes[8] = bytes[8]&63|128;
     return Array.from(bytes,(byte,index) => ([4,6,8,10].includes(index)?'-':'')+byte.toString(16).padStart(2,'0')).join('');
@@ -44,7 +169,22 @@
       this.page = uuid(); this.generation = this.connectionEpoch = 0;
       const groups = read('agentbot-workspace-groups',[]);
       this.openGroups = new Set(Array.isArray(groups) ? groups.filter(item => typeof item === 'string') : []); this.projects = new Map();
-      this.drafts = new Map(); this.operations = new Map(); this.heading = make('h2','pane-heading','任务');
+      this.drafts = new Map(); this.imageDrafts = new Map(); this.operations = new Map(); this.pendingSettings = new Set(); this.heading = make('h2','pane-heading','任务');
+      this.draftFiles = new window.AgentBotWorkspaceDraftFiles(base,uuid);
+      this.fileRecords = new Set(); this.fileLoads = new Map(); this.loadingDraftFiles = new Set();
+      this.chatImageSizeKey = 'agentbot-workspace-chat-image-sizes:'+base;
+      const imageSizes = read(this.chatImageSizeKey,[],'sessionStorage');
+      this.chatImageSizes = new Map(Array.isArray(imageSizes) ? imageSizes.slice(-chatImageSizeLimit).filter(Array.isArray) : []);
+      this.newDraftKey = 'agentbot-workspace-new-draft:'+base;
+      const savedDraft = read(this.newDraftKey,null,'sessionStorage');
+      if (typeof savedDraft?.draft?.id === 'string') {
+        this.parkedDraft = savedDraft.draft; this.resumeNewDraft = savedDraft.active === true;
+        this.newDraftSaved = true;
+      }
+      this.pendingTurnActions = new Set();
+      const outbox = read('agentbot-workspace-outbox',[],'sessionStorage');
+      this.outboxes = new Map((Array.isArray(outbox) ? outbox : []).map(([task,items]) => [task,
+        new Map(items.map(([id,payload,error]) => [id,{payload,error,images:noImages,restored:true}]))]));
       this.left.classList.add('session-task-pane'); this.chat.classList.add('session-chat-pane');
       this.locked('正在检查工作台会话…'); void this.session();
       this.offline = () => { if (this.csrf) { this.connected = false; this.app.updateSessionStatus(false,'网络已断开'); } };
@@ -54,17 +194,19 @@
     async fetch(route, options = {}) {
       const {params,body,signal} = options, url = new URL(this.base+route,window.location.href);
       for (const [name,value] of Object.entries(params || {})) if (value !== undefined) url.searchParams.set(name,value);
-      const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 15_000);
+      const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), options.timeout ?? (body?.images?.length || body?.files?.length ? 60_000 : 15_000));
       const abort = () => controller.abort(); if (signal?.aborted) abort(); else signal?.addEventListener('abort',abort,{once:true});
       try {
         const response = await fetch(url,{cache:'no-store',credentials:'same-origin',signal:controller.signal,
           ...(body === undefined ? {} : {method:'POST',headers:{'content-type':'application/json','x-workspace-csrf':this.csrf || ''},body:JSON.stringify(body)})});
+        const reloading = (route === '/session' || response.status === 401)
+          && this.app.reloadWorkspaceIfUpdated(response.headers?.get('X-AgentBot-Workspace-Revision'),response.headers?.get('X-AgentBot-Workspace-Instance'));
         const data = await response.json();
         if (!response.ok) {
-          if (response.status === 401 && route !== '/login' && this.csrf) this.expire();
+          if (response.status === 401 && route !== '/login' && this.csrf && !reloading) this.expire();
           throw Object.assign(new Error(data.error || `请求失败（HTTP ${response.status}）`),{status:response.status});
         }
-        return data;
+        return reloading ? {...data,reloading:true} : data;
       } finally { clearTimeout(timeout); signal?.removeEventListener('abort',abort); }
     }
     session(autoLogin = true, note) {
@@ -72,7 +214,7 @@
     }
     async checkSession(autoLogin, note) {
       try {
-        const data = await this.fetch('/session'); if (this.disposed) return;
+        const data = await this.fetch('/session'); if (this.disposed || data.reloading) return;
         if (data.csrf) this.unlock(data.csrf);
         else if (data.auth === 'automatic' && autoLogin) {
           const login = await this.fetch('/login',{body:{}});
@@ -93,7 +235,13 @@
       this.left.querySelector('.session-login input,.session-primary')?.focus({preventScroll:true});
     }
     locked(message, mode, hint) {
-      this.timelineObserver?.disconnect();
+      this.timelineObserver?.disconnect(); this.closeSettingsMenu();
+      this.scheduleDialog?.close();
+      if (this.loggingOut) {
+        this.resetImageDrafts(); this.resetOutboxes(); this.saveOutboxes();
+        this.draftFiles.clear(); this.fileRecords.clear(); this.fileLoads.clear(); this.loadingDraftFiles.clear();
+      }
+      this.clearImageInteractions();
       const box = make('div','session-empty'); box.append(make('strong',null,message));
       if (hint) box.append(make('p',null,hint));
       this.left.replaceChildren(this.heading,box);
@@ -126,13 +274,27 @@
       const afterLogin = this.afterLogin; this.afterLogin = undefined; afterLogin?.();
       void this.loadGroups();
       const href = window.location.href, task = this.app.taskFromUrl(href);
-      if (task) void this.choose(task,{initial:true,href});
+      const selection = task ? this.choose(task,{initial:true,href}) : undefined;
+      if (this.resumeNewDraft) {
+        this.resumeNewDraft = false;
+        void Promise.resolve(selection).then(() => {
+          if (!this.disposed && this.csrf === csrf && this.parkedDraft) this.openNewTask();
+        });
+      }
     }
     expire() {
       if (!this.csrf) return;
+      this.app.annotations?.cancel();
       this.csrf = undefined; this.stream?.close(); clearTimeout(this.watchdog); this.connected = false;
-      this.selection?.abort(); this.groupRequest?.abort(); this.generation++;
-      this.app.releaseSessionPanels(); this.task = undefined; this.projects.clear();
+      clearTimeout(this.executionTimer); this.executionTimer = undefined; this.updateHead();
+      if (!this.loggingOut) {
+        if (this.newDraft) { this.parkedDraft = this.newDraft; this.newDraft = undefined; this.resumeNewDraft = true; }
+      } else {
+        this.newDraft = this.parkedDraft = undefined; this.resumeNewDraft = false;
+      }
+      this.saveNewTaskDraft();
+      this.selection?.abort(); this.groupRequest?.abort(); this.resetNewer(); this.generation++;
+      this.app.releaseSessionPanels(); this.task = undefined; this.headPlan = []; this.projects.clear();
       this.selecting = false; this.refreshing = undefined; this.app.dataset.taskPending = 'false';
       this.locked('正在检查工作台会话…');
       this.app.updateSessionStatus(false,'未登录');
@@ -142,17 +304,23 @@
       this.selection?.abort(); this.generation++; this.selecting = false; this.target = this.task?.id;
       this.app.dataset.taskPending = 'false'; this.setChatError(''); this.updateComposer();
       if (this.connected && this.task) void this.refreshConversation(true);
+      else void this.loadNewer();
     }
     clearTask() {
-      this.selection?.abort(); this.generation++; this.target = undefined; this.selecting = false; this.refreshing = undefined;
-      this.app.dataset.taskPending = 'false'; this.task = this.head = undefined; this.turns = [];
-      this.lastPosition = this.pendingPosition = undefined;
+      this.app.annotations?.cancel();
+      this.leaveDraft();
+      this.selection?.abort(); this.resetNewer(); this.generation++; this.target = undefined; this.selecting = false; this.refreshing = undefined;
+      this.app.dataset.taskPending = 'false'; this.task = undefined; this.updateHead(); this.turns = []; this.headPlan = [];
+      this.lastPosition = this.pendingPosition = this.restoredPosition = undefined;
       this.renderChat(); this.updateSelected();
       if (this.connected) void this.fetch('/focus',{body:{page:this.page,generation:this.generation}}).catch(() => {});
     }
     dispose() {
-      this.timelineObserver?.disconnect();
-      this.disposed = true; this.stream?.close(); this.selection?.abort(); this.groupRequest?.abort(); clearTimeout(this.searchTimer); clearTimeout(this.watchdog);
+      this.timelineObserver?.disconnect(); this.closeSettingsMenu(); this.resetImageDrafts(); this.resetOutboxes(); this.clearImageInteractions();
+      this.scheduleDialog?.close();
+      this.draftFiles.dispose();
+      this.disposed = true; this.stream?.close(); this.selection?.abort(); this.groupRequest?.abort(); this.resetNewer(); clearTimeout(this.searchTimer); clearTimeout(this.watchdog);
+      clearTimeout(this.executionTimer);
       window.removeEventListener('offline',this.offline); window.removeEventListener('online',this.online);
     }
     connect() {
@@ -163,11 +331,20 @@
         if (this.stream !== stream || !this.csrf) return;
         clearTimeout(this.watchdog);
         this.watchdog = setTimeout(() => { this.app.updateSessionStatus(false,'正在重连'); this.connect(); },36_000);
+        const today = new Date(), day = today.toDateString();
+        if (day !== this.taskDatesDay) {
+          this.taskDatesDay = day;
+          for (const time of this.groupList.querySelectorAll('.session-task-time')) time.textContent = taskDateLabel(new Date(time.getAttribute('datetime')),today);
+        }
       };
       watch(); stream.addEventListener('heartbeat',watch);
-      stream.addEventListener('sync',() => {
-        watch();
+      stream.addEventListener('sync',event => {
         if (this.stream !== stream) return;
+        try {
+          const version = JSON.parse(event.data);
+          if (this.app.reloadWorkspaceIfUpdated(version?.revision,version?.instance)) return;
+        } catch { /* Older servers may omit restart metadata. */ }
+        watch();
         const wasConnected = this.everConnected; this.connected = this.everConnected = true; this.connectionEpoch++;
         this.app.updateSessionStatus(true,'实时连接');
         if (!this.selecting && this.task) void this.refreshConversation(true);
@@ -180,16 +357,18 @@
         try {
           const data = {...JSON.parse(event.data), version:Number(event.lastEventId), epoch:this.connectionEpoch};
           if (data.taskId !== this.target || data.generation !== this.generation) return;
-          if (this.selecting || this.refreshing) this.bufferedTail = data;
+          if (this.selecting || this.refreshing || this.newerRequest) this.bufferedTail = data;
           else if (data.taskId === this.task?.id) this.applyTail(data.value);
         } catch { this.setChatError('实时更新无法读取，请刷新对话。',true); }
       });
       stream.onerror = () => {
         if (this.stream !== stream || !this.csrf) return;
         this.connected = false; this.app.updateSessionStatus(false,'正在重连');
+        this.app.scheduleWorkspaceVersionCheck(2000);
         if (!this.probing) {
           this.probing = true;
-          void this.fetch('/session').then(data => { if (!data.csrf) this.expire(); }).catch(() => {}).finally(() => { this.probing = false; });
+          void this.fetch('/session').then(data => { if (this.stream === stream && !data.reloading && !data.csrf) this.expire(); })
+            .catch(() => {}).finally(() => { this.probing = false; });
         }
       };
     }
@@ -201,7 +380,9 @@
         catch (error) { if (this.csrf) this.listNote.textContent = error.message; }
         finally { logout.disabled = false; this.loggingOut = false; }
       },'session-quiet'); logout.setAttribute('aria-label','退出工作台');
-      bar.append(heading,logout);
+      const actions = make('div','session-task-actions');
+      const create = button('新建任务',() => this.openNewTask(),'session-new-task');
+      actions.append(create,logout); bar.append(heading,actions);
       const controls = make('div','session-task-controls'), field = this.search = make('input');
       field.type = 'search'; field.placeholder = '搜索任务或项目'; field.setAttribute('aria-label','搜索任务或项目'); field.maxLength = 160;
       const filter = this.filter = make('select'); filter.setAttribute('aria-label','任务筛选');
@@ -213,9 +394,301 @@
       filter.onchange = () => { clearTimeout(this.searchTimer); void this.loadGroups(); };
       controls.append(field,filter); this.left.replaceChildren(bar,controls,this.listNote,this.groupList);
     }
+    createDialog(caption,parent) {
+      const dialog = make('dialog','session-form-dialog'), header = make('header');
+      const title = make('h2',null,caption); title.id = 'session-dialog-'+uuid();
+      const close = iconButton('关闭','M6 6l12 12M18 6 6 18','session-dialog-close',() => dialog.close());
+      dialog.setAttribute('aria-labelledby',title.id); header.append(title,close); dialog.append(header);
+      dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
+      parent.append(dialog); return dialog;
+    }
+    dialogField(form,name,field) {
+      const label = make('label','session-dialog-field'); label.append(make('span',null,name),field); form.append(label);
+    }
+    annotationTask() { return this.csrf && !this.input?.disabled ? this.newDraft?.id ?? this.task?.id : undefined; }
+    addAnnotation(item,task) {
+      if (!task || task !== this.annotationTask()) return '当前任务已切换或无法输入消息。';
+      if (typeof item?.note !== 'string' || !item.note.trim() || item.note.length > 8000 || typeof item.quote !== 'string' || !item.quote.trim()) return '批注内容无效。';
+      if (item.quote.length > 100_000) return '选中的文字过长，请缩小选区后再添加批注。';
+      if (item.path !== undefined ? typeof item.path !== 'string' || !item.path || item.path.length > 4096
+        || ![item.line,item.originalLine].some(Boolean)
+        || [item.line,item.originalLine].some(line => line !== undefined && (typeof line !== 'string' || !/^\d{1,10}(?:–\d{1,10})?$/u.test(line)))
+        || item.originalPath !== undefined && (typeof item.originalPath !== 'string' || item.originalPath.length > 4096)
+        : typeof item.label !== 'string' || !item.label || item.label.length > 120 || item.turn !== undefined && (typeof item.turn !== 'string' || item.turn.length > 400)) return '批注来源无效。';
+      const stem = (item.path ? item.path.split(/[\\/]/u).at(-1) : item.label).slice(0,120).replace(/[\x00-\x1f<>:"/\\|?*]/gu,'_');
+      const lines = item.line || item.originalLine;
+      const file = new File([annotationMarkdown(item)],`批注 - ${stem}${lines ? ' - '+lines : ''}.md`,{type:'text/markdown'});
+      if (!this.addAttachments([file],item)) return '附件已达到上限，请先移除一个附件。';
+    }
+    openSchedule() {
+      if (!this.task || this.newDraft || this.selecting || this.scheduleDialog?.open) return;
+      const task = this.task.id, grant = this.csrf, editor = this.input, original = editor.value, attachments = this.images(task);
+      const prompt = annotationPrompt(original,attachments);
+      const dialog = this.scheduleDialog = this.createDialog('定时任务',this.chat);
+      dialog.classList.add('session-schedule-dialog');
+      const current = () => dialog.open && this.task?.id === task && this.csrf === grant;
+      dialog.onclose = () => dialog.remove();
+      const history = make('div','session-schedule-history'); history.setAttribute('aria-label','本会话的定时任务');
+      const feedback = make('p','session-schedule-feedback'); feedback.setAttribute('role','status');
+      const area = make('div'); dialog.append(area,history,feedback);
+      let offset = 0, version = 0;
+      const load = async (more = false) => {
+        const loading = ++version;
+        if (!more) { offset = 0; history.replaceChildren(make('p','session-muted','正在读取定时任务…')); }
+        try {
+          const data = await this.fetch('/schedules',{params:{task,offset}});
+          if (!current() || version !== loading) return;
+          if (!more) history.replaceChildren();
+          for (const job of data.jobs) history.append(this.scheduleRow(job,current,edit,async (action,revision) => {
+            await this.fetch('/schedules/action',{body:{task,job:job.id,revision,action},timeout:60_000});
+            if (current()) { feedback.textContent = '定时任务已更新。'; void load(); }
+          }));
+          offset += data.jobs.length;
+          if (!offset) history.append(make('p','session-muted','暂无定时任务。'));
+          if (data.more) {
+            const next = button('更多',() => { next.remove(); void load(true); },'session-more'); history.append(next);
+          }
+        } catch (error) { if (current() && version === loading) history.replaceChildren(make('p','session-error',error.message),button('重试',() => void load(),'session-more')); }
+      };
+      let usedDraft = false;
+      const edit = job => {
+        feedback.textContent = '';
+        if (!job && (usedDraft || !(prompt || attachments.length))) {
+          area.replaceChildren(make('p','session-schedule-feedback','在聊天框输入消息或添加附件后可创建定时任务。')); return;
+        }
+        area.replaceChildren(this.scheduleForm(job,prompt,attachments,current,async (schedule,request) => {
+          if (job) {
+            await this.fetch('/schedules/action',{body:{task,job:job.id,revision:job.revision,action:'edit',schedule}});
+          } else {
+            const encoded = await encodeAttachments(attachments);
+            if (!current()) return;
+            await this.fetch('/schedules',{body:{task,request,schedule,...encoded}});
+            usedDraft = true;
+            if (this.task?.id === task && this.csrf === grant && this.images(task) === attachments && editor === this.input && editor.value === original) {
+              editor.value = ''; this.setDraft(task,''); this.replaceImages(task,[]); this.updateComposer();
+            }
+          }
+          if (current()) { edit(); feedback.textContent = job ? '定时任务已保存。' : '定时任务已创建。'; void load(); }
+        },() => edit()));
+      };
+      edit();
+      dialog.showModal(); void load();
+    }
+    scheduleRow(job,current,onEdit,onAction) {
+      const row = make('details','session-schedule-row'), summary = make('summary');
+      const time = job.nextRunAt ?? (job.at ? Date.parse(job.at) : undefined);
+      const dateLabel = value => new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'short',timeZone:job.timeZone}).format(value);
+      const details = [scheduleStatuses[job.status] || job.status,scheduleFrequency(job.cron),time === undefined ? '' : dateLabel(time)].filter(Boolean);
+      summary.append(make('span','session-schedule-prompt',job.name || job.prompt),make('small','session-muted',details.join(' · ')));
+      row.append(summary);
+      if (job.prompt) row.append(make('p','session-schedule-preview',job.prompt));
+      const names = [...(job.images ? [`${job.images} 张图片`] : []),...(job.files || [])];
+      if (names.length) row.append(make('div','session-muted session-schedule-attachments',names.join(' · ')));
+      if (job.notice) row.append(make('p','session-muted',job.notice));
+      const actions = make('div','session-schedule-actions'), feedback = make('div','session-muted'); feedback.setAttribute('role','status');
+      const runAction = (label,action) => button(label,async () => {
+        const controls = [...actions.querySelectorAll('button')]; controls.forEach(control => { control.disabled = true; });
+        try { await onAction(action,job.revision); }
+        catch (error) { if (current()) feedback.textContent = error.message; }
+        finally { controls.forEach(control => { control.disabled = false; }); }
+      },'session-quiet');
+      actions.append(button('编辑',() => onEdit(job),'session-quiet'));
+      if (job.status === 'draft') actions.append(runAction('启用','confirm'));
+      if (job.status === 'enabled') actions.append(runAction('暂停','pause'));
+      if (job.status === 'paused') actions.append(runAction('恢复','resume'));
+      if (job.status !== 'draft') actions.append(runAction('立即执行','run'));
+      const remove = runAction('确认删除','delete'); remove.hidden = true;
+      const ask = button('删除',() => { remove.hidden = !remove.hidden; },'session-quiet');
+      actions.append(ask,remove);
+      const runs = make('details','session-schedule-runs'); runs.append(make('summary',null,'最近运行'));
+      const log = make('ul'); runs.append(log);
+      runs.ontoggle = async () => {
+        if (!runs.open) return;
+        log.replaceChildren(make('li','session-muted','正在读取…'));
+        try {
+          const data = await this.fetch('/schedules/runs',{params:{task:this.task.id,job:job.id}});
+          if (!current() || !runs.open) return;
+          log.replaceChildren(...data.runs.map(run => make('li',null,[dateLabel(run.scheduledFor),scheduleRunStatuses[run.status],run.detail].filter(Boolean).join(' · '))));
+          if (!data.runs.length) log.append(make('li','session-muted','暂无运行记录。'));
+        } catch (error) { if (current()) log.replaceChildren(make('li','session-muted',error.message)); }
+      };
+      row.append(actions,feedback,runs); return row;
+    }
+    scheduleForm(job,prompt,attachments,current,saveSchedule,cancel) {
+      const form = make('form','session-schedule-form'), fields = make('div','session-schedule-fields');
+      const name = make('input'), frequency = make('select'), date = make('input'), cron = make('input'), timeZone = make('input'), end = make('input');
+      timeZone.value = job?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone; timeZone.required = true;
+      date.type = end.type = 'datetime-local';
+      const initialTime = job ? job.at ?? job.startsAt : Date.now()+30*60_000;
+      if (initialTime !== undefined) date.value = localDateTime(new Date(initialTime),timeZone.value);
+      if (job?.endsAt) end.value = localDateTime(new Date(job.endsAt),timeZone.value);
+      name.maxLength = 120; name.placeholder = '定时任务';
+      name.value = job?.name || prompt.split('\n')[0].slice(0,120) || attachments[0]?.file.name.slice(0,120) || '';
+      for (const [value,label] of scheduleOptions) {
+        const option = make('option',null,label); option.value = value; option.selected = value === (job?.cron ? 'cron' : 'once'); frequency.append(option);
+      }
+      cron.value = job?.cron || ''; cron.maxLength = 120; cron.placeholder = '0 9 * * 1-5';
+      let message;
+      this.dialogField(form,'名称',name);
+      if (job) {
+        message = make('textarea'); message.rows = 3; message.maxLength = 24_000; message.value = job.prompt;
+        this.dialogField(form,'Prompt',message);
+      } else if (prompt) form.append(make('p','session-schedule-preview',prompt));
+      const names = job ? [...(job.images ? [`${job.images} 张图片`] : []),...(job.files || [])] : attachments.map(item => item.file.name);
+      if (names.length) form.append(make('div','session-muted session-schedule-attachments',names.join(' · ')));
+      form.append(fields); this.dialogField(fields,'频率',frequency); this.dialogField(fields,'执行时间',date); this.dialogField(form,'Cron 表达式（五段）',cron);
+      const advanced = make('details','session-schedule-advanced'), settings = make('div','session-schedule-fields');
+      advanced.append(make('summary',null,'高级设置'),settings);
+      const maxDelay = make('input'), catchUp = make('input');
+      for (const [input,min,value] of [[maxDelay,1,job?.maxDelayMinutes ?? 60],[catchUp,0,job?.catchUpMinutes ?? 0]]) {
+        input.type = 'number'; input.min = String(min); input.max = '10080'; input.value = String(value); input.required = true;
+      }
+      this.dialogField(settings,'时区（IANA）',timeZone); this.dialogField(settings,'结束时间（可选）',end);
+      this.dialogField(settings,'最长等待（分钟）',maxDelay); this.dialogField(settings,'补跑窗口（分钟，0 为跳过）',catchUp);
+      form.append(advanced);
+      const syncFields = () => {
+        const once = frequency.value === 'once', custom = frequency.value === 'cron';
+        date.required = !custom;
+        date.parentElement.firstElementChild.textContent = `${once ? '执行时间' : '开始时间'}（${timeZone.value.trim()}）`;
+        cron.required = custom; cron.parentElement.hidden = !custom; end.parentElement.hidden = once;
+      };
+      frequency.onchange = timeZone.oninput = syncFields; syncFields();
+      const actions = make('div','session-schedule-actions'), feedback = make('div','session-muted'); feedback.setAttribute('role','status');
+      const submit = button(job ? '保存设置' : '创建定时任务',undefined,'session-primary'); submit.type = 'submit';
+      if (job) actions.append(button('取消编辑',cancel,'session-quiet'));
+      actions.append(submit); form.append(actions,feedback);
+      let sent, request;
+      form.onsubmit = async event => {
+        event.preventDefault(); if (!current() || submit.disabled) return;
+        const timeZoneName = timeZone.value.trim(), type = frequency.value;
+        try {
+          if (!timeZoneName) throw new Error('请输入时区。');
+          const start = date.value ? scheduleDate(date.value,timeZoneName) : undefined;
+          const timing = {};
+          if (type === 'once') {
+            if (!start || start.getTime() <= Date.now()) throw new Error('请选择未来的执行时间。');
+            timing.at = start.toISOString();
+          } else {
+            if (type === 'cron') timing.cron = cron.value.trim();
+            else {
+              const nominal = new Date(date.value+'Z'), minute = nominal.getUTCMinutes(), hour = nominal.getUTCHours(), day = nominal.getUTCDate();
+              const rules = {hourly:'* * * *',daily:`${hour} * * *`,weekdays:`${hour} * * 1-5`,weekly:`${hour} * * ${nominal.getUTCDay()}`,
+                monthly:`${hour} ${day} * *`,yearly:`${hour} ${day} ${nominal.getUTCMonth()+1} *`};
+              timing.cron = `${minute} ${rules[type]}`;
+            }
+            if (start) timing.startsAt = start.toISOString();
+            if (end.value) timing.endsAt = scheduleDate(end.value,timeZoneName).toISOString();
+          }
+          const schedule = { name:name.value.trim() || '定时任务',prompt:message ? message.value.trim() : prompt,timeZone:timeZoneName,
+            maxDelayMinutes:Number(maxDelay.value),catchUpMinutes:Number(catchUp.value),...timing };
+          const next = JSON.stringify(schedule);
+          if (sent !== next) { sent = next; request = uuid(); }
+          submit.disabled = true; feedback.textContent = '';
+          await saveSchedule(schedule,request);
+        } catch (error) { if (current()) feedback.textContent = error.message; }
+        finally { submit.disabled = false; }
+      };
+      return form;
+    }
+    openNewTask() {
+      if (!this.csrf) return;
+      this.app.annotations?.cancel();
+      if (this.selecting) this.cancelSelection();
+      const resume = this.newDraft || this.parkedDraft;
+      if (!this.newDraft) this.newDraft = this.parkedDraft || {
+        id:uuid(),request:uuid(),text:'',directory:this.task?.project.root,agent:this.task?.agent,
+      };
+      this.parkedDraft = undefined;
+      const draft = this.newDraft;
+      if (resume) void this.restoreDraftFiles(draft.id);
+      this.setChatError('');
+      this.input.value = draft.text; this.noticeImages(''); this.updateDraftView();
+      this.app.navigate(() => this.app.selectPane('chat'));
+      this.input.focus();
+      if (draft.agents) return;
+      const grant = this.csrf;
+      void this.fetch('/task-agents').then(data => {
+        if (this.csrf !== grant || (this.newDraft !== draft && this.parkedDraft !== draft)) return;
+        draft.agents = data.agents;
+        if (!data.agents.some(agent=>agent.name === draft.agent)) draft.agent = data.defaultAgent;
+        if (this.newDraft === draft) { this.updateDraftView(); if (!draft.agent) this.setChatError('未配置支持 Workspace 的 App Server Agent。'); }
+      }).catch(error => { if (this.newDraft === draft && this.csrf === grant) this.setChatError(error.message); });
+    }
+    leaveDraft(discard = false) {
+      const draft = this.newDraft;
+      if (!draft) return;
+      this.app.annotations?.cancel();
+      draft.text = this.input.value; this.newDraft = undefined;
+      if (discard) this.replaceImages(draft.id,[]);
+      else this.parkedDraft = draft;
+      if (this.settingsDialog?.open) this.settingsDialog.close();
+      this.input.value = this.task ? this.draft(this.task.id) : '';
+      this.noticeImages(''); this.setChatError(''); this.updateDraftView();
+    }
+    saveNewTaskDraft() {
+      const draft = this.newDraft ?? this.parkedDraft;
+      if (draft) {
+        const {id,request,text,directory,agent,model,thinking,creationTitle} = draft;
+        this.newDraftSaved = save(this.newDraftKey,{active:Boolean(this.newDraft || this.resumeNewDraft),
+          draft:{id,request,text,directory,agent,model,thinking,creationTitle}},'sessionStorage');
+      } else if (this.newDraftSaved) {
+        this.newDraftSaved = false;
+        save(this.newDraftKey,null,'sessionStorage');
+      }
+    }
+    updateDraftView() {
+      const draft = this.newDraft;
+      this.saveNewTaskDraft();
+      this.chat.toggleAttribute('data-draft',Boolean(draft));
+      this.body.hidden = Boolean(draft);
+      this.updatePlan(this.headPlan);
+      this.draftTools.hidden = !draft;
+      this.draftTools.replaceChildren();
+      if (draft) {
+        const project = button(draft.directory ? draft.directory.split(/[\\/]/u).filter(Boolean).at(-1) : '选择项目目录',
+          () => this.openDraftProject(draft),'session-draft-project');
+        if (draft.directory) project.dataset.tooltip = draft.directory;
+        project.disabled = Boolean(draft.sending);
+        this.draftTools.append(project);
+        if (draft.directory) {
+          const clear = iconButton('清除项目','M6 6l12 12M18 6 6 18','session-clear-project',() => {
+            draft.directory = undefined; draft.request = uuid(); this.updateDraftView();
+          });
+          clear.disabled = project.disabled; this.draftTools.append(clear);
+        }
+        const cancel = button('取消草稿',() => this.leaveDraft(true),'session-quiet'); cancel.disabled = project.disabled;
+        this.draftTools.append(cancel);
+      }
+      this.renderChatHeader(); this.updateComposer();
+    }
+    openDraftProject(draft) {
+      if (draft.sending) return;
+      const dialog = this.createDialog('选择项目目录',this.chat);
+      const form = make('form'), input = make('input');
+      input.placeholder = '输入主机上的绝对目录路径'; input.required = true; input.maxLength = 4096; input.value = draft.directory || '';
+      this.dialogField(form,'目录路径',input);
+      const apply = make('button','session-dialog-submit','选择目录'); apply.type = 'submit';
+      const chooseProject = root => {
+        draft.directory = root; draft.request = uuid(); dialog.close(); this.setChatError(''); this.updateDraftView();
+      };
+      const projects = make('div','session-project-choices');
+      for (const { group:project } of this.projects.values()) {
+        if (!project?.root) continue;
+        const choice = button(project.name,() => chooseProject(project.root)); choice.dataset.tooltip = project.root; projects.append(choice);
+      }
+      form.append(projects,apply); dialog.append(form);
+      form.onsubmit = event => { event.preventDefault(); const root = input.value.trim().replace(/^"(.+)"$/u,'$1'); if (root) chooseProject(root); };
+      dialog.addEventListener('close',() => dialog.remove(),{once:true});
+      dialog.showModal(); input.focus();
+    }
     listParams() { return {q:this.search.value.trim(),archived:this.filter.value === 'archived'?'1':undefined}; }
     async loadGroups(refresh = false, more = false) {
-      if (!this.csrf || refresh && (this.groupPending || this.projects.size > 30)) return;
+      if (!this.csrf || this.disposed) return;
+      if (refresh && this.groupPending) { this.groupRefresh = true; return; }
+      if (refresh && this.projects.size > 30) {
+        for (const view of this.projects.values()) if (view.node.open) void this.loadGroup(view,false,true);
+        return;
+      }
       this.groupRequest?.abort(); const controller = this.groupRequest = new AbortController();
       this.groupPending = true;
       const params = this.listParams(), last = more ? [...this.projects.keys()].at(-1) : undefined;
@@ -231,7 +704,7 @@
           let view = this.projects.get(group.id);
           if (!view) { view = this.createGroup(group); this.projects.set(group.id,view); }
           view.title.textContent = group.name; view.count.textContent = String(group.count);
-          view.title.title = group.root || group.name;
+          view.summary.dataset.tooltip = group.root || group.name;
           if (view.node.open) void this.loadGroup(view,false,refresh);
         }
         this.groupMore?.remove();
@@ -239,45 +712,77 @@
         if (!this.projects.size) this.listNote.textContent = params.q ? '没有匹配的任务。' : '暂无'+(params.archived?'已归档':'未归档')+'任务。';
       } catch (error) {
         if (!controller.signal.aborted && this.csrf) this.listNote.replaceChildren(make('span','session-error',refresh?'任务列表暂未更新。':error.message),button('重试',() => this.loadGroups(),'session-quiet'));
-      } finally { if (this.groupRequest === controller) this.groupPending = false; }
+      } finally {
+        if (this.groupRequest === controller) {
+          this.groupPending = false;
+          if (this.groupRefresh) { this.groupRefresh = false; void this.loadGroups(true); }
+        }
+      }
     }
     createGroup(group) {
       const node = make('details','session-project'), summary = make('summary'), title = make('span','session-project-title',group.name), count = make('span','session-project-count'), rows = make('div','session-task-rows');
-      const view = {node,title,count,rows,group,items:[],sequence:0};
+      const view = {node,summary,title,count,rows,group,items:[],sequence:0};
       summary.append(title,count); node.append(summary,rows); this.groupList.append(node);
       node.open = Boolean(this.search.value || this.openGroups.has(group.id) || this.task?.project.id === group.id || this.projects.size === 0);
       node.ontoggle = () => {
-        if (node.open) { this.openGroups.add(group.id); if (!view.items.length) void this.loadGroup(view); }
+        if (node.open) { this.openGroups.add(group.id); void this.loadGroup(view,false,Boolean(view.signature)); }
         else this.openGroups.delete(group.id);
         if (!this.search.value) save('agentbot-workspace-groups',[...this.openGroups].slice(-100));
       };
       return view;
     }
     async loadGroup(view, more = false, refresh = false) {
-      if (!this.csrf || view.loading || refresh && view.items.length > 20) return;
-      view.loading = true; const sequence = ++view.sequence, params = this.listParams();
+      if (!this.csrf) return;
+      if (view.loading) { if (refresh) view.refresh = true; return; }
+      view.loading = true; view.refresh = false;
+      const sequence = ++view.sequence, params = this.listParams();
       if (!refresh && !more) view.rows.replaceChildren(make('div','session-list-note','加载任务…'));
       try {
-        const data = await this.fetch('/tasks',{params:{...params,project:view.group.id,after:more?view.items.at(-1)?.id:undefined}});
-        if (!view.node.isConnected || sequence !== view.sequence || !this.csrf) return;
-        const items = more ? [...new Map([...view.items,...data.items].map(item => [item.id,item])).values()] : data.items;
-        const signature = JSON.stringify([items,data.more]);
+        const readPage = after => this.fetch('/tasks',{params:{...params,project:view.group.id,after}});
+        let {items,more:hasMore} = await readPage(more ? view.items.at(-1)?.id : undefined);
+        const current = () => view.node.isConnected && sequence === view.sequence && Boolean(this.csrf);
+        while (current() && refresh && hasMore && items.length && items.length < view.items.length) {
+          const next = await readPage(items.at(-1).id);
+          const merged = [...new Map([...items,...next.items].map(item => [item.id,item])).values()];
+          if (merged.length === items.length) break;
+          items = merged; hasMore = next.more;
+        }
+        if (!current()) return;
+        if (more) items = [...new Map([...view.items,...items].map(item => [item.id,item])).values()];
+        const signature = JSON.stringify([items,hasMore]);
         if (signature !== view.signature) {
           const focused = document.activeElement?.dataset?.sessionTask;
           view.items = items; view.signature = signature;
           view.rows.replaceChildren(...items.map(item => this.taskButton(item)));
-          if (data.more) view.rows.append(button('更多任务',() => this.loadGroup(view,true),'session-more'));
+          if (hasMore) view.rows.append(button('更多任务',() => this.loadGroup(view,true),'session-more'));
           if (focused) [...view.rows.querySelectorAll('[data-session-task]')].find(node => node.dataset.sessionTask === focused)?.focus({preventScroll:true});
         }
       } catch (error) {
         if (view.node.isConnected && !refresh) { view.signature = undefined; view.rows.replaceChildren(make('span','session-list-note session-error',error.message),button('重试',() => this.loadGroup(view),'session-quiet')); }
-      } finally { view.loading = false; }
+      } finally {
+        view.loading = false;
+        if (view.refresh && view.node.isConnected && view.node.open) { view.refresh = false; void this.loadGroup(view,false,true); }
+      }
     }
     taskButton(item) {
-      const node = button('',() => this.choose(item.id),'session-task'), title = make('span','session-task-title',item.title);
+      const label = item.title || '未命名任务';
+      const node = button('',() => this.choose(item.id),'session-task'), title = make('span','session-task-title',label);
       const dot = make('span','session-dot'); dot.dataset.status = item.status; dot.setAttribute('aria-hidden','true');
-      node.append(dot,title); node.dataset.sessionTask = item.id; node.title = `${item.title} · ${status(item.status)} · ${item.agent}`;
-      node.setAttribute('aria-label',node.title);
+      const details = make('span','session-task-details'), line = make('span','session-task-line');
+      const progress = taskProgress[item.status], subtitle = progress
+        ? (item.promptPreview ? progress+'：'+item.promptPreview : progress) : item.promptPreview || status(item.status);
+      line.append(title);
+      const updated = new Date(item.updatedAt);
+      let updatedLabel;
+      if (item.updatedAt && Number.isFinite(updated.getTime())) {
+        const time = make('time','session-task-time',taskDateLabel(updated));
+        time.setAttribute('datetime',updated.toISOString()); line.append(time);
+        updatedLabel = '更新于 '+taskFullDate.format(updated)+' '+taskClock.format(updated);
+      }
+      details.append(line,make('span','session-task-subtitle',subtitle));
+      node.append(dot,details); node.dataset.sessionTask = item.id;
+      node.dataset.tooltipOverflow = '.session-task-title';
+      labelButton(node,[label,subtitle,!progress && item.promptPreview ? status(item.status) : null,item.agent,updatedLabel].filter(Boolean).join(' · '));
       if (item.id === this.task?.id) node.setAttribute('aria-current','true'); return node;
     }
     updateSelected() {
@@ -286,11 +791,15 @@
       }
     }
     async choose(taskId, nav = {}) {
+      if (this.newDraft) this.leaveDraft();
       if (!this.csrf || !taskId || this.task?.id === taskId && !nav.history && !this.selecting) {
         if (this.task?.id === taskId) this.app.navigate(() => this.app.selectPane('chat'),true);
         return;
       }
-      this.selection?.abort(); const controller = this.selection = new AbortController();
+      if (this.task?.id !== taskId) this.app.annotations?.cancel();
+      this.selection?.abort(); this.resetNewer(); const controller = this.selection = new AbortController();
+      if (this.settingsDialog?.open) this.settingsDialog.close();
+      if (this.scheduleDialog?.open) this.scheduleDialog.close();
       const generation = ++this.generation; this.target = taskId; this.selecting = true; this.bufferedTail = undefined; this.refreshing = undefined;
       this.app.dataset.taskPending = 'true';
       const position = nav.position?.chat || (nav.href ? this.app.chatPositionFromUrl(nav.href) : this.app.savedSessionChat(taskId));
@@ -298,13 +807,21 @@
       let snapshot;
       this.setChatError('正在打开任务…'); this.updateComposer();
       try {
-        const data = snapshot = await this.loadTask(taskId,generation,anchor,controller.signal);
+        const [data] = await Promise.all([this.loadTask(taskId,generation,anchor,controller.signal),this.restoreDraftFiles(taskId)]);
+        snapshot = data;
         if (controller.signal.aborted || !this.csrf || generation !== this.generation) return;
         this.app.activateTaskPanel(data.task,nav,() => {
-          this.task = data.task; this.head = data.head; this.headStatus = data.headStatus; this.anchored = data.anchored;
+          this.imageDialog?.open && this.imageDialog.close();
+          this.imageNotice.hidden = true;
+          this.task = data.task; this.updateHead(data.head,data.headStatus,data.execution);
+          this.setPlanOpen(false); this.updatePlan(data.plan);
           this.turns = data.turns; this.more = data.more; this.turnNodes.clear(); this.timeline.replaceChildren();
-          this.pendingPosition = position || {bottom:true}; this.input.value = this.draft(taskId); this.checkOperation(taskId,false);
-          this.renderConversation(); this.updateSelected();
+          this.restoredPosition = undefined; this.pendingPosition = position || {bottom:true};
+          this.input.value = this.draft(taskId); this.checkOperation(taskId,false);
+          this.outboxRows = new Map(); this.outbox.replaceChildren();
+          this.renderConversation(); this.updateSelected(); this.checkRestoredMessages(taskId);
+          const project = this.projects.get(this.task.project.id);
+          if (project && !project.node.open) project.node.open = true;
         });
         this.setChatError('');
         if (!nav.history && !nav.initial && !this.left.clientHeight) this.chatTitle.focus({preventScroll:true});
@@ -320,8 +837,8 @@
         if (generation === this.generation) {
           this.selecting = false; this.app.dataset.taskPending = 'false'; this.updateComposer(); this.restorePosition();
           if (!snapshot) this.target = this.task?.id;
-          this.drainTail(snapshot);
           if (this.connected && this.task && (!snapshot || snapshot.epoch !== this.connectionEpoch)) void this.refreshConversation(true);
+          else { this.drainTail(snapshot); void this.loadNewer(); }
         }
       }
     }
@@ -338,92 +855,427 @@
       if (tail && tail.taskId === this.task?.id && tail.generation === this.generation && tail.epoch === this.connectionEpoch
         && (snapshot?.epoch !== tail.epoch || tail.version > snapshot.version)) this.applyTail(tail.value);
     }
+    updateHead(head, status, execution) {
+      this.head = head; this.headStatus = status; this.execution = execution;
+    }
     applyTail(data) {
       if (!this.task) return;
-      if (!data) { this.setChatError('此任务已不可用。'); this.task.status = 'closed'; this.updateComposer(); return; }
-      const previous = this.head;
-      Object.assign(this.task,data.task,{queued:data.queued});
-      this.headStatus = data.turn?.status;
-      if ((data.turn?.id || undefined) !== previous) {
-        if (!this.anchored) void this.refreshConversation(false);
-        else { this.head = data.turn?.id; this.jump.hidden = false; }
-      } else if (data.turn) {
-        const i = this.turns.findIndex(turn => turn.id === data.turn.id);
-        if (i >= 0) { this.turns[i] = data.turn; this.redraw(); }
-      }
+      if (!data) { this.resetNewer(); this.updateHead(); this.updatePlan(); this.setChatError('此任务已不可用。'); this.task.status = 'closed'; this.updateComposer(); return; }
+      Object.assign(this.task,data.task);
+      if (data.queued !== undefined) this.task.queued = data.queued;
+      if (data.queuedPrompts !== undefined) this.task.queuedPrompts = data.queuedPrompts;
+      this.app.filesPanel.setTaskDirectories(this.task.directories);
+      const next = data.turn, last = this.turns.at(-1);
+      this.updateHead(next?.id,next?.status,data.execution);
+      this.updatePlan(data.plan);
+      const promoted = next?.promptRequestId && next.promptRequestId === last?.promptRequestId
+        && last.id.startsWith('pending_') && !next.id.startsWith('pending_');
+      if (next && (next.id === last?.id || promoted)) {
+        this.turns[this.turns.length-1] = next;
+        this.redraw();
+      } else if (next && (data.parent === last?.id || !last && !data.parent)) {
+        this.turns.push(next); this.redraw();
+      } else if (!last || !next) {
+        if (last || next) void this.refreshConversation(false);
+      } else void this.loadNewer();
+      if (this.newerFailed && this.head && !this.hasNewer()) { this.newerFailed = false; this.setChatError(''); }
       this.updateComposer(); this.renderChatHeader();
     }
-    async refreshConversation(refocus, latest = false) {
-      const task = this.task?.id;
-      if (!task || this.selecting || this.refreshing && !refocus && !latest) return;
-      const generation = this.generation, refresh = this.refreshing = {};
-      let snapshot;
-      const position = latest ? {bottom:true} : this.position();
+    hasNewer() { return Boolean(this.head && this.turns.length && this.turns.at(-1).id !== this.head); }
+    resetNewer() { this.newerRequest?.abort(); this.newerRequest = undefined; this.newerFailed = false; }
+    async loadNewer() {
+      if (!this.csrf || !this.task || this.selecting || this.refreshing || this.newerRequest || this.newerFailed || !this.hasNewer()) return;
+      const task = this.task.id, after = this.turns.at(-1).id, epoch = this.connectionEpoch;
+      const controller = this.newerRequest = new AbortController();
+      let snapshot, resetBranch = false;
       try {
-        const anchor = this.anchored && !latest ? position?.turn : undefined;
+        const data = await this.fetch('/task',{params:{task,after,page:this.connected?this.page:undefined},signal:controller.signal});
+        if (this.newerRequest !== controller) return;
+        if (data.turns.length === 0 && data.head !== after) throw new Error('未能继续读取对话。');
+        snapshot = data.version === undefined ? undefined : {...data,epoch};
+        this.pendingPosition = this.position();
+        this.turns.push(...data.turns);
+        this.updateHead(data.head,data.headStatus,data.execution); this.task = data.task; this.updatePlan(data.plan);
+        this.app.filesPanel.setTaskDirectories(this.task.directories);
+        this.renderConversation(); this.setChatError('');
+      } catch (error) {
+        if (this.newerRequest !== controller) return;
+        if (error.status === 409) resetBranch = true;
+        else {
+          this.newerFailed = true;
+          this.setChatError('后续对话读取失败：'+error.message,false,() => { this.newerFailed = false; void this.loadNewer(); });
+        }
+      } finally {
+        if (this.newerRequest === controller) {
+          this.newerRequest = undefined;
+          if (resetBranch) void this.refreshConversation(false,{anchor:this.position()?.turn});
+          else { this.drainTail(snapshot); void this.loadNewer(); }
+        }
+      }
+    }
+    async refreshConversation(refocus, {anchor = this.turns.at(-1)?.id, position: requestedPosition} = {}) {
+      const task = this.task?.id;
+      if (!task || this.selecting || this.refreshing && !refocus) return;
+      this.resetNewer();
+      const generation = this.generation, refresh = this.refreshing = {};
+      let snapshot, updated = false;
+      const startPosition = requestedPosition || this.position();
+      try {
         const data = snapshot = await this.loadTask(task,generation,anchor);
         if (generation !== this.generation || refresh !== this.refreshing || this.selecting) return;
+        const position = requestedPosition || this.position() || startPosition;
         const first = data.turns[0]?.id, overlap = this.turns.findIndex(turn => turn.id === first);
-        this.turns = !latest && overlap >= 0 ? [...this.turns.slice(0,overlap),...data.turns] : data.turns;
-        this.more = !latest && overlap > 0 ? this.more : data.more;
-        this.head = data.head; this.headStatus = data.headStatus; this.anchored = data.anchored; this.task = data.task;
-        this.pendingPosition = position; this.renderConversation(); this.setChatError('');
-      } catch (error) { if (generation === this.generation && this.csrf) this.setChatError('对话更新失败：'+error.message,true); }
+        this.turns = overlap > 0 ? [...this.turns.slice(0,overlap),...data.turns] : data.turns;
+        this.more = overlap > 0 ? this.more : data.more;
+        this.updateHead(data.head,data.headStatus,data.execution); this.task = data.task; this.updatePlan(data.plan);
+        this.app.filesPanel.setTaskDirectories(this.task.directories);
+        this.pendingPosition = position; this.renderConversation(); this.setChatError(''); updated = true;
+      } catch (error) {
+        if (refresh === this.refreshing && generation === this.generation && this.csrf) {
+          this.setChatError('对话更新失败：'+error.message,false,() => this.refreshConversation(true,{anchor,position:requestedPosition}));
+        }
+      }
       finally {
         if (this.refreshing === refresh) {
           this.refreshing = undefined;
           this.drainTail(snapshot);
+          if (updated) void this.loadNewer();
         }
       }
     }
     renderChat() {
+      this.composing = false;
       this.chatHeader = make('header','session-chat-header');
-      this.chatTitle = make('h2',null,'聊天'); this.chatTitle.tabIndex = -1; this.chatMeta = make('div','session-chat-meta'); this.chatHeader.append(this.chatTitle,this.chatMeta);
+      this.chatTitle = make('h2',null,'聊天'); this.chatTitle.tabIndex = -1;
+      this.chatTitle.dataset.tooltipOverflow = '';
+      this.chatMeta = make('div','session-chat-meta'); this.chatMeta.hidden = true; this.chatHeader.append(this.chatTitle,this.chatMeta);
+      this.chatMeta.tabIndex = 0; this.chatMeta.setAttribute('role','group'); this.chatMeta.setAttribute('aria-label','任务信息');
+      this.chatState = make('span','session-state'); this.chatAgent = make('span','session-agent');
+      this.chatTurns = make('span','session-turn-count'); this.chatTokens = make('span','session-token-usage');
+      this.chatStorage = make('span','session-storage-size'); this.chatModel = make('span','session-model');
+      this.chatMeta.append(this.chatState,this.chatAgent,this.chatTurns,this.chatTokens,this.chatStorage,this.chatModel);
       this.chatError = make('div','session-chat-error'); this.chatError.setAttribute('role','status'); this.chatError.hidden = true;
       const body = this.body = make('div','chat-body session-chat-body'); body.tabIndex = 0; body.setAttribute('role','region'); body.setAttribute('aria-label','对话记录');
+      const reading = make('div','session-chat-reading');
+      this.planPanel = make('aside','session-plan-sidebar'); this.planPanel.id = 'workspace-plan-'+this.page;
+      this.planPanel.setAttribute('aria-label','执行计划'); this.planPanel.tabIndex = -1;
+      const planHeader = make('header');
+      this.planProgress = make('span','session-plan-progress');
+      planHeader.append(make('h3',null,'执行计划'),this.planProgress);
+      this.planSteps = make('ol','session-plan-steps'); this.planPanel.append(planHeader,this.planSteps);
+      this.planButton = button('',() => {
+        const open = this.planButton.getAttribute('aria-expanded') !== 'true';
+        this.setPlanOpen(open);
+        if (open) this.planPanel.focus({preventScroll:true});
+      },'session-plan-trigger');
+      this.planButton.setAttribute('aria-controls',this.planPanel.id);
+      this.planPanel.onkeydown = this.planButton.onkeydown = event => {
+        if (event.key !== 'Escape' || this.planButton.getAttribute('aria-expanded') !== 'true') return;
+        event.preventDefault(); event.stopPropagation();
+        this.setPlanOpen(false); this.planButton.focus({preventScroll:true});
+      };
+      this.setPlanOpen(false); this.planSignature = undefined; this.updatePlan(this.headPlan);
+      reading.append(body,this.planPanel);
       this.older = button('加载更早的对话',() => this.loadOlder(),'session-more session-older'); this.older.hidden = true;
       this.timeline = make('div','session-timeline'); this.turnNodes = new Map();
-      this.timelineObserver?.disconnect();
-      this.timelineObserver = new ResizeObserver(() => {
+      this.outbox = make('div','session-outbox'); this.outboxRows = new Map();
+      this.timelineObserver?.disconnect(); this.closeSettingsMenu();
+      this.chat.removeAttribute('data-draft');
+      const stabilizeReadingPosition = () => {
         if (!this.task || !body.clientHeight) return;
         this.pendingPosition ||= this.lastPosition;
         if (body.clientHeight === this.chatBodyHeight) this.restorePosition();
         else window.requestAnimationFrame(() => { if (this.body === body && body.isConnected) this.restorePosition(); });
-      });
+      };
+      this.timelineObserver = new ResizeObserver(stabilizeReadingPosition);
       this.timelineObserver.observe(this.timeline);
+      this.timelineObserver.observe(this.outbox);
       this.timelineObserver.observe(body);
-      this.timeline.addEventListener('error', event => {
+      body.addEventListener('load', event => {
         const image = event.target;
-        if (image instanceof HTMLImageElement) image.replaceWith(make('span','session-image-unavailable',image.alt ? `图片不可用：${image.alt}` : '图片不可用'));
+        if (image.matches?.('img[data-chat-image]')) { this.rememberChatImageSize(image); stabilizeReadingPosition(); }
+      }, true);
+      body.addEventListener('error', event => {
+        const image = event.target;
+        if (image instanceof HTMLImageElement) {
+          image.replaceWith(make('span','session-image-unavailable',image.alt ? `图片不可用：${image.alt}` : '图片不可用'));
+          stabilizeReadingPosition();
+        }
       }, true);
       this.timeline.append(make('div','session-empty','从左侧选择一个任务，查看对话并继续工作。'));
-      this.body.append(this.older,this.timeline);
-      this.jump = iconButton('回到最新','M12 4v16m-6-6 6 6 6-6','session-jump',() => this.refreshConversation(false,true));
+      this.body.append(this.older,this.timeline,this.outbox);
+      body.addEventListener('click', event => {
+        if (this.previewChatImage(event)) return;
+        const link = event.target.closest?.('[data-chat-file]');
+        if (!link || !plainLinkClick(event)) return;
+        event.preventDefault(); this.app.openChatFile(link.dataset.chatFile,'file',link.hash || undefined);
+      });
+      body.addEventListener('keydown',event => {
+        if (event.key === 'Enter' || event.key === ' ') this.previewChatImage(event);
+      });
+      this.jump = iconButton('回到最新','M12 4v16m-6-6 6 6 6-6','session-jump',() => this.jumpToBottom());
       this.jump.hidden = true;
       body.onscroll = () => {
         // A growing editor changes the scroll range before the resize observer restores the reading position.
         if (!this.task || !this.chatBodyHeight || body.clientHeight !== this.chatBodyHeight || this.pendingPosition) return;
+        if (this.restoredPosition?.top === body.scrollTop) return;
+        this.restoredPosition = undefined;
         this.lastPosition = this.position(true);
-        if (!this.anchored) this.jump.hidden = this.atBottom();
+        this.jump.hidden = this.atBottom();
       };
-      const form = make('form','session-composer'), field = make('div','session-composer-field');
+      const form = this.composer = make('form','session-composer'), field = make('div','session-composer-field');
       this.composerMirror = window.CSS?.supports('field-sizing','content') ? undefined : field;
-      this.input = make('textarea'); this.input.rows = 1; this.input.maxLength = 24_000; this.input.setAttribute('aria-label','发送给 Agent 的消息');
+      this.input = make('textarea'); this.input.rows = 2; this.input.maxLength = 24_000; this.input.setAttribute('aria-label','发送给 Agent 的消息');
       field.append(this.input);
-      this.input.oninput = () => { if (this.task) this.setDraft(this.task.id,this.input.value); this.updateComposer(); };
-      this.input.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing && !this.composing && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void this.submit('send'); } };
+      let beforeEdit;
+      this.input.onbeforeinput = () => { beforeEdit = this.position(true); };
+      this.input.oninput = () => {
+        const position = beforeEdit; beforeEdit = undefined;
+        if (this.newDraft) { this.newDraft.text = this.input.value; this.saveNewTaskDraft(); }
+        else if (this.task) this.setDraft(this.task.id,this.input.value);
+        this.updateComposer();
+        this.keepComposerPosition(position);
+      };
+      this.input.onkeydown = event => {
+        if (event.key !== 'Enter' || event.isComposing || this.composing || event.keyCode === 229) return;
+        event.preventDefault();
+        if (event.altKey) {
+          const {value,selectionStart,selectionEnd,maxLength} = this.input;
+          if (value.length - (selectionEnd-selectionStart) < maxLength) {
+            this.input.setRangeText('\n',selectionStart,selectionEnd,'end');
+            this.input.dispatchEvent(new Event('input',{bubbles:true}));
+          }
+        } else this.submit(event.shiftKey || event.ctrlKey || event.metaKey ? 'queue' : 'send');
+      };
+      this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter Control+Enter Meta+Enter Alt+Enter');
       this.input.oncompositionstart = () => { this.composing = true; }; this.input.oncompositionend = () => { this.composing = false; };
       this.opNote = make('div','session-operation'); this.opNote.setAttribute('role','status'); this.opNote.hidden = true;
       const actions = make('div','session-composer-actions');
-      this.queue = iconButton('排队','M12 7v5l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z','session-queue',() => this.submit('queue'));
+      const picker = make('input'); picker.type = 'file'; picker.multiple = true; picker.hidden = true;
+      picker.onchange = () => { this.addAttachments(picker.files); picker.value = ''; };
+      this.attach = iconButton('添加附件','M12 5v14M5 12h14','session-attach',() => picker.click());
+      form.append(picker);
+      form.addEventListener('paste',event => {
+        if (event.defaultPrevented || this.input.disabled) return;
+        const files = clipboardFiles(event.clipboardData);
+        if (!files.length) return;
+        event.preventDefault();
+        this.addAttachments(files);
+      });
+      this.chat.ondragover = event => {
+        if (!event.dataTransfer?.types.includes('Files')) return;
+        event.preventDefault(); event.dataTransfer.dropEffect = this.input.disabled ? 'none' : 'copy';
+        form.toggleAttribute('data-drop',!this.input.disabled);
+      };
+      this.chat.ondragleave = event => { if (!this.chat.contains(event.relatedTarget)) form.removeAttribute('data-drop'); };
+      this.chat.ondragend = () => form.removeAttribute('data-drop');
+      this.chat.ondrop = event => {
+        if (!event.dataTransfer?.files.length) return;
+        event.preventDefault(); form.removeAttribute('data-drop'); this.addAttachments(event.dataTransfer.files);
+      };
+      this.schedule = iconButton('定时任务','M12 7v5l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z','session-schedule',() => this.openSchedule());
+      this.schedule.setAttribute('aria-haspopup','dialog');
       this.stop = iconButton('停止','M6 6h12v12H6Z','session-stop',() => this.submit('stop')); this.stop.hidden = true;
       this.send = iconButton('发送','M12 20V4m-6 6 6-6 6 6','session-primary'); this.send.type = 'submit';
-      this.queueCount = make('small','session-queued'); this.queueCount.setAttribute('aria-hidden','true'); this.queue.append(this.queueCount);
-      actions.append(this.stop,this.queue,this.send); form.append(field,actions);
+      this.send.setAttribute('aria-keyshortcuts','Enter');
+      for (const control of [this.attach,this.stop,this.schedule,this.send]) control.dataset.tooltip = '';
       form.onsubmit = event => { event.preventDefault(); void this.submit('send'); };
-      const footer = make('div','session-chat-footer'); footer.append(this.jump,this.opNote,form);
-      this.chat.replaceChildren(this.chatHeader,this.chatError,this.body,footer);
+      this.attachments = make('div','session-draft-images'); this.attachments.setAttribute('role','group'); this.attachments.setAttribute('aria-label','待发送附件');
+      this.imageNotice = make('div','session-image-notice session-error'); this.imageNotice.setAttribute('role','status'); this.imageNotice.hidden = true;
+      this.draftStorageNote = make('div','session-image-notice session-error','草稿附件暂未保存，刷新可能会丢失。');
+      this.draftStorageNote.setAttribute('role','status'); this.draftStorageNote.hidden = true;
+      const dialog = this.imageDialog = make('dialog','session-image-dialog'); dialog.setAttribute('aria-label','图片预览');
+      const dismiss = iconButton('关闭图片预览','M6 6l12 12M18 6 6 18','session-image-dismiss',() => dialog.close());
+      dismiss.autofocus = true; dismiss.setAttribute('aria-keyshortcuts','Escape');
+      this.imagePreview = make('img'); this.imagePreview.alt = '';
+      dialog.append(this.imagePreview,dismiss);
+      dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
+      const preview = this.imagePreview;
+      dialog.onclose = () => { if (!dialog.open) preview.removeAttribute('src'); };
+      const settings = make('div','session-compose-settings');
+      this.modelButton = button('',() => this.openTaskSettings('model'),'session-compose-model');
+      this.thinkingButton = button('',() => this.openTaskSettings('thinking'),'session-compose-thinking');
+      this.modelButton.setAttribute('aria-label','切换模型'); this.thinkingButton.setAttribute('aria-label','切换思考强度');
+      const menu = this.settingsMenu = make('div','session-settings-picker'); menu.hidden = true;
+      menu.id = 'session-settings-'+this.page; menu.tabIndex = -1; menu.setAttribute('role','dialog');
+      for (const control of [this.modelButton,this.thinkingButton]) {
+        control.append(make('span')); control.setAttribute('aria-haspopup','dialog');
+        control.setAttribute('aria-controls',menu.id); control.setAttribute('aria-expanded','false');
+      }
+      settings.append(this.modelButton,this.thinkingButton);
+      const trailing = make('div','session-composer-trailing'), controls = make('div','session-composer-controls');
+      controls.append(this.stop,this.schedule,this.send); trailing.append(settings,controls); actions.append(this.attach,trailing);
+      form.append(this.attachments,field,actions,menu);
+      this.draftTools = make('div','session-new-draft-tools'); this.draftTools.hidden = true;
+      this.executionBar = make('div','session-run-status'); this.executionBar.hidden = true;
+      this.executionBar.setAttribute('role','group'); this.executionBar.setAttribute('aria-label','本轮执行信息');
+      const duration = make('span','session-run-duration','耗时 ');
+      this.elapsedTime = make('time'); duration.append(this.elapsedTime);
+      this.executionModel = make('span','session-run-model'); this.executionThinking = make('span','session-run-thinking');
+      this.executionBar.append(duration,this.executionModel,this.executionThinking);
+      this.queueList = make('ol','session-prompt-queue'); this.queueList.setAttribute('aria-label','已排队的消息');
+      this.queueRows = new Map(); this.queueEdit = undefined;
+      const footer = make('div','session-chat-footer'); footer.append(this.jump,this.planButton,this.opNote,this.imageNotice,this.draftStorageNote,this.draftTools,this.executionBar,this.queueList,form);
+      this.chat.replaceChildren(this.chatHeader,this.chatError,reading,footer,dialog);
       this.updateComposer();
+    }
+    setPlanOpen(open) {
+      this.chat.toggleAttribute('data-plan-open',open);
+      this.planButton.setAttribute('aria-expanded',String(open));
+    }
+    updatePlan(plan = []) {
+      this.headPlan = plan;
+      if (!this.planPanel) return;
+      const hidden = !this.task || !plan.length || Boolean(this.newDraft);
+      this.planPanel.hidden = this.planButton.hidden = hidden;
+      this.body.parentElement?.toggleAttribute('hidden',Boolean(this.newDraft));
+      if (hidden) this.setPlanOpen(false);
+      const signature = JSON.stringify(plan);
+      if (this.planSignature === signature) return;
+      this.planSignature = signature;
+      const progress = plan.filter(step => step.status === 'completed').length+'/'+plan.length;
+      this.planButton.textContent = this.planProgress.textContent = progress;
+      labelButton(this.planButton,'执行计划 '+progress);
+      const names = {pending:'待执行',in_progress:'执行中',completed:'已完成'};
+      this.planSteps.replaceChildren(...plan.map(step => {
+        const item = make('li'); item.dataset.status = step.status;
+        const mark = make('span','session-plan-mark'); mark.setAttribute('aria-hidden','true');
+        item.append(mark,make('span',null,step.text));
+        item.setAttribute('aria-label',(names[step.status] || names.pending)+' · '+step.text);
+        return item;
+      }));
+    }
+    openTaskSettings(preferred) {
+      if (this.newDraft) { this.openDraftSettings(this.newDraft,preferred); return; }
+      const task = this.task?.id, grant = this.csrf;
+      if (!task || !grant || this.selecting || this.task.status === 'closed' || this.pendingSettings.has(task)) return;
+      const anchor = preferred === 'thinking' ? this.thinkingButton : this.modelButton;
+      if (this.settingsMenuState?.anchor === anchor) { this.closeSettingsMenu(true); return; }
+      this.closeSettingsMenu();
+      const menu = this.settingsMenu, choices = make('div','session-settings-options');
+      const note = make('div','session-dialog-status','正在读取…'); note.setAttribute('role','status');
+      const view = this.settingsMenuState = {task,anchor,events:new AbortController()};
+      const current = () => this.settingsMenuState === view && menu.isConnected && this.task?.id === task && this.csrf === grant;
+      menu.replaceChildren(choices,note); menu.setAttribute('aria-label',preferred === 'thinking' ? '选择思考强度' : '选择模型');
+      menu.hidden = false; anchor.setAttribute('aria-expanded','true'); menu.focus({preventScroll:true});
+      const outside = event => {
+        if (!menu.contains(event.target) && !this.modelButton.contains(event.target) && !this.thinkingButton.contains(event.target)) this.closeSettingsMenu();
+      };
+      const {signal} = view.events;
+      document.addEventListener('pointerdown',outside,{signal}); document.addEventListener('focusin',outside,{signal});
+      document.addEventListener('keydown',event => {
+        if (event.key === 'Escape') { event.preventDefault(); this.closeSettingsMenu(true); return; }
+        if (!menu.contains(event.target)) return;
+        const option = event.target.closest('.session-settings-option');
+        if (event.key === 'Enter' && option) { event.preventDefault(); option.click(); return; }
+        if (!['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return;
+        const options = [...choices.querySelectorAll('button:not(:disabled)')]; if (!options.length) return;
+        event.preventDefault();
+        const index = options.indexOf(document.activeElement), last = options.length-1;
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? last : event.key === 'ArrowDown'
+          ? (index+1)%options.length : index <= 0 ? last : index-1;
+        options[next].focus();
+      },{signal});
+      const showNote = (text,error = false) => {
+        note.textContent = text; note.hidden = !text; note.classList.toggle('session-error',error);
+      };
+      let state;
+      const render = (data,error) => {
+        state = data;
+        const models = preferred === 'model', selected = models ? data.model : data.thinking;
+        const items = models ? data.models.map(item=>[item.id,item.displayName || item.id]) : data.reasoningOptions.map(item=>[item.value,effortLabel(item.value)]);
+        choices.replaceChildren(...items.map(([value,label]) => {
+          const option = button('',() => saveSetting(value),'session-settings-option');
+          option.setAttribute('aria-pressed',String(value === selected));
+          option.append(make('span',null,label));
+          if (value === selected) { const mark = make('span','session-settings-check','✓'); mark.setAttribute('aria-hidden','true'); option.append(mark); }
+          return option;
+        }));
+        showNote(error || (data.pending ? '当前轮次完成后生效。' : items.length ? '' : models ? '没有可选模型。' : '当前模型不支持切换思考强度。'),Boolean(error));
+        const selectedOption = choices.querySelector('[aria-pressed=true]') || choices.firstElementChild;
+        (selectedOption || menu).focus({preventScroll:true});
+        selectedOption?.scrollIntoView({block:'nearest'});
+      };
+      const saveSetting = async value => {
+        if (!current() || !value || this.pendingSettings.has(task)) return;
+        if (value === state[preferred]) { this.closeSettingsMenu(true); return; }
+        this.pendingSettings.add(task); this.updateComposer();
+        menu.focus({preventScroll:true});
+        for (const choice of choices.children) choice.disabled = true;
+        showNote('正在保存…');
+        let saved = false;
+        try {
+          const data = await this.fetch('/task-settings',{body:{task,setting:preferred,value},timeout:60_000});
+          if (!data.pending && this.task?.id === task && this.csrf === grant) {
+            Object.assign(this.task,{model:data.model,provider:data.provider,thinking:data.thinking}); this.renderChatHeader();
+          }
+          if (current() && data.pending) render(data);
+          saved = !data.pending;
+        } catch (error) { if (current()) render(state,error.message); }
+        finally {
+          this.pendingSettings.delete(task); if (this.task?.id === task) this.updateComposer();
+          if (saved && current()) this.closeSettingsMenu(true);
+        }
+      };
+      void this.fetch('/task-settings',{params:{task},timeout:60_000}).then(data => {
+        if (current()) render(data);
+      }).catch(error => { if (current()) showNote(error.message,true); });
+    }
+    closeSettingsMenu(focus = false) {
+      const view = this.settingsMenuState; if (!view) return;
+      this.settingsMenuState = undefined; view.events.abort();
+      this.settingsMenu.hidden = true; view.anchor.setAttribute('aria-expanded','false');
+      if (focus && !view.anchor.disabled) view.anchor.focus({preventScroll:true});
+    }
+    openDraftSettings(draft,preferred) {
+      if (!draft.agents?.length || draft.sending || this.settingsDialog?.open) return;
+      const dialog = this.settingsDialog = this.createDialog('运行设置',this.chat);
+      const anchor = preferred === 'thinking' ? this.thinkingButton : this.modelButton;
+      dialog.id = this.settingsMenu.id+'-draft';
+      anchor.setAttribute('aria-controls',dialog.id); anchor.setAttribute('aria-expanded','true');
+      const form = make('form'), agent = make('select'), model = make('select'), thinking = make('select');
+      const note = make('div','session-dialog-status'); note.setAttribute('role','status');
+      const options = (node,items,value,fallback) => {
+        node.replaceChildren();
+        for (const [key,label] of [[null,fallback],...items]) {
+          const option = make('option',null,label); option.value = key || ''; option.selected = (key || undefined) === value; node.append(option);
+        }
+        node.disabled = !items.length;
+      };
+      options(agent,draft.agents.map(item=>[item.name,item.title]),draft.agent,'选择 Agent');
+      this.dialogField(form,'Agent',agent); this.dialogField(form,'模型',model); this.dialogField(form,'思考强度',thinking);
+      form.append(note); dialog.append(form); form.onsubmit = event => event.preventDefault();
+      dialog.addEventListener('close',() => {
+        anchor.setAttribute('aria-controls',this.settingsMenu.id); anchor.setAttribute('aria-expanded','false'); dialog.remove();
+      },{once:true});
+      dialog.showModal();
+      let details, sequence = 0;
+      const renderThinking = () => {
+        const selected = details.models.find(item=>item.id === (draft.model || details.model)) ?? details.models.find(item=>item.isDefault);
+        const levels = selected?.supportedReasoningEfforts || [];
+        if (draft.thinking && !levels.some(item=>item.value === draft.thinking)) draft.thinking = undefined;
+        options(thinking,levels.map(item=>[item.value,effortLabel(item.value)]),draft.thinking,'使用模型默认值');
+      };
+      const load = async () => {
+        const version = ++sequence, current = () => dialog.open && this.newDraft === draft && sequence === version;
+        model.disabled = thinking.disabled = true; note.textContent = '正在读取…';
+        if (!draft.agent) return;
+        try {
+          const data = await this.fetch('/draft-settings',{params:{agent:draft.agent},timeout:60_000});
+          if (!current()) return;
+          details = data; options(model,data.models.map(item=>[item.id,item.displayName || item.id]),draft.model,'使用 Agent 默认模型');
+          renderThinking(); note.textContent = '发送第一条消息时应用。';
+          (preferred === 'thinking' && !thinking.disabled ? thinking : model).focus();
+        } catch (error) { if (current()) note.textContent = error.message; }
+      };
+      agent.onchange = () => {
+        if (!agent.value) return;
+        Object.assign(draft,{agent:agent.value,model:undefined,thinking:undefined,request:uuid()});
+        this.updateComposer(); void load();
+      };
+      model.onchange = () => { draft.model = model.value || undefined; draft.request = uuid(); renderThinking(); this.saveNewTaskDraft(); this.updateComposer(); };
+      thinking.onchange = () => { draft.thinking = thinking.value || undefined; draft.request = uuid(); this.saveNewTaskDraft(); this.updateComposer(); };
+      void load();
     }
     setChatError(message, retry = false, action) {
       if (!this.chatError?.isConnected) return;
@@ -431,36 +1283,71 @@
       if (retry || action) this.chatError.append(button('重试',action || (() => this.refreshConversation(true)),'session-quiet'));
     }
     renderChatHeader() {
-      const task = this.task;
-      this.chatTitle.textContent = task?.title || '聊天'; this.chatTitle.title = this.chatTitle.textContent;
-      this.chatMeta.replaceChildren();
+      const task = this.task, draft = Boolean(this.newDraft);
+      setText(this.chatTitle,draft ? '新建任务' : task ? task.title || '未命名任务' : '聊天');
+      this.chatMeta.hidden = draft || !task;
+      if (draft) return;
+      this.app.updateTaskTitle(task);
       if (!task) return;
-      const badge = make('span','session-state',status(task.status)); badge.dataset.status = task.status;
-      const info = make('span','session-model',[task.agent,task.provider,task.model].filter(Boolean).join(' · ')); info.title = info.textContent;
-      this.chatMeta.append(badge,info);
+      const {turnCount,totalTokens,storageSize} = task.metrics ?? {};
+      const items = [
+        [this.chatState,status(task.status)],
+        [this.chatAgent,task.agent],
+        [this.chatTurns,Number.isSafeInteger(turnCount) ? headerNumbers.format(turnCount)+' 轮' : ''],
+        [this.chatTokens,Number.isSafeInteger(totalTokens) ? headerTokens.format(totalTokens)+' tokens' : ''],
+        [this.chatStorage,storageSize ? '磁盘 '+storageSize : ''],
+        [this.chatModel,[task.provider,task.model].filter(Boolean).join(' · ')],
+      ];
+      for (const [node,text] of items) {
+        setText(node,text || ''); node.hidden = !text;
+      }
+      this.chatState.dataset.status = task.status;
     }
     renderConversation() {
       this.renderChatHeader(); this.redraw(); this.updateComposer();
       this.older.hidden = !this.more;
-      if (this.anchored) this.jump.hidden = false;
+      this.jump.hidden = this.atBottom();
     }
     redraw() {
-      const position = this.pendingPosition || this.position();
-      if (!this.turns.length) this.timeline.replaceChildren(make('div','session-empty','还没有对话。发送一条消息，开始新的轮次。'));
+      let position = this.pendingPosition || this.position();
+      const messages = this.messages(this.task.id), matched = new Set();
+      if (messages.size) for (const turn of this.turns) {
+        if (turn.promptRequestId && messages.has(turn.promptRequestId)) {
+          if (turn.id.startsWith('pending_')) matched.add(turn.promptRequestId);
+          else this.removeMessage(this.task.id,turn.promptRequestId);
+        }
+        for (const item of turn.timeline) if (item.kind === 'user' && item.requestId) this.removeMessage(this.task.id,item.requestId);
+      }
+      if (!this.turns.length) {
+        this.timeline.replaceChildren(...(messages.size ? [] : [make('div','session-empty','还没有对话。发送一条消息，开始新的轮次。')]));
+        this.turnNodes.clear();
+      }
       else {
         this.timeline.querySelector('.session-empty')?.remove();
+        const pending = new Map([...this.turnNodes].flatMap(([id,entry]) => id.startsWith('pending_') && entry.turn?.promptRequestId
+          ? [[entry.turn.promptRequestId,entry]] : []));
+        for (const turn of this.turns) {
+          const entry = pending.get(turn.promptRequestId);
+          if (!entry || turn.id.startsWith('pending_') || this.turnNodes.has(turn.id)) continue;
+          const temporary = entry.node.dataset.turn;
+          this.turnNodes.delete(temporary);
+          entry.node.dataset.turn = turn.id;
+          this.turnNodes.set(turn.id,entry);
+          if (position?.turn === temporary) position = {...position,turn:turn.id};
+        }
         const keep = new Set(this.turns.map(turn => turn.id));
         for (const [id,state] of this.turnNodes) if (!keep.has(id)) { state.node.remove(); this.turnNodes.delete(id); }
         let previous = null;
         for (const turn of this.turns) {
-          const node = this.renderTurn(turn), next = previous ? previous.nextSibling : this.timeline.firstChild;
+          const node = this.renderTurn(turn,messages.get(turn.promptRequestId)), next = previous ? previous.nextSibling : this.timeline.firstChild;
           if (node !== next) this.timeline.insertBefore(node,next);
           previous = node;
         }
       }
+      this.renderOutbox(messages,matched);
       this.pendingPosition = position; this.restorePosition();
     }
-    renderTurn(turn) {
+    renderTurn(turn,op) {
       let entry = this.turnNodes.get(turn.id);
       if (!entry) {
         const node = make('article','session-turn'); node.dataset.turn = turn.id;
@@ -468,104 +1355,286 @@
         node.append(header,content);
         entry = {node,header,content,rows:new Map()}; this.turnNodes.set(turn.id,entry);
       }
-      const signature = JSON.stringify(turn);
+      const error = op?.error, closed = this.task.status === 'closed';
+      if (entry.turn === turn && entry.error === error && entry.closed === closed) return entry.node;
+      const signature = JSON.stringify([turn,error,closed]);
+      Object.assign(entry,{turn,error,closed});
       if (entry.signature === signature) return entry.node;
       entry.signature = signature;
       const time = Number.isFinite(turn.startedAt) && turn.startedAt > 0 ? new Date(turn.startedAt).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
-      entry.header.textContent = [time,turn.status === 'completed' ? null : status(turn.status),turn.summary?'仅有摘要':null,turn.delivered === false?'飞书待投递':null].filter(Boolean).join(' · ');
+      setText(entry.header,[time,turn.status === 'completed' ? null : status(turn.status),turn.summary?'仅有摘要':null,turn.delivered === false?'飞书待投递':null].filter(Boolean).join(' · '));
       entry.header.hidden = !entry.header.textContent;
-      const rows = new Map();
+      const rows = new Map(), usedGroups = new Set();
+      const visibleTools = turn.compact ? new Set(turn.timeline.flatMap(item => item.kind === 'execution' ? item.tools.map(tool => tool.id) : [])) : undefined;
+      const groupsByTool = new Map();
+      for (const existing of entry.rows.values()) {
+        for (const toolId of existing.rows?.keys() || []) groupsByTool.set(toolId,existing);
+      }
       const place = (key, value, build) => {
         const old = entry.rows.get(key), signature = JSON.stringify(value);
         rows.set(key,old?.signature === signature ? old : {signature,node:build()});
       };
-      const message = (key, role, text, images, answer, note) => place(key,[role,text,images,answer,note],() => {
-        const node = make('section','session-message '+role+(note?' '+note:''));
-        node.setAttribute('aria-label',role === 'user' ? '你的消息' : note === 'session-commentary' ? '进展说明' : note ? '运行提示' : 'Agent 回答');
-        if (text) node.append(make('div','session-message-text',text));
-        if (images?.length) {
-          const attachments = make('div','session-message-images');
-          for (const [index,src] of images.entries()) {
-            if (!src) { attachments.append(make('span','session-image-unavailable','图片不可用')); continue; }
-            const image = make('img'); image.alt = `附件 ${index+1}`; image.loading = 'lazy'; image.decoding = 'async'; image.src = src;
-            attachments.append(image);
-          }
-          node.append(attachments);
-        }
-        if (answer) {
-          node.append(this.markdown(answer));
-          if (answer.truncated) node.append(make('small','session-muted','内容较长，此处只显示前一部分。'));
-        }
-        return node;
-      });
-      if (turn.prompt || turn.promptImages?.length) message('prompt','user',turn.prompt,turn.promptImages);
+      const message = (key, role, text, images, answer, note, outgoing, files, request) => {
+        const previous = entry.rows.get(key) ?? this.outboxRows.get(request);
+        const signature = JSON.stringify([role,text,images,answer,note,outgoing?.error,outgoing?.error && this.task.status,files]);
+        if (previous?.signature === signature) { rows.set(key,previous); return; }
+        const node = this.messageNode(role,text,images,answer,note,outgoing,files);
+        if (previous?.node.matches('.session-message') && node.matches('.session-message')) {
+          window.agentBotLiveMarkup.patchNode(previous.node,node);
+          previous.signature = signature; rows.set(key,previous);
+        } else rows.set(key,{signature,node});
+      };
+      if (turn.prompt || turn.promptImages?.length || turn.promptFiles?.length)
+        message('prompt','user',turn.prompt,turn.promptImages,undefined,undefined,op,turn.promptFiles,turn.promptRequestId);
       for (const item of turn.timeline) {
         const key = 'activity:'+item.id;
-        if (item.kind === 'execution') rows.set(key,this.executionGroup(turn,item,entry.rows.get(key)));
-        else if (item.kind === 'user') message(key,'user',item.text,item.images);
-        else message(key,'assistant',item.text,undefined,item.rich,item.kind === 'system'?'session-system':'session-commentary');
+        if (item.kind === 'execution') {
+          const exact = entry.rows.get(key);
+          const old = exact && !usedGroups.has(exact) ? exact
+            : item.tools.map(tool => groupsByTool.get(tool.id)).find(group => group && !usedGroups.has(group));
+          const group = this.executionGroup(turn,item,old,visibleTools);
+          usedGroups.add(group); rows.set(key,group);
+        }
+        else if (item.kind === 'user') message(key,'user',item.text,item.images,undefined,undefined,undefined,item.files,item.requestId);
+        else message(key,'assistant',item.text,undefined,item.rich,item.kind === 'system' ? 'session-system'
+          : item.kind === 'reasoning' ? 'session-thinking' : 'session-commentary');
       }
       if (turn.hasDetails) rows.set('overview',this.executionOverview(turn,entry.rows.get('overview')));
       if (turn.compact) place('compact',true,() => make('p','session-muted session-compact','仅显示已保存的部分活动，完整记录请查看 Turn Preview。'));
       if (turn.answer) message('answer','assistant',undefined,undefined,turn.answer);
+      if (turn.final && turn.answerExport) place('answer-actions',[turn.status,turn.previewUrl,closed],() => this.answerActions(turn,closed));
       if (turn.error) place('error',turn.error,() => make('p','session-error session-turn-error',turn.error));
       if (turn.status === 'waiting_for_approval') place('approval',true,() => make('p','session-waiting','请到任务原来的飞书会话确认。'));
       if (!rows.size) place('waiting',true,() => make('div','session-muted','正在等待 Agent 的输出…'));
-      syncRows(entry.content,entry.rows,rows);
-      entry.rows = rows;
+      const displayed = keepOpenGroups(entry.rows,rows,visibleTools);
+      syncRows(entry.content,entry.rows,displayed);
+      entry.rows = displayed;
       return entry.node;
+    }
+    answerActions(turn,closed) {
+      const row = make('div','session-answer-actions'), feedback = make('span','session-muted');
+      row.setAttribute('role','group'); row.setAttribute('aria-label','最终回答操作');
+      feedback.setAttribute('role','status');
+      const actions = [
+        ['copy','复制 Markdown','M9 9h11v12H9zM15 9V4H4v12h5'],
+        ['download','下载 Markdown','M12 3v12m-5-5 5 5 5-5M5 16v5h14v-5'],
+        ['reset','重置当前聊天到这一轮','M4 10a8 8 0 1 1 2 8m-2-8V4m0 6h6'],
+        ['fork','从这一轮创建分支','M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 0V7m0 7h4a7 7 0 0 0 7-7m0-4a2 2 0 1 0 0 4 2 2 0 0 0 0-4z'],
+        ['share','复制 Turn Preview 链接','M10 13a4 4 0 0 0 6 0l4-4a4 4 0 1 0-6-6l-2 2m2 6a4 4 0 0 0-6 0l-4 4a4 4 0 1 0 6 6l2-2'],
+      ];
+      const task = this.task.id;
+      for (const [action,label,path] of actions) {
+        const control = iconButton(label,path,'session-answer-action',() => void this.runAnswerAction(task,turn,action,control,feedback));
+        control.dataset.answerAction = action;
+        control.disabled = action === 'share' ? !turn.previewUrl : action === 'reset' ? closed || turn.status !== 'completed'
+          : action === 'fork' && turn.status !== 'completed';
+        row.append(control);
+      }
+      row.append(feedback);
+      return row;
+    }
+    async runAnswerAction(task, turn, action, control, feedback) {
+      const generation = this.generation, mutates = action === 'reset' || action === 'fork';
+      if (control.disabled || task !== this.task?.id || mutates && (this.selecting || this.pendingTurnActions.has(task))) return;
+      if (mutates) this.pendingTurnActions.add(task);
+      control.disabled = true; feedback.textContent = '';
+      try {
+        if (action === 'share') {
+          await window.agentBotMarkdown.copy(turn.previewUrl);
+          feedback.textContent = '已复制分享链接';
+        } else if (action === 'copy' || action === 'download') {
+          const answer = this.fetch('/answer',{params:{task,turn:turn.id}});
+          if (action === 'copy') await window.agentBotMarkdown.copy(answer.then(data => data.markdown));
+          else {
+            const {markdown,filename} = await answer;
+            window.agentBotMarkdown.download(markdown,filename);
+          }
+          feedback.textContent = action === 'copy' ? '已复制 Markdown' : '已开始下载';
+        } else {
+          feedback.textContent = action === 'reset' ? '正在重置…' : '正在创建分支…';
+          const data = await this.fetch('/turn-action',{body:{task,turn:turn.id,action},timeout:300_000});
+          if (this.generation !== generation || this.task?.id !== task) return;
+          if (action === 'reset') {
+            await this.refreshConversation(true,{anchor:turn.id,position:{bottom:true}});
+            feedback.textContent = '已重置到这一轮';
+          } else {
+            feedback.textContent = '已创建分支';
+            await this.choose(data.id);
+            void this.loadGroups(true);
+          }
+        }
+      } catch (error) {
+        feedback.textContent = error.status ? error.message : action === 'copy' || action === 'share'
+          ? '复制失败，请检查剪贴板权限或网络连接。' : action === 'download' ? '下载失败，请重试。' : '无法确认操作结果，请刷新任务列表。';
+      } finally {
+        if (mutates) this.pendingTurnActions.delete(task);
+        control.disabled = false;
+      }
+    }
+    messageNode(role,text,images,answer,note,outgoing,files) {
+      const node = make('section','session-message '+role+(note?' '+note:''));
+      node.setAttribute('aria-label',role === 'user' ? '你的消息' : note === 'session-commentary' ? '进展说明'
+        : note === 'session-thinking' ? '思考摘要' : note ? '运行提示' : 'Agent 回答');
+      if (text) node.append(make('div','session-message-text',text));
+      if (images?.length) {
+        const attachments = make('div','session-message-images');
+        for (const [index,src] of images.entries()) {
+          if (!src) { attachments.append(make('span','session-image-unavailable','图片不可用')); continue; }
+          const image = make('img'); image.alt = `附件 ${index+1}`; image.loading = 'lazy'; image.decoding = 'async'; image.src = src;
+          this.prepareChatImage(image); attachments.append(image);
+        }
+        node.append(attachments);
+      }
+      if (files?.length) {
+        const list = make('ul','session-message-files');
+        for (const file of files) {
+          const item = make('li'), label = make(file.url?'a':'span',null,file.name);
+          if (file.url) label.href = file.url;
+          item.append(label); list.append(item);
+        }
+        node.append(list);
+      }
+      if (answer) {
+        node.append(this.markdown(answer));
+        if (answer.truncated) node.append(make('small','session-muted','内容较长，此处只显示前一部分。'));
+      }
+      if (!outgoing?.error) return node;
+      const row = make('div','session-user-row'), retry = iconButton(outgoing.stale?'恢复到输入框':'重试发送',
+        'M20 5v5h-5m-11 4v5h5m10.4-9A8 8 0 0 0 5.5 7m-.9 7a8 8 0 0 0 13.9 3','session-send-retry',
+        () => outgoing.stale ? this.restoreUnsentMessage(outgoing) : this.sendMessage(outgoing,true));
+      retry.dataset.tooltip = ''; retry.tooltipDetail = () => outgoing.error;
+      retry.disabled = this.task.status === 'closed';
+      row.append(retry,node);
+      return row;
+    }
+    renderOutbox(messages,matched) {
+      const rows = new Map();
+      for (const [id,message] of messages) {
+        if (matched.has(id)) continue;
+        const signature = JSON.stringify([message.error,message.stale,this.task.status === 'closed']);
+        const previous = this.outboxRows.get(id);
+        if (previous?.signature === signature) rows.set(id,previous);
+        else rows.set(id,{signature,node:this.messageNode('user',message.payload.text,message.images.flatMap(image=>image.src?[image.src]:[]),
+          undefined,undefined,message,message.images.filter(image=>!image.src).map(image=>({name:image.file.name})))});
+      }
+      syncRows(this.outbox,this.outboxRows,rows); this.outboxRows = rows;
     }
     markdown(data) {
       const rich = make('div','markdown-body'); rich.innerHTML = data.html;
-      rich.onclick = event => {
-        const a = event.target.closest('[data-chat-file]'); if (!a || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-        event.preventDefault(); this.app.openChatFile(a.dataset.chatFile,'file',a.hash || undefined);
-      };
+      for (const image of rich.querySelectorAll('img[src]')) this.prepareChatImage(image);
       return rich;
     }
-    executionGroup(turn,item,existing) {
+    prepareChatImage(image) {
+      image.dataset.chatImage = ''; image.tabIndex = 0;
+      image.setAttribute('role','button'); image.setAttribute('aria-label',image.alt ? '查看大图 · '+image.alt : '查看大图');
+      this.applyChatImageSize(image,this.chatImageSizes.get(this.chatImageKey(image)));
+    }
+    chatImageKey(image) {
+      try {
+        const url = new URL(image.getAttribute('src'),window.location.href);
+        if (!['http:','https:'].includes(url.protocol) || url.origin !== window.location.origin) return;
+        if (url.pathname === this.base+'/image') url.searchParams.delete('proof');
+        return url.pathname+url.search;
+      } catch { /* An image with no usable URL cannot have a cached size. */ }
+    }
+    applyChatImageSize(image,size) {
+      if (!Array.isArray(size) || size.length !== 2 || !size.every(value => Number.isInteger(value) && value > 0 && value <= 1_000_000)) return;
+      const [width,height] = size;
+      image.setAttribute('width',String(width)); image.setAttribute('height',String(height));
+      image.style.setProperty('--chat-image-width',width+'px');
+      image.style.setProperty('--chat-image-ratio',String(width/height));
+      image.dataset.chatImageSized = '';
+    }
+    rememberChatImageSize(image) {
+      const key = this.chatImageKey(image), size = [image.naturalWidth,image.naturalHeight], previous = this.chatImageSizes.get(key);
+      if (!key || !size.every(Boolean) || previous?.[0] === size[0] && previous[1] === size[1]) return;
+      this.applyChatImageSize(image,size);
+      this.chatImageSizes.delete(key); this.chatImageSizes.set(key,size);
+      if (this.chatImageSizes.size > chatImageSizeLimit) this.chatImageSizes.delete(this.chatImageSizes.keys().next().value);
+      save(this.chatImageSizeKey,[...this.chatImageSizes],'sessionStorage');
+    }
+    previewChatImage(event) {
+      const image = event.target.closest?.('[data-chat-image][src]');
+      if (!image || event.defaultPrevented) return false;
+      event.preventDefault();
+      this.openImage(image.currentSrc || image.src,image.alt);
+      return true;
+    }
+    openImage(src,label) {
+      if (this.imageDialog.open) return;
+      this.imagePreview.alt = label || ''; this.imagePreview.src = src;
+      this.imageDialog.showModal();
+    }
+    keepExecutionTitle(summary, change) {
+      const body = this.body, title = summary?.getBoundingClientRect();
+      const viewport = body?.getBoundingClientRect();
+      if (!this.task || !body?.clientHeight || !title || title.bottom <= viewport.top || title.top >= viewport.bottom) {
+        change(); return;
+      }
+      change();
+      const shift = summary.getBoundingClientRect().top-title.top;
+      if (shift) body.scrollTop += shift;
+      // The resize observer also uses this position when newly expanded content grows the timeline.
+      this.pendingPosition = this.restoredPosition = undefined;
+      this.lastPosition = this.position(true);
+      this.jump.hidden = this.atBottom();
+    }
+    bindExecutionSummary(details, summary) {
+      summary.onclick = event => {
+        if (event.defaultPrevented || details.open) return;
+        event.preventDefault();
+        this.keepExecutionTitle(summary,() => { details.open = true; });
+      };
+    }
+    disclosure(className,title) {
+      const node = make('details',className), summary = make('summary'), label = make('span','session-execution-title',title), body = make('div','session-execution-body');
+      const badge = make('span','session-execution-badge');
+      summary.append(label,badge); node.append(summary,body);
+      this.bindExecutionSummary(node,summary);
+      return {node,label,badge,body};
+    }
+    executionGroup(turn,item,existing,visibleTools) {
       let group = existing;
       if (!group) {
-        group = disclosure('session-execution',''); group.node.dataset.executionGroup = item.id;
-        group.badge = make('span','session-execution-badge'); group.summary.append(group.badge);
-        group.thought = make('div','session-thought'); group.tools = make('div','session-tools'); group.rows = new Map();
-        group.body.append(group.thought,group.tools);
+        group = this.disclosure('session-execution','');
+        group.tools = make('div','session-tools'); group.rows = new Map();
+        group.body.append(group.tools);
         group.node.ontoggle = () => this.refreshExecutionGroup(group);
       }
-      group.label.textContent = item.title; group.label.title = item.title;
-      const failed = item.tools.filter(tool => tool.status === 'failed').length;
-      const running = item.tools.filter(tool => tool.status === 'running').length;
-      group.badge.textContent = [item.tools.length ? `${item.tools.length} 项工具` : '', failed ? `${failed} 项失败` : running ? `${running} 项执行中` : ''].filter(Boolean).join(' · ');
-      group.badge.dataset.status = failed ? 'failed' : running ? 'running' : '';
-      group.thought.hidden = !item.reasoning;
-      group.reasoning = item.reasoning && { route:'/reasoning', params:{turn:turn.id,item:item.reasoning.id},
-        revision:JSON.stringify([item.title,item.reasoning.completed,turn.status]) };
-      const rows = new Map();
+      group.node.dataset.executionGroup = item.id;
+      setText(group.label,item.title);
+      const rows = new Map(visibleTools ? [...group.rows].filter(([id,row]) => row.node.open && !visibleTools.has(id)) : []);
       for (const tool of item.tools) rows.set(tool.id,this.executionTool(turn,tool,group));
+      setText(group.badge,rows.size ? `· ${rows.size} 项工具` : '');
       syncRows(group.tools,group.rows,rows); group.rows = rows;
       this.refreshExecutionGroup(group);
       return group;
     }
     refreshExecutionGroup(group) {
       if (!group.node.open) return;
-      if (group.reasoning) void this.loadExecution(group.thought,group.reasoning);
       for (const row of group.rows.values()) if (row.node.open) void this.loadExecution(row.body,row.request);
     }
     executionTool(turn,tool,group) {
       let row = group.rows.get(tool.id);
       if (!row) {
-        row = disclosure('session-tool',''); row.node.dataset.tool = tool.id;
-        row.badge = make('span','session-execution-badge'); row.summary.append(row.badge);
+        row = this.disclosure('session-tool',''); row.node.dataset.tool = tool.id;
         row.node.ontoggle = () => { if (group.node.open && row.node.open) void this.loadExecution(row.body,row.request); };
       }
-      row.label.textContent = tool.title || '工具'; row.label.title = row.label.textContent;
-      row.badge.textContent = status(tool.status); row.badge.dataset.status = tool.status;
-      row.request = {route:'/tool',params:{turn:turn.id,tool:tool.id},revision:`${tool.status}:${turn.status}`};
+      const kind = tool.kind || (tool.command ? 'command' : 'tool');
+      if (row.node.dataset.toolKind !== kind) {
+        row.node.dataset.toolKind = kind;
+        row.icon?.remove(); row.icon = this.app.toolIcon(kind); row.label.before(row.icon);
+      }
+      row.label.textContent = tool.title?.replace(/\s+/gu,' ').trim() || '工具';
+      row.label.classList.toggle('session-tool-command-title',tool.command === true);
+      row.badge.textContent = tool.status === 'completed' ? '' : status(tool.status); row.badge.dataset.status = tool.status;
+      row.request = {route:'/tool',params:{turn:turn.id,tool:tool.id},tool,revision:`${turn.id}:${tool.status}:${tool.completedAt}:${tool.status === 'running' ? turn.status : ''}`};
       return row;
     }
     executionOverview(turn,existing) {
-      const row = existing || disclosure('session-execution session-overview','计划与文件变更');
-      row.request = {route:'/detail',params:{turn:turn.id},revision:turn.status};
+      const row = existing || this.disclosure('session-execution','文件变更');
+      setText(row.badge,turn.fileChangeCount ? ` · ${turn.fileChangeCount}` : '');
+      row.request = {route:'/detail',params:{turn:turn.id},revision:turn.detailRevision || turn.status};
       row.node.ontoggle = () => { if (row.node.open) void this.loadExecution(row.body,row.request); };
       if (row.node.open) void this.loadExecution(row.body,row.request);
       return row;
@@ -574,102 +1643,551 @@
       if (!this.task || !request || body.loading === request.revision || body.loaded === request.revision) return;
       const generation = this.generation, task = this.task.id;
       body.loading = request.revision;
-      if (!body.firstChild) body.append(make('p','session-muted','正在读取…'));
+      const update = change => this.keepExecutionTitle(body.previousElementSibling,change);
+      if (!body.firstChild) update(() => body.append(make('p','session-muted','正在读取…')));
       const current = () => body.isConnected && generation === this.generation && body.loading === request.revision;
       try {
         const data = await this.fetch(request.route,{params:{task,...request.params}});
         if (!current()) return;
         const nodes = [];
-        if (request.route === '/reasoning') {
-          if (data.rich) nodes.push(this.markdown(data.rich));
-        } else if (request.route === '/tool') {
-          if (data.command) nodes.push(make('pre','session-tool-command',data.command));
-          const text = [...new Set([data.output,data.error].filter(Boolean))].join('\n\n');
-          if (text) nodes.push(make('pre',null,text));
-          if (!nodes.length) nodes.push(make('p','session-muted','该工具暂无输出。'));
-        } else {
-          if (data.plan.length) {
-            const list = make('ol','session-plan');
-            for (const step of data.plan) list.append(make('li',null,`${step.status === 'completed'?'✓ ':''}${step.text}`));
-            nodes.push(list);
-          }
-          for (const change of data.changes) {
-            nodes.push(change.entry ? button(change.name,() => this.app.openChatFile(change.entry,'diff'),'session-quiet') : make('div','session-muted',change.name));
-          }
+        if (request.route === '/tool') {
+          update(() => this.renderToolDetails(body,request,data,task,generation));
+          body.loaded = request.revision;
+          return;
         }
+        const changes = this.renderToolFiles(data.changes,data.changesTruncated);
+        if (changes) nodes.push(changes);
         if (data.truncated) nodes.push(make('p','session-muted','仅显示部分内容，完整记录请查看 Turn Preview。'));
-        body.replaceChildren(...nodes); body.loaded = request.revision;
+        update(() => body.replaceChildren(...nodes)); body.loaded = request.revision;
       } catch (error) {
-        if (current()) body.replaceChildren(make('span','session-error',error.message),button('重试',() => this.loadExecution(body,request),'session-quiet'));
+        if (current()) update(() => body.replaceChildren(make('span','session-error',error.message),button('重试',() => this.loadExecution(body,request),'session-quiet')));
       } finally {
         if (body.loading === request.revision) body.loading = undefined;
       }
     }
+    renderToolFiles(files, truncated) {
+      if (!files?.length) return;
+      const section = make('div','session-tool-files'), list = make('ul');
+      list.setAttribute('aria-label','此工具修改的文件'); section.append(list);
+      for (const file of files) {
+        const item = make('li'), header = make('div','session-tool-file');
+        const name = make(file.entry ? 'a' : 'span','session-tool-file-name',file.name);
+        if (file.entry) {
+          name.setAttribute('href',this.app.chatDiffUrl(file));
+          name.setAttribute('aria-label','查看 '+file.name+' 的 Diff');
+          name.onclick = event => {
+            if (!plainLinkClick(event)) return;
+            event.preventDefault();
+            this.app.openChatFile(file.entry,'diff',undefined,file.source,file.original);
+          };
+        }
+        header.append(name);
+        const counts = make('span','session-tool-file-counts');
+        if (Number.isSafeInteger(file.additions) && file.additions > 0) counts.append(make('span','session-tool-file-additions','+'+file.additions));
+        if (Number.isSafeInteger(file.deletions) && file.deletions > 0) counts.append(make('span','session-tool-file-deletions','−'+file.deletions));
+        if (file.additions === 0 && file.deletions === 0) counts.append(make('span',null,'0'));
+        if (counts.childElementCount) header.append(counts);
+        item.append(header);
+        if (file.patch) {
+          const details = make('details','session-tool-file-patch'), summary = make('summary');
+          summary.append(make('span',null,'本次补丁'));
+          this.bindExecutionSummary(details,summary);
+          const patch = make('pre'); patch.tabIndex = 0; patch.setAttribute('aria-label','本次修改的补丁');
+          const code = make('code');
+          if (file.patchHtml) code.innerHTML = file.patchHtml;
+          else code.textContent = file.patch;
+          patch.append(code);
+          details.append(summary,patch);
+          if (file.patchTruncated) details.append(make('small','session-muted','已保存补丁的开头。'));
+          item.append(details);
+        }
+        list.append(item);
+      }
+      if (truncated) section.append(make('small','session-muted','仅显示前 '+files.length+' 个文件。'));
+      return section;
+    }
+    renderToolDetails(body,request,first,task,generation) {
+      const texts = make('div','session-tool-texts'), previous = body.querySelector('.session-tool-texts');
+      texts.tabIndex = 0; texts.setAttribute('role','region'); texts.setAttribute('aria-label','工具命令与输出');
+      const fields = [['command','命令','$'],['output',first.outputIsError?'执行错误':'结果'],['error','错误']];
+      const blocks = new Map();
+      const more = button('加载更多输出',() => void loadMore(true),'session-more');
+      const issue = make('p','session-muted'); issue.setAttribute('role','status');
+      let offset, revision = first.revision, failure;
+      const current = () => generation === this.generation && more.isConnected && body.loaded === request.revision;
+      const loadMore = async explicit => {
+        if (!current() || offset === undefined || more.disabled || failure && !explicit) return;
+        if (failure === 409) { body.loaded = undefined; void this.loadExecution(body,request); return; }
+        more.disabled = true; more.textContent = '正在读取…';
+        try {
+          const data = await this.fetch('/tool',{params:{task,...request.params,offset,revision}});
+          if (current()) append(data);
+        } catch (error) {
+          if (current()) {
+            failure = error.status ?? true; more.textContent = failure === 409?'重新读取':'重试读取';
+            issue.textContent = error.message; issue.hidden = false;
+          }
+        } finally { more.disabled = false; }
+      };
+      const append = data => {
+        for (const [key,label,marker] of fields) {
+          const page = key === 'command' ? data.displayCommand ?? data.command : data[key];
+          if (!page) continue;
+          if (!blocks.has(key)) {
+            const section = make('div','session-tool-log session-tool-'+key+'-section'), pre = make('pre','session-tool-'+key);
+            pre.setAttribute('aria-label',label);
+            if (key === 'error' || key === 'output' && first.outputIsError) {
+              section.classList.add('session-tool-error-section');
+              section.append(make('span','session-tool-error-label',label));
+            }
+            if (marker) {
+              const mark = make('span','session-tool-marker',marker); mark.setAttribute('aria-hidden','true'); section.append(mark);
+            }
+            section.append(pre); blocks.set(key,{pre,section});
+          }
+          const pre = blocks.get(key).pre, last = pre.lastChild;
+          const joinsPair = last && /[\uD800-\uDBFF]$/u.test(last.data) && /^[\uDC00-\uDFFF]/u.test(page);
+          if (joinsPair) last.appendData(page[0]);
+          pre.append(joinsPair ? page.slice(1) : page);
+        }
+        let index = 0;
+        for (const [key] of fields) {
+          const block = blocks.get(key);
+          if (block && texts.children[index++] !== block.section) texts.insertBefore(block.section,texts.children[index-1] || null);
+        }
+        offset = data.next; revision = data.revision; failure = undefined;
+        more.hidden = offset === undefined; more.textContent = '加载更多输出'; issue.replaceChildren();
+        if (data.partial) issue.textContent = data.reason ? `未能读取原始工具日志：${data.reason}` : '未找到完整的原始工具日志，上方是已保存的摘要。';
+        issue.hidden = !data.partial;
+      };
+      append(first);
+      const files = this.renderToolFiles(first.files,first.filesTruncated);
+      const empty = !files && !blocks.size && !first.next ? make('p','session-muted','该工具暂无输出。') : undefined;
+      const timing = timeTool(request.tool);
+      const footer = timing ? make('div','session-tool-footer',timing) : undefined;
+      const left = previous?.scrollLeft || 0, top = previous?.scrollTop || 0;
+      const hadFocus = document.activeElement === previous;
+      body.replaceChildren(...(files?[files]:[]),texts,...(empty?[empty]:[]),more,issue,...(footer?[footer]:[]));
+      texts.scrollLeft = left; texts.scrollTop = top;
+      if (hadFocus && blocks.size) texts.focus({preventScroll:true});
+      let lastLeft = texts.scrollLeft, lastTop = texts.scrollTop;
+      texts.addEventListener('scroll',() => {
+        const {scrollLeft,scrollTop,clientWidth,clientHeight,scrollWidth,scrollHeight} = texts;
+        const vertical = scrollHeight-clientHeight;
+        const nearEnd = vertical > 0 ? scrollTop > lastTop && vertical-scrollTop <= 64
+          : scrollLeft > lastLeft && scrollWidth-clientWidth-scrollLeft <= 64;
+        lastLeft = scrollLeft; lastTop = scrollTop;
+        if (clientWidth > 0 && clientHeight > 0 && nearEnd) void loadMore(false);
+      },{passive:true});
+    }
     async loadOlder() {
-      if (!this.task || !this.more || !this.turns.length || this.older.disabled) return;
-      const generation = this.generation, task = this.task.id, before = this.turns[0].id;
-      this.older.disabled = true; this.older.textContent = '正在加载…';
+      if (!this.task || this.selecting || this.refreshing || !this.more || !this.turns.length || this.older.disabled) return;
+      const generation = this.generation, task = this.task.id, before = this.turns[0].id, older = this.older;
+      const current = () => !this.disposed && generation === this.generation && !this.refreshing && this.turns[0]?.id === before;
+      older.disabled = true; older.textContent = '正在加载…';
       try {
         const data = await this.fetch('/task',{params:{task,before}});
-        if (generation !== this.generation) return;
+        if (!current()) return;
         this.pendingPosition = this.position(); this.turns = [...new Map([...data.turns,...this.turns].map(turn => [turn.id,turn])).values()]; this.more = data.more;
         this.renderConversation();
-      } catch (error) { if (generation === this.generation) this.setChatError('历史读取失败：'+error.message,false,() => error.status === 409 ? this.refreshConversation(false,true) : this.loadOlder()); }
-      finally { this.older.disabled = false; this.older.textContent = '加载更早的对话'; }
+      } catch (error) { if (current()) this.setChatError('历史读取失败：'+error.message,false,() => error.status === 409 ? this.refreshConversation(false) : this.loadOlder()); }
+      finally { older.disabled = false; older.textContent = '加载更早的对话'; }
     }
     restoreHistoryPosition(position) {
-      this.pendingPosition = position;
-      if (position.bottom && this.anchored) void this.refreshConversation(false,true);
-      else if (position.turn && !this.turnNodes.has(position.turn)) {
-        this.anchored = true;
-        void this.refreshConversation(true);
-      } else this.restorePosition();
+      if (position.turn && !this.turnNodes.has(position.turn)) void this.refreshConversation(true,{anchor:position.turn,position});
+      else { this.pendingPosition = position; this.restorePosition(); }
     }
-    atBottom() { return this.body.scrollHeight-this.body.scrollTop-this.body.clientHeight < 36; }
+    jumpToBottom() {
+      this.pendingPosition = {bottom:true}; this.restorePosition();
+      this.jump.hidden = true;
+      this.app.queuePersist();
+    }
+    atBottom() { return this.body.scrollHeight-this.body.scrollTop-this.body.clientHeight <= 1; }
     position(measure = false) {
       if (this.pendingPosition && !measure) return this.pendingPosition;
       if (!this.task || !this.body?.clientHeight) return this.lastPosition;
-      if (!this.anchored && this.atBottom()) return {bottom:true};
+      if (!measure && this.restoredPosition?.top === this.body.scrollTop) return this.restoredPosition.anchor;
+      if (this.atBottom()) return {bottom:true};
       const top = this.body.getBoundingClientRect().top;
       for (const node of this.timeline.children) {
         const rect = node.getBoundingClientRect();
-        if (node.dataset.turn && rect.bottom > top + 1) return {turn:node.dataset.turn,offset:Math.round(top-rect.top)};
+        if (node.dataset.turn && rect.bottom > top + 1) {
+          const turn = node.dataset.turn, target = this.readingTarget(this.turnNodes.get(turn),top);
+          return {turn,offset:Math.round(top-rect.top),...(target ? {target} : {})};
+        }
       }
       return {bottom:true};
+    }
+    readingTarget(turn,top) {
+      for (const [row,{node}] of turn?.rows || []) {
+        const rect = node.getBoundingClientRect?.();
+        if (!rect || rect.top > top+1 || rect.bottom <= top+1) continue;
+        const parts = [...node.querySelectorAll(chatAnchorParts)];
+        for (const [part,element] of parts.entries()) {
+          const bounds = element.getBoundingClientRect?.();
+          if (bounds && bounds.top <= top+1 && bounds.bottom > top+1) return {row,part,offset:Math.round(top-bounds.top)};
+        }
+        return {row,offset:Math.round(top-rect.top)};
+      }
     }
     restorePosition() {
       this.chatBodyHeight = this.body?.clientHeight;
       if (!this.pendingPosition || !this.chatBodyHeight) return;
       const position = this.pendingPosition; this.pendingPosition = undefined;
-      if (position.bottom) this.body.scrollTop = this.body.scrollHeight;
+      const turn = position.turn && this.turnNodes.get(position.turn);
+      const target = position.target;
+      const row = target && turn?.rows.get(target.row)?.node;
+      const part = target?.part === undefined ? row : row?.querySelectorAll(chatAnchorParts)[target.part];
+      const node = part || turn?.node;
+      if (!node) this.body.scrollTop = this.body.scrollHeight;
       else {
-        const node = this.turnNodes.get(position.turn)?.node;
-        if (node) this.body.scrollTop += node.getBoundingClientRect().top - this.body.getBoundingClientRect().top + position.offset;
-        else this.body.scrollTop = this.body.scrollHeight;
+        const offset = part ? target.offset : position.offset;
+        const top = this.body.scrollTop + node.getBoundingClientRect().top - this.body.getBoundingClientRect().top + offset;
+        this.body.scrollTop = top;
       }
-      this.lastPosition = this.position(true); this.jump.hidden = !this.anchored && this.atBottom();
+      // A short history page or unloaded image can temporarily clamp scrollTop.
+      this.lastPosition = node ? position : {bottom:true};
+      this.restoredPosition = {top:this.body.scrollTop,anchor:this.lastPosition};
+      this.jump.hidden = this.atBottom();
+    }
+    images(id) { return this.imageDrafts.get(id) || noImages; }
+    restoreDraftFiles(task) {
+      const loading = this.fileLoads.get(task);
+      if (loading) return loading;
+      const unpack = attachments => (attachments || []).map(({id,file,preview,annotation}) => ({
+        id,file,annotation,...(preview ? {src:draftAttachment(file,annotation).src} : {}),
+      }));
+      this.loadingDraftFiles.add(task);
+      const load = this.draftFiles.read(task).then(record => {
+        if (!record || this.disposed || this.fileLoads.get(task) !== load) return;
+        this.fileRecords.add(task);
+        if (record.draft?.length && !this.imageDrafts.has(task)) this.imageDrafts.set(task,unpack(record.draft));
+        const messages = this.messages(task);
+        for (const [payload,error,attachments] of record.outbox || []) {
+          if (!messages.has(payload.request)) messages.set(payload.request,{payload,error,images:unpack(attachments),restored:true});
+        }
+        if (messages.size) this.outboxes.set(task,messages);
+      }).catch(() => {}).finally(() => {
+        if (this.fileLoads.get(task) !== load) return;
+        this.loadingDraftFiles.delete(task);
+        if (!this.disposed && (this.newDraft?.id ?? this.task?.id) === task && this.composer?.isConnected) this.updateComposer();
+      });
+      this.fileLoads.set(task,load);
+      return load;
+    }
+    persistDraftFiles(...tasks) {
+      const pack = items => items.map(({id,file,src,annotation}) => ({id,file,preview:Boolean(src),annotation}));
+      const records = [];
+      for (const task of new Set(tasks)) {
+        const draft = pack(this.images(task));
+        const outbox = [...this.messages(task).values()].filter(message => !message.accepted && message.images.length)
+          .map(message => [message.payload,message.error,pack(message.images)]);
+        if (draft.length || outbox.length) {
+          this.fileRecords.add(task); records.push([task,{draft,outbox}]);
+        } else if (this.fileRecords.delete(task)) records.push([task,null]);
+      }
+      if (!records.length) return;
+      return this.draftFiles.write(records).then(() => {
+        if (!this.disposed && this.draftStorageNote) this.updateDraftStorageNotice();
+      });
+    }
+    updateDraftStorageNotice() {
+      const task = this.newDraft?.id ?? this.task?.id;
+      this.draftStorageNote.hidden = !this.draftFiles.failed.has(task);
+    }
+    resetImageDrafts() {
+      for (const images of this.imageDrafts.values()) for (const image of images) revokeAttachment(image);
+      this.imageDrafts.clear();
+    }
+    clearImageInteractions() {
+      if (this.imageDialog?.open) this.imageDialog.close();
+      this.chat.ondragover = this.chat.ondragleave = this.chat.ondragend = this.chat.ondrop = null;
+    }
+    noticeImages(text) {
+      this.imageNotice.textContent = text; this.imageNotice.hidden = !text;
+    }
+    keepComposerPosition(position) {
+      if (position && this.body.clientHeight !== this.chatBodyHeight) {
+        this.pendingPosition = position; this.restorePosition();
+      }
+    }
+    addAttachments(files,annotation) {
+      const task = this.newDraft?.id ?? this.task?.id;
+      if (!task || this.input.disabled || !files?.length) return;
+      const position = this.position(true), images = this.images(task), added = [...images];
+      let total = images.reduce((size,image) => size+image.file.size,0);
+      const issues = new Set();
+      for (const file of files) {
+        if (added.length >= imageCount || file.size > imageLimit || total+file.size > draftLimit) {
+          issues.add('至多 4 个附件，单个不超过 5 MiB，合计不超过 12 MiB。'); continue;
+        }
+        total += file.size;
+        added.push(draftAttachment(file,annotation));
+      }
+      if (added.length !== images.length) this.replaceImages(task,added);
+      this.noticeImages([...issues].join(' ')); this.updateComposer(); this.keepComposerPosition(position);
+      if (added.length > images.length) this.attachments.scrollLeft = this.attachments.scrollWidth;
+      return added.length > images.length;
+    }
+    removeImage(task,image) {
+      const images = this.images(task), index = images.indexOf(image);
+      if (index < 0) return;
+      this.replaceImages(task,images.filter(entry=>entry!==image));
+      if ((this.newDraft?.id ?? this.task?.id) === task) {
+        const position = this.position(true);
+        this.noticeImages(''); this.updateComposer(); this.keepComposerPosition(position);
+        const next = this.attachments.children[Math.min(index,images.length-2)]?.querySelector('.session-image-remove');
+        (next || this.attach).focus({preventScroll:true});
+      }
+    }
+    replaceImages(task,remaining) {
+      const keep = new Set(remaining);
+      for (const image of this.images(task)) if (!keep.has(image)) revokeAttachment(image);
+      if (remaining.length) this.imageDrafts.set(task,remaining);
+      else this.imageDrafts.delete(task);
+      void this.persistDraftFiles(task);
+    }
+    renderPromptQueue() {
+      const task = this.task;
+      const prompts = !this.newDraft && task?.status !== 'closed' ? task?.queuedPrompts ?? [] : [];
+      if (this.queueEdit && (this.queueEdit.task !== task?.id || this.newDraft || task.status === 'closed')) this.queueEdit = undefined;
+      const edit = this.queueEdit, blocked = this.restoringQueue === task?.id || this.selecting;
+      const signature = JSON.stringify([task?.id,prompts,blocked,edit?.prompt,edit?.saving]);
+      if (this.queueList.signature === signature) return;
+      this.queueList.signature = signature; this.queueList.hidden = !prompts.length && !edit;
+      this.queueList.toggleAttribute('data-editing',Boolean(edit));
+      const rows = new Map();
+      for (const [index,prompt] of prompts.entries()) {
+        if (edit?.prompt === prompt.id) {
+          setText(edit.number,(index+1)+'.'); rows.set(prompt.id,edit); continue;
+        }
+        const existing = this.queueRows.get(prompt.id);
+        const row = existing?.label ? existing : this.queuedPromptRow(prompt.id);
+        setText(row.number,(index+1)+'.'); setText(row.label,prompt.text || '附件消息');
+        labelButton(row.modify,`修改第 ${index+1} 条排队消息：${row.label.textContent}${prompt.hasAttachments ? '，含附件' : ''}`);
+        row.attachment.hidden = !prompt.hasAttachments;
+        row.modify.disabled = blocked || Boolean(edit); row.cancel.disabled = blocked;
+        rows.set(prompt.id,row);
+      }
+      if (edit && !rows.has(edit.prompt)) {
+        edit.left = true; edit.number.hidden = true; edit.submit.disabled = true;
+        setText(edit.note,'这条消息已离开队列，可复制这里的内容。');
+        rows.set(edit.prompt,edit);
+      }
+      syncRows(this.queueList,this.queueRows,rows); this.queueRows = rows;
+    }
+    queuedPromptRow(id) {
+      const node = make('li'), number = make('span','session-queue-number'); number.setAttribute('aria-hidden','true');
+      const modify = button('',() => void this.editQueuedPrompt(id),'session-queue-edit');
+      const label = make('span','session-queued-prompt'); label.dataset.tooltipOverflow = '';
+      const attachment = make('span','session-queue-attachment','附件'); modify.append(label,attachment);
+      const cancel = iconButton('取消排队并恢复到输入框','M6 6l12 12M18 6 6 18','session-cancel-queued',() => void this.restoreQueuedPrompt(id));
+      cancel.dataset.tooltip = ''; node.append(number,modify,cancel);
+      return {node,number,modify,label,attachment,cancel};
+    }
+    async editQueuedPrompt(prompt) {
+      const task = this.task?.id, grant = this.csrf;
+      if (!task || !grant || this.newDraft || this.selecting || this.restoringQueue || this.queueEdit) return;
+      const node = make('li','session-queue-editing'), number = make('span','session-queue-number'); number.setAttribute('aria-hidden','true');
+      const form = make('form','session-queue-edit-form'), input = make('textarea');
+      input.setAttribute('aria-label','修改排队消息'); input.rows = 2; input.maxLength = 24_000; input.disabled = true;
+      const actions = make('div','session-queue-edit-actions'), note = make('small','session-queue-edit-note','正在读取…'); note.setAttribute('role','status');
+      const close = button('取消',() => this.closeQueueEdit(edit),'session-quiet');
+      const submit = make('button','session-queue-save','保存'); submit.type = 'submit'; submit.disabled = true;
+      const edit = this.queueEdit = {node,number,task,prompt,grant,input,note,submit,close};
+      form.onsubmit = event => { event.preventDefault(); void this.saveQueueEdit(edit); };
+      input.onkeydown = event => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.closeQueueEdit(edit); }
+        if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void this.saveQueueEdit(edit); }
+      };
+      actions.append(note,close,submit); form.append(input,actions); node.append(number,form); this.renderPromptQueue();
+      try {
+        const data = await this.fetch('/queue/edit',{params:{task,prompt}});
+        if (this.queueEdit !== edit || this.disposed || this.csrf !== grant) return;
+        edit.revision = data.revision; edit.original = input.value = data.text;
+        input.disabled = false; submit.disabled = Boolean(edit.left);
+        if (!edit.left) setText(note,'');
+        input.focus({preventScroll:true});
+      } catch (error) { if (this.queueEdit === edit && !this.disposed) setText(note,error.message); }
+    }
+    closeQueueEdit(edit) {
+      if (this.queueEdit !== edit || edit.saving) return;
+      this.queueEdit = undefined; this.renderPromptQueue();
+      (this.queueRows.get(edit.prompt)?.modify || this.input).focus({preventScroll:true});
+    }
+    async saveQueueEdit(edit) {
+      if (this.queueEdit !== edit || edit.submit.disabled || edit.saving || this.selecting || this.csrf !== edit.grant) return;
+      const {task,prompt,revision,input,submit,note,close} = edit;
+      const before = this.task.queuedPrompts?.find(row => row.id === prompt);
+      if (!before) return;
+      edit.saving = input.readOnly = close.disabled = submit.disabled = true; setText(note,'正在保存…');
+      try {
+        const result = await this.fetch('/queue/edit',{body:{task,prompt,revision,text:input.value}});
+        if (this.queueEdit !== edit || this.disposed || this.csrf !== edit.grant) return;
+        this.task.queuedPrompts = this.task.queuedPrompts?.map(row => row === before ? result : row);
+        edit.saving = false; this.closeQueueEdit(edit);
+      } catch (error) { if (this.queueEdit === edit && !this.disposed) setText(note,error.message); }
+      finally { edit.saving = input.readOnly = close.disabled = false; submit.disabled = Boolean(edit.left); }
+    }
+    async restoreQueuedPrompt(prompt) {
+      const task = this.task?.id, grant = this.csrf, position = this.position(true);
+      if (!task || !grant || this.newDraft || this.input.disabled || this.restoringQueue) return;
+      this.restoringQueue = task; this.updateComposer(); this.setChatError('');
+      const visible = () => this.task?.id === task && !this.newDraft && !this.disposed;
+      const controller = new AbortController(), timeout = setTimeout(() => controller.abort(),30_000);
+      try {
+        const queued = await this.fetch('/queue',{params:{task,prompt},signal:controller.signal});
+        const sources = [...(queued.images || []).map((url,index) => ({url,name:`图片 ${index+1}`})),...(queued.files || [])];
+        const previous = this.images(task), text = [queued.text,this.draft(task)].filter(Boolean).join('\n\n');
+        if (text.length > 24_000 || previous.length+sources.length > imageCount) throw new Error('请先处理已有草稿，合并后的消息超出输入框限制。');
+        const files = await Promise.all(sources.map(async ({url,name}) => {
+          if (!url) throw new Error('排队消息中的附件已不可用。');
+          const response = await fetch(url,{cache:'no-store',credentials:'same-origin',signal:controller.signal});
+          if (!response.ok) throw new Error('无法恢复排队消息中的附件。');
+          const blob = await response.blob();
+          return new File([blob],name,{type:blob.type});
+        }));
+        if (files.some(file => file.size > imageLimit) || [...files,...previous.map(image=>image.file)].reduce((total,file)=>total+file.size,0) > draftLimit) {
+          throw new Error('请先处理已有附件，合并后的消息超出附件大小限制。');
+        }
+        if (this.csrf !== grant || this.disposed) return;
+        const body = {task,prompt,request:uuid(),revision:queued.revision};
+        const cancel = () => this.fetch('/queue',{body});
+        const result = await cancel().catch(error => { if (error.status || this.csrf !== grant) throw error; return cancel(); });
+        if (!result.cancelled) throw new Error('这条消息已离开队列。');
+        this.setDraft(task,text); this.replaceImages(task,[...previous,...files.map(file => draftAttachment(file))]);
+        if (visible()) {
+          this.task.queuedPrompts = this.task.queuedPrompts?.filter(row => row.id !== prompt);
+          this.input.value = text;
+        }
+      } catch (error) { if (visible()) this.setChatError(error.message); }
+      finally {
+        clearTimeout(timeout); this.restoringQueue = undefined;
+        if (visible()) { this.updateComposer(); this.keepComposerPosition(position); this.input.focus(); }
+      }
+    }
+    renderDraftImages(task) {
+      const all = this.images(task);
+      if (this.renderedDraftImages === all && this.renderedDraftTask === task && this.attachments.childElementCount === all.length) return;
+      this.renderedDraftImages = all; this.renderedDraftTask = task;
+      this.app.annotations?.updateDrafts(task,all);
+      const existing = new Map([...this.attachments.children].map(node => [node.dataset.image,node]));
+      const nodes = all.map((image,index) => {
+        const name = image.file.name || `附件 ${index+1}`;
+        if (existing.has(image.id)) return existing.get(image.id);
+        const tile = make('div','session-image-tile'); tile.dataset.image = image.id;
+        const remove = iconButton('移除 '+name,'M6 6l12 12M18 6 6 18','session-image-remove',() => this.removeImage(task,image));
+        if (!image.src) {
+          tile.classList.add('session-file-tile');
+          const annotation = image.annotation;
+          if (annotation) {
+            const title = annotationTitle(annotation), label = make('span','session-file-label session-annotation-label',title);
+            const excerpt = annotation.quote.trim().replace(/\s+/gu,' ');
+            label.tabIndex = 0; label.dataset.tooltip = title; label.dataset.annotationTooltip = '';
+            label.tooltipDetail = () => `原文 · ${excerpt.length > 100 ? excerpt.slice(0,100)+'…' : excerpt}\n批注 · ${annotation.note}`;
+            tile.append(label,remove);
+          } else tile.append(make('span','session-file-label',name),remove);
+          return tile;
+        }
+        const open = button('',() => this.openImage(image.src,name),'session-image-open'); labelButton(open,'预览 '+name);
+        const thumbnail = make('img'); thumbnail.alt = ''; thumbnail.src = image.src;
+        thumbnail.onerror = () => {
+          if (!this.images(task).includes(image)) return;
+          this.replaceImages(task,this.images(task).map(entry=>entry === image ? {id:uuid(),file:image.file} : entry));
+          if ((this.newDraft?.id ?? this.task?.id) === task && this.attachments.isConnected) {
+            this.noticeImages('此图片无法预览，已作为文件添加。'); this.updateComposer();
+          }
+        };
+        open.append(thumbnail); tile.append(open,remove);
+        return tile;
+      });
+      const keep = new Set(nodes);
+      for (const node of existing.values()) if (!keep.has(node)) node.remove();
+      for (const node of nodes) if (!node.isConnected) this.attachments.append(node);
+      this.attachments.hidden = !nodes.length;
     }
     draft(id) { return this.drafts.get(id) ?? read('agentbot-workspace-draft:'+id,'','sessionStorage'); }
     setDraft(id,text) { this.drafts.set(id,text); save('agentbot-workspace-draft:'+id,text,'sessionStorage'); }
-    operation(id) { return this.operations.get(id) ?? read('agentbot-workspace-operation:'+id,null,'sessionStorage'); }
+    hasUnstoredDraft() {
+      const draft = this.newDraft ?? this.parkedDraft;
+      const queueEdit = this.queueEdit;
+      return Boolean(draft && (!this.newDraftSaved || draft.sending) || this.composing || this.restoringQueue
+        || queueEdit?.revision && queueEdit.input.value !== queueEdit.original
+        || this.app.annotations?.hasDraft() || this.draftFiles.hasUnstored());
+    }
+    messages(task) { return this.outboxes.get(task) || new Map(); }
+    saveOutboxes() {
+      const entries = [...this.outboxes].map(([task,messages]) => [task,[...messages].flatMap(([id,message]) =>
+        !message.images.length && !message.accepted ? [[id,message.payload,message.error]] : [])]);
+      save('agentbot-workspace-outbox',entries.filter(([,items])=>items.length),'sessionStorage');
+    }
+    removeMessage(task,id) {
+      const messages = this.outboxes.get(task), message = messages?.get(id);
+      if (!message) return;
+      for (const image of message.images) revokeAttachment(image);
+      messages.delete(id);
+      if (!messages.size) this.outboxes.delete(task);
+      this.saveOutboxes();
+      void this.persistDraftFiles(task);
+    }
+    resetOutboxes() {
+      for (const messages of this.outboxes.values()) for (const message of messages.values())
+        for (const image of message.images) revokeAttachment(image);
+      this.outboxes.clear();
+    }
+    operation(id) {
+      const op = this.operations.get(id) ?? read('agentbot-workspace-operation:'+id,null,'sessionStorage');
+      return op?.action === 'stop' ? op : null;
+    }
     setOperation(id,op) {
       this.operations.set(id,op); save('agentbot-workspace-operation:'+id,op,'sessionStorage');
       if (this.task?.id === id) this.updateComposer();
     }
+    renderExecutionStatus() {
+      const execution = this.task && this.task.status !== 'closed' && !this.newDraft ? this.execution : undefined;
+      this.executionBar.hidden = !execution;
+      if (execution) {
+        this.executionModel.textContent = '模型 '+(execution.model || '未记录');
+        this.executionThinking.textContent = '思考强度 '+(effortLabel(execution.thinking) || '未记录');
+      }
+      this.updateElapsedTime();
+    }
+    updateElapsedTime() {
+      clearTimeout(this.executionTimer); this.executionTimer = undefined;
+      if (this.executionBar.hidden || this.disposed) return;
+      const start = this.execution?.startedAt;
+      if (!Number.isFinite(start) || start <= 0) {
+        this.elapsedTime.removeAttribute('datetime'); this.elapsedTime.textContent = '未记录'; return;
+      }
+      const elapsed = Math.max(0,Date.now()-start), seconds = Math.floor(elapsed/1000);
+      this.elapsedTime.setAttribute('datetime','PT'+seconds+'S');
+      this.elapsedTime.textContent = executionClock(seconds);
+      this.executionTimer = setTimeout(() => this.updateElapsedTime(),1000-elapsed%1000);
+    }
     updateComposer() {
-      const task = this.task, running = activeTurn(this.headStatus), archived = task?.status === 'closed';
-      const op = task && this.operation(task.id), blocked = !task || archived || this.selecting || Boolean(op?.status === 'pending' || op?.status === 'unknown');
-      this.input.disabled = !task || archived || Boolean(this.selecting);
+      const draft = this.newDraft, task = draft ?? this.task, running = !draft && activeTurn(this.headStatus), archived = task?.status === 'closed';
+      const op = !draft && task && this.operation(task.id), blocked = !task || archived || this.selecting || Boolean(draft?.sending)
+        || this.restoringQueue === task?.id || this.loadingDraftFiles.has(task?.id);
+      this.renderExecutionStatus();
+      this.input.disabled = blocked;
       this.input.placeholder = archived ? '任务已归档' : !task ? '选择任务后继续' : '输入消息…';
-      this.send.disabled = this.queue.disabled = blocked || !this.input.value.trim();
-      const sendLabel = running ? '追加' : '发送';
-      labelButton(this.send,sendLabel,`${sendLabel}（Ctrl / ⌘ + Enter）`);
+      this.attach.disabled = this.input.disabled;
+      const savingSettings = this.pendingSettings.has(task?.id);
+      if (this.settingsMenuState && (blocked || draft || this.settingsMenuState.task !== task?.id)) this.closeSettingsMenu();
+      this.modelButton.disabled = this.thinkingButton.disabled = blocked || savingSettings || Boolean(draft && !draft.agents?.length);
+      this.modelButton.firstElementChild.textContent = task?.model || '模型';
+      this.thinkingButton.firstElementChild.textContent = effortLabel(task?.thinking) || '思考强度';
+      this.send.disabled = blocked || savingSettings || Boolean(draft && !draft.agent) || !(this.input.value.trim() || this.images(task?.id).length);
+      this.schedule.hidden = Boolean(draft);
+      this.schedule.disabled = blocked;
+      labelButton(this.send,running && this.head ? '追加到当前轮次' : '发送');
       this.stop.hidden = !running || archived;
-      this.stop.disabled = blocked;
-      const queued = task?.queued || 0;
-      labelButton(this.queue,queued ? `排队（${queued} 条待处理）` : '排队');
-      this.queueCount.textContent = queued ? (queued > 99 ? '99+' : String(queued)) : '';
+      this.stop.disabled = blocked || ['pending','unknown'].includes(op?.status);
+      this.renderPromptQueue();
       if (this.composerMirror && this.composerMirror.dataset.value !== this.input.value) this.composerMirror.dataset.value = this.input.value;
+      this.renderDraftImages(task?.id);
+      this.updateDraftStorageNotice();
       this.opNote.replaceChildren(); this.opNote.hidden = !op?.message;
       if (op?.message) {
         this.opNote.append(make('span',op.status === 'unknown' || op.status === 'failed'?'session-error':null,op.message));
@@ -677,43 +2195,149 @@
         if (op.status === 'unknown') this.opNote.append(button('我已核实',() => this.setOperation(task.id,null),'session-quiet'));
       }
     }
-    async submit(action) {
+    submit(action) {
+      if (action === 'queue' && (this.newDraft || ![this.headStatus,this.task?.status].some(value => value === 'starting' || activeTurn(value)))) action = 'send';
+      if (this.newDraft) {
+        if (action === 'send' && !this.send.disabled) void this.submitDraft(this.newDraft);
+        return;
+      }
       const task = this.task?.id;
-      if (!task || this.selecting || (action === 'stop' ? this.stop.disabled || this.stop.hidden : this.send.disabled)) return;
-      const text = this.input.value.trim(), request = uuid(), turn = this.head;
-      const payload = {task,request,action,...(action === 'stop'?{turn}:{text})};
-      const pending = {request,action,submittedText:action === 'stop'?undefined:text};
-      this.setOperation(task,{...pending,status:'pending',message:action === 'stop'?'正在请求停止…':'正在提交…'});
-      try { this.handleOperation(task,request,action,await this.fetch('/operation',{body:payload}),text); }
+      if (!task || !this.csrf || this.selecting) return;
+      if (action === 'stop') { if (!this.stop.disabled && !this.stop.hidden) void this.submitStop(task); return; }
+      if (this.send.disabled) return;
+      const request = uuid(), images = this.images(task);
+      const turn = action === 'send' && activeTurn(this.headStatus) ? this.head : undefined;
+      const message = {payload:{task,request,text:annotationPrompt(this.input.value,images),...(turn ? {action:'steer',turn} : {action})},images};
+      const messages = this.messages(task);
+      messages.set(request,message); this.outboxes.set(task,messages);
+      this.input.value = ''; this.setDraft(task,''); this.imageDrafts.delete(task); this.noticeImages('');
+      this.updateComposer(); this.pendingPosition = {bottom:true};
+      void this.sendMessage(message); this.app.queuePersist();
+    }
+    restoreUnsentMessage(message) {
+      const {task,request,text} = message.payload, messages = this.outboxes.get(task);
+      if (this.task?.id !== task || this.input.disabled || this.newDraft || messages?.get(request) !== message) return;
+      if (this.input.value || this.images(task).length) { this.setChatError('请先处理输入框中已有的草稿。'); return; }
+      messages.delete(request);
+      if (!messages.size) this.outboxes.delete(task);
+      this.replaceImages(task,message.images);
+      this.input.value = text; this.setDraft(task,text); this.setChatError('');
+      this.updateComposer(); this.updateOutbox(task); this.input.focus();
+    }
+    async submitDraft(draft) {
+      const grant = this.csrf, images = this.images(draft.id), text = annotationPrompt(this.input.value,images);
+      draft.sending = true; this.updateDraftView(); this.setChatError('正在提交第一条消息…');
+      try {
+        const encoded = await encodeAttachments(images);
+        if (this.csrf !== grant) return;
+        const result = await this.fetch('/tasks',{body:{request:draft.request,title:(draft.creationTitle ??= text.slice(0,200)),
+          agent:draft.agent,directory:draft.directory,model:draft.model,thinking:draft.thinking},timeout:60_000});
+        await this.restoreDraftFiles(result.id);
+        if (this.csrf !== grant) return;
+        const message = {payload:{task:result.id,request:draft.request,action:'send',text},images,encoded};
+        const messages = this.messages(result.id);
+        messages.set(draft.request,message); this.outboxes.set(result.id,messages);
+        this.imageDrafts.delete(draft.id);
+        await this.persistDraftFiles(result.id,draft.id);
+        const visible = this.newDraft === draft;
+        if (visible) this.leaveDraft(true);
+        if (this.parkedDraft === draft) this.parkedDraft = undefined;
+        this.saveNewTaskDraft();
+        if (this.search) this.search.value = '';
+        if (this.filter) for (const option of this.filter.options) option.selected = option.value === 'open';
+        clearTimeout(this.searchTimer);
+        void this.sendMessage(message); void this.loadGroups();
+        if (visible) void this.choose(result.id);
+      } catch (error) {
+        if (this.newDraft === draft && this.csrf === grant) this.setChatError(error.message);
+        else if (this.csrf === grant) this.listNote.textContent = error.message;
+      } finally {
+        draft.sending = false;
+        if (this.newDraft === draft) this.updateDraftView();
+      }
+    }
+    async sendMessage(message,retry = false) {
+      const {payload,images} = message, {task,request} = payload, grant = this.csrf;
+      if (!grant || this.disposed || this.outboxes.get(task)?.get(request) !== message
+        || retry && (!message.error || this.task?.id !== task || this.selecting || this.task.status === 'closed')) return;
+      const attempt = message.attempt = {};
+      const current = () => !this.disposed && message.attempt === attempt && this.outboxes.get(task)?.get(request) === message;
+      message.error = undefined; message.restored = false;
+      const saved = this.updateOutbox(task);
+      if (saved) await saved;
+      let encoded;
+      try { encoded = message.encoded ?? (images.length ? await encodeAttachments(images) : undefined); }
+      catch (error) { if (current()) this.failMessage(message,error.message); return; }
+      if (!current()) return;
+      if (this.csrf !== grant) { this.failMessage(message,'会话已过期，登录后可重试。'); return; }
+      try {
+        const result = await this.fetch('/operation',{params:retry?{retry:1}:undefined,body:encoded?{...payload,...encoded}:payload});
+        if (current()) this.handleMessage(message,result);
+      } catch (error) {
+        if (!current()) return;
+        const rejected = error.status >= 400 && error.status < 500 && error.status !== 408 || error.status === 503 && error.message.includes('未提交');
+        this.failMessage(message,rejected ? error.message : '暂未确认送达，点击重试。');
+        if (!rejected && this.csrf === grant) void this.checkMessage(message,attempt);
+      }
+    }
+    updateOutbox(task) {
+      this.saveOutboxes();
+      if (this.task?.id === task) this.redraw();
+      return this.persistDraftFiles(task);
+    }
+    failMessage(message,error) {
+      message.error = error; this.updateOutbox(message.payload.task);
+    }
+    handleMessage(message,result) {
+      const {task,request} = message.payload;
+      message.stale = result.status === 'stale';
+      if (result.status === 'accepted') {
+        if (result.queued) this.removeMessage(task,request);
+        else { message.accepted = true; message.error = undefined; }
+        this.updateOutbox(task);
+        if (this.task?.id === task && !this.connected) void this.refreshConversation(false);
+      } else this.failMessage(message,result.status === 'pending' ? '暂未确认送达，点击重试。'
+        : result.status === 'unknown' ? `${result.posted?'已发到飞书，Agent 提交结果待核实':'发送结果待核实'}，不会重复发送。${result.message ? ' '+result.message : ''}`
+        : result.message || '发送失败，点击重试。');
+      if (message.stale && this.task?.id === task) void this.refreshConversation(false);
+    }
+    async checkMessage(message,attempt) {
+      const {task,request} = message.payload;
+      try {
+        const result = await this.fetch('/operation',{params:{request}});
+        if (!this.disposed && message.attempt === attempt && this.outboxes.get(task)?.get(request) === message) this.handleMessage(message,result);
+      } catch { /* Leave the retry control available; a lookup never resubmits. */ }
+    }
+    checkRestoredMessages(task) {
+      for (const message of this.messages(task).values()) if (message.restored) {
+        message.restored = false;
+        this.failMessage(message,message.error || '暂未确认送达，点击重试。');
+        void this.checkMessage(message,message.attempt);
+      }
+    }
+    async submitStop(task) {
+      const request = uuid(), action = 'stop', turn = this.head, pending = {request,action,status:'pending',message:'正在请求停止…'};
+      this.setOperation(task,pending);
+      try { this.handleOperation(task,request,action,await this.fetch('/operation',{body:{task,request,action,turn}})); }
       catch (error) {
-        if ((error.status >= 400 && error.status < 500 && error.status !== 408) || (error.status === 503 && error.message.includes('未提交'))) {
+        if (error.status >= 400 && error.status < 500 && error.status !== 408 || error.status === 503 && error.message.includes('未提交')) {
           this.setOperation(task,{request,action,status:'failed',message:error.message});
-        }
-        else {
+        } else {
           this.setOperation(task,{...pending,status:'unknown',message:'连接中断，结果待核实。没有自动重发。'});
           void this.checkOperation(task,false);
         }
       }
     }
-    handleOperation(task,request,action,result,text) {
-      const op = this.operation(task); if (op?.request !== request) return;
-      text ??= op.submittedText;
-      if (result.status === 'accepted' && action !== 'stop' && text !== undefined && this.draft(task).trim() === text) {
-        this.setDraft(task,''); if (this.task?.id === task) this.input.value = '';
-      }
-      const message = result.status === 'accepted' ? ({send:'消息已受理，正在等待 Agent。',queue:'已加入队列。',stop:'已请求停止此轮。'})[action]
+    handleOperation(task,request,action,result) {
+      if (this.operation(task)?.request !== request) return;
+      const message = result.status === 'accepted' ? '已请求停止此轮。'
         : result.status === 'pending' ? '服务端正在处理，可以稍后核实。'
         : result.status === 'stale' ? '这一轮已结束，没有停止后续轮次。'
-        : result.status === 'unknown' ? `${result.posted?'消息已发到飞书，Agent 提交结果待核实。':'操作结果待核实。'}没有自动重发。`
+        : result.status === 'unknown' ? `停止结果待核实。${result.message ? ' '+result.message : ''}`
         : result.message || '未提交操作。';
-      const notice = {request,action,status:result.status,
-        submittedText:['pending','unknown'].includes(result.status)?text:undefined,
-        message:result.status === 'unknown' && result.message ? message+' '+result.message : message};
+      const notice = {request,action,status:result.status,message};
       this.setOperation(task,notice);
-      if (result.status === 'accepted') {
-        setTimeout(() => { if (!this.disposed && this.operations.get(task) === notice) this.setOperation(task,null); },6000);
-        if (action === 'send' && this.task?.id === task && !this.selecting) void this.refreshConversation(false,true);
-      }
+      if (result.status === 'accepted') setTimeout(() => { if (!this.disposed && this.operations.get(task) === notice) this.setOperation(task,null); },6000);
     }
     async checkOperation(task, explicit) {
       const op = this.operation(task); if (!op || !['pending','unknown'].includes(op.status)) return;

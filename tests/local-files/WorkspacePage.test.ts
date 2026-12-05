@@ -7,7 +7,8 @@ import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
-import { renderWorkspacePage, WORKSPACE_SCRIPT } from "../../src/local-files/WorkspacePage.js";
+import { highlightRecordedPatch } from "../../src/local-files/GitDiffPreview.js";
+import { renderWorkspacePage, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "../../src/local-files/WorkspacePage.js";
 import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
 import * as webTitles from "../../src/local-files/WebPageTitle.js";
 
@@ -30,15 +31,75 @@ function git(root: string, ...args: string[]) {
     env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, "absent-global-config") } });
 }
 
+test("signed project events invalidate Git results and unchanged pages require no JSON transfer", async () => {
+  const { root, url } = await viewer();
+  git(root, "init"); fs.mkdirSync(path.join(root,"src")); fs.writeFileSync(path.join(root,"src","base.txt"),"base\n");
+  git(root,"add","src/base.txt");
+  const events = api(url,"events"), invalid = new URL(events);
+  invalid.searchParams.set("path",path.dirname(root));
+  expect((await fetch(invalid)).status).toBe(403);
+  expect((await fetch(events,{ headers:{ Origin:"https://unrelated.example" } })).status).toBe(403);
+  const stream = await fetch(events,{ signal:AbortSignal.timeout(15_000) });
+  const reader = stream.body!.getReader(), decoder = new TextDecoder();
+  let buffered = "";
+  type Notice = { paths?: string[]; git?: boolean; reset?: boolean };
+  const next = async (kind: string, accept: (notice: Notice) => boolean = () => true) => {
+    for (;;) {
+      const boundary = buffered.indexOf("\n\n");
+      if (boundary >= 0) {
+        const frame = buffered.slice(0,boundary); buffered = buffered.slice(boundary+2);
+        if (frame.includes(`event: ${kind}\n`)) {
+          const notice: Notice = JSON.parse(frame.split("\ndata: ")[1]!);
+          if (accept(notice)) return notice;
+        }
+        continue;
+      }
+      const item = await reader.read();
+      if (item.done) throw new Error("Workspace event stream ended before " + kind);
+      buffered += decoder.decode(item.value,{stream:true});
+    }
+  };
+  try {
+    await next("ready");
+    const target = api(url,"tree","",{ prefetch:"1" });
+    const first = await fetch(target,{ headers:{ "Save-Data":"on" } });
+    const etag = first.headers.get("etag")!;
+    expect(etag).toBeTruthy(); expect(await first.json()).not.toHaveProperty("preloaded");
+    const unchanged = await fetch(target,{ headers:{ "Save-Data":"on", "If-None-Match":etag } });
+    expect(unchanged.status).toBe(304); expect(await unchanged.text()).toBe("");
+    await (await fetch(api(url,"tree","src"))).json();
+    const summary = await (await fetch(api(url,"changes-summary"))).json();
+    expect(summary).toMatchObject({ totalChanges:1, repository:true }); expect(summary).not.toHaveProperty("entries");
+    const change = next("change", frame => Boolean(frame.reset || frame.paths?.includes("src/added.txt")));
+    fs.writeFileSync(path.join(root,"src","added.txt"),"only a filename may be sent\n");
+    const notice = await change;
+    expect(JSON.stringify(notice)).not.toContain("only a filename");
+    const changed = await fetch(target,{ headers:{ "Save-Data":"on", "If-None-Match":etag } });
+    expect(changed.status).toBe(200);
+    expect((await changed.json()).entries[0]).toMatchObject({ path:"src", changes:2 });
+    const staging = next("change", frame => frame.git === true);
+    git(root,"add","src/added.txt");
+    expect(await staging).toMatchObject({ git:true });
+    const list = await (await fetch(api(url,"changes","src"))).json();
+    expect(list.entries.find((entry: { path:string }) => entry.path === "src/added.txt")).toMatchObject({ index:"A" });
+  } finally { await reader.cancel(); }
+},20_000);
+
 test("renders Markdown and highlighted fences while local links and images remain inside the project", async () => {
   const { root, url } = await viewer(), outside = directory(); fs.writeFileSync(path.join(outside, "secret.md"), "secret");
   fs.writeFileSync(path.join(root, "code.ts"), "const value = 1;\n"); fs.writeFileSync(path.join(root, "image.png"), Buffer.from([137, 80, 78, 71, 0]));
   fs.symlinkSync(outside, path.join(root, "escape"), process.platform === "win32" ? "junction" : "dir");
   const source = ["# 项目文档", "", "**正文** 与 *强调*", "", "~~~typescript", 'const message = "hello";', "~~~", "", "| 名称 | 值 |", "| --- | --- |", "| 项目 | 正常 |", "", "[代码](code.ts#L1)", "![图片](image.png)", "[越界](escape/secret.md)", "![越界图片](escape/secret.md)", "[Git](.git/config)", "[危险](javascript:alert(1))", "<script>window.unsafe=true</script>"].join("\n");
   fs.writeFileSync(path.join(root, "README.md"), source);
-  const response = await fetch(api(url, "file", "README.md")); expect(response.status).toBe(200);
+  const targetFile = api(url, "file", "README.md");
+  const response = await fetch(targetFile); expect(response.status).toBe(200);
   const data = await response.json(), document = parseHTML(data.html).document;
+  const unchanged = await fetch(targetFile, { headers: { "If-None-Match": response.headers.get("etag")! } });
+  expect(unchanged.status).toBe(304); expect(await unchanged.text()).toBe("");
   expect(document.querySelector(".markdown-body h1")!.textContent).toBe("项目文档"); expect(document.querySelector("strong")!.textContent).toBe("正文");
+  expect(document.querySelector(".markdown-body h1")?.getAttribute("data-source-start")).toBe("1");
+  expect(document.querySelector(".markdown-code-block")?.closest("[data-source-start]")?.getAttribute("data-source-end")).toBe("7");
+  expect(document.querySelector(".markdown-table-scroll table")?.getAttribute("data-source-start")).toBe("9");
   expect(document.querySelector(".markdown-code-block .hljs-keyword")!.textContent).toBe("const"); expect(document.querySelector(".markdown-table-scroll table")).not.toBeNull();
   expect(document.querySelector("script,[onclick], [href^='javascript:'], [src*='escape'], [href*='escape'], [href*='.git']")).toBeNull();
   expect(document.querySelector("[data-view-panel=code], .code")).toBeNull();
@@ -59,8 +120,13 @@ test("shows complete highlighted file versions for each Diff scope, including mu
   const current = [...staged]; current[80] = "const keep42 = 999;"; fs.writeFileSync(path.join(root, "file.ts"), current.join("\n") + "\n");
   const index = fs.readFileSync(path.join(root, ".git/index"));
   for (const [mode, before, after] of [["all", previous, current], ["staged", previous, staged], ["unstaged", staged, current]] as const) {
-    const response = await fetch(api(url, "diff", "file.ts", { mode })); expect(response.status).toBe(200);
+    const target = api(url, "diff", "file.ts", { mode });
+    const response = await fetch(target); expect(response.status).toBe(200);
     const document = parseHTML((await response.json()).html).document;
+    if (mode === "all") {
+      const unchanged = await fetch(target, { headers: { "If-None-Match": response.headers.get("etag")! } });
+      expect(unchanged.status).toBe(304); expect(await unchanged.text()).toBe("");
+    }
     const texts = (selector: string) => [...document.querySelectorAll(selector)].map((line) => line.querySelector(".diff-text")!.textContent);
     expect(texts(".line:not(.diff-addition)")).toEqual(before); expect(texts(".line:not(.diff-deletion)")).toEqual(after);
     expect(document.querySelector("#L1 .hljs-comment")).not.toBeNull(); expect(document.querySelector("#L10 .hljs-comment")).not.toBeNull();
@@ -92,6 +158,17 @@ test("serves a scoped workspace and offers it from Turn Preview without replacin
   expect(response.status).toBe(200); expect(response.headers.get("cache-control")).toBe("no-store");
   const { document } = parseHTML(html); expect(document.querySelector("agentbot-workspace")).not.toBeNull();
   expect(document.body.dataset.root).toBe(root); expect(document.querySelector("script")?.getAttribute("src")).toBe("/assets/workspace.js");
+  const scriptHead = await fetch(new URL("/assets/workspace.js", url), { method: "HEAD" });
+  expect(document.body.dataset.workspaceRevision).toBe(WORKSPACE_REVISION);
+  expect(scriptHead.headers.get(WORKSPACE_REVISION_HEADER)).toBe(WORKSPACE_REVISION);
+  expect(document.body.dataset.workspaceInstance).toBe(WORKSPACE_INSTANCE);
+  expect(scriptHead.headers.get(WORKSPACE_INSTANCE_HEADER)).toBe(WORKSPACE_INSTANCE);
+  expect(scriptHead.headers.get("cache-control")).toBe("no-store");
+  const icon = document.querySelector('link[rel="icon"]');
+  expect(icon?.getAttribute("href")).toBe("/assets/agent-bot.ico");
+  const iconResponse = await fetch(new URL(icon!.getAttribute("href")!, url));
+  expect(iconResponse.headers.get("content-type")).toBe("image/x-icon");
+  expect(Buffer.from(await iconResponse.arrayBuffer()).subarray(0, 4)).toEqual(Buffer.from([0, 0, 1, 0]));
   expect(await (await fetch(new URL("/assets/workspace.js", url))).text()).toBe(WORKSPACE_SCRIPT);
   const directoryPage = parseHTML(await (await fetch(server.createFileUrl(root)!)).text()).document;
   expect(directoryPage.querySelector('a[href="' + url.toString() + '"]')!.textContent).toBe("打开项目工作台");
@@ -224,9 +301,9 @@ test("serves only the requested changed directory while the project counter incl
 
 function submitAddress(document: Document) { const input = document.querySelector('.workspace-address input') as HTMLInputElement; input.dispatchEvent(Object.assign(new document.defaultView!.Event('keydown'), { key: 'Enter' })); }
 type WorkspaceHistoryState = { workspace: string; index: number; url?: string; route: { pane: string; listMode: string; view: string; tab: { path: string; kind: string; mode: string; original?: string } | null }; position: { listScrollTop: number; scrollTop: number; scrollLeft: number } };
-type WorkspaceResponse = { ok: boolean; json(): Promise<unknown> };
-function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>(), appBase?: string) {
-  const { document, window } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js", appBase));
+type WorkspaceResponse = { ok: boolean; status?: number; headers?: Headers; json(): Promise<unknown> };
+function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL, init?: RequestInit) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>(), appBase?: string, sessionStorage = new Map<string,string>(), mobile = false, embedded = false, locale?: { language?: string; platform?: string }) {
+  const { document, window } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js", appBase, embedded));
   window.requestAnimationFrame = (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()),0) as unknown as number;
   window.cancelAnimationFrame = (id: number) => clearTimeout(id);
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -234,7 +311,12 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   window.getSelection = () => null;
   Object.defineProperty(window.HTMLElement.prototype, "open", { configurable: true,
     get(this: HTMLElement) { return this.hasAttribute("open"); }, set(this: HTMLElement, value: boolean) { this.toggleAttribute("open", value); } });
-  const location = new URL(initialUrl || "http://localhost/workspace/token?path=/project"); if (initialEntry) location.searchParams.set("entry", initialEntry);
+  Object.defineProperties(window.HTMLElement.prototype, {
+    showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true; } },
+    close: { configurable: true, value(this: HTMLDialogElement) { this.open = false; } },
+  });
+  const location = Object.assign(new URL(initialUrl || "http://localhost/workspace/token?path=/project"), { reload: vi.fn() });
+  if (initialEntry) location.searchParams.set("entry", initialEntry);
   const entries: (WorkspaceHistoryState | null)[] = [initialState], urls = [location.toString()]; let index = 0;
   const history = {
     get state() { return entries[index]; }, get length() { return entries.length; },
@@ -248,8 +330,11 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   };
   Object.defineProperty(window, "history", { value: history, configurable: true });
   Object.defineProperty(window, "location", { value: location, configurable: true });
-  Object.defineProperty(window, "localStorage", { value: {getItem:(key:string)=>storage.get(key) ?? null,setItem:(key:string,value:string)=>{storage.set(key,value);}}, configurable: true });
+  for (const [key, data] of [["localStorage", storage], ["sessionStorage", sessionStorage]] as const) {
+    Object.defineProperty(window, key, { value: { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => { data.set(key, value); } }, configurable: true });
+  }
   Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+  Object.defineProperty(window, "matchMedia", { value: (query: string) => ({ matches: mobile && query === "(pointer: coarse)" }), configurable: true });
   const observers: TestIntersectionObserver[] = [];
   class TestIntersectionObserver {
     target?: Element;
@@ -268,7 +353,7 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
     disconnect() { this.disconnected = true; }
     fire() { if (!this.disconnected) this.callback(); }
   }
-  const fetcher = vi.fn(response || (async (input: URL): Promise<WorkspaceResponse> => {
+  const fetcher = vi.fn(response || (async (input: URL, _init?: RequestInit): Promise<WorkspaceResponse> => {
     const url = new URL(String(input)), name = url.searchParams.get("api");
     if (name === "tree") return { ok: true, json: async () => ({ entries: [{ name: "file.ts", path: "file.ts", directory: false }], total: 1, page: 0, totalPages: 1 }) };
     if (name === "changes") return { ok: true, json: async () => ({ entries: [{ name: "file.ts", path: "file.ts", directory: false, index: "M", worktree: "M" }], total: 1, totalChanges: 1, page: 0, totalPages: 1, branch: "main", repository: true }) };
@@ -280,9 +365,25 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
     }
     return { ok: true, json: async () => ({ html: '<pre class="code">' + name + ':' + url.searchParams.get("mode") + '</pre>', canViewFile: true }) };
   }));
-  class TestEventSource { addEventListener() {} close() {} }
-  runInNewContext(WORKSPACE_SCRIPT, { document, window, HTMLElement: window.HTMLElement, customElements: window.customElements,
-    CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: fetcher, AbortController, EventSource: TestEventSource, IntersectionObserver: TestIntersectionObserver, ResizeObserver: TestResizeObserver, setTimeout, clearTimeout });
+  const eventSources: TestEventSource[] = [];
+  class TestEventSource {
+    private handlers = new Map<string, (event: { data: string; lastEventId: string }) => void>();
+    constructor(readonly url: URL) { eventSources.push(this); }
+    onerror?: () => void;
+    addEventListener(kind: string, callback: (event: { data: string; lastEventId: string }) => void) { this.handlers.set(kind, callback); }
+    emit(kind: string, data?: unknown, version = 1) { this.handlers.get(kind)?.({ data: JSON.stringify(data), lastEventId: String(version) }); }
+    close() { this.handlers.clear(); }
+  }
+  class TestFileReader {
+    result?: string;
+    onload?: () => void;
+    readAsDataURL(file: File & { data?: string }) {
+      if (file.data !== undefined) { this.result = `data:${file.type};base64,${file.data}`; this.onload?.(); return; }
+      void file.arrayBuffer().then(bytes => { this.result = `data:${file.type};base64,${Buffer.from(bytes).toString("base64")}`; this.onload?.(); });
+    }
+  }
+  runInNewContext(WORKSPACE_SCRIPT, { document, window, navigator: { language: document.documentElement.lang, ...locale }, HTMLElement: window.HTMLElement, customElements: window.customElements,
+    CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: fetcher, AbortController, EventSource: TestEventSource, IntersectionObserver: TestIntersectionObserver, ResizeObserver: TestResizeObserver, File, FileReader: TestFileReader, setTimeout, clearTimeout });
   const files = document.querySelector("workspace-files") as HTMLElement & { controllers: Set<AbortController> };
   const app = document.querySelector("agentbot-workspace") as HTMLElement;
   Object.defineProperty(window.HTMLElement.prototype, "clientHeight", { configurable: true, get(this: HTMLElement) {
@@ -292,8 +393,418 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   navigation.scrollTop = 0;
   Object.defineProperty(content, "clientHeight", { configurable: true, get: () => app.dataset.pane === "files" && files.dataset.view === "content" ? 600 : 0 });
   Object.defineProperty(navigation, "clientHeight", { get: () => app.dataset.pane === "files" && files.dataset.view === "list" ? 600 : 0 });
-  return { document, files, fetcher, history, observers, resizeObservers, storage };
+  return { document, files, fetcher, history, location, observers, resizeObservers, storage, get eventSources() { return eventSources.filter(source => !source.url.searchParams.has('api')); }, fileEvents: eventSources };
 }
+
+function openFilePalette(document: Document, modifier: "ctrlKey" | "metaKey" = "ctrlKey", shiftKey = false) {
+  const window = document.defaultView!;
+  const event = Object.assign(new window.Event("keydown", { cancelable: true }), { key: shiftKey ? "P" : "p", [modifier]: true, shiftKey });
+  window.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(true);
+}
+
+test("Ctrl+P and Cmd+P open the file palette and recent visits survive closing a tab and reloading", async () => {
+  const storage = new Map<string, string>();
+  const f = client(null, "file.ts", undefined, undefined, "/project", storage);
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector(".content-body")?.textContent).toContain("file:"));
+    const dialog = f.document.querySelector<HTMLDialogElement>(".workspace-command-palette")!;
+    const window = f.document.defaultView!;
+    openFilePalette(f.document);
+    const input = dialog.querySelector("input")!;
+    expect(dialog.open).toBe(true);
+    expect(input.value).toBe("");
+    expect(dialog.querySelector(".command-palette-option")?.textContent).toBe("file.ts");
+    input.value = "one.ts"; input.dispatchEvent(new window.Event("input"));
+    await vi.waitFor(() => expect(dialog.querySelector(".command-palette-option")?.textContent).toBe("one.ts"));
+    input.dispatchEvent(Object.assign(new window.Event("keydown", { cancelable: true }), { key: "Enter" }));
+    expect(dialog.open).toBe(false);
+    expect(f.history.state?.route.tab?.path).toBe("one.ts");
+    await vi.waitFor(() => expect(f.document.querySelector(".content-body")?.textContent).toContain("file:"));
+    f.document.querySelector<HTMLElement>('.close-tab[aria-label="关闭 one.ts"]')!.click();
+    openFilePalette(f.document, "metaKey");
+    expect([...dialog.querySelectorAll(".command-palette-option")].map(option => option.textContent)).toEqual(["file.ts","one.ts"]);
+    dialog.dispatchEvent(new window.Event("cancel", { cancelable: true }));
+    expect(dialog.open).toBe(false);
+  } finally { f.document.body.replaceChildren(); }
+  const reloaded = client(null, "", undefined, undefined, "/project", storage);
+  try {
+    openFilePalette(reloaded.document);
+    const dialog = reloaded.document.querySelector<HTMLDialogElement>(".workspace-command-palette")!;
+    expect(dialog.querySelectorAll(".command-palette-option")).toHaveLength(2);
+    const input = dialog.querySelector("input")!;
+    input.dispatchEvent(Object.assign(new reloaded.document.defaultView!.Event("keydown"), { key: "ArrowDown" }));
+    expect(dialog.querySelector('[aria-selected="true"]')?.textContent).toBe("one.ts");
+    input.dispatchEvent(Object.assign(new reloaded.document.defaultView!.Event("keydown"), { key: "Enter" }));
+    expect(reloaded.history.state?.route.tab?.path).toBe("one.ts");
+  } finally { reloaded.document.body.replaceChildren(); }
+});
+
+test("keeps file search empty states and keyboard selection separate from the result rows", async () => {
+  const f = client(null, "", undefined, async (url) => {
+    const query = url.searchParams.get("query");
+    if (query === "nested") return { ok: true, json: async () => ({ entries: [{ path: "src/nested/one.ts" }, { path: "lib/nested/two.ts" }] }) };
+    return { ok: true, json: async () => ({ entries: [], total: 0, page: 0, totalPages: 1 }) };
+  });
+  try {
+    const { document } = f, window = document.defaultView!;
+    openFilePalette(document);
+    const dialog = document.querySelector<HTMLDialogElement>(".workspace-command-palette")!;
+    const input = dialog.querySelector("input")!, list = dialog.querySelector<HTMLElement>("[role=listbox]")!;
+    const status = dialog.querySelector<HTMLElement>("[role=status]")!;
+    const query = (value: string) => { input.value = value; input.dispatchEvent(new window.Event("input")); };
+    expect(dialog.getAttribute("aria-label")).toBe("打开文件");
+    expect(list.getAttribute("aria-label")).toBe("匹配文件");
+    expect(list.hidden).toBe(true);
+    expect(status.textContent).toContain("没有最近打开的文件");
+    expect(dialog.querySelector("h2, h3, kbd, .command-palette-search > svg")).toBeNull();
+    query("nested"); expect(status.textContent).toContain("正在搜索");
+    await vi.waitFor(() => expect(list.children).toHaveLength(2));
+    expect(list.hidden).toBe(false); expect(status.hidden).toBe(true);
+    expect(list.querySelector(".command-palette-name")?.textContent).toBe("one.ts");
+    expect(list.querySelector(".command-palette-path")?.textContent).toBe("src/nested");
+    input.dispatchEvent(Object.assign(new window.Event("keydown"), { key: "ArrowDown" }));
+    const selected = list.querySelector('[aria-selected="true"]')!;
+    expect(selected.querySelector(".command-palette-name")?.textContent).toBe("two.ts");
+    expect(input.getAttribute("aria-activedescendant")).toBe(selected.id);
+    query("missing");
+    await vi.waitFor(() => expect(status.textContent).toContain("没有匹配的文件"));
+    expect(list.hidden).toBe(true); expect(input.getAttribute("aria-expanded")).toBe("false");
+    expect(input.hasAttribute("aria-activedescendant")).toBe(false);
+    input.dispatchEvent(Object.assign(new window.Event("keydown"), { key: "Enter" }));
+    expect(dialog.open).toBe(true);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("the header palette groups actionable commands above recent files and searches as soon as typing starts", async () => {
+  const f = client(null, "file.ts");
+  try {
+    const { document } = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelector(".content-body")?.textContent).toContain("file:"));
+    const launch = document.querySelector<HTMLButtonElement>(".workspace-header .open-command-palette")!;
+    expect(launch.nextElementSibling?.classList.contains("workspace-title")).toBe(true);
+    launch.click();
+    const dialog = document.querySelector<HTMLDialogElement>(".workspace-command-palette")!;
+    const input = dialog.querySelector("input")!;
+    const groups = () => [...dialog.querySelectorAll('[role="group"]')];
+    const options = () => [...dialog.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+    const query = (value: string) => { input.value = value; input.dispatchEvent(new window.Event("input")); };
+    expect(launch.getAttribute("aria-controls")).toBe(dialog.id);
+    expect(dialog.open).toBe(true);
+    expect(groups().map(group => group.getAttribute("aria-label"))).toEqual(["常用命令","最近打开的文件"]);
+    expect([...groups()[0]!.children].map(option => option.textContent)).toContain("新建标签");
+    expect(groups()[1]!.textContent).toBe("file.ts");
+    input.dispatchEvent(Object.assign(new window.Event("keydown"), { key: "ArrowUp" }));
+    expect(document.getElementById(input.getAttribute("aria-activedescendant")!)?.textContent).toBe("file.ts");
+
+    query("two.ts");
+    await vi.waitFor(() => expect(options().map(option => option.textContent)).toEqual(["two.ts"]));
+    expect(groups()).toHaveLength(0);
+    query("");
+    expect(groups()).toHaveLength(2);
+    openFilePalette(document, "metaKey");
+    expect(dialog.open).toBe(true);
+    expect(options().map(option => option.textContent)).toEqual(["file.ts"]);
+    dialog.querySelector<HTMLButtonElement>(".command-palette-close")!.click();
+    launch.click();
+    options().find(option => option.querySelector(".command-palette-command-name")?.textContent === "查找文件")!.click();
+    expect(dialog.open).toBe(true);
+    expect(options().map(option => option.textContent)).toEqual(["file.ts"]);
+    dialog.querySelector<HTMLButtonElement>(".command-palette-close")!.click();
+
+    document.querySelector<HTMLButtonElement>(".toggle-files")!.click();
+    launch.click();
+    options().find(option => option.textContent === "新建标签")!.click();
+    expect(dialog.open).toBe(false);
+    expect(document.querySelector("agentbot-workspace")!.getAttribute("data-files-collapsed")).toBe("false");
+    expect(document.querySelector(".workspace-launchpad")).not.toBeNull();
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each([
+  ["Win32", "Ctrl+P", "Ctrl+Shift+P", "Control+P"],
+  ["MacIntel", "⌘P", "⇧⌘P", "Meta+P"],
+])("shows bound shortcuts on %s without adding visible section titles", (platform, files, commands, accessibleFiles) => {
+  const f = client(null, "", undefined, undefined, "/project", undefined, undefined, undefined, false, false, {language:"en-US",platform});
+  try {
+    const {document} = f;
+    document.querySelector<HTMLButtonElement>(".open-command-palette")!.click();
+    const dialog = document.querySelector(".workspace-command-palette")!;
+    const badges = () => [...dialog.querySelectorAll("kbd")].map(node => node.textContent);
+    expect(badges()).toEqual([files,commands]);
+    openFilePalette(document, "ctrlKey", true);
+    const group = dialog.querySelector(".command-palette-all")!;
+    expect(group.getAttribute("aria-label")).toBe("All Commands");
+    expect(group.textContent).not.toContain("All Commands");
+    expect(badges()).toEqual([files]);
+    const bound = group.querySelector("[aria-keyshortcuts]")!;
+    expect(bound.getAttribute("aria-keyshortcuts")).toBe(accessibleFiles);
+    expect(bound.querySelector(".command-palette-command-name")?.textContent).toBe("Go to File");
+    expect(bound.lastElementChild?.tagName).toBe("KBD");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("command search works from both shortcuts and the input prefix with bilingual matching", () => {
+  const f = client(null, "", undefined, undefined, "/project", undefined, undefined, undefined, false, false, {language:"zh-CN"});
+  try {
+    const { document } = f, window = document.defaultView!;
+    const dialog = document.querySelector<HTMLDialogElement>(".workspace-command-palette")!, input = dialog.querySelector("input")!;
+    const options = (group: string) => [...dialog.querySelectorAll(`${group} [role=option]`)].map(option => option.textContent);
+    const query = (value: string) => { input.value = value; input.dispatchEvent(new window.Event("input")); };
+    openFilePalette(document, "ctrlKey", true);
+    expect(dialog.open).toBe(true);
+    expect(input.value).toBe(">");
+    expect(dialog.querySelector(".command-palette-primary")).toBeNull();
+    expect(options(".command-palette-all")).toContain("新建标签New Tab");
+    expect(options(".command-palette-all")).toContain("刷新文件Refresh Files");
+    query(">新建 tab");
+    expect(options(".command-palette-primary")).toEqual(["新建标签New Tab"]);
+    expect(options(".command-palette-all")).toEqual(["新建标签New Tab"]);
+    query("＞refresh");
+    expect(options(".command-palette-primary")).toEqual([]);
+    expect(options(".command-palette-all")).toEqual(["刷新文件Refresh Files"]);
+    expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.has("query"))).toBe(false);
+    query("");
+    expect(dialog.getAttribute("aria-label")).toBe("打开文件");
+    openFilePalette(document, "metaKey", true);
+    expect(input.value).toBe(">");
+    openFilePalette(document, "metaKey");
+    expect(input.value).toBe("");
+    expect(dialog.querySelector(".command-palette-all")).toBeNull();
+    query(">does not exist");
+    expect(dialog.querySelector('[role=status]')?.textContent).toBe("没有匹配的命令");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("command search displays only English outside Chinese locales and keeps the five most recent commands after reload", () => {
+  const storage = new Map<string,string>();
+  const f = client(null, "", undefined, undefined, "/project", storage, undefined, undefined, false, false, {language:"fr-FR"});
+  try {
+    const {document} = f, window = document.defaultView!;
+    const dialog = document.querySelector<HTMLDialogElement>(".workspace-command-palette")!, input = dialog.querySelector("input")!;
+    openFilePalette(document, "metaKey", true);
+    expect(dialog.getAttribute("aria-label")).toBe("Search Commands");
+    expect(input.getAttribute("aria-label")).toBe("Search commands");
+    expect(dialog.querySelector(".command-palette-all")?.getAttribute("aria-label")).toBe("All Commands");
+    expect(dialog.textContent).not.toMatch(/\p{Script=Han}/u);
+    input.value = ">新建"; input.dispatchEvent(new window.Event("input"));
+    expect(dialog.querySelector('[role=status]')?.textContent).toBe("No matching commands");
+    dialog.querySelector<HTMLButtonElement>(".command-palette-close")!.click();
+    for (const name of ["Go to File","New Tab","Show File Explorer","View Git Changes","Refresh Files","Switch to Dark Theme","New Tab"]) {
+      openFilePalette(document, "ctrlKey", true);
+      const commands = [...dialog.querySelectorAll<HTMLButtonElement>(".command-palette-all [role=option]")];
+      commands.find(command => command.querySelector(".command-palette-command-name")?.textContent === name)!.click();
+    }
+  } finally { f.document.body.replaceChildren(); }
+
+  const reloaded = client(null, "", undefined, undefined, "/project", storage, undefined, undefined, false, false, {language:"en-US"});
+  try {
+    openFilePalette(reloaded.document, "ctrlKey", true);
+    const recent = reloaded.document.querySelector(".command-palette-primary")!;
+    expect(recent.getAttribute("aria-label")).toBe("Recently Used");
+    expect([...recent.querySelectorAll("[role=option]")].map(option => option.textContent)).toEqual([
+      "New Tab","Switch to Light Theme","Refresh Files","View Git Changes","Show File Explorer",
+    ]);
+    expect(reloaded.document.querySelector(".command-palette-all")?.textContent).toContain("Go to File");
+  } finally { reloaded.document.body.replaceChildren(); }
+});
+
+test("new palette searches cancel pending reads and ignore results that arrive out of order", async () => {
+  let old: { resolve(data: WorkspaceResponse): void; signal?: AbortSignal | null } | undefined;
+  const f = client(null, "", undefined, async (url, init) => {
+    const query = url.searchParams.get("query");
+    if (query === "old") return new Promise(resolve => { old = { resolve, signal: init?.signal }; });
+    if (query === "new") return { ok: true, json: async () => ({ entries: [{ path: "new.txt" }] }) };
+    return { ok: true, json: async () => ({ entries: [], total: 0, page: 0, totalPages: 1 }) };
+  });
+  try {
+    openFilePalette(f.document);
+    const dialog = f.document.querySelector<HTMLDialogElement>(".workspace-command-palette")!;
+    const input = dialog.querySelector("input")!;
+    const search = (query: string) => { input.value = query; input.dispatchEvent(new f.document.defaultView!.Event("input")); };
+    search("old");
+    await vi.waitFor(() => expect(old).toBeDefined());
+    search("new");
+    expect(old?.signal?.aborted).toBe(true);
+    await vi.waitFor(() => expect(dialog.querySelector(".command-palette-option")?.textContent).toBe("new.txt"));
+    old?.resolve({ ok: true, json: async () => ({ entries: [{ path: "old.txt" }] }) });
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    expect(dialog.querySelector(".command-palette-option")?.textContent).toBe("new.txt");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("a new Workspace draft inherits the open project and submits only after its first Prompt", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const mutations: Array<{ route: string; body: Record<string, unknown> }> = [];
+  const f = client(null, "", workspace + "&task=task-a", async (url, init) => ({ ok: true, json: async () => {
+    if (url.pathname === base + "/session") return { csrf: "test-grant" };
+    if (url.pathname === base + "/task-agents") return { agents: [{ name: "codex", title: "Codex" }], defaultAgent: "codex" };
+    if (init?.method === "POST") {
+      mutations.push({ route: url.pathname, body: JSON.parse(String(init.body)) });
+      if (url.pathname.endsWith("/tasks")) return { id: "task-new" };
+      if (url.pathname.endsWith("/operation")) return { status: "accepted" };
+    }
+    if (url.pathname === base + "/tasks") return { groups: [] };
+    if (url.pathname === base + "/task") return {
+      task: { id: url.searchParams.get("task"), agent: "codex", project: { id: "/project", name: "project", root: "/project" }, workspace }, turns: [],
+    };
+    return { entries: [], total: 0, page: 0, totalPages: 1 };
+  } }), "/project", undefined, base);
+  try {
+    const click = (selector: string) => f.document.querySelector<HTMLElement>(selector)!.click();
+    await vi.waitFor(() => expect(f.document.querySelector("[data-has-task=true]")).not.toBeNull());
+    click(".session-new-task");
+    expect(f.document.querySelector<HTMLElement>(".session-draft-project")!.dataset.tooltip).toBe("/project");
+    click(".session-clear-project");
+    expect(f.document.querySelector(".session-draft-project")?.textContent).toBe("选择项目目录");
+    click(".session-draft-project");
+    const project = f.document.querySelector<HTMLInputElement>(".session-form-dialog input")!;
+    project.value = "/other-project";
+    project.form?.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
+    if (!project.form) project.closest("form")!.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
+    expect(f.document.querySelector<HTMLElement>(".session-draft-project")!.dataset.tooltip).toBe("/other-project");
+    expect(mutations).toEqual([]);
+    const input = f.document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    input.value = "First Prompt";
+    input.dispatchEvent(new f.document.defaultView!.Event("input"));
+    const picker = f.document.querySelector<HTMLInputElement>('.session-composer input[type="file"]')!;
+    expect(picker.hasAttribute("accept")).toBe(false);
+    Object.defineProperty(picker, "files", { value: [{ name: "example.bin", type: "application/octet-stream", size: 2, data: "AP8=" }] });
+    picker.dispatchEvent(new f.document.defaultView!.Event("change"));
+    expect(f.document.querySelector(".session-file-label")?.textContent).toBe("example.bin");
+    await vi.waitFor(() => expect(f.document.querySelector<HTMLButtonElement>(".session-composer .session-primary")?.disabled).toBe(false));
+    f.document.querySelector(".session-composer")!.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
+    await vi.waitFor(() => expect(mutations.map(item => item.route)).toEqual([base + "/tasks", base + "/operation"]));
+    expect(mutations[0]!.body).toMatchObject({ title: "First Prompt", agent: "codex", directory: "/other-project" });
+    expect(mutations[1]!.body).toMatchObject({ task: "task-new", text: "First Prompt", request: mutations[0]!.body.request,
+      files: [{ name: "example.bin", data: "AP8=" }] });
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each([false, true])("reloads a new Workspace revision once with a saved task draft (%s)", async (newDraft) => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const sessionStorage = new Map<string,string>();
+  let revision = WORKSPACE_REVISION, authenticated = true;
+  const f = client(null,"",`http://localhost${base}?task=task-a&kind=diff&entry=src%2Fmain.ts`,async (url,init) => {
+    const json = (data: unknown, version?: string): WorkspaceResponse => ({ok:true,json:async () => data,
+      headers:version ? new Headers({[WORKSPACE_REVISION_HEADER]:version}) : undefined});
+    if (init?.method === "HEAD") return json(undefined,revision);
+    if (url.pathname === base+"/session") return json({auth:"automatic",csrf:authenticated?"test-grant":undefined},revision);
+    if (url.pathname === base+"/login") { authenticated = true; return json({csrf:"new-grant"}); }
+    if (url.pathname === base+"/tasks") return json({groups:[]});
+    if (url.pathname === base+"/task-agents") return json({agents:[{name:"codex"}],defaultAgent:"codex"});
+    if (url.pathname === base+"/task") return json({task:{id:"task-a",title:"Task",agent:"codex",
+      project:{name:"project",root:"/project"},workspace},turns:[]});
+    if (url.searchParams.get("api") === "diff") return json({html:"<pre>Diff</pre>"});
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"",undefined,base,sessionStorage);
+  try {
+    const {document} = f, window = document.defaultView!;
+    const editor = () => document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const online = () => window.dispatchEvent(new window.Event("online"));
+    await vi.waitFor(() => expect(f.history.state?.route.tab?.path).toBe("src/main.ts"));
+    editor().value = "Saved text";
+    editor().dispatchEvent(new window.Event("input"));
+    online();
+    await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([,init])=>init?.method === "HEAD")).toBe(true));
+    expect(f.location.reload).not.toHaveBeenCalled();
+    const initialEditor = editor();
+    if (newDraft) {
+      document.querySelector<HTMLElement>(".session-new-task")!.click();
+      editor().value = "New task text";
+      editor().dispatchEvent(new window.Event("input"));
+    }
+    revision = revision.replace(/^./u, revision.startsWith("a") ? "b" : "a");
+    authenticated = false;
+    f.eventSources.at(-1)!.onerror!();
+    await vi.waitFor(() => expect(f.location.reload).toHaveBeenCalledTimes(1));
+    if (newDraft) expect(JSON.parse(sessionStorage.get('agentbot-workspace-new-draft:'+base)!)).toMatchObject({active:true,draft:{text:'New task text'}});
+    if (!newDraft) expect(editor()).toBe(initialEditor);
+    expect(f.location.searchParams.get("task")).toBe("task-a");
+    expect(f.location.searchParams.get("entry")).toBe("src/main.ts");
+    expect(sessionStorage.get("agentbot-workspace-draft:task-a")).toBe(JSON.stringify("Saved text"));
+    online();
+    expect(f.location.reload).toHaveBeenCalledTimes(1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("reloads when Workspace reconnects to a restarted service with the same asset revision", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const f = client(null,"",`http://localhost${base}?task=task-a&pane=chat`,async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"grant"};
+    if (url.pathname === base+"/task") return {task:{id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace},turns:[]};
+    return {groups:[]};
+  }}),"",undefined,base);
+  try {
+    await vi.waitFor(() => expect(f.eventSources).toHaveLength(1));
+    const stream = f.eventSources[0]!;
+    stream.emit("sync",{revision:WORKSPACE_REVISION,instance:WORKSPACE_INSTANCE});
+    expect(f.location.reload).not.toHaveBeenCalled();
+    stream.emit("sync",{revision:WORKSPACE_REVISION,instance:WORKSPACE_INSTANCE.replace(/^./u,WORKSPACE_INSTANCE.startsWith("a") ? "b" : "a")});
+    expect(f.location.reload).toHaveBeenCalledTimes(1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("restores cached directory pages immediately and patches live changes without replacing unaffected rows", async () => {
+  const storage = new Map<string,string>(), session = new Map<string,string>();
+  const item = (path: string,directory = false) => ({ name:path.split('/').at(-1),path,directory });
+  let moved = false;
+  const respond = async (url: URL): Promise<WorkspaceResponse> => {
+    const kind = url.searchParams.get("api"), entry = url.searchParams.get("entry");
+    const entries = kind === "changes" || entry ? [item(moved?"src/new.txt":"src/before.txt")]
+      : [item("src",true),item("stable.txt")];
+    return { ok:true,json:async()=>({ entries,total:entries.length,page:0,totalPages:1,totalChanges:moved?2:1,repository:true }) };
+  };
+  const initial = client(null,"",undefined,respond,"/project",storage,undefined,session);
+  try {
+    await vi.waitFor(() => expect(initial.files.querySelector("[data-directory=src]")).not.toBeNull());
+    const folder = initial.files.querySelector<HTMLDetailsElement>("[data-directory=src]")!;
+    folder.open = true; folder.dispatchEvent(new initial.document.defaultView!.Event("toggle"));
+    await vi.waitFor(() => expect(folder.querySelector('[data-file-path="src/before.txt"]')).not.toBeNull());
+  } finally { initial.document.body.replaceChildren(); }
+  const f = client(null,"",undefined,respond,"/project",storage,undefined,session);
+  try {
+    const root = f.files.querySelector("[data-directory=src]")!, stable = f.files.querySelector('[data-file-path="stable.txt"]');
+    expect(root.querySelector('[data-file-path="src/before.txt"]')).not.toBeNull();
+    expect(f.fetcher.mock.calls.filter(([url])=>url.searchParams.get("api") === "tree")).toHaveLength(0);
+    const history = f.history.length, stream = f.fileEvents[0]!;
+    moved = true; stream.emit("ready"); stream.emit("change",{ paths:["src/new.txt"] });
+    await vi.waitFor(() => expect(f.files.querySelector('[data-file-path="src/new.txt"]')).not.toBeNull());
+    expect(f.files.querySelector('[data-file-path="src/before.txt"]')).toBeNull();
+    expect(f.files.querySelector('[data-file-path="stable.txt"]')).toBe(stable);
+    expect(f.files.querySelector("[data-directory=src]")).toBe(root);
+    expect(root.hasAttribute("open")).toBe(true);
+    expect(f.history.length).toBe(history);
+    expect(f.files.querySelector(".count-badge")?.textContent).toBe("2");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("mobile reads neither speculative folders nor the inactive Git tree and sends validators for live updates", async () => {
+  const etag = '"directory-v1"';
+  const checked = vi.fn();
+  const response = async (url: URL, init?: RequestInit): Promise<WorkspaceResponse> => {
+    const kind = url.searchParams.get("api");
+    if (kind === "changes-summary") return { ok:true,json:async()=>({ totalChanges:2500,repository:true }) };
+    if (kind === "tree" && (init?.headers as Record<string,string> | undefined)?.["if-none-match"] === etag) {
+      checked(); return { ok:false,status:304,json:async()=>{ throw new Error("304 must not have a body"); } };
+    }
+    const entries = Array.from({length:100},(_,index)=>({ name:`dir-${index}`,path:`dir-${index}`,directory:true }));
+    return { ok:true,headers:new Headers({etag}),json:async()=>({ entries,total:2500,page:0,totalPages:25 }) };
+  };
+  const f = client(null,"",undefined,response,"/project",undefined,undefined,undefined,true);
+  try {
+    const tree = () => f.fetcher.mock.calls.filter(([url])=>url.searchParams.get("api") === "tree");
+    await vi.waitFor(() => expect(f.files.querySelectorAll("details[data-directory]")).toHaveLength(100));
+    const survivor = f.files.querySelector("[data-directory=dir-0]");
+    const stream = f.fileEvents[0]!; stream.emit("ready"); stream.emit("change",{ reset:true });
+    await vi.waitFor(() => expect(checked).toHaveBeenCalledOnce());
+    expect(tree()).toHaveLength(2);
+    expect(tree().every(([url])=>!url.searchParams.has("prefetch") && !url.searchParams.get("entry") && url.searchParams.get("page") === "0")).toBe(true);
+    expect(f.fetcher.mock.calls.some(([url])=>url.searchParams.get("api") === "changes")).toBe(false);
+    expect(f.files.querySelector("[data-directory=dir-0]")).toBe(survivor);
+    expect(f.files.querySelector(".count-badge")?.textContent).toBe("2500");
+  } finally { f.document.body.replaceChildren(); }
+});
 
 test.each(["files", "tasks", "chat"])("Preview mounts the task file panel before the task response and preserves the %s pane", async (pane) => {
   const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
@@ -324,6 +835,7 @@ test.each(["files", "tasks", "chat"])("Preview mounts the task file panel before
     expect(rootReads()).toHaveLength(1);
     expect(app.dataset.pane).toBe("files");
     expect(app.dataset.hasTask).not.toBe("true");
+    expect(f.document.title).toBe("project · AgentBot Workspace");
     expect(f.files.dataset.taskPanel).toBe("true");
     expect(app.querySelectorAll("workspace-files")).toHaveLength(1);
     const row = f.files.querySelector('[data-file-path="changed.ts"]');
@@ -335,6 +847,8 @@ test.each(["files", "tasks", "chat"])("Preview mounts the task file panel before
     finish({ ok: true, json: async () => ({ task: { id: "preview-task", title: "Preview task", project: { name: "project", root: "/project" }, workspace }, turns: [] }) });
     await vi.waitFor(() => expect(app.dataset.taskPending).toBe("false"));
     expect(app.dataset.hasTask).toBe("true");
+    expect(f.document.title).toBe("Preview task · project · AgentBot Workspace");
+    expect(app.querySelector(".workspace-title")?.textContent).toBe("project · Workspace");
     expect(app.dataset.pane).toBe(pane);
     const activePanel = app.querySelector("workspace-files[data-task-panel]:not([hidden])")!;
     expect(activePanel).toBe(f.files);
@@ -343,7 +857,7 @@ test.each(["files", "tasks", "chat"])("Preview mounts the task file panel before
     expect(activePanel.getAttribute("data-view")).toBe("list");
     expect(activePanel.querySelector('[data-list="changes"]')!.getAttribute("aria-pressed")).toBe("true");
     expect(activePanel.querySelector(".count-badge")?.textContent).toBe("123");
-    expect(row?.getAttribute("title")).toBe("changed.ts");
+    expect(row?.getAttribute("data-tooltip")).toBe("changed.ts");
     expect(rootReads()).toHaveLength(1);
     expect(f.history.length).toBe(historyLength);
     const url = new URL(f.document.defaultView!.location.href);
@@ -352,7 +866,287 @@ test.each(["files", "tasks", "chat"])("Preview mounts the task file panel before
   } finally { f.document.body.replaceChildren(); }
 });
 
-test("keeps the chat composer compact with inline actions and a floating jump to latest", async () => {
+test("task rows show local update dates, prompts and live statuses across loaded pages", async () => {
+  const base = "/workspace-app", project = { id:"project", name:"project", root:"/project", count:3 };
+  const today = new Date(), yesterday = new Date(today), older = new Date(today);
+  today.setHours(3,5,0,0); yesterday.setDate(yesterday.getDate()-1); older.setDate(older.getDate()-3);
+  const items = [
+    { id:"running", title:"正在修改的任务", updatedAt:today.toISOString(), status:"running", promptPreview:"检查 <文件>" },
+    { id:"recent", title:"昨天的任务", updatedAt:yesterday.toISOString(), status:"completed", promptPreview:"阅读说明" },
+    { id:"older", title:"更早的任务", updatedAt:older.toISOString(), status:"waiting_for_approval", promptPreview:"确认操作" },
+  ];
+  const f = client(null,"","http://localhost"+base,async url => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") {
+      if (!url.searchParams.has("project")) return json({groups:[project]});
+      return url.searchParams.get("after") === "recent" ? json({items:items.slice(2)})
+        : json({items:items.slice(0,2),more:true});
+    }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"",undefined,base);
+  try {
+    const row = (id: string) => f.document.querySelector<HTMLElement>(`[data-session-task="${id}"]`);
+    await vi.waitFor(() => expect(row("running")).not.toBeNull());
+    const date = (id: string) => row(id)?.querySelector("time");
+    const subtitle = (id: string) => row(id)?.querySelector(".session-task-subtitle")?.textContent;
+    expect(row("running")?.querySelector(".session-task-line > .session-task-title")?.textContent).toBe("正在修改的任务");
+    expect(date("running")?.textContent).toBe("03:05");
+    expect(date("running")?.getAttribute("datetime")).toBe(today.toISOString());
+    expect(date("recent")?.textContent).toBe("昨天");
+    expect(subtitle("running")).toBe("正在执行：检查 <文件>");
+    expect(subtitle("recent")).toBe("阅读说明");
+    expect(row("running")?.querySelector(".session-dot")?.getAttribute("data-status")).toBe("running");
+    f.document.querySelector<HTMLElement>(".session-task-rows .session-more")!.click();
+    await vi.waitFor(() => expect(subtitle("older")).toBe("等待确认：确认操作"));
+    expect(date("older")?.textContent).toMatch(new RegExp(`${older.getMonth()+1}月${older.getDate()}日$`));
+    items[0] = { ...items[0]!, status:"completed" };
+    items[2] = { ...items[2]!, status:"tool_running", promptPreview:"继续执行" };
+    f.eventSources[0]!.emit("tasks");
+    await vi.waitFor(() => expect(subtitle("older")).toBe("正在执行：继续执行"));
+    expect(subtitle("running")).toBe("检查 <文件>");
+    expect(row("running")?.querySelector(".session-dot")?.getAttribute("data-status")).toBe("completed");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("shows the current execution's settings and updates its timer until the turn settles", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = { id:"task-a", title:"Task", status:"running", model:"next-model", thinking:"low",
+    project:{id:"project",name:"project",root:"/project"},workspace };
+  const execution = { startedAt:Date.now()-90_000, model:"active-model", thinking:"xhigh" };
+  const turn = { id:"turn-a", status:"running", timeline:[] };
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/task") return json({task,head:turn.id,headStatus:turn.status,execution,turns:[turn]});
+    return json({groups:[]});
+  },"/project",undefined,base);
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(document.querySelector<HTMLElement>(".session-run-status")?.hidden).toBe(false));
+    const running = document.querySelector<HTMLElement>(".session-run-status")!;
+    const queue = running.nextElementSibling as HTMLElement;
+    expect(queue.classList.contains("session-prompt-queue")).toBe(true);
+    expect(queue.hidden).toBe(true);
+    expect(queue.nextElementSibling?.classList.contains("session-composer")).toBe(true);
+    expect(running.querySelector(".session-run-model")?.textContent).toBe("模型 active-model");
+    expect(running.querySelector(".session-run-thinking")?.textContent).toBe("思考强度 极高");
+    const elapsed = running.querySelector("time")!;
+    const seconds = () => Number(elapsed.getAttribute("datetime")?.slice(2,-1));
+    const initial = seconds();
+    expect(initial).toBeGreaterThanOrEqual(90);
+    await vi.waitFor(() => expect(seconds()).toBeGreaterThan(initial),{timeout:2200});
+    const app = document.querySelector("agentbot-workspace") as HTMLElement & { sessions: { applyTail(value: unknown): void } };
+    app.sessions.applyTail({task:{...task,model:"queued-model"},turn,execution});
+    expect(running.querySelector(".session-run-model")?.textContent).toBe("模型 active-model");
+    app.sessions.applyTail({task:{...task,status:"completed"},turn:{...turn,status:"completed"}});
+    expect(running.hidden).toBe(true);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("browser tab title follows task navigation, prompts and live renaming until logout", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const project = { id: "project", name: "project", root: "/project", count: 2 };
+  const first = { id: "first", title: "第一项任务", promptPreview: "先检查项目", project, workspace };
+  const second = { id: "second", title: "Second task", promptPreview: null, project, workspace, agent: "codex", status:"running", metrics:{turnCount:52} };
+  let signedIn = true;
+  const f = client(null, "", "http://localhost"+base, async (url, init) => ({ ok: true, json: async () => {
+    if (url.pathname === base+"/session") return signedIn ? { csrf: "test-grant" } : { available: true };
+    if (url.pathname === base+"/logout") { signedIn = false; return {}; }
+    if (url.pathname === base+"/tasks") return url.searchParams.has("project") ? { items: [first, second] } : { groups: [project] };
+    if (url.pathname === base+"/task" || url.pathname === base+"/focus") {
+      const id = url.searchParams.get("task") ?? JSON.parse(String(init?.body)).task;
+      const task = id === first.id ? first : second;
+      return { task: url.pathname === base+"/focus" ? { ...task, provider: "connected" } : task, turns: [], version: 1 };
+    }
+    return { entries: [], total: 0, page: 0, totalPages: 1 };
+  } }), "", undefined, base);
+  try {
+    const { document, history } = f;
+    const click = (selector: string) => document.querySelector<HTMLElement>(selector)!.click();
+    const title = (expected: string) => vi.waitFor(() => expect(document.title).toBe(expected));
+    expect(document.title).toBe("AgentBot Workspace");
+    await vi.waitFor(() => expect(document.querySelector("[data-session-task=first]")).not.toBeNull());
+    const firstTitle = "第一项任务 · 先检查项目 · project · AgentBot Workspace";
+    const secondTitle = "Second task · project · AgentBot Workspace";
+    click("[data-session-task=first]"); await title(firstTitle);
+    click("[data-session-task=second]"); await title(secondTitle);
+    const headerItems = () => [...document.querySelectorAll('.session-chat-header .session-chat-meta > span:not([hidden])')].map(node=>node.textContent);
+    expect(headerItems()).toEqual(["执行中","codex","52 轮"]);
+    history.back(); await title(firstTitle);
+    history.back(); await title("AgentBot Workspace");
+    history.forward(); await title(firstTitle);
+    history.forward(); await title(secondTitle);
+    f.eventSources[0]!.emit("sync");
+    await vi.waitFor(() => expect(document.querySelector(".session-model")?.textContent).toBe("connected"));
+    const focus = f.fetcher.mock.calls.find(([url]) => url.pathname === base+"/focus")!;
+    const { generation } = JSON.parse(String(focus[1]?.body));
+    f.eventSources[0]!.emit("tail", { taskId: second.id, generation, value: { task: { ...second, title: "改名 <测试>", promptPreview: "新轮次",
+      metrics: {turnCount:53,totalTokens:1_250_000,storageSize:"12 MB"} }, queued: 0 } }, 2);
+    await title("改名 <测试> · 新轮次 · project · AgentBot Workspace");
+    expect(headerItems().slice(0,5)).toEqual(["执行中","codex","53 轮","1.3M tokens","磁盘 12 MB"]);
+    f.eventSources[0]!.emit("tail", { taskId: second.id, generation, value: { task: { ...second, title: null, promptPreview: null }, queued: 0 } }, 3);
+    await title("project · AgentBot Workspace");
+    expect(document.querySelector(".workspace-title")?.textContent).toBe("project · Workspace");
+    click("[aria-label='退出工作台']"); await title("AgentBot Workspace");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each([[null, "AgentBot Workspace"], ["没有项目的 Prompt", "没有项目的 Prompt · AgentBot Workspace"]])(
+  "browser tab omits absent task and project names with prompt %s", async (promptPreview, expected) => {
+    const base = "/workspace-app";
+    const f = client(null, "", "http://localhost" + base + "?task=projectless", async (url) => ({ ok: true, json: async () => {
+      if (url.pathname === base + "/session") return { csrf: "test-grant" };
+      if (url.pathname === base + "/task") return { task: { id: "projectless", title: null, promptPreview, project: { id: "", name: "无项目" } }, turns: [] };
+      return { groups: [] };
+    } }), "", undefined, base);
+    try {
+      await vi.waitFor(() => expect(f.document.querySelector("agentbot-workspace")?.getAttribute("data-has-task")).toBe("true"));
+      expect(f.document.title).toBe(expected);
+      expect(f.document.querySelector(".session-chat-header h2")?.textContent).toBe("未命名任务");
+    } finally { f.document.body.replaceChildren(); }
+  });
+
+test("fills an anchored timeline in order and retries a failed forward page without skipping turns", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const project = { id: "project", name: "project", root: "/project" };
+  const task = { id: "chat-task", title: "Chat task", project, workspace };
+  const turn = (id: string) => ({ id, prompt: id, status: "completed", timeline: [] });
+  const requests: { after: string; finish: (response: WorkspaceResponse) => void }[] = [];
+  const snapshot = (ids: string[]) => ({ ok: true, json: async () => ({ task, head: "t5", turns: ids.map(turn) }) });
+  const url = "http://localhost"+base+"?task=chat-task&chat="+encodeURIComponent(JSON.stringify({ turn: "t1", offset: 20 }));
+  const f = client(null, "", url, async (url) => {
+    if (url.pathname === base+"/session") return { ok: true, json: async () => ({ csrf: "test-grant" }) };
+    if (url.pathname === base+"/tasks") return { ok: true, json: async () => ({ groups: [] }) };
+    if (url.pathname === base+"/task") {
+      const after = url.searchParams.get("after");
+      if (after) return new Promise(finish => requests.push({ after, finish }));
+      expect(url.searchParams.get("anchor")).toBe("t1");
+      return snapshot(["t0", "t1"]);
+    }
+    return { ok: true, json: async () => ({ entries: [], total: 0, page: 0, totalPages: 1 }) };
+  }, "", undefined, base);
+  try {
+    const { document } = f;
+    const loaded = () => [...document.querySelectorAll<HTMLElement>(".session-timeline [data-turn]")].map(node => node.dataset.turn);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    const originalAnchor = document.querySelector("[data-turn=t1]");
+    expect(loaded()).toEqual(["t0", "t1"]);
+    expect(requests[0]!.after).toBe("t1");
+    requests[0]!.finish(snapshot(["t2", "t3"]));
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1]!.after).toBe("t3");
+    expect(loaded()).toEqual(["t0", "t1", "t2", "t3"]);
+    requests[1]!.finish({ ok: false, status: 503, json: async () => ({ error: "测试超时" }) });
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-error")?.textContent).toContain("测试超时"));
+    expect(requests).toHaveLength(2);
+    document.querySelector<HTMLElement>(".session-chat-error button")!.click();
+    expect(requests[2]!.after).toBe("t3");
+    requests[2]!.finish(snapshot(["t4", "t5"]));
+    await vi.waitFor(() => expect(loaded()).toEqual(["t0", "t1", "t2", "t3", "t4", "t5"]));
+    expect(document.querySelector("[data-turn=t1]")).toBe(originalAnchor);
+    expect(document.querySelector<HTMLElement>(".session-chat-error")?.hidden).toBe(true);
+    expect(document.querySelector(".session-history-gap")).toBeNull();
+    expect(requests).toHaveLength(3);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("pastes images and ordinary clipboard files into the draft and sends them as attachments", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",status:"ready",project:{id:"project",name:"project",root:"/project"},workspace};
+  let payload: unknown;
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/task") return json({task,turns:[]});
+    if (url.pathname === base+"/operation" && init?.body) { payload = JSON.parse(String(init.body)); return json({status:"accepted"}); }
+    return json({groups:[]});
+  },"/project",undefined,base);
+  try {
+    const {document} = f, Event = document.defaultView!.Event;
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Task"));
+    const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const attach = document.querySelector<HTMLButtonElement>(".session-attach")!;
+    const paste = (to: HTMLElement, clipboardData: object) => {
+      const event = Object.assign(new Event("paste",{bubbles:true,cancelable:true}),{clipboardData});
+      to.dispatchEvent(event); return event.defaultPrevented;
+    };
+    const picture = Object.assign(new File(["image"],"clipboard.PNG"),{ data:"aW1hZ2U=" });
+    const file = Object.assign(new File(["file"],"notes.md",{type:"text/markdown"}),{ data:"ZmlsZQ==" });
+    expect(paste(input,{ files:[], getData:() => "plain text" })).toBe(false);
+    expect(paste(input,{ files:[picture], getData:() => "Clipboard filename" })).toBe(true);
+    expect(paste(attach,{ items:[{kind:"file",getAsFile:() => null},{kind:"file",getAsFile:() => file}] })).toBe(true);
+    expect(document.querySelector(".session-image-open")?.getAttribute("aria-label")).toBe("预览 clipboard.PNG");
+    expect(document.querySelector(".session-file-label")?.textContent).toBe("notes.md");
+    expect(document.querySelectorAll(".session-image-tile")).toHaveLength(2);
+    expect(payload).toBeUndefined();
+    input.closest("form")!.dispatchEvent(new Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(payload).toMatchObject({
+      text:"", images:["aW1hZ2U="], files:[{name:"notes.md",data:"ZmlsZQ=="}],
+    }));
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("keeps an annotation in the chat draft and sends it as a file with an instruction when the draft text is empty", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = { id:"task-a", title:"Task", status:"ready", project:{ id:"project", name:"project", root:"/project" }, workspace };
+  let payload: {text:string; files:Array<{name:string;data:string}>} | undefined;
+  const {document} = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/task") return json({task,turns:[]});
+    if (url.pathname === base+"/operation" && init?.body) { payload = JSON.parse(String(init.body)); return json({status:"accepted"}); }
+    return json({groups:[]});
+  },"/project",undefined,base);
+  try {
+    const Event = document.defaultView!.Event;
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Task"));
+    const app = document.querySelector<HTMLElement & { sessions: {addAnnotation(item:object,task:string):string|undefined} }>("agentbot-workspace")!;
+    const note = "请解释这里的返回值。";
+    expect(app.sessions.addAnnotation({path:"/project/src/example.ts",line:"7–8",quote:"return value;\n  // next line",note},task.id)).toBeUndefined();
+    expect(app.sessions.addAnnotation({label:"聊天 · Agent 回答",turn:"turn-1",quote:"另一种写法",note:"请给出示例。"},task.id)).toBeUndefined();
+    const labels = [...document.querySelectorAll<HTMLElement & {tooltipDetail():string}>(".session-annotation-label")];
+    expect(labels.map(label => label.textContent)).toEqual(["example.ts:7–8","聊天 · Agent 回答"]);
+    expect(labels[0]?.tooltipDetail()).toBe("原文 · return value; // next line\n批注 · "+note);
+    expect(payload).toBeUndefined();
+    const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    expect(input.value || "").toBe("");
+    input.closest("form")!.dispatchEvent(new Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(payload?.text).toBe("请阅读所附批注，并处理其中提出的要求。"));
+    expect(payload!.files).toHaveLength(2);
+    const attachment = payload!.files[0]!;
+    expect(attachment.name).toBe("批注 - example.ts - 7–8.md");
+    expect(Buffer.from(attachment.data,"base64").toString("utf8")).toContain("/project/src/example.ts\n\n行号\n\n    第 7–8 行\n\n选中的原文\n\n    return value;\n      // next line\n\n用户批注\n\n请解释这里的返回值。");
+    expect(Buffer.from(payload!.files[1]!.data,"base64").toString("utf8")).toBe("# 聊天批注\n\n消息来源\n\n    聊天 · Agent 回答\n\n轮次\n\n    turn-1\n\n选中的原文\n\n    另一种写法\n\n用户批注\n\n请给出示例。");
+  } finally { document.body.replaceChildren(); }
+});
+
+test("opens both prompt and rendered Markdown images in the shared preview", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",status:"ready",project:{id:"project",name:"project",root:"/project"},workspace};
+  const {document} = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,turns:[{id:"turn-1",status:"completed",timeline:[],prompt:"Prompt",promptImages:["/user.png"],
+      answer:{html:'<p><a href="/link"><img src="/answer.png" alt="示意图"></a></p>'}}]};
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  try {
+    await vi.waitFor(() => expect(document.querySelectorAll(".session-chat-body img[data-chat-image]")).toHaveLength(2));
+    const dialog = document.querySelector<HTMLDialogElement>(".session-image-dialog")!;
+    const preview = dialog.querySelector("img")!;
+    for (const [selector,src] of [[".session-message-images img","/user.png"],[".markdown-body img","/answer.png"]] as const) {
+      const image = document.querySelector<HTMLImageElement>(selector)!;
+      const click = new document.defaultView!.Event("click",{bubbles:true,cancelable:true});
+      image.dispatchEvent(click);
+      expect(click.defaultPrevented).toBe(true);
+      expect(dialog.open).toBe(true);
+      expect(preview.getAttribute("src")).toBe(src);
+      dialog.close();
+    }
+  } finally { document.body.replaceChildren(); }
+});
+
+test("keeps the composer editor, attachments and controls in one panel and preserves chat scroll", async () => {
   const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const f = client(null, "", workspace + "&task=chat-task&pane=chat", async (url) => ({ ok: true, json: async () => {
     if (url.pathname === appBase + "/session") return { csrf: "test-grant" };
@@ -368,11 +1162,20 @@ test("keeps the chat composer compact with inline actions and a floating jump to
     const editor = app.querySelector<HTMLTextAreaElement>(".session-composer-field > textarea")!;
     const form = editor.closest("form")!;
     expect(form.className).toBe("session-composer");
-    expect(editor.rows).toBe(1);
+    expect(editor.rows).toBe(2);
     expect(editor.disabled).toBe(false);
     const actions = editor.parentElement?.nextElementSibling;
     expect(actions?.className).toBe("session-composer-actions");
-    expect(actions?.querySelector('button[type="submit"][aria-label="发送"] svg')).not.toBeNull();
+    expect(actions?.firstElementChild?.getAttribute("aria-label")).toBe("添加附件");
+    expect(actions?.querySelector(".session-compose-settings .session-compose-model")).not.toBeNull();
+    expect(form.querySelector(".session-draft-images")).not.toBeNull();
+    const send = actions?.querySelector<HTMLButtonElement>('button[type="submit"][aria-label="发送"]')!;
+    expect(send.querySelector('svg')).not.toBeNull();
+    expect(send.getAttribute('aria-keyshortcuts')).toBe('Enter');
+    editor.value = '第一行\n第二行'; editor.dispatchEvent(new f.document.defaultView!.Event('input'));
+    expect(editor.parentElement?.dataset.value).toBe(editor.value);
+    editor.value = ''; editor.dispatchEvent(new f.document.defaultView!.Event('input'));
+    expect(editor.parentElement?.dataset.value).toBe('');
     const jump = app.querySelector<HTMLButtonElement>(".session-jump")!;
     expect(jump.parentElement).toBe(form.parentElement);
     expect(jump.getAttribute("aria-label")).toBe("回到最新");
@@ -396,12 +1199,758 @@ test("keeps the chat composer compact with inline actions and a floating jump to
     body.scrollTop = 480;
     body.onscroll?.(new f.document.defaultView!.Event("scroll"));
     expect(jump.hidden).toBe(false);
+    const calls = f.fetcher.mock.calls.length;
     jump.click();
-    await vi.waitFor(() => {
-      expect(body.scrollTop).toBe(1360);
-      expect(jump.hidden).toBe(true);
-    });
+    expect(body.scrollTop).toBe(1360);
+    expect(jump.hidden).toBe(true);
+    expect(f.fetcher.mock.calls).toHaveLength(calls);
   } finally { f.document.body.replaceChildren(); }
+});
+
+test.each([true,false])("keeps the saved position within a turn when its Prompt image expands after refresh (paragraph anchor %s)", async (paragraphAnchor) => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const position = { turn:"turn-a",offset:540,...(paragraphAnchor ? {target:{row:"answer",part:0,offset:10}} : {}) };
+  const f = client(null,"",workspace+"&task=task-a&pane=chat&chat="+encodeURIComponent(JSON.stringify(position)),async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {
+      task:{id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace},head:"turn-a",
+      turns:[{id:"turn-a",status:"completed",prompt:"Look at this",promptImages:["/prompt.png"],answer:{html:"<p>Saved paragraph</p>"},timeline:[]}],
+    };
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(document.querySelector(".session-message.assistant p")?.textContent).toBe("Saved paragraph"));
+    const body = document.querySelector<HTMLElement>(".session-chat-body")!, turn = document.querySelector<HTMLElement>("[data-turn=turn-a]")!;
+    const paragraph = turn.querySelector<HTMLElement>(".session-message.assistant p")!;
+    const app = document.querySelector<HTMLElement & { sessions: {position():unknown} }>("agentbot-workspace")!;
+    const observer = f.resizeObservers.find(observer => observer.target === body)!;
+    const rect = (top:number,bottom:number) => ({top,bottom}) as DOMRect;
+    let height = 0, top = 0;
+    Object.defineProperties(body,{
+      clientHeight:{value:300},scrollHeight:{get:() => 600+height},
+      scrollTop:{get:() => top,set:(value:number) => { top = Math.max(0,Math.min(600+height-300,value)); }},
+    });
+    body.getBoundingClientRect = () => rect(0,300);
+    turn.getBoundingClientRect = () => rect(-top,600+height-top);
+    paragraph.getBoundingClientRect = () => rect(70+height-top,102+height-top);
+    observer.fire();
+    await vi.waitFor(() => expect(body.scrollTop).toBe(paragraphAnchor ? 80 : 300));
+    expect(app.sessions.position()).toEqual(position);
+    body.onscroll?.(new document.defaultView!.Event("scroll"));
+    height = 460;
+    observer.fire();
+    expect(body.scrollTop).toBe(540);
+    expect(paragraph.getBoundingClientRect().top).toBe(-10);
+    expect(app.sessions.position()).toEqual(position);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("opens toolbar model and thinking menus, saves to the task and dismisses outside", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const changes: Array<{task:string;setting:string;value:string}> = [];
+  const settings = {model:"compact",thinking:"high",models:[{id:"compact",displayName:"Compact"},{id:"balanced",displayName:"Balanced"}],reasoningOptions:[{value:"high"},{value:"medium"}]};
+  const f = client(null, "", workspace+"&task=chat-task&pane=chat", async (url,init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/tasks") return {groups:[]};
+    if (url.pathname === base+"/task") return {task:{id:"chat-task",title:"Chat task",model:settings.model,thinking:settings.thinking,project:{root:"/project"},workspace},turns:[]};
+    if (url.pathname === base+"/task-settings") {
+      if (init?.method === "POST") {
+        const change = JSON.parse(String(init.body)); changes.push(change);
+        return {...settings,model:change.value};
+      }
+      return settings;
+    }
+    return {entries:[],total:0,page:0,totalPages:1};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f;
+    const model = () => document.querySelector<HTMLButtonElement>(".session-compose-model")!;
+    await vi.waitFor(() => expect(model()?.disabled).toBe(false));
+    model().click();
+    const menu = document.getElementById(model().getAttribute("aria-controls")!)!;
+    expect(model().getAttribute("aria-expanded")).toBe("true");
+    await vi.waitFor(() => expect(menu.querySelector('[aria-pressed="true"] span')?.textContent).toBe("Compact"));
+    const balanced = [...menu.querySelectorAll<HTMLButtonElement>(".session-settings-option")].find(button => button.textContent === "Balanced")!;
+    const select = Object.assign(new document.defaultView!.Event("keydown",{bubbles:true,cancelable:true}),{key:"Enter"});
+    balanced.dispatchEvent(select);
+    expect(select.defaultPrevented).toBe(true);
+    await vi.waitFor(() => expect(menu.hidden).toBe(true));
+    expect(model().textContent).toBe("balanced");
+    expect(changes).toEqual([{task:"chat-task",setting:"model",value:"balanced"}]);
+
+    const thinking = document.querySelector<HTMLButtonElement>(".session-compose-thinking")!;
+    thinking.click();
+    await vi.waitFor(() => expect(menu.querySelector('[aria-pressed="true"] span')?.textContent).toBe("高"));
+    expect(menu.getAttribute("aria-label")).toBe("选择思考强度");
+    document.querySelector(".session-composer textarea")!.dispatchEvent(new document.defaultView!.Event("pointerdown",{bubbles:true}));
+    expect(menu.hidden).toBe(true);
+    expect(thinking.getAttribute("aria-expanded")).toBe("false");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("shows outgoing messages immediately and retries only the failed bubble with the original request ID", async () => {
+  const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
+  const task = { id: 'chat-task', title: 'Chat task', status: 'ready', project: { name: 'project', root: '/project' }, workspace };
+  const posts: { url: URL; payload: { request: string; task: string; text: string }; resolve: (result: WorkspaceResponse) => void; reject: (error: Error) => void }[] = [];
+  const ok = (value: unknown) => ({ ok: true, json: async () => value });
+  const reply = { id: 'original', status: 'completed', prompt: 'Earlier message', timeline: [] };
+  const f = client(null, '', workspace+'&task=chat-task&pane=chat', async (url, init) => {
+    if (url.pathname === base+'/session') return ok({ csrf: 'test-grant' });
+    if (url.pathname === base+'/tasks') return ok({ groups: [] });
+    if (url.pathname === base+'/task' || url.pathname === base+'/focus') return ok({ task, turns: [reply], head: reply.id, version: 1 });
+    if (url.pathname === base+'/operation') {
+      if (init?.method === 'POST') return new Promise((resolve, reject) => posts.push({ url, payload: JSON.parse(String(init.body)), resolve, reject }));
+      return { ok: false, status: 404, json: async () => ({ error: 'Operation not found' }) };
+    }
+    return ok({ entries: [], total: 0, page: 0, totalPages: 1 });
+  }, '/project', undefined, base);
+  try {
+    const { document } = f;
+    await vi.waitFor(() => expect(document.querySelector('[data-turn=original]')).not.toBeNull());
+    f.eventSources[0]!.emit('sync');
+    await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+'/focus')).toBe(true));
+    const editor = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
+    const type = (text: string) => { editor.value = text; editor.dispatchEvent(new document.defaultView!.Event('input')); };
+    const submit = () => editor.closest('form')!.dispatchEvent(new document.defaultView!.Event('submit', { cancelable: true }));
+    const bubbles = () => [...document.querySelectorAll('.session-message.user')].slice(1).map(node => node.textContent);
+    const statusBar = document.querySelector<HTMLElement>('.session-operation')!;
+    type('Same text'); submit();
+    expect(editor.value).toBe('');
+    expect(bubbles()).toEqual(['Same text']);
+    expect(statusBar.hidden).toBe(true);
+    expect(document.querySelector('.session-send-retry')).toBeNull();
+    type('Same text'); submit();
+    expect(bubbles()).toEqual(['Same text', 'Same text']);
+    expect(posts).toHaveLength(2);
+    expect(posts[0]!.payload.request).not.toBe(posts[1]!.payload.request);
+    type('A different draft');
+    f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
+      task, parent: reply.id, turn: { ...reply, id: 'sent', status: 'running', prompt: 'Same text', promptRequestId: posts[0]!.payload.request },
+    } }, 2);
+    await vi.waitFor(() => expect(document.querySelector('.session-outbox')!.children).toHaveLength(1));
+    expect(bubbles()).toEqual(['Same text', 'Same text']);
+    posts[0]!.reject(new Error('Acknowledgement lost after SSE'));
+    posts[1]!.reject(new Error('Connection dropped before delivery'));
+    await vi.waitFor(() => expect(document.querySelectorAll('.session-send-retry')).toHaveLength(1));
+    expect(posts).toHaveLength(2);
+    expect(statusBar.hidden).toBe(true);
+    expect(editor.value).toBe('A different draft');
+    const retry = document.querySelector<HTMLButtonElement>('.session-send-retry')!;
+    expect(retry.getAttribute('aria-label')).toBe('重试发送');
+    expect(retry.closest('.session-outbox')).not.toBeNull();
+    retry.click(); retry.click();
+    expect(posts).toHaveLength(3);
+    expect(posts[2]!.url.searchParams.get('retry')).toBe('1');
+    expect(posts[2]!.payload).toEqual(posts[1]!.payload);
+    expect(document.querySelector('.session-send-retry')).toBeNull();
+    posts[2]!.resolve(ok({ status: 'accepted' }));
+    f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
+      task, turn: { ...reply, id: 'sent', status: 'running', prompt: 'Same text', promptRequestId: posts[0]!.payload.request,
+        timeline: [{ kind: 'user', id: 'steer', text: 'Same text', requestId: posts[1]!.payload.request }] },
+    } }, 3);
+    expect(bubbles()).toEqual(['Same text', 'Same text']);
+    expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
+    expect(editor.value).toBe('A different draft');
+    expect(statusBar.hidden).toBe(true);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("sends and steers through the same composer while keeping the queue and stale drafts explicit", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const posts: Array<{action:string;turn?:string;text:string}> = [];
+  const f = client(null,"",workspace+"&task=task-a",async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") return json({groups:[]});
+    if (url.pathname === base+"/task") return json({task:{id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace},
+      head:"running-turn",headStatus:"running",turns:[]});
+    if (url.pathname === base+"/operation") {
+      posts.push(JSON.parse(String(init?.body)));
+      return json(posts.at(-1)?.text === "Late message" ? {status:"stale", message:"原轮次已结束。"} : {status:"accepted"});
+    }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    const input = () => document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const type = (text: string) => { input().value = text; input().dispatchEvent(new window.Event("input")); };
+    await vi.waitFor(() => expect(document.querySelector(".session-composer .session-primary")?.getAttribute("aria-label")).toBe("追加到当前轮次"));
+    type("Steer via Send");
+    input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
+    const pressEnter = (modifiers: object = {}) => input().dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key:"Enter",...modifiers}));
+    type("Steer via shortcut"); pressEnter();
+    type("Next turn Ctrl"); pressEnter({ctrlKey:true});
+    type("Next turn Shift"); pressEnter({shiftKey:true});
+    type("Late message");
+    input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="恢复到输入框"]')).not.toBeNull());
+    expect(posts.map(({action,turn,text})=>({action,turn,text}))).toEqual([
+      {action:"steer",turn:"running-turn",text:"Steer via Send"},
+      {action:"steer",turn:"running-turn",text:"Steer via shortcut"},
+      {action:"queue",turn:undefined,text:"Next turn Ctrl"},
+      {action:"queue",turn:undefined,text:"Next turn Shift"},
+      {action:"steer",turn:"running-turn",text:"Late message"},
+    ]);
+    document.querySelector<HTMLButtonElement>('[aria-label="恢复到输入框"]')!.click();
+    expect(input().value).toBe("Late message");
+    expect(posts).toHaveLength(5);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("restores a queued prompt above the composer and schedules the current draft in the same task", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",status:"ready",project:{name:"project",root:"/project"},workspace};
+  const jobs = [{id:"earlier",prompt:"Previous plan",status:"completed",timeZone:"UTC",at:"2026-01-01T00:00:00Z"}];
+  let cancelled = false, created: Record<string,unknown> | undefined, sent: Record<string,unknown> | undefined;
+  const f = client(null,"",workspace+"&task=task-a",async (url,init) => ({ok:true,json:async()=>{
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/tasks") return {groups:[]};
+    if (url.pathname === base+"/task") return {task:{...task,queuedPrompts:cancelled?[]:[{id:"queue-one",text:"Return this"}]},headStatus:"completed",turns:[]};
+    if (url.pathname === base+"/queue") {
+      if (init?.method === "POST") { cancelled = true; return {cancelled:true}; }
+      return {text:"Return this"};
+    }
+    if (url.pathname === base+"/schedules") {
+      if (init?.method === "POST") { created=JSON.parse(String(init.body)); return {id:"new"}; }
+      return {jobs,more:false};
+    }
+    if (url.pathname === base+"/operation") { sent=JSON.parse(String(init?.body)); return {status:"accepted"}; }
+    return {entries:[],total:0,page:0,totalPages:1};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelector(".session-prompt-queue .session-queued-prompt")?.textContent).toBe("Return this"));
+    const editor = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    expect(document.querySelector(".session-prompt-queue")?.nextElementSibling).toBe(editor.closest("form"));
+    editor.value = "Existing draft"; editor.dispatchEvent(new window.Event("input"));
+    document.querySelector<HTMLButtonElement>(".session-cancel-queued")!.click();
+    await vi.waitFor(() => expect(editor.value).toBe("Return this\n\nExisting draft"));
+    expect(document.querySelector<HTMLElement>(".session-prompt-queue")?.hidden).toBe(true);
+    editor.dispatchEvent(Object.assign(new window.Event("paste",{bubbles:true,cancelable:true}),{
+      clipboardData:{files:[new File(["image"],"picture.png",{type:"image/png"}),new File(["# 文件批注"],"annotation.md")]},
+    }));
+    document.querySelector<HTMLButtonElement>(".session-schedule")!.click();
+    const dialog = document.querySelector<HTMLDialogElement>('dialog[open].session-form-dialog')!;
+    await vi.waitFor(() => expect(dialog.querySelector(".session-schedule-row")?.textContent).toContain("Previous plan"));
+    const initialDelay = Date.parse(dialog.querySelector<HTMLInputElement>("input[type=datetime-local]")!.value)-Date.now();
+    expect(initialDelay).toBeGreaterThan(29*60_000-1000);
+    expect(initialDelay).toBeLessThanOrEqual(30*60_000);
+    expect(dialog.querySelector<HTMLSelectElement>("select")?.value).toBe("once");
+    for (const option of dialog.querySelectorAll<HTMLOptionElement>("select option")) option.toggleAttribute("selected",option.value === "weekly");
+    dialog.querySelector("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(created).toMatchObject({task:"task-a",schedule:{prompt:"Return this\n\nExisting draft",
+      startsAt:expect.any(String),timeZone:expect.any(String),cron:expect.stringMatching(/^\d+ \d+ \* \* [0-6]$/u)},
+      images:[Buffer.from("image").toString("base64")],files:[{name:"annotation.md",data:Buffer.from("# 文件批注").toString("base64")}]}));
+    await vi.waitFor(() => expect(editor.value).toBe(""));
+    expect(document.querySelectorAll(".session-draft-images .session-image-tile")).toHaveLength(0);
+    dialog.close(); editor.value = "Idle shortcut"; editor.dispatchEvent(new window.Event("input"));
+    editor.dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key:"Enter",shiftKey:true}));
+    await vi.waitFor(() => expect(sent).toMatchObject({action:"send",task:"task-a",text:"Idle shortcut"}));
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("numbers queued messages, marks attachments and edits the full content in place", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",status:"ready",project:{name:"project",root:"/project"},workspace,
+    queuedPrompts:[{id:"first",text:"First"},{id:"second",text:"Short preview",hasAttachments:true}]};
+  const fullText = "This is the complete queued message, rather than its queue preview.";
+  let saved: Record<string,unknown> | undefined;
+  const f = client(null,"",workspace+"&task=task-a",async (url,init) => ({ok:true,json:async()=>{
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,turns:[]};
+    if (url.pathname === base+"/queue/edit") {
+      if (init?.method === "POST") { saved=JSON.parse(String(init.body)); return {id:"second",text:saved!.text,hasAttachments:true}; }
+      return {text:fullText,revision:"original-revision"};
+    }
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(document.querySelectorAll(".session-queue-edit")).toHaveLength(2));
+    expect([...document.querySelectorAll(".session-queue-number")].map(node=>node.textContent)).toEqual(["1.","2."]);
+    expect(document.querySelectorAll(".session-queue-attachment:not([hidden])")).toHaveLength(1);
+    const composer = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    composer.value = "Unsent draft";
+    document.querySelectorAll<HTMLButtonElement>(".session-queue-edit")[1]!.click();
+    const edit = document.querySelector<HTMLTextAreaElement>(".session-queue-edit-form textarea")!;
+    await vi.waitFor(() => expect(edit.value).toBe(fullText));
+    edit.value = "Edited body";
+    edit.closest("form")!.dispatchEvent(new document.defaultView!.Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(document.querySelector(".session-queue-edit-form")).toBeNull());
+    expect(saved).toEqual({task:"task-a",prompt:"second",revision:"original-revision",text:"Edited body"});
+    expect([...document.querySelectorAll(".session-queued-prompt")].map(node=>node.textContent)).toEqual(["First","Edited body"]);
+    expect(document.querySelectorAll(".session-queue-attachment:not([hidden])")).toHaveLength(1);
+    expect(composer.value).toBe("Unsent draft");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("keeps the posted message and visible chat nodes through turn promotion and streaming commentary", async () => {
+  const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
+  const task = {id:'task-a',title:'Task',status:'ready',project:{name:'project',root:'/project'},workspace};
+  const previous = {id:'previous',status:'completed',timeline:[]};
+  type Post = { request: string };
+  let submitted: Post | undefined, finish!: (response: WorkspaceResponse) => void;
+  const json = (data: unknown) => ({ok:true,json:async () => data});
+  const f = client(null,'',workspace+'&task=task-a&pane=chat',async (url,init) => {
+    if (url.pathname === base+'/session') return json({csrf:'test-grant'});
+    if (url.pathname === base+'/tasks') return json({groups:[]});
+    if (url.pathname === base+'/task' || url.pathname === base+'/focus') {
+      return json({task,head:previous.id,turns:[previous],version:1});
+    }
+    if (url.pathname === base+'/operation') {
+      submitted = JSON.parse(String(init?.body));
+      return new Promise(resolve => {finish = resolve;});
+    }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },'/project',undefined,base);
+  try {
+    const {document} = f, Event = document.defaultView!.Event;
+    await vi.waitFor(() => expect(document.querySelector('[data-turn=previous]')).not.toBeNull());
+    f.eventSources[0]!.emit('sync');
+    await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+'/focus')).toBe(true));
+    const editor = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
+    const badge = document.querySelector('.session-chat-meta .session-state');
+    editor.value = 'Hello'; editor.dispatchEvent(new Event('input'));
+    editor.closest('form')!.dispatchEvent(new Event('submit',{cancelable:true}));
+    await vi.waitFor(() => expect(submitted).toBeDefined());
+    const bubble = document.querySelector('.session-outbox .session-message.user');
+    expect(bubble).not.toBeNull();
+    const tail = (version: number, turn: unknown) => f.eventSources[0]!.emit('tail',{
+      taskId:task.id,generation:1,value:{task,parent:'previous',turn},
+    },version);
+    const pending = {id:'pending_example',status:'starting',prompt:'Hello',promptRequestId:submitted!.request,timeline:[]};
+    tail(2,pending);
+    await vi.waitFor(() => expect(document.querySelector('[data-turn=pending_example] .session-message.user')).toBe(bubble));
+    const article = document.querySelector('[data-turn=pending_example]')!;
+    const progress = {id:'commentary:a',kind:'assistant',rich:{html:'<p>First</p><p><img src="/fixture.png"></p>'}};
+    const running = {...pending,id:'real',status:'running',timeline:[progress]};
+    tail(3,running);
+    expect(document.querySelector('[data-turn=real]')).toBe(article);
+    expect(article.querySelector('.session-message.user')).toBe(bubble);
+    expect(document.querySelector('.session-chat-meta .session-state')).toBe(badge);
+    expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.has('after'))).toBe(false);
+    const commentary = article.querySelector('.session-commentary')!;
+    const paragraph = commentary.querySelector('p'), image = commentary.querySelector('img');
+    tail(4,{...running,timeline:[{...progress,rich:{html:'<p>First and second</p><p><img src="/fixture.png"></p>'}}]});
+    expect(article.querySelector('.session-commentary')).toBe(commentary);
+    expect(commentary.querySelector('p')).toBe(paragraph);
+    expect(commentary.querySelector('img')).toBe(image);
+    expect(paragraph?.textContent).toBe('First and second');
+  } finally { finish?.(json({status:'accepted'})); f.document.body.replaceChildren(); }
+});
+
+test("uses tool kind icons and keeps quiet error labels and timing inside expanded tool logs", async () => {
+  const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
+  const command = 'git status\n  --short', output = 'First line\n  indented line', error = 'Check input';
+  const displayCommand = 'git status; \\\n  npm test';
+  const f = client(null, '', workspace+'&task=task-a&pane=chat', async (url) => ({ok:true,json:async () => {
+    if (url.pathname === base+'/session') return { csrf:'test-grant' };
+    if (url.pathname === base+'/tasks') return { groups:[] };
+    if (url.pathname === base+'/task') return {
+      task:{ id:'task-a', title:'Task', project:{ name:'project', root:'/project' }, workspace },
+      turns:[{ id:'turn-a', status:'completed', timeline:[{ id:'tools:read', kind:'execution', title:'Tool group', tools:[
+        { id:'read', title:'git status; npm test', kind:'command', command:true, status:'failed', startedAt:1_700_000_000_000, completedAt:1_700_000_002_400 },
+        { id:'legacy', title:'Older tool', kind:'mcp', status:'completed' },
+      ] }] }],
+    };
+    if (url.pathname === base+'/tool') return url.searchParams.get('tool') === 'read' ? { command, displayCommand, output, error } : { output:'Older output', outputIsError:true };
+    return { entries:[], total:0, page:0, totalPages:1 };
+  } }), '/project', undefined, base);
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(document.querySelector('[data-tool=read]')).not.toBeNull());
+    const group = document.querySelector<HTMLDetailsElement>('[data-execution-group]')!;
+    const count = group.querySelector('summary > .session-execution-badge')!;
+    expect(count.textContent).toBe('· 2 项工具');
+    expect(count.hasAttribute('data-status')).toBe(false);
+    const tool = group.querySelector<HTMLDetailsElement>('[data-tool=read]')!;
+    const toggle = (node: HTMLDetailsElement) => {
+      node.open = true; node.dispatchEvent(new document.defaultView!.Event('toggle'));
+    };
+    toggle(group);
+    expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+'/tool')).toBe(false);
+    toggle(tool);
+    await vi.waitFor(() => expect(tool.querySelector('.session-tool-texts')).not.toBeNull());
+    const body = tool.querySelector('.session-execution-body')!, logs = body.firstElementChild!;
+    expect(logs.className).toBe('session-tool-texts');
+    expect([...logs.querySelectorAll('pre')].map(pre => pre.textContent)).toEqual([displayCommand, output, error]);
+    expect(logs.getAttribute('tabindex')).toBe('0');
+    expect(logs.getAttribute('role')).toBe('region');
+    expect(logs.querySelector('[tabindex]')).toBeNull();
+    expect(tool.querySelector('.session-tool-command-title')?.textContent).toBe('git status; npm test');
+    expect(tool.dataset.toolKind).toBe('command');
+    expect(tool.querySelector('summary > svg')?.getAttribute('aria-hidden')).toBe('true');
+    expect([...logs.querySelectorAll('pre')].map(pre => pre.getAttribute('aria-label'))).toEqual(['命令','结果','错误']);
+    expect(logs.querySelectorAll('small')).toHaveLength(0);
+    expect(logs.querySelector('.session-tool-marker')?.textContent).toBe('$');
+    expect(logs.querySelector('.session-tool-error-label')?.textContent).toBe('错误');
+    expect(body.lastElementChild?.className).toBe('session-tool-footer');
+    expect(body.lastElementChild?.textContent).toMatch(/^开始 \d{2}:\d{2}:\d{2} · 耗时 2\.4 秒$/u);
+
+    const older = group.querySelector<HTMLDetailsElement>('[data-tool=legacy]')!;
+    expect(older.querySelector('summary > svg')?.innerHTML).not.toBe(tool.querySelector('summary > svg')?.innerHTML);
+    toggle(older);
+    await vi.waitFor(() => expect(older.querySelector('pre')?.textContent).toBe('Older output'));
+    expect(older.querySelector('.session-tool-error-section pre')?.getAttribute('aria-label')).toBe('执行错误');
+    expect(older.querySelector('.session-tool-error-label')?.textContent).toBe('执行错误');
+    expect(older.querySelector('.session-tool-footer')).toBeNull();
+
+    expect(group.querySelectorAll('summary[data-tooltip],summary[data-tooltip-overflow],summary[title]')).toHaveLength(0);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("shows file changes and opens a Git Diff from the tool's file path", async () => {
+  const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
+  const patch = '@@ -1 +1 @@\n-const name = "old";\n+const name = "<updated>";';
+  const f = client(null,'',workspace+'&task=task-a&pane=chat',async url => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+'/session') return json({ csrf:'test-grant' });
+    if (url.pathname === base+'/tasks') return json({ groups:[] });
+    if (url.pathname === base+'/task') return json({
+      task:{id:'task-a',title:'Task',project:{name:'project',root:'/project'},workspace},
+      turns:[{id:'turn-a',status:'completed',timeline:[{id:'tools:edit',kind:'execution',title:'Tools',
+        tools:[{id:'edit',kind:'file_change',title:'修改 2 个文件',status:'completed'}]}]}],
+    });
+    if (url.pathname === base+'/tool') return json({ files:[
+      {name:'src/main.ts',entry:'src/main.ts',original:'src/old name.ts',additions:1,deletions:1,patch,
+        patchHtml:highlightRecordedPatch(patch,'src/main.ts','src/old name.ts')},
+      {name:'../outside.ts'},
+    ] });
+    if (url.searchParams.get('api') === 'diff') return json({ html:'<pre class="code">Diff content</pre>' });
+    return json({ entries:[], total:0, page:0, totalPages:1 });
+  },'/project',undefined,base);
+  let diffHref: string;
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(document.querySelector('[data-tool=edit]')).not.toBeNull());
+    const group = document.querySelector<HTMLDetailsElement>('[data-execution-group]')!;
+    const tool = group.querySelector<HTMLDetailsElement>('[data-tool=edit]')!;
+    for (const entry of [group, tool]) {
+      entry.open = true;
+      entry.dispatchEvent(new document.defaultView!.Event('toggle'));
+    }
+    await vi.waitFor(() => expect(tool.querySelector('.session-tool-files')).not.toBeNull());
+    const section = tool.querySelector('.session-tool-files')!;
+    expect([...section.querySelectorAll('.session-tool-file-name')].map(name => name.textContent)).toEqual(['src/main.ts','../outside.ts']);
+    expect(section.querySelectorAll('a[href]')).toHaveLength(1);
+    const link = section.querySelector<HTMLAnchorElement>('a[href]')!;
+    diffHref = link.getAttribute('href')!;
+    const href = new URL(diffHref);
+    expect(href.pathname).toBe(base);
+    expect(Object.fromEntries(href.searchParams)).toEqual({task:'task-a',entry:'src/main.ts',kind:'diff',original:'src/old name.ts'});
+    expect(section.querySelector('.session-tool-file-counts')?.textContent).toBe('+1−1');
+    expect(section.querySelector('pre')?.textContent).toBe(patch);
+    expect(section.querySelector('pre .hljs-addition .hljs-keyword')?.textContent).toBe('const');
+    expect(section.querySelector('pre updated')).toBeNull();
+    expect(tool.textContent).not.toContain('该工具暂无输出');
+    const click = (ctrlKey: boolean) => link.dispatchEvent(Object.assign(new document.defaultView!.Event('click',{bubbles:true,cancelable:true}),{button:0,ctrlKey}));
+    expect(click(true)).toBe(true);
+    expect(click(false)).toBe(false);
+    await vi.waitFor(() => expect(f.files.querySelector('.content-body')?.textContent).toBe('Diff content'));
+    expect(f.history.state?.route.tab).toMatchObject({ path:'src/main.ts', kind:'diff', original:'src/old name.ts' });
+  } finally { f.document.body.replaceChildren(); }
+  const reopened = client(null,'',diffHref,f.fetcher,'',undefined,base);
+  try {
+    await vi.waitFor(() => expect(reopened.document.querySelector('workspace-files:not([hidden]) .content-body')?.textContent).toBe('Diff content'));
+    expect(reopened.history.state?.route.tab).toMatchObject({ path:'src/main.ts', kind:'diff', original:'src/old name.ts' });
+  } finally { reopened.document.body.replaceChildren(); }
+});
+
+test("shows files and plan separately and acts on the final answer's exact turn", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};
+  const previewUrl = "http://localhost/turn-preview/signed?turn=earlier", markdown = "# Full answer\r\n";
+  const plan = [{text:"Inspect",status:"completed"},{text:"Edit",status:"in_progress"},{text:"Check",status:"pending"}];
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") return json({groups:[]});
+    if (url.pathname === base+"/task") return json({task:{...task,id:url.searchParams.get("task"),title:url.searchParams.get("task")==="branch"?"Branch":"Task"},
+      head:"earlier",plan,turns:[{id:"earlier",timeline:[],status:"completed",final:true,hasDetails:true,fileChangeCount:2,
+        answer:{html:"<p>Answer excerpt</p>"},answerExport:true,previewUrl}]});
+    if (url.pathname === base+"/detail") return json({changes:[
+      {name:"src/app.ts",entry:"src/app.ts",additions:5,deletions:2},
+      {name:"/external/other.ts",additions:1,deletions:0},
+    ]});
+    if (url.pathname === base+"/answer") return json({markdown,filename:"turn-earlier.md"});
+    if (url.pathname === base+"/turn-action") return json({id:JSON.parse(String(init?.body)).action === "fork" ? "branch" : task.id});
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base);
+  try {
+    const {document} = f, copied = vi.fn(), download = vi.fn();
+    const copy = async (text: string | Promise<string>) => copied(await text);
+    (document.defaultView! as unknown as { agentBotMarkdown: object }).agentBotMarkdown = {copy,download};
+    await vi.waitFor(() => expect(document.querySelector(".session-plan-trigger")?.textContent).toBe("1/3"));
+    expect(document.querySelector(".session-plan-steps")?.textContent).toBe("InspectEditCheck");
+    document.querySelector<HTMLButtonElement>(".session-plan-trigger")!.click();
+    expect(document.querySelector(".session-plan-trigger")?.getAttribute("aria-expanded")).toBe("true");
+    const files = document.querySelector<HTMLDetailsElement>('[data-turn] details')!;
+    const summary = files.querySelector("summary")!;
+    expect(summary.querySelector(".session-execution-title")?.textContent).toBe("文件变更");
+    expect(summary.querySelector(".session-execution-badge")?.textContent?.trim()).toBe("· 2");
+    files.open = true; files.dispatchEvent(new document.defaultView!.Event("toggle"));
+    await vi.waitFor(() => expect(files.querySelectorAll(".session-tool-file")).toHaveLength(2));
+    expect([...files.querySelectorAll(".session-tool-file a[href]")].map(node => node.textContent)).toEqual(["src/app.ts"]);
+    expect([...files.querySelectorAll(".session-tool-file-counts")].map(node => node.textContent)).toEqual(["+5−2","+1"]);
+    expect(files.querySelector("[data-tooltip],.session-plan-steps")).toBeNull();
+    const click = (action: string) => document.querySelector<HTMLButtonElement>(`.session-answer-actions [data-answer-action=${action}]`)!.click();
+    click("copy"); await vi.waitFor(() => expect(copied).toHaveBeenCalledWith(markdown));
+    click("download"); await vi.waitFor(() => expect(download).toHaveBeenCalledWith(markdown,"turn-earlier.md"));
+    click("share"); await vi.waitFor(() => expect(copied).toHaveBeenCalledWith(previewUrl));
+    const mutations = () => f.fetcher.mock.calls.filter(([url])=>url.pathname===base+"/turn-action").map(([,init])=>JSON.parse(String(init?.body)));
+    click("reset"); await vi.waitFor(() => expect(document.querySelector(".session-answer-actions [role=status]")?.textContent).toBe("已重置到这一轮"));
+    click("fork");
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Branch"));
+    expect(mutations()).toEqual([{task:"task-a",turn:"earlier",action:"reset"},{task:"task-a",turn:"earlier",action:"fork"}]);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("opening execution details at the bottom holds their titles through a delayed tool response", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  let finish: ((response: WorkspaceResponse) => void) | undefined;
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") return json({groups:[]});
+    if (url.pathname === base+"/task") return json({
+      task:{id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace},
+      turns:[{id:"turn-a",status:"completed",final:true,timeline:[{id:"tools:edit",kind:"execution",title:"Execution",
+        tools:[{id:"edit",kind:"command",title:"Tool",status:"completed"}]}]}],
+    });
+    if (url.pathname === base+"/tool") return new Promise(resolve => { finish = resolve; });
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base);
+  try {
+    const {document} = f, Event = document.defaultView!.Event;
+    await vi.waitFor(() => expect(document.querySelector("[data-tool=edit]")).not.toBeNull());
+    const body = document.querySelector<HTMLElement>(".session-chat-body")!, turn = document.querySelector<HTMLElement>("[data-turn=turn-a]")!;
+    const group = turn.querySelector<HTMLDetailsElement>("[data-execution-group]")!, tool = group.querySelector<HTMLDetailsElement>("[data-tool=edit]")!;
+    const groupTitle = group.querySelector("summary")!, toolTitle = tool.querySelector("summary")!;
+    const height = () => 600 + (group.open ? 40 : 0) + (tool.querySelector(".session-tool-texts") ? 200 : 0);
+    const box = (top: number, bottom: number) => ({top,bottom}) as DOMRect;
+    let top = 0;
+    Object.defineProperties(body,{
+      clientHeight:{value:400},scrollHeight:{get:height},
+      scrollTop:{get:() => top,set:(value: number) => { top = Math.max(0,Math.min(height()-400,value)); }},
+    });
+    body.getBoundingClientRect = () => box(0,400);
+    turn.getBoundingClientRect = () => box(-top,height()-top);
+    groupTitle.getBoundingClientRect = () => box(535-top,563-top);
+    toolTitle.getBoundingClientRect = () => box(564-top,593-top);
+    const observer = f.resizeObservers.find(observer => observer.target === body)!;
+    const open = (details: HTMLDetailsElement, summary: HTMLElement) => {
+      if (summary.dispatchEvent(new Event("click",{bubbles:true,cancelable:true}))) details.open = true;
+      details.dispatchEvent(new Event("toggle"));
+    };
+
+    const jump = document.querySelector<HTMLButtonElement>(".session-jump")!;
+    jump.click(); observer.fire(); expect(body.scrollTop).toBe(200);
+    open(group,groupTitle); observer.fire();
+    expect(groupTitle.getBoundingClientRect().top).toBe(335);
+
+    jump.click();
+    expect(body.scrollTop).toBe(240);
+    open(tool,toolTitle); observer.fire();
+    expect(toolTitle.getBoundingClientRect().top).toBe(324);
+    expect(tool.textContent).toContain("正在读取");
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    finish!({ok:true,json:async () => ({output:"Tool output"})});
+    await vi.waitFor(() => expect(tool.querySelector(".session-tool-output")?.textContent).toBe("Tool output"));
+    observer.fire();
+    expect(toolTitle.getBoundingClientRect().top).toBe(324);
+    expect(body.scrollTop).toBe(240);
+    expect(jump.hidden).toBe(false);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("loads log pages on scroll and keeps manually opened tools through the final answer", async () => {
+  const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
+  const task = { id:'task-a', title:'Task', project:{ name:'project', root:'/project' }, workspace };
+  const turn = { id:'turn-a', status:'running', final:false, timeline:[
+    { id:'notice', kind:'assistant', rich:{html:'<p>Progress stays visible.</p>'} },
+    { id:'tools:read', kind:'execution', title:'Tools', tools:[{ id:'read', title:'Read', status:'completed' }] },
+  ] };
+  let pageRequests = 0;
+  const json = (data: unknown) => ({ok:true,json:async () => data});
+  const f = client(null,'',workspace+'&task=task-a&pane=chat',async url => {
+    if (url.pathname === base+'/session') return json({ csrf:'test-grant' });
+    if (url.pathname === base+'/tasks') return json({ groups:[] });
+    if (url.pathname === base+'/task') return json({task,head:turn.id,headStatus:turn.status,turns:[turn]});
+    if (url.pathname === base+'/tool') {
+      if (!url.searchParams.has('offset')) return json({output:'Page one\n',remaining:['output'],next:32_000,revision:'r1'});
+      if (++pageRequests === 1) return {ok:false,status:503,json:async () => ({error:'Log temporarily unavailable'})};
+      return json({ output:'Page two', remaining:[], revision:'r1' });
+    }
+    return json({ entries:[], total:0, page:0, totalPages:1 });
+  },'/project',undefined,base);
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(document.querySelector('[data-tool=read]')).not.toBeNull());
+    const app = document.querySelector('agentbot-workspace') as HTMLElement & { sessions: { applyTail(tail: unknown): void } };
+    const group = document.querySelector<HTMLDetailsElement>('[data-execution-group]')!, tool = group.querySelector<HTMLDetailsElement>('[data-tool=read]')!;
+    const reveal = (node: HTMLDetailsElement) => { node.open = true; node.dispatchEvent(new document.defaultView!.Event('toggle')); };
+    expect(group.open).toBe(false);
+    reveal(group); reveal(tool);
+    await vi.waitFor(() => expect(tool.querySelector('.session-tool-output')?.textContent).toBe('Page one\n'));
+    const output = tool.querySelector<HTMLElement>('.session-tool-output')!;
+    const logs = tool.querySelector<HTMLElement>('.session-tool-texts')!;
+    Object.defineProperties(logs,{clientHeight:{value:200},scrollHeight:{value:1_000},clientWidth:{value:220},scrollWidth:{value:600}});
+    const scroll = () => logs.dispatchEvent(new document.defaultView!.Event('scroll'));
+    logs.scrollLeft = 380; logs.scrollTop = 100; scroll(); expect(pageRequests).toBe(0);
+    logs.scrollTop = 760; scroll(); scroll();
+    const more = tool.querySelector<HTMLButtonElement>('.session-more')!;
+    await vi.waitFor(() => expect(more.textContent).toBe('重试读取'));
+    scroll(); expect(pageRequests).toBe(1);
+    more.click(); await vi.waitFor(() => expect(output.textContent).toBe('Page one\nPage two'));
+    expect(more.hidden).toBe(true);
+    expect([logs.scrollTop,logs.scrollLeft]).toEqual([760,380]);
+    expect(f.fetcher.mock.calls.at(-1)?.[0].searchParams.get('revision')).toBe('r1');
+
+    const latest = {...turn,timeline:[turn.timeline[0],{...turn.timeline[1],title:'Latest native heading'}]};
+    app.sessions.applyTail({task,turn:{...latest,answer:{html:'<p>Streaming text</p>'}}});
+    expect(group.open).toBe(true);
+    expect(group.firstElementChild?.textContent).toContain('Latest native heading');
+    expect(group.querySelector('[data-tool=read]')).toBe(tool);
+    const final = {...latest,status:'completed',final:true,answer:{html:'<p>Final text</p>'}};
+    app.sessions.applyTail({task,turn:final});
+    expect(group.open).toBe(true); expect(tool.open).toBe(true);
+    expect(tool.querySelector('.session-tool-output')).toBe(output);
+    expect(document.querySelector('.session-message.assistant:last-of-type')?.textContent).toBe('Final text');
+    expect(document.querySelector('.session-commentary')?.textContent).toBe('Progress stays visible.');
+    const shortened = {...final,compact:true,timeline:[final.timeline[0]]};
+    app.sessions.applyTail({task,turn:shortened});
+    expect(group.isConnected).toBe(true);
+    expect(tool.open).toBe(true);
+    group.open = false;
+    app.sessions.applyTail({task,turn:{...final,delivered:true}});
+    expect(group.open).toBe(false); expect(tool.open).toBe(true);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("reveals the current task's group when a deep link resolves after the task catalogue", async () => {
+  const workspace = 'http://localhost/workspace/token?path=/project', appBase = '/workspace-app';
+  const other = { id:'other', name:'Other', count:1 }, project = { id:'project', name:'Project', root:'/project', count:1 };
+  let finish!: (response: WorkspaceResponse) => void;
+  const f = client(null,'',workspace+'&task=chosen',async (url) => {
+    if (url.pathname === appBase+'/session') return { ok:true, json:async () => ({ csrf:'test-grant' }) };
+    if (url.pathname === appBase+'/task') return new Promise(resolve => { finish = resolve; });
+    if (url.pathname === appBase+'/tasks') return { ok:true, json:async () => url.searchParams.has('project')
+      ? { items:[{ id:url.searchParams.get('project') === 'project' ? 'chosen' : 'sibling', title:'Task' }] }
+      : { groups:[other,project] } };
+    return { ok:true, json:async () => ({ entries:[], total:0, page:0, totalPages:1 }) };
+  },'/project',undefined,appBase);
+  try {
+    await vi.waitFor(() => expect(f.document.querySelectorAll('.session-project')).toHaveLength(2));
+    const group = f.document.querySelector<HTMLDetailsElement>('.session-project:nth-child(2)')!;
+    expect(group.open).toBe(false);
+    finish({ ok:true, json:async () => ({ task:{ id:'chosen', title:'Task', project, workspace }, turns:[] }) });
+    await vi.waitFor(() => expect(group.open).toBe(true));
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("delegates one tooltip to disabled controls and updates or dismisses it without losing existing descriptions", async () => {
+  const f = client(), { document } = f;
+  const app = document.querySelector('agentbot-workspace')!, tip = app.querySelector<HTMLElement>('[role=tooltip]')!;
+  const control = app.querySelector<HTMLButtonElement>('.locate-current-file')!;
+  expect(control.disabled).toBe(true);
+  const rect = { left: 5, top: 20, right: 39, bottom: 54, width: 34, height: 34 };
+  Object.defineProperty(control,'getClientRects',{ value: () => [rect] });
+  Object.defineProperty(control,'getBoundingClientRect',{ value: () => rect });
+  control.setAttribute('aria-describedby','existing'); control.dataset.tooltipShortcut = 'Example shortcut';
+  try {
+    const hover = (pointerType: string) => control.dispatchEvent(Object.assign(new document.defaultView!.Event('pointerover',{ bubbles: true }),{ pointerType }));
+    hover('touch'); expect(tip.hidden).toBe(true);
+    hover('mouse');
+    await vi.waitFor(() => expect(tip.hidden).toBe(false),{ timeout: 1_000 });
+    expect(tip.textContent).toBe('在列表中定位当前文件Example shortcut');
+    expect(control.getAttribute('aria-describedby')).toBe('existing '+tip.id);
+    control.dataset.tooltip = '新提示 <b>literal</b>';
+    await vi.waitFor(() => expect(tip.textContent).toContain('新提示 <b>literal</b>'));
+    expect(tip.querySelector('b')).toBeNull();
+    app.querySelector('.file-navigation')!.dispatchEvent(new document.defaultView!.Event('scroll',{ bubbles:true }));
+    expect(tip.hidden).toBe(false);
+    document.defaultView!.dispatchEvent(Object.assign(new document.defaultView!.Event('keydown'),{ key: 'Escape' }));
+    expect(tip.hidden).toBe(true);
+    expect(control.getAttribute('aria-describedby')).toBe('existing');
+  } finally { document.body.replaceChildren(); }
+  expect(tip.isConnected).toBe(false);
+});
+
+test("composer tooltips time out and show the send shortcut on the right", async () => {
+  vi.useFakeTimers();
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const f = client(null,"",workspace+"&task=task-a",async url => ({ok:true,json:async() => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/tasks") return {groups:[]};
+    if (url.pathname === base+"/task") return {task:{id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace},
+      head:"turn-a",headStatus:"running",turns:[]};
+    return {entries:[],total:0,page:0,totalPages:1};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelector(".session-composer .session-primary")?.getAttribute("aria-label")).toBe("追加到当前轮次"));
+    const tip = document.querySelector<HTMLElement>("[role=tooltip]")!;
+    const send = document.querySelector<HTMLButtonElement>(".session-composer .session-primary")!;
+    expect(send.disabled).toBe(true);
+    const rect = {left:5,top:60,right:39,bottom:94,width:34,height:34};
+    const hover = (node: Element, type = "pointerover") => node.dispatchEvent(Object.assign(
+      new window.Event(type,{bubbles:true}),{pointerType:"mouse",relatedTarget:null}));
+    for (const [selector,label] of [[".session-attach","添加附件"],[".session-stop","停止"],[".session-schedule","定时任务"],[".session-composer .session-primary","追加到当前轮次"]]) {
+      const control = document.querySelector<HTMLButtonElement>(selector!)!;
+      Object.defineProperty(control,"getClientRects",{value:() => [rect]});
+      Object.defineProperty(control,"getBoundingClientRect",{value:() => rect});
+      hover(control);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(tip.hidden).toBe(false);
+      expect(tip.firstElementChild!.textContent).toBe(label);
+      expect(tip.querySelector("kbd")?.hasAttribute("hidden")).toBe(control !== send);
+    }
+    expect(tip.children[1]?.textContent).toBe("Enter");
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(tip.hidden).toBe(true);
+    expect(send.hasAttribute("aria-describedby")).toBe(false);
+    hover(send.querySelector("svg")!);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(tip.hidden).toBe(true);
+    hover(send,"pointerout"); hover(send);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(tip.hidden).toBe(false);
+  } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
+});
+
+test("text buttons skip duplicate tooltips and file rows show the path only when the name is clipped", async () => {
+  vi.useFakeTimers();
+  const f = client(), {document} = f;
+  try {
+    await vi.waitFor(() => expect(document.querySelector('.tree-file[data-file-path="file.ts"]')).not.toBeNull());
+    const app = document.querySelector("agentbot-workspace")!, tip = app.querySelector<HTMLElement>("[role=tooltip]")!;
+    const row = app.querySelector<HTMLButtonElement>('.tree-file[data-file-path="file.ts"]')!;
+    const name = row.querySelector("span")!, plain = document.createElement("button");
+    plain.textContent = "更多任务"; plain.setAttribute("aria-label","加载更多任务"); app.append(plain);
+    const rect = {left:5,top:20,right:105,bottom:50,width:100,height:30};
+    for (const node of [plain,row]) {
+      Object.defineProperty(node,"getClientRects",{value:() => [rect]});
+      Object.defineProperty(node,"getBoundingClientRect",{value:() => rect});
+    }
+    let scrollWidth = 80;
+    Object.defineProperty(name,"scrollWidth",{get:() => scrollWidth});
+    Object.defineProperty(name,"clientWidth",{value:80});
+    const hover = (node: Element, type = "pointerover") => node.dispatchEvent(Object.assign(
+      new document.defaultView!.Event(type,{bubbles:true}),{pointerType:"mouse",relatedTarget:null}));
+    hover(plain);
+    await vi.advanceTimersByTimeAsync(450);
+    expect(tip.hidden).toBe(true);
+    hover(name);
+    await vi.advanceTimersByTimeAsync(450);
+    expect(tip.hidden).toBe(true);
+    hover(name,"pointerout");
+    scrollWidth = 150;
+    hover(name);
+    await vi.advanceTimersByTimeAsync(450);
+    expect(tip.hidden).toBe(false);
+    expect(tip.textContent).toBe("file.ts");
+  } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
 });
 
 test("Preview preserves a Diff opened while the conversation is loading", async () => {
@@ -458,7 +2007,7 @@ test.each([true, false])("Preview retains a pending Git read only while the task
     expect(reads.map(({ path }) => path)).toEqual(sameProject ? ["/workspace/token"] : ["/workspace/token", "/workspace/another-token"]);
     reads[0]!.finish(changes("preview.ts", 1));
     if (!sameProject) reads[1]!.finish(changes("task.ts", 2));
-    await vi.waitFor(() => expect(activePanel.querySelector(".change-file")?.getAttribute("title")).toBe(sameProject ? "preview.ts" : "task.ts"));
+    await vi.waitFor(() => expect(activePanel.querySelector(".change-file")?.getAttribute("data-tooltip")).toBe(sameProject ? "preview.ts" : "task.ts"));
     const count = activePanel.querySelector(".count-badge")!;
     expect(count.textContent).toBe(sameProject ? "1" : "2");
     const initialReads = reads.length;
@@ -467,7 +2016,7 @@ test.each([true, false])("Preview retains a pending Git read only while the task
     expect(count.textContent).toBe(sameProject ? "1" : "2");
     reads.at(-1)!.finish(changes("refreshed.ts", 3));
     await vi.waitFor(() => expect(count.textContent).toBe("3"));
-    expect(activePanel.querySelector(".change-file")?.getAttribute("title")).toBe("refreshed.ts");
+    expect(activePanel.querySelector(".change-file")?.getAttribute("data-tooltip")).toBe("refreshed.ts");
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -515,20 +2064,20 @@ test("file and change trees use type icons, changed-file badges and directory co
   const nodes = [{name:'src',path:'src',directory:true,changes:2},{name:'clean',path:'clean',directory:true},{name:'main.ts',path:'src/main.ts',directory:false,index:' ',worktree:'M'},{name:'new.py',path:'src/new.py',directory:false,index:'?',worktree:'?',untracked:true},{name:'README.md',path:'README.md',directory:false},{name:'package.json',path:'package.json',directory:false},{name:'config.yaml',path:'config.yaml',directory:false},{name:'image.svg',path:'image.svg',directory:false},{name:'sample.js',path:'sample.js',directory:false},{name:'unknown.xyz',path:'unknown.xyz',directory:false}];
   const f = client(null,'',undefined,async url=>({ok:true,json:async()=>url.searchParams.get('api')==='changes'?{entries:[nodes[0]],preloaded:[nodes[0],nodes[2],nodes[3]],total:1,totalChanges:2,page:0,totalPages:1,repository:true}:{entries:nodes.filter(item=>!item.path.includes('/')),preloaded:nodes,total:8,page:0,totalPages:1}}));
   await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
-  expect(f.document.querySelector('summary[title="src"] .directory-git-status')!.textContent).toBe('2');expect(f.document.querySelector('summary[title="src"]')!.getAttribute('aria-label')).toContain('2 个文件'); expect(f.document.querySelector('summary[title="clean"] .directory-git-status')).toBeNull(); expect(f.document.querySelectorAll('.file-navigation summary svg')).toHaveLength(0);
-  const folder=f.document.querySelector('summary[title="src"]')!.parentElement!; folder.setAttribute('open',''); folder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.tree-file[title="src/main.ts"]')).not.toBeNull());
-  for(const [file,type] of [['src/main.ts','typescript'],['src/new.py','python'],['README.md','readme'],['package.json','package'],['config.yaml','config'],['image.svg','image'],['sample.js','javascript'],['unknown.xyz','file']]) expect(f.document.querySelector('.tree-file[title="'+file+'"] .file-icon')!.getAttribute('data-type')).toBe(type);
-  expect(f.document.querySelector('.tree-file[title="src/main.ts"] .change-status')!.textContent).toBe('M'); expect(f.document.querySelector('.tree-file[title="src/new.py"] .change-status')!.textContent).toBe('U'); expect(f.document.querySelector('.tree-file[title="README.md"] .change-status')).toBeNull();
+  expect(f.document.querySelector('summary[data-tooltip="src"] .directory-git-status')!.textContent).toBe('2');expect(f.document.querySelector('summary[data-tooltip="src"]')!.getAttribute('aria-label')).toContain('2 个文件'); expect(f.document.querySelector('summary[data-tooltip="clean"] .directory-git-status')).toBeNull(); expect(f.document.querySelectorAll('.file-navigation summary svg')).toHaveLength(0);
+  const folder=f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!; folder.setAttribute('open',''); folder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.tree-file[data-tooltip="src/main.ts"]')).not.toBeNull());
+  for(const [file,type] of [['src/main.ts','typescript'],['src/new.py','python'],['README.md','readme'],['package.json','package'],['config.yaml','config'],['image.svg','image'],['sample.js','javascript'],['unknown.xyz','file']]) expect(f.document.querySelector('.tree-file[data-tooltip="'+file+'"] .file-icon')!.getAttribute('data-type')).toBe(type);
+  expect(f.document.querySelector('.tree-file[data-tooltip="src/main.ts"] .change-status')!.textContent).toBe('M'); expect(f.document.querySelector('.tree-file[data-tooltip="src/new.py"] .change-status')!.textContent).toBe('U'); expect(f.document.querySelector('.tree-file[data-tooltip="README.md"] .change-status')).toBeNull();
   const search=f.document.querySelector('.file-search input') as HTMLInputElement; search.value='src/main'; search.dispatchEvent(new f.document.defaultView!.Event('input')); await vi.waitFor(()=>expect(f.document.querySelector('details[data-filter-directory="src"] .directory-git-status')!.textContent).toBe('2')); expect(f.document.querySelector('.tree-file .change-status')!.textContent).toBe('M');
-  (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); const changedFolder=f.document.querySelector('summary[title="src"]')!.parentElement!; changedFolder.setAttribute('open',''); changedFolder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.change-file[title="src/main.ts"]')).not.toBeNull()); expect(f.document.querySelector('.change-file[title="src/main.ts"] .file-icon')!.getAttribute('data-type')).toBe('typescript'); f.document.body.replaceChildren();
+  (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); const changedFolder=f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!; changedFolder.setAttribute('open',''); changedFolder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.change-file[data-tooltip="src/main.ts"]')).not.toBeNull()); expect(f.document.querySelector('.change-file[data-tooltip="src/main.ts"] .file-icon')!.getAttribute('data-type')).toBe('typescript'); f.document.body.replaceChildren();
 });
 
 test.each(['files','changes'])("%s tree renders right-side line counts and preserves complete cached directory totals during filtering", async mode => {
   const nodes = [{name:'src',path:'src',directory:true,changes:3,additions:9,deletions:4,lineStatsIncomplete:true},{name:'main.ts',path:'src/main.ts',directory:false,index:'M',worktree:'M',additions:2,deletions:1},{name:'new.py',path:'src/new.py',directory:false,index:'?',worktree:'?',untracked:true,additions:7,deletions:3},{name:'binary.bin',path:'src/binary.bin',directory:false,index:' ',worktree:'M'},{name:'clean.md',path:'clean.md',directory:false}];
   const f = client(null,'','http://localhost/workspace/token?path=/project&list='+mode,async url => ({ok:true,json:async()=>url.searchParams.get('api')==='file'||url.searchParams.get('api')==='diff'?{html:'content'}:{entries:[nodes[0],nodes[4]],preloaded:nodes,total:2,totalChanges:3,page:0,totalPages:1,repository:true}}));
   await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
-  const summary = f.document.querySelector('summary[title="src"]')!;
-  expect(summary.querySelector('.tree-line-stats')!.textContent).toBe('+9−4'); expect(summary.getAttribute('aria-label')).toContain('目录累计增加 9 行，删除 4 行'); expect(summary.querySelector('.tree-line-stats')!.getAttribute('title')).toContain('部分文件');
+  const summary = f.document.querySelector('summary[data-tooltip="src"]')!;
+  expect(summary.querySelector('.tree-line-stats')!.textContent).toBe('+9−4'); expect(summary.getAttribute('aria-label')).toContain('目录累计增加 9 行，删除 4 行'); expect(summary.querySelector('.tree-line-stats')!.getAttribute('data-tooltip')).toContain('部分文件');
   expect(summary.querySelector('.tree-git-meta .directory-git-status')!.textContent).toBe('3');
   expect(summary.querySelector('.tree-git-meta')!.firstElementChild!.classList.contains('tree-line-stats')).toBe(true); expect(summary.querySelector('.tree-git-meta')!.lastElementChild!.classList.contains('directory-git-status')).toBe(true);
   const folder = summary.parentElement!; folder.setAttribute('open',''); folder.dispatchEvent(new f.document.defaultView!.Event('toggle'));
@@ -643,7 +2192,7 @@ test.each(['files','changes'])("%s trees and tabs prioritize build and project-d
   const selector = mode==='files'?'.tree-file':'.change-file';
   for (const [type,names] of Object.entries(groups)) {
     const shapes = names.map(name => {
-      const svg = f.document.querySelector(selector+'[title="'+name+'"] .file-icon')!;
+      const svg = f.document.querySelector(selector+'[data-tooltip="'+name+'"] .file-icon')!;
       expect(svg.getAttribute('data-type')).toBe(type); expect(svg.querySelector('text')).toBeNull();
       expect(svg.getAttribute('aria-hidden')).toBe('true'); return svg.innerHTML;
     });
@@ -671,8 +2220,8 @@ test.each([true,false])("ignored items stay readable and filtered ancestors stay
   const nodes = [{name:'build',path:'build',directory:true,ignored:true},{name:'main.py',path:'build/main.py',directory:false,ignored:true},{name:'src',path:'src',directory:true},{name:'debug.log',path:'src/debug.log',directory:false,ignored:true}];
   const f = client(null,'',undefined,async url => ({ok:true,json:async()=>url.searchParams.get('api')==='file'?{html:'ignored file content'}:{entries:url.searchParams.has('query')?nodes.filter(item=>item.path.includes(url.searchParams.get('query')!)):url.searchParams.get('entry')==='build'?[nodes[1]]:nodes.filter(item=>item.directory),...(preloaded?{preloaded:nodes}:{}),ignoredPaths:['build','build/main.py','src/debug.log'],total:2,totalChanges:0,page:0,totalPages:1}}));
   await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
-  expect(f.document.querySelector('summary[title=build]')!.classList.contains('is-git-ignored')).toBe(true); expect(f.document.querySelector('summary[title=src]')!.classList.contains('is-git-ignored')).toBe(false);
-  const build=f.document.querySelector('summary[title=build]')!.parentElement!; build.setAttribute('open',''); build.dispatchEvent(new f.document.defaultView!.Event('toggle'));
+  expect(f.document.querySelector('summary[data-tooltip=build]')!.classList.contains('is-git-ignored')).toBe(true); expect(f.document.querySelector('summary[data-tooltip=src]')!.classList.contains('is-git-ignored')).toBe(false);
+  const build=f.document.querySelector('summary[data-tooltip=build]')!.parentElement!; build.setAttribute('open',''); build.dispatchEvent(new f.document.defaultView!.Event('toggle'));
   await vi.waitFor(()=>expect(f.document.querySelector('.tree-file[data-file-path="build/main.py"]')).not.toBeNull());
   const file=f.document.querySelector<HTMLButtonElement>('.tree-file[data-file-path="build/main.py"]')!; expect(file.classList.contains('is-git-ignored')).toBe(true); expect(file.disabled).toBe(false); expect(file.getAttribute('aria-label')).toContain('Git 已忽略'); expect(file.querySelector('.change-status')).toBeNull();
   file.click(); await vi.waitFor(()=>expect(f.document.querySelector('.content-body')!.textContent).toBe('ignored file content'));
@@ -788,6 +2337,218 @@ test("new tabs open a launchpad and project paths without starting terminal requ
   f.document.body.replaceChildren();
 });
 
+test("submitting an external host path replaces the current tab and restores its session-scoped directory", async () => {
+  const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const directory = { id: "b".repeat(32), name: "External", path: "/external" };
+  const outside = "/external/src/file.txt", other = "/external/src/other.txt";
+  const response = async (url: URL, init?: RequestInit) => ({ ok: true, json: async () => {
+    if (url.pathname === appBase + "/session") return { csrf: "test-grant" };
+    if (url.pathname === appBase + "/tasks") return { groups: [] };
+    if (url.pathname === appBase + "/directory") {
+      if (init?.method === "POST") {
+        const { address } = JSON.parse(String(init.body));
+        expect([outside, other]).toContain(address);
+        return { ...directory, entry: address === outside ? "src/file.txt" : "src/other.txt" };
+      }
+      expect(url.searchParams.get("local")).toBe(directory.id);
+      return directory;
+    }
+    return { entries: [], total: 0, page: 0, totalPages: 1 };
+  } });
+  const f = client(null, "", workspace, response, "/project", undefined, appBase);
+  let href: string;
+  try {
+    f.document.querySelector<HTMLElement>(".new-tab")!.click();
+    const launch = f.document.querySelector<HTMLElement>(".file-tab.is-active")!.dataset.key;
+    f.document.querySelector<HTMLInputElement>(".workspace-address input")!.value = outside;
+    submitAddress(f.document);
+    await vi.waitFor(() => expect(f.document.querySelector("iframe")?.getAttribute("title")).toBe("浏览目录 External"));
+    const active = f.document.querySelector<HTMLElement>(".file-tab.is-active")!;
+    expect(active.dataset.key).toBe(launch);
+    const frame = f.document.querySelector("iframe")!, url = new URL(frame.getAttribute("src")!);
+    expect(Object.fromEntries(url.searchParams)).toEqual({ local: directory.id, entry: "src/file.txt", reveal: "1" });
+    expect(f.document.querySelector<HTMLInputElement>(".workspace-address input")!.value).toBe(directory.path);
+    const postMessage = vi.fn();
+    Object.defineProperty(frame, "contentWindow", { value: { postMessage } });
+    frame.dispatchEvent(new f.document.defaultView!.Event("load"));
+    f.document.querySelector<HTMLInputElement>(".workspace-address input")!.value = other;
+    submitAddress(f.document);
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith({ type: "agentbot-workspace-directory-entry", entry: "src/other.txt" }, "http://localhost"));
+    expect(f.document.querySelectorAll("iframe")).toHaveLength(1);
+    href = f.document.defaultView!.location.href;
+    expect(href).not.toContain("external");
+  } finally { f.document.body.replaceChildren(); }
+  const restored = client(null, "", href, response, "/project", undefined, appBase);
+  try {
+    await vi.waitFor(() => expect(restored.document.querySelector("iframe")?.getAttribute("title")).toBe("浏览目录 External"));
+    expect(new URL(restored.document.querySelector("iframe")!.getAttribute("src")!).searchParams.get("entry")).toBe("src/other.txt");
+  } finally { restored.document.body.replaceChildren(); }
+});
+
+test("an explicitly opened directory file reveals the nested tree row even with a saved collapsed tree", async () => {
+  const url = "http://localhost/workspace/token?path=/project";
+  const storage = new Map([["agentbot-workspace-directory-tree:" + url, JSON.stringify({ v: 1, trees: { files: { expanded: [] } } })]]);
+  const f = client(null, "src/file.txt", url + "&reveal=1", async (request) => ({ ok: true, json: async () => {
+    if (request.searchParams.get("api") === "file") return { html: "<pre>file preview</pre>" };
+    const entries = request.searchParams.get("entry") === "src"
+      ? [{ name: "file.txt", path: "src/file.txt", directory: false }]
+      : [{ name: "src", path: "src", directory: true }];
+    return { entries, page: 0, total: entries.length, totalPages: 1 };
+  } }), "/project", storage, undefined, undefined, false, true);
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector('details[data-directory="src"][open] .tree-file[aria-current="true"]')?.textContent).toBe("file.txt"));
+    expect(f.document.querySelector(".content-body")?.textContent).toBe("file preview");
+    expect(f.files.dataset.view).toBe("content");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("task directories replace the launch tab, retain their preview and restore from a task URL", async () => {
+  const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const directory = { id: "b".repeat(32), name: "Other project", path: "/other/project" };
+  const response = async (url: URL) => ({ ok: true, json: async () => {
+    if (url.pathname === appBase + "/session") return { csrf: "test-grant" };
+    if (url.pathname === appBase + "/tasks") return { groups: [] };
+    if (url.pathname === appBase + "/task") return {
+      task: { id: "task-a", title: "Task A", project: { id: "/project", name: "project", root: "/project" }, workspace, directories: [directory] },
+      turns: [],
+    };
+    return { entries: [], total: 0, page: 0, totalPages: 1 };
+  } });
+  const f = client(null, "", workspace + "&task=task-a", response, "/project", undefined, appBase);
+  let href: string;
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector("agentbot-workspace")?.getAttribute("data-has-task")).toBe("true"));
+    f.document.querySelector<HTMLElement>(".new-tab")!.click();
+    const launchId = f.document.querySelector<HTMLElement>(".file-tab.is-active")!.dataset.key;
+    const shortcut = f.document.querySelector<HTMLElement>(".launch-directory")!;
+    expect(shortcut.textContent).toContain(directory.path);
+    shortcut.click();
+    expect(f.history.state?.route.tab).toMatchObject({ kind: "directory", id: launchId });
+    const frame = f.document.querySelector("iframe")!;
+    const target = new URL(frame.getAttribute("src")!);
+    expect(target.pathname).toBe(appBase + "/directory");
+    expect(target.searchParams.get("task")).toBe("task-a");
+    expect(target.searchParams.get("directory")).toBe(directory.id);
+    expect(target.searchParams.has("path")).toBe(false);
+    f.document.querySelector<HTMLElement>(".new-tab")!.click();
+    f.document.querySelector<HTMLElement>(".launch-directory")!.click();
+    expect(f.document.querySelectorAll("iframe")).toHaveLength(1);
+    expect(f.document.querySelector("iframe")).toBe(frame);
+    href = f.document.defaultView!.location.href;
+  } finally { f.document.body.replaceChildren(); }
+  const restored = client(null, "", href, response, "/project", undefined, appBase);
+  try {
+    await vi.waitFor(() => expect(restored.document.querySelector("iframe")?.getAttribute("title")).toBe("浏览目录 Other project"));
+  } finally { restored.document.body.replaceChildren(); }
+});
+
+test("explorer directory chooser opens recorded and typed paths, keeps previews distinct and restores the active directory", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const related = { id: "a".repeat(32), name: "Related", path: "/related" };
+  const manual = { id: "b".repeat(32), name: "Notes", path: "/external/notes" };
+  let panel = { tabs: [] as Array<typeof related>, active: null as string | null, directories: [related] };
+  const mutations: object[] = [];
+  const response = async (url: URL, init?: RequestInit) => ({ ok: true, json: async () => {
+    if (url.pathname === base + "/session") return { csrf: "test-grant" };
+    if (url.pathname === base + "/tasks") return { groups: [] };
+    if (url.pathname === base + "/task") return {
+      task: { id: "task-a", title: "Task A", project: { id: "/project", name: "project", root: "/project" },
+        workspace, directories: [related], directoryPanel: panel }, turns: [],
+    };
+    if (url.pathname === base + "/directory-panel") {
+      const input = JSON.parse(String(init?.body));
+      mutations.push(input);
+      if (input.action === "open-path") panel = { tabs: [related, manual], active: manual.id, directories: [related, manual] };
+      else if (input.action === "open-recorded") panel = { ...panel, tabs: [related], active: related.id };
+      else if (input.action === "close") {
+        const tabs = panel.tabs.filter(tab => tab.id !== input.directory);
+        panel = { ...panel, tabs, active: tabs[0]?.id ?? null };
+      }
+      else panel = { ...panel, active: input.directory };
+      return panel;
+    }
+    const scope = url.searchParams.get("directory");
+    if (url.searchParams.get("api") === "file") return { html: "<pre>" + (scope === manual.id ? "external" : scope ? "related" : "primary") + "</pre>" };
+    return { entries: [{ path: "file.txt", name: "file.txt", directory: false }], repository: Boolean(scope), total: 1,
+      totalChanges: scope ? 1 : 0, page: 0, totalPages: 1 };
+  } });
+  const f = client(null, "", workspace + "&task=task-a", response, "/project", undefined, base);
+  let href: string;
+  try {
+    const click = (selector: string) => f.document.querySelector<HTMLElement>(selector)!.click();
+    const content = () => f.document.querySelector(".content-body")!.textContent;
+    await vi.waitFor(() => expect(f.document.querySelector("[data-task-panel] .tree-file")).not.toBeNull());
+    expect(f.document.querySelector(".explorer-directory-tabs")?.hasAttribute("hidden")).toBe(true);
+    expect(f.document.querySelector(".add-explorer-directory")?.hasAttribute("hidden")).toBe(false);
+    click(".tree-file");
+    await vi.waitFor(() => expect(content()).toBe("primary"));
+    click(".add-explorer-directory");
+    expect(f.document.querySelector(".explorer-directory-chooser")?.hasAttribute("hidden")).toBe(false);
+    expect(f.document.querySelector(".add-explorer-directory")?.hasAttribute("hidden")).toBe(true);
+    const strip = f.document.querySelector<HTMLElement>(".explorer-directory-tabs")!;
+    let left = 0;
+    Object.defineProperties(strip,{
+      clientWidth: { get: () => 150 },
+      scrollLeft: { get: () => left, set: (value: number) => { left = Math.max(0,Math.min(100,value)); } },
+    });
+    const wheel = (deltaY: number) => {
+      const event = Object.assign(new f.document.defaultView!.Event("wheel",{cancelable:true}),{deltaX:0,deltaY,deltaMode:0});
+      strip.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(wheel(80)).toBe(true);
+    expect(strip.scrollLeft).toBe(80);
+    expect(wheel(-80)).toBe(true);
+    expect(wheel(-80)).toBe(false);
+    click(".explorer-directory-choices .launch-directory");
+    await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.get("directory") === related.id && url.searchParams.get("api") === "tree")).toBe(true));
+    expect(f.document.querySelector(".explorer-directory-tabs")?.hasAttribute("hidden")).toBe(false);
+    expect(f.document.querySelectorAll(".explorer-directory-tab")).toHaveLength(2);
+    expect(f.document.querySelector(".add-explorer-directory")?.hasAttribute("hidden")).toBe(false);
+    expect(content()).toBe("primary");
+    expect(mutations[0]).toEqual({ task: "task-a", action: "open-recorded", directory: related.id });
+    click(".add-explorer-directory");
+    f.document.querySelector<HTMLInputElement>(".explorer-directory-form input")!.value = manual.path;
+    f.document.querySelector(".explorer-directory-form")!.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
+    await vi.waitFor(() => expect(f.document.querySelector(".explorer-directory-tab.is-active")?.textContent).toBe(manual.name));
+    expect(mutations[1]).toEqual({ task: "task-a", action: "open-path", address: manual.path });
+    click(".file-list-switch [data-list=changes]");
+    await vi.waitFor(() => expect(f.document.querySelector(".change-file")?.textContent).toBe("file.txt"));
+    expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.get("api") === "changes" && url.searchParams.get("directory") === manual.id)).toBe(true);
+    click(".file-list-switch [data-list=files]");
+    await vi.waitFor(() => expect(f.document.querySelector(".tree-file")).not.toBeNull());
+    expect(content()).toBe("primary");
+    click(".tree-file");
+    await vi.waitFor(() => expect(content()).toBe("external"));
+    expect(f.document.querySelectorAll(".file-tab")).toHaveLength(2);
+    openFilePalette(f.document);
+    const search = f.document.querySelector<HTMLInputElement>(".command-palette-search input")!;
+    search.value = "file.txt";
+    search.dispatchEvent(new f.document.defaultView!.Event("input"));
+    await vi.waitFor(() => expect(f.document.querySelectorAll(".command-palette-option")).toHaveLength(3));
+    expect([...f.document.querySelectorAll<HTMLElement>(".command-palette-option")].map(option => option.dataset.tooltip))
+      .toEqual(["/external/notes · file.txt", "/project · file.txt", "/related · file.txt"]);
+    click('.command-palette-option[data-tooltip="/project · file.txt"]');
+    await vi.waitFor(() => expect(content()).toBe("primary"));
+    expect(f.document.querySelectorAll(".file-tab")).toHaveLength(2);
+    click('.file-tab [data-tab-path="file.txt"][data-tooltip="/external/notes · file.txt"]');
+    await vi.waitFor(() => expect(content()).toBe("external"));
+    href = f.document.defaultView!.location.href;
+    expect(new URL(href).searchParams.get("sourceDir")).toBe(manual.id);
+  } finally { f.document.body.replaceChildren(); }
+  const restored = client(null, "", href, response, "/project", undefined, base);
+  try {
+    await vi.waitFor(() => expect(restored.document.querySelector(".content-body")?.textContent).toBe("external"));
+    expect(restored.document.querySelector(".explorer-directory-tab.is-active")?.textContent).toBe(manual.name);
+    restored.document.querySelector<HTMLElement>('.close-explorer-directory[aria-label="关闭 Notes"]')!.click();
+    await vi.waitFor(() => expect(restored.document.querySelector(".explorer-directory-tab.is-active")?.textContent).toBe(related.name));
+    await vi.waitFor(() => expect(restored.document.querySelector<HTMLButtonElement>('.close-explorer-directory[aria-label="关闭 Related"]')?.disabled).toBe(false));
+    restored.document.querySelector<HTMLElement>('.close-explorer-directory[aria-label="关闭 Related"]')!.click();
+    await vi.waitFor(() => expect(restored.document.querySelector(".explorer-directory-tabs")?.hasAttribute("hidden")).toBe(true));
+    expect(restored.document.querySelector(".content-body")?.textContent).toBe("external");
+  } finally { restored.document.body.replaceChildren(); }
+});
+
 test("file and Diff tabs share file-type icons while launch tabs use a window rather than a plus", async () => {
   const f=client(null,'file.ts');await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
   expect(f.document.querySelector('.file-tab .file-icon')!.innerHTML).toBe(f.document.querySelector('.tree-file .file-icon')!.innerHTML);
@@ -829,7 +2590,7 @@ test("late web titles cannot overwrite another target in the same tab or resurre
 test("new tabs and new files insert after the active tab and launch targets replace that slot", async () => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const files = f.files as typeof f.files & { openFile(path: string, kind: string): void };
-  const keys = () => [...f.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).title);
+  const keys = () => [...f.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).dataset.tabPath);
   for (const name of ["file.ts", "one.ts", "two.ts"]) { files.openFile(name, "file"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); }
   files.openFile("file.ts", "file"); files.openFile("three.ts", "file"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(keys()).toEqual(["file:file.ts", "file:three.ts", "file:one.ts", "file:two.ts"]);
@@ -843,7 +2604,7 @@ test("new tabs and new files insert after the active tab and launch targets repl
   f.history.back(); expect(keys()).toEqual(["file:file.ts", "file:three.ts", launcher, "file:one.ts", "file:two.ts"]);
   f.history.forward(); expect(f.history.state!.route.tab?.path).toBe("four.ts");
   f.document.body.replaceChildren(); const restored = client(null, "", saved); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
-  expect([...restored.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).title)).toEqual(["file:file.ts", "file:three.ts", "file:one.ts", "file:two.ts"]); restored.document.body.replaceChildren();
+  expect([...restored.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).dataset.tabPath)).toEqual(["file:file.ts", "file:three.ts", "file:one.ts", "file:two.ts"]); restored.document.body.replaceChildren();
 });
 
 test("the address bar selects an already open file instead of replacing the launcher with a duplicate", async () => {
@@ -855,7 +2616,7 @@ test("the address bar selects an already open file instead of replacing the laun
   (f.document.querySelector(".new-tab") as HTMLElement).click(); const calls = f.fetcher.mock.calls.length, launcher = f.document.querySelector('.file-tab.is-active') as HTMLElement, key = launcher.dataset.key;
   (f.document.querySelector(".workspace-address input") as HTMLInputElement).value = "file.ts";
   submitAddress(f.document); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect([...f.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).title)).toEqual(["file:file.ts", "file:other.ts", "new:"+key]);
+  expect([...f.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).dataset.tabPath)).toEqual(["file:file.ts", "file:other.ts", "new:"+key]);
   expect(f.document.querySelectorAll('.file-tab')[0]).toBe(row); expect(f.document.querySelector('.file-tab.is-active')).toBe(row); expect(launcher.dataset.key).toBe(key); expect(f.document.querySelector('.content-body')!.firstElementChild).toBe(preview); expect(f.fetcher.mock.calls).toHaveLength(calls+1); expect(f.fetcher.mock.calls.at(-1)![0].searchParams.get('api')).toBe('address');
   f.document.body.replaceChildren();
 });
@@ -905,7 +2666,7 @@ test("terminal launch reuses the new tab instance and preserves neighboring orde
   (f.document.querySelector('[data-launch=terminal]') as HTMLElement).click(); await vi.waitFor(() => expect(f.document.querySelector(".workspace-frame")).not.toBeNull());
   const frame=f.document.querySelector('.workspace-frame') as HTMLIFrameElement;expect(frame.referrerPolicy).toBe('no-referrer');expect(frame.getAttribute('sandbox')).toBeNull();expect(frame.getAttribute('allow')).toBeNull();
   expect(f.history.state!.route.tab).toMatchObject({ kind: "terminal", path: instance });
-  expect([...f.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).title)).toEqual(["file:file.ts", "terminal:" + instance]);
+  expect([...f.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).dataset.tabPath)).toEqual(["file:file.ts", "terminal:" + instance]);
   expect(f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "terminal").map(([url]) => url.searchParams.get("instance"))).toEqual([instance]); f.document.body.replaceChildren();
 });
 
@@ -916,7 +2677,7 @@ test("web tabs retain their isolated iframe across file switches and URL restora
   const frame = f.document.querySelector(".workspace-frame") as HTMLIFrameElement; expect(frame.getAttribute("sandbox")!.split(" " )).toEqual(expect.arrayContaining(["allow-scripts","allow-same-origin","allow-forms","allow-popups","allow-popups-to-escape-sandbox","allow-downloads","allow-modals","allow-storage-access-by-user-activation"])); expect(frame.getAttribute("sandbox")).not.toContain("allow-top-navigation"); expect(frame.referrerPolicy).toBe("strict-origin-when-cross-origin"); expect(frame.getAttribute("allow")).toContain("fullscreen"); expect(frame.getAttribute("allow")).toContain("clipboard-write"); expect(frame.getAttribute("allow")).not.toContain("clipboard-read");
   expect(f.document.querySelector(".content-toolbar a")!.getAttribute("rel")).toBe("noopener noreferrer");
   (f.document.querySelector(".tree-file") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); expect(frame.isConnected).toBe(true); expect(frame.hidden).toBe(true);
-  (f.document.querySelector('.file-tab [title="https://example.invalid/document"]') as HTMLElement).click(); expect(f.document.querySelector(".workspace-frame")).toBe(frame); expect(frame.hidden).toBe(false);
+  (f.document.querySelector('.file-tab [data-tab-path="https://example.invalid/document"]') as HTMLElement).click(); expect(f.document.querySelector(".workspace-frame")).toBe(frame); expect(frame.hidden).toBe(false);
   const url = f.document.defaultView!.location.href; f.document.body.replaceChildren(); const restored = client(null, "", url);
   await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0)); expect(restored.history.state!.route.tab?.kind).toBe("web"); expect(restored.document.querySelector("iframe")!.getAttribute("sandbox")).toContain("allow-same-origin"); expect(restored.document.querySelector("iframe")!.getAttribute("sandbox")).not.toContain("allow-top-navigation"); restored.document.body.replaceChildren();
   for (const path of ["javascript:alert(1)", "https://user:secret@example.invalid/", "http://localhost/terminal/Abcd1234"]) {
@@ -947,13 +2708,38 @@ test("address navigation keeps a stable tab and restores cached file and web vie
 test("navigation buttons follow file anchors and tab switches without reloading content", async () => {
   const f = client(null, 'file.ts', undefined, async url => ({ ok: true, json: async () => ['tree','changes'].includes(url.searchParams.get('api')!) ? { entries: [], total: 0, totalPages: 1, repository: true } : { html: '<pre class="code"><span id="L1">one</span><span id="L2">two</span></pre>' } }));
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const preview = f.document.querySelector('.content-body')!.firstElementChild;
-  for (const hash of ['#L1', '#L2']) { (f.document.querySelector('.workspace-address input') as HTMLInputElement).value = hash; submitAddress(f.document); }
+  for (const hash of ['#L1', ':2']) { (f.document.querySelector('.workspace-address input') as HTMLInputElement).value = hash; submitAddress(f.document); }
   expect(f.document.querySelector('.workspace-anchor')!.id).toBe('L2');
   const files = f.files as typeof f.files & { openFile(path: string, kind: string): void }; files.openFile('other.ts', 'file'); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const reads = f.fetcher.mock.calls.length;
   (f.document.querySelector('.navigation-back') as HTMLElement).click(); expect(f.history.state!.route.tab?.path).toBe('file.ts'); expect(f.document.querySelector('.content-body')!.firstElementChild).toBe(preview);
-  (f.document.querySelector('.navigation-back') as HTMLElement).click(); expect(f.document.querySelector('.workspace-anchor')!.id).toBe('L1'); expect((f.document.querySelector('.workspace-address input') as HTMLInputElement).value).toBe('file.ts#L1');
+  (f.document.querySelector('.navigation-back') as HTMLElement).click(); expect(f.document.querySelector('.workspace-anchor')!.id).toBe('L1'); expect((f.document.querySelector('.workspace-address input') as HTMLInputElement).value).toBe('file.ts:1');
   (f.document.querySelector('.navigation-forward') as HTMLElement).click(); expect(f.document.querySelector('.workspace-anchor')!.id).toBe('L2');
   (f.document.querySelector('.navigation-forward') as HTMLElement).click(); expect(f.history.state!.route.tab?.path).toBe('other.ts'); expect(f.fetcher.mock.calls).toHaveLength(reads); f.document.body.replaceChildren();
+});
+
+test.each(["/project", "D:/project"])("line addresses display as path:line and reopen from the address bar in %s", async root => {
+  const path = "apps/common/rpc-peer.h";
+  const f = client(null, path, undefined, async url => ({ok:true,json:async() => {
+    const api = url.searchParams.get("api");
+    if (api === "address") return {exact:url.searchParams.get("entry") === path ? path : undefined,entries:[]};
+    if (api === "file") return {html:'<pre><span class="line" id="L23"><a href="#L23">23</a>content</span></pre>'};
+    return {entries:[],total:0,totalChanges:0,page:0,totalPages:1};
+  }}),root);
+  try {
+    const address = () => f.document.querySelector<HTMLInputElement>(".workspace-address input")!;
+    await vi.waitFor(() => expect(f.document.querySelector("#L23")).not.toBeNull());
+    f.document.querySelector<HTMLElement>('#L23 a')!.click();
+    const copied = address().value;
+    expect(copied).toBe(`${path}:23`);
+    expect(f.history.state?.route.tab).toMatchObject({hash:"#L23"});
+    f.document.querySelector<HTMLElement>(".new-tab")!.click();
+    address().value = copied; submitAddress(f.document);
+    await vi.waitFor(() => expect(f.document.querySelector(".workspace-anchor")?.id).toBe("L23"));
+    expect(address().value).toBe(copied);
+    f.document.querySelector<HTMLElement>(".new-tab")!.click();
+    address().value = "localhost:8080"; submitAddress(f.document);
+    await vi.waitFor(() => expect(f.history.state?.route.tab).toMatchObject({kind:"web",path:"http://localhost:8080/"}));
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("a URL already open elsewhere still navigates the current tab and closing it releases all its cached frames", async () => {
@@ -1051,9 +2837,9 @@ test("native history jumps leave other tab targets unchanged and saved URLs stil
   (f.document.querySelector('.workspace-address input') as HTMLInputElement).value = 'latest.ts'; submitAddress(f.document); await vi.waitFor(() => expect(files.controllers.size).toBe(0));
   (f.document.querySelector('.toggle-sidebar') as HTMLElement).click(); const order = [...f.document.querySelectorAll<HTMLElement>('.file-tab')].map(row => row.dataset.key);
   f.history.go(-2); await vi.waitFor(() => expect(files.controllers.size).toBe(0));
-  expect(f.history.state!.route.tab?.path).toBe('first.ts'); expect(f.document.querySelector('.file-tab [title="latest.ts"]')).not.toBeNull(); expect(f.document.querySelector('agentbot-workspace')!.getAttribute('data-sidebar-collapsed')).toBe('true'); expect([...f.document.querySelectorAll<HTMLElement>('.file-tab')].map(row => row.dataset.key)).toEqual(order);
+  expect(f.history.state!.route.tab?.path).toBe('first.ts'); expect(f.document.querySelector('.file-tab [data-tab-path="latest.ts"]')).not.toBeNull(); expect(f.document.querySelector('agentbot-workspace')!.getAttribute('data-sidebar-collapsed')).toBe('true'); expect([...f.document.querySelectorAll<HTMLElement>('.file-tab')].map(row => row.dataset.key)).toEqual(order);
   const url = f.document.defaultView!.location.href; f.document.body.replaceChildren(); const restored = client(null,'',url); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
-  expect(restored.history.state!.route.tab?.path).toBe('first.ts'); expect(restored.document.querySelector('.file-tab [title="latest.ts"]')).not.toBeNull(); expect(restored.document.querySelector('agentbot-workspace')!.getAttribute('data-sidebar-collapsed')).toBe('true'); restored.document.body.replaceChildren();
+  expect(restored.history.state!.route.tab?.path).toBe('first.ts'); expect(restored.document.querySelector('.file-tab [data-tab-path="latest.ts"]')).not.toBeNull(); expect(restored.document.querySelector('agentbot-workspace')!.getAttribute('data-sidebar-collapsed')).toBe('true'); restored.document.body.replaceChildren();
 });
 
 test("navigation buttons disable known empty directions and update after closed tabs or a new history branch", async () => {
@@ -1129,9 +2915,30 @@ test("layout fold buttons and widths survive a copied URL without changing navig
 test("header buttons independently fold the left tasks and right file workspace without folding the file tree", async () => {
   const f = client(null,'file.ts'); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const header = f.document.querySelector('.workspace-header')!, app = f.document.querySelector('agentbot-workspace') as HTMLElement, left = header.querySelector('.toggle-sidebar') as HTMLButtonElement, right = header.querySelector('.toggle-files') as HTMLButtonElement;
-  expect(header.firstElementChild).toBe(left); expect(header.lastElementChild).toBe(right); expect(left.title).toBe('折叠任务侧栏'); expect(right.title).toBe('折叠文件工作区'); expect(right.getAttribute('aria-pressed')).toBe('true');
-  const historyLength = f.history.length; right.click(); expect(app.dataset.filesCollapsed).toBe('true'); expect(app.dataset.sidebarCollapsed).toBe('false'); expect(f.files.dataset.explorerCollapsed).toBe('false'); expect(right.title).toBe('展开文件工作区'); expect(right.getAttribute('aria-pressed')).toBe('false');
+  expect(header.firstElementChild).toBe(left); expect(header.lastElementChild).toBe(right); expect(left.dataset.tooltip).toBe('折叠任务侧栏'); expect(right.dataset.tooltip).toBe('折叠文件工作区'); expect(right.getAttribute('aria-pressed')).toBe('true');
+  const historyLength = f.history.length; right.click(); expect(app.dataset.filesCollapsed).toBe('true'); expect(app.dataset.sidebarCollapsed).toBe('false'); expect(f.files.dataset.explorerCollapsed).toBe('false'); expect(right.dataset.tooltip).toBe('展开文件工作区'); expect(right.getAttribute('aria-pressed')).toBe('false');
   left.click(); expect(app.dataset.sidebarCollapsed).toBe('true'); expect(app.dataset.filesCollapsed).toBe('true'); right.click(); expect(app.dataset.filesCollapsed).toBe('false'); expect(app.dataset.sidebarCollapsed).toBe('true'); expect(f.files.dataset.explorerCollapsed).toBe('false'); expect(f.history.length).toBe(historyLength); f.document.body.replaceChildren();
+});
+
+test("the header theme button switches color schemes and saves the preference across workspaces", () => {
+  const storage = new Map<string, string>();
+  const first = client(null, "", undefined, undefined, "/project", storage);
+  try {
+    const { document } = first, button = document.querySelector<HTMLButtonElement>(".workspace-header .toggle-theme")!;
+    expect(document.documentElement.dataset.workspaceTheme).toBe("light");
+    expect(button.getAttribute("aria-label")).toBe("切换到深色模式");
+    button.click();
+    expect(document.documentElement.dataset.workspaceTheme).toBe("dark");
+    expect(button.getAttribute("aria-label")).toBe("切换到浅色模式");
+  } finally { first.document.body.replaceChildren(); }
+
+  const second = client(null, "", undefined, undefined, "/other-project", storage);
+  try {
+    const { document } = second;
+    expect(document.documentElement.dataset.workspaceTheme).toBe("dark");
+    document.querySelector<HTMLButtonElement>(".toggle-theme")!.click();
+    expect(document.documentElement.dataset.workspaceTheme).toBe("light");
+  } finally { second.document.body.replaceChildren(); }
 });
 
 test("folding either outer panel retains mounted readers and scaffold scroll positions", async () => {
@@ -1165,13 +2972,13 @@ test.each(["file", "diff"])("the explorer toggle belongs to the %s toolbar, not 
   const preview = f.document.querySelector(".content-body")!.firstElementChild, requests = f.fetcher.mock.calls.length; button.click(); expect(f.files.dataset.explorerCollapsed).toBe("true");
   (f.document.querySelector(".new-tab") as HTMLElement).click(); expect(f.document.querySelector(".toggle-explorer")).toBeNull(); expect(f.files.dataset.fileTab).toBe("false"); expect(f.files.dataset.specialTab).toBe("true");
   const savedUrl = f.document.defaultView!.location.href;
-  const original = [...f.document.querySelectorAll(".file-tab [role=tab]")].find(node => node.getAttribute("title") === "file.ts") as HTMLElement; original.click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(f.document.querySelector(".toggle-explorer")).toBe(button); expect(button.title).toBe("展开文件列表"); expect(f.files.dataset.explorerCollapsed).toBe("true");
+  const original = [...f.document.querySelectorAll(".file-tab [role=tab]")].find(node => node.getAttribute("data-tab-path") === "file.ts") as HTMLElement; original.click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  expect(f.document.querySelector(".toggle-explorer")).toBe(button); expect(button.dataset.tooltip).toBe("展开文件列表"); expect(f.files.dataset.explorerCollapsed).toBe("true");
   expect(f.document.querySelector(".content-body")!.firstElementChild).toBe(preview); expect(f.fetcher.mock.calls).toHaveLength(requests);
   button.click(); expect(f.files.dataset.explorerCollapsed).toBe("false"); f.document.body.replaceChildren();
   const restored = client(null, "", savedUrl); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
   expect(restored.files.dataset.specialTab).toBe("true"); expect(restored.document.querySelector(".toggle-explorer")).toBeNull();
-  (restored.document.querySelector('.file-tab [title="file.ts"]') as HTMLElement).click(); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
+  (restored.document.querySelector('.file-tab [data-tab-path="file.ts"]') as HTMLElement).click(); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
   expect(restored.document.querySelector(".content-toolbar .toggle-explorer")!.getAttribute("aria-label")).toBe("展开文件列表"); restored.document.body.replaceChildren();
 });
 
@@ -1188,7 +2995,7 @@ test.each(["web", "terminal"])("%s tabs have no explorer control and do not over
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); expect(f.files.dataset.specialTab).toBe("true"); expect(f.document.querySelector(".toggle-explorer")).toBeNull();
   expect(f.files.dataset.explorerCollapsed).toBe("true");
   f.document.defaultView!.dispatchEvent(new f.document.defaultView!.Event("resize"));
-  (f.document.querySelector('.file-tab [title="file.ts"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  (f.document.querySelector('.file-tab [data-tab-path="file.ts"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(f.document.querySelector(".content-toolbar .toggle-explorer")!.getAttribute("aria-label")).toBe("展开文件列表"); expect(f.files.dataset.fileTab).toBe("true"); f.document.body.replaceChildren();
 });
 
@@ -1309,10 +3116,10 @@ test("large file filters ignore superseded responses, report partial results and
   const input = f.document.querySelector(".file-search input") as HTMLInputElement;
   input.value = "old"; input.dispatchEvent(new f.document.defaultView!.Event("input")); await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ entries: [{ name: "new.ts", path: "src/new.ts", directory: false }], truncated: true }) }));
-  input.value = "new"; input.dispatchEvent(new f.document.defaultView!.Event("input")); await vi.waitFor(() => expect(f.document.querySelector('.tree-file[title="src/new.ts"]')).not.toBeNull());
+  input.value = "new"; input.dispatchEvent(new f.document.defaultView!.Event("input")); await vi.waitFor(() => expect(f.document.querySelector('.tree-file[data-tooltip="src/new.ts"]')).not.toBeNull());
   expect(f.document.querySelector(".file-navigation")!.textContent).toContain("未完整加载");
   finish({ ok: true, json: async () => ({ entries: [{ name: "old.ts", path: "old.ts", directory: false }] }) }); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(f.document.querySelector('.tree-file[title="old.ts"]')).toBeNull();
+  expect(f.document.querySelector('.tree-file[data-tooltip="old.ts"]')).toBeNull();
   f.fetcher.mockImplementationOnce(async () => ({ ok: false, json: async () => ({ error: "permission denied" }) }));
   input.value = "blocked"; input.dispatchEvent(new f.document.defaultView!.Event("input")); await vi.waitFor(() => expect(f.document.querySelector(".file-navigation")!.textContent).toContain("permission denied"));
   expect(f.document.querySelector('.file-navigation [aria-label="重试"]')).not.toBeNull(); f.document.body.replaceChildren();
@@ -1379,7 +3186,7 @@ test("mounts real custom elements, deduplicates file/Diff tabs and keeps the cha
   expect(treeIcon.querySelectorAll("rect")).toHaveLength(3);
   expect(paneIcon.querySelectorAll("rect")).toHaveLength(0); expect(treeIcon.innerHTML).not.toBe(paneIcon.innerHTML);
   for (const control of f.document.querySelectorAll(".icon-control")) {
-    expect(control.getAttribute("aria-label")).toBeTruthy(); expect(control.getAttribute("title")).toBeTruthy();
+    expect(control.getAttribute("aria-label")).toBeTruthy(); expect(control.getAttribute("data-tooltip")).toBeTruthy();
     expect(control.querySelector("svg")!.getAttribute("aria-hidden")).toBe("true");
     expect(control.querySelector("svg")!.getAttribute("focusable")).toBe("false");
   }
@@ -1392,7 +3199,7 @@ test("mounts real custom elements, deduplicates file/Diff tabs and keeps the cha
   (f.document.querySelector('[data-list="changes"]') as HTMLElement).click();
   await vi.waitFor(() => expect(f.document.querySelector(".change-file")).not.toBeNull());
   expect(f.document.querySelector(".change-status")!.textContent).toBe("M");
-  expect(f.document.querySelector(".change-status")!.getAttribute("title")).toBe("已暂存 · 修改 / 未暂存 · 修改");
+  expect(f.document.querySelector(".change-status")!.getAttribute("data-tooltip")).toBe("已暂存 · 修改 / 未暂存 · 修改");
   expect(f.document.querySelector(".change-file")!.getAttribute("aria-label")).toContain("file.ts · 已暂存 · 修改 / 未暂存 · 修改");
   (f.document.querySelector(".change-file") as HTMLElement).click();
   await vi.waitFor(() => expect(f.document.querySelector(".content-body")!.textContent).toBe("diff:all"));
@@ -1430,32 +3237,36 @@ test("navigates continuous Diff blocks, including bottom-clamped targets, while 
   Object.defineProperty(content, "scrollHeight", { get: () => 3_200 });
   prototype.getBoundingClientRect = function(this: HTMLElement) { const top = this === content ? 20 : 20 + Number(this.dataset.top) - content.scrollTop; return { top, bottom: top + 20 } as DOMRect; };
   (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  const rows = [["L1", "context", 0], ["D2", "deletion", 800], ["L2", "addition", 820], ["L3", "addition", 840], ["L4", "context", 860], ["D5", "deletion", 1_600], ["L5", "context", 1_620], ["L6", "addition", 2_900]];
+  const rows = [
+    ["L1", "context", 0], ["D2", "deletion", 800],
+    ...Array.from({ length: 32 }, (_, index) => [`L${index + 2}`, "addition", 820 + index * 20]),
+    ["L34", "context", 1_460], ["D35", "deletion", 1_600], ["L35", "context", 1_620], ["L36", "addition", 2_900],
+  ];
   const html = '<pre class="code git-diff"><code>' + rows.map(([id, kind, top]) => '<span class="line diff-' + kind + '" id="' + id + '" data-top="' + top + '">line</span>').join("") + "</code></pre>";
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ html, canViewFile: true }) }));
   (f.document.querySelector(".change-file") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const previous = () => f.document.querySelector(".diff-previous") as HTMLButtonElement, next = () => f.document.querySelector(".diff-next") as HTMLButtonElement;
   expect(previous().disabled).toBe(true); expect(next().disabled).toBe(false); expect(previous().nextElementSibling).toBe(next()); expect(next().nextElementSibling!.tagName).toBe("SELECT");
-  expect(previous().getAttribute("aria-label")).toBe("上一处改动"); expect(next().getAttribute("title")).toBe("下一处改动");
-  expect(content.scrollTop).toBe(530); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D2");
-  const first = f.document.getElementById("D2")!.getBoundingClientRect(), last = f.document.getElementById("L3")!.getBoundingClientRect();
-  expect((first.top + last.bottom) / 2).toBe(content.getBoundingClientRect().top + content.clientHeight / 2);
+  expect(previous().getAttribute("aria-label")).toBe("上一处改动"); expect(next().getAttribute("data-tooltip")).toBe("下一处改动");
+  expect(content.scrollTop).toBe(510); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D2");
+  const first = f.document.getElementById("D2")!.getBoundingClientRect();
+  expect((first.top + first.bottom) / 2).toBe(content.getBoundingClientRect().top + content.clientHeight / 2);
   const file = f.document.querySelector(".file-content")!; expect(file.querySelectorAll("svg path")).toHaveLength(2); expect(file.querySelector("svg")!.innerHTML).not.toBe(fileIcon);
   const calls = f.fetcher.mock.calls.length; content.scrollLeft = 35;
-  next().click(); expect(content.scrollTop).toBe(1_310); expect(content.scrollLeft).toBe(35); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D5");
-  expect(previous().disabled).toBe(false); expect(next().disabled).toBe(false); expect(f.history.state!.route).toMatchObject({ tab: { hash: "#D5" } });
-  next().click(); expect(content.scrollTop).toBe(2_600); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("L6"); expect(next().disabled).toBe(true); expect(previous().disabled).toBe(false);
-  previous().click(); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D5"); expect(next().disabled).toBe(false);
-  previous().click(); expect(content.scrollTop).toBe(530); f.history.back(); expect(content.scrollTop).toBe(1_310); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D5");
+  next().click(); expect(content.scrollTop).toBe(1_310); expect(content.scrollLeft).toBe(35); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D35");
+  expect(previous().disabled).toBe(false); expect(next().disabled).toBe(false); expect(f.history.state!.route).toMatchObject({ tab: { hash: "#D35" } });
+  next().click(); expect(content.scrollTop).toBe(2_600); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("L36"); expect(next().disabled).toBe(true); expect(previous().disabled).toBe(false);
+  previous().click(); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D35"); expect(next().disabled).toBe(false);
+  previous().click(); expect(content.scrollTop).toBe(510); f.history.back(); expect(content.scrollTop).toBe(1_310); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D35");
   content.scrollTop = 1_000; content.dispatchEvent(new f.document.defaultView!.Event("scroll")); expect(previous().disabled).toBe(false); expect(next().disabled).toBe(false);
-  previous().click(); expect(content.scrollTop).toBe(530); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D2"); expect(f.fetcher.mock.calls).toHaveLength(calls);
-  const url = new URL(f.document.defaultView!.location.href), saved = JSON.parse(decodeURIComponent(url.hash.slice(11))); expect(saved.tabs[0]).toMatchObject({ hash: "#D2", scrollTop: 530, scrollLeft: 35 });
+  previous().click(); expect(content.scrollTop).toBe(510); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D2"); expect(f.fetcher.mock.calls).toHaveLength(calls);
+  const url = new URL(f.document.defaultView!.location.href), saved = JSON.parse(decodeURIComponent(url.hash.slice(11))); expect(saved.tabs[0]).toMatchObject({ hash: "#D2", scrollTop: 510, scrollLeft: 35 });
   const node = content.firstElementChild; (file as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); expect(f.document.querySelector(".diff-next")).toBeNull();
   (f.document.querySelector('.file-tab [aria-label="查看改动 file.ts"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(content.firstElementChild).toBe(node); expect(content.scrollTop).toBe(530); expect(previous().disabled).toBe(true); expect(next().disabled).toBe(false); expect(f.fetcher.mock.calls).toHaveLength(calls + 1); f.document.body.replaceChildren();
+  expect(content.firstElementChild).toBe(node); expect(content.scrollTop).toBe(510); expect(previous().disabled).toBe(true); expect(next().disabled).toBe(false); expect(f.fetcher.mock.calls).toHaveLength(calls + 1); f.document.body.replaceChildren();
 });
 
-test.each(["files", "chat"])("centers the first Diff block on a fresh %s route once the reader is visible", async (pane) => {
+test.each(["files", "chat"])("centers the first changed line on a fresh %s route once the reader is visible", async (pane) => {
   const url = "http://localhost/workspace/token?path=/project&entry=file.ts&kind=diff&pane=" + pane;
   const f = client(null, "", url, async (input) => ({ ok: true, json: async () => input.searchParams.get("api") === "diff"
     ? { html: '<pre class="git-diff"><code><span class="line diff-context" id="L1" data-top="0">context</span><span class="line diff-deletion" id="D80" data-top="800">before</span><span class="line diff-addition" id="L80" data-top="820">after</span></code></pre>', canViewFile: true }
@@ -1464,7 +3275,7 @@ test.each(["files", "chat"])("centers the first Diff block on a fresh %s route o
   f.document.defaultView!.HTMLElement.prototype.getBoundingClientRect = function(this: HTMLElement) { const top = this === content ? 20 : 20 + Number(this.dataset.top) - content.scrollTop; return { top, bottom: top + 20 } as DOMRect; };
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   if (pane === "chat") { expect(content.scrollTop).toBe(0); (f.document.querySelector('[data-pane="files"]') as HTMLElement).click(); }
-  expect(content.scrollTop).toBe(520); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D80");
+  expect(content.scrollTop).toBe(510); expect(f.document.querySelector(".workspace-anchor")!.id).toBe("D80");
   expect((f.document.querySelector(".diff-previous") as HTMLButtonElement).disabled).toBe(true);
   await vi.waitFor(() => expect(f.history.state!.route).toMatchObject({ tab: { hash: "#D80" } }));
   content.scrollTop = 0; content.dispatchEvent(new f.document.defaultView!.Event("scroll"));
@@ -1516,10 +3327,10 @@ test("preserves the changes icon through count errors and renders compact Git st
   ], total: 6, totalChanges: 6, page: 0, totalPages: 1, repository: true, branch: "main" }) }));
   (button as HTMLElement).click(); await vi.waitFor(() => expect(f.document.querySelectorAll(".change-status")).toHaveLength(6));
   expect([...f.document.querySelectorAll(".change-status")].map((status) => status.textContent)).toEqual(["M", "M", "U", "!", "D", "A"]);
-  expect(f.document.querySelector('[data-kind="untracked"]')!.getAttribute("title")).toBe("未跟踪");
-  expect(f.document.querySelector('[data-kind="deleted"]')!.getAttribute("title")).toBe("未暂存 · 删除");
-  expect(f.document.querySelector('.change-file[title="added.txt"]')!.getAttribute("aria-label")).toContain("added.txt · 已暂存 · 新增");
-  expect(f.document.querySelector('[data-kind="conflict"]')!.getAttribute("title")).toBe("冲突"); f.document.body.replaceChildren();
+  expect(f.document.querySelector('[data-kind="untracked"]')!.getAttribute("data-tooltip")).toBe("未跟踪");
+  expect(f.document.querySelector('[data-kind="deleted"]')!.getAttribute("data-tooltip")).toBe("未暂存 · 删除");
+  expect(f.document.querySelector('.change-file[data-tooltip="added.txt"]')!.getAttribute("aria-label")).toContain("added.txt · 已暂存 · 新增");
+  expect(f.document.querySelector('[data-kind="conflict"]')!.getAttribute("data-tooltip")).toBe("冲突"); f.document.body.replaceChildren();
 });
 
 test("summarizes mixed Git states without losing staged and unstaged descriptions", async () => {
@@ -1534,8 +3345,8 @@ test("summarizes mixed Git states without losing staged and unstaged description
   (f.document.querySelector('[data-list="changes"]') as HTMLElement).click();
   await vi.waitFor(() => expect(f.document.querySelectorAll(".change-status")).toHaveLength(states.length));
   expect([...f.document.querySelectorAll(".change-status")].map((status) => status.textContent)).toEqual(states.map(([, code]) => code));
-  expect(f.document.querySelector('.change-file[title="1.txt"] .change-status')!.getAttribute("title")).toBe("已暂存 · 新增 / 未暂存 · 修改");
-  expect(f.document.querySelector('.change-file[title="3.txt"] .change-status')!.getAttribute("data-kind")).toBe("deleted");
+  expect(f.document.querySelector('.change-file[data-tooltip="1.txt"] .change-status')!.getAttribute("data-tooltip")).toBe("已暂存 · 新增 / 未暂存 · 修改");
+  expect(f.document.querySelector('.change-file[data-tooltip="3.txt"] .change-status')!.getAttribute("data-kind")).toBe("deleted");
   expect(f.document.querySelectorAll('[data-kind="conflict"]')).toHaveLength(7); f.document.body.replaceChildren();
 });
 
@@ -1551,16 +3362,16 @@ test.each(["files", "changes"])("omits directory icons but keeps file icons and 
   });
   (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click();
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  const summary = f.document.querySelector('summary[title="src"]')!;
+  const summary = f.document.querySelector('summary[data-tooltip="src"]')!;
   expect(summary.querySelector("svg")).toBeNull(); expect(summary.firstElementChild!.textContent).toBe("src");
-  expect(f.document.querySelector('summary[title="src/lib"]')).toBeNull();
+  expect(f.document.querySelector('summary[data-tooltip="src/lib"]')).toBeNull();
   const folder = summary.parentElement!; folder.setAttribute("open", ""); folder.dispatchEvent(new f.document.defaultView!.Event("toggle"));
-  await vi.waitFor(() => expect(f.document.querySelector('summary[title="src/lib"]')).not.toBeNull());
+  await vi.waitFor(() => expect(f.document.querySelector('summary[data-tooltip="src/lib"]')).not.toBeNull());
   expect(f.document.querySelectorAll(".file-navigation summary svg")).toHaveLength(0);
   const files = f.document.querySelectorAll(mode === "files" ? ".tree-file" : ".change-file"); expect(files).toHaveLength(2);
   for (const file of files) { expect(file.firstElementChild!.tagName.toLowerCase()).toBe("svg"); expect(file.children[1]!.textContent).toBeTruthy(); }
   expect(f.document.querySelector('.workspace-nav [data-pane="files"] svg')).not.toBeNull();
-  expect(summary.querySelector(".directory-git-status.count-badge")!.textContent).toBe('2');expect(f.document.querySelector('summary[title="src/lib"] .directory-git-status')!.textContent).toBe('1'); f.document.body.replaceChildren();
+  expect(summary.querySelector(".directory-git-status.count-badge")!.textContent).toBe('2');expect(f.document.querySelector('summary[data-tooltip="src/lib"] .directory-git-status')!.textContent).toBe('1'); f.document.body.replaceChildren();
 });
 
 test("preserves tab scroll positions and aborts pending reads when unmounted", async () => {
@@ -1571,7 +3382,7 @@ test("preserves tab scroll positions and aborts pending reads when unmounted", a
   content.scrollTop = 200; content.scrollLeft = 40;
   (f.files as typeof f.files & { openFile(path: string, kind: string): void }).openFile("other.ts", "file");
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  (f.document.querySelector('.file-tab button[title="file.ts"]') as HTMLElement).click();
+  (f.document.querySelector('.file-tab button[data-tab-path="file.ts"]') as HTMLElement).click();
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(content.scrollTop).toBe(200); expect(content.scrollLeft).toBe(40);
   let finish!: (response: Awaited<ReturnType<typeof f.fetcher>>) => void;
@@ -1596,7 +3407,7 @@ test("keeps visible tab nodes and strip position when selecting them and only re
   const replace = bar.replaceChildren.bind(bar); bar.replaceChildren = (...nodes) => { left = 0; replace(...nodes); };
   const requests = f.fetcher.mock.calls.length;
   for (const name of ["two.ts", "three.ts", "two.ts", "two.ts"]) {
-    (bar.querySelector('button[title="' + name + '"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    (bar.querySelector('button[data-tab-path="' + name + '"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
     expect(bar.scrollLeft).toBe(150); expect([...bar.querySelectorAll(".file-tab")]).toEqual(rows);
   }
   expect(f.fetcher.mock.calls).toHaveLength(requests);
@@ -1634,9 +3445,10 @@ test("scrolls the tab strip with the wheel without swallowing horizontal gesture
   expect(wheel(0, 0, 30)).toBe(false); expect(left).toBe(160); f.document.body.replaceChildren();
 });
 
-test("shows overlay scrollbars only on mouse hover or scrolling, places tab feedback above the tabs and releases it on unmount", async () => {
+test.each(["file-tabs", "explorer-directory-tabs"])("shows the %s overlay scrollbar on hover or scroll without reserving space", async tabClass => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  const bar = f.document.querySelector(".file-tabs") as HTMLElement, window = f.document.defaultView!;
+  const bar = f.document.querySelector<HTMLElement>("."+tabClass) ?? f.document.createElement("div"), window = f.document.defaultView!;
+  if (!bar.isConnected) { bar.className = tabClass; f.files.querySelector(".file-toolbar")!.append(bar); }
   Object.defineProperties(bar, {
     clientWidth: { get: () => bar.hidden ? 0 : 200 }, clientHeight: { get: () => bar.hidden ? 0 : 40 },
     scrollWidth: { get: () => 1_000 }, scrollHeight: { get: () => 40 }, clientLeft: { get: () => 0 }, clientTop: { get: () => 0 },
@@ -1895,11 +3707,11 @@ test("loads changed directories on expansion and preserves their state through a
   });
   (f.document.querySelector('[data-list="changes"]') as HTMLElement).click();
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  const src = f.document.querySelector('summary[title="src"]')!.parentElement!;
-  expect(f.document.querySelector('.change-file[title="src/lib/one.ts"]')).toBeNull(); expect(f.document.querySelector(".load-more")).toBeNull();
+  const src = f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!;
+  expect(f.document.querySelector('.change-file[data-tooltip="src/lib/one.ts"]')).toBeNull(); expect(f.document.querySelector(".load-more")).toBeNull();
   const expand = (details: HTMLElement) => { details.setAttribute("open", ""); details.dispatchEvent(new f.document.defaultView!.Event("toggle")); };
-  expand(src); await vi.waitFor(() => expect(f.document.querySelector('summary[title="src/lib"]')).not.toBeNull());
-  const lib = f.document.querySelector('summary[title="src/lib"]')!.parentElement!; expand(lib);
+  expand(src); await vi.waitFor(() => expect(f.document.querySelector('summary[data-tooltip="src/lib"]')).not.toBeNull());
+  const lib = f.document.querySelector('summary[data-tooltip="src/lib"]')!.parentElement!; expand(lib);
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(lib.querySelector(".change-name")!.textContent).toBe("one.ts");
   expect(new URL(String(f.fetcher.mock.lastCall![0])).searchParams.get("entry")).toBe("src/lib");
@@ -1909,7 +3721,7 @@ test("loads changed directories on expansion and preserves their state through a
   f.fetcher.mockImplementationOnce(async () => { throw new TypeError("Failed to fetch"); });
   observer.fire(); observer.fire();
   await vi.waitFor(() => expect(f.document.querySelector('.file-navigation button[aria-label="重试"]')).not.toBeNull());
-  expect(f.document.querySelector('summary[title="src/lib"]')!.parentElement).toBe(lib);
+  expect(f.document.querySelector('summary[data-tooltip="src/lib"]')!.parentElement).toBe(lib);
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ entries: [
     { name: "two.ts", path: "src/lib/two.ts", directory: false, originalPath: "old/two.ts", index: "R", worktree: " " },
   ], total: 2, totalChanges: 6, page: 1, totalPages: 2, repository: true, branch: "main" }) }));
@@ -1917,19 +3729,19 @@ test("loads changed directories on expansion and preserves their state through a
   await vi.waitFor(() => expect(f.document.querySelectorAll(".change-file")).toHaveLength(4));
   expect(new URL(String(f.fetcher.mock.lastCall![0])).searchParams.get("page")).toBe("1");
   expect(new URL(String(f.fetcher.mock.lastCall![0])).searchParams.get("entry")).toBe("src/lib"); expect(f.document.querySelector(".navigation-continuation")).toBeNull();
-  expect(f.document.querySelectorAll('summary[title="src"]')).toHaveLength(1); expect(src.hasAttribute("open")).toBe(true); expect(lib.hasAttribute("open")).toBe(true);
-  const renamed = lib.querySelector('.change-file[title="old/two.ts → src/lib/two.ts"]')!;
+  expect(f.document.querySelectorAll('summary[data-tooltip="src"]')).toHaveLength(1); expect(src.hasAttribute("open")).toBe(true); expect(lib.hasAttribute("open")).toBe(true);
+  const renamed = lib.querySelector('.change-file[data-tooltip="old/two.ts → src/lib/two.ts"]')!;
   expect(renamed.querySelector(".change-name")!.textContent).toBe("two.ts"); expect(renamed.querySelector(".change-status")!.textContent).toBe("R");
   (renamed as HTMLElement).click(); await vi.waitFor(() => expect(f.document.querySelector(".content-body")!.textContent).toBe("diff:all"));
   expect(new URL(String(f.fetcher.mock.lastCall![0])).searchParams.get("entry")).toBe("src/lib/two.ts");
   expect(new URL(String(f.fetcher.mock.lastCall![0])).searchParams.get("original")).toBe("old/two.ts");
   (f.document.querySelector(".mobile-list") as HTMLElement).click(); expect(f.files.dataset.view).toBe("list"); expect(src.hasAttribute("open")).toBe(true); expect(lib.hasAttribute("open")).toBe(true);
   (f.document.querySelector('[data-list="files"]') as HTMLElement).click(); (f.document.querySelector('[data-list="changes"]') as HTMLElement).click();
-  expect(f.document.querySelector('summary[title="src/lib"]')!.parentElement).toBe(lib);
+  expect(f.document.querySelector('summary[data-tooltip="src/lib"]')!.parentElement).toBe(lib);
   (f.document.querySelector(".refresh") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(f.document.querySelector('summary[title="src"]')!.parentElement!.hasAttribute("open")).toBe(true);
-  expect(f.document.querySelector('summary[title="src/lib"]')!.parentElement!.hasAttribute("open")).toBe(true);
-  expect(f.document.querySelector('summary[title="other"]')!.parentElement!.hasAttribute("open")).toBe(false);
+  expect(f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!.hasAttribute("open")).toBe(true);
+  expect(f.document.querySelector('summary[data-tooltip="src/lib"]')!.parentElement!.hasAttribute("open")).toBe(true);
+  expect(f.document.querySelector('summary[data-tooltip="other"]')!.parentElement!.hasAttribute("open")).toBe(false);
   f.document.body.replaceChildren();
   expect(f.observers.every((item) => item.disconnected)).toBe(true);
 });
@@ -1946,10 +3758,10 @@ test.each(["files", "changes"])("expands single-child %s chains without extra hi
   };
   f.fetcher.mockImplementation(response);
   (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  const node = (path: string) => f.document.querySelector('summary[title="' + path + '"]')!.parentElement!;
+  const node = (path: string) => f.document.querySelector('summary[data-tooltip="' + path + '"]')!.parentElement!;
   const toggle = (path: string, open: boolean) => { const folder = node(path); folder.toggleAttribute("open", open); folder.dispatchEvent(new f.document.defaultView!.Event("toggle")); };
   expect(node("outer").hasAttribute("open")).toBe(false); const length = f.history.length; toggle("outer", true);
-  await vi.waitFor(() => expect(f.document.querySelector('summary[title="outer/a/b/right"]')).not.toBeNull());
+  await vi.waitFor(() => expect(f.document.querySelector('summary[data-tooltip="outer/a/b/right"]')).not.toBeNull());
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   for (const path of ["outer", "outer/a", "outer/a/b"]) expect(node(path).hasAttribute("open")).toBe(true);
   for (const path of ["outer/a/b/left", "outer/a/b/right"]) expect(node(path).hasAttribute("open")).toBe(false);
@@ -1960,9 +3772,9 @@ test.each(["files", "changes"])("expands single-child %s chains without extra hi
   (f.document.querySelector(".refresh") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(node("outer").hasAttribute("open")).toBe(true); expect(node("outer/a").hasAttribute("open")).toBe(false);
   f.document.body.replaceChildren(); const restored = client(null, "", url, response,'/project',f.storage); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
-  expect(restored.document.querySelector('summary[title="outer"]')!.parentElement!.hasAttribute("open")).toBe(true);
-  expect(restored.document.querySelector('summary[title="outer/a"]')!.parentElement!.hasAttribute("open")).toBe(false);
-  expect(restored.document.querySelector('summary[title="outer/a/b"]')).toBeNull(); restored.document.body.replaceChildren();
+  expect(restored.document.querySelector('summary[data-tooltip="outer"]')!.parentElement!.hasAttribute("open")).toBe(true);
+  expect(restored.document.querySelector('summary[data-tooltip="outer/a"]')!.parentElement!.hasAttribute("open")).toBe(false);
+  expect(restored.document.querySelector('summary[data-tooltip="outer/a/b"]')).toBeNull(); restored.document.body.replaceChildren();
 });
 
 test.each(["files", "changes"].flatMap(mode => ["file", "mixed", "blocked", "paged", "empty"].map(stop => ({ mode, stop }))))("stops automatic $mode expansion at a $stop directory", async ({ mode, stop }) => {
@@ -1974,10 +3786,10 @@ test.each(["files", "changes"].flatMap(mode => ["file", "mixed", "blocked", "pag
     return { ok: true, json: async () => ({ entries, total: entry && stop === "paged" ? 101 : entries.length, page: 0, totalPages: entry && stop === "paged" ? 2 : 1, totalChanges: 1, repository: true }) };
   });
   (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  const folder = f.document.querySelector('summary[title="outer"]')!.parentElement!; folder.setAttribute("open", ""); folder.dispatchEvent(new f.document.defaultView!.Event("toggle"));
+  const folder = f.document.querySelector('summary[data-tooltip="outer"]')!.parentElement!; folder.setAttribute("open", ""); folder.dispatchEvent(new f.document.defaultView!.Event("toggle"));
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.get("entry") === "outer/child")).toBe(false);
-  expect(f.document.querySelector('summary[title="outer/child"]')?.parentElement!.hasAttribute("open") ?? false).toBe(false);
+  expect(f.document.querySelector('summary[data-tooltip="outer/child"]')?.parentElement!.hasAttribute("open") ?? false).toBe(false);
   f.document.body.replaceChildren();
 });
 
@@ -1993,13 +3805,13 @@ test.each(["files", "changes"])("stops a pending %s chain when its parent closes
     return { ok: true, json: async () => ({ entries, total: 1, page: 0, totalPages: 1, totalChanges: 1, repository: true }) };
   });
   (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  const folder = f.document.querySelector('summary[title="outer"]')!.parentElement!;
+  const folder = f.document.querySelector('summary[data-tooltip="outer"]')!.parentElement!;
   const toggle = (open: boolean) => { folder.toggleAttribute("open", open); folder.dispatchEvent(new f.document.defaultView!.Event("toggle")); };
   toggle(true); toggle(false); finish({ ok: true, json: async () => ({ entries: [{ name: "child", path: "outer/child", directory: true, changes: 1 }], total: 1, page: 0, totalPages: 1, totalChanges: 1, repository: true }) });
-  await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const child = f.document.querySelector('summary[title="outer/child"]')!.parentElement!; expect(child.hasAttribute("open")).toBe(false);
+  await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const child = f.document.querySelector('summary[data-tooltip="outer/child"]')!.parentElement!; expect(child.hasAttribute("open")).toBe(false);
   toggle(true); await vi.waitFor(() => expect(child.textContent).toContain("read denied")); expect(child.hasAttribute("open")).toBe(true);
   (child.querySelector('button[aria-label="重试"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(child.querySelector(mode === "files" ? ".tree-file" : ".change-file")!.getAttribute("title")).toBe("outer/child/file.ts"); f.document.body.replaceChildren();
+  expect(child.querySelector(mode === "files" ? ".tree-file" : ".change-file")!.getAttribute("data-tooltip")).toBe("outer/child/file.ts"); f.document.body.replaceChildren();
 });
 
 test.each(["files", "changes"])("automatically loads the next %s directory page only once without a button or a history entry", async (mode) => {
@@ -2030,13 +3842,13 @@ test.each(["files", "changes"])("keeps a pending %s directory read and its expan
     return { ok: true, json: async () => ({ entries: [{ name: "src", path: "src", directory: true, changes: 1 }], page: 0, total: 1, totalPages: 1, totalChanges: 1, repository: true }) };
   });
   (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  const folder = f.document.querySelector('summary[title="src"]')!.parentElement!; folder.setAttribute("open", ""); folder.dispatchEvent(new f.document.defaultView!.Event("toggle"));
+  const folder = f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!; folder.setAttribute("open", ""); folder.dispatchEvent(new f.document.defaultView!.Event("toggle"));
   expect(f.files.controllers.size).toBe(1); (f.document.querySelector(mode === "files" ? '[data-list="changes"]' : '[data-list="files"]') as HTMLElement).click();
   finish({ ok: true, json: async () => ({ entries: [{ name: "child.ts", path: "src/child.ts", directory: false, index: "M", worktree: " " }], page: 0, total: 1, totalPages: 1, totalChanges: 1, repository: true }) });
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const calls = f.fetcher.mock.calls.length;
   (f.document.querySelector('[data-list="' + mode + '"]') as HTMLElement).click();
-  expect(f.fetcher.mock.calls).toHaveLength(calls); expect(f.document.querySelector('summary[title="src"]')!.parentElement).toBe(folder); expect(folder.hasAttribute("open")).toBe(true);
-  expect(folder.querySelector(mode === "files" ? ".tree-file" : ".change-file")!.getAttribute("title")).toBe("src/child.ts"); f.document.body.replaceChildren();
+  expect(f.fetcher.mock.calls).toHaveLength(calls); expect(f.document.querySelector('summary[data-tooltip="src"]')!.parentElement).toBe(folder); expect(folder.hasAttribute("open")).toBe(true);
+  expect(folder.querySelector(mode === "files" ? ".tree-file" : ".change-file")!.getAttribute("data-tooltip")).toBe("src/child.ts"); f.document.body.replaceChildren();
 });
 
 test("switches from the mobile list to content and returns without losing tabs or scroll", async () => {
@@ -2137,7 +3949,7 @@ test("browser back and forward restore files, reading positions and the list wit
   (f.files as typeof f.files & { openFile(path: string, kind: string): void }).openFile("other.ts", "file");
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); content.scrollTop = 390;
   expect(f.history.length).toBe(3); f.history.back(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(f.document.querySelector('[aria-selected="true"]')!.getAttribute("title")).toBe("file.ts");
+  expect(f.document.querySelector('[aria-selected="true"]')!.getAttribute("data-tab-path")).toBe("file.ts");
   expect(content.scrollTop).toBe(200); expect(content.scrollLeft).toBe(40);
   f.history.back(); expect(f.files.dataset.view).toBe("list"); expect(navigation.scrollTop).toBe(180); expect(f.document.querySelectorAll(".file-tab")).toHaveLength(2);
   f.history.forward(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); expect(content.scrollTop).toBe(200);
@@ -2148,7 +3960,7 @@ test("browser back and forward restore files, reading positions and the list wit
   expect(f.history.state!.route.tab!.path).toBe("other.ts");
   f.history.back(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   f.history.forward(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(f.history.state!.route.listMode).toBe("changes"); expect(f.document.querySelector('[aria-selected="true"]')!.getAttribute("title")).toBe("other.ts");
+  expect(f.history.state!.route.listMode).toBe("changes"); expect(f.document.querySelector('[aria-selected="true"]')!.getAttribute("data-tab-path")).toBe("other.ts");
   f.document.body.replaceChildren();
 });
 
@@ -2179,7 +3991,7 @@ test("restores compact URL state independently of browser history", async () => 
   f.document.defaultView!.dispatchEvent(new f.document.defaultView!.Event("beforeunload")); const state = f.history.state!, url = f.document.defaultView!.location.href;
   expect(JSON.stringify(state)).not.toContain("file:all"); f.document.body.replaceChildren();
   const restored = client(state, "", url); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
-  expect(restored.files.dataset.view).toBe("content"); expect(restored.document.querySelector('[aria-selected="true"]')!.getAttribute("title")).toBe("file.ts");
+  expect(restored.files.dataset.view).toBe("content"); expect(restored.document.querySelector('[aria-selected="true"]')!.getAttribute("data-tab-path")).toBe("file.ts");
   expect((restored.document.querySelector(".content-body") as HTMLElement).scrollTop).toBe(250); restored.document.body.replaceChildren();
   const foreign = client({ ...state, workspace: state.workspace.replace("token", "other-token") }, "", url); await vi.waitFor(() => expect(foreign.files.controllers.size).toBe(0));
   expect(foreign.files.dataset.view).toBe("content"); expect((foreign.document.querySelector(".content-body") as HTMLElement).scrollTop).toBe(250); foreign.document.body.replaceChildren();
@@ -2199,7 +4011,7 @@ test("a copied URL restores Unicode tabs, Diff scope and the selected pane in a 
   expect(new URL(url).searchParams.get("entry")).toBe(path); expect(new URL(url).searchParams.get("original")).toBe(original); expect(url).not.toContain("diff:staged");
   f.document.body.replaceChildren(); const restored = client(null, "", url); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
   expect(restored.document.querySelector("agentbot-workspace")!.getAttribute("data-pane")).toBe("chat"); expect(restored.files.dataset.view).toBe("content");
-  expect(restored.document.querySelectorAll(".file-tab")).toHaveLength(2); expect(restored.document.querySelector('[aria-selected="true"]')!.getAttribute("title")).toBe(path);
+  expect(restored.document.querySelectorAll(".file-tab")).toHaveLength(2); expect(restored.document.querySelector('[aria-selected="true"]')!.getAttribute("data-tab-path")).toBe(path);
   expect(restored.document.querySelector(".content-body")!.textContent).toBe("diff:staged");
   (restored.document.querySelector('button[data-pane="files"]') as HTMLElement).click();
   expect((restored.document.querySelector(".content-body") as HTMLElement).scrollTop).toBe(340); expect((restored.document.querySelector(".content-body") as HTMLElement).scrollLeft).toBe(25);
@@ -2219,7 +4031,7 @@ test("restores expanded trees and loaded directory pages for both list modes fro
   };
   const f = client(null, "", undefined, response); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const loadNext = () => { const sentinel = f.document.querySelector(".navigation-continuation")!; f.observers.find(observer => observer.target === sentinel)!.fire(); };
-  const expand = (path: string) => { const node = f.document.querySelector('summary[title="' + path + '"]')!.parentElement!; node.setAttribute("open", ""); node.dispatchEvent(new f.document.defaultView!.Event("toggle")); };
+  const expand = (path: string) => { const node = f.document.querySelector('summary[data-tooltip="' + path + '"]')!.parentElement!; node.setAttribute("open", ""); node.dispatchEvent(new f.document.defaultView!.Event("toggle")); };
   loadNext(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); expand("z-last"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   (f.document.querySelector(".file-navigation") as HTMLElement).scrollTop = 150;
   (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
@@ -2229,10 +4041,10 @@ test("restores expanded trees and loaded directory pages for both list modes fro
   expect(decodeURIComponent(url)).not.toContain('"expanded"'); expect(decodeURIComponent(url)).not.toContain('"pages"');
   const restored = client(null, "", url, response,'/project',f.storage); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
   expect(restored.document.querySelectorAll(".change-file")).toHaveLength(123); expect((restored.document.querySelector(".file-navigation") as HTMLElement).scrollTop).toBe(270);
-  expect(restored.document.querySelector('summary[title="src/lib"]')!.parentElement!.hasAttribute("open")).toBe(true);
+  expect(restored.document.querySelector('summary[data-tooltip="src/lib"]')!.parentElement!.hasAttribute("open")).toBe(true);
   (restored.document.querySelector('[data-list="files"]') as HTMLElement).click(); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
-  expect(restored.document.querySelector('summary[title="z-last"]')!.parentElement!.hasAttribute("open")).toBe(true);
-  expect(restored.document.querySelector('.tree-file[title="z-last/child.ts"]')).not.toBeNull(); expect((restored.document.querySelector(".file-navigation") as HTMLElement).scrollTop).toBe(150);
+  expect(restored.document.querySelector('summary[data-tooltip="z-last"]')!.parentElement!.hasAttribute("open")).toBe(true);
+  expect(restored.document.querySelector('.tree-file[data-tooltip="z-last/child.ts"]')).not.toBeNull(); expect((restored.document.querySelector(".file-navigation") as HTMLElement).scrollTop).toBe(150);
   expect(restored.fetcher.mock.calls.some(([url]) => url.searchParams.get("api") === "tree" && url.searchParams.get("page") === "1")).toBe(true);
   restored.document.body.replaceChildren();
 });
@@ -2283,7 +4095,7 @@ test.each(["files", "changes"])("returns directly to the %s list from either fol
     const length = f.history.length; (f.document.querySelector('button[data-pane="files"]') as HTMLElement).click(); expect(f.history.length).toBe(length);
     f.history.back(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
     expect(f.files.dataset.view).toBe("content"); expect(content.scrollTop).toBe(340); expect(content.scrollLeft).toBe(25);
-    expect(f.document.querySelector('[aria-selected="true"]')!.getAttribute("title")).toBe("other.ts");
+    expect(f.document.querySelector('[aria-selected="true"]')!.getAttribute("data-tab-path")).toBe("other.ts");
   }
   f.document.body.replaceChildren();
 });

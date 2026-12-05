@@ -4,9 +4,11 @@ import { CronExpressionParser } from "cron-parser";
 export const scheduleInputSchema = z
   .object({
     name: z.string().trim().min(1).max(120).default("定时任务"),
-    prompt: z.string().trim().min(1).max(1_000),
+    prompt: z.string().trim().max(24_000),
     cron: z.string().trim().min(1).max(120).optional(),
     at: z.string().trim().datetime({ offset: true }).optional(),
+    startsAt: z.string().trim().datetime({ offset: true }).optional(),
+    endsAt: z.string().trim().datetime({ offset: true }).optional(),
     timeZone: z
       .string()
       .trim()
@@ -21,6 +23,10 @@ export const scheduleInputSchema = z
         code: "custom",
         message: "请且仅指定 Cron 或带时区的 ISO 执行时间。",
       });
+    }
+    if ((value.startsAt || value.endsAt) && !value.cron) context.addIssue({ code: "custom", message: "重复计划才支持指定起止时间。" });
+    if (value.startsAt && value.endsAt && Date.parse(value.startsAt) > Date.parse(value.endsAt)) {
+      context.addIssue({ code: "custom", message: "结束时间不能早于开始时间。" });
     }
     try {
       new Intl.DateTimeFormat("en", { timeZone: value.timeZone }).format();
@@ -82,10 +88,16 @@ export interface ScheduledJob {
   replyMessageId?: string;
   ownerId?: string;
   spec: ScheduleSpec;
+  attachments?: ScheduledPromptAttachments;
+  creationFingerprint?: string;
   nextRunAt?: number;
   createdAt: number;
   updatedAt: number;
   notice?: string;
+}
+export interface ScheduledPromptAttachments {
+  images: string[];
+  files: Array<{ fileName: string; filePath: string }>;
 }
 export type ScheduledRunStatus =
   | "queued"
@@ -118,22 +130,30 @@ export function nextScheduleTime(
     const time = Date.parse(spec.at);
     return time > after ? time : undefined;
   }
-  return CronExpressionParser.parse(spec.cron!, {
-    currentDate: new Date(after),
+  const time = CronExpressionParser.parse(spec.cron!, {
+    currentDate: new Date(spec.startsAt ? Math.max(after, Date.parse(spec.startsAt) - 1) : after),
     tz: spec.timeZone,
   })
     .next()
     .getTime();
+  return !spec.endsAt || time <= Date.parse(spec.endsAt) ? time : undefined;
 }
 
 export function latestScheduleTime(spec: ScheduleSpec, now: number): number {
   if (spec.at) return Date.parse(spec.at);
   return CronExpressionParser.parse(spec.cron!, {
-    currentDate: new Date(now + 1),
+    currentDate: new Date((spec.endsAt ? Math.min(now, Date.parse(spec.endsAt)) : now) + 1),
     tz: spec.timeZone,
   })
     .prev()
     .getTime();
+}
+
+export function scheduleDisplayPrompt(job: ScheduledJob, prompt = job.spec.prompt): string {
+  const names = job.attachments?.files.map(file => file.fileName) ?? [];
+  const images = job.attachments?.images.length ?? 0;
+  const attachments = [...(images ? [`${images} 张图片`] : []), ...names];
+  return [prompt, ...(attachments.length ? [`附件：${attachments.join("、")}`] : [])].join("\n\n");
 }
 
 export function scheduleTime(

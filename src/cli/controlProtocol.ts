@@ -70,6 +70,7 @@ export type ControlRequest =
   | { action: "task_mute"; localSessionId: string; enabled?: boolean }
   | { action: "task_shell"; localSessionId: string; command: string }
   | { action: "task_directory"; localSessionId: string; directory?: string; page?: number }
+  | { action: "task_metadata"; localSessionId: string; command: import("../proxy/TaskMetadata.js").TaskMetadataCommand }
   | { action: "task_send_file"; localSessionId: string; filePath: string }
   | {
       action: "task_new_group";

@@ -304,8 +304,14 @@ describe("LocalFileViewerServer", () => {
     expect(page).toContain(`<h1 id="viewer-title" data-file-path="${filePath}">${filePath}</h1>`);
     expect(page).toContain("main { padding: 0; }");
     expect(page).toContain("scroll-margin-top: var(--viewer-header-offset)");
-    expect(page).toContain('--viewer-code-font: "Cascadia Mono", "JetBrains Mono"');
-    expect(page).toContain(".code, .code code, .code .line, .code .line * { font-family: var(--viewer-code-font) !important;");
+    expect(page).toContain('--preview-code-font: "Roboto Mono", "Cascadia Mono", Consolas');
+    expect(page).toContain(".code, .code code, .code .line, .code .line * { font-family: var(--preview-code-font);");
+    expect(pageResponse.headers.get("content-security-policy")).toContain("font-src 'self'");
+    const fontPath = /src: url\("([^"]+\.woff2)"\)/u.exec(page)?.[1];
+    expect(fontPath).toBe("/assets/roboto-mono-latin.woff2");
+    const fontResponse = await fetch(new URL(fontPath!, fileUrl));
+    expect(fontResponse.headers.get("content-type")).toBe("font/woff2");
+    expect(Buffer.from(await fontResponse.arrayBuffer()).subarray(0, 4).toString()).toBe("wOF2");
     expect(page).toContain("font-variant-ligatures: none");
     expect(page).toContain(".line:target, .line.is-target-line");
     expect(page).toContain("id=\"L2\"");
@@ -363,7 +369,7 @@ describe("LocalFileViewerServer", () => {
     expect(page).toContain('<pre class="markdown-code-block hljs"><code class="language-ts">');
     expect(page).toContain('&lt;script&gt;alert(\'unsafe\')&lt;/script&gt;');
     expect(page).not.toContain("<script>alert('unsafe')</script>");
-    expect(page).toContain('<section data-view-panel="code"><pre class="code hljs">');
+    expect(parseHTML(page).document.querySelector('[data-view-panel="code"] > pre.code.hljs')).not.toBeNull();
     expect(page).toContain('id="L1"');
 
     const script = await (await fetch(new URL("/assets/viewer.js", fileUrl))).text();
@@ -388,7 +394,7 @@ describe("LocalFileViewerServer", () => {
     expect(page).toContain('sandbox="allow-scripts" referrerpolicy="no-referrer"');
     expect(page).not.toContain("allow-same-origin");
     expect(page).not.toContain('<script>document.body.dataset.ready = "yes";</script>');
-    expect(page).toContain('<section data-view-panel="code"><pre class="code hljs">');
+    expect(parseHTML(page).document.querySelector('[data-view-panel="code"] > pre.code.hljs')).not.toBeNull();
     expect(page).toContain('id="L3"');
     expect(response.headers.get("content-security-policy")).toContain("frame-src 'self'");
     expect(response.headers.get("content-security-policy")).toContain("script-src 'self'");
