@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.27-alpha.4] - 2026-12-05
+
 - Expand Workspace task workflows with deferred new-task creation, model and reasoning selection, turn-scoped Fork/Reset, shared queue editing, task metrics, and Markdown answer copy/download/share actions. Keep the original Feishu task and conversation routing intact.
 
 - Support Workspace draft images, ordinary files and selection annotations, including attachment-only submissions. Preserve drafts across refreshes and safe restarts, retain request IDs on retries, and reject steering when its original Turn has ended.
