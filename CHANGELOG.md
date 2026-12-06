@@ -6,6 +6,20 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.27] - 2026-12-06
+
+- Promote 0.1.27-alpha.5 to the stable release channel.
+
+- Bring the full Workspace experience to stable: task/chat/file panes, shared prompt queues and schedules, images and file attachments, structured references and annotations, task-scoped model controls, and turn-scoped Fork/Reset.
+
+- Add full-file Git diffs, recorded tool-patch tabs, Markdown source/preview switching, pinned tabs, file search and navigation, responsive pane resizing, and reading-position restoration. Keep chat and tool output updates incremental and load large details on demand.
+
+- Show model-capacity queue positions and elapsed time when reported by TraeX. Keep queue and context-compaction notices separate from model commentary, and use Agent-neutral compaction messages.
+
+- Preserve queued image attachments and recently accepted messages across safe restarts. Persist Workspace submissions before Feishu delivery, retain deduplication and user Stop guards, and report update progress with verified installation recovery on failure.
+
+- Use password authentication for browser terminals, recover running Shells without repeated authorization, and retain disconnected Shells for thirty minutes. Configure new macOS LaunchAgents as Standard instead of Background to avoid inherited background scheduling.
+
 ## [0.1.27-alpha.5] - 2026-12-06
 
 - Add structured Workspace references and editable annotations for files, directories, selected lines, webpages and conversations. Preserve their source information through queued and scheduled Prompts, including reference-only submissions.
