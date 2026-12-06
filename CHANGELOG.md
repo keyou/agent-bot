@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.27-alpha.5] - 2026-12-06
+
 - Add structured Workspace references and editable annotations for files, directories, selected lines, webpages and conversations. Preserve their source information through queued and scheduled Prompts, including reference-only submissions.
 
 - Send selected queued messages immediately without losing attachments, moving other queue entries or changing future schedule times. Keep dispatching rows visible until their chat entries appear, preserve drafts on failure, and guard retries against duplicate submissions.
