@@ -33,6 +33,7 @@ export interface TurnPresenter {
     prompt?: string,
     localImagePaths?: string[],
     promptRequestId?: string,
+    localFirst?: boolean,
   ): Promise<string | undefined>;
   failPendingTurn(
     sessionId: string,
@@ -123,12 +124,14 @@ export class OutboundRouter {
     prompt?: string,
     localImagePaths?: string[],
     promptRequestId?: string,
+    localFirst?: boolean,
   ): Promise<string | undefined> {
     const route = this.route(contextKey);
     this.sessionRoutes.set(sessionId, route);
     this.sessionContextKeys.set(sessionId, contextKey);
     if (replyTarget) this.sessionReplyTargets.set(sessionId, replyTarget);
     else this.sessionReplyTargets.delete(sessionId);
+    if (localFirst) return route.presenter.startPendingTurn(sessionId, contextKey, taskTitle, replyTarget, prompt, localImagePaths, promptRequestId, true);
     if (promptRequestId) return route.presenter.startPendingTurn(sessionId, contextKey, taskTitle, replyTarget, prompt, localImagePaths, promptRequestId);
     return route.presenter.startPendingTurn(sessionId, contextKey, taskTitle, replyTarget, prompt, ...(localImagePaths ? [localImagePaths] : []));
   }

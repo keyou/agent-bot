@@ -22,7 +22,7 @@ export type SystemActivityCategory = "context_compaction" | "model_queue";
 export type TurnActivity =
   | { kind: "assistant"; id: string; text: string }
   | { kind: "system"; category: SystemActivityCategory; id: string; text: string }
-  | { kind: "user"; id: string; text: string; localImagePaths?: string[] }
+  | { kind: "user"; id: string; text: string; localImagePaths?: string[]; startedAt?: number }
   | { kind: "reasoning"; id: string; text: string }
   | { kind: "tool"; id: string; tool: ToolState };
 

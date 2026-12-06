@@ -486,17 +486,19 @@ function approvalHistoryText(request: ApprovalRequest, decision?: ApprovalDecisi
   ].filter(Boolean).join("\n\n");
 }
 
-export function appendSteerMessage(state: TurnViewState, id: string, text: string, localImagePaths?: string[]): TurnViewState {
+export function appendSteerMessage(state: TurnViewState, id: string, text: string, localImagePaths?: string[], startedAt?: number): TurnViewState {
   const normalized = text.trim();
   if (!normalized && !localImagePaths?.length) return state;
   const activities = state.activities ?? [];
   const index = activities.findIndex((activity) => activity.id === id);
   const previous = activities[index];
   const images = localImagePaths ?? (previous?.kind === "user" ? previous.localImagePaths : undefined);
+  const start = (previous?.kind === "user" ? previous.startedAt : undefined) ?? startedAt;
   const activityUpdate = upsertActivity(activities, index, {
     kind: "user",
     id,
     text: bound(normalized),
+    ...(start === undefined ? {} : { startedAt: start }),
     ...(images?.length ? { localImagePaths: [...new Set(images)] } : {}),
   });
   return {

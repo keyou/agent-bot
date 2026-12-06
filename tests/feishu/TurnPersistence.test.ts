@@ -46,7 +46,12 @@ test("coalesces hot SQLite snapshots and keeps full output exclusively in the jo
     expect(state.fullToolOutputs).toEqual({});
     expect(state.finalResponse).toBe("answer");
     expect(f.store.previews.load("t")?.fullToolOutputs?.cmd?.length).toBe(1024 * 1024);
-    expect(f.store.previews.load("t")?.activities).toContainEqual({ kind: "user", id: "steer:followup", text: "continue", localImagePaths: ["followup.png"] });
+    expect(f.store.previews.load("t")?.activities).toContainEqual({
+      kind: "user", id: "steer:followup", text: "continue", localImagePaths: ["followup.png"], startedAt: expect.any(Number),
+    });
+    expect(JSON.parse(f.store.workspaceTurnText("t")!.activities)).toContainEqual(
+      expect.objectContaining({ id: "steer:followup", startedAt: expect.any(Number) }),
+    );
     expect(f.store.getTurnDelivery("t")?.finalDelivered).toBe(true);
     expect(f.outbound.sendMarkdown).toHaveBeenCalledOnce();
     const wal = fs.statSync(path.join(f.dir, "state.sqlite-wal")).size;

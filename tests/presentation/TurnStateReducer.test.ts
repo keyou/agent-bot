@@ -823,16 +823,16 @@ describe("TurnStateReducer", () => {
       activityId: "reasoning:before",
       text: "先检查代码",
     }));
-    state = appendSteerMessage(state, "steer:m1", "  同时补充测试  ");
+    state = appendSteerMessage(state, "steer:m1", "  同时补充测试  ", undefined, 1_100);
     state = reduceTurnEvent(state, event("progress", {
       activityId: "reasoning:after",
       text: "继续处理",
     }));
-    state = appendSteerMessage(state, "steer:m1", "同时补充测试");
+    state = appendSteerMessage(state, "steer:m1", "同时补充测试", undefined, 1_200);
 
     expect(state.activities).toEqual([
       { kind: "reasoning", id: "reasoning:before", text: "先检查代码" },
-      { kind: "user", id: "steer:m1", text: "同时补充测试" },
+      { kind: "user", id: "steer:m1", text: "同时补充测试", startedAt: 1_100 },
       { kind: "reasoning", id: "reasoning:after", text: "继续处理" },
     ]);
   });

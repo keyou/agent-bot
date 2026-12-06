@@ -14,7 +14,7 @@ type TextChange = { key: string; field: string; append: boolean; text: string };
 export type PreviewRecord =
   | { kind: "seed"; state: TurnViewState }
   | { kind: "state"; patch: Partial<TurnViewState> }
-  | { kind: "user"; id: string; text: string; images?: string[] }
+  | { kind: "user"; id: string; text: string; images?: string[]; startedAt?: number }
   | { kind: "handoff"; turnId: string; startedAt: number }
   | { kind: "event"; event: AgentEvent; texts: TextChange[] };
 type Stream = { length: number; hash: Hash };
@@ -54,8 +54,8 @@ export class TurnPreviewJournal {
     this.append(state.previewTurnId ?? state.turnId, { kind: "state", patch });
   }
 
-  user(turnId: string, id: string, text: string, images?: string[]): void {
-    this.append(turnId, { kind: "user", id, text, images });
+  user(turnId: string, id: string, text: string, images?: string[], startedAt?: number): void {
+    this.append(turnId, { kind: "user", id, text, images, startedAt });
   }
 
   handoff(journalId: string, turnId: string, startedAt: number): void {
@@ -212,15 +212,21 @@ export class TurnPreviewJournal {
     }
   }
 
-  async loadAsync(turnId: string, details: boolean | string = false): Promise<TurnViewState | undefined> {
-    const reader = this.loadReader(turnId, details);
+  async loadAsync(turnId: string, details: boolean | string = false, throughTurnId?: string): Promise<TurnViewState | undefined> {
+    const reader = this.loadReader(turnId, details, throughTurnId);
     let yieldedAt = performance.now();
     for (;;) {
       const batch = this.read(turnId, reader.offset);
-      for (const record of batch.records) reader.projection.apply(record, ++reader.projection.revision);
+      for (const [index, record] of batch.records.entries()) {
+        if (throughTurnId && record.kind === "handoff" && reader.projection.state?.turnId === throughTurnId) {
+          reader.offset = batch.starts[index]!;
+          return this.finishRead(turnId, details, reader, throughTurnId);
+        }
+        reader.projection.apply(record, ++reader.projection.revision);
+      }
       const done = batch.end || batch.offset === reader.offset;
       reader.offset = batch.offset;
-      if (done) return this.finishRead(turnId, details, reader);
+      if (done) return this.finishRead(turnId, details, reader, throughTurnId);
       if (performance.now() - yieldedAt >= 8) {
         await yieldEventLoop();
         yieldedAt = performance.now();
@@ -233,9 +239,13 @@ export class TurnPreviewJournal {
     return reader?.offset === offset ? reader.projection.copy() : undefined;
   }
 
-  private loadReader(turnId: string, details: boolean | string): Reader {
+  private readerKey(turnId: string, details: boolean | string, throughTurnId?: string): string {
+    return throughTurnId ? JSON.stringify([turnId, details, throughTurnId]) : `${turnId}:${String(details)}`;
+  }
+
+  private loadReader(turnId: string, details: boolean | string, throughTurnId?: string): Reader {
     this.flush(turnId);
-    const cacheKey = `${turnId}:${String(details)}`;
+    const cacheKey = this.readerKey(turnId, details, throughTurnId);
     let cached = details !== true ? this.detailReaders.get(cacheKey) : undefined;
     if (cached && (!fs.existsSync(this.file(turnId)) || fs.statSync(this.file(turnId)).size < cached.offset)) {
       this.detailReaders.delete(cacheKey);
@@ -246,11 +256,11 @@ export class TurnPreviewJournal {
       : { projection: new TurnPreviewProjection(details), offset: 0, accessed: Date.now() };
   }
 
-  private finishRead(turnId: string, details: boolean | string, reader: Reader): TurnViewState | undefined {
+  private finishRead(turnId: string, details: boolean | string, reader: Reader, throughTurnId?: string): TurnViewState | undefined {
     if (details !== true) {
       const now = Date.now();
       for (const [key, value] of this.detailReaders) if (now - value.accessed > 60_000) this.detailReaders.delete(key);
-      const cacheKey = `${turnId}:${String(details)}`;
+      const cacheKey = this.readerKey(turnId, details, throughTurnId);
       this.detailReaders.delete(cacheKey);
       if (reader.projection.retainedTextBytes() < 16 * 1024 * 1024)
         this.detailReaders.set(cacheKey, { ...reader, accessed: now });
@@ -373,7 +383,7 @@ export class TurnPreviewProjection {
     if (record.kind === "seed") {
       this.toolPositions.clear();
       this.state = { ...record.state, fullToolOutputs: { ...record.state.fullToolOutputs },
-        activities: record.state.activities.map(normalizeTurnActivity), activitiesTruncated: false };
+        activities: record.state.activities.map(normalizeTurnActivity), activitiesTruncated: record.state.activitiesTruncated ?? false };
       for (const change of seedTexts(record.state)) this.text.set(change.key, this.wantsFull(change.key) ? change.text : change.text.slice(0, 6000));
       if (this.details !== true) {
         const summarizeTool = (tool: ToolState): ToolState => this.wantsFull(`tool:${tool.id}:`) ? tool : { ...tool,
@@ -408,8 +418,11 @@ export class TurnPreviewProjection {
       return;
     }
     if (record.kind === "user") {
-      const user = { kind: "user" as const, id: record.id, text: record.text, localImagePaths: record.images };
       const index = this.state.activities.findIndex((a) => a.id === record.id);
+      const previous = this.state.activities[index];
+      const startedAt = (previous?.kind === "user" ? previous.startedAt : undefined) ?? record.startedAt;
+      const user = { kind: "user" as const, id: record.id, text: record.text, localImagePaths: record.images,
+        ...(startedAt === undefined ? {} : { startedAt }) };
       this.state.activities = [...this.state.activities];
       if (index < 0) this.state.activities.push(user); else this.state.activities[index] = user;
       this.changed.add(record.id);
@@ -465,7 +478,7 @@ export class TurnPreviewProjection {
     if (old.approval && !this.state.approval) this.changed.add(approvalActivityId(event.turnId, old.approval.id));
     if (this.details !== true && this.state.reasoningItems) this.state.reasoningItems = this.state.reasoningItems.map((r) => ({ ...r,
       summary: r.summary.map((t) => this.wantsFull(`reasoning:${r.itemId}:`) ? t : t.slice(0, 6000)), content: r.content.map((t) => this.wantsFull(`reasoning:${r.itemId}:`) ? t : t.slice(0, 6000)) }));
-    this.state.activitiesTruncated = false;
+    this.state.activitiesTruncated = old.activitiesTruncated ?? false;
   }
 
   private applyToolOutput(record: Extract<PreviewRecord, { kind: "event" }>, revision: number): boolean {

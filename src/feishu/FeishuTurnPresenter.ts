@@ -77,6 +77,7 @@ interface TurnEntry {
   reactionId?: string;
   reactionEmoji?: string;
   scheduler?: CardUpdateScheduler<TurnViewState>;
+  localFirst?: boolean;
   elapsedTimer?: ReturnType<typeof setInterval>;
   finalizing?: Promise<void>;
   lastFinalizedStatus?: TurnViewState["status"];
@@ -168,10 +169,11 @@ export class FeishuTurnPresenter {
     prompt?: string,
     localImagePaths?: string[],
     promptRequestId?: string,
+    localFirst?: boolean,
   ): Promise<string | undefined> {
     const existing = this.pendingEntries.get(sessionId);
     if (existing) {
-      await existing.initializing;
+      if (!localFirst) await existing.initializing;
       if (existing.continuing) {
         existing.state = { ...existing.state, status: "running", error: undefined, completedAt: undefined, durationMs: undefined };
         this.persist(existing.state.turnId, sessionId, existing.state, existing.contextKey);
@@ -206,11 +208,15 @@ export class FeishuTurnPresenter {
       this.sessionReasoningEfforts.get(sessionId),
     );
     if (promptRequestId) state.promptRequestId = promptRequestId;
-    const entry = { contextKey, state, initializing: Promise.resolve() } as TurnEntry;
+    const entry: TurnEntry = { contextKey, state, localFirst, initializing: Promise.resolve() };
     this.entries.set(state.turnId, entry);
     this.pendingEntries.set(sessionId, entry);
     this.persist(state.turnId, sessionId, state, contextKey);
     entry.initializing = this.initializeEntry(entry);
+    if (localFirst) {
+      entry.initializing = entry.initializing.catch(error => { this.options.onError?.(error); });
+      return state.turnId;
+    }
     try {
       await entry.initializing;
       return state.turnId;
@@ -240,6 +246,14 @@ export class FeishuTurnPresenter {
       durationMs: entry.continuing ? undefined : Math.max(0, completedAt - entry.state.startedAt),
     };
     this.persist(entry.state.turnId, sessionId, entry.state, entry.contextKey);
+    if (entry.localFirst && !replacementCard) {
+      void this.presentPendingFailure(entry).catch(error => this.options.onError?.(error));
+      return false;
+    }
+    return this.presentPendingFailure(entry, replacementCard);
+  }
+
+  private async presentPendingFailure(entry: TurnEntry, replacementCard?: Record<string, unknown>): Promise<boolean> {
     await entry.initializing;
     try {
       await entry.scheduler?.flush(entry.state);
@@ -299,6 +313,7 @@ export class FeishuTurnPresenter {
     localImagePaths?: string[],
   ): Promise<void> {
     const activityId = `steer:${messageId ?? createId("message")}`;
+    const startedAt = Date.now();
     let entry = this.entries.get(turnId);
     const saved = entry?.state ?? this.store.getTurnSnapshot(turnId);
     if (isTurnViewState(saved) && saved.taskNotificationCard) return;
@@ -325,19 +340,23 @@ export class FeishuTurnPresenter {
             status: "running" as const,
           };
       this.store.previews?.seed(initial);
-      this.store.previews?.user(initial.previewTurnId ?? turnId, activityId, text, localImagePaths);
-      const state = this.cardState(appendSteerMessageToState(initial, activityId, text, localImagePaths));
-      entry = { contextKey, state, initializing: Promise.resolve() } as TurnEntry;
+      this.store.previews?.user(initial.previewTurnId ?? turnId, activityId, text, localImagePaths, startedAt);
+      const state = this.cardState(appendSteerMessageToState(initial, activityId, text, localImagePaths, startedAt));
+      entry = { contextKey, state, localFirst: messageId?.startsWith("workspace:"), initializing: Promise.resolve() };
       this.entries.set(turnId, entry);
       this.persist(turnId, sessionId, state, contextKey);
       entry.initializing = this.initializeEntry(entry);
+      if (entry.localFirst) {
+        entry.initializing = entry.initializing.catch(error => { this.options.onError?.(error); });
+        return;
+      }
       await entry.initializing;
       return;
     }
 
     await entry.initializing;
-    this.store.previews?.user(entry.state.previewTurnId ?? turnId, activityId, text, localImagePaths);
-    entry.state = this.cardState(appendSteerMessageToState(entry.state, activityId, text, localImagePaths));
+    this.store.previews?.user(entry.state.previewTurnId ?? turnId, activityId, text, localImagePaths, startedAt);
+    entry.state = this.cardState(appendSteerMessageToState(entry.state, activityId, text, localImagePaths, startedAt));
     this.persist(turnId, sessionId, entry.state, entry.contextKey);
     if (!entry.historySnapshot) entry.scheduler?.update(entry.state, "critical");
   }
@@ -444,7 +463,7 @@ export class FeishuTurnPresenter {
     }
 
     await entry.initializing;
-    if (!entry.scheduler && !(event.type === "turn_completed" && entry.state.taskNotificationCard)) return;
+    if (!entry.scheduler && !entry.localFirst && !(event.type === "turn_completed" && entry.state.taskNotificationCard)) return;
 
     if (event.type === "turn_status_unknown" && entry.state.status === "unknown") {
       if (this.pendingEntries.get(event.sessionId) === entry) this.pendingEntries.delete(event.sessionId);

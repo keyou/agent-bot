@@ -875,6 +875,25 @@ describe("FeishuTurnPresenter", () => {
     await vi.waitFor(() => expect(outbound.updateInteractiveCard).toHaveBeenCalled());
   });
 
+  test("persists and promotes a local Workspace prompt while the Feishu card is still pending", async () => {
+    const { outbound } = createFixture();
+    const store = new MemoryStore();
+    const presenter = new FeishuTurnPresenter(outbound,store,undefined,{criticalGapMs:0});
+    presenter.registerSession("s1","chat_id:c1");
+    let failCard!: (error: Error) => void;
+    vi.mocked(outbound.sendInteractiveCard).mockImplementationOnce(() => new Promise((_resolve,reject) => { failCard = reject; }));
+    const images = ["C:/cache/workspace.png"], request = "workspace-request";
+    const pendingId = await presenter.startPendingTurn("s1","chat_id:c1",undefined,undefined,"Check this image",images,request,true);
+    expect(store.getTurnSnapshot(pendingId!)).toMatchObject({prompt:"Check this image",promptImagePaths:images,promptRequestId:request});
+    const starting = presenter.onEvent({ type:"turn_started",sessionId:"s1",turnId:"turn_1",startedAt:Date.now() });
+    expect(store.getTurnSnapshot("turn_1")).toMatchObject({status:"running",promptImagePaths:images,promptRequestId:request});
+    failCard(new Error("Feishu card unavailable"));
+    await starting;
+    await presenter.onEvent(completed("The result is saved."));
+    expect(store.getTurnSnapshot("turn_1")).toMatchObject({status:"completed",finalResponse:"The result is saved."});
+    expect(outbound.sendMarkdown).toHaveBeenCalledWith("chat_id:c1","The result is saved.",expect.any(String));
+  });
+
   test("replaces a failed pending turn with a dedicated card when requested", async () => {
     const { presenter, outbound } = createFixture();
     const replacementCard = {
@@ -1064,7 +1083,7 @@ describe("FeishuTurnPresenter", () => {
       "s1",
       expect.objectContaining({
         activities: expect.arrayContaining([
-          { kind: "user", id: "steer:om_steer", text: "同时补充测试" },
+          { kind: "user", id: "steer:om_steer", text: "同时补充测试", startedAt: expect.any(Number) },
         ]),
       }),
       "chat_id:c1",
