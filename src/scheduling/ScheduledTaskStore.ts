@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { appendDownloadedFiles, defaultResourcePromptFromCounts } from "../utils/promptAttachments.js";
+import { appendPromptQuotes, promptQuoteInstruction } from "../utils/promptQuotes.js";
 import {
   nextScheduleTime,
   scheduleDisplayPrompt,
@@ -47,8 +48,8 @@ export class ScheduledTaskStore {
     }
     if (!spec.prompt) {
       const attachments = upload?.attachments;
-      if (!attachments || (!attachments.images.length && !attachments.files.length)) throw new Error("请输入 Prompt 或添加附件。");
-      spec.prompt = defaultResourcePromptFromCounts(attachments.images.length, attachments.files.length);
+      if (!attachments || (!attachments.images.length && !attachments.files.length && !attachments.quotes?.length)) throw new Error("请输入 Prompt 或添加附件。");
+      spec.prompt = promptQuoteInstruction(attachments.quotes) || defaultResourcePromptFromCounts(attachments.images.length, attachments.files.length);
     }
     const nextRunAt = nextScheduleTime(spec, now);
     if (nextRunAt === undefined) throw new Error("执行时间必须在将来。");
@@ -184,7 +185,7 @@ export class ScheduledTaskStore {
       const job = this.require(id, revision);
       if (!spec.prompt) {
         if (!job.attachments) throw new Error("请输入 Prompt 或添加附件。");
-        spec.prompt = defaultResourcePromptFromCounts(job.attachments.images.length, job.attachments.files.length);
+        spec.prompt = promptQuoteInstruction(job.attachments.quotes) || defaultResourcePromptFromCounts(job.attachments.images.length, job.attachments.files.length);
       }
       this.cancelPending(id, "计划已编辑，等待重新确认。");
       return this.update(
@@ -291,6 +292,7 @@ export class ScheduledTaskStore {
       if (!detail) {
         const files = job.attachments?.files ?? [];
         const images = job.attachments?.images ?? [];
+        const prompt = appendPromptQuotes(job.spec.prompt, job.attachments?.quotes);
         this.db
           .prepare(
             `INSERT INTO queued_prompts (prompt_id, local_session_id, context_key, prompt_text,
@@ -300,7 +302,7 @@ export class ScheduledTaskStore {
             run.id,
             job.localSessionId,
             job.contextKey,
-            files.length ? appendDownloadedFiles(job.spec.prompt, files) : job.spec.prompt,
+            files.length ? appendDownloadedFiles(prompt, files) : prompt,
             `[定时任务：${job.spec.name} · ${new Date(scheduledFor).toISOString()}]\n${scheduleDisplayPrompt(job)}`,
             JSON.stringify(images),
             job.replyMessageId ?? null,

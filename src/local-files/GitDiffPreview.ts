@@ -56,9 +56,10 @@ export async function readGitFileDiff(filePath: string): Promise<string | undefi
   }
 }
 
-type DiffLine = { kind: "context" | "addition" | "deletion"; text: string; oldNumber?: number; newNumber?: number };
+type DiffLine = { kind: "context" | "addition" | "deletion"; text: string; oldNumber?: number; newNumber?: number; hunk?: string };
 
 const PATCH_HUNK_START = /(?=^@@(?:[ \t]|$))/mu;
+export const PATCH_HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)$/u;
 
 export function highlightRecordedPatch(patch: string, filePath: string, originalPath: string): string | undefined {
   if (Buffer.byteLength(patch, "utf8") > MAX_PREVIEW_HIGHLIGHT_BYTES) return undefined;
@@ -108,7 +109,7 @@ export function renderGitFileDiff(diff: string, currentText: string, highlight?:
   // Git identifies edits; fill the gaps from the complete current file, checking hunk coordinates and text.
   for (let index = 1; index < lines.length; index += 1) {
     const line = lines[index]!;
-    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)$/u.exec(line);
+    const hunk = PATCH_HUNK_HEADER.exec(line);
     if (!hunk) {
       if (line === "\\ No newline at end of file") continue;
       if (inHunks || line.startsWith("@@") || line.startsWith("diff --git ") || line === "GIT binary patch") return undefined;
@@ -137,19 +138,81 @@ export function renderGitFileDiff(diff: string, currentText: string, highlight?:
   while (newLine <= source.length) if (!append("context", source[newLine - 1]!)) return undefined;
   const before = highlight?.(rows.filter((row) => row.kind !== "addition").map((row) => row.text).join("\n"));
   const after = highlight?.(source.join("\n"));
-  const content = rows.map((row) => {
+  const oldNumberWidth = Math.max(2, String(oldLine - 1).length);
+  const newNumberWidth = Math.max(2, String(newLine - 1).length);
+  return renderDiffRows(rows, oldNumberWidth, newNumberWidth, "Git diff", (row) =>
+    row.kind === "deletion" ? before?.[row.oldNumber! - 1] : after?.[row.newNumber! - 1]);
+}
+
+export function renderRecordedDiff(
+  patch: string, filePath: string, originalPath: string, additions?: number, deletions?: number,
+): string {
+  const label = "本次修改";
+  const normalized = patch.replace(/\r\n?/gu, "\n");
+  const rows: Array<DiffLine & { highlighted?: string }> = [];
+  if (PATCH_HUNK_START.test(normalized)) {
+    for (const block of normalized.split(PATCH_HUNK_START)) {
+      const [header, ...lines] = splitLines(block);
+      const range = header && PATCH_HUNK_HEADER.exec(header);
+      if (!range) continue;
+      let oldNumber = Number(range[1]), newNumber = Number(range[3]);
+      let oldRemaining = Number(range[2] ?? 1), newRemaining = Number(range[4] ?? 1);
+      if (![oldNumber, newNumber, oldRemaining, newRemaining].every(Number.isSafeInteger)) continue;
+      const hunk: DiffLine[] = [];
+      for (const line of lines) {
+        if (line === "\\ No newline at end of file") continue;
+        const marker = line[0];
+        if (marker !== " " && marker !== "+" && marker !== "-") break;
+        if ((marker !== "+" && oldRemaining-- <= 0) || (marker !== "-" && newRemaining-- <= 0)) break;
+        hunk.push({ kind: marker === "+" ? "addition" : marker === "-" ? "deletion" : "context", text: line.slice(1),
+          oldNumber: marker === "+" ? undefined : oldNumber++, newNumber: marker === "-" ? undefined : newNumber++,
+          hunk: hunk.length ? undefined : header });
+      }
+      const before = highlightTextLines(hunk.filter((row) => row.kind !== "addition").map((row) => row.text).join("\n"), originalPath);
+      const after = highlightTextLines(hunk.filter((row) => row.kind !== "deletion").map((row) => row.text).join("\n"), filePath);
+      let oldIndex = 0, newIndex = 0;
+      for (const row of hunk) {
+        const left = row.kind === "addition" ? undefined : before[oldIndex++];
+        const right = row.kind === "deletion" ? undefined : after[newIndex++];
+        rows.push({ ...row, highlighted: right ?? left });
+      }
+    }
+  } else if (!/^diff --git |^--- [^\n]*\n\+\+\+ /u.test(normalized)) {
+    // Whole-file additions and deletions are recorded as file contents instead of hunks.
+    const kind = additions && deletions === 0 ? "addition" : deletions && additions === 0 ? "deletion" : undefined;
+    if (kind) {
+      const highlighted = highlightTextLines(normalized, kind === "addition" ? filePath : originalPath);
+      splitLines(normalized).forEach((text, index) => rows.push({ kind, text, highlighted: highlighted[index],
+        ...(kind === "addition" ? { newNumber: index + 1 } : { oldNumber: index + 1 }) }));
+    }
+  }
+  if (!rows.length) {
+    return `<pre class="code" aria-label="${label}"><code>${highlightRecordedPatch(patch, filePath, originalPath) ?? escapeHtml(patch)}</code></pre>`;
+  }
+  let oldWidth = 2, newWidth = 2;
+  for (const row of rows) {
+    oldWidth = Math.max(oldWidth, String(row.oldNumber ?? "").length);
+    newWidth = Math.max(newWidth, String(row.newNumber ?? "").length);
+  }
+  return renderDiffRows(rows, oldWidth, newWidth, label, (_row, index) => rows[index]?.highlighted);
+}
+
+function renderDiffRows(
+  rows: DiffLine[], oldNumberWidth: number, newNumberWidth: number, label: string,
+  highlight: (row: DiffLine, index: number) => string | undefined,
+): string {
+  const content = rows.map((row, index) => {
     const id = row.newNumber !== undefined ? `L${row.newNumber}` : `D${row.oldNumber}`;
     const oldNumber = `<span class="diff-number" aria-hidden="true">${row.oldNumber ?? ""}</span>`;
     const newNumber = row.newNumber !== undefined
       ? `<a class="diff-number" href="#${id}" aria-label="Line ${row.newNumber}">${row.newNumber}</a>`
       : '<span class="diff-number" aria-hidden="true"></span>';
     const marker = row.kind === "addition" ? "+" : row.kind === "deletion" ? "-" : " ";
-    const text = row.kind === "deletion" ? before?.[row.oldNumber! - 1] : after?.[row.newNumber! - 1];
-    return `<span class="line diff-${row.kind}" id="${id}">${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${text ?? escapeHtml(row.text)}</span></span>`;
+    const text = highlight(row, index);
+    const header = row.hunk ? `<span class="line diff-hunk">${escapeHtml(row.hunk)}</span>` : "";
+    return `${header}<span class="line diff-${row.kind}" id="${id}">${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${text ?? escapeHtml(row.text)}</span></span>`;
   }).join("");
-  const oldNumberWidth = Math.max(2, String(oldLine - 1).length);
-  const newNumberWidth = Math.max(2, String(newLine - 1).length);
-  return `<pre class="code git-diff" aria-label="Git diff" style="--old-line-number-width:${oldNumberWidth}ch;--new-line-number-width:${newNumberWidth}ch"><code>${content}</code></pre>`;
+  return `<pre class="code git-diff" aria-label="${label}" style="--old-line-number-width:${oldNumberWidth}ch;--new-line-number-width:${newNumberWidth}ch"><code>${content}</code></pre>`;
 }
 
 function splitLines(value: string): string[] {
@@ -166,6 +229,7 @@ export const GIT_DIFF_PREVIEW_CSS = `
 .git-diff .diff-number:first-child { width:var(--old-line-number-width, 2ch); }
 .git-diff .diff-marker { flex:0 0 2em; width:2em; text-align:center; user-select:none; }
 .git-diff .diff-text { white-space:pre; }
+.git-diff .diff-hunk { padding-inline-start:6px; color:var(--git-diff-gutter-text, light-dark(#6e7781, #8b949e)); }
 .git-diff .diff-addition { background:var(--git-diff-added-bg, light-dark(#dafbe1, #033a16)); color:var(--git-diff-added-text, light-dark(#116329, #aff5b4)); }
 .git-diff .diff-deletion { background:var(--git-diff-removed-bg, light-dark(#ffebe9, #67060c)); color:var(--git-diff-removed-text, light-dark(#a40e26, #ffdcd7)); }
 @media (max-width:640px) { .git-diff .diff-number { padding:0 4px; } }

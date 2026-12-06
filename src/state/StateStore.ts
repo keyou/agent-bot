@@ -295,6 +295,7 @@ interface TurnAttemptRow {
 
 export class StateStore {
   private readonly db: Database.Database;
+  private readonly queuedPromptDispatches = new Map<string, QueuedPromptRecord>();
   readonly previews: TurnPreviewJournal;
   readonly schedules: ScheduledTaskStore;
   readonly provenance: ExecutionProvenanceStore;
@@ -653,6 +654,18 @@ export class StateStore {
     return rows.map(mapQueuedPrompt);
   }
 
+  // Keep the claimed prompt readable in Workspace while its chat entry is being published.
+  trackQueuedPromptDispatch(prompt: QueuedPromptRecord): () => void {
+    this.queuedPromptDispatches.set(prompt.promptId, prompt);
+    return () => {
+      if (this.queuedPromptDispatches.get(prompt.promptId) === prompt) this.queuedPromptDispatches.delete(prompt.promptId);
+    };
+  }
+
+  listQueuedPromptDispatches(localSessionId: string): QueuedPromptRecord[] {
+    return [...this.queuedPromptDispatches.values()].filter(prompt => prompt.localSessionId === localSessionId);
+  }
+
   getQueuedPrompt(localSessionId: string, promptId: string): QueuedPromptRecord | undefined {
     const row = this.db.prepare("SELECT * FROM queued_prompts WHERE local_session_id = ? AND prompt_id = ?")
       .get(localSessionId, promptId) as QueuedPromptRow | undefined;
@@ -729,6 +742,34 @@ export class StateStore {
     return take();
   }
 
+  claimQueuedPromptForImmediateSend(prompt: QueuedPromptRecord): boolean {
+    return this.db.transaction(() => {
+      const current = this.getQueuedPrompt(prompt.localSessionId, prompt.promptId);
+      if (!current || current.text !== prompt.text || current.displayPrompt !== prompt.displayPrompt) return false;
+      const run = this.schedules.getRun(prompt.promptId);
+      if (run) {
+        const attempt = this.getTurnAttempt(run.id);
+        if (attempt && (attempt.submissionState !== "not_submitted" || attempt.turnId)) return false;
+        if (!this.schedules.claimStart(run.id)) return false;
+        this.schedules.saveRun({ ...this.schedules.getRun(run.id)!, status: "submitting" });
+      }
+      this.db.prepare("DELETE FROM queued_prompts WHERE local_session_id = ? AND prompt_id = ?").run(prompt.localSessionId, prompt.promptId);
+      return true;
+    })();
+  }
+
+  restoreQueuedPromptAfterImmediateSend(prompt: QueuedPromptRecord): void {
+    this.db.transaction(() => {
+      const run = this.schedules.getRun(prompt.promptId);
+      if (run) {
+        if (run.status !== "submitting") return;
+        this.schedules.saveRun({ ...run, status: "queued", startedAt: undefined });
+        if (!this.schedules.canSubmit(run.id)) return;
+      }
+      if (!this.hasQueuedPrompt(prompt.promptId)) this.enqueuePrompt(prompt);
+    })();
+  }
+
   cancelQueuedPrompt(promptId: string, localSessionId: string): QueuedPromptRecord | undefined {
     const cancel = this.db.transaction(() => {
       const row = this.db.prepare(`
@@ -776,7 +817,11 @@ export class StateStore {
     status?: Extract<TurnAttemptStatus, "accepted" | "running" | "recovering">;
     createdAt?: string;
     updatedAt?: string;
-  }): TurnAttemptRecord {
+  }, beforeCreate?: () => void): TurnAttemptRecord {
+    if (beforeCreate) return this.db.transaction(() => {
+      beforeCreate();
+      return this.createTurnAttempt(input);
+    })();
     const createdAt = input.createdAt ?? new Date().toISOString();
     const updatedAt = input.updatedAt ?? createdAt;
     const status = input.status ?? (input.turnId ? "running" : "accepted");
@@ -1364,6 +1409,10 @@ export class StateStore {
       .run(status, Number(posted), message ?? null, id);
   }
 
+  markWorkspaceRequestPosted(id: string): void {
+    this.db.prepare("UPDATE workspace_requests SET posted = 1 WHERE id = ?").run(id);
+  }
+
   workspaceTurnHead(task: SessionRecord): string | undefined {
     if (task.lastTurnId && task.status !== "running" && task.status !== "starting"
       && this.db.prepare("SELECT 1 FROM turn_snapshots WHERE turn_id = ?").get(task.lastTurnId)) return task.lastTurnId;
@@ -1437,30 +1486,39 @@ export class StateStore {
   }
 
   workspaceTurnText(turnId: string) {
-    return this.db.prepare(`SELECT updated_at AS revision,
+    return this.db.prepare(`SELECT updated_at AS revision, local_session_id AS ownerTask,
       substr(json_extract(snapshot_json, '$.prompt'), 1, 24001) AS prompt,
       snapshot_json -> '$.promptImagePaths' AS promptImages,
       json_extract(snapshot_json, '$.promptRequestId') AS promptRequestId,
-      substr(json_extract(snapshot_json, '$.finalResponse'), 1, 48001) AS answer,
-      substr(json_extract(snapshot_json, '$.assistantText'), 1, 48001) AS live,
+      json_extract(snapshot_json, '$.finalResponse') AS answer,
+      json_extract(snapshot_json, '$.assistantText') AS live,
       substr(json_extract(snapshot_json, '$.error'), 1, 3000) AS error,
       substr(json_extract(snapshot_json, '$.statusMessage'), 1, 3000) AS notice,
       json_extract(snapshot_json, '$.status') AS status,
       json_extract(snapshot_json, '$.startedAt') AS startedAt,
+      json_extract(snapshot_json, '$.completedAt') AS completedAt,
+      json_extract(snapshot_json, '$.durationMs') AS durationMs,
+      json_extract(snapshot_json, '$.totalTokens') AS totalTokens,
+      json_extract(snapshot_json, '$.cachedInputTokens') AS cachedInputTokens,
+      json_extract(snapshot_json, '$.totalTokensIncludingCache') AS totalTokensIncludingCache,
+      json_extract(snapshot_json, '$.modelCallCount') AS modelCallCount,
+      json_extract(snapshot_json, '$.totalToolCount') AS totalToolCount,
       json_extract(snapshot_json, '$.historyDetail') AS detail,
       coalesce(json_array_length(snapshot_json, '$.fileSummary'), 0) AS changeCount,
       snapshot_json -> '$.fileSummary' AS changeSummary,
-      (coalesce(json_extract(snapshot_json, '$.activitiesTruncated'), 0)
-        OR coalesce(json_array_length(snapshot_json, '$.activities'), 0) > 80) AS compact,
+      json_extract(snapshot_json, '$.previewTurnId') AS journalId,
+      json_extract(snapshot_json, '$.continuedToTurnId') AS continuedToTurnId,
+      coalesce(json_extract(snapshot_json, '$.activitiesTruncated'), 0) AS compact,
       (SELECT json_group_array(json_object('kind', kind, 'id', id, 'text', body, 'images', json(images),
-          'heading', json(heading), 'toolKind', toolKind, 'status', status, 'startedAt', toolStart, 'completedAt', toolEnd) ORDER BY ordinal) FROM (
+          'heading', json(heading), 'toolKind', toolKind, 'status', status, 'startedAt', activityStart, 'completedAt', toolEnd) ORDER BY ordinal) FROM (
         SELECT key AS ordinal, json_extract(value, '$.kind') AS kind, json_extract(value, '$.id') AS id,
-          substr(json_extract(value, '$.text'), 1, 4000) AS body, value -> '$.localImagePaths' AS images,
+          json_extract(value, '$.text') AS body, value -> '$.localImagePaths' AS images,
           CASE WHEN json_extract(value, '$.kind') = 'tool' THEN workspace_tool_heading(json_extract(value, '$.tool.title'),
             json_extract(value, '$.tool.kind'), json_extract(value, '$.tool.command')) END AS heading,
           json_extract(value, '$.tool.kind') AS toolKind, json_extract(value, '$.tool.status') AS status,
-          json_extract(value, '$.tool.startedAt') AS toolStart, json_extract(value, '$.tool.completedAt') AS toolEnd
-        FROM json_each(snapshot_json, '$.activities') ORDER BY key DESC LIMIT 80)) AS activities,
+          coalesce(json_extract(value, '$.tool.startedAt'), json_extract(value, '$.startedAt')) AS activityStart,
+          json_extract(value, '$.tool.completedAt') AS toolEnd
+        FROM json_each(snapshot_json, '$.activities'))) AS activities,
       (SELECT json_group_array(json_object('id', id, 'after', after, 'parts', json(parts))
           ORDER BY ordinal) FROM (
         SELECT item.key AS ordinal, json_extract(item.value, '$.itemId') AS id,
@@ -1468,12 +1526,16 @@ export class StateStore {
           (SELECT json_group_array(json_object('index', section, 'text', snippet) ORDER BY section) FROM (
             SELECT part.key AS section, substr(part.value, 1, 512) AS snippet
             FROM json_each(item.value, '$.summary') AS part
-            WHERE part.type = 'text' AND trim(part.value) != '' ORDER BY part.key DESC LIMIT 16)) AS parts
-        FROM json_each(snapshot_json, '$.reasoningItems') AS item ORDER BY item.key DESC LIMIT 32)) AS reasoning
+            WHERE part.type = 'text' AND trim(part.value) != '')) AS parts
+        FROM json_each(snapshot_json, '$.reasoningItems') AS item)) AS reasoning
       FROM turn_snapshots WHERE turn_id = ?`).get(turnId) as {
-      revision: string; prompt: string | null; promptImages: string | null; promptRequestId: string | null; answer: string | null; live: string | null;
-      error: string | null; notice: string | null; status: string; startedAt: number; detail: string | null;
-      changeCount: number; changeSummary: string | null; compact: number; activities: string; reasoning: string;
+      revision: string; ownerTask: string; prompt: string | null; promptImages: string | null; promptRequestId: string | null; answer: string | null; live: string | null;
+      error: string | null; notice: string | null; status: string; startedAt: number; completedAt: number | null;
+      durationMs: number | null; detail: string | null;
+      totalTokens: number | null; cachedInputTokens: number | null; totalTokensIncludingCache: number | null;
+      modelCallCount: number | null; totalToolCount: number | null;
+      changeCount: number; changeSummary: string | null; journalId: string | null; continuedToTurnId: string | null;
+      compact: number; activities: string; reasoning: string;
     } | undefined;
   }
 
@@ -1487,9 +1549,13 @@ export class StateStore {
     return this.db.prepare(`SELECT
       json_extract(snapshot_json, '$.startedAt') AS startedAt,
       json_extract(snapshot_json, '$.model') AS model,
-      json_extract(snapshot_json, '$.reasoningEffort') AS thinking
+      json_extract(snapshot_json, '$.reasoningEffort') AS thinking,
+      json_extract(snapshot_json, '$.totalTokens') AS totalTokens,
+      json_extract(snapshot_json, '$.cachedInputTokens') AS cachedInputTokens,
+      json_extract(snapshot_json, '$.totalTokensIncludingCache') AS totalTokensIncludingCache
       FROM turn_snapshots WHERE turn_id = ?`).get(turnId) as
-      { startedAt: number | null; model: string | null; thinking: string | null } | undefined;
+      { startedAt: number | null; model: string | null; thinking: string | null;
+        totalTokens: number | null; cachedInputTokens: number | null; totalTokensIncludingCache: number | null } | undefined;
   }
 
   workspaceTurnAnswer(turnId: string): string | undefined {

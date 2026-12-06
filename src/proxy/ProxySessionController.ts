@@ -54,6 +54,7 @@ import { RECENT_CONTEXT_LIMIT, RECENT_CONTEXT_IMAGE_LIMIT, RECENT_CONTEXT_TEXT_L
 import { allowsFeishuUser } from "../feishu/ownerAccess.js";
 import type { ScheduleCommand, ScheduledJob, ScheduleInput } from "../scheduling/types.js";
 import { scheduleCommandSchema, scheduleDisplayPrompt } from "../scheduling/types.js";
+import { appendPromptQuotes, promptQuoteInstruction, type PromptQuote } from "../utils/promptQuotes.js";
 import { appendDownloadedFiles, defaultResourcePromptFromCounts, queuedPromptContent } from "../utils/promptAttachments.js";
 import type { SettingsCatalog, SettingsSnapshot, SettingsStore } from "../config/SettingsStore.js";
 import { renderSettingsCard } from "../feishu/SettingsCard.js";
@@ -135,10 +136,24 @@ interface StartTurnOptions {
   messageId?: string;
   displayPrompt?: string;
   workspaceRequestId?: string;
+  onWorkspaceClaim?: () => void;
+  onWorkspaceSubmitting?: () => void;
   preserveAttemptOnFailure?: boolean;
   approvedPlanTurnId?: string;
   responseContinuationTurnId?: string;
   recoveryContinuationTurnId?: string;
+}
+
+interface WorkspacePromptSubmission {
+  requestId: string;
+  expectedTurnId?: string;
+  localImagePaths?: string[];
+  files?: Array<{ fileName: string; filePath: string }>;
+  quotes?: PromptQuote[];
+  queuedPrompt?: QueuedPromptRecord;
+  onClaim?: () => void;
+  onSubmitting(): void;
+  onPosted(): void;
 }
 
 interface PendingMessageReference {
@@ -1639,33 +1654,36 @@ export class ProxySessionController {
     return { session, snapshot, remote };
   }
 
-  async controlSetTaskTitle(localSessionId: string, title: string): Promise<string> {
+  async controlSetTaskTitle(localSessionId: string, title: string, source: "cli" | "workspace" = "cli"): Promise<string> {
     const normalizedTitle = normalizeTaskTitle(title);
     if (!normalizedTitle) throw new Error("The task title cannot be empty.");
     const record = this.store.getSession(localSessionId);
-    if (!record || record.status === "closed") throw new Error(`Task not found: ${localSessionId}`);
-    const loaded = await this.loadSession(record);
-    if (loaded.runtime.setTitle) await loaded.runtime.setTitle(record.localSessionId, normalizedTitle);
-    else loaded.session.title = normalizedTitle;
+    if (!record || (record.status === "closed" && source === "cli")) throw new Error(`Task not found: ${localSessionId}`);
+    if (record.status !== "closed") {
+      const loaded = await this.loadSession(record);
+      if (loaded.runtime.setTitle) await loaded.runtime.setTitle(record.localSessionId, normalizedTitle);
+      else loaded.session.title = normalizedTitle;
+    }
     this.store.updateRuntimeSession(record.localSessionId, { title: normalizedTitle });
     this.outbound.updateSessionTitle(record.localSessionId, normalizedTitle);
     this.store.audit(record.contextKey, "session_title_changed", {
       localSessionId: record.localSessionId,
       title: normalizedTitle,
-      source: "cli",
+      source,
     });
     return `Task title changed to: ${normalizedTitle}`;
   }
 
-  async controlSendTaskPrompt(localSessionId: string, text: string, workspace?: {
-    requestId: string; expectedTurnId?: string; localImagePaths?: string[]; files?: Array<{ fileName: string; filePath: string }>;
-    onPosting(): void; onPosted(): void;
-  }): Promise<string> {
+  async controlSendTaskPrompt(localSessionId: string, text: string, workspace?: WorkspacePromptSubmission): Promise<string> {
     const images = workspace?.localImagePaths;
     const files = workspace?.files;
-    const promptText = text.trim() || (files?.length ? defaultResourcePromptFromCounts(images?.length ?? 0, files.length) : "");
+    const quotes = workspace?.quotes;
+    const queued = workspace?.queuedPrompt;
+    const promptText = queued ? queued.displayPrompt ?? queued.text
+      : text.trim() || promptQuoteInstruction(quotes) || (files?.length ? defaultResourcePromptFromCounts(images?.length ?? 0, files.length) : "");
+    const modelPrompt = queued?.text ?? appendPromptQuotes(promptText, quotes);
     const echoedPrompt = files?.length ? `${promptText}\n\n附件：${files.map((file) => file.fileName).join("、")}` : promptText;
-    if (!promptText && !images?.length) throw new Error("The Prompt cannot be empty.");
+    if (!modelPrompt.trim() && !images?.length) throw new Error("The Prompt cannot be empty.");
     const record = this.store.getSession(localSessionId);
     if (!record || record.status === "closed") throw new Error(`Task not found: ${localSessionId}`);
     const runtime = this.runtimes.forAgent(record.agentName);
@@ -1673,7 +1691,7 @@ export class ProxySessionController {
     const expectedTurnId = workspace?.expectedTurnId;
     assertWorkspaceSteerTurn(expectedTurnId, activeTurnId);
     const routedContextKey = this.outbound.getSessionContextKey(localSessionId);
-    const responseContextKey = (activeTurnId ? this.store.getTurnContextKey(activeTurnId) ?? routedContextKey : undefined)
+    const responseContextKey = queued?.contextKey ?? (activeTurnId ? this.store.getTurnContextKey(activeTurnId) ?? routedContextKey : undefined)
       ?? (record.lastTurnId ? this.store.getTurnContextKey(record.lastTurnId) : undefined)
       ?? routedContextKey
       ?? record.contextKey;
@@ -1684,17 +1702,25 @@ export class ProxySessionController {
       ? turnViewSnapshot(this.store.getTurnSnapshot(activeTurnId))
       : undefined;
     const routedReplyTarget = this.outbound.getSessionReplyTarget(localSessionId);
-    const existingReplyTarget = activeSnapshot?.replyTarget
+    const existingReplyTarget = queued ? (queued.replyMessageId ? { messageId: queued.replyMessageId, replyInThread: true as const } : undefined)
+      : activeSnapshot?.replyTarget
       ?? (activeTurnId ? routedReplyTarget : undefined)
       ?? lastSnapshot?.replyTarget
       ?? routedReplyTarget;
-    if (isThreadContextKey(responseContextKey) && !existingReplyTarget) {
+    const threaded = isThreadContextKey(responseContextKey);
+    if (threaded && !existingReplyTarget && !workspace) {
       throw new Error("Could not resolve the target task's thread reply location. The Prompt was not sent.");
     }
     const scopedRecord = this.store.getSessionForContext(localSessionId, responseContextKey)
       ?? { ...record, contextKey: responseContextKey };
     const previous = this.messageQueues.get(responseContextKey) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(async () => {
+    const send = async () => {
+      if (queued) {
+        const current = this.store.getQueuedPrompt(localSessionId, queued.promptId);
+        if (!current || current.text !== queued.text || current.displayPrompt !== queued.displayPrompt) {
+          throw new TurnNotSubmittedError("排队消息已被修改或离开队列。");
+        }
+      }
       this.outbound.registerSession(
         scopedRecord.localSessionId,
         responseContextKey,
@@ -1707,41 +1733,88 @@ export class ProxySessionController {
       );
       if (workspace && this.store.getSession(localSessionId)?.status === "closed") throw new Error("任务已归档。");
       assertWorkspaceSteerTurn(expectedTurnId, runtime.getSession(localSessionId)?.activeTurnId);
-      const executionGeneration = expectedTurnId ? this.store.executionGeneration(localSessionId) : undefined;
-      const promptMessageId = await this.outbound.withReplyTarget(
+      const post = () => this.outbound.withReplyTarget(
         responseContextKey,
         existingReplyTarget,
-        () => {
-          if (images?.length) return this.outbound.sendPromptImages(responseContextKey, echoedPrompt, images, () => workspace?.onPosting());
-          workspace?.onPosting();
-          return this.outbound.sendText(responseContextKey, echoedPrompt);
-        },
+        () => images?.length
+          ? this.outbound.sendPromptImages(responseContextKey, echoedPrompt, images)
+          : this.outbound.sendText(responseContextKey, echoedPrompt),
       );
-      workspace?.onPosted();
-      if (executionGeneration !== undefined) {
-        this.assertExecutionGeneration(localSessionId, executionGeneration);
-        assertWorkspaceSteerTurn(expectedTurnId, runtime.getSession(localSessionId)?.activeTurnId);
-      }
-      const turnReplyTarget = isThreadContextKey(responseContextKey)
+      const promptMessageId = workspace ? undefined : await post();
+      const turnReplyTarget = threaded
         ? promptMessageId
           ? { messageId: promptMessageId, replyInThread: true as const }
           : existingReplyTarget
         : undefined;
-      await this.promptSession(scopedRecord, responseContextKey, files?.length ? appendDownloadedFiles(promptText, files) : promptText,
-        undefined, turnReplyTarget, images, files?.length ? promptText : undefined, workspace);
+      await this.promptSession(scopedRecord, responseContextKey, !queued && files?.length ? appendDownloadedFiles(modelPrompt, files) : modelPrompt,
+        queued?.messageId, turnReplyTarget, images, queued?.displayPrompt ?? (files?.length || quotes?.length ? promptText : undefined), workspace);
+      if (workspace && !queued?.messageId) this.deliverWorkspacePrompt(post, localSessionId, workspace, !threaded || Boolean(existingReplyTarget));
       this.store.audit(responseContextKey, "task_prompt_sent", {
         localSessionId,
         source: workspace ? "workspace" : "cli",
         requestId: workspace?.requestId,
       });
-    });
+    };
+    const next = previous.catch(() => undefined).then(() => queued ? this.serializeQueuedPromptStart(localSessionId, send) : send());
     this.messageQueues.set(responseContextKey, next);
     try {
       await next;
     } finally {
       if (this.messageQueues.get(responseContextKey) === next) this.messageQueues.delete(responseContextKey);
     }
-    return `The Prompt was posted to the original chat and submitted to the task: ${record.title ?? record.remoteSessionId ?? record.localSessionId}`;
+    const target = record.title ?? record.remoteSessionId ?? record.localSessionId;
+    return workspace ? `The Prompt was submitted to the task: ${target}`
+      : `The Prompt was posted to the original chat and submitted to the task: ${target}`;
+  }
+
+  async controlSendWorkspaceQueuedPrompt(prompt: QueuedPromptRecord, submission: Pick<WorkspacePromptSubmission, "requestId" | "onSubmitting" | "onPosted">): Promise<void> {
+    const scheduled = this.store.schedules.getRun(prompt.promptId);
+    const requestId = prompt.promptId.startsWith("workspace:") ? prompt.promptId.slice("workspace:".length)
+      : scheduled ? scheduled.id.slice("schedule_run_".length) : submission.requestId;
+    let claimed = false, submitting = false;
+    let finishDispatch: (() => void) | undefined;
+    try {
+      await this.controlSendTaskPrompt(prompt.localSessionId, prompt.displayPrompt ?? prompt.text, {
+        ...submission, requestId, queuedPrompt: prompt, localImagePaths: prompt.localImagePaths,
+        onClaim: () => {
+          if (claimed) return;
+          if (scheduled) this.assertScheduleTarget(this.store.schedules.require(scheduled.jobId));
+          if (!this.store.claimQueuedPromptForImmediateSend(prompt)) throw new TurnNotSubmittedError("排队消息已被修改或离开队列。");
+          claimed = true;
+          finishDispatch = this.store.trackQueuedPromptDispatch(prompt);
+        },
+        onSubmitting: () => {
+          submitting = true;
+          submission.onSubmitting();
+        },
+      });
+      if (scheduled) this.store.schedules.finish(scheduled.id, "cancelled", "本次排队消息已改为手动发送。");
+    } catch (error) {
+      const known = error instanceof TurnNotSubmittedError ? error
+        : error instanceof Error && error.cause instanceof TurnNotSubmittedError ? new TurnNotSubmittedError(error.message) : undefined;
+      if (claimed && (!submitting || known)) this.store.restoreQueuedPromptAfterImmediateSend(prompt);
+      else if (claimed && scheduled) this.store.schedules.finish(scheduled.id, "unknown", "手动发送的提交结果待核实。");
+      throw known ?? error;
+    } finally {
+      finishDispatch?.();
+      if (claimed) void this.refreshPromptQueueCards(prompt.localSessionId).catch(error => {
+        this.logger.warn({ error, promptId: prompt.promptId }, "Failed to refresh the prompt queue after an immediate send.");
+      });
+    }
+  }
+
+  private deliverWorkspacePrompt(
+    post: () => Promise<string | undefined>, sessionId: string, request: { requestId: string; onPosted(): void }, routed: boolean,
+  ): void {
+    const details = { sessionId, requestId: request.requestId };
+    if (!routed) {
+      this.logger.warn(details, "Workspace Prompt submitted locally without a Feishu thread reply target.");
+      return;
+    }
+    this.inboundActionsInFlight += 1;
+    void Promise.resolve().then(post).then(() => request.onPosted()).catch((error: unknown) => {
+      this.logger.warn({ ...details, error }, "Failed to deliver a Workspace Prompt to Feishu.");
+    }).finally(() => { this.inboundActionsInFlight -= 1; });
   }
 
   async controlCreateTaskGroup(
@@ -2182,15 +2255,16 @@ export class ProxySessionController {
   }
 
   async controlQueueTaskPrompt(localSessionId: string, text: string, localImagePaths?: string[], workspaceRequestId?: string,
-    files?: Array<{ fileName: string; filePath: string }>): Promise<{ promptId: string; queued: number }> {
-    const promptText = text.trim() || (files?.length ? defaultResourcePromptFromCounts(localImagePaths?.length ?? 0, files.length) : "");
+    files?: Array<{ fileName: string; filePath: string }>, quotes?: PromptQuote[]): Promise<{ promptId: string; queued: number }> {
+    const promptText = text.trim() || promptQuoteInstruction(quotes) || (files?.length ? defaultResourcePromptFromCounts(localImagePaths?.length ?? 0, files.length) : "");
+    const modelPrompt = appendPromptQuotes(promptText, quotes);
     if (!promptText && !localImagePaths?.length) throw new Error("The queued Prompt cannot be empty.");
     const record = this.requireControlSession(localSessionId);
     const contextKey = this.controlSessionContextKey(record);
     const replyTarget = this.controlSessionReplyTarget(record);
-    const queued = this.persistQueuedPrompt(record.localSessionId, contextKey, files?.length ? appendDownloadedFiles(promptText, files) : promptText, {
+    const queued = this.persistQueuedPrompt(record.localSessionId, contextKey, files?.length ? appendDownloadedFiles(modelPrompt, files) : modelPrompt, {
       replyTarget, localImagePaths, promptId: workspaceRequestId ? `workspace:${workspaceRequestId}` : undefined,
-      displayPrompt: files?.length ? promptText : undefined,
+      displayPrompt: files?.length || quotes?.length ? promptText : undefined,
     });
     this.store.audit(contextKey, "queued_prompt_added", {
       promptId: queued.promptId,
@@ -3544,14 +3618,16 @@ export class ProxySessionController {
     replyTarget?: MessageReplyTarget,
     localImagePaths?: string[],
     displayPrompt?: string,
-    workspace?: { requestId: string; expectedTurnId?: string },
+    workspace?: Pick<WorkspacePromptSubmission, "requestId" | "expectedTurnId" | "onClaim" | "onSubmitting" | "queuedPrompt">,
   ): Promise<void> {
     this.recoverySupersededSessions.add(record.localSessionId);
     const executionGeneration = this.store.executionGeneration(record.localSessionId);
     const workspaceRequestId = workspace?.requestId;
     const workspaceMessageId = workspaceRequestId ? `workspace:${workspaceRequestId}` : undefined;
-    const startOptions = { messageId, displayPrompt, executionGeneration, workspaceRequestId };
+    const startOptions = { messageId, displayPrompt, executionGeneration, workspaceRequestId,
+      onWorkspaceClaim: workspace?.onClaim, onWorkspaceSubmitting: workspace?.onSubmitting };
     if (this.llmRetryingSessions.has(record.localSessionId) || this.planHandoffs.has(record.localSessionId)) {
+      if (workspace?.queuedPrompt) throw new TurnNotSubmittedError("当前任务正在重试或切换，请稍后再发送。");
       const queued = this.persistQueuedPrompt(record.localSessionId, contextKey, text, {
         localImagePaths,
         messageId,
@@ -3586,6 +3662,7 @@ export class ProxySessionController {
         displayPrompt ?? text,
         localImagePaths,
         workspaceRequestId,
+        Boolean(workspace),
       );
     }
     let loaded: LoadedSession;
@@ -3620,6 +3697,7 @@ export class ProxySessionController {
       const activeContextKey = this.store.getTurnContextKey(activeTurnId);
       const notificationTurn = Boolean(turnViewSnapshot(this.store.getTurnSnapshot(activeTurnId))?.taskNotificationCard);
       if ((activeContextKey && activeContextKey !== contextKey) || notificationTurn) {
+        if (workspace?.queuedPrompt) throw new TurnNotSubmittedError("当前轮次无法接收这条消息，可在会话空闲后再发送。");
         this.persistQueuedPrompt(record.localSessionId, contextKey, text, {
           localImagePaths,
           messageId,
@@ -3631,6 +3709,8 @@ export class ProxySessionController {
         return;
       }
       try {
+        workspace?.onClaim?.();
+        workspace?.onSubmitting();
         await loaded.runtime.steerTurn(record.localSessionId, activeTurnId, runtimePrompt(text, localImagePaths));
         await this.presentSteerMessage(record.localSessionId, activeTurnId, displayPrompt ?? text, workspaceMessageId ?? messageId, localImagePaths);
         if (messageId) await this.bindMessageReactionToTurn(messageId, record.localSessionId, activeTurnId);
@@ -3639,7 +3719,7 @@ export class ProxySessionController {
         if (!(error instanceof TurnNotSubmittedError)) {
           throw new Error("追加消息的提交结果待核实，未自动重发或入队。请检查执行记录后继续。", { cause: error });
         }
-        if (workspace?.expectedTurnId) throw error;
+        if (workspace?.expectedTurnId || workspace?.queuedPrompt) throw error;
         this.logger.debug({ error, sessionId: record.localSessionId, activeTurnId }, "Steering failed; reconciling the App Server thread.");
         let current = loaded.runtime.getSession(record.localSessionId);
         try {
@@ -3656,6 +3736,7 @@ export class ProxySessionController {
         if (current.activeTurnId !== activeTurnId && !notificationTurn) {
           try {
             this.assertExecutionGeneration(record.localSessionId, executionGeneration);
+            workspace?.onSubmitting();
             await loaded.runtime.steerTurn(
               record.localSessionId,
               current.activeTurnId,
@@ -4817,7 +4898,7 @@ export class ProxySessionController {
         messageId: options.messageId,
         replyMessageId: replyTarget?.messageId,
         executionGeneration,
-      });
+      }, options.onWorkspaceClaim);
     }
     let turnId: string;
     let runtimeText = text;
@@ -4849,6 +4930,7 @@ export class ProxySessionController {
             cardPrompt,
             localImagePaths,
             options.workspaceRequestId,
+            Boolean(options.onWorkspaceSubmitting),
           );
         } catch (error) {
           if (options.scheduleRunId) {
@@ -4891,6 +4973,7 @@ export class ProxySessionController {
               this.store.schedules.saveRun({ ...run!, status: "submitting" });
             }
             this.store.beginTurnAttemptSubmission(attemptId, recordSubmission);
+            options.onWorkspaceSubmitting?.();
             turnId = await loaded.runtime.startTurn(
               loaded.record.localSessionId,
               options.approvedPlanTurnId
@@ -6022,8 +6105,12 @@ export class ProxySessionController {
       clearTimeout(retryTimer);
       this.queuedPromptRetryTimers.delete(sessionId);
     }
+    return this.serializeQueuedPromptStart(sessionId, () => this.startNextQueuedPromptIfIdle(sessionId));
+  }
+
+  private serializeQueuedPromptStart(sessionId: string, start: () => Promise<void>): Promise<void> {
     const previous = this.queuedPromptStarts.get(sessionId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(() => this.startNextQueuedPromptIfIdle(sessionId));
+    const next = previous.catch(() => undefined).then(start);
     this.queuedPromptStarts.set(sessionId, next);
     return next.finally(() => {
       if (this.queuedPromptStarts.get(sessionId) === next) this.queuedPromptStarts.delete(sessionId);
@@ -6065,6 +6152,7 @@ export class ProxySessionController {
     const baseRecord = this.store.getSession(sessionId);
     if (!baseRecord || baseRecord.status === "closed") return;
     let prompt: QueuedPromptRecord | undefined;
+    let finishDispatch: (() => void) | undefined;
     try {
       let loaded = await this.loadSession(baseRecord, Boolean(this.store.getPendingProviderSettings(sessionId)));
       const remoteActivity = await this.assertSessionTurnOwnership(loaded.record, loaded.runtime);
@@ -6078,6 +6166,7 @@ export class ProxySessionController {
       this.assertExecutionGeneration(sessionId, executionGeneration);
       prompt = this.store.takeNextQueuedPrompt(sessionId);
       if (!prompt) return;
+      finishDispatch = this.store.trackQueuedPromptDispatch(prompt);
       const scheduledRun = this.store.schedules.getRun(prompt.promptId);
       let workspaceRequestId = prompt.promptId.startsWith("workspace:") ? prompt.promptId.slice("workspace:".length) : undefined;
       const record = this.store.getSessionForContext(sessionId, prompt.contextKey) ?? baseRecord;
@@ -6087,7 +6176,7 @@ export class ProxySessionController {
         if (!this.store.schedules.canSubmit(scheduledRun.id)
           || this.lifecycle?.canStartScheduledTasks?.() === false) throw new Error("定时任务已取消、过期或正在安全重启。");
         const job = this.store.schedules.require(scheduledRun.jobId);
-        if (job.attachments?.files.length) workspaceRequestId = scheduledRun.id.slice("schedule_run_".length);
+        if (job.attachments?.files.length || job.attachments?.quotes?.length) workspaceRequestId = scheduledRun.id.slice("schedule_run_".length);
         this.assertScheduleTarget(job);
         let missingAttachment = false;
         try {
@@ -6095,7 +6184,7 @@ export class ProxySessionController {
           const available = await Promise.all(attachmentPaths.map(async file => (await fs.stat(file).catch(() => undefined))?.isFile()));
           missingAttachment = available.some(value => !value);
           if (missingAttachment) throw new Error("定时任务的附件已不可用。");
-          await this.notifySchedule(job, scheduleDisplayPrompt(job, queuedPromptContent(prompt).text), prompt.localImagePaths);
+          await this.notifySchedule(job, scheduleDisplayPrompt(job, queuedPromptContent(prompt, job.attachments?.quotes).text), prompt.localImagePaths);
         } catch (error) {
           const reason = missingAttachment ? "定时任务的附件已不可用" : "原会话的 Prompt 发送失败";
           const currentJob = this.store.schedules.get(job.id);
@@ -6156,6 +6245,8 @@ export class ProxySessionController {
       if (this.store.countQueuedPrompts(sessionId) > 0) {
         queueMicrotask(() => void this.scheduleNextQueuedPrompt(sessionId));
       }
+    } finally {
+      finishDispatch?.();
     }
   }
 

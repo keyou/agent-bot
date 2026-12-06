@@ -993,6 +993,18 @@ describe("scheduled prompt integration", () => {
     expect(f.runtime.forkSession).not.toHaveBeenCalled();
   });
 
+  test("manually sends a queued scheduled occurrence without moving the next scheduled time", async () => {
+    const f = await scheduledFixture();
+    const run = f.store.schedules.dispatch(f.job,Date.now(),Date.now(),{manual:true})!;
+    const queued = f.store.getQueuedPrompt(f.id,run.id)!;
+    await f.controller.controlSendWorkspaceQueuedPrompt(queued,{requestId:"send-schedule-now",onSubmitting() {},onPosted() {}});
+    await f.controller.drainScheduledPrompts(f.id);
+    expect(f.runtime.startTurn).toHaveBeenCalledExactlyOnceWith(f.id,"scheduled prompt");
+    expect(f.store.hasQueuedPrompt(run.id)).toBe(false);
+    expect(f.store.schedules.getRun(run.id)).toMatchObject({status:"cancelled",detail:"本次排队消息已改为手动发送。"});
+    expect(f.store.schedules.get(f.job.id)).toMatchObject({status:"enabled",nextRunAt:f.job.nextRunAt});
+  });
+
   test("enables a Workspace plan silently and delivers it to its original task after switching tasks", async () => {
     const f = fixture();
     f.config.feishu.userOpenId = "ou_owner";
@@ -12355,6 +12367,12 @@ describe("ProxySessionController", () => {
 
     await expect(controller.controlStopTask(localSessionId)).resolves.toContain("CLI title");
     expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1", "turn_1");
+
+    store.archiveSession(localSessionId);
+    await expect(controller.controlSetTaskTitle(localSessionId, "Archived title")).rejects.toThrow("Task not found");
+    await expect(controller.controlSetTaskTitle(localSessionId, "Archived title", "workspace")).resolves.toContain("Archived title");
+    expect(store.getSession(localSessionId)).toMatchObject({ title: "Archived title", status: "closed" });
+    expect(runtime.setTitle).toHaveBeenCalledTimes(1);
   });
 
   test("sends a CLI prompt to the task's existing response context without switching that context", async () => {
@@ -12477,38 +12495,77 @@ describe("ProxySessionController", () => {
     );
   });
 
-  test("posts Workspace image-only prompts to the task route before steering with local attachments", async () => {
+  test("steers with a Workspace image before waiting for its Feishu copy", async () => {
     const { controller, runtime, sessions, outbound, store, presenter } = fixture();
     await controller.onMessage(groupMessage("origin", "start task before Workspace images"));
     const task = store.getUserContext("chat_id:origin")!.currentSessionId!;
     const turn = sessions.get(task)!.activeTurnId!;
     const files = [path.resolve("workspace-image.png")];
-    const hooks = { requestId:"test", expectedTurnId:turn, localImagePaths:files, onPosting:vi.fn(), onPosted:vi.fn() };
-    outbound.sendPromptImages = vi.fn(async (_context, _text, _files, _target, posting) => { posting?.(); return "om_workspace_image"; });
+    const hooks = { requestId:"test", expectedTurnId:turn, localImagePaths:files, onSubmitting:vi.fn(), onPosted:vi.fn() };
+    let deliver!: (id: string) => void;
+    outbound.sendPromptImages = vi.fn(() => new Promise<string>(resolve => {deliver = resolve;}));
     await controller.controlSendTaskPrompt(task, "", hooks);
-    expect(outbound.sendPromptImages).toHaveBeenCalledWith("chat_id:origin", "", files, undefined, expect.any(Function));
+    expect(outbound.sendPromptImages).toHaveBeenCalledWith("chat_id:origin", "", files, undefined, undefined);
     expect(runtime.steerTurn).toHaveBeenLastCalledWith(task, turn, { text:"", localImagePaths:files });
-    expect(hooks.onPosting).toHaveBeenCalledOnce();
-    expect(hooks.onPosted).toHaveBeenCalledOnce();
+    expect(hooks.onSubmitting).toHaveBeenCalledOnce();
+    expect(hooks.onPosted).not.toHaveBeenCalled();
+    deliver("om_workspace_image");
+    await vi.waitFor(() => expect(hooks.onPosted).toHaveBeenCalledOnce());
     expect(presenter.appendSteerMessage).toHaveBeenCalledWith(task, turn, "", "workspace:test", files);
     const queued = await controller.controlQueueTaskPrompt(task, "", files, "queued-image");
     expect(queued.promptId).toBe("workspace:queued-image");
     expect(store.listQueuedPrompts(task)).toMatchObject([{ promptId: queued.promptId, text:"", localImagePaths:files }]);
   });
 
-  test("does not retarget a Workspace steer when the selected turn ends during posting", async () => {
+  test("immediately steers the selected queued prompt and restores it after a known pre-submission failure", async () => {
+    const { controller, runtime, sessions, store, presenter } = fixture();
+    await controller.onMessage(groupMessage("origin", "start the original turn"));
+    const task = store.getUserContext("chat_id:origin")!.currentSessionId!;
+    const turn = sessions.get(task)!.activeTurnId!;
+    const common = {localSessionId:task,contextKey:"chat_id:origin"};
+    store.enqueuePrompt({...common,promptId:"waiting",text:"Leave in queue"});
+    const files = [path.resolve("queued-image.png")];
+    const prompt = store.enqueuePrompt({...common,promptId:"workspace:chosen",text:"Keep saved model payload",displayPrompt:"Send this",localImagePaths:files});
+    const hooks = {requestId:"send-now",onSubmitting:vi.fn(),onPosted:vi.fn()};
+    vi.mocked(runtime.steerTurn).mockRejectedValueOnce(new TurnNotSubmittedError("Busy"));
+    await expect(controller.controlSendWorkspaceQueuedPrompt(prompt,hooks)).rejects.toThrow("Busy");
+    expect(store.listQueuedPrompts(task).map(item => item.promptId)).toEqual(["waiting","workspace:chosen"]);
+    expect(store.listQueuedPromptDispatches(task)).toEqual([]);
+    hooks.onSubmitting.mockImplementation(() => {
+      expect(store.listQueuedPromptDispatches(task)).toEqual([prompt]);
+    });
+    await controller.controlSendWorkspaceQueuedPrompt(prompt,hooks);
+    expect(runtime.steerTurn).toHaveBeenLastCalledWith(task,turn,{text:prompt.text,localImagePaths:files});
+    expect(presenter.appendSteerMessage).toHaveBeenCalledWith(task,turn,prompt.displayPrompt,"workspace:chosen",files);
+    expect(store.listQueuedPrompts(task).map(item => item.promptId)).toEqual(["waiting"]);
+    expect(store.listQueuedPromptDispatches(task)).toEqual([]);
+    await expect(controller.controlSendWorkspaceQueuedPrompt(prompt,hooks)).rejects.toThrow("离开队列");
+    expect(runtime.steerTurn).toHaveBeenCalledTimes(2);
+  });
+
+  test("starts the chosen queued prompt first when the Workspace task is idle", async () => {
+    const { controller, runtime, store } = fixture();
+    const task = controller.controlCreateWorkspaceTask("sess_priority_send","owner","Priority send","codex",process.cwd());
+    const common = {localSessionId:task.localSessionId,contextKey:task.contextKey};
+    store.enqueuePrompt({...common,promptId:"first",text:"Stay in queue"});
+    const prompt = store.enqueuePrompt({...common,promptId:"second",text:"Begin this now"});
+    await controller.controlSendWorkspaceQueuedPrompt(prompt,{requestId:"send-now",onSubmitting() {},onPosted() {}});
+    expect(runtime.startTurn).toHaveBeenCalledExactlyOnceWith(task.localSessionId,"Begin this now");
+    expect(runtime.steerTurn).not.toHaveBeenCalled();
+    expect(store.listQueuedPrompts(task.localSessionId).map(item => item.promptId)).toEqual(["first"]);
+  });
+
+  test("does not post or retarget a Workspace steer for a turn that has ended", async () => {
     const { controller, runtime, sessions, outbound, store } = fixture();
     await controller.onMessage(groupMessage("origin", "start the original turn"));
     const task = store.getUserContext("chat_id:origin")!.currentSessionId!;
     const session = sessions.get(task)!;
     const expectedTurnId = session.activeTurnId!;
-    const hooks = { requestId:"late-steer", expectedTurnId, onPosting:vi.fn(), onPosted:vi.fn() };
-    vi.mocked(outbound.sendText).mockImplementationOnce(async () => {
-      session.activeTurnId = undefined;
-      return "om_late_steer";
-    });
+    const hooks = { requestId:"late-steer", expectedTurnId, onSubmitting:vi.fn(), onPosted:vi.fn() };
+    session.activeTurnId = undefined;
     await expect(controller.controlSendTaskPrompt(task, "late instruction", hooks)).rejects.toThrow("原轮次已结束");
-    expect(hooks.onPosted).toHaveBeenCalledOnce();
+    expect(hooks.onPosted).not.toHaveBeenCalled();
+    expect(outbound.sendText).not.toHaveBeenCalledWith("chat_id:origin","late instruction");
     expect(runtime.steerTurn).not.toHaveBeenCalled();
     expect(runtime.startTurn).toHaveBeenCalledOnce();
     expect(store.listQueuedPrompts(task)).toEqual([]);
@@ -12742,11 +12799,44 @@ describe("ProxySessionController", () => {
     const filePath = path.join(directory, "example.bin");
     fs.writeFileSync(filePath, Buffer.from([0x00, 0xff]));
     await controller.controlSendTaskPrompt(task.localSessionId, "Read this", {
-      requestId: "request-workspace", files: [{ fileName: "example.bin", filePath }], onPosting() {}, onPosted() {},
+      requestId: "request-workspace", files: [{ fileName: "example.bin", filePath }], onSubmitting() {}, onPosted() {},
     });
     expect(runtime.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: directory, model: "gpt-test", reasoningEffort: "high" }));
     expect(runtime.startTurn).toHaveBeenCalledWith(task.localSessionId, expect.stringContaining(filePath));
     expect(outbound.sendText).toHaveBeenCalledWith("open_id:owner", "Read this\n\n附件：example.bin");
+  });
+
+  test("sends locations for whole lines and carries excerpts for partial selections", async () => {
+    const { controller, runtime } = fixture();
+    const task = controller.controlCreateWorkspaceTask("sess_inline_quotes", "owner", "Inline quotes", "codex", process.cwd());
+    await controller.controlSendTaskPrompt(task.localSessionId, "", {
+      requestId: "request-quotes", onSubmitting() {}, onPosted() {},
+      quotes: [
+        { kind: "reference", source: { label: "聊天 · Agent 回答", turn: "previous-turn" }, quote: "Read the earlier result." },
+        { kind: "annotation", source: { path: "src/main.ts", line: "7–8", wholeLines: true }, quote: "return value;\n// explanation", note: "Explain the return value." },
+        { kind: "reference", source: { path: "src/main.ts", originalLine: "16–17", originalPath: "src/old.ts", wholeLines: true }, quote: "old implementation" },
+        { kind: "reference", source: { path: "src/main.ts", line: "9" }, quote: "partial()" },
+      ],
+    });
+    expect(runtime.startTurn).toHaveBeenCalledExactlyOnceWith(task.localSessionId,
+      "请阅读所附批注，并处理其中提出的要求。\n\n引用来源：\n    聊天 · Agent 回答\n    轮次：previous-turn\n原文：\n    Read the earlier result."
+      + "\n\n批注来源：\n    src/main.ts · 第 7–8 行\n用户批注：\n    Explain the return value."
+      + "\n\n引用来源：\n    src/main.ts · 变更前第 16–17 行 · 变更前的文件：src/old.ts"
+      + "\n\n引用来源：\n    src/main.ts · 第 9 行\n原文：\n    partial()");
+  });
+
+  test("starts a Workspace turn even if its Feishu copy fails", async () => {
+    const { controller, runtime, outbound, store } = fixture();
+    const task = controller.controlCreateWorkspaceTask("sess_local_first", "owner", "Local first", "codex", process.cwd());
+    vi.mocked(outbound.sendText).mockRejectedValueOnce(new Error("Feishu unavailable"));
+    const hooks = {requestId:"request-workspace",onSubmitting:vi.fn(),onPosted:vi.fn()};
+    await expect(controller.controlSendTaskPrompt(task.localSessionId,"Check locally",hooks))
+      .resolves.toContain("submitted to the task");
+    expect(runtime.startTurn).toHaveBeenCalledWith(task.localSessionId,"Check locally");
+    expect(hooks.onSubmitting).toHaveBeenCalledOnce();
+    expect(hooks.onPosted).not.toHaveBeenCalled();
+    expect(store.getSession(task.localSessionId)?.lastTurnStatus).toBe("running");
+    await vi.waitFor(() => expect(controller.pendingInboundMessages).toBe(0));
   });
 
   test("supports targeted CLI new, queue, fork, and switch controls", async () => {

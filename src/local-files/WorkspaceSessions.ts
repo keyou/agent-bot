@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { Duplex } from "node:stream";
 import path from "node:path";
@@ -16,21 +17,24 @@ import { scheduleDisplayPrompt, scheduleInputSchema, type ScheduledJob, type Sch
 import type { ToolState } from "../runtime/types.js";
 import type { QueuedPromptRecord, SessionRecord, StateStore } from "../state/StateStore.js";
 import type { FileSummary, TurnViewState } from "../presentation/turnViewTypes.js";
+import { isTerminalTurnStatus } from "../presentation/turnStatus.js";
 import { toolTextFields } from "../state/TurnToolText.js";
 import { formatPreviewToolCommand, normalizeToolOutput } from "./ToolCommandDisplay.js";
-import { workspaceTimeline, type WorkspaceActivity, type WorkspaceReasoning } from "./WorkspaceTimeline.js";
-import { workspaceImageExtension } from "./WorkspaceImages.js";
+import { recordedWorkspaceTimeline, workspaceTimeline, type WorkspaceActivity, type WorkspaceReasoning } from "./WorkspaceTimeline.js";
+import { WORKSPACE_PNG_HEADER_BYTES, workspaceImageExtension, workspacePngDisplaySize } from "./WorkspaceImages.js";
 import type { LocalFileViewerServer, LocalFileViewerService } from "./LocalFileViewerServer.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
 import { highlightPreviewCode } from "./PreviewSyntaxHighlight.js";
-import { highlightRecordedPatch } from "./GitDiffPreview.js";
+import { highlightRecordedPatch, renderRecordedDiff } from "./GitDiffPreview.js";
 import { WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER } from "./WorkspacePage.js";
 import { resolveWorkspaceDirectoryAddress, resolveWorkspacePath, WorkspaceError } from "./WorkspaceFiles.js";
 import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
 import { turnAnswerFilename } from "./MarkdownExport.js";
+import { turnUsageFields } from "./TurnPreviewPage.js";
 import { toolTimestamp } from "../utils/toolTimestamp.js";
 import { formatStorageSize } from "../utils/formatStorageSize.js";
 import { defaultResourcePromptFromCounts, queuedPromptContent } from "../utils/promptAttachments.js";
+import { promptQuoteInstruction, promptQuotesSchema } from "../utils/promptQuotes.js";
 import type { TerminalWorkspaceAccess } from "../terminal/TerminalServer.js";
 
 const TTL = 8 * 60 * 60_000;
@@ -41,12 +45,29 @@ const MAX_EXECUTION_CHARS = 32_000;
 const MAX_TOOL_FILE_ENTRIES = 200;
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const MAX_ATTACHMENT_TOTAL = 12 * 1024 * 1024;
-const MAX_OPERATION_BYTES = Math.ceil(MAX_ATTACHMENT_TOTAL / 3) * 4 + 150_000;
+const MAX_OPERATION_BYTES = Math.ceil(MAX_ATTACHMENT_TOTAL / 3) * 4 + 1024 * 1024;
 const attachmentData = z.string().max(Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4);
 const attachmentKind = "workspace-prompt-files";
+const workspacePromptKind = "workspace-prompt";
 const id = z.string().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/u);
+const toolPatchId = (file: Pick<NonNullable<ToolState["files"]>[number], "path" | "moveTo">) =>
+  hash(JSON.stringify([file.path, file.moveTo])).slice(0, 32);
 const key = z.uuid();
 const imageEntry = z.string().min(1).max(4096).regex(/^[^\x00-\x1f\x7f]+$/u);
+const savedWorkspacePrompt = z.object({
+  action: z.enum(["send", "steer", "queue"]),
+  text: z.string(),
+  turn: id.optional(),
+  quotes: promptQuotesSchema.optional(),
+  attachments: z.object({
+    images: z.array(z.string()),
+    files: z.array(z.object({ fileName: z.string(), filePath: z.string() })),
+  }),
+});
+function displaySubmittedPrompt(text: string | null, saved?: z.output<typeof savedWorkspacePrompt>) {
+  if (saved?.quotes?.length && !saved.text && text === promptQuoteInstruction(saved.quotes)) return "";
+  return text ?? saved?.text;
+}
 const directoryPanelKind = "workspace-directory-panel";
 const directoryPanelKey = "state";
 const maxDirectoryTabs = 24;
@@ -69,14 +90,18 @@ const taskSetting = z.object({ task: id, setting: z.enum(["model", "thinking"]),
 const turnAction = z.object({ task: id, turn: id, action: z.enum(["reset", "fork"]) }).strict();
 const queueRevision = z.string().regex(/^[a-f0-9]{64}$/u);
 const queueCancel = z.object({ task: id, prompt: id, request: key, revision: queueRevision.optional() }).strict();
+const queueSend = z.object({ task: id, prompt: id, request: key, revision: queueRevision }).strict();
 const queueEdit = z.object({ task: id, prompt: id, revision: queueRevision, text: z.string().trim().max(24_000) }).strict();
 const attachmentEntry = z.object({ name: z.string().min(1).max(255), entry: imageEntry });
 const uploadFields = {
   images: z.array(attachmentData.min(1)).max(4).optional(),
-  files: z.array(z.object({ name: attachmentEntry.shape.name, data: attachmentData }).strict()).max(4).optional() };
+  files: z.array(z.object({ name: attachmentEntry.shape.name, data: attachmentData }).strict()).max(4).optional(),
+  quotes: promptQuotesSchema.optional() };
+const promptAttachmentCount = (input: { images?: unknown[]; files?: unknown[]; quotes?: unknown[] }) =>
+  (input.images?.length ?? 0) + (input.files?.length ?? 0) + (input.quotes?.length ?? 0);
 const scheduleCreate = z.object({ task: id, request: key, schedule: scheduleInputSchema, ...uploadFields }).strict()
-  .refine(input => Boolean(input.schedule.prompt || input.images?.length || input.files?.length)
-    && (input.images?.length ?? 0) + (input.files?.length ?? 0) <= 4, "请输入 Prompt 或添加至多 4 个附件。");
+  .refine(input => Boolean(input.schedule.prompt || promptAttachmentCount(input))
+    && promptAttachmentCount(input) <= 4, "请输入 Prompt 或添加至多 4 个附件。");
 const scheduleActionFields = { task: id, job: id, revision: z.int().positive() };
 const scheduleAction = z.discriminatedUnion("action", [
   z.object({ ...scheduleActionFields, action: z.literal("edit"), schedule: scheduleInputSchema }).strict(),
@@ -87,8 +112,7 @@ const instruction = z.discriminatedUnion("action", [
   z.object({ action: z.enum(["send", "queue"]), ...promptFields }).strict(),
   z.object({ action: z.literal("steer"), turn: id, ...promptFields }).strict(),
   z.object({ action: z.literal("stop"), task: id, request: key, turn: id }).strict(),
-]).refine((input) => input.action === "stop" || (Boolean(input.text || input.images?.length || input.files?.length)
-  && (input.images?.length ?? 0) + (input.files?.length ?? 0) <= 4));
+]).refine((input) => input.action === "stop" || (Boolean(input.text || promptAttachmentCount(input)) && promptAttachmentCount(input) <= 4));
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true, highlight: highlightPreviewCode });
 markdown.renderer.rules.table_open = (tokens, index, options, _env, renderer) =>
   '<div class="markdown-table-scroll" role="region" aria-label="Markdown 表格" tabindex="0">' + renderer.renderToken(tokens, index, options);
@@ -154,7 +178,7 @@ interface Grant extends TerminalWorkspaceAccess {
 }
 interface Stream {
   grant: Grant; response: ServerResponse; version: number; generation: number;
-  task?: string; tail?: string; catalogue: number; heartbeat: number;
+  task?: string; tail?: string; queue?: string; catalogue: number; heartbeat: number;
 }
 interface WorkspaceSessionOptions {
   store: StateStore;
@@ -162,8 +186,8 @@ interface WorkspaceSessionOptions {
   owner(): string | undefined;
   password(): string | undefined;
   controller: Pick<ProxySessionController, "controlSendTaskPrompt" | "controlQueueTaskPrompt" | "controlStopTask"
-    | "controlWorkspaceAgents" | "controlWorkspaceDraftSettings" | "controlCreateWorkspaceTask" | "controlTaskSettings"
-    | "controlResetTaskToTurn" | "controlForkWorkspaceTask" | "controlCancelWorkspaceQueue" | "controlEditWorkspaceQueue" | "controlCreateWorkspaceSchedule"
+    | "controlWorkspaceAgents" | "controlWorkspaceDraftSettings" | "controlCreateWorkspaceTask" | "controlTaskSettings" | "controlSetTaskTitle"
+    | "controlResetTaskToTurn" | "controlForkWorkspaceTask" | "controlCancelWorkspaceQueue" | "controlEditWorkspaceQueue" | "controlSendWorkspaceQueuedPrompt" | "controlCreateWorkspaceSchedule"
     | "controlEditWorkspaceSchedule" | "controlWorkspaceScheduleAction">;
   loadTurnDetails?: ProxySessionController["loadTurnDetails"];
   canSubmit(): boolean; // Closed during startup or the final shutdown handoff, not while waiting for a safe restart.
@@ -185,12 +209,14 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private readonly turnActions = new Set<string>();
   private readonly imageSecret = randomBytes(32);
   private readonly failures: { address: string; at: number }[] = [];
-  private readonly rendered = new Map<string, { html: string; truncated: boolean }>();
+  private readonly rendered = new Map<string, { html: string }>();
+  private readonly attachmentSizes = new Map<string, [number, number] | null>();
   private readonly metricsCache = new Map<string, { head?: string; expires: number; value: ConversationMetrics }>();
   private catalogue = 0;
   private catalogueHash = "";
   private nextCatalogue = 0;
   private timer?: NodeJS.Timeout;
+  private polling = false;
   private nextPrune = 0;
   private operationBodies = 0;
   private lastSubmissionAt: number | undefined;
@@ -203,12 +229,13 @@ export class WorkspaceSessions implements LocalFileViewerService {
   }
   start(): string {
     this.base = new URL(this.viewer.mountService("workspace-app", this).publicBaseUrl);
-    this.timer = setInterval(() => this.poll(), 400);
+    this.timer = setInterval(() => void this.poll(), 400);
     this.timer.unref();
     return this.base.pathname;
   }
   async close(): Promise<void> {
     clearInterval(this.timer);
+    this.timer = undefined;
     for (const stream of this.streams.values()) stream.response.end();
     this.streams.clear();
     for (const response of this.directoryStreams.keys()) response.end();
@@ -393,6 +420,15 @@ export class WorkspaceSessions implements LocalFileViewerService {
       });
       return;
     }
+    if (route === "/task-title" && request.method === "POST") {
+      const input = parse(z.object({ task: id, title: z.string().trim().min(1).max(120) }).strict(), await this.body(request));
+      const task = this.task(input.task);
+      await this.controlAction(grant, async () => {
+        await this.options.controller.controlSetTaskTitle(task.localSessionId, input.title, "workspace");
+        this.json(response, 200, { title: this.task(task.localSessionId).title });
+      });
+      return;
+    }
     if (route === "/task-settings") {
       const input = request.method === "POST" ? parse(taskSetting, await this.body(request)) : undefined;
       const task = this.task(input?.task ?? parse(id, url.searchParams.get("task")));
@@ -416,7 +452,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
       if (after && (before || anchor)) throw new RequestError(400, "对话分页参数冲突。");
       const stream = after ? this.streams.get(url.searchParams.get("page") ?? "") : undefined;
       const version = stream?.grant === grant && stream.task === task.localSessionId ? stream.version : undefined;
-      this.json(response, 200, { ...this.history(task, origin, before, anchor, after), version }); return;
+      const history = await this.history(task, origin, before, anchor, after);
+      if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+      this.json(response, 200, { ...history, version }); return;
     }
     if (route === "/focus" && request.method === "POST") {
       const input = parse(selection, await this.body(request));
@@ -424,25 +462,31 @@ export class WorkspaceSessions implements LocalFileViewerService {
       if (!stream || stream.grant !== grant) throw new RequestError(409, "实时连接尚未就绪。");
       if (input.generation < stream.generation) throw new RequestError(409, "所选任务已变更。");
       const task = input.task ? this.task(input.task) : undefined;
-      stream.task = task?.localSessionId; stream.generation = input.generation; stream.tail = undefined;
-      this.json(response, 200, { ...(task && this.history(task, origin, undefined, input.anchor)), version: stream.version, generation: stream.generation }); return;
+      stream.task = task?.localSessionId; stream.generation = input.generation; stream.tail = stream.queue = undefined;
+      const version = stream.version;
+      const history = task && await this.history(task, origin, undefined, input.anchor);
+      if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+      if (stream.task !== input.task || stream.generation !== input.generation) throw new RequestError(409, "所选任务已变更。");
+      this.json(response, 200, { ...history, version, generation: input.generation }); return;
     }
     if (route === "/queue" && request.method === "GET") {
       const task = this.task(parse(id, url.searchParams.get("task")));
       const promptId = parse(id, url.searchParams.get("prompt"));
       const prompt = this.requireQueuedPrompt(task.localSessionId, promptId);
-      const run = this.options.store.schedules.getRun(promptId);
-      const requestId = run ? run.id.slice("schedule_run_".length)
-        : promptId.startsWith("workspace:") ? key.safeParse(promptId.slice("workspace:".length)).data : undefined;
+      const requestId = this.queuedPromptRequest(promptId);
       const files = this.attachmentLinks(task.localSessionId, requestId);
-      this.json(response, 200, { text: run ? queuedPromptContent(prompt).text : files?.length ? prompt.displayPrompt ?? prompt.text : prompt.text,
-        revision: queuePromptRevision(prompt), files, images: this.attachments(task, prompt.localImagePaths) });
+      const quotes = this.quotesForRequest(task.localSessionId, requestId);
+      const text = quotes?.length || promptId.startsWith("schedule_run_") ? queuedPromptContent(prompt, quotes).text
+        : files?.length ? prompt.displayPrompt ?? prompt.text : prompt.text;
+      this.json(response, 200, { text,
+        revision: queuePromptRevision(prompt), files, quotes, images: this.attachments(task, prompt.localImagePaths) });
       return;
     }
     if (route === "/queue/edit" && request.method === "GET") {
       const task = this.task(parse(id, url.searchParams.get("task")));
       const prompt = this.requireQueuedPrompt(task.localSessionId, parse(id, url.searchParams.get("prompt")));
-      this.json(response, 200, { text: queuedPromptContent(prompt).text, revision: queuePromptRevision(prompt) });
+      const quotes = this.quotesForRequest(task.localSessionId, this.queuedPromptRequest(prompt.promptId));
+      this.json(response, 200, { text: queuedPromptContent(prompt, quotes).text, revision: queuePromptRevision(prompt) });
       return;
     }
     if (route === "/queue/edit" && request.method === "POST") {
@@ -450,12 +494,13 @@ export class WorkspaceSessions implements LocalFileViewerService {
       await this.controlAction(grant, async () => {
         this.task(input.task);
         const prompt = this.requireQueuedPrompt(input.task, input.prompt);
-        const content = queuedPromptContent(prompt);
+        const quotes = this.quotesForRequest(input.task, this.queuedPromptRequest(prompt.promptId));
+        const content = queuedPromptContent(prompt, quotes);
         if (input.text === content.text) { this.json(response, 200, this.describeQueuedPrompt(prompt)); return; }
         if (input.revision !== queuePromptRevision(prompt)) throw new RequestError(409, "这条消息已被修改，请重新打开编辑。");
         const images = prompt.localImagePaths?.length ?? 0;
-        if (!input.text && !images && !content.fileCount) throw new RequestError(400, "请输入消息内容。");
-        const text = input.text || (content.fileCount ? defaultResourcePromptFromCounts(images, content.fileCount) : "");
+        if (!input.text && !images && !content.fileCount && !quotes?.length) throw new RequestError(400, "请输入消息内容。");
+        const text = input.text || promptQuoteInstruction(quotes) || (content.fileCount ? defaultResourcePromptFromCounts(images, content.fileCount) : "");
         const run = this.options.store.schedules.getRun(prompt.promptId);
         const job = run && this.options.store.schedules.get(run.jobId);
         const displayPrompt = job && run
@@ -480,6 +525,11 @@ export class WorkspaceSessions implements LocalFileViewerService {
         const cancelled = await this.options.controller.controlCancelWorkspaceQueue(input.task, input.prompt, input.request);
         this.json(response, 200, { cancelled });
       });
+      return;
+    }
+    if (route === "/queue/send" && request.method === "POST") {
+      const input = parse(queueSend, await this.body(request));
+      await this.controlAction(grant, async () => this.json(response, 200, await this.sendQueuedPrompt(input)));
       return;
     }
     if (route === "/schedules" && request.method === "GET") {
@@ -558,7 +608,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
         const toolId = parse(id, url.searchParams.get("tool"));
         const offset = parse(z.coerce.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - MAX_EXECUTION_CHARS), url.searchParams.get("offset") ?? 0);
         const revision = parse(z.string().max(64).optional(), url.searchParams.get("revision") ?? undefined);
-        const page = await this.toolPage(task, state, toolId, offset, revision);
+        const patch = parse(z.string().regex(/^[a-f0-9]{32}$/u).optional(), url.searchParams.get("patch") ?? undefined);
+        const page = await this.toolPage(task, state, toolId, offset, revision, patch);
         if (grant.signal.aborted || !this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
         const currentHead = this.head(this.task(task.localSessionId));
         if (currentHead !== head && currentHead !== turn && this.options.store.workspaceTurnPage(task.localSessionId, currentHead, turn, 1).beforeMissing) {
@@ -567,12 +618,14 @@ export class WorkspaceSessions implements LocalFileViewerService {
         this.json(response, 200, page);
         return;
       }
-      const cwd = state.projectCwd ?? task.cwd;
-      const changes = this.toolFiles(task, cwd, workspaceFileSummary(state, cwd));
+      const saved = await this.recordedTurn(turn, state.previewTurnId, state.continuedToTurnId) ?? state;
+      if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+      this.requireBranchTurn(this.task(task.localSessionId), turn);
+      const cwd = saved.projectCwd ?? task.cwd;
+      const changes = this.toolFiles(task, cwd, workspaceFileSummary(saved, cwd));
       this.json(response, 200, {
-        plan: (state.plan ?? []).slice(0, 30),
+        plan: (saved.plan ?? []).slice(0, 30),
         changes: changes.files, changesTruncated: changes.filesTruncated,
-        compact: Boolean(state.previewJournal || state.activitiesTruncated || state.historyDetail === "summary"),
       }); return;
     }
     if (route === "/operation" && request.method === "GET") {
@@ -688,7 +741,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const { name, prompt, at, startsAt, endsAt, timeZone, cron, maxDelayMinutes, catchUpMinutes } = job.spec;
     return { id: job.id, revision: job.revision, name, prompt, at, startsAt, endsAt, timeZone, cron, maxDelayMinutes, catchUpMinutes,
       status: job.status, nextRunAt: job.nextRunAt, notice: job.notice,
-      images: job.attachments?.images.length, files: job.attachments?.files.map(file => file.fileName) };
+      images: job.attachments?.images.length, files: job.attachments?.files.map(file => file.fileName), quotes: job.attachments?.quotes?.length };
   }
   private scheduleForTask(task: string, id: string, owner: string): ScheduledJob {
     const job = this.options.store.schedules.get(id);
@@ -709,14 +762,15 @@ export class WorkspaceSessions implements LocalFileViewerService {
       return previous;
     }
     const { images, files } = this.decodeAttachments(input.images ?? [], input.files ?? []);
-    if (!images.length && !files.length) return create();
+    const quotes = input.quotes?.length ? input.quotes : undefined;
+    if (!images.length && !files.length) return create(quotes ? { images: [], files: [], quotes } : undefined);
     if (previous) throw new RequestError(409, "该请求标识已用于另一项计划。");
     const { directory, attachments } = await this.writePromptAttachments(images, files);
     let keep = false;
     try {
       if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期，未创建计划。");
       const alreadyCreated = store.getByRequest(input.request);
-      const job = create(attachments);
+      const job = create(quotes ? { ...attachments, quotes } : attachments);
       keep = !alreadyCreated;
       return job;
     } finally {
@@ -729,14 +783,56 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (!prompt) throw new RequestError(404, "这条消息已离开队列。");
     return prompt;
   }
+  private async sendQueuedPrompt(input: z.infer<typeof queueSend>) {
+    const task = this.task(input.task), store = this.options.store;
+    const fingerprint = hash(JSON.stringify(["send-queued-prompt", input]));
+    const previous = store.workspaceRequest(input.request);
+    if (previous) {
+      if (previous.fingerprint !== fingerprint) throw new RequestError(409, "该请求标识已用于另一项操作。");
+      return this.operation(input.request, previous);
+    }
+    if (task.status === "closed") throw new RequestError(409, "任务已归档，无法发送消息。");
+    const prompt = this.requireQueuedPrompt(input.task, input.prompt);
+    if (queuePromptRevision(prompt) !== input.revision) throw new RequestError(409, "排队消息已被修改，请重新发送。");
+    store.beginWorkspaceRequest(input.request, input.task, fingerprint);
+    this.lastSubmissionAt = Math.max(Date.now(), (this.lastSubmissionAt ?? 0) + 1);
+    this.running.add(input.request);
+    let submitting = false;
+    try {
+      await this.options.controller.controlSendWorkspaceQueuedPrompt(prompt, {
+        requestId: input.request, onSubmitting: () => { submitting = true; },
+        onPosted: () => { store.markWorkspaceRequestPosted(input.request); },
+      });
+      store.updateWorkspaceRequest(input.request, "accepted");
+    } catch (error) {
+      const unknown = submitting && !(error instanceof TurnNotSubmittedError);
+      store.updateWorkspaceRequest(input.request, unknown ? "unknown" : "failed", false,
+        displayRuntimeError(error instanceof Error ? error.message.slice(0, 1200) : "发送排队消息失败。"));
+    } finally { this.running.delete(input.request); }
+    return this.operation(input.request, store.workspaceRequest(input.request)!);
+  }
   private describeQueuedPrompt(prompt: QueuedPromptRecord) {
-    const { text, fileCount } = queuedPromptContent(prompt);
-    return { id: prompt.promptId, text: (prompt.displayPrompt ?? text).slice(0, 180),
-      ...(fileCount || prompt.localImagePaths?.length ? { hasAttachments: true } : {}) };
+    const quotes = this.quotesForRequest(prompt.localSessionId, this.queuedPromptRequest(prompt.promptId));
+    const { text, fileCount } = queuedPromptContent(prompt, quotes);
+    const preview = (prompt.displayPrompt ?? text).slice(0, 180);
+    return { id: prompt.promptId, text: preview, revision: queuePromptRevision(prompt),
+      ...(text === preview ? {} : { editText: text }),
+      ...(fileCount || prompt.localImagePaths?.length || quotes?.length ? { hasAttachments: true } : {}) };
+  }
+  private queuedPromptRequest(promptId: string) {
+    const prefix = promptId.startsWith("workspace:") ? "workspace:" : "schedule_run_";
+    if (promptId.startsWith(prefix)) return key.safeParse(promptId.slice(prefix.length)).data;
   }
   private describeQueue(task: string) {
-    const queuedPrompts = this.options.store.listQueuedPrompts(task).map(prompt => this.describeQueuedPrompt(prompt));
-    return { queued: queuedPrompts.length, queuedPrompts };
+    const store = this.options.store, queued = store.listQueuedPrompts(task);
+    const remaining = new Set(queued.map(prompt => prompt.promptId));
+    const dispatching = store.listQueuedPromptDispatches(task).filter(prompt => !remaining.has(prompt.promptId));
+    const queuedPrompts = [
+      ...queued.map(prompt => ({ prompt, dispatching: false })),
+      ...dispatching.map(prompt => ({ prompt, dispatching: true })),
+    ].sort((a, b) => Date.parse(a.prompt.createdAt) - Date.parse(b.prompt.createdAt))
+      .map(({ prompt, dispatching }) => ({ ...this.describeQueuedPrompt(prompt), dispatching: dispatching || undefined }));
+    return { queued: queued.length, queuedPrompts };
   }
   private describe(task: SessionRecord, fileOrigin?: string) {
     const project = this.project(task);
@@ -809,23 +905,24 @@ export class WorkspaceSessions implements LocalFileViewerService {
     return { ...row, status: liveStatus ?? row.status,
       promptPreview: executing && !liveStatus ? null : workspacePromptPreview(summary?.prompt) };
   }
-  private history(task: SessionRecord, origin: string, before?: string, anchor?: string, after?: string) {
+  private async history(task: SessionRecord, origin: string, before?: string, anchor?: string, after?: string) {
     const head = this.head(task), store = this.options.store;
+    const describedTask = this.describe(task, origin);
     const anchored = Boolean(anchor && anchor !== head && !store.workspaceTurnPage(task.localSessionId, head, anchor, 1).beforeMissing);
     const page = after ? store.workspaceTurnsAfter(task.localSessionId, head, after, MAX_HISTORY)
       : store.workspaceTurnPage(task.localSessionId, anchored ? anchor : head, before, MAX_HISTORY);
     if ("cursorMissing" in page ? page.cursorMissing : page.beforeMissing) throw new RequestError(409, "对话分支已有变更，请重新加载历史。");
-    const turns: NonNullable<ReturnType<WorkspaceSessions["turn"]>>[] = [];
+    const turns: NonNullable<Awaited<ReturnType<WorkspaceSessions["turn"]>>>[] = [];
     let bytes = 0;
     for (const turnId of page.ids) {
-      const turn = this.turn(task, turnId, turnId === head);
+      const turn = await this.turn(task, turnId, turnId === head, true);
       if (!turn) continue;
       const cost = Buffer.byteLength(JSON.stringify(turn));
       if (turns.length && bytes + cost > HISTORY_BYTES) break;
       turns.push(turn); bytes += cost;
     }
     const summary = head ? store.getTurnPromptSummary(head) : undefined;
-    return { task: { ...this.describe(task, origin), promptPreview: workspacePromptPreview(summary?.prompt),
+    return { task: { ...describedTask, promptPreview: workspacePromptPreview(summary?.prompt),
       metrics: this.conversationMetrics(task, head) }, head, headStatus: summary?.status,
       execution: this.activeExecution(task, head, summary?.status),
       plan: head ? store.workspaceTurnPlan(head) : [],
@@ -836,43 +933,94 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const store = this.options.store;
     const snapshot = store.workspaceTurnExecution(turnId);
     const submission = store.provenance.forTurn(turnId, task.localSessionId);
+    const tokens = snapshot ? turnUsageFields(snapshot).tokens : [];
     return {
       startedAt: toolTimestamp(snapshot?.startedAt) ?? toolTimestamp(submission?.submittedAt),
       model: submission?.settings.model ?? snapshot?.model ?? undefined,
       thinking: submission?.settings.reasoningEffort ?? snapshot?.thinking ?? undefined,
+      tokenUsage: tokens.length ? tokens.map(({ text }) => text).join(" · ") : undefined,
     };
   }
-  private turn(task: SessionRecord, turnId: string, current = false) {
+  private async recordedTurn(turnId: string, journalId?: string | null, continuedToTurnId?: string | null) {
+    const journal = this.options.store.previews;
+    journalId ??= turnId;
+    if (!journal.has(journalId)) return undefined;
+    try {
+      const saved = await journal.loadAsync(journalId, false, continuedToTurnId ? turnId : undefined);
+      return saved?.turnId === turnId ? saved : undefined;
+    }
+    catch (error) {
+      this.options.logger.warn({ error, turnId: journalId }, "Failed to read the Workspace turn journal.");
+      return undefined;
+    }
+  }
+  private async turn(task: SessionRecord, turnId: string, current = false, hydrate = false) {
     const row = this.options.store.workspaceTurnText(turnId);
     if (!row) return undefined;
-    const activities = JSON.parse(row.activities) as WorkspaceActivity[];
-    const reasoning = JSON.parse(row.reasoning) as WorkspaceReasoning[];
-    const answer = row.answer || row.live;
-    return { id: turnId, status: row.status, startedAt: row.startedAt, prompt: row.prompt?.slice(0, 24_000),
+    let recorded = await this.recordedTurn(turnId, row.journalId, row.continuedToTurnId);
+    if (!recorded && hydrate && row.detail === "summary") {
+      try {
+        const history = await this.options.loadTurnDetails?.(turnId);
+        if (history?.historyDetail === "full") recorded = history;
+      } catch (error) {
+        this.options.logger.warn({ error, turnId }, "Failed to load the Workspace turn history.");
+      }
+    }
+    const savedPrompt = this.savedPrompt(task.localSessionId, row.promptRequestId ?? undefined);
+    const originalPrompt = row.ownerTask === task.localSessionId ? savedPrompt : this.savedPrompt(row.ownerTask, row.promptRequestId ?? undefined);
+    const { activities, reasoning } = recorded ? recordedWorkspaceTimeline(recorded) : {
+      activities: JSON.parse(row.activities) as WorkspaceActivity[], reasoning: JSON.parse(row.reasoning) as WorkspaceReasoning[],
+    };
+    const finalAnswer = row.answer || recorded?.finalResponse;
+    const answer = finalAnswer || recorded?.assistantText || row.live;
+    const changes = recorded && workspaceFileSummary(recorded, recorded.projectCwd ?? task.cwd);
+    const changeCount = changes?.length ?? row.changeCount;
+    const changeSummary = changes ? JSON.stringify(changes) : row.changeSummary;
+    const startedAt = toolTimestamp(row.startedAt);
+    const terminal = isTerminalTurnStatus(row.status);
+    const recordedDuration = terminal && row.durationMs !== null && Number.isFinite(row.durationMs) && row.durationMs >= 0
+      ? row.durationMs : undefined;
+    const completedAt = terminal ? toolTimestamp(row.completedAt)
+      ?? (startedAt !== undefined && recordedDuration !== undefined ? startedAt + recordedDuration : undefined) : undefined;
+    const durationMs = recordedDuration ?? (startedAt !== undefined && completedAt !== undefined && completedAt >= startedAt
+      ? completedAt - startedAt : undefined);
+    const usage = terminal ? turnUsageFields(row) : undefined;
+    return { id: turnId, status: row.status, startedAt, completedAt, durationMs,
+      prompt: displaySubmittedPrompt(row.prompt, originalPrompt)?.slice(0, 24_000),
+      usage: usage && (usage.tokens.length || usage.activity.length) ? [...usage.tokens, ...usage.activity] : undefined,
       promptRequestId: row.promptRequestId ?? undefined,
+      promptQuotes: originalPrompt?.quotes ?? this.scheduledAttachments(row.ownerTask, row.promptRequestId ?? undefined)?.quotes,
       promptFiles: this.attachmentLinks(task.localSessionId, row.promptRequestId ?? undefined),
-      promptImages: this.attachments(task, row.promptImages ? JSON.parse(row.promptImages) : undefined),
-      answer: answer ? this.render(task, answer) : undefined, final: Boolean(answer && (row.answer || row.status === "completed")),
-      answerExport: Boolean(row.answer), previewUrl: row.answer ? this.viewer.createTurnPreviewUrl(turnId) : undefined,
+      promptImages: this.attachments(task, savedPrompt?.attachments.images.length ? savedPrompt.attachments.images
+        : row.promptImages ? JSON.parse(row.promptImages) : undefined),
+      answer: answer ? this.render(task, answer) : undefined, final: Boolean(answer && (finalAnswer || row.status === "completed")),
+      answerExport: Boolean(finalAnswer), previewUrl: finalAnswer ? this.viewer.createTurnPreviewUrl(turnId) : undefined,
       timeline: workspaceTimeline(activities, reasoning, answer, current && activeTaskStatuses.has(row.status)).map((item) => {
         if (item.kind === "execution") return item;
-        if (item.kind === "reasoning") return { id: item.id, kind: item.kind, rich: this.render(task, item.text!, true) };
-        const images = item.kind === "user" ? this.attachments(task, item.images) : undefined;
-        const rich = item.text && item.kind === "assistant" ? this.render(task, item.text, true) : undefined;
+        if (item.kind === "reasoning") return { id: item.id, kind: item.kind, title: item.title,
+          detail: item.detail ? this.render(task, item.detail, true) : undefined };
         const requestId = item.kind === "user" && item.id.startsWith("steer:workspace:") ? item.id.slice("steer:workspace:".length) : undefined;
-        return { id: item.id, kind: item.kind, text: rich ? undefined : item.text, images, rich, requestId,
-          files: this.attachmentLinks(task.localSessionId, requestId) };
+        const submitted = this.savedPrompt(task.localSessionId, requestId);
+        const original = row.ownerTask === task.localSessionId ? submitted : this.savedPrompt(row.ownerTask, requestId);
+        const storedImages = submitted?.attachments.images;
+        const images = item.kind === "user" ? this.attachments(task, storedImages?.length ? storedImages : item.images) : undefined;
+        const rich = item.text && item.kind === "assistant" ? this.render(task, item.text, true) : undefined;
+        return { id: item.id, kind: item.kind, text: rich ? undefined : displaySubmittedPrompt(item.text, original), images, rich, requestId,
+          startedAt: item.kind === "user" ? toolTimestamp(item.startedAt) : undefined,
+          files: this.attachmentLinks(task.localSessionId, requestId),
+          quotes: original?.quotes };
       }),
-      hasDetails: row.changeCount > 0, fileChangeCount: row.changeCount || undefined,
-      detailRevision: row.changeSummary && row.changeCount ? hash(row.changeSummary) : undefined,
-      compact: Boolean(row.compact),
-      error: row.error || row.notice ? displayRuntimeError(row.error || row.notice!) : undefined, summary: row.detail === "summary",
-      delivered: row.status === "completed" && row.answer ? Boolean(this.options.store.getTurnDelivery(turnId)?.finalDelivered) : undefined,
+      hasDetails: changeCount > 0, fileChangeCount: changeCount || undefined,
+      detailRevision: changeSummary && changeCount ? hash(changeSummary) : undefined,
+      compact: recorded ? Boolean(recorded.activitiesTruncated) : Boolean(row.compact),
+      error: row.error || row.notice ? displayRuntimeError(row.error || row.notice!) : undefined, summary: !recorded && row.detail === "summary",
+      delivered: row.status === "completed" && finalAnswer ? Boolean(this.options.store.getTurnDelivery(turnId)?.finalDelivered) : undefined,
     };
   }
-  private async toolPage(task: SessionRecord, state: TurnViewState, toolId: string, offset: number, revision?: string) {
+  private async toolPage(task: SessionRecord, state: TurnViewState, toolId: string, offset: number, revision?: string, patch?: string) {
     const journal = this.options.store.previews;
-    const read = (snapshot: TurnViewState) => journal.toolTextPage(snapshot.previewTurnId ?? snapshot.turnId, toolId, offset, MAX_EXECUTION_CHARS);
+    const read = (snapshot: TurnViewState) => journal.toolTextPage(snapshot.previewTurnId ?? snapshot.turnId, toolId,
+      patch ? 0 : offset, patch ? 0 : MAX_EXECUTION_CHARS);
     let page = await read(state);
     if (!page && state.historyDetail === "summary" && this.options.loadTurnDetails && !journal.has(state.previewTurnId ?? state.turnId)) {
       state = await this.options.loadTurnDetails(state.turnId) ?? state;
@@ -880,8 +1028,14 @@ export class WorkspaceSessions implements LocalFileViewerService {
     }
     if (page && "busy" in page) throw new RequestError(429, "正在读取其他工具记录，请稍后重试。");
     const activity = state.activities?.find((item) => item.kind === "tool" && item.id === toolId);
-    const files = offset === 0 ? page?.files ?? (activity?.kind === "tool" ? activity.tool.files : undefined) : undefined;
-    const fileDetails = files?.length ? this.toolFiles(task, state.projectCwd ?? task.cwd, files) : {};
+    const files = page?.files ?? (activity?.kind === "tool" ? activity.tool.files : undefined);
+    if (patch) {
+      const file = files?.slice(0, MAX_TOOL_FILE_ENTRIES).find((file) => file.patch && toolPatchId(file) === patch);
+      if (!file?.patch) throw new RequestError(404, "此工具的文件补丁已不可用。");
+      const notice = file.patchTruncated ? '<div class="workspace-notice">仅显示已保存的补丁开头。</div>' : "";
+      return { html: notice + renderRecordedDiff(file.patch, file.moveTo || file.path, file.path, file.additions, file.deletions) };
+    }
+    const fileDetails = offset === 0 && files?.length ? this.toolFiles(task, state.projectCwd ?? task.cwd, files) : {};
     if (page) {
       if (revision && revision !== page.revision) throw new RequestError(409, "工具日志已更新，请从开头重新读取。");
       const { toolKind, files: _files, ...text } = page;
@@ -909,15 +1063,16 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const entries = files.slice(0, MAX_TOOL_FILE_ENTRIES).map(({ path: recordedPath, moveTo, additions, deletions, patch, patchTruncated }) => {
       const target = path.resolve(cwd, moveTo || recordedPath);
       const patchHtml = patch ? highlightRecordedPatch(patch, target, recordedPath) : undefined;
+      const patchId = patch ? toolPatchId({ path: recordedPath, moveTo }) : undefined;
       const name = (primary && this.relativeWorkspaceEntry(primary, target)) || target;
       for (const { root, source } of roots) {
         const entry = this.projectFileEntry(root, target);
         if (entry) {
           const original = moveTo ? this.projectFileEntry(root, path.resolve(cwd, recordedPath)) : undefined;
-          return { name, entry, source, original, additions, deletions, patch, patchHtml, patchTruncated };
+          return { name, entry, source, original, additions, deletions, patch, patchHtml, patchTruncated, patchId };
         }
       }
-      return { name, additions, deletions, patch, patchHtml, patchTruncated };
+      return { name, additions, deletions, patch, patchHtml, patchTruncated, patchId };
     });
     return { files: entries, filesTruncated: files.length > entries.length || undefined };
   }
@@ -957,16 +1112,54 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (!Array.isArray(paths) || !paths.length) return;
     const files = new Set(paths.filter((file): file is string => typeof file === "string" && !!file));
     return [...files].slice(0, 20).map((file) => {
-      const url = this.imageUrl(file) ?? this.imageUrl(file, task);
-      return url ? url.pathname + url.search : null;
+      const inbound = this.imageUrl(file);
+      const url = inbound ?? this.imageUrl(file, task);
+      if (!url) return null;
+      if (inbound && /\.png$/iu.test(file)) {
+        const size = this.inboundPngSize(url.searchParams.get("entry")!);
+        if (size) url.hash = `size=${size.join("x")}`;
+      }
+      return url.pathname + url.search + url.hash;
     });
+  }
+  private inboundPngSize(entry: string) {
+    if (this.attachmentSizes.has(entry)) return this.attachmentSizes.get(entry);
+    let size: [number, number] | null = null;
+    try {
+      const file = resolveWorkspacePath(this.imageRoot(), entry);
+      const stat = statSync(file);
+      if (stat.isFile()) {
+        const fd = openSync(file, "r");
+        try {
+          const bytes = Buffer.alloc(Math.min(WORKSPACE_PNG_HEADER_BYTES, stat.size));
+          const length = readSync(fd, bytes, 0, bytes.length, 0);
+          size = workspacePngDisplaySize(new DataView(bytes.buffer, bytes.byteOffset, length)) ?? null;
+        } finally { closeSync(fd); }
+      }
+    } catch { /* Display dimensions are optional when an attachment is unavailable. */ }
+    if (this.attachmentSizes.size >= 256) this.attachmentSizes.delete(this.attachmentSizes.keys().next().value!);
+    this.attachmentSizes.set(entry, size);
+    return size;
+  }
+  private savedPrompt(task: string, request?: string) {
+    if (!request) return;
+    const record = this.options.store.getTaskMetadata(task, workspacePromptKind, request);
+    if (record) return savedWorkspacePrompt.parse(JSON.parse(record));
   }
   private attachmentEntries(task: string, request: string) {
     const saved = this.options.store.getTaskMetadata(task, attachmentKind, request);
     if (saved) return z.array(attachmentEntry).parse(JSON.parse(saved));
+    const files = this.scheduledAttachments(task, request)?.files;
+    if (files?.length) return this.promptFileEntries(files);
+  }
+  private quotesForRequest(task: string, request?: string) {
+    return this.savedPrompt(task, request)?.quotes ?? this.scheduledAttachments(task, request)?.quotes;
+  }
+  private scheduledAttachments(task: string, request?: string) {
+    if (!request) return;
     const run = this.options.store.schedules.getRun(`schedule_run_${request}`);
     const job = run && this.options.store.schedules.get(run.jobId);
-    if (job?.localSessionId === task && job.attachments?.files.length) return this.promptFileEntries(job.attachments.files);
+    if (job?.localSessionId === task) return job.attachments;
   }
   private attachmentLinks(task: string, request?: string) {
     if (!request) return;
@@ -1011,8 +1204,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private render(task: SessionRecord, text: string, short = false) {
     const cacheKey = hash(`${task.localSessionId}\0${task.cwd}\0${short}\0${text}`), cached = this.rendered.get(cacheKey);
     if (cached) return cached;
-    const truncated = text.length > 48_000;
-    const env = {}, tokens = markdown.parse(text.slice(0, 48_000), env);
+    const plain = () => ({ html: `<p>${markdown.utils.escapeHtml(text).replace(/\r?\n/gu, "<br>\n")}</p>` });
+    if (text.length > 48_000) return plain();
+    const env = {}, tokens = markdown.parse(text, env);
     const imagePrefix = this.base.origin + this.base.pathname + "/image?";
     const visit = (items: typeof tokens): void => {
       for (const item of items) {
@@ -1046,9 +1240,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     }, (file) => this.imageUrl(file, task));
     visit(tokens);
     const html = markdown.renderer.render(tokens, markdown.options, env);
-    const result = html.length <= (short ? 12_000 : 220_000)
-      ? { html, truncated }
-      : { html: `<p>${markdown.utils.escapeHtml(text.slice(0, short ? 4_000 : 24_000))}</p>`, truncated: true };
+    const result = html.length <= (short ? 12_000 : 220_000) ? { html } : plain();
     if (this.rendered.size >= 48) this.rendered.delete(this.rendered.keys().next().value!);
     this.rendered.set(cacheKey, result); return result;
   }
@@ -1068,8 +1260,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
     // Reconnects always reconcile with an authoritative snapshot; no per-token replay is needed.
     this.event(stream, "sync", { revision: WORKSPACE_REVISION, instance: WORKSPACE_INSTANCE });
   }
-  private poll(): void {
-    if (!this.streams.size && !this.grants.size) return;
+  private async poll(): Promise<void> {
+    if (this.polling || (!this.streams.size && !this.grants.size)) return;
+    this.polling = true;
     try {
       const at = Date.now();
       if (at >= this.nextPrune) { this.nextPrune = at + 5_000; this.pruneGrants(); }
@@ -1085,29 +1278,39 @@ export class WorkspaceSessions implements LocalFileViewerService {
         })));
         if (this.catalogueHash !== next) { this.catalogueHash = next; this.catalogue++; }
       }
-      const tails = new Map<string, unknown>();
+      const tails = new Map<string, { value: object; queue: ReturnType<WorkspaceSessions["describeQueue"]>; queueKey: string } | null>();
       for (const stream of this.streams.values()) {
         if (stream.catalogue !== this.catalogue) {
           stream.catalogue = this.catalogue; this.event(stream, "tasks", {});
         }
-        if (stream.task) {
-          if (!tails.has(stream.task)) {
-            const task = this.options.store.getSession(stream.task);
+        const { task: taskId, generation } = stream;
+        if (taskId) {
+          if (!tails.has(taskId)) {
+            const task = this.options.store.getSession(taskId);
             if (task && this.eligible(task)) {
-              const head = this.head(task), turn = head ? this.turn(task, head, true) : null;
-              tails.set(stream.task, { task: { ...this.describe(task), promptPreview: workspacePromptPreview(turn?.prompt),
+              const head = this.head(task);
+              const queue = this.describeQueue(task.localSessionId);
+              const queueKey = JSON.stringify(queue.queuedPrompts.map(({ id, revision, hasAttachments, dispatching }) => [id, revision, hasAttachments, dispatching]));
+              const turn = head ? await this.turn(task, head, true) : null;
+              if (!this.timer) return;
+              const value = { task: { ...this.describe(task), promptPreview: workspacePromptPreview(turn?.prompt),
                 metrics: this.conversationMetrics(task, head),
                 directories: listTaskDirectories(this.options.store, task.localSessionId) },
-                ...this.describeQueue(task.localSessionId), turn,
+                turn,
                 execution: this.activeExecution(task, head, turn?.status),
                 plan: head ? this.options.store.workspaceTurnPlan(head) : [],
-                parent: head ? this.options.store.getTurnParent(head, task.localSessionId) : undefined });
-            } else tails.set(stream.task, null);
+                parent: head ? this.options.store.getTurnParent(head, task.localSessionId) : undefined };
+              tails.set(taskId, { value, queue, queueKey });
+            } else tails.set(taskId, null);
           }
-          const next = JSON.stringify(tails.get(stream.task));
-          if (next !== stream.tail) {
+          if (stream.task !== taskId || stream.generation !== generation || stream.response.writableEnded || stream.grant.signal.aborted) continue;
+          const tail = tails.get(taskId);
+          const next = JSON.stringify(tail?.value ?? null), queueChanged = tail?.queueKey !== stream.queue;
+          if (next !== stream.tail || queueChanged) {
             stream.tail = next;
-            this.event(stream, "tail", { taskId: stream.task, generation: stream.generation, value: tails.get(stream.task) });
+            stream.queue = tail?.queueKey;
+            const value = tail ? (queueChanged ? { ...tail.value, ...tail.queue } : tail.value) : null;
+            this.event(stream, "tail", { taskId, generation, value });
           }
         }
         if (at - stream.heartbeat > 15_000) {
@@ -1116,6 +1319,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
         }
       }
     } catch (error) { this.options.logger.warn({ error }, "Failed to refresh Workspace events."); }
+    finally { this.polling = false; }
   }
   private event(stream: Stream, kind: string, payload: object): void {
     if (stream.response.writableEnded) return;
@@ -1141,17 +1345,28 @@ export class WorkspaceSessions implements LocalFileViewerService {
     else store.beginWorkspaceRequest(input.request, task.localSessionId, fingerprint);
     this.lastSubmissionAt = Math.max(Date.now(), (this.lastSubmissionAt ?? 0) + 1);
     this.running.add(input.request);
-    let ambiguous = input.action === "stop", directory: string | undefined;
+    let ambiguous = input.action === "stop", directory: string | undefined, persisted = false;
     try {
-      let localImagePaths: string[] | undefined, localFiles: ScheduledPromptAttachments["files"] = [];
-      if (images.length || files.length) {
+      const existing = previous ? this.savedPrompt(task.localSessionId, input.request) : undefined;
+      let attachments: ScheduledPromptAttachments = existing?.attachments ?? { images: [], files: [] };
+      if (!existing && (images.length || files.length)) {
         const saved = await this.writePromptAttachments(images, files);
         directory = saved.directory;
-        localImagePaths = saved.attachments.images.length ? saved.attachments.images : undefined;
-        localFiles = saved.attachments.files;
-        if (localFiles.length) {
-          store.setTaskMetadata(task.localSessionId, attachmentKind, input.request, JSON.stringify(this.promptFileEntries(localFiles)));
+        attachments = saved.attachments;
+      }
+      const localImagePaths = attachments.images.length ? attachments.images : undefined;
+      const localFiles = attachments.files;
+      if (localFiles.length && !existing) {
+        store.setTaskMetadata(task.localSessionId, attachmentKind, input.request, JSON.stringify(this.promptFileEntries(localFiles)));
+      }
+      const quotes = input.action !== "stop" && input.quotes?.length ? input.quotes : undefined;
+      if (input.action !== "stop" && (input.action !== "queue" || quotes?.length)) {
+        if (!existing) {
+          store.setTaskMetadata(task.localSessionId, workspacePromptKind, input.request, JSON.stringify({
+            text: input.text, action: input.action, turn: input.action === "steer" ? input.turn : undefined, attachments, quotes,
+          }));
         }
+        persisted = true;
       }
       if (input.action === "stop") {
         const result = await this.options.controller.controlStopTask(task.localSessionId, input.turn);
@@ -1159,22 +1374,24 @@ export class WorkspaceSessions implements LocalFileViewerService {
       } else if (input.action === "queue") {
         ambiguous = true;
         await this.options.controller.controlQueueTaskPrompt(task.localSessionId, input.text, localImagePaths, input.request,
-          ...(localFiles.length ? [localFiles] as const : []));
+          localFiles.length ? localFiles : undefined, quotes);
         store.updateWorkspaceRequest(input.request, "accepted");
       } else {
         await this.options.controller.controlSendTaskPrompt(task.localSessionId, input.text, {
           requestId: input.request, localImagePaths, ...(localFiles.length ? { files: localFiles } : {}),
+          ...(quotes ? { quotes } : {}),
           ...(input.action === "steer" ? { expectedTurnId: input.turn } : {}),
-          onPosting: () => { ambiguous = true; },
-          onPosted: () => { store.updateWorkspaceRequest(input.request, "pending", true); },
+          onSubmitting: () => { ambiguous = true; },
+          onPosted: () => { store.markWorkspaceRequestPosted(input.request); },
         });
         store.updateWorkspaceRequest(input.request, "accepted");
       }
     } catch (error) {
       const message = displayRuntimeError(error instanceof Error ? error.message.slice(0, 1200) : "操作未完成。");
       const stale = input.action === "steer" && error instanceof TurnNotSubmittedError;
-      store.updateWorkspaceRequest(input.request, stale ? "stale" : ambiguous ? "unknown" : "failed", false, message);
-      if (directory && (!ambiguous || stale)) {
+      const unknown = ambiguous && !(error instanceof TurnNotSubmittedError);
+      store.updateWorkspaceRequest(input.request, stale ? "stale" : unknown ? "unknown" : "failed", false, message);
+      if (directory && !persisted && (!unknown || stale)) {
         if (files.length) store.removeTaskMetadata(task.localSessionId, attachmentKind, input.request);
         await this.removePromptAttachments(directory);
       }

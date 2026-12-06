@@ -1,15 +1,34 @@
 import type { ToolStatus } from "../runtime/types.js";
+import type { TurnViewState } from "../presentation/turnViewTypes.js";
 import { toolTimestamp } from "../utils/toolTimestamp.js";
-import type { PreviewToolHeading } from "./ToolCommandDisplay.js";
+import { previewToolHeading, type PreviewToolHeading } from "./ToolCommandDisplay.js";
 
 export type WorkspaceActivity = { id: string } & (
-  | { kind: "assistant" | "user" | "system" | "reasoning"; text: string | null; images: unknown }
+  | { kind: "assistant" | "user" | "system" | "reasoning"; text: string | null; images: unknown; startedAt?: number | null }
   | { kind: "tool"; heading: PreviewToolHeading; toolKind: string | null; status: ToolStatus; startedAt?: number | null; completedAt?: number | null }
 );
 export interface WorkspaceReasoning {
   id: string;
   after: string | null;
   parts: Array<{ index: number; text: string }>;
+}
+
+export function recordedWorkspaceTimeline(state: TurnViewState) {
+  const activities = state.activities.map((activity): WorkspaceActivity => {
+    const { id, kind } = activity;
+    if (kind !== "tool") return { id, kind, text: activity.text,
+      images: kind === "user" ? activity.localImagePaths : undefined,
+      startedAt: kind === "user" ? activity.startedAt : undefined };
+    const { tool } = activity;
+    const heading = previewToolHeading(tool, "命令");
+    return { id, kind, heading: { ...heading, title: heading.title.slice(0, 240) }, toolKind: tool.kind ?? null,
+      status: tool.status, startedAt: tool.startedAt, completedAt: tool.completedAt };
+  });
+  const reasoning = (state.reasoningItems ?? []).map((item): WorkspaceReasoning => ({
+    id: item.itemId, after: item.afterActivityId ?? null,
+    parts: item.summary.flatMap((text, index) => text?.trim() ? [{ index, text: text.slice(0, 512) }] : []),
+  }));
+  return { activities, reasoning };
 }
 type WorkspaceTool = { id: string; title: string; kind: string; command?: true; status: ToolStatus; startedAt?: number; completedAt?: number };
 interface ExecutionGroup {
@@ -18,16 +37,20 @@ interface ExecutionGroup {
   title: string;
   tools: WorkspaceTool[];
 }
+type WorkspaceMessage = { id: string; kind: "assistant" | "user" | "system"; text: string | null; images: unknown; startedAt?: number | null };
+type ThinkingSummary = { title?: string; detail?: string };
 
 const reasoningPart = /^reasoning:(.+):(\d+)$/u;
 const isNativeReasoning = (activity: WorkspaceActivity) => activity.kind === "reasoning" && !activity.id.startsWith("commentary:");
 
-function reasoningTitle(summary: string | null): string | undefined {
-  const line = summary?.trim().split(/\r?\n/u, 1)[0]?.replace(/^#{1,6}\s+/u, "").trim() ?? "";
+function reasoningSummary(excerpt: string): ThinkingSummary {
+  const [first, ...body] = excerpt.split(/\r?\n/u);
+  const line = first!.replace(/^#{1,6}\s+/u, "").trim();
   const title = /^(?:\*\*(.+)\*\*|__(.+)__)$/u.exec(line);
-  if (!title && /^(?:\*\*|__|#{1,6}$)/u.test(line)) return undefined;
+  const detail = body.join("\n").trim() || undefined;
+  if (!title && /^(?:\*\*|__|#{1,6}$)/u.test(line)) return { detail };
   const text = title?.[1] ?? title?.[2] ?? line;
-  return text.length > 140 ? `${text.slice(0, 139)}…` : text || undefined;
+  return text.length > 140 ? { title: `${text.slice(0, 139)}…`, detail: excerpt } : { title: text || undefined, detail };
 }
 
 function reasoningUpdates(activities: WorkspaceActivity[], saved: WorkspaceReasoning[]) {
@@ -42,11 +65,12 @@ function reasoningUpdates(activities: WorkspaceActivity[], saved: WorkspaceReaso
     const section = match ? Number(match[2]) : 0;
     parts.set(section, { position: index, text: activity.text });
   }
-  const result = new Map<number, { title?: string; excerpt: string }>();
+  const result = new Map<number, ThinkingSummary>();
   const add = (index: number, text: string | null) => {
     const excerpt = text?.trim().slice(0, 512);
     if (!excerpt || /^[*_#\s]+$/u.test(excerpt)) return;
-    result.set(index, { title: reasoningTitle(excerpt) ?? result.get(index)?.title, excerpt });
+    const { title, detail } = reasoningSummary(excerpt);
+    result.set(index, { title: title ?? result.get(index)?.title, detail });
   };
   for (const item of saved) {
     const parts = markers.get(item.id);
@@ -73,12 +97,12 @@ export function workspaceTimeline(
   activities: WorkspaceActivity[], saved: WorkspaceReasoning[], answer?: string | null, showThinking = false,
 ) {
   const reasoningAt = reasoningUpdates(activities, saved);
-  const rows: Array<ExecutionGroup | Exclude<WorkspaceActivity, { kind: "tool" }>> = [];
-  let group: ExecutionGroup | undefined, title: string | undefined, thinking: string | undefined;
+  const rows: Array<ExecutionGroup | WorkspaceMessage | { kind: "reasoning"; id: string; title: string; detail?: string }> = [];
+  let group: ExecutionGroup | undefined, title: string | undefined, thinking: ThinkingSummary | undefined;
   for (let index = 0; index <= activities.length; index++) {
     const next = reasoningAt.get(index);
     if (next) {
-      thinking = next.excerpt;
+      thinking = next;
       if (next.title) { title = next.title; if (group) group.title = title; }
     }
     const activity = activities[index];
@@ -96,14 +120,16 @@ export function workspaceTimeline(
     } else {
       const kind = activity.kind === "assistant" && /^(?:model-queue|context-compaction):/u.test(activity.id) ? "system"
         : activity.kind === "reasoning" ? "assistant" : activity.kind;
-      if (kind === "assistant" && activity.text === answer && index === activities.length - 1) { group = title = thinking = undefined; continue; }
+      if (kind === "assistant" && activity.text === answer && index === activities.length - 1) {
+        group = title = undefined; thinking = undefined; continue;
+      }
       if (!activity.text?.trim() && !(kind === "user" && Array.isArray(activity.images) && activity.images.length)) continue;
       rows.push({ ...activity, kind });
-      group = title = thinking = undefined;
+      group = title = undefined; thinking = undefined;
     }
   }
-  if (showThinking && !answer && thinking && !group) {
-    rows.push({ kind: "reasoning", id: "workspace:thinking", text: thinking, images: null });
+  if (showThinking && !answer && thinking && !group && (title || thinking.detail)) {
+    rows.push({ kind: "reasoning", id: "workspace:thinking", title: title || "思考摘要", detail: thinking.detail });
   }
   return rows;
 }

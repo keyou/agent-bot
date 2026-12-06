@@ -2,13 +2,16 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readPackageVersion } from "../cli/packageVersion.js";
-import { GIT_DIFF_PREVIEW_CSS } from "./GitDiffPreview.js";
+import { GIT_DIFF_PREVIEW_CSS, PATCH_HUNK_HEADER } from "./GitDiffPreview.js";
 import { DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
 import { previewCodeFontCss } from "./PreviewCodeFont.js";
 import { MARKDOWN_EXPORT_CLIENT_SCRIPT } from "./MarkdownExport.js";
 import { LIVE_MARKUP_CLIENT_SCRIPT } from "./LiveMarkup.js";
+import { WORKSPACE_IMAGE_CLIENT_SCRIPT } from "./WorkspaceImages.js";
+import { splitHighlightedLines } from "./PreviewSyntaxHighlight.js";
 
-export const WORKSPACE_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + MARKDOWN_EXPORT_CLIENT_SCRIPT + LIVE_MARKUP_CLIENT_SCRIPT
+export const WORKSPACE_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + MARKDOWN_EXPORT_CLIENT_SCRIPT + LIVE_MARKUP_CLIENT_SCRIPT + WORKSPACE_IMAGE_CLIENT_SCRIPT
+  + `const workspaceHighlightedLines = ${splitHighlightedLines.toString()};\nconst workspacePatchHunkHeader = ${PATCH_HUNK_HEADER};\n`
   + fs.readFileSync(new URL("../../assets/workspace-drafts.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/workspace-sessions.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/workspace.js", import.meta.url), "utf8");

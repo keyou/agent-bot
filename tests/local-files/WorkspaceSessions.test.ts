@@ -11,6 +11,7 @@ import { WebSocket } from "ws";
 import { afterEach, expect, test, vi } from "vitest";
 import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
+import { appendPromptQuotes, type PromptQuote } from "../../src/utils/promptQuotes.js";
 import { TurnNotSubmittedError } from "../../src/runtime/submissionErrors.js";
 import { StateStore } from "../../src/state/StateStore.js";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
@@ -73,18 +74,29 @@ async function fixture(options: { publicBaseUrl?: string; storageBytes?: number 
       if (setting === "thinking") store.updateRuntimeSession(task, { reasoningEffort: value });
       return { session: store.getSession(task)!, models, reasoningOptions, providers: [], permissionModes: [] };
     }),
+    controlSetTaskTitle: vi.fn(async (task: string, title: string) => {
+      store.updateRuntimeSession(task, { title });
+      return title;
+    }),
     controlStopTask: vi.fn(async (_task: string, _turn?: string) => "stale"),
     controlResetTaskToTurn: vi.fn(async (task: string, turn: string) => {
       store.updateRuntimeSession(task, { lastTurnId: turn, lastTurnStatus: "completed" });
       return store.getSession(task)!;
     }),
     controlForkWorkspaceTask: vi.fn(async (task: string, _turn: string) => ({ ...store.getSession(task)!, localSessionId: "branch" })),
-    controlQueueTaskPrompt: vi.fn(async (task: string, text: string, localImagePaths?: string[], request?: string) => {
+    controlQueueTaskPrompt: vi.fn(async (task: string, text: string, localImagePaths?: string[], request?: string,
+      _files?: Array<{ fileName: string; filePath: string }>, quotes?: PromptQuote[]) => {
       const promptId = `workspace:${request}`;
-      store.enqueuePrompt({ promptId, localSessionId: task, contextKey: "chat_id:private", text, localImagePaths });
+      store.enqueuePrompt({ promptId, localSessionId: task, contextKey: "chat_id:private", text: appendPromptQuotes(text, quotes),
+        displayPrompt: quotes?.length ? text : undefined, localImagePaths });
       return { promptId, queued: store.countQueuedPrompts(task) };
     }),
     controlCancelWorkspaceQueue: vi.fn(async (task: string, prompt: string, request: string) => store.cancelWorkspaceQueuedPrompt(prompt, task, request).cancelled),
+    controlSendWorkspaceQueuedPrompt: vi.fn(async (prompt: Parameters<StateStore["claimQueuedPromptForImmediateSend"]>[0],
+      hooks: { onSubmitting(): void }) => {
+      if (!store.claimQueuedPromptForImmediateSend(prompt)) throw new Error("排队消息已被修改或离开队列。");
+      hooks.onSubmitting();
+    }),
     controlEditWorkspaceQueue: vi.fn(async (...args: Parameters<StateStore["updateQueuedPrompt"]>) => store.updateQueuedPrompt(...args)),
     controlCreateWorkspaceSchedule: vi.fn((task: string, input: import("../../src/scheduling/types.js").ScheduleInput, request: string,
       upload?: Parameters<typeof store.schedules.create>[4]) =>
@@ -94,9 +106,9 @@ async function fixture(options: { publicBaseUrl?: string; storageBytes?: number 
     controlWorkspaceScheduleAction: vi.fn(async (job: import("../../src/scheduling/types.js").ScheduledJob, action: "confirm" | "pause" | "resume" | "delete" | "run") =>
       action === "run" ? store.schedules.dispatch(job, Date.now(), Date.now(), { manual:true }) : store.schedules.change(job.id,job.revision,action)),
     controlSendTaskPrompt: vi.fn(async (_task: string, _text: string, hooks?: {
-      localImagePaths?: string[]; files?: Array<{ fileName: string; filePath: string }>; onPosting(): void; onPosted(): void;
+      localImagePaths?: string[]; files?: Array<{ fileName: string; filePath: string }>; quotes?: PromptQuote[]; onSubmitting(): void; onPosted(): void;
     }) => {
-      hooks?.onPosting(); hooks?.onPosted(); return "accepted";
+      hooks?.onSubmitting(); hooks?.onPosted(); return "accepted";
     }),
   };
   let owner: string | undefined = "owner";
@@ -579,11 +591,13 @@ test("renders image-only prompts, steering attachments, and Agent Markdown image
   const f = await fixture();
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jC9sAAAAASUVORK5CYII=";
   const bytes = Buffer.from(png, "base64");
+  const screenshot = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4AQAAAADkzUKKAAAACXBIWXMAABYlAAAWJQFJUiTwAAAAGklEQVR4nO3BMQEAAADCoPVPbQsvoAAAAOBnDogAARwZszIAAAAASUVORK5CYII=", "base64");
   const cached = path.join(f.images, "saved.png"), project = path.join(f.cwd, "示例 图.png");
   const outside = path.join(f.root, "private.png"), linked = path.join(f.cwd, "linked");
   fs.mkdirSync(f.images);
   fs.mkdirSync(path.join(f.cwd, ".git"));
-  for (const file of [cached, project, outside, path.join(f.cwd, ".git", "private.png")]) fs.writeFileSync(file, bytes);
+  fs.writeFileSync(cached, screenshot);
+  for (const file of [project, outside, path.join(f.cwd, ".git", "private.png")]) fs.writeFileSync(file, bytes);
   fs.symlinkSync(f.root, linked, process.platform === "win32" ? "junction" : "dir");
   const turn = f.turn("task-a", "images");
   turn.prompt = "";
@@ -610,6 +624,8 @@ test("renders image-only prompts, steering attachments, and Agent Markdown image
   expect(document.querySelector('img[alt="内嵌"]')?.getAttribute("src")).toBe(`data:image/png;base64,${png}`);
   expect(document.body.textContent || document.toString()).toContain("图片不可用：项目外");
   const attachment = route(data.promptImages[0]);
+  expect(attachment).toMatch(/#size=160x80$/u);
+  expect(data.timeline[0].images[0]).not.toContain("#size=");
   expect((await f.get(attachment, false)).status).toBe(401);
   expect((await f.get(attachment, true, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
   for (const resource of [attachment, route(data.timeline[0].images[0]), image("相对路径")]) {
@@ -617,7 +633,7 @@ test("renders image-only prompts, steering attachments, and Agent Markdown image
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("image/png");
     expect(response.headers.get("content-security-policy")).toMatch(/^sandbox;/u);
-    expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(resource === attachment ? screenshot : bytes);
   }
   expect((await f.get(image("跳转目录"))).status).toBe(403);
   expect((await f.get(image("Git 内部"))).status).toBe(403);
@@ -686,6 +702,82 @@ test("preserves message and execution order without sending reasoning bodies or 
   expect((await f.get("/tool?task=task-b&turn=with-tool&tool=tool-a")).status).toBe(404);
 });
 
+test.each([false, true])("keeps every activity in a long turn (journal: %s) and loads tools on demand", async (journaled) => {
+  const f = await fixture(), row = f.turn("task-a", "long-timeline");
+  const toolOutput = "Early tool output stays out of history.";
+  row.activities = [
+    { kind: "assistant", id: "commentary:first", text: `${"First progress ".repeat(400)}End of first commentary.` },
+    { kind: "tool", id: "early-tool", tool: { id: "early-tool", kind: "command", title: "Read", command: "git status", status: "completed", output: toolOutput } },
+    { kind: "user", id: "steer:early", text: "Early follow-up" },
+    ...Array.from({ length: 82 }, (_, index) => {
+      const id = `tool-${index}`;
+      return { kind: "tool" as const, id, tool: { id, kind: "command", title: `Check ${index}`, status: "completed" as const } };
+    }),
+    { kind: "assistant", id: "commentary:last", text: "Finished the checks." },
+  ];
+  row.finalResponse = "All checks passed.\n".repeat(3_000) + "End of final answer.";
+  if (journaled) {
+    f.store.previews.seed(row);
+    f.store.previews.handoff(row.turnId, "continued-turn", row.startedAt + 1_000);
+    f.store.previews.user(row.turnId, "steer:later", "Follow-up in the continuation");
+    row.continuedToTurnId = "continued-turn";
+  }
+  f.store.saveTurnSnapshot(row.turnId, "task-a", { ...row, previewJournal: journaled });
+  const compact = f.store.getTurnSnapshot(row.turnId) as TurnViewState;
+  expect(compact.activities.some(({ id }) => id === "early-tool")).toBe(!journaled);
+  await f.login();
+  const snapshot = await (await f.get("/task?task=task-a")).text();
+  expect(snapshot).not.toContain(toolOutput);
+  const [turn] = JSON.parse(snapshot).turns;
+  expect(turn.compact).toBe(false);
+  expect(turn.timeline.map(({ id }: { id: string }) => id)).toEqual([
+    "commentary:first", "tools:early-tool", "steer:early", "tools:tool-0", "commentary:last",
+  ]);
+  expect(turn.timeline[0].rich.html).toContain("End of first commentary.");
+  expect(turn.timeline[3].tools).toHaveLength(82);
+  expect(turn.timeline[3].tools.at(-1).id).toBe("tool-81");
+  expect(turn.answer.html).toContain("End of final answer.");
+  const detail = await (await f.get(`/tool?task=task-a&turn=${row.turnId}&tool=early-tool`)).json();
+  expect(detail).toMatchObject({ command: "git status", output: toolOutput, partial: false });
+});
+
+test("keeps earlier tool groups in live updates after the saved snapshot compacts", async () => {
+  const f = await fixture(), row = f.turn("task-a", "live-long-timeline", undefined, "running");
+  const journal = f.store.previews;
+  journal.seed(row);
+  const appendTool = (index: number) => {
+    const tool = { id: `tool-${index}`, kind: "command", title: `Check ${index}`, status: "completed" as const, output: "Lazy output" };
+    journal.event({ sessionId: "task-a", turnId: row.turnId, type: "tool_updated", tool });
+    row.activities.push({ kind: "tool", id: tool.id, tool });
+  };
+  for (let index = 0; index < 80; index++) appendTool(index);
+  f.store.saveTurnSnapshot(row.turnId,"task-a",{ ...row, previewJournal: true });
+  await f.login();
+  const page = randomUUID(), response = await f.get(`/events?page=${page}`);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  const until = async (needle: string) => {
+    let text = "";
+    while (!text.includes(needle)) {
+      const packet = await reader.read();
+      if (packet.done) throw new Error("Workspace stopped streaming before the expected update");
+      text += decoder.decode(packet.value, { stream: true });
+    }
+    return text;
+  };
+  try {
+    await until("event: sync");
+    const initial = await (await f.post("/focus", { page, task: "task-a", generation: 1 })).json();
+    expect(initial.turns[0].timeline[0].tools).toHaveLength(80);
+    appendTool(80);
+    f.store.saveTurnSnapshot(row.turnId,"task-a",{ ...row, previewJournal: true });
+    const update = await until('"id":"tool-80"');
+    expect(update).toContain('"id":"tools:tool-0"');
+    expect(update).toContain('"compact":false');
+    expect(update).not.toContain("Lazy output");
+  } finally { await reader.cancel(); }
+});
+
 test("uses the latest native heading in each execution group as reasoning sections arrive", async () => {
   const f = await fixture();
   const row = f.turn("task-a", "headings");
@@ -716,10 +808,11 @@ test("uses the latest native heading in each execution group as reasoning sectio
   expect((await timeline())[2]).toMatchObject({ id:"tools:second", title:"Verify delivery" });
 });
 
-test("streams the latest reported thinking title before the first tool starts", async () => {
+test("streams the latest thinking title and its summary detail before the first tool starts", async () => {
   const f = await fixture(), row = f.turn("task-a","live-thinking",undefined,"running");
   const thinking = (text: string) => ({id:"reasoning:r:0",kind:"reasoning" as const,text});
   row.activities = [thinking("Inspect")];
+  row.reasoningItems = [{itemId:"r",summary:[],content:["Raw reasoning remains private."]}];
   f.store.saveTurnSnapshot(row.turnId,"task-a",row);
   await f.login();
   const page = randomUUID(), response = await f.get(`/events?page=${page}`);
@@ -736,10 +829,13 @@ test("streams the latest reported thinking title before the first tool starts", 
   try {
     await next("event: sync");
     const focused = await (await f.post("/focus",{page,task:"task-a",generation:1})).json();
-    expect(focused.turns[0].timeline).toEqual([expect.objectContaining({id:"workspace:thinking",kind:"reasoning",rich:expect.objectContaining({html:expect.stringContaining("<p>Inspect</p>")})})]);
-    row.activities = [thinking("Inspect the project")];
+    expect(focused.turns[0].timeline).toEqual([{id:"workspace:thinking",kind:"reasoning",title:"Inspect"}]);
+    row.activities = [thinking("**Inspect the project**\n\nCheck the existing fixture.")];
     f.store.saveTurnSnapshot(row.turnId,"task-a",row);
-    expect(await next("Inspect the project</p>")).toContain('"id":"workspace:thinking"');
+    const update = await next("Check the existing fixture.</p>");
+    expect(update).toContain('"id":"workspace:thinking"');
+    expect(update).toContain('"title":"Inspect the project"');
+    expect(update).not.toContain("Raw reasoning remains private.");
 
     row.activities.push({ id: "read", kind: "tool", tool: { id: "read", kind: "command", status: "running", title: "Read" } });
     f.store.saveTurnSnapshot(row.turnId,"task-a",row);
@@ -750,6 +846,12 @@ test("streams the latest reported thinking title before the first tool starts", 
 test("serves live plans, normalized file stats, full Markdown and actions for the selected branch", async () => {
   const f = await fixture();
   const earlier = f.turn("task-a", "earlier");
+  earlier.durationMs = 83_000;
+  earlier.totalTokens = 1_234;
+  earlier.cachedInputTokens = 8_766;
+  earlier.totalTokensIncludingCache = 10_000;
+  earlier.modelCallCount = 3;
+  earlier.totalToolCount = 150;
   earlier.finalResponse = "\uFEFF# Earlier\r\n" + "a".repeat(52_000) + "\r\n";
   earlier.fileSummary = [
     { path: path.join(f.cwd, "file.txt"), additions: 4, deletions: 2 },
@@ -767,7 +869,15 @@ test("serves live plans, normalized file stats, full Markdown and actions for th
   const recent = await (await f.get("/task?task=task-a")).json();
   expect(recent.plan).toEqual(latest.plan);
   expect(recent.turns[1].hasDetails).toBe(false);
-  expect(recent.turns[0]).toMatchObject({ hasDetails: true, fileChangeCount: 2, answerExport: true, previewUrl: expect.stringContaining("/turn-preview/") });
+  expect(recent.turns[1]).not.toHaveProperty("usage");
+  expect(recent.turns[0]).toMatchObject({ hasDetails: true, fileChangeCount: 2, answerExport: true, previewUrl: expect.stringContaining("/turn-preview/"),
+    completedAt: earlier.startedAt + 83_000, durationMs: 83_000 });
+  expect(recent.turns[0].usage).toEqual([
+    { text: "非缓存 1.2K tokens", title: "非缓存: 1,234 tokens" },
+    { text: "总计 10K tokens", title: "总计: 10,000 tokens" },
+    { text: "模型调用 3 次", title: "本轮有效 Token 用量更新次数" },
+    { text: "150 个工具" },
+  ]);
   const detail = await (await f.get("/detail" + params)).json();
   expect(detail.changes).toEqual([
     { name: "file.txt", entry: "file.txt", additions: 2, deletions: 1 },
@@ -791,7 +901,7 @@ test.each([false, true])("returns a tool's own file paths and highlights availab
   const patch = '@@ -1 +1 @@\n-const message = "old";\n+const message = "<img src=x>";';
   const files = [
     { path: path.join(f.cwd, "file.ts"), additions: 1, deletions: 1, patch },
-    { path: "deleted.txt", additions: 0, deletions: 3 },
+    { path: "deleted.txt", additions: 0, deletions: 3, patch: "one\ntwo\nthree", patchTruncated: true as const },
     { path: "previous.txt", moveTo: "renamed.txt", additions: 1, deletions: 1 },
     { path: "../outside.txt" },
   ];
@@ -810,8 +920,9 @@ test.each([false, true])("returns a tool's own file paths and highlights availab
   expect(response.status).toBe(200);
   const details = (await response.json()).files;
   expect(details).toEqual([
-    { name: "file.ts", entry: "file.ts", additions: 1, deletions: 1, patch, patchHtml: expect.any(String) },
-    { name: "deleted.txt", entry: "deleted.txt", additions: 0, deletions: 3 },
+    { name: "file.ts", entry: "file.ts", additions: 1, deletions: 1, patch, patchHtml: expect.any(String), patchId: expect.stringMatching(/^[a-f0-9]{32}$/u) },
+    { name: "deleted.txt", entry: "deleted.txt", additions: 0, deletions: 3, patch: "one\ntwo\nthree", patchHtml: expect.any(String),
+      patchTruncated: true, patchId: expect.stringMatching(/^[a-f0-9]{32}$/u) },
     { name: "renamed.txt", entry: "renamed.txt", original: "previous.txt", additions: 1, deletions: 1 },
     { name: path.resolve(f.cwd, "../outside.txt") },
   ]);
@@ -822,6 +933,18 @@ test.each([false, true])("returns a tool's own file paths and highlights availab
   expect(document.querySelector(".hljs-addition .hljs-string")?.textContent).toBe('"<img src=x>"');
   expect(document.querySelector("img")).toBeNull();
   expect(await (await f.get(url + "&offset=1")).json()).not.toHaveProperty("files");
+  fs.writeFileSync(path.join(f.cwd, "file.ts"), "Both versions have been replaced");
+  const preview = await (await f.get(url + "&patch=" + details[0].patchId)).json();
+  const recorded = parseHTML(preview.html).document;
+  expect(recorded.querySelector("#D1 .diff-text")?.textContent).toBe('const message = "old";');
+  expect(recorded.querySelector("#L1 .hljs-string")?.textContent).toBe('"<img src=x>"');
+  expect(recorded.querySelector("img")).toBeNull();
+  expect(preview.html).not.toContain("Both versions have been replaced");
+  const deletion = parseHTML((await (await f.get(url + "&patch=" + details[1].patchId)).json()).html).document;
+  expect(deletion.querySelectorAll(".diff-deletion")).toHaveLength(3);
+  expect(deletion.querySelector(".workspace-notice")?.textContent).toContain("补丁开头");
+  expect((await f.get(url + "&patch=" + "0".repeat(32))).status).toBe(404);
+  expect((await f.get(url.replace("task=task-a", "task=task-b") + "&patch=" + details[0].patchId)).status).toBe(404);
 });
 
 test.each([false, true])("matches Turn Preview's shell formatting and raw output with journal=%s", async (journal) => {
@@ -954,6 +1077,14 @@ test("submits image-only and queued prompts from authenticated uploads without t
   expect((await f.post("/operation", { ...body, images: ["../other.png"] })).status).toBe(415);
   expect((await f.post("/operation", { ...body, images: Array(5).fill(png) })).status).toBe(400);
   expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
+  let posted!: () => void;
+  f.controller.controlSendTaskPrompt.mockImplementationOnce(async (_task,_text,hooks) => {
+    const saved = f.store.getTaskMetadata(body.task,"workspace-prompt",body.request);
+    expect(JSON.parse(saved!)).toMatchObject({action:"send",text:"",attachments:{images:hooks!.localImagePaths}});
+    expect(fs.readFileSync(hooks!.localImagePaths![0]!).toString("base64")).toBe(png);
+    hooks!.onSubmitting(); posted = hooks!.onPosted;
+    return "submitted";
+  });
   const [first, retry] = await Promise.all([f.post("/operation", body), f.post("/operation", body)]);
   expect((await first.json()).status).toMatch(/accepted|pending/u);
   expect((await retry.json()).status).toMatch(/accepted|pending/u);
@@ -963,7 +1094,10 @@ test("submits image-only and queued prompts from authenticated uploads without t
   expect([task, text]).toEqual(["task-a", ""]);
   expect(path.relative(f.images, file)).toMatch(/^workspace-[\w-]+[/\\]1\.png$/u);
   expect(fs.readFileSync(file).toString("base64")).toBe(png);
-  const row = f.turn("task-a", "uploaded"); row.promptImagePaths = [file];
+  expect(await (await f.get(`/operation?request=${body.request}`)).json()).toMatchObject({status:"accepted",posted:false});
+  posted();
+  expect(await (await f.get(`/operation?request=${body.request}`)).json()).toMatchObject({status:"accepted",posted:true});
+  const row = f.turn("task-a", "uploaded"); row.promptRequestId = body.request; row.promptImagePaths = [];
   f.store.saveTurnSnapshot(row.turnId, "task-a", row);
   const result = (await (await f.get("/task?task=task-a")).json()).turns[0];
   const image = new URL(result.promptImages[0], f.origin);
@@ -980,7 +1114,9 @@ test("submits image-only and queued prompts from authenticated uploads without t
 test("restores a Workspace queued prompt idempotently within its task", async () => {
   const f = await fixture(); await f.login();
   f.store.enqueuePrompt({promptId:"queued-a",localSessionId:"task-a",contextKey:"chat_id:private",text:"Restore this message"});
-  expect((await (await f.get("/task?task=task-a")).json()).task.queuedPrompts).toEqual([{id:"queued-a",text:"Restore this message"}]);
+  expect((await (await f.get("/task?task=task-a")).json()).task.queuedPrompts).toEqual([
+    {id:"queued-a",text:"Restore this message",revision:expect.any(String)},
+  ]);
   expect((await f.get("/queue?task=task-b&prompt=queued-a")).status).toBe(404);
   const preview = await (await f.get("/queue?task=task-a&prompt=queued-a")).json();
   expect(preview).toMatchObject({text:"Restore this message",revision:expect.any(String)});
@@ -995,17 +1131,22 @@ test("edits queued messages in place while retaining files, images and the origi
   const f = await fixture(); await f.login();
   const request = randomUUID(), prompt = `workspace:${request}`, localImagePaths = [path.join(f.images,"fixture.png")];
   const suffix = "\n\n参考文件（已下载到本地）：\n[文件 1：notes.txt] /test/notes.txt";
+  const fullText = "Original prompt contents ".repeat(15).trimEnd() + "\nSecond line";
   const original = f.store.enqueuePrompt({ promptId: prompt, localSessionId: "task-a", contextKey: "chat_id:private",
-    text: "Original" + suffix, displayPrompt: "Original", localImagePaths, replyMessageId: "original-route" });
+    text: fullText + suffix, displayPrompt: fullText, localImagePaths, replyMessageId: "original-route" });
   f.store.setTaskMetadata("task-a", "workspace-prompt-files", request, JSON.stringify([{name:"notes.txt",entry:"notes.txt"}]));
   f.store.enqueuePrompt({ promptId: "following", localSessionId: "task-a", contextKey: "chat_id:private", text: "Following" });
   const pathForEdit = `/queue/edit?task=task-a&prompt=${prompt}`;
   expect((await f.get(`/queue/edit?task=task-b&prompt=${prompt}`)).status).toBe(404);
   const data = await (await f.get(pathForEdit)).json();
-  expect(data.text).toBe("Original");
+  expect(data.text).toBe(fullText);
+  const initial = (await (await f.get("/task?task=task-a")).json()).task.queuedPrompts;
+  expect(initial[0]).toEqual({ id:prompt, text:fullText.slice(0,180), revision:data.revision, editText:fullText, hasAttachments:true });
   const body = { task:"task-a", prompt, revision:data.revision, text:"Edited" };
   const edited = await f.post("/queue/edit", body);
-  expect(await edited.json()).toEqual({id:prompt,text:"Edited",hasAttachments:true});
+  const updated = await edited.json();
+  expect(updated).toEqual({id:prompt,text:"Edited",revision:expect.any(String),hasAttachments:true});
+  expect(updated.revision).not.toBe(data.revision);
   expect(f.store.listQueuedPrompts("task-a")).toMatchObject([
     { ...original, text:"Edited"+suffix, displayPrompt:"Edited" }, { promptId:"following" },
   ]);
@@ -1013,7 +1154,7 @@ test("edits queued messages in place while retaining files, images and the origi
   expect((await f.post("/queue/edit", { ...body, text:"Stale edit" })).status).toBe(409);
   expect((await f.post("/queue", {task:"task-a",prompt,request:randomUUID(),revision:data.revision})).status).toBe(409);
   const queue = (await (await f.get("/task?task=task-a")).json()).task.queuedPrompts;
-  expect(queue).toEqual([{id:prompt,text:"Edited",hasAttachments:true},{id:"following",text:"Following"}]);
+  expect(queue).toEqual([updated,{id:"following",text:"Following",revision:expect.any(String)}]);
   expect(await (await f.get(`/queue?task=task-a&prompt=${prompt}`)).json()).toMatchObject({text:"Edited",files:[{name:"notes.txt"}]});
   f.store.takeNextQueuedPrompt("task-a");
   expect((await f.post("/queue/edit", body)).status).toBe(404);
@@ -1032,24 +1173,43 @@ test("streams the shared task queue after local and Workspace enqueues and cance
       if (packet.done) throw new Error("Workspace stopped streaming before the queue update");
       buffer += decoder.decode(packet.value, { stream: true });
     }
+    return buffer;
   };
   try {
     await expectEvent("event: sync");
     expect((await f.post("/focus", { page, task: "task-a", generation: 1 })).status).toBe(200);
-    const local = { id: "local-prompt", text: "From the Agent Bot queue" };
+    const local = { id: "local-prompt", text: "From the Agent Bot queue ".repeat(12) + "end" };
     f.store.enqueuePrompt({ promptId: local.id, text: local.text, localSessionId: "task-a", contextKey: "chat_id:private" });
-    await expectEvent(`"queuedPrompts":${JSON.stringify([local])}`);
+    expect(await expectEvent(`"editText":${JSON.stringify(local.text)}`)).toContain(`"text":${JSON.stringify(local.text.slice(0,180))}`);
+
+    const running = f.turn("task-a", "running", undefined, "running");
+    running.assistantText = "Streaming while the queue is unchanged";
+    f.store.saveTurnSnapshot(running.turnId, "task-a", running);
+    expect(await expectEvent(running.assistantText)).not.toContain('"queuedPrompts"');
 
     const request = randomUUID(), workspace = { id: `workspace:${request}`, text: "From the Workspace composer" };
     const queued = await f.post("/operation", { task: "task-a", request, action: "queue", text: workspace.text });
     expect(await queued.json()).toMatchObject({ status: "accepted", queued: true });
-    await expectEvent(`"queuedPrompts":${JSON.stringify([local, workspace])}`);
+    expect(await expectEvent(`"id":${JSON.stringify(workspace.id)}`)).toContain(`"editText":${JSON.stringify(local.text)}`);
     expect(f.store.listQueuedPrompts("task-a").map(prompt => prompt.promptId)).toEqual([local.id, workspace.id]);
 
     const cancelled = await f.post("/queue", { task: "task-a", prompt: workspace.id, request: randomUUID() });
     expect(await cancelled.json()).toEqual({ cancelled: true });
-    await expectEvent(`"queuedPrompts":${JSON.stringify([local])}`);
+    const afterCancel = await expectEvent(`"editText":${JSON.stringify(local.text)}`);
+    expect(afterCancel).not.toContain(workspace.id);
     expect(f.store.listQueuedPrompts("task-a").map(prompt => prompt.promptId)).toEqual([local.id]);
+
+    const claimed = f.store.takeNextQueuedPrompt("task-a")!;
+    const finish = f.store.trackQueuedPromptDispatch(claimed);
+    const dispatching = await expectEvent('"dispatching":true');
+    expect(dispatching).toContain(`"id":${JSON.stringify(local.id)}`);
+    expect((await f.get(`/queue?task=task-a&prompt=${local.id}`)).status).toBe(404);
+    expect((await (await f.get("/task?task=task-a")).json()).task.queuedPrompts).toMatchObject([{id:local.id,dispatching:true}]);
+    const started = f.turn("task-a","started-from-queue",running.turnId,"running");
+    started.prompt = claimed.text;
+    f.store.saveTurnSnapshot(started.turnId,"task-a",started);
+    finish();
+    expect(await expectEvent('"queuedPrompts":[]')).toContain(`"prompt":${JSON.stringify(local.text)}`);
   } finally { await reader.cancel(); }
 });
 
@@ -1065,6 +1225,83 @@ test("enables and lists schedules scoped to the selected Workspace task", async 
   expect(await (await f.get("/schedules?task=task-a")).json()).toEqual({jobs:[job],more:false});
   expect(await (await f.get("/schedules?task=task-b")).json()).toEqual({jobs:[],more:false});
   expect(f.store.schedules.get(job.id)).toMatchObject({localSessionId:"task-a",contextKey:"chat_id:private",ownerId:"owner"});
+});
+
+test("immediately sends the chosen queued message once using the server's saved prompt", async () => {
+  const f = await fixture(); await f.login();
+  const task = "task-a", draft = {localSessionId:task,contextKey:"chat_id:private"};
+  f.store.enqueuePrompt({...draft,promptId:"before",text:"First queued message"});
+  const chosen = f.store.enqueuePrompt({...draft,promptId:"chosen",text:"Saved prompt with attachment context",displayPrompt:"Send now"});
+  const queued = await (await f.get(`/queue?task=${task}&prompt=chosen`)).json();
+  const body = {task,prompt:"chosen",request:randomUUID(),revision:queued.revision};
+  expect((await f.post("/queue/send",{...body,revision:"0".repeat(64)})).status).toBe(409);
+  expect((await f.post("/queue/send",{...body,task:"task-b"})).status).toBe(404);
+  expect(await (await f.post("/queue/send",body)).json()).toMatchObject({status:"accepted"});
+  expect(await (await f.post("/queue/send",body)).json()).toMatchObject({status:"accepted"});
+  expect(f.controller.controlSendWorkspaceQueuedPrompt).toHaveBeenCalledExactlyOnceWith(chosen,expect.objectContaining({requestId:body.request}));
+  expect(f.store.listQueuedPrompts(task).map(prompt => prompt.promptId)).toEqual(["before"]);
+});
+
+test("renames Workspace tasks through the authenticated session controller", async () => {
+  const f = await fixture();
+  const rename = {task:"task-a",title:" Renamed task "};
+  expect((await f.post("/task-title",rename)).status).toBe(401);
+  await f.login();
+  expect((await f.post("/task-title",rename,{"x-workspace-csrf":"wrong"})).status).toBe(403);
+  expect((await f.post("/task-title",{...rename,task:"hidden-acp"})).status).toBe(404);
+  expect((await f.post("/task-title",{...rename,title:"  "})).status).toBe(400);
+  expect(f.controller.controlSetTaskTitle).not.toHaveBeenCalled();
+  const response = await f.post("/task-title",rename);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({title:"Renamed task"});
+  expect(f.controller.controlSetTaskTitle).toHaveBeenCalledWith("task-a","Renamed task","workspace");
+  expect(f.store.getSession("task-a")?.title).toBe("Renamed task");
+});
+
+test("stores inline quotes for chat history, queue edits, and scheduled prompts without writing attachment files", async () => {
+  const f = await fixture(); await f.login();
+  const task = "task-a", quotes: PromptQuote[] = [
+    {kind:"annotation",source:{path:"/project/file.txt",line:"1",wholeLines:true},quote:"old line",note:"Explain this line"},
+    {kind:"reference",source:{label:"Documentation",url:"https://example.test/docs"}},
+    {kind:"reference",source:{path:"/project/src",directory:true}},
+    {kind:"reference",source:{sessionId:"task-b",title:"Related task"}},
+  ];
+  const request = randomUUID();
+  const sent = await f.post("/operation",{task,request,action:"send",text:"Review this",quotes});
+  expect(sent.status).toBe(200);
+  const hooks = f.controller.controlSendTaskPrompt.mock.calls[0]?.[2];
+  expect(hooks?.quotes).toEqual(quotes);
+  expect(hooks).not.toHaveProperty("files");
+  const row = f.turn(task,"with-quotes");
+  row.prompt = "Review this";
+  row.promptRequestId = request;
+  f.store.saveTurnSnapshot(row.turnId,task,row);
+  const history = await (await f.get(`/task?task=${task}`)).json();
+  expect(history.turns.at(-1)).toMatchObject({prompt:"Review this",promptQuotes:quotes});
+  expect(history.turns.at(-1)).not.toHaveProperty("promptFiles");
+
+  const queueRequest = randomUUID(), queuedId = `workspace:${queueRequest}`;
+  expect((await f.post("/operation",{task,request:queueRequest,action:"queue",text:"Review later",quotes})).status).toBe(200);
+  const queued = await (await f.get(`/queue?task=${task}&prompt=${queuedId}`)).json();
+  expect(queued).toMatchObject({text:"Review later",quotes});
+  expect((await f.post("/queue/edit",{task,prompt:queuedId,revision:queued.revision,text:"Read later"})).status).toBe(200);
+  expect(f.store.getQueuedPrompt(task,queuedId)?.text).toBe(appendPromptQuotes("Read later",quotes));
+  expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("目录路径：/project/src");
+  expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("会话标题：Related task\n    会话 ID：task-b");
+  expect(f.store.getQueuedPrompt(task,queuedId)?.text).not.toContain("old line");
+
+  const scheduled = await f.post("/schedules",{task,request:randomUUID(),quotes,
+    schedule:{name:"Review",prompt:"",cron:"0 9 * * 1-5",timeZone:"Asia/Singapore"}});
+  expect(scheduled.status).toBe(201);
+  const details = await scheduled.json();
+  const job = f.store.schedules.require(details.id);
+  expect(job.attachments).toEqual({images:[],files:[],quotes});
+  const run = f.store.schedules.dispatch(job,Date.now(),Date.now(),{manual:true})!;
+  expect(f.store.getQueuedPrompt(task,run.id)?.text).toBe(appendPromptQuotes(job.spec.prompt,quotes));
+  expect(f.store.getQueuedPrompt(task,run.id)?.text).not.toContain("old line");
+  const scheduledQueue = await (await f.get(`/queue?task=${task}&prompt=${run.id}`)).json();
+  expect(scheduledQueue).toMatchObject({text:job.spec.prompt,quotes});
+  expect(fs.existsSync(f.images) ? fs.readdirSync(f.images) : []).toEqual([]);
 });
 
 test("persists a scheduled attachment-only Prompt, deduplicates uploads, and exposes the same schedule and files across its runs", async () => {
@@ -1113,7 +1350,7 @@ test("binds a steer to its turn and retains a stale outcome without resubmitting
   const prompt = {task:"task-a",request:randomUUID(),action:"steer",text:"late instruction"};
   expect((await f.post("/operation",prompt)).status).toBe(400);
   f.controller.controlSendTaskPrompt.mockImplementationOnce(async (_task,_text,hooks) => {
-    hooks?.onPosting(); hooks?.onPosted();
+    hooks?.onSubmitting(); hooks?.onPosted();
     throw new TurnNotSubmittedError("Original turn ended.");
   });
   const input = {...prompt,turn:"original-turn"};
@@ -1133,7 +1370,7 @@ test("deduplicates side effects through durable operation IDs and binds stop to 
   expect(await (await f.get(`/operation?request=${request}`)).json()).toEqual({ status: "accepted", posted: true });
   expect((await f.post("/operation", { ...body, text: "different" })).status).toBe(409);
   f.controller.controlSendTaskPrompt.mockImplementationOnce(async (_task, _text, hooks) => {
-    hooks?.onPosting(); hooks?.onPosted(); throw new Error("Provider did not respond");
+    hooks?.onSubmitting(); hooks?.onPosted(); throw new Error("Provider did not respond");
   });
   const uncertain = randomUUID();
   const failure = await (await f.post("/operation", { ...body, request: uncertain })).json();
@@ -1171,7 +1408,7 @@ test("Workspace messages postpone a safe restart until the final handoff pauses 
   let release!: () => void;
   const waiting = new Promise<void>((resolve) => { release = resolve; });
   f.controller.controlSendTaskPrompt.mockImplementationOnce(async (_task, _text, hooks) => {
-    await waiting; hooks?.onPosting(); hooks?.onPosted(); return "accepted";
+    await waiting; hooks?.onSubmitting(); hooks?.onPosted(); return "accepted";
   });
   const onReady = vi.fn(() => f.pauseInbound());
   const readActivity = () => ({ runningSessions: 0, pendingFinalDeliveries: 0,
@@ -1261,9 +1498,11 @@ test("task rows use the active turn's prompt and reflect approval state", async 
   expect(await row()).toMatchObject({ status: "waiting_for_approval", promptPreview: "prompt-pending" });
 });
 
-test("shows the active turn's execution settings even when viewing an older turn", async () => {
+test("shows the active turn's settings and token usage even when viewing an older turn", async () => {
   const f = await fixture();
   const previous = f.turn("task-a", "previous", undefined, "completed", Date.now()-240_000);
+  previous.totalTokens = 999_999;
+  f.store.saveTurnSnapshot(previous.turnId, "task-a", previous);
   const running = f.turn("task-a", "running", previous.turnId, "running", Date.now()-120_000);
   running.model = "snapshot-model"; running.reasoningEffort = "low";
   f.store.saveTurnSnapshot(running.turnId, "task-a", running);
@@ -1277,7 +1516,9 @@ test("shows the active turn's execution settings even when viewing an older turn
   const submission = f.store.provenance.recordSubmission({ attemptId: "attempt-fixture", localSessionId: "task-a", trigger: "user",
     settings: { agentName: "test-agent", cwd: f.cwd, model: "active-model", reasoningEffort: "xhigh", permissionMode: "auto" } });
   f.store.provenance.bindTurn(submission.submissionId, running.turnId);
-  expect((await older()).execution).toEqual({ startedAt: running.startedAt, model: "active-model", thinking: "xhigh" });
+  running.totalTokens = 0;
+  f.store.saveTurnSnapshot(running.turnId, "task-a", running);
+  expect((await older()).execution).toEqual({ startedAt: running.startedAt, model: "active-model", thinking: "xhigh", tokenUsage: "0 tokens" });
 
   running.status = "completed";
   f.store.saveTurnSnapshot(running.turnId, "task-a", running);
@@ -1292,7 +1533,7 @@ test("multiplexes changes and refocuses in-place; reconnects require resync", as
   const decoder = new TextDecoder();
   try {
     expect(decoder.decode((await reader.read()).value)).toContain("event: sync");
-    f.turn("task-a", "live-a", undefined, "running");
+    const live = f.turn("task-a", "live-a", undefined, "running");
     const focused = await (await f.post("/focus", { page, task: "task-a", generation: 1 })).json();
     expect(focused.head).toBe("live-a");
     expect(focused.task.promptPreview).toBe("prompt-live-a");
@@ -1303,6 +1544,13 @@ test("multiplexes changes and refocuses in-place; reconnects require resync", as
     expect(state).toContain('"generation":1');
     expect(state).toContain('"promptPreview":"prompt-live-a"');
     expect(state).toContain('"execution":{"startedAt":');
+    live.totalTokens = 1_234;
+    live.cachedInputTokens = 8_766;
+    live.totalTokensIncludingCache = 10_000;
+    f.store.saveTurnSnapshot(live.turnId, "task-a", live);
+    state = "";
+    while (!state.includes('"tokenUsage"')) state += decoder.decode((await reader.read()).value);
+    expect(state).toContain('"tokenUsage":"非缓存 1.2K tokens · 总计 10K tokens"');
     f.turn("task-b", "live-b", undefined, "running");
     expect((await f.post("/focus", { page, task: "task-b", generation: 2 })).status).toBe(200);
     expect((await f.post("/focus", { page, task: "task-a", generation: 1 })).status).toBe(409);

@@ -47,6 +47,7 @@ const WORKSPACE_QUERY = z.object({
   api: z.string().optional(), entry: z.string().default(""),
   page: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
   mode: z.enum(["all", "staged", "unstaged"]).default("all"), original: z.string().optional(),
+  source: z.literal("1").optional(),
   prefetch: z.enum(["0", "1"]).optional(), query: z.string().trim().max(160).optional(),
   refresh: z.enum(["1"]).optional(),
   instance: z.string().regex(/^[a-f0-9]{16}$/u).optional(),
@@ -1144,7 +1145,7 @@ export class LocalFileViewerServer {
     }
     const parsed = WORKSPACE_QUERY.safeParse(Object.fromEntries(url.searchParams));
     if (!parsed.success) throw new WorkspaceError("工作台参数无效：" + parsed.error.issues.map((issue) => issue.message).join("；"));
-    const { api, entry, page, mode, original, prefetch, query, instance, refresh } = parsed.data;
+    const { api, entry, page, mode, original, prefetch, query, instance, refresh, source } = parsed.data;
     if (scopedBase && (api === "terminal" || api === "web-title")) throw new WorkspaceError("该目录只支持文件浏览。", 404);
     if (api === "events") {
       if (request.headers["sec-fetch-site"] === "cross-site" || (request.headers.origin && request.headers.origin !== origin)) {
@@ -1192,7 +1193,7 @@ export class LocalFileViewerServer {
       const file = resolveWorkspacePath(root, entry, true);
       const before = classifyContentSample(versions.before, true), after = classifyContentSample(versions.after, true);
       let html: string;
-      if (before.kind === "binary" || after.kind === "binary") html = '<div class="workspace-notice">这个文件是二进制格式，无法显示文本 Diff；可以查看文件预览或下载。</div>';
+      if (before.kind === "binary" || after.kind === "binary") html = '<div class="workspace-notice">这个文件是二进制格式，无法显示文本 Diff。</div>';
       else {
         const previous = decodeText(versions.before, before.encoding, true), current = decodeText(versions.after, after.encoding, true);
         html = renderWorkspaceDiff(await createWorkspaceDiff(root, previous, current), current, (value) => highlightTextLines(value, file));
@@ -1212,18 +1213,20 @@ export class LocalFileViewerServer {
     raw.searchParams.set("api", "raw"); raw.searchParams.set("entry", entry);
     const classification = classifyFileContent(file, stat.size);
     const type = binaryContentTypeFor(path.extname(file).toLowerCase());
+    const canTogglePreview = classification.kind === "text" && isMarkdownFile(file);
     let html: string;
     if (classification.kind === "text") {
       const preview = readTextPreview(file, stat.size, classification.encoding);
       const lines = preview.text.split(/\r\n?|\n/u);
-      html = (preview.truncated || lines.length > 10_000 ? '<div class="workspace-notice">文件较大，仅显示前 2 MiB 或 10000 行；可下载完整文件。</div>' : "")
-        + (isMarkdownFile(file) ? this.renderWorkspaceMarkdown(root, file, lines.slice(0, 10_000).join("\n"), workspaceUrl) : renderText(lines.slice(0, 10_000).join("\n"), file));
+      const text = lines.slice(0, 10_000).join("\n");
+      html = (preview.truncated || lines.length > 10_000 ? '<div class="workspace-notice">文件较大，仅显示前 2 MiB 或 10000 行。</div>' : "")
+        + (canTogglePreview && source !== "1" ? this.renderWorkspaceMarkdown(root, file, text, workspaceUrl) : renderText(text, file));
     } else if (type.startsWith("image/")) {
       html = '<div class="workspace-media"><img src="' + escapeAttribute(raw.toString()) + '" alt="' + escapeAttribute(path.basename(file)) + '"></div>';
     } else if (type === "application/pdf") {
-      html = '<object class="workspace-pdf" type="application/pdf" data="' + escapeAttribute(raw.toString()) + '">浏览器不支持 PDF 预览，请下载文件。</object>';
+      html = '<object class="workspace-pdf" type="application/pdf" data="' + escapeAttribute(raw.toString()) + '">当前浏览器无法显示 PDF 预览。</object>';
     } else {
-      html = '<div class="workspace-notice">这个文件是二进制格式，无法显示文本内容；可下载到本地查看。</div>';
+      html = '<div class="workspace-notice">这个文件是二进制格式，当前没有可用的预览。</div>';
     }
     let change: WorkspaceChange | undefined, gitError: string | undefined;
     try {
@@ -1231,7 +1234,7 @@ export class LocalFileViewerServer {
       const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
       change = (await readWorkspaceGitStatus(root)).changes.find(item => normalize(item.path) === normalize(relative));
     } catch (error) { gitError = error instanceof Error ? error.message : String(error); }
-    this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), change, gitError }, headOnly, request);
+    this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), canTogglePreview, change, gitError }, headOnly, request);
   }
 
   private renderWorkspaceMarkdown(root: string, file: string, value: string, workspaceUrl: string): string {

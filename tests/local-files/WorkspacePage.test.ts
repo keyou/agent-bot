@@ -7,7 +7,7 @@ import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
-import { highlightRecordedPatch } from "../../src/local-files/GitDiffPreview.js";
+import { highlightRecordedPatch, renderRecordedDiff } from "../../src/local-files/GitDiffPreview.js";
 import { renderWorkspacePage, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "../../src/local-files/WorkspacePage.js";
 import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
 import * as webTitles from "../../src/local-files/WebPageTitle.js";
@@ -94,6 +94,7 @@ test("renders Markdown and highlighted fences while local links and images remai
   const targetFile = api(url, "file", "README.md");
   const response = await fetch(targetFile); expect(response.status).toBe(200);
   const data = await response.json(), document = parseHTML(data.html).document;
+  expect(data.canTogglePreview).toBe(true);
   const unchanged = await fetch(targetFile, { headers: { "If-None-Match": response.headers.get("etag")! } });
   expect(unchanged.status).toBe(304); expect(await unchanged.text()).toBe("");
   expect(document.querySelector(".markdown-body h1")!.textContent).toBe("项目文档"); expect(document.querySelector("strong")!.textContent).toBe("正文");
@@ -103,6 +104,15 @@ test("renders Markdown and highlighted fences while local links and images remai
   expect(document.querySelector(".markdown-code-block .hljs-keyword")!.textContent).toBe("const"); expect(document.querySelector(".markdown-table-scroll table")).not.toBeNull();
   expect(document.querySelector("script,[onclick], [href^='javascript:'], [src*='escape'], [href*='escape'], [href*='.git']")).toBeNull();
   expect(document.querySelector("[data-view-panel=code], .code")).toBeNull();
+  const sourceResponse = await fetch(api(url, "file", "README.md", { source: "1" }), {
+    headers: { "If-None-Match": response.headers.get("etag")! },
+  });
+  expect(sourceResponse.status).toBe(200);
+  const original = await sourceResponse.json(), originalDocument = parseHTML(original.html).document;
+  expect(original.canTogglePreview).toBe(true);
+  expect(originalDocument.querySelector(".code #L1 .line-text")?.textContent).toBe("# 项目文档");
+  expect(originalDocument.querySelector(".code #L19 .line-text")?.textContent).toBe("<script>window.unsafe=true</script>");
+  expect(originalDocument.querySelector(".markdown-body, script")).toBeNull();
   const link = document.querySelector("a[data-workspace-entry]")!; expect(link.getAttribute("data-workspace-entry")).toBe("code.ts");
   const target = new URL(link.getAttribute("href")!); expect(target.pathname).toBe(url.pathname); expect(target.searchParams.get("api")).toBeNull(); expect(target.hash).toBe("#L1");
   expect((await fetch(target)).status).toBe(200);
@@ -300,7 +310,7 @@ test("serves only the requested changed directory while the project counter incl
 }, 20_000);
 
 function submitAddress(document: Document) { const input = document.querySelector('.workspace-address input') as HTMLInputElement; input.dispatchEvent(Object.assign(new document.defaultView!.Event('keydown'), { key: 'Enter' })); }
-type WorkspaceHistoryState = { workspace: string; index: number; url?: string; route: { pane: string; listMode: string; view: string; tab: { path: string; kind: string; mode: string; original?: string } | null }; position: { listScrollTop: number; scrollTop: number; scrollLeft: number } };
+type WorkspaceHistoryState = { workspace: string; index: number; url?: string; route: { pane: string; listMode: string; view: string; tab: { path: string; kind: string; mode: string; original?: string } | null }; position: { listScrollTop: number } };
 type WorkspaceResponse = { ok: boolean; status?: number; headers?: Headers; json(): Promise<unknown> };
 function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL, init?: RequestInit) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>(), appBase?: string, sessionStorage = new Map<string,string>(), mobile = false, embedded = false, locale?: { language?: string; platform?: string }) {
   const { document, window } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js", appBase, embedded));
@@ -384,7 +394,7 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   }
   runInNewContext(WORKSPACE_SCRIPT, { document, window, navigator: { language: document.documentElement.lang, ...locale }, HTMLElement: window.HTMLElement, customElements: window.customElements,
     CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: fetcher, AbortController, EventSource: TestEventSource, IntersectionObserver: TestIntersectionObserver, ResizeObserver: TestResizeObserver, File, FileReader: TestFileReader, setTimeout, clearTimeout });
-  const files = document.querySelector("workspace-files") as HTMLElement & { controllers: Set<AbortController> };
+  const files = document.querySelector("workspace-files") as HTMLElement & { controllers: Set<AbortController>; refreshFiles(): void };
   const app = document.querySelector("agentbot-workspace") as HTMLElement;
   Object.defineProperty(window.HTMLElement.prototype, "clientHeight", { configurable: true, get(this: HTMLElement) {
     return this.classList.contains("file-navigation") && app.dataset.pane === "files" && files.dataset.view === "list" ? 600 : 0;
@@ -402,6 +412,57 @@ function openFilePalette(document: Document, modifier: "ctrlKey" | "metaKey" = "
   window.dispatchEvent(event);
   expect(event.defaultPrevented).toBe(true);
 }
+
+function refreshPreview(files: HTMLElement) {
+  const panel = files as HTMLElement & {
+    activeKey: string;
+    tabs: Map<string, unknown>;
+    saveScroll(): void;
+    loadTab(tab: unknown, forceRefresh: boolean): Promise<void>;
+  };
+  panel.saveScroll();
+  void panel.loadTab(panel.tabs.get(panel.activeKey), true);
+}
+
+test("Ctrl and Cmd plus or minus resize only file previews and remember the text size", async () => {
+  const storage = new Map<string,string>();
+  const f = client(null,"file.ts",undefined,undefined,"/project",storage);
+  const app = f.document.querySelector<HTMLElement>("agentbot-workspace")!;
+  const content = f.document.querySelector<HTMLElement>(".content-body")!;
+  const size = "--workspace-preview-font-size";
+  const zoom = (document: Document) => document.querySelector<HTMLButtonElement>(".workspace-address-field .reset-preview-zoom")!;
+  const press = (target: Element, key: string, modifier: "ctrlKey" | "metaKey") => {
+    const event = Object.assign(new f.document.defaultView!.Event("keydown",{bubbles:true,cancelable:true}),{key,[modifier]:true});
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  try {
+    await vi.waitFor(() => expect(content.querySelector("pre.code")).not.toBeNull());
+    expect(app.style.getPropertyValue(size)).toBe("12px");
+    expect(zoom(f.document).hidden).toBe(true);
+    expect(press(content,"+","ctrlKey")).toBe(true);
+    expect(press(content,"=","metaKey")).toBe(true);
+    expect(app.style.getPropertyValue(size)).toBe("14px");
+    expect(zoom(f.document).hidden).toBe(false);
+    expect(zoom(f.document).dataset.tooltip).toBe("预览缩放 117%");
+    expect(press(content,"-","metaKey")).toBe(true);
+    expect(press(f.document.querySelector(".workspace-address input")!,"+","ctrlKey")).toBe(false);
+    expect(press(f.document.querySelector(".toggle-theme")!,"+","ctrlKey")).toBe(false);
+    expect(app.style.getPropertyValue(size)).toBe("13px");
+    content.replaceChildren(f.document.createElement("img"));
+    expect(press(content,"+","ctrlKey")).toBe(false);
+  } finally { f.document.body.replaceChildren(); }
+  const reloaded = client(null,"file.ts",undefined,undefined,"/project",storage);
+  try {
+    const app = reloaded.document.querySelector<HTMLElement>("agentbot-workspace")!;
+    await vi.waitFor(() => expect(zoom(reloaded.document)?.dataset.tooltip).toBe("预览缩放 108%"));
+    expect(app.style.getPropertyValue(size)).toBe("13px");
+    zoom(reloaded.document).click();
+    expect(zoom(reloaded.document).hidden).toBe(true);
+    expect(app.style.getPropertyValue(size)).toBe("12px");
+    expect(storage.get("agentbot-workspace-preview-font-size")).toBe("12");
+  } finally { reloaded.document.body.replaceChildren(); }
+});
 
 test("Ctrl+P and Cmd+P open the file palette and recent visits survive closing a tab and reloading", async () => {
   const storage = new Map<string, string>();
@@ -653,7 +714,12 @@ test("a new Workspace draft inherits the open project and submits only after its
   try {
     const click = (selector: string) => f.document.querySelector<HTMLElement>(selector)!.click();
     await vi.waitFor(() => expect(f.document.querySelector("[data-has-task=true]")).not.toBeNull());
+    const panel = f.document.querySelector<HTMLElement>("agentbot-workspace")!;
+    expect(panel.dataset.filesCollapsed).toBe("false");
     click(".session-new-task");
+    expect(panel.dataset.filesCollapsed).toBe("true");
+    click(".toggle-files");
+    expect(panel.dataset.filesCollapsed).toBe("false");
     expect(f.document.querySelector<HTMLElement>(".session-draft-project")!.dataset.tooltip).toBe("/project");
     click(".session-clear-project");
     expect(f.document.querySelector(".session-draft-project")?.textContent).toBe("选择项目目录");
@@ -674,11 +740,64 @@ test("a new Workspace draft inherits the open project and submits only after its
     expect(f.document.querySelector(".session-file-label")?.textContent).toBe("example.bin");
     await vi.waitFor(() => expect(f.document.querySelector<HTMLButtonElement>(".session-composer .session-primary")?.disabled).toBe(false));
     f.document.querySelector(".session-composer")!.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
+    expect(f.document.querySelector(".session-draft-preview .session-message-text")?.textContent).toBe("First Prompt");
+    expect(f.document.querySelector(".session-draft-preview .session-message-files li")?.textContent).toBe("example.bin");
+    expect(f.document.querySelector(".session-draft-preview .session-pending-output")?.textContent).toBe("正在创建任务");
+    expect(f.document.querySelector(".session-draft-preview time")?.getAttribute("datetime")).toBeTruthy();
+    const app = f.document.querySelector<HTMLElement & { sessions: { leaveDraft(): void } }>("agentbot-workspace")!;
+    app.sessions.leaveDraft();
+    click(".session-new-task");
+    expect(panel.dataset.filesCollapsed).toBe("false");
+    expect(f.document.querySelector(".session-draft-preview .session-message-text")?.textContent).toBe("First Prompt");
     await vi.waitFor(() => expect(mutations.map(item => item.route)).toEqual([base + "/tasks", base + "/operation"]));
     expect(mutations[0]!.body).toMatchObject({ title: "First Prompt", agent: "codex", directory: "/other-project" });
     expect(mutations[1]!.body).toMatchObject({ task: "task-new", text: "First Prompt", request: mutations[0]!.body.request,
       files: [{ name: "example.bin", data: "AP8=" }] });
+    await vi.waitFor(() => expect(f.location.searchParams.get("task")).toBe("task-new"));
+    expect(panel.dataset.filesCollapsed).toBe("false");
   } finally { f.document.body.replaceChildren(); }
+});
+
+test("keeps file sidebar visibility independent across tasks and restores it from a bare task link", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const project = {id:"project",name:"project",root:"/project",count:2};
+  const tasks = ["task-a","task-b"].map(id => ({id,title:id,project,workspace,status:"completed"}));
+  const response = async (url: URL) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task:tasks.find(task => task.id === url.searchParams.get("task")),turns:[]};
+    if (url.pathname === base+"/tasks") return url.searchParams.has("project") ? {items:tasks} : {groups:[project]};
+    if (url.pathname === base+"/task-agents") return {agents:[],defaultAgent:null};
+    return {entries:[],total:0,page:0,totalPages:1};
+  }});
+  const f = client(null,"","http://localhost"+base+"?task=task-a",response,"",undefined,base);
+  try {
+    const app = f.document.querySelector<HTMLElement>("agentbot-workspace")!;
+    const click = (selector: string) => app.querySelector<HTMLElement>(selector)!.click();
+    const selected = (id: string) => vi.waitFor(() => expect(app.querySelector(".session-chat-header h2")?.textContent).toBe(id));
+    const choose = async (id: string) => { click(`[data-session-task="${id}"]`); await selected(id); };
+    await selected("task-a");
+    expect(app.dataset.filesCollapsed).toBe("true");
+    click(".toggle-files");
+    expect(app.dataset.filesCollapsed).toBe("false");
+    click(".session-new-task");
+    expect(app.dataset.filesCollapsed).toBe("true");
+    click(".session-new-draft-tools .session-quiet");
+    expect(app.dataset.filesCollapsed).toBe("false");
+    await vi.waitFor(() => expect(app.querySelector('[data-session-task="task-b"]')).not.toBeNull());
+    await choose("task-b");
+    expect(app.dataset.filesCollapsed).toBe("true");
+    await choose("task-a");
+    expect(app.dataset.filesCollapsed).toBe("false");
+    expect(app.querySelector(".toggle-files")?.getAttribute("aria-pressed")).toBe("true");
+  } finally { f.document.body.replaceChildren(); }
+
+  const restored = client(null,"","http://localhost"+base+"?task=task-a",response,"",f.storage,base);
+  try {
+    const app = restored.document.querySelector<HTMLElement>("agentbot-workspace")!;
+    await vi.waitFor(() => expect(app.querySelector(".session-chat-header h2")?.textContent).toBe("task-a"));
+    expect(app.dataset.pane).toBe("chat");
+    expect(app.dataset.filesCollapsed).toBe("false");
+  } finally { restored.document.body.replaceChildren(); }
 });
 
 test.each([false, true])("reloads a new Workspace revision once with a saved task draft (%s)", async (newDraft) => {
@@ -909,7 +1028,7 @@ test("task rows show local update dates, prompts and live statuses across loaded
   } finally { f.document.body.replaceChildren(); }
 });
 
-test("shows the current execution's settings and updates its timer until the turn settles", async () => {
+test("shows the current execution's settings, elapsed time and reported token usage", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = { id:"task-a", title:"Task", status:"running", model:"next-model", thinking:"low",
     project:{id:"project",name:"project",root:"/project"},workspace };
@@ -929,26 +1048,110 @@ test("shows the current execution's settings and updates its timer until the tur
     expect(queue.classList.contains("session-prompt-queue")).toBe(true);
     expect(queue.hidden).toBe(true);
     expect(queue.nextElementSibling?.classList.contains("session-composer")).toBe(true);
-    expect(running.querySelector(".session-run-model")?.textContent).toBe("模型 active-model");
-    expect(running.querySelector(".session-run-thinking")?.textContent).toBe("思考强度 极高");
+    const model = running.querySelector<HTMLElement>(".session-run-model")!;
+    const thinking = running.querySelector<HTMLElement>(".session-run-thinking")!;
+    expect(model.textContent).toBe("active-model");
+    expect(thinking.textContent).toBe("极高");
+    const tokenUsage = running.querySelector<HTMLElement>(".session-run-tokens")!;
+    expect(tokenUsage.hidden).toBe(true);
     const elapsed = running.querySelector("time")!;
     const seconds = () => Number(elapsed.getAttribute("datetime")?.slice(2,-1));
     const initial = seconds();
     expect(initial).toBeGreaterThanOrEqual(90);
     await vi.waitFor(() => expect(seconds()).toBeGreaterThan(initial),{timeout:2200});
     const app = document.querySelector("agentbot-workspace") as HTMLElement & { sessions: { applyTail(value: unknown): void } };
-    app.sessions.applyTail({task:{...task,model:"queued-model"},turn,execution});
-    expect(running.querySelector(".session-run-model")?.textContent).toBe("模型 active-model");
-    app.sessions.applyTail({task:{...task,status:"completed"},turn:{...turn,status:"completed"}});
+    app.sessions.applyTail({task:{...task,model:"queued-model"},turn,execution:{...execution,tokenUsage:"非缓存 1.2K tokens · 总计 10K tokens"}});
+    expect(model.textContent).toBe("active-model");
+    expect(tokenUsage.hidden).toBe(false);
+    expect(tokenUsage.textContent).toBe("非缓存 1.2K · 总计 10K tokens");
+    app.sessions.applyTail({task,turn,execution:{...execution,tokenUsage:"0 tokens"}});
+    expect(tokenUsage.textContent).toBe("0 tokens");
+    const next = {...turn,id:"turn-b"};
+    app.sessions.applyTail({task,turn:next,parent:turn.id,execution:{startedAt:execution.startedAt}});
+    expect(model.hidden).toBe(true);
+    expect(thinking.hidden).toBe(true);
+    expect(tokenUsage.hidden).toBe(true);
+    expect(tokenUsage.textContent).toBe("");
+    app.sessions.applyTail({task:{...task,status:"completed"},turn:{...next,status:"completed"}});
     expect(running.hidden).toBe(true);
   } finally { f.document.body.replaceChildren(); }
+});
+
+test("references a task from the list and renames it in place without losing the current draft", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const project = {id:"project",name:"project",root:"/project",count:2};
+  const current = {id:"current",title:"Current task",project,workspace,status:"completed"};
+  const related = {...current,id:"related",title:"Related task"};
+  const rename = vi.fn((body: {task:string;title:string}) => {
+    const item = body.task === related.id ? related : current;
+    item.title = body.title;
+    return {title:item.title};
+  });
+  let sent: unknown;
+  const f = client(null,"",workspace+"&task=current",async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") return json(url.searchParams.has("project") ? {items:[current,related]} : {groups:[project]});
+    if (url.pathname === base+"/task-title") return json(rename(JSON.parse(String(init?.body))));
+    if (url.pathname === base+"/task" || url.pathname === base+"/focus") return json({task:{...current},turns:[]});
+    if (url.pathname === base+"/operation") { sent = JSON.parse(String(init?.body)); return json({status:"accepted"}); }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base);
+  const {document} = f, window = document.defaultView!;
+  try {
+    const menu = document.querySelector<HTMLElement>(".workspace-reference-menu")!;
+    const row = (id: string) => document.querySelector<HTMLElement>(`[data-session-task="${id}"]`)!;
+    const composer = () => document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
+    Object.defineProperty(menu,"getBoundingClientRect",{value:bounds});
+    const context = (id: string) => {
+      const target = row(id);
+      Object.defineProperty(target,"getBoundingClientRect",{value:bounds,configurable:true});
+      target.querySelector(".session-task-title")!.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
+      expect(menu.hidden).toBe(false);
+      expect([...menu.children].map(item => item.textContent)).toEqual(["引用该会话","重命名"]);
+      return [...menu.children] as HTMLButtonElement[];
+    };
+    const editor = () => document.querySelector<HTMLInputElement>(".session-task-rename")!;
+    const press = (input: HTMLInputElement | HTMLTextAreaElement, key: string, extra = {}) =>
+      input.dispatchEvent(Object.assign(new window.Event("keydown",{bubbles:true,cancelable:true}),{key,...extra}));
+    await vi.waitFor(() => expect(row("related")).not.toBeNull());
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe(current.title));
+    context("related")[0]!.click();
+    expect(document.querySelector(".session-file-label")?.textContent).toBe("Related task");
+    expect(row("current").getAttribute("aria-current")).toBe("true");
+
+    context("related")[1]!.click();
+    expect(editor().value).toBe("Related task");
+    editor().value = "Changed";
+    press(editor(),"Escape");
+    expect(rename).not.toHaveBeenCalled();
+    expect(editor()).toBeNull();
+
+    context("current")[1]!.click();
+    const input = editor();
+    input.value = "新标题";
+    press(input,"Enter",{isComposing:true});
+    expect(rename).not.toHaveBeenCalled();
+    press(input,"Enter");
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("新标题"));
+    expect(rename).toHaveBeenCalledWith({task:"current",title:"新标题"});
+    expect(row("current").querySelector(".session-task-title")?.textContent).toBe("新标题");
+    expect(document.title).toContain("新标题");
+    press(composer(),"Enter");
+    await vi.waitFor(() => expect(sent).toMatchObject({
+      task:"current",quotes:[{kind:"reference",source:{sessionId:"related",title:"Related task"}}],
+    }));
+    expect(document.querySelector(".session-prompt-quote")?.getAttribute("data-tooltip-detail")).toBe("会话 ID related");
+  } finally { document.body.replaceChildren(); }
 });
 
 test("browser tab title follows task navigation, prompts and live renaming until logout", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const project = { id: "project", name: "project", root: "/project", count: 2 };
   const first = { id: "first", title: "第一项任务", promptPreview: "先检查项目", project, workspace };
-  const second = { id: "second", title: "Second task", promptPreview: null, project, workspace, agent: "codex", status:"running", metrics:{turnCount:52} };
+  const second = { id: "second", title: "Second task", promptPreview: null, project, workspace, agent: "codex",
+    provider:"openai", model:"test-model", status:"running", metrics:{turnCount:52} };
   let signedIn = true;
   const f = client(null, "", "http://localhost"+base, async (url, init) => ({ ok: true, json: async () => {
     if (url.pathname === base+"/session") return signedIn ? { csrf: "test-grant" } : { available: true };
@@ -978,13 +1181,13 @@ test("browser tab title follows task navigation, prompts and live renaming until
     history.forward(); await title(firstTitle);
     history.forward(); await title(secondTitle);
     f.eventSources[0]!.emit("sync");
-    await vi.waitFor(() => expect(document.querySelector(".session-model")?.textContent).toBe("connected"));
+    await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/focus")).toBe(true));
     const focus = f.fetcher.mock.calls.find(([url]) => url.pathname === base+"/focus")!;
     const { generation } = JSON.parse(String(focus[1]?.body));
     f.eventSources[0]!.emit("tail", { taskId: second.id, generation, value: { task: { ...second, title: "改名 <测试>", promptPreview: "新轮次",
       metrics: {turnCount:53,totalTokens:1_250_000,storageSize:"12 MB"} }, queued: 0 } }, 2);
     await title("改名 <测试> · 新轮次 · project · AgentBot Workspace");
-    expect(headerItems().slice(0,5)).toEqual(["执行中","codex","53 轮","1.3M tokens","磁盘 12 MB"]);
+    expect(headerItems()).toEqual(["执行中","codex","53 轮","1.3M tokens","磁盘 12 MB"]);
     f.eventSources[0]!.emit("tail", { taskId: second.id, generation, value: { task: { ...second, title: null, promptPreview: null }, queued: 0 } }, 3);
     await title("project · AgentBot Workspace");
     expect(document.querySelector(".workspace-title")?.textContent).toBe("project · Workspace");
@@ -1071,26 +1274,40 @@ test("pastes images and ordinary clipboard files into the draft and sends them a
       const event = Object.assign(new Event("paste",{bubbles:true,cancelable:true}),{clipboardData});
       to.dispatchEvent(event); return event.defaultPrevented;
     };
-    const picture = Object.assign(new File(["image"],"clipboard.PNG"),{ data:"aW1hZ2U=" });
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4AQAAAADkzUKKAAAACXBIWXMAABYlAAAWJQFJUiTwAAAAGklEQVR4nO3BMQEAAADCoPVPbQsvoAAAAOBnDogAARwZszIAAAAASUVORK5CYII=";
+    const picture = Object.assign(new File([Buffer.from(png,"base64")],"clipboard.PNG"),{ data:png });
     const file = Object.assign(new File(["file"],"notes.md",{type:"text/markdown"}),{ data:"ZmlsZQ==" });
     expect(paste(input,{ files:[], getData:() => "plain text" })).toBe(false);
     expect(paste(input,{ files:[picture], getData:() => "Clipboard filename" })).toBe(true);
     expect(paste(attach,{ items:[{kind:"file",getAsFile:() => null},{kind:"file",getAsFile:() => file}] })).toBe(true);
-    expect(document.querySelector(".session-image-open")?.getAttribute("aria-label")).toBe("预览 clipboard.PNG");
+    const image = document.querySelector<HTMLButtonElement>(".session-image-open")!;
+    expect(image.getAttribute("aria-label")).toBe("预览 clipboard.PNG");
     expect(document.querySelector(".session-file-label")?.textContent).toBe("notes.md");
     expect(document.querySelectorAll(".session-image-tile")).toHaveLength(2);
+    const window = document.defaultView!;
+    Object.defineProperty(window,"innerWidth",{ value:390, configurable:true });
+    const dialog = document.querySelector<HTMLDialogElement>(".session-image-dialog")!;
+    image.dispatchEvent(new Event("pointerdown"));
+    image.dispatchEvent(Object.assign(new Event("click"),{detail:1}));
+    expect(image.focus).toHaveBeenCalledWith({preventScroll:true});
+    expect(dialog.open).toBe(false);
+    image.dispatchEvent(Object.assign(new Event("click"),{detail:0}));
+    expect(dialog.open).toBe(true);
+    dialog.close();
     expect(payload).toBeUndefined();
     input.closest("form")!.dispatchEvent(new Event("submit",{cancelable:true}));
     await vi.waitFor(() => expect(payload).toMatchObject({
-      text:"", images:["aW1hZ2U="], files:[{name:"notes.md",data:"ZmlsZQ=="}],
+      text:"", images:[png], files:[{name:"notes.md",data:"ZmlsZQ=="}],
     }));
+    await vi.waitFor(() => expect(document.querySelector(".session-outbox img")?.getAttribute("width")).toBe("160"));
+    expect(document.querySelector(".session-outbox img")?.getAttribute("height")).toBe("80");
   } finally { f.document.body.replaceChildren(); }
 });
 
-test("keeps an annotation in the chat draft and sends it as a file with an instruction when the draft text is empty", async () => {
+test("edits a draft annotation in place and sends the updated note with its original source", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = { id:"task-a", title:"Task", status:"ready", project:{ id:"project", name:"project", root:"/project" }, workspace };
-  let payload: {text:string; files:Array<{name:string;data:string}>} | undefined;
+  let payload: {text:string; quotes:unknown[]} | undefined;
   const {document} = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => {
     const json = (data: unknown) => ({ok:true,json:async () => data});
     if (url.pathname === base+"/session") return json({csrf:"test-grant"});
@@ -1101,48 +1318,175 @@ test("keeps an annotation in the chat draft and sends it as a file with an instr
   try {
     const Event = document.defaultView!.Event;
     await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Task"));
-    const app = document.querySelector<HTMLElement & { sessions: {addAnnotation(item:object,task:string):string|undefined} }>("agentbot-workspace")!;
+    const app = document.querySelector<HTMLElement & { sessions: {
+      addAnnotation(item:object,task:string):string|undefined;
+      editAnnotation(id:string,note:string,task:string):string|undefined;
+      removeAnnotation(id:string,task:string,options?:{fileOnly:boolean}):string|undefined;
+    } }>("agentbot-workspace")!;
     const note = "请解释这里的返回值。";
-    expect(app.sessions.addAnnotation({path:"/project/src/example.ts",line:"7–8",quote:"return value;\n  // next line",note},task.id)).toBeUndefined();
+    expect(app.sessions.addAnnotation({path:"/project/src/example.ts",line:"7–8",wholeLines:true,
+      quote:"return value;\n  // next line",note,anchor:{kind:"file",start:0,text:"return value;\n  // next line"}},task.id)).toBeUndefined();
     expect(app.sessions.addAnnotation({label:"聊天 · Agent 回答",turn:"turn-1",quote:"另一种写法",note:"请给出示例。"},task.id)).toBeUndefined();
     const labels = [...document.querySelectorAll<HTMLElement & {tooltipDetail():string}>(".session-annotation-label")];
     expect(labels.map(label => label.textContent)).toEqual(["example.ts:7–8","聊天 · Agent 回答"]);
+    expect(labels[0]?.querySelector("svg.workspace-icon[aria-hidden=true]")).not.toBeNull();
+    expect(labels[0]?.getAttribute("aria-label")).toBe("批注 · example.ts:7–8");
     expect(labels[0]?.tooltipDetail()).toBe("原文 · return value; // next line\n批注 · "+note);
+    const id = labels[0]!.closest<HTMLElement>("[data-image]")!.dataset.image!;
+    const revised = "请给出这个返回值的示例。";
+    expect(app.sessions.editAnnotation(id,revised,task.id)).toBeUndefined();
+    expect(app.sessions.editAnnotation(id,"  ",task.id)).toBe("批注内容无效。");
+    expect([...document.querySelectorAll(".session-annotation-label")]).toEqual(labels);
+    expect(labels[0]?.tooltipDetail()).toBe("原文 · return value; // next line\n批注 · "+revised);
+    expect(app.sessions.addAnnotation({path:"/project/removed.ts",line:"2",quote:"const value = 1;",note},task.id)).toBeUndefined();
+    const cancelledId = document.querySelector<HTMLElement>(".session-draft-images [data-image]:last-child")!.dataset.image!;
+    const chatId = labels[1]!.closest<HTMLElement>("[data-image]")!.dataset.image!;
+    expect(app.sessions.removeAnnotation(chatId,task.id,{fileOnly:true})).toBe("无法移除这条批注。");
+    expect(app.sessions.removeAnnotation(cancelledId,task.id,{fileOnly:true})).toBeUndefined();
+    expect(document.querySelector(`[data-image="${cancelledId}"]`)).toBeNull();
+    expect([...document.querySelectorAll(".session-annotation-label")]).toEqual(labels);
     expect(payload).toBeUndefined();
     const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
     expect(input.value || "").toBe("");
     input.closest("form")!.dispatchEvent(new Event("submit",{cancelable:true}));
-    await vi.waitFor(() => expect(payload?.text).toBe("请阅读所附批注，并处理其中提出的要求。"));
-    expect(payload!.files).toHaveLength(2);
-    const attachment = payload!.files[0]!;
-    expect(attachment.name).toBe("批注 - example.ts - 7–8.md");
-    expect(Buffer.from(attachment.data,"base64").toString("utf8")).toContain("/project/src/example.ts\n\n行号\n\n    第 7–8 行\n\n选中的原文\n\n    return value;\n      // next line\n\n用户批注\n\n请解释这里的返回值。");
-    expect(Buffer.from(payload!.files[1]!.data,"base64").toString("utf8")).toBe("# 聊天批注\n\n消息来源\n\n    聊天 · Agent 回答\n\n轮次\n\n    turn-1\n\n选中的原文\n\n    另一种写法\n\n用户批注\n\n请给出示例。");
+    await vi.waitFor(() => expect(payload?.text).toBe(""));
+    expect(payload).not.toHaveProperty("files");
+    expect(payload!.quotes).toEqual([
+      {kind:"annotation",source:{path:"/project/src/example.ts",line:"7–8",wholeLines:true},quote:"return value;\n  // next line",note:revised},
+      {kind:"annotation",source:{label:"聊天 · Agent 回答",turn:"turn-1"},quote:"另一种写法",note:"请给出示例。"},
+    ]);
+    const block = document.querySelector(".session-outbox blockquote.session-prompt-quote")!;
+    expect(block.querySelector(".session-quote-text")?.textContent).toBe("return value;\n  // next line");
+    expect(block.querySelector(".session-quote-note")?.textContent).toBe(revised);
+    expect(block.textContent).not.toContain("/project/src/example.ts");
+    expect(block.getAttribute("data-tooltip-detail")).toBe("/project/src/example.ts · 第 7–8 行");
   } finally { document.body.replaceChildren(); }
 });
 
-test("opens both prompt and rendered Markdown images in the shared preview", async () => {
+test("offers one contextual reference and sends structured directory, file, selection and web quotes", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};
+  const quote = "const value = 1;\nreturn value;", page = "https://example.test/read?key=1#result";
+  let payload: {text:string;quotes:unknown[]} | undefined;
+  const {document} = client(null,"",workspace+"&task=task-a&pane=files&list=files",async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/task") return json({task,turns:[]});
+    if (url.pathname === base+"/operation" && init?.body) { payload = JSON.parse(String(init.body)); return json({status:"accepted"}); }
+    if (url.searchParams.get("api") === "tree") return json({entries:[{name:"src",path:"src",directory:true},
+      {name:"example.ts",path:"example.ts",directory:false}],total:2,page:0,totalPages:1,repository:true});
+    if (url.searchParams.get("api") === "file") return json({html:`<div class="markdown-body"><p data-source-start="7" data-source-end="8">${quote}</p></div>`,canViewFile:true});
+    if (url.searchParams.get("api") === "web-title") return json({title:"Example page"});
+    return json({groups:[]});
+  },"/project",undefined,base);
+  try {
+    const app = document.querySelector<HTMLElement & { sessions: {addReference(item:object,task:string):string|undefined} }>("agentbot-workspace")!;
+    await vi.waitFor(() => expect(app.querySelector(".session-chat-header h2")?.textContent).toBe("Task"));
+    const add = (item: object) => app.sessions.addReference(item,task.id);
+    expect(add({url:"file:///project/secret"})).toBe("引用网址无效。");
+    expect(add({path:"src/example.ts"})).toBe("引用文件路径无效。");
+    const menu = app.querySelector<HTMLElement>(".workspace-reference-menu")!, window = document.defaultView!;
+    const copy = vi.fn(async (_text: string) => {});
+    (window as unknown as {agentBotMarkdown: object}).agentBotMarkdown = {copy};
+    const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
+    Object.defineProperty(menu,"getBoundingClientRect",{value:bounds});
+    const context = (target: HTMLElement, label: string, ...otherLabels: string[]) => {
+      const trigger = target.closest(".content-body") ?? target;
+      Object.defineProperty(trigger,"getBoundingClientRect",{value:bounds,configurable:true});
+      target.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
+      expect(menu.hidden).toBe(false);
+      expect([...menu.children].map(item => item.textContent)).toEqual([label,...otherLabels]);
+      return menu.firstElementChild as HTMLButtonElement;
+    };
+    await vi.waitFor(() => expect(app.querySelector(".tree-file")).not.toBeNull());
+    const directory = app.querySelector<HTMLElement>('details[data-directory="src"] > summary')!;
+    context(directory,"引用该路径").click();
+    const file = app.querySelector<HTMLButtonElement>(".tree-file")!;
+    context(file,"引用该文件"); file.click();
+    await vi.waitFor(() => expect(app.querySelector(".content-body .markdown-body p")).not.toBeNull());
+    const preview = app.querySelector<HTMLElement>(".content-body .markdown-body p")!;
+    const copyOptions = ["复制文件路径","复制文件路径和行号"];
+    context(preview,"引用该文件",...copyOptions);
+    (menu.children[1] as HTMLButtonElement).click();
+    expect(copy).toHaveBeenLastCalledWith("/project/example.ts");
+    context(preview,"引用该文件",...copyOptions);
+    (menu.children[2] as HTMLButtonElement).click();
+    expect(copy).toHaveBeenLastCalledWith("/project/example.ts:7");
+    context(preview,"引用该文件",...copyOptions).click();
+    const textNode = preview.firstChild!;
+    const range = {commonAncestorContainer:textNode,startContainer:textNode,endContainer:textNode,startOffset:0,endOffset:quote.length,
+      cloneRange: () => ({selectNodeContents() {},setStart() {},setEnd() {},toString: () => ""})};
+    window.getSelection = () => ({rangeCount:1,isCollapsed:false,getRangeAt:() => range,toString:() => quote} as unknown as Selection);
+    context(app.querySelector<HTMLElement>(".file-tab [role=tab]")!,"引用该文件","固定");
+    context(preview,"引用该选区",...copyOptions).click();
+    window.getSelection = () => null;
+    app.querySelector<HTMLButtonElement>(".new-tab")!.click();
+    app.querySelector<HTMLInputElement>(".workspace-address input")!.value = page;
+    submitAddress(document);
+    await vi.waitFor(() => expect(app.querySelector('.file-tab[data-kind="web"]')?.textContent).toContain("Example page"));
+    context(app.querySelector<HTMLElement>('.file-tab[data-kind="web"] [role=tab]')!,"引用该网页","固定").click();
+    const labels = [...app.querySelectorAll(".session-file-label")];
+    expect(labels.map(label => label.textContent)).toEqual(["src","example.ts","example.ts:7–8","Example page"]);
+    expect(labels.every(label => label.querySelector("svg.workspace-icon[aria-hidden=true]"))).toBe(true);
+    expect(labels[1]?.getAttribute("aria-label")).toBe("引用 · example.ts");
+    expect(payload).toBeUndefined();
+    app.querySelector(".session-composer")!.dispatchEvent(new document.defaultView!.Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(payload?.text).toBe(""));
+    expect(payload).not.toHaveProperty("files");
+    expect(payload!.quotes).toEqual([
+      {kind:"reference",source:{path:"/project/src",directory:true}},
+      {kind:"reference",source:{path:"/project/example.ts"}},
+      {kind:"reference",source:{path:"/project/example.ts",line:"7–8",wholeLines:true},quote},
+      {kind:"reference",source:{label:"Example page",url:page}},
+    ]);
+    expect(app.querySelector(".session-prompt-quote .session-quote-text")?.textContent).toBe("/project/src");
+  } finally { document.body.replaceChildren(); }
+});
+
+test("opens prompt and Markdown images at their DPI-adjusted size and resets dimensions between previews", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = {id:"task-a",title:"Task",status:"ready",project:{id:"project",name:"project",root:"/project"},workspace};
-  const {document} = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
-    if (url.pathname === base+"/session") return {csrf:"test-grant"};
-    if (url.pathname === base+"/task") return {task,turns:[{id:"turn-1",status:"completed",timeline:[],prompt:"Prompt",promptImages:["/user.png"],
-      answer:{html:'<p><a href="/link"><img src="/answer.png" alt="示意图"></a></p>'}}]};
-    return {groups:[]};
-  }}),"/project",undefined,base);
+  const local = base+"/image?entry=answer.png", screenshot = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4AQAAAADkzUKKAAAACXBIWXMAABYlAAAWJQFJUiTwAAAAGklEQVR4nO3BMQEAAADCoPVPbQsvoAAAAOBnDogAARwZszIAAAAASUVORK5CYII=","base64");
+  const {document,fetcher} = client(null,"",workspace+"&task=task-a&pane=chat",async url => {
+    if (url.pathname === base+"/image") return {ok:true,status:206,json:async () => null,arrayBuffer:async () => Uint8Array.from(screenshot).buffer};
+    return {ok:true,json:async () => {
+      if (url.pathname === base+"/session") return {csrf:"test-grant"};
+      if (url.pathname === base+"/task") return {task,turns:[{id:"turn-1",status:"completed",timeline:[],prompt:"Prompt",promptImages:["/user.png#size=200x120"],
+        answer:{html:`<p><a href="/link"><img src="${local}" alt="示意图"></a><img src="/other.png" alt="默认大小"></p>`}}]};
+      return {groups:[]};
+    }};
+  },"/project",undefined,base);
   try {
-    await vi.waitFor(() => expect(document.querySelectorAll(".session-chat-body img[data-chat-image]")).toHaveLength(2));
+    await vi.waitFor(() => expect(document.querySelectorAll(".session-chat-body img[data-chat-image]")).toHaveLength(3));
+    const window = document.defaultView!;
+    Object.defineProperty(window,"devicePixelRatio",{value:2});
+    window.dispatchEvent(new window.Event("resize"));
+    expect(document.querySelector<HTMLElement>("agentbot-workspace")!.style.getPropertyValue("--chat-image-dpr")).toBe("2");
+    const promptImage = document.querySelector<HTMLImageElement>(".session-message-images img")!;
+    Object.defineProperties(promptImage,{naturalWidth:{value:300},naturalHeight:{value:180}});
+    promptImage.dispatchEvent(new window.Event("load",{bubbles:true}));
+    expect(promptImage.style.getPropertyValue("--chat-image-pixel-width")).toBe("300px");
+    expect(promptImage.getAttribute("width")).toBe("200");
     const dialog = document.querySelector<HTMLDialogElement>(".session-image-dialog")!;
     const preview = dialog.querySelector("img")!;
-    for (const [selector,src] of [[".session-message-images img","/user.png"],[".markdown-body img","/answer.png"]] as const) {
+    for (const [selector,src,width,height] of [
+      [".session-message-images img","/user.png#size=200x120","200","120"],
+      ['.markdown-body img[alt="示意图"]',local,"160","80"],
+      ['.markdown-body img[alt="默认大小"]',"/other.png",null,null],
+    ] as const) {
       const image = document.querySelector<HTMLImageElement>(selector)!;
       const click = new document.defaultView!.Event("click",{bubbles:true,cancelable:true});
       image.dispatchEvent(click);
       expect(click.defaultPrevented).toBe(true);
       expect(dialog.open).toBe(true);
       expect(preview.getAttribute("src")).toBe(src);
-      dialog.close();
+      await vi.waitFor(() => expect([preview.getAttribute("width"),preview.getAttribute("height")]).toEqual([width,height]));
+      expect(preview.style.getPropertyValue("--chat-image-pixel-width")).toBe(image === promptImage ? "300px" : "");
+      preview.dispatchEvent(new document.defaultView!.Event("click",{bubbles:true}));
+      expect(dialog.open).toBe(false);
     }
+    expect(fetcher.mock.calls.filter(([url]) => url.pathname === base+"/image")).toHaveLength(1);
+    expect(fetcher.mock.calls.find(([url]) => url.pathname === base+"/image")?.[1]?.headers).toEqual({Range:"bytes=0-65535"});
   } finally { document.body.replaceChildren(); }
 });
 
@@ -1204,6 +1548,13 @@ test("keeps the composer editor, attachments and controls in one panel and prese
     expect(body.scrollTop).toBe(1360);
     expect(jump.hidden).toBe(true);
     expect(f.fetcher.mock.calls).toHaveLength(calls);
+
+    body.scrollTop = 1320;
+    body.onscroll?.(new f.document.defaultView!.Event("scroll"));
+    expect(jump.hidden).toBe(false);
+    height = 280;
+    body.onscroll?.(new f.document.defaultView!.Event("scroll"));
+    expect(jump.hidden).toBe(true);
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -1289,6 +1640,35 @@ test("opens toolbar model and thinking menus, saves to the task and dismisses ou
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("omits redundant running turn labels while retaining warnings and other states", async () => {
+  const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
+  const task = {id:'task-a',title:'Task',status:'running',project:{name:'project',root:'/project'},workspace};
+  const turns = ['completed','running','tool_running','failed','cancelled','waiting_for_approval','starting'].map(status => ({
+    id:status,status,prompt:'Prompt',timeline:[],
+  }));
+  const f = client(null,'',workspace+'&task=task-a&pane=chat',async url => {
+    const json = (value: unknown) => ({ok:true,json:async () => value});
+    if (url.pathname === base+'/session') return json({csrf:'test-grant'});
+    if (url.pathname === base+'/tasks') return json({groups:[]});
+    if (url.pathname === base+'/task') return json({task,head:'warnings',turns:[...turns,
+      {id:'warnings',status:'running',summary:true,delivered:false,prompt:'Prompt',timeline:[]}]});
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },'/project',undefined,base);
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector('[data-turn=running]')).not.toBeNull());
+    const header = (id: string) => f.document.querySelector<HTMLElement>(`[data-turn=${id}] .session-turn-meta`)!;
+    for (const id of ['completed','starting','running','tool_running']) {
+      expect(header(id).textContent).toBe('');
+      expect(header(id).hidden).toBe(true);
+    }
+    for (const [id,label] of [['failed','失败'],['cancelled','已停止'],['waiting_for_approval','等待确认'],
+      ['warnings','仅有摘要 · 飞书待投递']] as const) {
+      expect(header(id).textContent).toBe(label);
+      expect(header(id).hidden).toBe(false);
+    }
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("shows outgoing messages immediately and retries only the failed bubble with the original request ID", async () => {
   const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
   const task = { id: 'chat-task', title: 'Chat task', status: 'ready', project: { name: 'project', root: '/project' }, workspace };
@@ -1313,11 +1693,16 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
     const editor = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
     const type = (text: string) => { editor.value = text; editor.dispatchEvent(new document.defaultView!.Event('input')); };
     const submit = () => editor.closest('form')!.dispatchEvent(new document.defaultView!.Event('submit', { cancelable: true }));
-    const bubbles = () => [...document.querySelectorAll('.session-message.user')].slice(1).map(node => node.textContent);
+    const bubbles = () => [...document.querySelectorAll('.session-message.user .session-message-text')].slice(1).map(node => node.textContent);
     const statusBar = document.querySelector<HTMLElement>('.session-operation')!;
     type('Same text'); submit();
     expect(editor.value).toBe('');
     expect(bubbles()).toEqual(['Same text']);
+    expect(document.querySelector('.session-outbox time')?.getAttribute('datetime')).toBeTruthy();
+    expect(document.querySelector('.session-outbox .session-message.user + .session-prompt-time')).not.toBeNull();
+    expect(document.querySelector('.session-outbox .session-message.user time')).toBeNull();
+    expect(document.querySelector('.session-outbox .session-pending-output')?.textContent).toBe('正在发送');
+    expect(document.querySelector<HTMLElement>('.session-run-status')?.hidden).toBe(false);
     expect(statusBar.hidden).toBe(true);
     expect(document.querySelector('.session-send-retry')).toBeNull();
     type('Same text'); submit();
@@ -1326,10 +1711,12 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
     expect(posts[0]!.payload.request).not.toBe(posts[1]!.payload.request);
     type('A different draft');
     f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
-      task, parent: reply.id, turn: { ...reply, id: 'sent', status: 'running', prompt: 'Same text', promptRequestId: posts[0]!.payload.request },
+      task, parent: reply.id, turn: { ...reply, id: 'sent', status: 'running', startedAt: 1_700_000_000_000, prompt: 'Same text', promptRequestId: posts[0]!.payload.request },
     } }, 2);
-    await vi.waitFor(() => expect(document.querySelector('.session-outbox')!.children).toHaveLength(1));
+    await vi.waitFor(() => expect(document.querySelectorAll('.session-outbox .session-message.user')).toHaveLength(1));
     expect(bubbles()).toEqual(['Same text', 'Same text']);
+    expect(document.querySelector('[data-turn=sent] time')?.getAttribute('datetime')).toBe('2023-11-14T22:13:20.000Z');
+    expect(document.querySelector('[data-turn=sent] .session-pending-output')?.textContent).toBe('等待 Agent 输出');
     posts[0]!.reject(new Error('Acknowledgement lost after SSE'));
     posts[1]!.reject(new Error('Connection dropped before delivery'));
     await vi.waitFor(() => expect(document.querySelectorAll('.session-send-retry')).toHaveLength(1));
@@ -1347,12 +1734,43 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
     posts[2]!.resolve(ok({ status: 'accepted' }));
     f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
       task, turn: { ...reply, id: 'sent', status: 'running', prompt: 'Same text', promptRequestId: posts[0]!.payload.request,
-        timeline: [{ kind: 'user', id: 'steer', text: 'Same text', requestId: posts[1]!.payload.request }] },
+        timeline: [{ kind: 'user', id: 'steer', text: 'Same text', requestId: posts[1]!.payload.request, startedAt: 1_700_000_010_000 }] },
     } }, 3);
     expect(bubbles()).toEqual(['Same text', 'Same text']);
     expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
+    expect([...document.querySelectorAll('[data-turn=sent] .session-message.user + .session-prompt-time')].map(time=>time.getAttribute('datetime')))
+      .toEqual(['2023-11-14T22:13:20.000Z','2023-11-14T22:13:30.000Z']);
     expect(editor.value).toBe('A different draft');
     expect(statusBar.hidden).toBe(true);
+    f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
+      task, turn: { ...reply, id: 'sent', status: 'running', prompt: 'Same text', hasDetails: true, fileChangeCount: 1,
+        timeline: [{ kind: 'reasoning', id: 'reasoning', text: 'Checking' }] },
+    } }, 4);
+    expect(document.querySelector('[data-turn=sent] .session-pending-output')).toBeNull();
+    const thinking = document.querySelector('[data-turn=sent] .session-thinking-progress')!;
+    expect(thinking.previousElementSibling?.textContent).toBe('Checking');
+    expect(thinking.nextElementSibling?.querySelector('summary')?.textContent).toBe('文件变更 · 1');
+    const summary = thinking.previousElementSibling!;
+    expect(summary.querySelector('.session-tool-icon')).not.toBeNull();
+    expect(summary.querySelector('summary')).toBeNull();
+    const updateThinking = (version:number,title:string,html?:string) => f.eventSources[0]!.emit('tail', {
+      taskId:task.id,generation:1,value:{task,turn:{...reply,id:'sent',status:'running',prompt:'Same text',
+        timeline:[{kind:'reasoning',id:'reasoning',title,detail:html ? {html} : undefined}] }},
+    },version);
+    updateThinking(5,'Reading fixtures','<p>Inspect the existing source.</p>');
+    const disclosure = summary.querySelector<HTMLDetailsElement>('details')!;
+    expect(disclosure.open).toBe(false);
+    disclosure.querySelector('summary')!.dispatchEvent(new document.defaultView!.Event('click',{bubbles:true,cancelable:true}));
+    expect(disclosure.open).toBe(true);
+    updateThinking(6,'Reading tests','<p>Trace the updated fixture.</p>');
+    expect(summary.querySelector('details')).toBe(disclosure);
+    expect(disclosure.open).toBe(true);
+    expect(disclosure.querySelector('.session-execution-title')?.textContent).toBe('Reading tests');
+    expect(disclosure.querySelector('.markdown-body')?.textContent).toBe('Trace the updated fixture.');
+    updateThinking(7,'Checking output');
+    expect(summary.querySelector('summary')).toBeNull();
+    updateThinking(8,'Checking output','<p>Reported summary details.</p>');
+    expect(summary.querySelector<HTMLDetailsElement>('details')?.open).toBe(true);
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -1376,12 +1794,24 @@ test("sends and steers through the same composer while keeping the queue and sta
     const input = () => document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
     const type = (text: string) => { input().value = text; input().dispatchEvent(new window.Event("input")); };
     await vi.waitFor(() => expect(document.querySelector(".session-composer .session-primary")?.getAttribute("aria-label")).toBe("追加到当前轮次"));
+    const send = document.querySelector<HTMLButtonElement & {tooltipDetail():string}>(".session-composer .session-primary")!;
+    expect(send.getAttribute("data-tooltip-detail-shortcut")).toBe("Control+Enter Meta+Enter");
+    expect(send.tooltipDetail()).toBe("发送排队消息");
     type("Steer via Send");
     input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
     const pressEnter = (modifiers: object = {}) => input().dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key:"Enter",...modifiers}));
     type("Steer via shortcut"); pressEnter();
     type("Next turn Ctrl"); pressEnter({ctrlKey:true});
-    type("Next turn Shift"); pressEnter({shiftKey:true});
+    type("Next turn Cmd"); pressEnter({metaKey:true});
+    type("/queue\nNext turn slash\n  Keep indentation"); pressEnter();
+    type("  /QU Next turn prefix");
+    input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
+    type("/queueing is ordinary text"); pressEnter();
+    type("/q  "); expect(send.disabled).toBe(true); pressEnter();
+    type("Draft line");
+    expect(pressEnter({shiftKey:true})).toBe(true);
+    expect(pressEnter({ctrlKey:true,isComposing:true})).toBe(true);
+    expect(input().value).toBe("Draft line");
     type("Late message");
     input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
     await vi.waitFor(() => expect(document.querySelector('[aria-label="恢复到输入框"]')).not.toBeNull());
@@ -1389,12 +1819,207 @@ test("sends and steers through the same composer while keeping the queue and sta
       {action:"steer",turn:"running-turn",text:"Steer via Send"},
       {action:"steer",turn:"running-turn",text:"Steer via shortcut"},
       {action:"queue",turn:undefined,text:"Next turn Ctrl"},
-      {action:"queue",turn:undefined,text:"Next turn Shift"},
+      {action:"queue",turn:undefined,text:"Next turn Cmd"},
+      {action:"queue",turn:undefined,text:"Next turn slash\n  Keep indentation"},
+      {action:"queue",turn:undefined,text:"Next turn prefix"},
+      {action:"steer",turn:"running-turn",text:"/queueing is ordinary text"},
       {action:"steer",turn:"running-turn",text:"Late message"},
     ]);
     document.querySelector<HTMLButtonElement>('[aria-label="恢复到输入框"]')!.click();
     expect(input().value).toBe("Late message");
-    expect(posts).toHaveLength(5);
+    expect(posts).toHaveLength(8);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each(['ack-first','stream-first'])("keeps queued submissions in the queue through %s confirmation and sends directly after completion", async order => {
+  const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
+  const task = {id:'task-a',title:'Task',status:'running',project:{name:'project',root:'/project'},workspace,
+    queuedPrompts:[] as {id:string;text:string}[]};
+  const original = {id:'turn-a',status:'running',prompt:'Earlier',timeline:[],promptRequestId:undefined as string | undefined,final:false};
+  let turns = [original];
+  const posts: {payload:{request:string;action:string;text:string};resolve:(value:WorkspaceResponse)=>void}[] = [];
+  const json = (value: unknown) => ({ok:true,json:async () => value});
+  const f = client(null,'',workspace+'&task=task-a&pane=chat',async (url,init) => {
+    if (url.pathname === base+'/session') return json({csrf:'test-grant'});
+    if (url.pathname === base+'/tasks') return json({groups:[]});
+    if (url.pathname === base+'/task' || url.pathname === base+'/focus')
+      return json({task,head:turns.at(-1)!.id,headStatus:turns.at(-1)!.status,turns});
+    if (url.pathname === base+'/operation') return new Promise(resolve => posts.push({payload:JSON.parse(String(init?.body)),resolve}));
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },'/project',undefined,base);
+  try {
+    const {document} = f, Event = document.defaultView!.Event;
+    await vi.waitFor(() => expect(document.querySelector('[data-turn=turn-a]')).not.toBeNull());
+    const app = document.querySelector('agentbot-workspace') as HTMLElement & {sessions:{applyTail(value:unknown):void}};
+    const input = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
+    const submit = (text: string) => {
+      input.value = text; input.dispatchEvent(new Event('input'));
+      input.dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',ctrlKey:true}));
+    };
+    submit('Queued message');
+    const queue = document.querySelector<HTMLElement>('.session-prompt-queue')!, row = queue.firstElementChild;
+    expect(queue.hidden).toBe(false);
+    expect(row?.querySelector('.session-queued-prompt')?.textContent).toBe('Queued message');
+    expect(row?.querySelector<HTMLButtonElement>('.session-queue-edit')?.disabled).toBe(true);
+    expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    const request = posts[0]!.payload.request;
+    expect(posts[0]!.payload.action).toBe('queue');
+    const confirm = () => {
+      task.queuedPrompts = [{id:'workspace:'+request,text:'Queued message'}];
+      app.sessions.applyTail({task,turn:original});
+    };
+    if (order === 'stream-first') confirm();
+    posts[0]!.resolve(json({status:'accepted',queued:true}));
+    if (order === 'ack-first') {
+      await vi.waitFor(() => expect(f.fetcher.mock.calls.filter(([url]) => url.pathname === base+'/task').length).toBeGreaterThan(1));
+      expect(queue.firstElementChild).toBe(row);
+      expect(queue.hidden).toBe(false);
+      confirm();
+    }
+    expect(queue.children).toHaveLength(1);
+    expect(queue.firstElementChild).toBe(row);
+    expect(row?.querySelector<HTMLButtonElement>('.session-queue-edit')?.disabled).toBe(false);
+    expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
+
+    const queued = {...original,id:'queued-turn',prompt:'Queued message',promptRequestId:request};
+    task.queuedPrompts = []; turns = [original,queued];
+    app.sessions.applyTail({task,parent:original.id,turn:queued});
+    expect(queue.hidden).toBe(true);
+    expect(document.querySelector('[data-turn=queued-turn] .session-message-text')?.textContent).toBe('Queued message');
+    const completed = {...queued,status:'completed',final:true}; turns = [original,completed];
+    app.sessions.applyTail({task,turn:completed});
+    expect(document.querySelector('.session-composer .session-primary')?.getAttribute('data-tooltip-detail-shortcut')).toBe('Control+Enter Meta+Enter');
+    submit('Idle message');
+    expect(queue.hidden).toBe(true);
+    expect(document.querySelector('.session-outbox .session-message-text')?.textContent).toBe('Idle message');
+    await vi.waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1]!.payload.action).toBe('send');
+    posts[1]!.resolve(json({status:'accepted'}));
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("Ctrl+Enter joins the existing queue after a turn ends with Feishu delivery pending", async () => {
+  const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
+  const task = {id:'task-a',title:'Task',status:'ready',project:{name:'project',root:'/project'},workspace,
+    queuedPrompts:[{id:'earlier',text:'Already waiting'}]};
+  const completed = {id:'turn-a',status:'completed',prompt:'Previous turn',timeline:[],final:true,delivered:false};
+  const posts: {action:string;text:string}[] = [];
+  let finish: ((value: WorkspaceResponse) => void) | undefined;
+  const json = (value: unknown) => ({ok:true,json:async () => value});
+  const f = client(null,'',workspace+'&task=task-a&pane=chat',async (url,init) => {
+    if (url.pathname === base+'/session') return json({csrf:'test-grant'});
+    if (url.pathname === base+'/tasks') return json({groups:[]});
+    if (url.pathname === base+'/task' || url.pathname === base+'/focus')
+      return json({task,head:completed.id,headStatus:completed.status,turns:[completed]});
+    if (url.pathname === base+'/operation') {
+      posts.push(JSON.parse(String(init?.body)));
+      return new Promise(resolve => { finish = resolve; });
+    }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },'/project',undefined,base);
+  try {
+    const {document} = f, Event = document.defaultView!.Event;
+    await vi.waitFor(() => expect(document.querySelector('.session-queued-prompt')?.textContent).toBe('Already waiting'));
+    expect(document.querySelector('[data-turn=turn-a]')?.textContent).toContain('飞书待投递');
+    expect(document.querySelector('.session-composer .session-primary')?.getAttribute('data-tooltip-detail-shortcut')).toBe('Control+Enter Meta+Enter');
+    const input = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
+    input.value = 'Next in queue'; input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',ctrlKey:true}));
+    expect([...document.querySelectorAll('.session-queued-prompt')].map(row => row.textContent)).toEqual(['Already waiting','Next in queue']);
+    expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
+    await vi.waitFor(() => expect(posts).toEqual([expect.objectContaining({action:'queue',text:'Next in queue'})]));
+    finish?.(json({status:'accepted',queued:true}));
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("moves queued submissions to chat when execution starts before acknowledgement without requeueing on a late response", async () => {
+  const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
+  const task = {id:'task-a',title:'Task',status:'running',project:{name:'project',root:'/project'},workspace};
+  const original = {id:'turn-a',status:'running',prompt:'Earlier',timeline:[]};
+  let snapshot: Record<string,unknown> = {task,head:original.id,headStatus:original.status,turns:[original]};
+  let submitted: {request:string} | undefined, finish: ((value:WorkspaceResponse)=>void) | undefined;
+  const json = (value: unknown) => ({ok:true,json:async () => value});
+  const f = client(null,'',workspace+'&task=task-a&pane=chat',async (url,init) => {
+    if (url.pathname === base+'/session') return json({csrf:'test-grant'});
+    if (url.pathname === base+'/tasks') return json({groups:[]});
+    if (url.pathname === base+'/task') return json(snapshot);
+    if (url.pathname === base+'/operation') {
+      submitted = JSON.parse(String(init?.body));
+      return new Promise(resolve => { finish = resolve; });
+    }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },'/project',undefined,base);
+  try {
+    const {document} = f, Event = document.defaultView!.Event;
+    await vi.waitFor(() => expect(document.querySelector('[data-turn=turn-a]')).not.toBeNull());
+    const app = document.querySelector('agentbot-workspace') as HTMLElement & {sessions:{applyTail(value:unknown):void;
+      messages(task:string):Map<string,{accepted?:boolean}>}};
+    const input = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
+    input.value = 'Queued message'; input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',ctrlKey:true}));
+    await vi.waitFor(() => expect(submitted).toBeDefined());
+    const pending = {...original,id:'pending_queued',status:'starting',prompt:'Queued message',promptRequestId:submitted!.request};
+    snapshot = {task,head:pending.id,headStatus:pending.status,turns:[original,pending]};
+    app.sessions.applyTail({task,parent:original.id,turn:pending});
+    const queue = document.querySelector<HTMLElement>('.session-prompt-queue')!;
+    expect(queue.hidden).toBe(true);
+    expect(document.querySelector('[data-turn=pending_queued] .session-message-text')?.textContent).toBe('Queued message');
+    expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
+    expect(app.sessions.messages('task-a').get(submitted!.request)?.accepted).not.toBe(true);
+    finish!(json({status:'accepted',queued:true}));
+    await vi.waitFor(() => expect(f.fetcher.mock.calls.filter(([url]) => url.pathname === base+'/task').length).toBeGreaterThan(1));
+    expect(queue.hidden).toBe(true);
+    app.sessions.applyTail({task,turn:{...pending,id:'queued-turn',status:'running'}});
+    expect(queue.hidden).toBe(true);
+    expect(document.querySelector('[data-turn=pending_queued]')).toBeNull();
+    expect(document.querySelectorAll('[data-turn=queued-turn] .session-message.user')).toHaveLength(1);
+    expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("retries a /queue prefix with only an attachment in place and handles completion during submission", async () => {
+  const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
+  const task = {id:'task-a',title:'Task',status:'running',project:{name:'project',root:'/project'},workspace};
+  let turn = {id:'turn-a',status:'running',prompt:'Earlier',timeline:[]};
+  const posts: {payload:{request:string;action:string;text:string;images:string[]};resolve:(value:WorkspaceResponse)=>void;reject:(error:Error)=>void}[] = [];
+  const json = (value: unknown) => ({ok:true,json:async () => value});
+  const f = client(null,'',workspace+'&task=task-a&pane=chat',async (url,init) => {
+    if (url.pathname === base+'/session') return json({csrf:'test-grant'});
+    if (url.pathname === base+'/tasks') return json({groups:[]});
+    if (url.pathname === base+'/task') return json({task,head:turn.id,headStatus:turn.status,turns:[turn]});
+    if (url.pathname === base+'/operation') return new Promise((resolve,reject) => posts.push({payload:JSON.parse(String(init?.body)),resolve,reject}));
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },'/project',undefined,base);
+  try {
+    const {document} = f, Event = document.defaultView!.Event;
+    await vi.waitFor(() => expect(document.querySelector('[data-turn=turn-a]')).not.toBeNull());
+    const input = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
+    input.dispatchEvent(Object.assign(new Event('paste',{bubbles:true,cancelable:true}),{
+      clipboardData:{files:[new File(['image'],'picture.png',{type:'image/png'})]},
+    }));
+    input.value = '/que'; input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter'}));
+    const queue = document.querySelector<HTMLElement>('.session-prompt-queue')!, row = queue.firstElementChild;
+    expect(row?.querySelector<HTMLElement>('.session-queue-attachment')?.hidden).toBe(false);
+    expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    posts[0]!.reject(Object.assign(new Error('Not submitted'),{status:400}));
+    await vi.waitFor(() => expect(queue.querySelector('[aria-label="重试排队"]')).not.toBeNull());
+    expect(queue.firstElementChild).toBe(row);
+    expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
+    queue.querySelector<HTMLButtonElement>('[aria-label="重试排队"]')!.click();
+    await vi.waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1]!.payload).toEqual(posts[0]!.payload);
+    expect(posts[1]!.payload.text).toBe('');
+    expect(posts[1]!.payload.images).toEqual([Buffer.from('image').toString('base64')]);
+    expect(queue.firstElementChild).toBe(row);
+    expect(queue.querySelector('[aria-label="重试排队"]')).toBeNull();
+    turn = {...turn,status:'completed'};
+    posts[1]!.resolve(json({status:'accepted'}));
+    await vi.waitFor(() => expect(queue.hidden).toBe(true));
+    expect(document.querySelector('.session-outbox .session-message-text')).toBeNull();
+    expect(document.querySelector('.session-outbox img')).not.toBeNull();
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -1445,23 +2070,27 @@ test("restores a queued prompt above the composer and schedules the current draf
     await vi.waitFor(() => expect(editor.value).toBe(""));
     expect(document.querySelectorAll(".session-draft-images .session-image-tile")).toHaveLength(0);
     dialog.close(); editor.value = "Idle shortcut"; editor.dispatchEvent(new window.Event("input"));
-    editor.dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key:"Enter",shiftKey:true}));
+    editor.dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key:"Enter",ctrlKey:true}));
     await vi.waitFor(() => expect(sent).toMatchObject({action:"send",task:"task-a",text:"Idle shortcut"}));
   } finally { f.document.body.replaceChildren(); }
 });
 
 test("numbers queued messages, marks attachments and edits the full content in place", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const first = {id:"first",text:"First",revision:"first-revision"};
+  const second = {id:"second",text:"Short preview",hasAttachments:true,editText:"Original text",revision:"older-revision"};
   const task = {id:"task-a",title:"Task",status:"ready",project:{name:"project",root:"/project"},workspace,
-    queuedPrompts:[{id:"first",text:"First"},{id:"second",text:"Short preview",hasAttachments:true}]};
-  const fullText = "This is the complete queued message, rather than its queue preview.";
+    queuedPrompts:[first,second]};
+  const fullText = "Complete queued message ".repeat(15).trimEnd() + "\nWith multiple lines.";
+  let finishFocus: ((snapshot: unknown) => void) | undefined;
   let saved: Record<string,unknown> | undefined;
   const f = client(null,"",workspace+"&task=task-a",async (url,init) => ({ok:true,json:async()=>{
     if (url.pathname === base+"/session") return {csrf:"test-grant"};
     if (url.pathname === base+"/task") return {task,turns:[]};
+    if (url.pathname === base+"/focus") return new Promise(resolve => { finishFocus = resolve; });
     if (url.pathname === base+"/queue/edit") {
-      if (init?.method === "POST") { saved=JSON.parse(String(init.body)); return {id:"second",text:saved!.text,hasAttachments:true}; }
-      return {text:fullText,revision:"original-revision"};
+      if (init?.method === "POST") { saved=JSON.parse(String(init.body)); return {id:"second",text:saved!.text,hasAttachments:true,revision:"saved-revision"}; }
+      throw new Error("Queued text should already be cached");
     }
     return {groups:[]};
   }}),"/project",undefined,base);
@@ -1470,19 +2099,113 @@ test("numbers queued messages, marks attachments and edits the full content in p
     await vi.waitFor(() => expect(document.querySelectorAll(".session-queue-edit")).toHaveLength(2));
     expect([...document.querySelectorAll(".session-queue-number")].map(node=>node.textContent)).toEqual(["1.","2."]);
     expect(document.querySelectorAll(".session-queue-attachment:not([hidden])")).toHaveLength(1);
+    const stream = f.eventSources[0]!;
+    stream.emit("sync");
+    await vi.waitFor(() => expect(finishFocus).toBeDefined());
+    const generation = JSON.parse(String(f.fetcher.mock.calls.find(([url]) => url.pathname === base+"/focus")![1]?.body)).generation;
+    stream.emit("tail", {taskId:task.id,generation,value:{queued:2,queuedPrompts:[first,{...second,editText:fullText,revision:"latest-revision"}]}},3);
+    stream.emit("tail", {taskId:task.id,generation,value:{task:{title:"Task updated"}}},4);
+    finishFocus!({task,turns:[],version:2});
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Task updated"));
     const composer = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
     composer.value = "Unsent draft";
     document.querySelectorAll<HTMLButtonElement>(".session-queue-edit")[1]!.click();
     const edit = document.querySelector<HTMLTextAreaElement>(".session-queue-edit-form textarea")!;
-    await vi.waitFor(() => expect(edit.value).toBe(fullText));
+    expect(edit.value).toBe(fullText);
+    expect(edit.disabled).toBe(false);
+    expect(document.querySelector(".session-queue-edit-note")?.textContent).toBe("");
     edit.value = "Edited body";
     edit.closest("form")!.dispatchEvent(new document.defaultView!.Event("submit",{cancelable:true}));
     await vi.waitFor(() => expect(document.querySelector(".session-queue-edit-form")).toBeNull());
-    expect(saved).toEqual({task:"task-a",prompt:"second",revision:"original-revision",text:"Edited body"});
+    expect(saved).toEqual({task:"task-a",prompt:"second",revision:"latest-revision",text:"Edited body"});
+    expect(f.fetcher.mock.calls.filter(([url]) => url.pathname === base+"/queue/edit")).toHaveLength(1);
     expect([...document.querySelectorAll(".session-queued-prompt")].map(node=>node.textContent)).toEqual(["First","Edited body"]);
     expect(document.querySelectorAll(".session-queue-attachment:not([hidden])")).toHaveLength(1);
     expect(composer.value).toBe("Unsent draft");
   } finally { f.document.body.replaceChildren(); }
+});
+
+test("sends a selected queue row immediately while keeping the draft and other queued messages", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const first = {id:"first",text:"First",revision:"first-revision"};
+  const second = {id:"second",text:"Send this now",revision:"second-revision",hasAttachments:true};
+  const task = {id:"task-a",title:"Task",status:"running",project:{name:"project",root:"/project"},workspace,
+    queuedPrompts:[first,second]};
+  const original = {id:"running",status:"running",timeline:[]};
+  const sentTurn = {...original,prompt:second.text,promptFiles:[{name:"notes.txt"}]};
+  let waitForConversation = false, finishConversation!: (value: unknown) => void;
+  let sent: unknown, finish!: (value: unknown) => void;
+  const f = client(null,"",workspace+"&task=task-a",async (url,init) => ({ok:true,json:async()=>{
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return waitForConversation
+      ? new Promise(resolve => { finishConversation = resolve; })
+      : {task,head:original.id,turns:[original]};
+    if (url.pathname === base+"/queue/send") {
+      sent = JSON.parse(String(init?.body));
+      return new Promise(resolve => { finish = resolve; });
+    }
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  try {
+    const arrows = () => f.document.querySelectorAll<HTMLButtonElement>(".session-send-queued");
+    await vi.waitFor(() => expect(arrows()).toHaveLength(2));
+    const input = f.document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    input.value = "Keep the draft";
+    arrows()[1]!.click(); arrows()[1]!.click();
+    expect(arrows()[1]!.disabled).toBe(true);
+    await vi.waitFor(() => expect(sent).toMatchObject({task:"task-a",prompt:"second",revision:"second-revision",request:expect.any(String)}));
+    expect(f.fetcher.mock.calls.filter(([url]) => url.pathname === base+"/queue/send")).toHaveLength(1);
+    const queueRow = arrows()[1]!.closest("li")!;
+    const remove = queueRow.remove.bind(queueRow);
+    queueRow.remove = () => {
+      expect(f.document.querySelector(".session-chat-body .session-message-text")?.textContent).toBe(second.text);
+      remove();
+    };
+    waitForConversation = true; finish({status:"accepted"});
+    await vi.waitFor(() => expect(finishConversation).toBeTypeOf("function"));
+    expect(queueRow.isConnected).toBe(true);
+    expect(queueRow.textContent).toContain("发送中");
+    expect(arrows()).toHaveLength(2);
+    finishConversation({task:{...task,queuedPrompts:[first]},head:sentTurn.id,turns:[sentTurn]});
+    await vi.waitFor(() => expect(arrows()).toHaveLength(1));
+    expect(f.document.querySelector(".session-queued-prompt")?.textContent).toBe("First");
+    expect(input.value).toBe("Keep the draft");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("keeps a dispatched queue row until a missing page of chat turns has been rendered", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const queued = {id:"local-prompt",text:"Start from the shared queue",revision:"saved-revision"};
+  const task = {id:"task-a",title:"Task",status:"running",project:{name:"project",root:"/project"},workspace,queuedPrompts:[queued]};
+  const original = {id:"last-loaded",status:"completed",timeline:[]};
+  const middle = {id:"other-turn",status:"completed",timeline:[]};
+  const next = {id:"dequeued",status:"starting",prompt:queued.text,timeline:[]};
+  let finishPage!: (value: unknown) => void;
+  const {document} = client(null,"",workspace+"&task=task-a",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return url.searchParams.has("after")
+      ? new Promise(resolve => { finishPage = resolve; }) : {task,head:original.id,turns:[original]};
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  try {
+    await vi.waitFor(() => expect(document.querySelector(".session-queued-prompt")?.textContent).toBe(queued.text));
+    const app = document.querySelector("agentbot-workspace") as HTMLElement & {sessions:{applyTail(value:unknown):void}};
+    const row = document.querySelector(".session-prompt-queue li")!;
+    const remove = row.remove.bind(row);
+    row.remove = () => {
+      expect(document.querySelector("[data-turn=dequeued] .session-message-text")?.textContent).toBe(queued.text);
+      remove();
+    };
+    app.sessions.applyTail({turn:original,queued:0,queuedPrompts:[{...queued,dispatching:true}]});
+    expect(row.textContent).toContain("发送中");
+    expect(row.querySelector<HTMLButtonElement>(".session-send-queued")?.disabled).toBe(true);
+    app.sessions.applyTail({turn:next,parent:middle.id,queued:0,queuedPrompts:[]});
+    await vi.waitFor(() => expect(finishPage).toBeTypeOf("function"));
+    expect(row.isConnected).toBe(true);
+    expect(document.querySelector("[data-turn=dequeued]")).toBeNull();
+    finishPage({task:{...task,queuedPrompts:[]},head:next.id,turns:[middle,next]});
+    await vi.waitFor(() => expect(row.isConnected).toBe(false));
+  } finally { document.body.replaceChildren(); }
 });
 
 test("keeps the posted message and visible chat nodes through turn promotion and streaming commentary", async () => {
@@ -1511,18 +2234,32 @@ test("keeps the posted message and visible chat nodes through turn promotion and
     await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+'/focus')).toBe(true));
     const editor = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
     const badge = document.querySelector('.session-chat-meta .session-state');
+    const chat = document.querySelector<HTMLElement>('.session-chat-body')!;
+    const earlier = document.querySelector<HTMLElement>('[data-turn=previous]')!;
+    let contentHeight = 600, scrollTop = 0;
+    Object.defineProperties(chat,{
+      clientHeight:{value:300},scrollHeight:{get:() => contentHeight},
+      scrollTop:{get:() => scrollTop,set:(top:number) => {scrollTop = Math.min(top,contentHeight-300);}},
+    });
+    chat.getBoundingClientRect = () => ({top:0,bottom:300}) as DOMRect;
+    earlier.getBoundingClientRect = () => ({top:-scrollTop,bottom:460-scrollTop}) as DOMRect;
     editor.value = 'Hello'; editor.dispatchEvent(new Event('input'));
     editor.closest('form')!.dispatchEvent(new Event('submit',{cancelable:true}));
     await vi.waitFor(() => expect(submitted).toBeDefined());
-    const bubble = document.querySelector('.session-outbox .session-message.user');
+    const article = document.querySelector('.session-outbox > article.session-turn')!;
+    const bubble = article.querySelector('.session-message.user');
     expect(bubble).not.toBeNull();
+    expect(chat.scrollTop).toBe(300);
     const tail = (version: number, turn: unknown) => f.eventSources[0]!.emit('tail',{
       taskId:task.id,generation:1,value:{task,parent:'previous',turn},
     },version);
     const pending = {id:'pending_example',status:'starting',prompt:'Hello',promptRequestId:submitted!.request,timeline:[]};
     tail(2,pending);
     await vi.waitFor(() => expect(document.querySelector('[data-turn=pending_example] .session-message.user')).toBe(bubble));
-    const article = document.querySelector('[data-turn=pending_example]')!;
+    expect(document.querySelector('[data-turn=pending_example]')).toBe(article);
+    expect(article.previousElementSibling).toBe(earlier);
+    expect(article.querySelector<HTMLElement>('.session-turn-meta')?.hidden).toBe(true);
+    expect(article.querySelector('.session-pending-output')?.textContent).toBe('正在启动 Agent');
     const progress = {id:'commentary:a',kind:'assistant',rich:{html:'<p>First</p><p><img src="/fixture.png"></p>'}};
     const running = {...pending,id:'real',status:'running',timeline:[progress]};
     tail(3,running);
@@ -1532,11 +2269,30 @@ test("keeps the posted message and visible chat nodes through turn promotion and
     expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.has('after'))).toBe(false);
     const commentary = article.querySelector('.session-commentary')!;
     const paragraph = commentary.querySelector('p'), image = commentary.querySelector('img');
+    contentHeight = 900;
     tail(4,{...running,timeline:[{...progress,rich:{html:'<p>First and second</p><p><img src="/fixture.png"></p>'}}]});
+    expect(chat.scrollTop).toBe(600);
+    expect(document.querySelector<HTMLElement>('.session-jump')?.hidden).toBe(true);
     expect(article.querySelector('.session-commentary')).toBe(commentary);
     expect(commentary.querySelector('p')).toBe(paragraph);
     expect(commentary.querySelector('img')).toBe(image);
     expect(paragraph?.textContent).toBe('First and second');
+    chat.scrollTop = 200;
+    chat.onscroll?.(new Event('scroll'));
+    contentHeight = 1000;
+    tail(5,{...running,timeline:[{...progress,rich:{html:'<p>Still streaming</p><p><img src="/fixture.png"></p>'}}]});
+    expect(chat.scrollTop).toBe(200);
+    expect(document.querySelector<HTMLElement>('.session-jump')?.hidden).toBe(false);
+    finish(json({status:'accepted'}));
+    editor.value = 'Follow up'; editor.dispatchEvent(new Event('input'));
+    editor.closest('form')!.dispatchEvent(new Event('submit',{cancelable:true}));
+    const steer = article.querySelectorAll('.session-user-row')[1];
+    expect(steer?.querySelector('.session-message-text')?.textContent).toBe('Follow up');
+    expect(steer?.previousElementSibling).toBe(commentary);
+    expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
+    tail(6,{...running,timeline:[progress,{id:'steer',kind:'user',text:'Follow up',requestId:submitted!.request}]});
+    expect(article.querySelectorAll('.session-user-row')[1]).toBe(steer);
+    expect(steer?.previousElementSibling).toBe(commentary);
   } finally { finish?.(json({status:'accepted'})); f.document.body.replaceChildren(); }
 });
 
@@ -1600,9 +2356,32 @@ test("uses tool kind icons and keeps quiet error labels and timing inside expand
   } finally { f.document.body.replaceChildren(); }
 });
 
-test("shows file changes and opens a Git Diff from the tool's file path", async () => {
+test("numbers chat code blocks while preserving blank lines, highlighted tokens and source text", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const text = "const text = `one\ntwo`;\n\nuse(text);\n";
+  const code = '<pre><code class="language-js"><span class="hljs-keyword">const</span> text = <span class="hljs-string">`one\ntwo`</span>;\n\nuse(text);\n</code></pre>';
+  const task = {id:"task-a",title:"Task",status:"ready",project:{name:"project",root:"/project"},workspace};
+  const {document} = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,turns:[{id:"turn",status:"completed",timeline:[],prompt:"Code",answer:{html:code}}]};
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  try {
+    const block = () => document.querySelector(".markdown-body pre code.session-code-lines");
+    await vi.waitFor(() => expect(block()).not.toBeNull());
+    const lines = [...block()!.querySelectorAll(".session-code-line")];
+    expect(lines.map(line => line.getAttribute("data-line"))).toEqual(["1","2","3","4"]);
+    expect(lines[0]?.querySelector(".hljs-string")?.textContent).toBe("`one");
+    expect(lines[1]?.querySelector(".hljs-string")?.textContent).toBe("two`");
+    expect(lines[2]?.textContent).toBe("");
+    expect(block()?.textContent).toBe(text);
+  } finally { document.body.replaceChildren(); }
+});
+
+test("switches between Git scopes and the recorded tool patch in the same Diff tab", async () => {
   const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
   const patch = '@@ -1 +1 @@\n-const name = "old";\n+const name = "<updated>";';
+  const patchId = 'a'.repeat(32), reference = JSON.stringify(['turn-a','edit',patchId]);
   const f = client(null,'',workspace+'&task=task-a&pane=chat',async url => {
     const json = (data: unknown) => ({ok:true,json:async () => data});
     if (url.pathname === base+'/session') return json({ csrf:'test-grant' });
@@ -1612,15 +2391,18 @@ test("shows file changes and opens a Git Diff from the tool's file path", async 
       turns:[{id:'turn-a',status:'completed',timeline:[{id:'tools:edit',kind:'execution',title:'Tools',
         tools:[{id:'edit',kind:'file_change',title:'修改 2 个文件',status:'completed'}]}]}],
     });
-    if (url.pathname === base+'/tool') return json({ files:[
-      {name:'src/main.ts',entry:'src/main.ts',original:'src/old name.ts',additions:1,deletions:1,patch,
-        patchHtml:highlightRecordedPatch(patch,'src/main.ts','src/old name.ts')},
-      {name:'../outside.ts'},
-    ] });
-    if (url.searchParams.get('api') === 'diff') return json({ html:'<pre class="code">Diff content</pre>' });
+    if (url.pathname === base+'/tool') {
+      if (url.searchParams.get('patch')) return json({ html:renderRecordedDiff(patch,'src/main.ts','src/old name.ts') });
+      return json({ files:[
+        {name:'src/main.ts',entry:'src/main.ts',original:'src/old name.ts',additions:1,deletions:1,patch,patchId,
+          patchHtml:highlightRecordedPatch(patch,'src/main.ts','src/old name.ts')},
+        {name:'src/other.ts',entry:'src/other.ts'},
+      ] });
+    }
+    if (url.searchParams.get('api') === 'diff') return json({ html:'<pre class="code">Diff '+url.searchParams.get('mode')+'</pre>' });
     return json({ entries:[], total:0, page:0, totalPages:1 });
   },'/project',undefined,base);
-  let diffHref: string;
+  let diffHref: string, legacyHref: string, tabId: string;
   try {
     const {document} = f;
     await vi.waitFor(() => expect(document.querySelector('[data-tool=edit]')).not.toBeNull());
@@ -1632,29 +2414,81 @@ test("shows file changes and opens a Git Diff from the tool's file path", async 
     }
     await vi.waitFor(() => expect(tool.querySelector('.session-tool-files')).not.toBeNull());
     const section = tool.querySelector('.session-tool-files')!;
-    expect([...section.querySelectorAll('.session-tool-file-name')].map(name => name.textContent)).toEqual(['src/main.ts','../outside.ts']);
-    expect(section.querySelectorAll('a[href]')).toHaveLength(1);
+    expect([...section.querySelectorAll('.session-tool-file-name')].map(name => name.textContent)).toEqual(['src/main.ts','src/other.ts']);
+    const inline = section.querySelector<HTMLDetailsElement>('.session-tool-file-patch')!;
+    expect(inline.open).toBe(false);
+    inline.querySelector<HTMLElement>('summary .session-tool-file-name')!.dispatchEvent(new document.defaultView!.Event('click',{bubbles:true,cancelable:true}));
+    expect(inline.open).toBe(true);
+    expect(document.querySelector('select[aria-label="Diff 范围"]')).toBeNull();
     const link = section.querySelector<HTMLAnchorElement>('a[href]')!;
-    diffHref = link.getAttribute('href')!;
-    const href = new URL(diffHref);
+    const href = new URL(link.getAttribute('href')!);
     expect(href.pathname).toBe(base);
-    expect(Object.fromEntries(href.searchParams)).toEqual({task:'task-a',entry:'src/main.ts',kind:'diff',original:'src/old name.ts'});
+    expect(Object.fromEntries(href.searchParams)).toEqual({task:'task-a',entry:'src/other.ts',kind:'diff'});
     expect(section.querySelector('.session-tool-file-counts')?.textContent).toBe('+1−1');
     expect(section.querySelector('pre')?.textContent).toBe(patch);
     expect(section.querySelector('pre .hljs-addition .hljs-keyword')?.textContent).toBe('const');
+    expect(section.querySelector('pre .session-code-deleted')?.getAttribute('data-old-line')).toBe('1');
+    expect(section.querySelector('pre .session-code-added')?.getAttribute('data-line')).toBe('1');
     expect(section.querySelector('pre updated')).toBeNull();
     expect(tool.textContent).not.toContain('该工具暂无输出');
     const click = (ctrlKey: boolean) => link.dispatchEvent(Object.assign(new document.defaultView!.Event('click',{bubbles:true,cancelable:true}),{button:0,ctrlKey}));
     expect(click(true)).toBe(true);
     expect(click(false)).toBe(false);
-    await vi.waitFor(() => expect(f.files.querySelector('.content-body')?.textContent).toBe('Diff content'));
-    expect(f.history.state?.route.tab).toMatchObject({ path:'src/main.ts', kind:'diff', original:'src/old name.ts' });
+    await vi.waitFor(() => expect(f.files.querySelector('.content-body')?.textContent).toBe('Diff all'));
+    expect(f.history.state?.route.tab).toMatchObject({ path:'src/other.ts', kind:'diff', mode:'all' });
+    const files = f.files as typeof f.files & {openFile(path:string,kind:string):void};
+    files.openFile('src/main.ts','diff');
+    const scope = () => f.files.querySelector<HTMLSelectElement>('select[aria-label="Diff 范围"]')!;
+    await vi.waitFor(() => expect(f.history.state?.route.tab).toMatchObject({path:'src/main.ts',mode:'all'}));
+    tabId = f.files.querySelector<HTMLElement>('.file-tab.is-active')!.dataset.key!;
+    expect(scope().querySelector<HTMLOptionElement>('option[value=recorded]')?.disabled).toBe(true);
+    inline.querySelector<HTMLButtonElement>('.session-tool-patch-open')!.click();
+    await vi.waitFor(() => expect(f.files.querySelector('.content-body #L1 .diff-text')?.textContent).toBe('const name = "<updated>";'));
+    expect([...scope().querySelectorAll('option')].map(option=>option.textContent)).toEqual(['全部','已暂存','未暂存','本次修改']);
+    expect(scope().value).toBe('recorded');
+    expect(f.history.state?.route.tab).toMatchObject({ id:tabId,path:'src/main.ts',kind:'diff',mode:'recorded',patch:reference });
+    expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+'/tool' && url.searchParams.get('tool') === 'edit' && url.searchParams.get('patch') === patchId)).toBe(true);
+    expect(f.files.querySelectorAll('.file-tab')).toHaveLength(2);
+    const changeScope = (mode: string) => {
+      const select = scope();
+      for (const option of select.querySelectorAll('option')) option.toggleAttribute('selected',option.value === mode);
+      select.dispatchEvent(new document.defaultView!.Event('change'));
+    };
+    for (const mode of ['staged','unstaged','all']) {
+      changeScope(mode);
+      await vi.waitFor(() => expect(f.files.querySelector('.content-body')?.textContent).toBe('Diff '+mode));
+      expect(f.history.state?.route.tab).toMatchObject({id:tabId,mode,patch:reference});
+      expect(scope().querySelector<HTMLOptionElement>('option[value=recorded]')?.disabled).toBe(false);
+    }
+    changeScope('recorded');
+    await vi.waitFor(() => expect(f.files.querySelector('.content-body #L1 .diff-text')?.textContent).toBe('const name = "<updated>";'));
+    changeScope('all');
+    await vi.waitFor(() => expect(f.files.querySelector('.content-body')?.textContent).toBe('Diff all'));
+    diffHref = f.location.href;
+    const legacy = new URL(diffHref), patchTabId = '1'.repeat(16);
+    legacy.searchParams.delete('patch');
+    legacy.hash = 'workspace='+encodeURIComponent(JSON.stringify({v:1,tabs:[
+      {id:tabId,path:'src/main.ts',kind:'diff'},
+      {id:patchTabId,path:'src/main.ts',kind:'diff',mode:'recorded',patch:reference},
+    ],recentTabs:[patchTabId,tabId]}));
+    legacyHref = legacy.href;
   } finally { f.document.body.replaceChildren(); }
   const reopened = client(null,'',diffHref,f.fetcher,'',undefined,base);
   try {
-    await vi.waitFor(() => expect(reopened.document.querySelector('workspace-files:not([hidden]) .content-body')?.textContent).toBe('Diff content'));
-    expect(reopened.history.state?.route.tab).toMatchObject({ path:'src/main.ts', kind:'diff', original:'src/old name.ts' });
+    await vi.waitFor(() => expect(reopened.document.querySelector('workspace-files:not([hidden]) .content-body')?.textContent).toBe('Diff all'));
+    const panel = reopened.document.querySelector('workspace-files:not([hidden])')!;
+    expect(panel.querySelector<HTMLElement>('.file-tab.is-active')?.dataset.key).toBe(tabId);
+    expect(panel.querySelector<HTMLSelectElement>('select[aria-label="Diff 范围"]')?.value).toBe('all');
+    expect(panel.querySelector<HTMLOptionElement>('option[value=recorded]')?.disabled).toBe(false);
   } finally { reopened.document.body.replaceChildren(); }
+  const migrated = client(null,'',legacyHref,f.fetcher,'',undefined,base);
+  try {
+    await vi.waitFor(() => expect(migrated.document.querySelector('workspace-files:not([hidden]) .content-body')?.textContent).toBe('Diff all'));
+    const panel = migrated.document.querySelector('workspace-files:not([hidden])')!;
+    expect(panel.querySelector<HTMLElement>('.file-tab.is-active')?.dataset.key).toBe(tabId);
+    expect(panel.querySelectorAll('.file-tab')).toHaveLength(1);
+    expect(panel.querySelector<HTMLOptionElement>('option[value=recorded]')?.disabled).toBe(false);
+  } finally { migrated.document.body.replaceChildren(); }
 });
 
 test("shows files and plan separately and acts on the final answer's exact turn", async () => {
@@ -1667,8 +2501,11 @@ test("shows files and plan separately and acts on the final answer's exact turn"
     if (url.pathname === base+"/session") return json({csrf:"test-grant"});
     if (url.pathname === base+"/tasks") return json({groups:[]});
     if (url.pathname === base+"/task") return json({task:{...task,id:url.searchParams.get("task"),title:url.searchParams.get("task")==="branch"?"Branch":"Task"},
-      head:"earlier",plan,turns:[{id:"earlier",timeline:[],status:"completed",final:true,hasDetails:true,fileChangeCount:2,
-        answer:{html:"<p>Answer excerpt</p>"},answerExport:true,previewUrl}]});
+      head:"earlier",plan,turns:[{id:"stopped",timeline:[],status:"cancelled",completedAt:1_700_000_005_000,durationMs:5000},
+        {id:"earlier",timeline:[],status:"completed",final:true,hasDetails:true,fileChangeCount:2,
+          answer:{html:"<p>Answer excerpt</p>"},answerExport:true,previewUrl,completedAt:1_700_000_083_000,durationMs:83000,
+          usage:[{text:"非缓存 1.2K tokens",title:"非缓存: 1,234 tokens"},{text:"总计 10K tokens"},
+            {text:"模型调用 3 次"},{text:"150 个工具"}]}]});
     if (url.pathname === base+"/detail") return json({changes:[
       {name:"src/app.ts",entry:"src/app.ts",additions:5,deletions:2},
       {name:"/external/other.ts",additions:1,deletions:0},
@@ -1682,6 +2519,24 @@ test("shows files and plan separately and acts on the final answer's exact turn"
     const copy = async (text: string | Promise<string>) => copied(await text);
     (document.defaultView! as unknown as { agentBotMarkdown: object }).agentBotMarkdown = {copy,download};
     await vi.waitFor(() => expect(document.querySelector(".session-plan-trigger")?.textContent).toBe("1/3"));
+    const toolbar = document.querySelector('[data-turn=earlier] .session-answer-actions')!;
+    expect([...toolbar.querySelectorAll("[data-answer-action]")].map(button => button.getAttribute("data-tooltip")))
+      .toEqual(["复制 Markdown","下载 Markdown","重置当前聊天到这一轮","从这一轮创建分支","分享 · 打开 Turn Preview"]);
+    const share = toolbar.querySelector<HTMLAnchorElement>('a[data-answer-action="share"]')!;
+    expect(share.getAttribute("href")).toBe(previewUrl);
+    expect(share.getAttribute("target")).toBe("_blank");
+    expect(share.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(toolbar.querySelector(".session-answer-ended time")?.getAttribute("datetime")).toBe("2023-11-14T22:14:43.000Z");
+    expect(toolbar.querySelector(".session-answer-elapsed")?.textContent).toBe("耗时 01:23");
+    const timing = toolbar.querySelector<HTMLElement & {tooltipDetail():string}>(".session-answer-timing")!;
+    expect([...timing.children].map(field => field.className)).toEqual(["session-answer-ended", "session-answer-elapsed"]);
+    expect(timing.getAttribute("tabindex")).toBe("0");
+    expect(timing.getAttribute("data-tooltip")).toBe("本轮统计");
+    expect(timing.tooltipDetail()).toBe("非缓存 1.2K tokens · 总计 10K tokens · 模型调用 3 次 · 150 个工具");
+    const stoppedToolbar = document.querySelector('[data-turn=stopped] .session-answer-actions')!;
+    expect(stoppedToolbar.querySelector("button")).toBeNull();
+    expect(stoppedToolbar.querySelector(".session-answer-elapsed")?.textContent).toBe("耗时 00:05");
+    expect(stoppedToolbar.querySelector(".session-answer-timing[data-tooltip]")).toBeNull();
     expect(document.querySelector(".session-plan-steps")?.textContent).toBe("InspectEditCheck");
     document.querySelector<HTMLButtonElement>(".session-plan-trigger")!.click();
     expect(document.querySelector(".session-plan-trigger")?.getAttribute("aria-expanded")).toBe("true");
@@ -1697,7 +2552,6 @@ test("shows files and plan separately and acts on the final answer's exact turn"
     const click = (action: string) => document.querySelector<HTMLButtonElement>(`.session-answer-actions [data-answer-action=${action}]`)!.click();
     click("copy"); await vi.waitFor(() => expect(copied).toHaveBeenCalledWith(markdown));
     click("download"); await vi.waitFor(() => expect(download).toHaveBeenCalledWith(markdown,"turn-earlier.md"));
-    click("share"); await vi.waitFor(() => expect(copied).toHaveBeenCalledWith(previewUrl));
     const mutations = () => f.fetcher.mock.calls.filter(([url])=>url.pathname===base+"/turn-action").map(([,init])=>JSON.parse(String(init?.body)));
     click("reset"); await vi.waitFor(() => expect(document.querySelector(".session-answer-actions [role=status]")?.textContent).toBe("已重置到这一轮"));
     click("fork");
@@ -1807,15 +2661,22 @@ test("loads log pages on scroll and keeps manually opened tools through the fina
     expect([logs.scrollTop,logs.scrollLeft]).toEqual([760,380]);
     expect(f.fetcher.mock.calls.at(-1)?.[0].searchParams.get('revision')).toBe('r1');
 
-    const latest = {...turn,timeline:[turn.timeline[0],{...turn.timeline[1],title:'Latest native heading'}]};
+    const idleIcon = group.querySelector('summary > svg')?.innerHTML;
+    const latest = {...turn,timeline:[turn.timeline[0],{...turn.timeline[1],title:'Latest native heading',tools:[
+      {id:'read',title:'Read',status:'completed'},{id:'working',title:'Check',status:'running'},
+    ]}]};
     app.sessions.applyTail({task,turn:{...latest,answer:{html:'<p>Streaming text</p>'}}});
     expect(group.open).toBe(true);
     expect(group.firstElementChild?.textContent).toContain('Latest native heading');
     expect(group.querySelector('[data-tool=read]')).toBe(tool);
+    expect(group.hasAttribute('data-tool-running')).toBe(true);
+    expect(group.querySelector('summary > svg')?.innerHTML).not.toBe(idleIcon);
     const final = {...latest,status:'completed',final:true,answer:{html:'<p>Final text</p>'}};
     app.sessions.applyTail({task,turn:final});
     expect(group.open).toBe(true); expect(tool.open).toBe(true);
     expect(tool.querySelector('.session-tool-output')).toBe(output);
+    expect(group.hasAttribute('data-tool-running')).toBe(false);
+    expect(group.querySelector('summary > svg')?.innerHTML).toBe(idleIcon);
     expect(document.querySelector('.session-message.assistant:last-of-type')?.textContent).toBe('Final text');
     expect(document.querySelector('.session-commentary')?.textContent).toBe('Progress stays visible.');
     const shortened = {...final,compact:true,timeline:[final.timeline[0]]};
@@ -1877,7 +2738,74 @@ test("delegates one tooltip to disabled controls and updates or dismisses it wit
   expect(tip.isConnected).toBe(false);
 });
 
-test("composer tooltips time out and show the send shortcut on the right", async () => {
+test("brings selection actions back on hover and dismisses them five seconds after leaving", async () => {
+  vi.useFakeTimers();
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",workspace,project:{name:"project",root:"/project"}};
+  const f = client(null,"file.ts",workspace+"&task=task-a&pane=files",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,turns:[]};
+    if (url.searchParams.get("api") === "file") return {html:'<div class="markdown-body"><p>Selected text and adjacent words</p></div>'};
+    return {entries:[],total:0,page:0,totalPages:1};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    const app = document.querySelector("agentbot-workspace")!;
+    await vi.waitFor(() => expect(app.querySelector(".markdown-body p")).not.toBeNull());
+    const paragraph = app.querySelector(".markdown-body p")!, text = paragraph.firstChild!;
+    const content = paragraph.closest(".content-body")!, actions = app.querySelector<HTMLElement>(".workspace-selection-actions")!;
+    f.files.dataset.view = "list"; // In wide layouts the preview remains visible beside the list.
+    const rect = {left:40,top:40,right:120,bottom:60,width:80,height:20};
+    Object.defineProperties(content, {
+      clientWidth:{value:600},clientHeight:{value:400},clientLeft:{value:0},clientTop:{value:0},
+      getBoundingClientRect:{value:() => ({left:0,top:0,right:600,bottom:400,width:600,height:400})},
+    });
+    let viewportWidth = 1280;
+    Object.defineProperties(document.documentElement,{clientWidth:{get:() => viewportWidth},clientHeight:{value:800}});
+    Object.defineProperty(actions,"getBoundingClientRect",{value:() => ({width:56,height:28})});
+    const range = {commonAncestorContainer:text,startContainer:text,endContainer:text,startOffset:0,endOffset:13,
+      cloneRange:() => range,collapse:() => {},selectNodeContents:() => {},setStart:() => {},setEnd:() => {},
+      intersectsNode:(node: Node) => node === paragraph,
+      getClientRects:() => [rect],getBoundingClientRect:() => rect};
+    let collapsed = false;
+    window.getSelection = () => ({rangeCount:1,isCollapsed:collapsed,getRangeAt:() => range,toString:() => "Selected text"} as unknown as Selection);
+    const moved = (x: number) => paragraph.dispatchEvent(Object.assign(new window.Event("pointermove",{bubbles:true}),
+      {pointerType:"mouse",buttons:0,clientX:x,clientY:50}));
+    const changed = () => document.dispatchEvent(new window.Event("selectionchange"));
+    changed();
+    expect(actions.hidden).toBe(false);
+    expect(actions.style.left).toBe("64px");
+    viewportWidth = 100;
+    window.dispatchEvent(new window.Event("resize"));
+    expect(actions.style.left).toBe("44px");
+    viewportWidth = 1280;
+    window.dispatchEvent(new window.Event("resize"));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(actions.hidden).toBe(true);
+
+    moved(150);
+    expect(actions.hidden).toBe(true);
+    moved(75);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(actions.hidden).toBe(false);
+    moved(150);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(actions.hidden).toBe(false);
+    moved(75);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(actions.hidden).toBe(false);
+    moved(150);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(actions.hidden).toBe(true);
+
+    moved(75);
+    expect(actions.hidden).toBe(false);
+    collapsed = true; changed();
+    expect(actions.hidden).toBe(true);
+  } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
+});
+
+test("composer tooltips time out and list the send and queue shortcuts on the right", async () => {
   vi.useFakeTimers();
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const f = client(null,"",workspace+"&task=task-a",async url => ({ok:true,json:async() => {
@@ -1907,7 +2835,12 @@ test("composer tooltips time out and show the send shortcut on the right", async
       expect(tip.querySelector("kbd")?.hasAttribute("hidden")).toBe(control !== send);
     }
     expect(tip.children[1]?.textContent).toBe("Enter");
-    await vi.advanceTimersByTimeAsync(2500);
+    expect(tip.querySelector(".workspace-tooltip-detail")?.textContent).toBe("发送排队消息");
+    expect(tip.querySelector("kbd.workspace-tooltip-detail-shortcut")?.textContent).toBe("Ctrl+Enter");
+    expect(tip.querySelector(".workspace-tooltip-note")?.textContent).toContain("/queue");
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(tip.hidden).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
     expect(tip.hidden).toBe(true);
     expect(send.hasAttribute("aria-describedby")).toBe(false);
     hover(send.querySelector("svg")!);
@@ -1916,7 +2849,63 @@ test("composer tooltips time out and show the send shortcut on the right", async
     hover(send,"pointerout"); hover(send);
     await vi.advanceTimersByTimeAsync(400);
     expect(tip.hidden).toBe(false);
+    hover(tip.firstElementChild!);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(tip.hidden).toBe(false);
+    const text = tip.firstElementChild!;
+    text.dispatchEvent(Object.assign(new window.Event("pointerdown",{bubbles:true}),{button:0,pointerId:1}));
+    text.dispatchEvent(new window.Event("click",{bubbles:true}));
+    expect(tip.hidden).toBe(false);
+    let collapsed = false;
+    window.getSelection = () => ({anchorNode:text.firstChild,focusNode:text.firstChild,isCollapsed:collapsed} as Selection);
+    document.dispatchEvent(new window.Event("selectionchange"));
+    hover(send);
+    window.dispatchEvent(Object.assign(new window.Event("pointerup"),{pointerId:1}));
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(tip.hidden).toBe(false);
+    collapsed = true;
+    document.dispatchEvent(new window.Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(tip.hidden).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(tip.hidden).toBe(true);
   } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
+});
+
+test("reveals shortcuts on visible buttons only while the platform modifier is held", async () => {
+  vi.useFakeTimers();
+  const {document} = client(), window = document.defaultView!;
+  try {
+    Object.defineProperty(window,"innerHeight",{value:800,configurable:true});
+    const search = document.querySelector<HTMLButtonElement>(".open-command-palette")!;
+    const locate = document.querySelector<HTMLButtonElement>(".locate-current-file")!;
+    const hints = document.querySelector<HTMLElement>(".workspace-shortcut-hints")!;
+    locate.setAttribute("aria-keyshortcuts","Control+K Meta+K");
+    const rect = {left:20,top:20,right:50,bottom:50,width:30,height:30};
+    for (const control of document.querySelectorAll<HTMLElement>("button,a,[role=button]")) {
+      Object.defineProperty(control,"getClientRects",{value:() => !control.hidden && (control === search || control === locate) ? [rect] : []});
+      Object.defineProperty(control,"getBoundingClientRect",{value:() => rect});
+    }
+    const key = (type: string, name: string) => window.dispatchEvent(Object.assign(new window.Event(type),{key:name}));
+    key("keydown","Control");
+    await vi.advanceTimersByTimeAsync(499);
+    expect(hints.hidden).toBe(true);
+    key("keyup","Control");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(hints.hidden).toBe(true);
+    locate.hidden = true;
+    key("keydown","Control");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(hints.hidden).toBe(false);
+    expect([...hints.querySelectorAll("kbd")].map(node => node.textContent)).toEqual(["Ctrl+P"]);
+    key("keyup","Control");
+    expect(hints.hidden).toBe(true);
+    expect(hints.childElementCount).toBe(0);
+    key("keydown","Control");
+    key("keydown","p");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(hints.hidden).toBe(true);
+  } finally { document.body.replaceChildren(); vi.useRealTimers(); }
 });
 
 test("text buttons skip duplicate tooltips and file rows show the path only when the name is clipped", async () => {
@@ -2011,7 +3000,7 @@ test.each([true, false])("Preview retains a pending Git read only while the task
     const count = activePanel.querySelector(".count-badge")!;
     expect(count.textContent).toBe(sameProject ? "1" : "2");
     const initialReads = reads.length;
-    (activePanel.querySelector(".refresh") as HTMLElement).click();
+    (activePanel as typeof f.files).refreshFiles();
     expect(reads).toHaveLength(initialReads + 1);
     expect(count.textContent).toBe(sameProject ? "1" : "2");
     reads.at(-1)!.finish(changes("refreshed.ts", 3));
@@ -2232,11 +3221,62 @@ test.each([true,false])("ignored items stay readable and filtered ancestors stay
   f.document.body.replaceChildren();
 });
 
+test("toggles Markdown views in the same tab, restoring each view and the active URL", async () => {
+  const response = async (url: URL) => ({ok:true,json:async () => {
+    if (url.searchParams.get("api") !== "file") return {entries:[],total:0,page:0,totalPages:1};
+    return {canTogglePreview:true,html:url.searchParams.has("source")
+      ? '<pre class="code"><span class="line" id="L1"># Heading</span></pre>'
+      : '<article class="markdown-body"><h1>Heading</h1></article>'};
+  }});
+  const f = client(null,"README.md",undefined,response);
+  let sourceHref: string;
+  try {
+    const file = f.document.querySelector<HTMLElement>(".file-tab")!;
+    const reader = f.document.querySelector<HTMLElement>(".content-body")!;
+    const toggle = () => f.document.querySelector<HTMLButtonElement>(".toggle-file-preview")!;
+    const requests = () => f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "file");
+    await vi.waitFor(() => expect(toggle()?.getAttribute("aria-label")).toBe("查看原文件"));
+    const rendered = reader.firstElementChild;
+    reader.scrollTop = 220;
+    toggle().click();
+    await vi.waitFor(() => expect(toggle()?.getAttribute("aria-label")).toBe("切换到预览模式"));
+    expect(reader.querySelector(".code #L1")?.textContent).toBe("# Heading");
+    expect(f.document.querySelector(".file-tab")).toBe(file);
+    expect(f.document.querySelector('[aria-label="下载"]')).toBeNull();
+    expect(requests().map(([url])=>url.searchParams.get("source"))).toEqual([null,"1"]);
+    expect(f.location.searchParams.get("source")).toBe("1");
+    sourceHref = f.location.href;
+    const original = reader.firstElementChild;
+    reader.scrollTop = 500;
+    f.history.back();
+    expect(reader.firstElementChild).toBe(rendered);
+    expect(reader.scrollTop).toBe(220);
+    f.history.forward();
+    expect(reader.firstElementChild).toBe(original);
+    expect(reader.scrollTop).toBe(500);
+    toggle().click();
+    expect(reader.firstElementChild).toBe(rendered);
+    expect(f.location.searchParams.has("source")).toBe(false);
+    expect(requests()).toHaveLength(2);
+  } finally { f.document.body.replaceChildren(); }
+
+  const restored = client(null,"",sourceHref,response);
+  try {
+    await vi.waitFor(() => expect(restored.document.querySelector(".toggle-file-preview")?.getAttribute("aria-label")).toBe("切换到预览模式"));
+    expect(restored.document.querySelector(".content-body .code #L1")?.textContent).toBe("# Heading");
+  } finally { restored.document.body.replaceChildren(); }
+});
+
 test("changed-file previews jump to their existing Diff tab and reuse both readers and the selected scope", async () => {
   const change={path:'renamed.ts',originalPath:'old.ts',index:'R',worktree:' ',untracked:false,conflict:false};
   const f=client(null,'renamed.ts',undefined,async url=>({ok:true,json:async()=>['file','diff'].includes(url.searchParams.get('api') || '')?{html:url.searchParams.get('api')+':'+(url.searchParams.get('mode') || 'all'),rawUrl:'http://localhost/workspace/token?api=raw',canViewFile:true,change}:{entries:[],total:0,page:0,totalPages:1,totalChanges:0}}));
   await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); const fileReader=f.document.querySelector('.content-body')!.firstElementChild;
+  const toolbar = f.document.querySelector('.workspace-view-actions')!;
+  const actions = () => [...toolbar.children].map(button => button.getAttribute('aria-label'));
+  expect(actions()).not.toContain('下载');
+  expect(actions().slice(-2)).toEqual(['查看文件变更','折叠文件列表']);
   (f.document.querySelector('.file-changes') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); expect(f.fetcher.mock.calls.at(-1)![0].searchParams.get('original')).toBe('old.ts'); expect(f.document.querySelectorAll('.file-tab')).toHaveLength(2);
+  expect(f.document.querySelector('.file-content')?.nextElementSibling?.classList.contains('toggle-explorer')).toBe(true);
   const select=f.document.querySelector('select')!; for(const option of select.querySelectorAll('option'))option.toggleAttribute('selected',option.value==='staged'); select.dispatchEvent(new f.document.defaultView!.Event('change')); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
   const diffReader=f.document.querySelector('.content-body')!.firstElementChild, order=[...f.document.querySelectorAll<HTMLElement>('.file-tab')].map(row=>row.dataset.key), calls=f.fetcher.mock.calls.length;
   (f.document.querySelector('.file-content') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); expect(f.document.querySelector('.content-body')!.firstElementChild).toBe(fileReader);
@@ -2255,6 +3295,93 @@ test("opening existing file and Diff tabs normalizes Windows path case and bring
   for(const [index,row] of [...bar.querySelectorAll<HTMLElement>('.file-tab')].entries())row.getBoundingClientRect=()=>({left:index*100-left,right:(index+1)*100-left} as DOMRect);
   const order=[...bar.querySelectorAll<HTMLElement>('.file-tab')].map(row=>row.dataset.key), calls=f.fetcher.mock.calls.length;
   files.openFile('SRC/FILE.TS','file'); expect(left).toBe(0); expect(f.history.state!.route.tab?.path).toBe('src/file.ts'); files.openFile('SRC/FILE.TS','diff'); expect(f.history.state!.route.tab?.kind).toBe('diff'); expect([...bar.querySelectorAll<HTMLElement>('.file-tab')].map(row=>row.dataset.key)).toEqual(order); expect(f.fetcher.mock.calls).toHaveLength(calls); f.document.body.replaceChildren();
+});
+
+test("browses each address segment and restores the current file until a new file is chosen", async () => {
+  const original = "src/local-files/original.ts", next = "src/shared/deep/replacement.ts";
+  const directories: Record<string, { path: string; directory: boolean }[]> = {
+    "": [{path:"src",directory:true},{path:"README.md",directory:false}],
+    src: [{path:"src/local-files",directory:true},{path:"src/shared",directory:true},{path:"src/index.ts",directory:false}],
+    "src/local-files": [{path:original,directory:false}],
+    "src/shared": [{path:"src/shared/deep",directory:true}],
+    "src/shared/deep": [{path:next,directory:false}],
+  };
+  const f = client(null,original,undefined,async url => ({ok:true,json:async () => {
+    const entry = url.searchParams.get("entry") || "", page = Number(url.searchParams.get("page"));
+    if (url.searchParams.get("api") === "file") return {html:`<pre id="L23">${entry}</pre>`};
+    if (url.searchParams.get("api") === "address") return {exact:entry,entries:[]};
+    const entries = (directories[entry] || []).map(item => ({...item,name:item.path.split("/").at(-1)}));
+    if (entry === "src/shared/deep" && page === 0) return {entries:[],page,totalPages:2};
+    return {entries,page,totalPages:entry === "src/shared/deep" ? 2 : 1,total:entries.length,totalChanges:0};
+  }}));
+  try {
+    const {document} = f, window = document.defaultView!;
+    const crumbs = () => document.querySelector<HTMLElement>(".address-breadcrumbs")!;
+    const input = () => document.querySelector<HTMLInputElement>(".workspace-address input")!;
+    const options = () => [...document.querySelectorAll<HTMLButtonElement>(".address-options:not([hidden]) .address-option")];
+    const click = async (label: string) => {
+      await vi.waitFor(() => expect(options().find(option => option.textContent === label)).toBeDefined());
+      options().find(option => option.textContent === label)!.click();
+    };
+    const openSegment = (index: number) => crumbs().querySelectorAll<HTMLButtonElement>("button")[index]!.click();
+    const dismiss = () => crumbs().dispatchEvent(new window.Event("focusout",{bubbles:true}));
+    await vi.waitFor(() => expect(document.querySelector(".content-body pre")?.textContent).toBe(original));
+    const historyLength = f.history.length;
+    expect(input().hidden).toBe(true);
+    openSegment(0);
+    await vi.waitFor(() => expect(options().map(option => option.textContent)).toEqual(["src","README.md"]));
+    openSegment(1);
+    await vi.waitFor(() => expect(options().map(option => option.textContent)).toEqual(["local-files","shared","index.ts"]));
+    await click("shared");
+    expect(crumbs().textContent).toBe("src/shared/");
+    expect(f.history.state?.route.tab?.path).toBe(original);
+    dismiss();
+    expect(crumbs().textContent).toBe(original);
+    expect(options()).toHaveLength(0);
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    expect(options()).toHaveLength(0);
+    expect(f.history.length).toBe(historyLength);
+
+    openSegment(1);
+    await click("shared");
+    await click("deep");
+    expect(crumbs().textContent).toBe("src/shared/deep/");
+    await click("加载更多");
+    await click("replacement.ts");
+    await vi.waitFor(() => expect(document.querySelector(".content-body pre")?.textContent).toBe(next));
+    expect(crumbs().textContent).toBe(next);
+    expect(f.history.length).toBe(historyLength+1);
+    expect(f.history.state?.route.tab?.path).toBe(next);
+
+    const selection = window.getSelection;
+    const range = {commonAncestorContainer:crumbs(),toString:() => next};
+    window.getSelection = () => ({rangeCount:1,isCollapsed:false,getRangeAt:() => range}) as unknown as Selection;
+    const setData = vi.fn();
+    const copy = Object.assign(new window.Event("copy",{bubbles:true,cancelable:true}),{clipboardData:{setData}});
+    crumbs().querySelector("button")!.dispatchEvent(copy);
+    expect(copy.defaultPrevented).toBe(true);
+    expect(setData).toHaveBeenCalledWith("text/plain",next);
+    crumbs().click();
+    expect(input().hidden).toBe(true);
+    window.getSelection = selection;
+
+    input().select = vi.fn();
+    crumbs().click();
+    expect(input().hidden).toBe(false);
+    expect(input().value).toBe(next);
+    input().dispatchEvent(new window.Event("focusout",{bubbles:true}));
+    expect(input().hidden).toBe(true);
+
+    crumbs().dispatchEvent(new window.Event("dblclick",{bubbles:true}));
+    expect(crumbs().hidden).toBe(true);
+    expect(input().hidden).toBe(false);
+    input().value = "src/uncommitted.ts";
+    input().dispatchEvent(new window.Event("input"));
+    input().dispatchEvent(new window.Event("focusout",{bubbles:true}));
+    expect(crumbs().textContent).toBe(next);
+    expect(input().value).toBe(next);
+    expect(input().hidden).toBe(true);
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test.each([[true,'src/'],[true,'src'+String.fromCharCode(92)],[false,'src/'],[false,'src'+String.fromCharCode(92)]])("address suggestions match complete paths and selecting a candidate opens the current tab with cached=%s query=%s", async (cached,query) => {
@@ -2707,13 +3834,29 @@ test("address navigation keeps a stable tab and restores cached file and web vie
 
 test("navigation buttons follow file anchors and tab switches without reloading content", async () => {
   const f = client(null, 'file.ts', undefined, async url => ({ ok: true, json: async () => ['tree','changes'].includes(url.searchParams.get('api')!) ? { entries: [], total: 0, totalPages: 1, repository: true } : { html: '<pre class="code"><span id="L1">one</span><span id="L2">two</span></pre>' } }));
-  await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const preview = f.document.querySelector('.content-body')!.firstElementChild;
-  for (const hash of ['#L1', ':2']) { (f.document.querySelector('.workspace-address input') as HTMLInputElement).value = hash; submitAddress(f.document); }
+  await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  const reader = f.document.querySelector<HTMLElement>('.content-body')!, preview = reader.firstElementChild;
+  const duplicate = f.document.createElement("span"); duplicate.id = "L1"; f.document.body.prepend(duplicate);
+  vi.mocked(f.document.defaultView!.HTMLElement.prototype.scrollIntoView).mockImplementation(function (this: HTMLElement) {
+    if (reader.contains(this)) reader.scrollTop = this.id === "L1" ? 100 : 200;
+  });
+  const address = f.document.querySelector<HTMLInputElement>('.workspace-address input')!;
+  address.value = "#L1"; submitAddress(f.document);
+  expect(reader.scrollTop).toBe(100);
+  reader.scrollTop = 450;
+  address.value = ":2"; submitAddress(f.document);
   expect(f.document.querySelector('.workspace-anchor')!.id).toBe('L2');
+  expect(reader.scrollTop).toBe(200);
+  reader.scrollTop = 600;
+  const length = f.history.length;
+  reader.dispatchEvent(new f.document.defaultView!.Event('scroll',{bubbles:true}));
+  await vi.waitFor(() => expect(decodeURIComponent(f.document.defaultView!.location.hash)).toContain('"scrollTop":600'));
+  expect(f.history.length).toBe(length);
+  expect(f.history.state!.position).not.toHaveProperty('scrollTop');
   const files = f.files as typeof f.files & { openFile(path: string, kind: string): void }; files.openFile('other.ts', 'file'); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const reads = f.fetcher.mock.calls.length;
-  (f.document.querySelector('.navigation-back') as HTMLElement).click(); expect(f.history.state!.route.tab?.path).toBe('file.ts'); expect(f.document.querySelector('.content-body')!.firstElementChild).toBe(preview);
-  (f.document.querySelector('.navigation-back') as HTMLElement).click(); expect(f.document.querySelector('.workspace-anchor')!.id).toBe('L1'); expect((f.document.querySelector('.workspace-address input') as HTMLInputElement).value).toBe('file.ts:1');
-  (f.document.querySelector('.navigation-forward') as HTMLElement).click(); expect(f.document.querySelector('.workspace-anchor')!.id).toBe('L2');
+  (f.document.querySelector('.navigation-back') as HTMLElement).click(); expect(f.history.state!.route.tab?.path).toBe('file.ts'); expect(reader.firstElementChild).toBe(preview); expect(reader.scrollTop).toBe(600);
+  (f.document.querySelector('.navigation-back') as HTMLElement).click(); expect(reader.querySelector('.workspace-anchor')!.id).toBe('L1'); expect((f.document.querySelector('.workspace-address input') as HTMLInputElement).value).toBe('file.ts:1'); expect(reader.scrollTop).toBe(100);
+  (f.document.querySelector('.navigation-forward') as HTMLElement).click(); expect(reader.querySelector('.workspace-anchor')!.id).toBe('L2'); expect(reader.scrollTop).toBe(200);
   (f.document.querySelector('.navigation-forward') as HTMLElement).click(); expect(f.history.state!.route.tab?.path).toBe('other.ts'); expect(f.fetcher.mock.calls).toHaveLength(reads); f.document.body.replaceChildren();
 });
 
@@ -2722,13 +3865,20 @@ test.each(["/project", "D:/project"])("line addresses display as path:line and r
   const f = client(null, path, undefined, async url => ({ok:true,json:async() => {
     const api = url.searchParams.get("api");
     if (api === "address") return {exact:url.searchParams.get("entry") === path ? path : undefined,entries:[]};
-    if (api === "file") return {html:'<pre><span class="line" id="L23"><a href="#L23">23</a>content</span></pre>'};
+    if (api === "file") return {html:'<pre class="code"><code><span class="line" id="L23"><a class="line-number" href="#L23">23</a><span class="line-text">content</span></span></code></pre>'};
     return {entries:[],total:0,totalChanges:0,page:0,totalPages:1};
   }}),root);
   try {
     const address = () => f.document.querySelector<HTMLInputElement>(".workspace-address input")!;
     await vi.waitFor(() => expect(f.document.querySelector("#L23")).not.toBeNull());
+    const scrollIntoView = vi.mocked(f.document.defaultView!.HTMLElement.prototype.scrollIntoView);
+    scrollIntoView.mockClear();
+    const reader = f.files.querySelector<HTMLElement>(".content-body")!;
+    reader.scrollTop = 90;
     f.document.querySelector<HTMLElement>('#L23 a')!.click();
+    expect(reader.scrollTop).toBe(90);
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    expect(reader.querySelector(".workspace-anchor")?.id).toBe("L23");
     const copied = address().value;
     expect(copied).toBe(`${path}:23`);
     expect(f.history.state?.route.tab).toMatchObject({hash:"#L23"});
@@ -2763,7 +3913,16 @@ test("submitting a cached web destination clears its old unsubmitted draft", asy
   enter(first); enter(second); const frame = [...f.document.querySelectorAll<HTMLIFrameElement>('.workspace-frame')].find(frame => !frame.hidden)!;
   const input = f.document.querySelector('.workspace-address input') as HTMLInputElement; input.value = first; input.dispatchEvent(new f.document.defaultView!.Event('input'));
   (f.document.querySelector('.navigation-back') as HTMLElement).click(); enter(second);
-  expect(f.history.state!.route.tab?.path).toBe(second); expect((f.document.querySelector('.workspace-address input') as HTMLInputElement).value).toBe(second); expect(frame.hidden).toBe(false); expect(f.document.querySelectorAll('.file-tab')).toHaveLength(1); expect(f.document.querySelectorAll('.workspace-address button')).toHaveLength(2); expect(f.document.querySelector('.workspace-address input')!.nextElementSibling!.getAttribute('role')).toBe('listbox'); f.document.body.replaceChildren();
+  expect(f.history.state!.route.tab?.path).toBe(second);
+  const address = f.document.querySelector('.workspace-address')!;
+  expect(address.querySelector('input')!.value).toBe(second);
+  expect(frame.hidden).toBe(false);
+  expect(f.document.querySelectorAll('.file-tab')).toHaveLength(1);
+  expect([...address.children].filter(node => node.localName === 'button')).toEqual([
+    address.querySelector('.navigation-back'), address.querySelector('.navigation-forward'), address.querySelector('.toggle-file-expansion'),
+  ]);
+  expect(address.querySelector('input')!.nextElementSibling!.getAttribute('role')).toBe('listbox');
+  f.document.body.replaceChildren();
 });
 
 test("queued events from an old address field cannot select another matching tab", async () => {
@@ -2806,7 +3965,7 @@ test("legacy history without tab IDs reuses open cached tabs rather than generat
   const f = client(null,'file.ts'); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const row = f.document.querySelector('.file-tab') as HTMLElement, id = row.dataset.key, preview = f.document.querySelector('.content-body')!.firstElementChild;
   (f.document.querySelector('.workspace-address input') as HTMLInputElement).value = 'https://example.invalid/next'; submitAddress(f.document); f.history.back();
-  f.history.replaceState({workspace:'http://localhost/workspace/token?path=/project',index:0,route:{pane:'files',listMode:'files',view:'content',tab:{path:'file.ts',kind:'file',mode:'all'}},position:{listScrollTop:0,scrollTop:0,scrollLeft:0}},'', 'http://localhost/workspace/token?path=/project&entry=file.ts');
+  f.history.replaceState({workspace:'http://localhost/workspace/token?path=/project',index:0,route:{pane:'files',listMode:'files',view:'content',tab:{path:'file.ts',kind:'file',mode:'all'}},position:{listScrollTop:0}},'', 'http://localhost/workspace/token?path=/project&entry=file.ts');
   f.history.forward();
   for (let index = 0; index < 3; index++) { (f.document.querySelector('.navigation-back') as HTMLElement).click(); expect(f.history.state!.route.tab?.path).toBe('file.ts'); expect(f.document.querySelector('.content-body')!.firstElementChild).toBe(preview); expect(f.document.querySelector('.file-tab')).toBe(row); expect(row.dataset.key).toBe(id); expect(f.document.querySelectorAll('.file-tab')).toHaveLength(1); (f.document.querySelector('.navigation-forward') as HTMLElement).click(); expect(f.history.state!.route.tab?.kind).toBe('web'); }
   f.document.body.replaceChildren();
@@ -2828,7 +3987,12 @@ test("address navigation restores only the target reader while retaining layout,
   expect(f.history.state!.route.tab?.path).toBe('first.ts'); expect(reader.scrollTop).toBe(160); expect(reader.scrollLeft).toBe(20); expect(f.history.state!.route.listMode).toBe('changes');
   expect(app.layout).toEqual(layout); expect([...files.tabs.keys()]).toEqual(order); expect(files.tabs.get(background.key)).toBe(background); expect(background.scrollTop).toBe(540); expect(background.scrollLeft).toBe(40); expect(third.mode).toBe('staged'); expect(third.scrollTop).toBe(260);
   for (const [mode,view] of trees) { expect(files.navigationViews.get(mode)).toBe(view); expect([...view.expanded]).toEqual([mode+'/latest']); expect([...view.pages]).toEqual([['',3]]); expect([...view.filterCollapsed]).toEqual([mode+'/collapsed']); expect(view.scrollTop).toBe(180); }
-  (f.document.querySelector('.navigation-forward') as HTMLElement).click(); await vi.waitFor(() => expect(files.controllers.size).toBe(0)); expect(reader.scrollTop).toBe(540); expect(reader.scrollLeft).toBe(40); expect(app.layout).toEqual(layout); expect(f.fetcher.mock.calls).toHaveLength(calls); f.document.body.replaceChildren();
+  (f.document.querySelector('.navigation-forward') as HTMLElement).click(); await vi.waitFor(() => expect(files.controllers.size).toBe(0)); expect(reader.scrollTop).toBe(540); expect(reader.scrollLeft).toBe(40); expect(app.layout).toEqual(layout);
+  files.openFile('first.ts','file'); await vi.waitFor(() => expect(files.controllers.size).toBe(0));
+  reader.scrollTop = 720; reader.scrollLeft = 60;
+  f.history.back(); f.history.back();
+  expect(f.history.state!.route.tab?.path).toBe('first.ts'); expect(reader.scrollTop).toBe(720); expect(reader.scrollLeft).toBe(60);
+  expect(f.fetcher.mock.calls).toHaveLength(calls); f.document.body.replaceChildren();
 });
 
 test("native history jumps leave other tab targets unchanged and saved URLs still restore the current layout", async () => {
@@ -2920,6 +4084,165 @@ test("header buttons independently fold the left tasks and right file workspace 
   left.click(); expect(app.dataset.sidebarCollapsed).toBe('true'); expect(app.dataset.filesCollapsed).toBe('true'); right.click(); expect(app.dataset.filesCollapsed).toBe('false'); expect(app.dataset.sidebarCollapsed).toBe('true'); expect(f.files.dataset.explorerCollapsed).toBe('false'); expect(f.history.length).toBe(historyLength); f.document.body.replaceChildren();
 });
 
+test("expands the file workspace from the address bar and restores chat without reopening the file", async () => {
+  const f = client(null,"file.ts");
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const app = f.document.querySelector<HTMLElement>("agentbot-workspace")!;
+    const expand = app.querySelector<HTMLButtonElement>(".workspace-address .toggle-file-expansion")!;
+    const preview = f.files.querySelector(".content-body")!.firstChild;
+    const historyLength = f.history.length, requests = f.fetcher.mock.calls.length;
+    expect(expand.previousElementSibling?.matches(".workspace-address-field")).toBe(true);
+    expect(expand.getAttribute("aria-pressed")).toBe("false");
+    expand.click();
+    expect(app.dataset.chatCollapsed).toBe("true");
+    expect(app.dataset.filesCollapsed).toBe("false");
+    expect(expand.getAttribute("aria-label")).toBe("恢复聊天栏");
+    expect(JSON.parse(decodeURIComponent(f.location.hash.slice(11))).layout.chatCollapsed).toBe(true);
+    expand.click();
+    expect(app.dataset.chatCollapsed).toBe("false");
+    expect(expand.getAttribute("aria-label")).toBe("展开文件区");
+    expect(f.files.querySelector(".content-body")!.firstChild).toBe(preview);
+    expect(f.fetcher.mock.calls).toHaveLength(requests);
+    expect(f.history.length).toBe(historyLength);
+    expand.click();
+    app.querySelector<HTMLButtonElement>(".toggle-files")!.click();
+    expect(app.dataset.chatCollapsed).toBe("false");
+    expect(app.dataset.filesCollapsed).toBe("true");
+    expect(app.dataset.pane).toBe("chat");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("keeps the current workspace pane visible across wide and medium layouts", async () => {
+  const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = { id: "resize-task", title: "Resize task", project: { name: "project", root: "/project" }, workspace };
+  const f = client(null, "file.ts", workspace + "&task=resize-task&pane=files", async url => ({ok:true,json:async () => {
+    if (url.pathname === appBase + "/session") return { csrf:"test-grant" };
+    if (url.pathname === appBase + "/tasks") return { groups:[] };
+    if (url.pathname === appBase + "/task") return { task, turns:[] };
+    if (url.searchParams.get("api") === "file") return { html:"<pre>File preview</pre>" };
+    return { entries:[], total:0, page:0, totalPages:1 };
+  }}), "/project", undefined, appBase);
+  try {
+    const { document } = f, window = document.defaultView!;
+    const app = document.querySelector<HTMLElement>("agentbot-workspace")!;
+    const resize = (width: number) => {
+      Object.defineProperty(window,"innerWidth",{value:width,configurable:true});
+      window.dispatchEvent(new window.Event("resize"));
+    };
+    const chat = app.querySelector<HTMLButtonElement>('.workspace-nav [data-pane="chat"]')!;
+    const files = app.querySelector<HTMLButtonElement>('.workspace-nav [data-pane="files"]')!;
+    await vi.waitFor(() => expect(app.dataset.hasTask).toBe("true"));
+    await vi.waitFor(() => expect(f.files.querySelector(".content-body pre")?.textContent).toBe("File preview"));
+    const preview = f.files.querySelector(".content-body pre");
+    const historyLength = f.history.length;
+    expect(app.dataset.pane).toBe("files");
+    expect(app.dataset.filesCollapsed).toBe("false");
+
+    resize(950);
+    expect(app.dataset.pane).toBe("chat");
+    expect(chat.getAttribute("aria-pressed")).toBe("true");
+    await vi.waitFor(() => expect(f.history.state?.route.pane).toBe("chat"));
+    resize(951);
+    expect(app.dataset.pane).toBe("chat");
+    expect(app.dataset.filesCollapsed).toBe("false");
+    app.querySelector<HTMLButtonElement>(".toggle-files")!.click();
+    resize(850);
+    expect(app.dataset.pane).toBe("chat");
+    expect(app.dataset.filesCollapsed).toBe("true");
+    expect(f.history.length).toBe(historyLength);
+
+    files.click();
+    const filesHistoryLength = f.history.length;
+    resize(1280);
+    expect(app.dataset.pane).toBe("files");
+    expect(files.getAttribute("aria-pressed")).toBe("true");
+    expect(app.dataset.filesCollapsed).toBe("false");
+    expect(f.files.querySelector(".content-body pre")).toBe(preview);
+    expect(f.history.length).toBe(filesHistoryLength);
+
+    app.querySelector<HTMLButtonElement>(".toggle-file-expansion")!.click();
+    resize(850);
+    expect(app.dataset.pane).toBe("files");
+    chat.click();
+    resize(1280);
+    expect(app.dataset.pane).toBe("chat");
+    expect(app.dataset.chatCollapsed).toBe("false");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("medium layout previews, resizes, and pins tasks while retaining chat and files", async () => {
+  const storage = new Map<string, string>();
+  const f = client(null,"file.ts",undefined,undefined,"/project",storage);
+  const width = (document: Document) => {
+    const window = document.defaultView!;
+    Object.defineProperty(window,"innerWidth",{value:850,configurable:true});
+    window.dispatchEvent(new window.Event("resize"));
+  };
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    width(document);
+    const app = document.querySelector<HTMLElement>("agentbot-workspace")!;
+    const tasks = document.querySelector<HTMLElement>("workspace-task-list")!;
+    const splitter = document.querySelector<HTMLElement>('.workspace-layout > [data-panel=sidebar]')!;
+    const left = document.querySelector<HTMLButtonElement>(".toggle-sidebar")!;
+    const files = document.querySelector<HTMLButtonElement>('.workspace-nav [data-pane=files]')!;
+    const chat = document.querySelector<HTMLButtonElement>('.workspace-nav [data-pane=chat]')!;
+    expect(document.querySelector(".workspace-header")?.firstElementChild).toBe(left);
+    expect(left.getAttribute("aria-controls")).toBe(tasks.id);
+    expect(chat.nextElementSibling).toBe(files);
+    chat.click();
+    expect(app.dataset.pane).toBe("chat");
+    left.onpointerenter!({pointerType:"mouse"} as PointerEvent);
+    expect(app.dataset.taskSidebar).toBe("preview");
+    expect(left.getAttribute("aria-expanded")).toBe("true");
+    expect(left.getAttribute("aria-pressed")).toBe("false");
+    left.onpointerleave!({pointerType:"mouse"} as PointerEvent);
+    await vi.waitFor(() => expect(app.dataset.taskSidebar).toBe("closed"));
+    left.onpointerenter!({pointerType:"mouse"} as PointerEvent);
+    splitter.setPointerCapture = vi.fn();
+    tasks.getBoundingClientRect = () => ({width:Number(splitter.getAttribute("aria-valuenow"))}) as DOMRect;
+    const window = document.defaultView!;
+    const pointer = (target: EventTarget,type: string,clientX: number) =>
+      target.dispatchEvent(Object.assign(new window.Event(type),{button:0,pointerId:1,clientX}));
+    expect(splitter.getAttribute("aria-valuenow")).toBe("255");
+    pointer(splitter,"pointerdown",255);
+    await vi.waitFor(() => expect(splitter.classList.contains("is-dragging")).toBe(true));
+    pointer(window,"pointermove",520);
+    expect(splitter.getAttribute("aria-valuenow")).toBe("400");
+    pointer(window,"pointermove",315);
+    expect(splitter.getAttribute("aria-valuenow")).toBe("315");
+    expect(app.dataset.taskSidebar).toBe("preview");
+    pointer(window,"pointerup",315);
+    expect(splitter.classList.contains("is-dragging")).toBe(false);
+    expect(app.style.getPropertyValue("--task-sidebar-width")).toBe("315px");
+    left.click();
+    expect(app.dataset.taskSidebar).toBe("pinned");
+    files.click();
+    expect(app.dataset.pane).toBe("files");
+    expect(files.getAttribute("aria-label")).toBe("文件与改动列表");
+    expect(files.getAttribute("aria-pressed")).toBe("true");
+    expect(f.history.state?.route.tab?.path).toBe("file.ts");
+    chat.click();
+    expect(app.dataset.pane).toBe("chat");
+    expect(chat.getAttribute("aria-pressed")).toBe("true");
+    expect(app.dataset.taskSidebar).toBe("pinned");
+    expect(document.querySelector("workspace-task-list")).toBe(tasks);
+    expect(document.querySelector("workspace-files")).toBe(f.files);
+
+    const reopened = client(null,"",undefined,undefined,"/project",storage);
+    try {
+      width(reopened.document);
+      const panel = reopened.document.querySelector<HTMLElement>("agentbot-workspace")!;
+      expect(panel.dataset.taskSidebar).toBe("pinned");
+      expect(panel.style.getPropertyValue("--task-sidebar-width")).toBe("315px");
+      reopened.document.querySelector<HTMLButtonElement>(".toggle-sidebar")!.click();
+      expect(panel.dataset.taskSidebar).toBe("closed");
+    } finally { reopened.document.body.replaceChildren(); }
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("the header theme button switches color schemes and saves the preference across workspaces", () => {
   const storage = new Map<string, string>();
   const first = client(null, "", undefined, undefined, "/project", storage);
@@ -3007,9 +4330,9 @@ test("closing the last collapsed file tab restores the initial file browser with
   expect(f.files.style.getPropertyValue("--explorer-size")).not.toBe("0px"); f.document.body.replaceChildren();
 });
 
-test("locate sits before refresh, is disabled for non-file tabs and keeps the active preview and reading position", async () => {
+test("locate is the last file-list control, is disabled for non-file tabs and keeps the active preview and reading position", async () => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  const locate = f.document.querySelector(".locate-current-file") as HTMLButtonElement; expect(locate.nextElementSibling!.classList.contains("refresh")).toBe(true);
+  const locate = f.document.querySelector(".locate-current-file") as HTMLButtonElement; expect(locate.nextElementSibling).toBeNull();
   expect(locate.disabled).toBe(true); expect(locate.getAttribute("aria-label")).toBe("在列表中定位当前文件");
   (f.document.querySelector(".tree-file") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const content = f.document.querySelector(".content-body") as HTMLElement, preview = content.firstElementChild; content.scrollTop = 430;
@@ -3171,7 +4494,9 @@ test("keeps file headers above the reader and independent explorer, with an acti
   (f.document.querySelector(".tree-file") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(tabs.querySelector(".file-tabs-placeholder")).toBeNull(); expect(tabs.querySelectorAll(".file-tab.is-active")).toHaveLength(1);
   expect(tabs.querySelector(".is-active [role=tab]")!.getAttribute("aria-selected")).toBe("true");
-  expect(toolbar.querySelector(".content-refresh")).not.toBeNull();
+  expect(explorer.querySelector('.file-toolbar [aria-label*="刷新"]')).toBeNull();
+  expect(toolbar.querySelector('[aria-label*="刷新"]')).toBeNull();
+  expect(toolbar.querySelector(".workspace-view-actions")?.lastElementChild).toBe(toolbar.querySelector(".toggle-explorer"));
   (f.document.querySelector(".close-tab") as HTMLElement).click(); expect(tabs.querySelector(".file-tabs-placeholder")!.textContent).toBe("文件预览");
   f.document.body.replaceChildren();
 });
@@ -3279,7 +4604,7 @@ test.each(["files", "chat"])("centers the first changed line on a fresh %s route
   expect((f.document.querySelector(".diff-previous") as HTMLButtonElement).disabled).toBe(true);
   await vi.waitFor(() => expect(f.history.state!.route).toMatchObject({ tab: { hash: "#D80" } }));
   content.scrollTop = 0; content.dispatchEvent(new f.document.defaultView!.Event("scroll"));
-  (f.document.querySelector(".content-refresh") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  refreshPreview(f.files); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(content.scrollTop).toBe(0); f.document.body.replaceChildren();
 });
 
@@ -3306,7 +4631,7 @@ test("disables Diff navigation when there are no changes, a scope is loading or 
   finish({ ok: true, json: async () => ({ html: '<pre class="git-diff"><code><span class="line diff-context" id="L1">unchanged</span></code></pre>', canViewFile: true }) });
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); disabled();
   f.fetcher.mockImplementationOnce(async () => ({ ok: false, json: async () => ({ error: "Git unavailable" }) }));
-  (f.document.querySelector(".content-refresh") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); disabled();
+  refreshPreview(f.files); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); disabled();
   expect(f.document.querySelector(".content-body")!.textContent).toContain("Git unavailable"); f.document.body.replaceChildren();
 });
 
@@ -3360,7 +4685,8 @@ test.each(["files", "changes"])("omits directory icons but keeps file icons and 
       : [{ name: "src", path: "src", directory: true, changes: 2 }, { name: "README.md", path: "README.md", directory: false, index: "M", worktree: " " }];
     return { ok: true, json: async () => ({ entries, total: entries.length, totalChanges: 3, page: 0, totalPages: 1, repository: true }) };
   });
-  (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click();
+  if (mode === "files") f.files.refreshFiles();
+  else (f.document.querySelector('[data-list="changes"]') as HTMLElement).click();
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const summary = f.document.querySelector('summary[data-tooltip="src"]')!;
   expect(summary.querySelector("svg")).toBeNull(); expect(summary.firstElementChild!.textContent).toBe("src");
@@ -3387,7 +4713,7 @@ test("preserves tab scroll positions and aborts pending reads when unmounted", a
   expect(content.scrollTop).toBe(200); expect(content.scrollLeft).toBe(40);
   let finish!: (response: Awaited<ReturnType<typeof f.fetcher>>) => void;
   f.fetcher.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-  (f.document.querySelector(".refresh") as HTMLElement).click();
+  f.files.refreshFiles();
   const controllers = [...f.files.controllers]; expect(controllers.length).toBeGreaterThan(0);
   f.document.body.replaceChildren(); expect(controllers.every((controller) => controller.signal.aborted)).toBe(true);
   finish({ ok: true, json: async () => ({ entries: [], total: 0, page: 0, totalPages: 1 }) });
@@ -3413,6 +4739,68 @@ test("keeps visible tab nodes and strip position when selecting them and only re
   expect(f.fetcher.mock.calls).toHaveLength(requests);
   files.openFile("file.ts", "file"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(bar.scrollLeft).toBe(0); expect([...bar.querySelectorAll(".file-tab")]).toEqual(rows); f.document.body.replaceChildren();
+});
+
+test("pins tabs in a separate icon rail, restores the pin on reload and keeps it independent of navigation history", async () => {
+  const f = client();
+  let saved: string;
+  try {
+    const files = f.files as typeof f.files & { openFile(path: string, kind: string): void };
+    files.openFile("one.ts","file");
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const pins = f.document.querySelector<HTMLElement>(".file-pinned-tabs")!;
+    const bar = f.document.querySelector(".file-tabs")!;
+    const menu = f.document.querySelector<HTMLElement>(".workspace-reference-menu")!;
+    const tab = f.document.querySelector<HTMLElement>('[data-tab-path="one.ts"]')!;
+    const row = tab.closest(".file-tab")!;
+    const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
+    Object.defineProperty(menu,"getBoundingClientRect",{value:bounds});
+    Object.defineProperty(tab,"getBoundingClientRect",{value:bounds});
+    const context = (label: string) => {
+      tab.dispatchEvent(new f.document.defaultView!.Event("contextmenu",{bubbles:true,cancelable:true}));
+      expect(menu.hidden).toBe(false);
+      expect(menu.textContent).toBe(label);
+      (menu.firstElementChild as HTMLButtonElement).click();
+    };
+    const historyLength = f.history.length;
+    context("固定");
+    expect(pins.querySelector(".file-tab")).toBe(row);
+    expect(pins.parentElement).toBe(bar.parentElement);
+    expect(bar.contains(row)).toBe(false);
+    expect(tab.querySelector<HTMLElement>(".tab-name")!.hidden).toBe(true);
+    expect(row.querySelector<HTMLButtonElement>(".close-tab")!.hidden).toBe(true);
+    expect(tab.querySelector("svg")).not.toBeNull();
+    expect(tab.dataset.tooltip).toBe("one.ts");
+    expect(f.history.length).toBe(historyLength);
+    saved = f.document.defaultView!.location.href;
+
+    files.openFile("two.ts","file");
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    context("取消固定");
+    expect(bar.querySelector(".file-tab")).toBe(row);
+    expect(tab.querySelector<HTMLElement>(".tab-name")!.hidden).toBe(false);
+    expect(row.querySelector<HTMLButtonElement>(".close-tab")!.hidden).toBe(false);
+    expect(pins.hidden).toBe(true);
+    expect(f.history.state!.route.tab?.path).toBe("two.ts");
+    f.history.back();
+    expect(bar.contains(row)).toBe(true);
+    expect(tab.getAttribute("aria-selected")).toBe("true");
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  } finally { f.document.body.replaceChildren(); }
+
+  const reloaded = client(null,"",saved,undefined,"/project",undefined,undefined,undefined,false,false,{language:"en-US"});
+  try {
+    const selected = reloaded.document.querySelector<HTMLElement>('.file-pinned-tabs [role=tab]')!;
+    expect(selected.dataset.tabPath).toBe("one.ts");
+    expect(selected.getAttribute("aria-selected")).toBe("true");
+    const menu = reloaded.document.querySelector<HTMLElement>(".workspace-reference-menu")!;
+    const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
+    Object.defineProperty(menu,"getBoundingClientRect",{value:bounds});
+    Object.defineProperty(selected,"getBoundingClientRect",{value:bounds});
+    selected.dispatchEvent(new reloaded.document.defaultView!.Event("contextmenu",{bubbles:true,cancelable:true}));
+    expect(menu.textContent).toBe("Unpin");
+    await vi.waitFor(() => expect(reloaded.files.controllers.size).toBe(0));
+  } finally { reloaded.document.body.replaceChildren(); }
 });
 
 test("expanding the tab strip preserves its left edge until the rightmost tab is reached", async () => {
@@ -3565,7 +4953,7 @@ test("reuses loaded file and Diff nodes across tab switches, history and active-
     (f.document.querySelector('[aria-label="查看文件 file.ts"]') as HTMLElement).click();
     expect(content.firstElementChild).toBe(preview); expect(details.open).toBe(false); expect(inner.scrollLeft).toBe(45);
     expect([content.scrollTop, content.scrollLeft]).toEqual([210, 25]);
-    expect(f.document.querySelector('[aria-label="下载"]')).not.toBeNull(); expect(f.document.querySelector("select")).toBeNull();
+    expect(f.document.querySelector('[aria-label="下载"], .toggle-file-preview, select')).toBeNull();
     (f.document.querySelector('[aria-label="查看改动 file.ts"]') as HTMLElement).click();
     expect(content.firstElementChild).toBe(diff); expect(f.document.querySelector(".file-content")).not.toBeNull();
   }
@@ -3641,13 +5029,18 @@ test("refreshes only the selected tab and releases cached content when it is clo
   files.openFile("other.ts", "file"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const other = content.firstElementChild;
   files.openFile("file.ts", "file"); content.scrollTop = 160; const calls = f.fetcher.mock.calls.length;
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ html: "<pre>updated</pre>" }) }));
-  (f.document.querySelector(".content-refresh") as HTMLElement).click(); await vi.waitFor(() => expect(content.textContent).toBe("updated"));
+  refreshPreview(f.files); await vi.waitFor(() => expect(content.textContent).toBe("updated"));
   expect(content.firstElementChild).not.toBe(first); expect(content.scrollTop).toBe(160); expect(f.fetcher.mock.calls).toHaveLength(calls + 1);
   const refreshed = content.firstElementChild; files.openFile("other.ts", "file"); expect(content.firstElementChild).toBe(other);
   files.openFile("file.ts", "file"); expect(content.firstElementChild).toBe(refreshed); expect(f.fetcher.mock.calls).toHaveLength(calls + 1);
   (f.document.querySelector('[aria-label="关闭 file.ts"]') as HTMLElement).click(); expect(content.firstElementChild).toBe(other);
   files.openFile("file.ts", "file"); await vi.waitFor(() => expect(content.textContent).toBe("file:all")); expect(f.fetcher.mock.calls).toHaveLength(calls + 2);
-  const before = f.fetcher.mock.calls.length; (f.document.querySelector(".refresh") as HTMLElement).click();
+  const before = f.fetcher.mock.calls.length;
+  openFilePalette(f.document, "ctrlKey", true);
+  const refresh = [...f.document.querySelectorAll<HTMLButtonElement>(".command-palette-all [role=option]")]
+    .find(option => option.textContent?.includes("Refresh Files"));
+  expect(refresh).toBeDefined();
+  refresh!.click();
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(f.fetcher.mock.calls.slice(before).some(([url]) => url.searchParams.get("api") === "file")).toBe(true); f.document.body.replaceChildren();
 });
@@ -3673,7 +5066,7 @@ test("does not reuse stale content after a failed refresh and permits retry", as
   const files = f.files as typeof f.files & { openFile(path: string, kind: string): void };
   const content = f.document.querySelector(".content-body")!; files.openFile("file.ts", "file"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   f.fetcher.mockImplementationOnce(async () => ({ ok: false, json: async () => ({ error: "permission denied" }) }));
-  (f.document.querySelector(".content-refresh") as HTMLElement).click(); await vi.waitFor(() => expect(content.textContent).toContain("permission denied"));
+  refreshPreview(f.files); await vi.waitFor(() => expect(content.textContent).toContain("permission denied"));
   expect(content.textContent).not.toContain("file:all");
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ html: "<pre>recovered</pre>" }) }));
   (content.querySelector("button") as HTMLElement).click(); await vi.waitFor(() => expect(content.textContent).toBe("recovered"));
@@ -3738,7 +5131,7 @@ test("loads changed directories on expansion and preserves their state through a
   (f.document.querySelector(".mobile-list") as HTMLElement).click(); expect(f.files.dataset.view).toBe("list"); expect(src.hasAttribute("open")).toBe(true); expect(lib.hasAttribute("open")).toBe(true);
   (f.document.querySelector('[data-list="files"]') as HTMLElement).click(); (f.document.querySelector('[data-list="changes"]') as HTMLElement).click();
   expect(f.document.querySelector('summary[data-tooltip="src/lib"]')!.parentElement).toBe(lib);
-  (f.document.querySelector(".refresh") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  f.files.refreshFiles(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!.hasAttribute("open")).toBe(true);
   expect(f.document.querySelector('summary[data-tooltip="src/lib"]')!.parentElement!.hasAttribute("open")).toBe(true);
   expect(f.document.querySelector('summary[data-tooltip="other"]')!.parentElement!.hasAttribute("open")).toBe(false);
@@ -3757,7 +5150,8 @@ test.each(["files", "changes"])("expands single-child %s chains without extra hi
     return { ok: true, json: async () => ({ entries, total: entries.length, page: 0, totalPages: 1, totalChanges: 2, repository: true }) };
   };
   f.fetcher.mockImplementation(response);
-  (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  if (mode === "files") f.files.refreshFiles();
+  else (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const node = (path: string) => f.document.querySelector('summary[data-tooltip="' + path + '"]')!.parentElement!;
   const toggle = (path: string, open: boolean) => { const folder = node(path); folder.toggleAttribute("open", open); folder.dispatchEvent(new f.document.defaultView!.Event("toggle")); };
   expect(node("outer").hasAttribute("open")).toBe(false); const length = f.history.length; toggle("outer", true);
@@ -3769,7 +5163,7 @@ test.each(["files", "changes"])("expands single-child %s chains without extra hi
   const calls = f.fetcher.mock.calls.length, inner = node("outer/a"); toggle("outer/a", false); toggle("outer", false); toggle("outer", true);
   expect(node("outer/a")).toBe(inner); expect(inner.hasAttribute("open")).toBe(true); expect(f.fetcher.mock.calls).toHaveLength(calls);
   toggle("outer/a", false); f.document.defaultView!.dispatchEvent(new f.document.defaultView!.Event("beforeunload")); const url = f.document.defaultView!.location.href;
-  (f.document.querySelector(".refresh") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  f.files.refreshFiles(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(node("outer").hasAttribute("open")).toBe(true); expect(node("outer/a").hasAttribute("open")).toBe(false);
   f.document.body.replaceChildren(); const restored = client(null, "", url, response,'/project',f.storage); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
   expect(restored.document.querySelector('summary[data-tooltip="outer"]')!.parentElement!.hasAttribute("open")).toBe(true);
@@ -3785,7 +5179,8 @@ test.each(["files", "changes"].flatMap(mode => ["file", "mixed", "blocked", "pag
     const entries = entry ? stop === "file" ? [file] : stop === "mixed" ? [folder, file] : stop === "empty" ? [] : [folder] : [{ name: "outer", path: "outer", directory: true, changes: 1 }];
     return { ok: true, json: async () => ({ entries, total: entry && stop === "paged" ? 101 : entries.length, page: 0, totalPages: entry && stop === "paged" ? 2 : 1, totalChanges: 1, repository: true }) };
   });
-  (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  if (mode === "files") f.files.refreshFiles();
+  else (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const folder = f.document.querySelector('summary[data-tooltip="outer"]')!.parentElement!; folder.setAttribute("open", ""); folder.dispatchEvent(new f.document.defaultView!.Event("toggle"));
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.get("entry") === "outer/child")).toBe(false);
@@ -3804,7 +5199,8 @@ test.each(["files", "changes"])("stops a pending %s chain when its parent closes
     const entries = entry ? [{ name: "file.ts", path: entry + "/file.ts", directory: false, index: "M", worktree: " " }] : [{ name: "outer", path: "outer", directory: true, changes: 1 }];
     return { ok: true, json: async () => ({ entries, total: 1, page: 0, totalPages: 1, totalChanges: 1, repository: true }) };
   });
-  (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  if (mode === "files") f.files.refreshFiles();
+  else (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const folder = f.document.querySelector('summary[data-tooltip="outer"]')!.parentElement!;
   const toggle = (open: boolean) => { folder.toggleAttribute("open", open); folder.dispatchEvent(new f.document.defaultView!.Event("toggle")); };
   toggle(true); toggle(false); finish({ ok: true, json: async () => ({ entries: [{ name: "child", path: "outer/child", directory: true, changes: 1 }], total: 1, page: 0, totalPages: 1, totalChanges: 1, repository: true }) });
@@ -3823,7 +5219,8 @@ test.each(["files", "changes"])("automatically loads the next %s directory page 
     });
     return { ok: true, json: async () => ({ entries, page, total: 101, totalPages: 2, totalChanges: 101, repository: true, branch: "main" }) };
   });
-  (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click();
+  if (mode === "files") f.files.refreshFiles();
+  else (f.document.querySelector('[data-list="changes"]') as HTMLElement).click();
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const selector = mode === "files" ? ".tree-file" : ".change-file";
   expect(f.document.querySelectorAll(selector)).toHaveLength(100); expect(f.document.querySelector(".load-more")).toBeNull();
   const sentinel = f.document.querySelector(".navigation-continuation")!, observer = f.observers.find((item) => item.target === sentinel)!;
@@ -3841,7 +5238,8 @@ test.each(["files", "changes"])("keeps a pending %s directory read and its expan
     if (url.searchParams.get("entry") === "src") return new Promise((resolve) => { finish = resolve; });
     return { ok: true, json: async () => ({ entries: [{ name: "src", path: "src", directory: true, changes: 1 }], page: 0, total: 1, totalPages: 1, totalChanges: 1, repository: true }) };
   });
-  (f.document.querySelector(mode === "files" ? ".refresh" : '[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  if (mode === "files") f.files.refreshFiles();
+  else (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const folder = f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!; folder.setAttribute("open", ""); folder.dispatchEvent(new f.document.defaultView!.Event("toggle"));
   expect(f.files.controllers.size).toBe(1); (f.document.querySelector(mode === "files" ? '[data-list="changes"]' : '[data-list="files"]') as HTMLElement).click();
   finish({ ok: true, json: async () => ({ entries: [{ name: "child.ts", path: "src/child.ts", directory: false, index: "M", worktree: " " }], page: 0, total: 1, totalPages: 1, totalChanges: 1, repository: true }) });
@@ -3879,7 +5277,7 @@ test("a pending refresh does not reopen content after returning to the list", as
   content.scrollTop = 100;
   let finish!: (response: Awaited<ReturnType<typeof f.fetcher>>) => void;
   f.fetcher.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-  (f.document.querySelector(".content-refresh") as HTMLElement).click();
+  refreshPreview(f.files);
   content.scrollTop = 300;
   (f.document.querySelector(".mobile-list") as HTMLElement).click();
   finish({ ok: true, json: async () => ({ html: "updated" }) });
@@ -4070,7 +5468,7 @@ test.each(["?entry=../secret.txt", "?pane=invalid", "#workspace=%ZZ", "#workspac
 test("does not append duplicate pages if a directory shrinks while restoring or scrolling", async () => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ entries: [{ name: "file.ts", path: "file.ts", directory: false }], total: 101, page: 0, totalPages: 2 }) }));
-  (f.document.querySelector(".refresh") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  f.files.refreshFiles(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ entries: [{ name: "file.ts", path: "file.ts", directory: false }], total: 1, page: 0, totalPages: 1 }) }));
   f.observers.find(observer => observer.target === f.document.querySelector(".navigation-continuation"))!.fire(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(f.document.querySelectorAll(".tree-file")).toHaveLength(1); expect(f.document.querySelector(".navigation-message.error")!.textContent).toContain("目录内容发生变化"); f.document.body.replaceChildren();

@@ -86,7 +86,7 @@ export function highlightLines(value: string, language: string): string[] {
   }
 }
 
-function splitHighlightedLines(value: string): string[] {
+export function splitHighlightedLines(value: string): string[] {
   const lines: string[] = [];
   const openTags: string[] = [];
   const tokenPattern = /<span class="[^"]+">|<\/span>|\n/gu;

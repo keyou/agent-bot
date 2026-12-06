@@ -1,3 +1,5 @@
+import { appendPromptQuotes, type PromptQuote } from "./promptQuotes.js";
+
 const downloadedFilesHeading = "\n\n参考文件（已下载到本地）：\n";
 
 export function appendDownloadedFiles(
@@ -8,12 +10,13 @@ export function appendDownloadedFiles(
     `[文件 ${index + 1}：${file.fileName}] ${file.filePath}`).join("\n")}`;
 }
 
-export function queuedPromptContent({ text, displayPrompt }: { text: string; displayPrompt?: string }) {
+export function queuedPromptContent({ text, displayPrompt }: { text: string; displayPrompt?: string }, quotes?: readonly PromptQuote[]) {
   const heading = text.indexOf(downloadedFilesHeading);
   const fileCount = heading < 0 ? 0 : [...text.slice(heading + downloadedFilesHeading.length).matchAll(/^\[文件 \d+：[^\n]+\] .+/gmu)].length;
+  const quoteOffset = quotes?.length ? text.lastIndexOf(appendPromptQuotes("", quotes)) : -1;
   // Display text can be followed by downloaded files or conversation context attached at submission.
   const end = displayPrompt !== undefined && text.startsWith(`${displayPrompt}\n\n`)
-    ? displayPrompt.length : fileCount ? heading : text.length;
+    ? displayPrompt.length : quoteOffset >= 0 ? quoteOffset : fileCount ? heading : text.length;
   return { text: text.slice(0, end), suffix: text.slice(end), fileCount };
 }
 

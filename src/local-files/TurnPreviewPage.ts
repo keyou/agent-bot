@@ -1065,8 +1065,41 @@ function fileDelta(file: { additions?: number; deletions?: number }): string {
   return additions || deletions ? `<span class="file-delta">${additions}${deletions}</span>` : "";
 }
 
+type TurnUsage = Partial<Record<"totalTokens" | "cachedInputTokens" | "totalTokensIncludingCache" | "modelCallCount" | "totalToolCount", number | null>>;
+type TurnUsageField = { text: string; title?: string };
+
+export function turnUsageFields(usage: TurnUsage, language: TurnPreviewLanguage = "zh") {
+  const labels = previewLabels(language);
+  const tokens: TurnUsageField[] = [], activity: TurnUsageField[] = [];
+  if (usage.totalTokens != null) {
+    const amount = `${formatTokenCount(usage.totalTokens)} tokens`;
+    tokens.push(usage.cachedInputTokens == null ? { text: amount, title: labels.turnTokens } : {
+      text: `${labels.nonCachedTokens} ${amount}`, title: `${labels.nonCachedTokens}: ${formatNumber(usage.totalTokens)} tokens`,
+    });
+  }
+  if (usage.totalTokensIncludingCache != null) {
+    tokens.push({
+      text: `${labels.totalTokens} ${formatTokenCount(usage.totalTokensIncludingCache)} tokens`,
+      title: `${labels.totalTokens}: ${formatNumber(usage.totalTokensIncludingCache)} tokens`,
+    });
+  }
+  if (usage.modelCallCount != null && Number.isSafeInteger(usage.modelCallCount) && usage.modelCallCount >= 0) {
+    activity.push({
+      text: `${labels.modelCalls} ${formatNumber(usage.modelCallCount)}${language === "zh" ? " 次" : ""}`,
+      title: labels.modelCallsDescription,
+    });
+  }
+  if (usage.totalToolCount != null && usage.totalToolCount > 0) {
+    activity.push({ text: `${formatNumber(usage.totalToolCount)} ${labels.tools}` });
+  }
+  return { tokens, activity };
+}
+
 function renderMetadata(state: TurnViewState, language: TurnPreviewLanguage): string {
   const labels = previewLabels(language);
+  const usage = turnUsageFields(state, language);
+  const renderField = ({ text, title }: TurnUsageField) =>
+    `<span${title ? ` title="${escapeAttribute(title)}"` : ""}>${escapeHtml(text)}</span>`;
   const completedAt = state.completedAt ?? (isTerminal(state.status) && state.durationMs !== undefined
     ? state.startedAt + state.durationMs
     : undefined);
@@ -1075,15 +1108,10 @@ function renderMetadata(state: TurnViewState, language: TurnPreviewLanguage): st
     elapsed,
     state.modelProvider?.trim() ? `<span title="Provider">${escapeHtml(state.modelProvider.trim())}</span>` : "",
     state.model?.trim() ? `<span title="${escapeAttribute(labels.model)}">${escapeHtml(state.model.trim())}</span>` : "",
-    state.totalTokens === undefined ? "" : state.cachedInputTokens === undefined
-      ? `<span title="${escapeAttribute(labels.turnTokens)}">${formatTokenCount(state.totalTokens)} tokens</span>`
-      : `<span title="${escapeAttribute(labels.nonCachedTokens)}: ${formatNumber(state.totalTokens)} tokens">${escapeHtml(labels.nonCachedTokens)} ${formatTokenCount(state.totalTokens)} tokens</span>`,
-    state.totalTokensIncludingCache === undefined ? "" : `<span title="${escapeAttribute(labels.totalTokens)}: ${formatNumber(state.totalTokensIncludingCache)} tokens">${escapeHtml(labels.totalTokens)} ${formatTokenCount(state.totalTokensIncludingCache)} tokens</span>`,
+    ...usage.tokens.map(renderField),
     state.latestContextTokens !== undefined && Number.isFinite(state.latestContextTokens) && state.latestContextTokens >= 0
       ? `<span title="${escapeAttribute(labels.contextTokens)}: ${formatNumber(state.latestContextTokens)} tokens">${escapeHtml(labels.contextTokens)} ${formatTokenCount(state.latestContextTokens)} tokens</span>` : "",
-    state.modelCallCount !== undefined && Number.isSafeInteger(state.modelCallCount) && state.modelCallCount >= 0
-      ? `<span title="${escapeAttribute(labels.modelCallsDescription)}">${escapeHtml(labels.modelCalls)} ${formatNumber(state.modelCallCount)}${language === "zh" ? " 次" : ""}</span>` : "",
-    (state.totalToolCount ?? 0) > 0 ? `<span>${formatNumber(state.totalToolCount ?? 0)} ${escapeHtml(labels.tools)}</span>` : "",
+    ...usage.activity.map(renderField),
   ].filter(Boolean);
   return fields.join("");
 }

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { CronExpressionParser } from "cron-parser";
+import type { PromptQuote } from "../utils/promptQuotes.js";
 
 export const scheduleInputSchema = z
   .object({
@@ -98,6 +99,7 @@ export interface ScheduledJob {
 export interface ScheduledPromptAttachments {
   images: string[];
   files: Array<{ fileName: string; filePath: string }>;
+  quotes?: PromptQuote[];
 }
 export type ScheduledRunStatus =
   | "queued"
@@ -152,7 +154,8 @@ export function latestScheduleTime(spec: ScheduleSpec, now: number): number {
 export function scheduleDisplayPrompt(job: ScheduledJob, prompt = job.spec.prompt): string {
   const names = job.attachments?.files.map(file => file.fileName) ?? [];
   const images = job.attachments?.images.length ?? 0;
-  const attachments = [...(images ? [`${images} 张图片`] : []), ...names];
+  const quotes = job.attachments?.quotes?.length ?? 0;
+  const attachments = [...(images ? [`${images} 张图片`] : []), ...names, ...(quotes ? [`${quotes} 条引用或批注`] : [])];
   return [prompt, ...(attachments.length ? [`附件：${attachments.join("、")}`] : [])].join("\n\n");
 }
 
