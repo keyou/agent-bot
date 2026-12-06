@@ -6,6 +6,18 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Add structured Workspace references and editable annotations for files, directories, selected lines, webpages and conversations. Preserve their source information through queued and scheduled Prompts, including reference-only submissions.
+
+- Send selected queued messages immediately without losing attachments, moving other queue entries or changing future schedule times. Keep dispatching rows visible until their chat entries appear, preserve drafts on failure, and guard retries against duplicate submissions.
+
+- Persist Workspace messages and progress locally before waiting for Feishu delivery. Start or steer the Agent independently of the Feishu copy, retain user-message timestamps, and reconstruct compacted execution history from the saved preview journal without mixing later continuation Turns.
+
+- Open recorded tool patches in dedicated Diff tabs with original/new line numbers and syntax highlighting. Switch between the saved patch and current Git scopes, and toggle rendered Markdown and line-numbered source in the same tab.
+
+- Refine Workspace navigation with pinned tabs, address-segment browsing, independent task file panels, medium-width task docking, fullscreen and file-pane expansion, preview text sizing, and improved reading-position restoration.
+
+- Show live token usage and completed-Turn timing/usage details, improve thinking summaries and line-numbered code blocks, preserve image dimensions during loading, and streamline selection actions, keyboard shortcuts and tooltips.
+
 ## [0.1.27-alpha.4] - 2026-12-05
 
 - Expand Workspace task workflows with deferred new-task creation, model and reasoning selection, turn-scoped Fork/Reset, shared queue editing, task metrics, and Markdown answer copy/download/share actions. Keep the original Feishu task and conversation routing intact.
