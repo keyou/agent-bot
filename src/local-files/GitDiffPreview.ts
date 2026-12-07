@@ -201,16 +201,27 @@ function renderDiffRows(
   rows: DiffLine[], oldNumberWidth: number, newNumberWidth: number, label: string,
   highlight: (row: DiffLine, index: number) => string | undefined,
 ): string {
+  let blockEnd = 0;
+  let hasDeletion = false;
   const content = rows.map((row, index) => {
+    if (row.kind !== "context" && index >= blockEnd) {
+      hasDeletion = row.kind === "deletion";
+      for (blockEnd = index + 1; blockEnd < rows.length; blockEnd++) {
+        const next = rows[blockEnd]!;
+        if (next.kind === "context" || next.hunk) break;
+        hasDeletion ||= next.kind === "deletion";
+      }
+    }
     const id = row.newNumber !== undefined ? `L${row.newNumber}` : `D${row.oldNumber}`;
     const oldNumber = `<span class="diff-number" aria-hidden="true">${row.oldNumber ?? ""}</span>`;
     const newNumber = row.newNumber !== undefined
       ? `<a class="diff-number" href="#${id}" aria-label="Line ${row.newNumber}">${row.newNumber}</a>`
       : '<span class="diff-number" aria-hidden="true"></span>';
     const marker = row.kind === "addition" ? "+" : row.kind === "deletion" ? "-" : " ";
+    const replacement = row.kind === "addition" && hasDeletion ? " diff-replacement" : "";
     const text = highlight(row, index);
     const header = row.hunk ? `<span class="line diff-hunk">${escapeHtml(row.hunk)}</span>` : "";
-    return `${header}<span class="line diff-${row.kind}" id="${id}">${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${text ?? escapeHtml(row.text)}</span></span>`;
+    return `${header}<span class="line diff-${row.kind}${replacement}" id="${id}">${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${text ?? escapeHtml(row.text)}</span></span>`;
   }).join("");
   return `<pre class="code git-diff" aria-label="${label}" style="--old-line-number-width:${oldNumberWidth}ch;--new-line-number-width:${newNumberWidth}ch"><code>${content}</code></pre>`;
 }
@@ -224,13 +235,25 @@ function escapeHtml(value: string): string {
 }
 
 export const GIT_DIFF_PREVIEW_CSS = `
-.git-diff .line { display:flex; width:max-content; min-width:100%; padding-right:16px; }
+.git-diff .line { display:flex; width:max-content; min-width:100%; padding-right:0; }
 .git-diff .diff-number { display:inline-block; flex:none; box-sizing:content-box; width:var(--new-line-number-width, 2ch); padding:0 6px; text-align:right; color:var(--git-diff-gutter-text, light-dark(#6e7781, #8b949e)); border-right:1px solid var(--git-diff-gutter-border, light-dark(#d8dee4, #3a3b3d)); text-decoration:none; user-select:none; }
 .git-diff .diff-number:first-child { width:var(--old-line-number-width, 2ch); }
-.git-diff .diff-marker { flex:0 0 2em; width:2em; text-align:center; user-select:none; }
-.git-diff .diff-text { white-space:pre; }
+.git-diff .diff-marker { flex:0 0 1.4em; text-align:center; user-select:none; }
+.git-diff .diff-text { flex:1 0 auto; padding-inline-end:16px; white-space:pre; background-color:var(--diff-code-background, transparent); }
+.git-diff .preview-caret-line > .diff-text { background-image:inherit; background-position:inherit; background-size:inherit; background-repeat:inherit; }
 .git-diff .diff-hunk { padding-inline-start:6px; color:var(--git-diff-gutter-text, light-dark(#6e7781, #8b949e)); }
-.git-diff .diff-addition { background:var(--git-diff-added-bg, light-dark(#dafbe1, #033a16)); color:var(--git-diff-added-text, light-dark(#116329, #aff5b4)); }
-.git-diff .diff-deletion { background:var(--git-diff-removed-bg, light-dark(#ffebe9, #67060c)); color:var(--git-diff-removed-text, light-dark(#a40e26, #ffdcd7)); }
+.git-diff .diff-addition { --diff-code-background:light-dark(#e0f4e8, #104f3c); }
+.git-diff .diff-replacement { --diff-code-background:light-dark(#eef7f0, #134134); }
+.git-diff .diff-deletion { --diff-code-background:light-dark(#fbe7e7, #4d1f1f); }
+.git-diff .diff-addition > .diff-marker { color:light-dark(#1d7649, #82d99f); }
+.git-diff .diff-deletion > .diff-marker { color:light-dark(#a63b42, #ef9b99); }
+.git-diff .diff-text :is(.hljs-keyword, .hljs-literal, .hljs-selector-tag, .hljs-section) { color:light-dark(#7040ad, #c6a6ff); }
+.git-diff .diff-text :is(.hljs-type, .hljs-title.class_) { color:light-dark(#066378, #87d9ea); }
+.git-diff .diff-text :is(.hljs-title:not(.class_), .hljs-built_in, .hljs-builtin-name) { color:light-dark(#963d19, #ffac8b); }
+.git-diff .diff-text :is(.hljs-string, .hljs-regexp) { color:light-dark(#176638, #8edfa4); }
+.git-diff .diff-text .hljs-number { color:light-dark(#8e2e5b, #ffa7ce); }
+.git-diff .diff-text :is(.hljs-attr, .hljs-attribute, .hljs-variable, .hljs-template-variable) { color:light-dark(#775703, #ead484); }
+.git-diff .diff-text :is(.hljs-comment, .hljs-quote, .hljs-meta) { color:light-dark(#586778, #acbec8); }
+.git-diff .diff-text .hljs-params { color:inherit; }
 @media (max-width:640px) { .git-diff .diff-number { padding:0 4px; } }
 `;

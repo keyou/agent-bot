@@ -299,6 +299,8 @@ test("retains unchanged leading, trailing and inter-hunk context and reconstruct
   const text = (selector: string) => [...document.querySelectorAll(selector)].map((row) => row.querySelector(".diff-text")!.textContent);
   expect(text(".line:not(.diff-addition)")).toEqual(before);
   expect(text(".line:not(.diff-deletion)")).toEqual(after);
+  expect(text(".diff-addition.diff-replacement")).toEqual(["replacement", "second", "third"]);
+  expect(text(".diff-addition:not(.diff-replacement)")).toEqual(["inserted"]);
   for (let index = 1; index <= after.length; index += 1) expect(document.getElementById(`L${index}`)).not.toBeNull();
   const { server } = await viewer(root);
   const page = parseHTML(await (await fetch(server.createFileUrl(file, undefined, { diff: true })!)).text()).document;
