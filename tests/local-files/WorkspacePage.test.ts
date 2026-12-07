@@ -419,7 +419,7 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
     }
   }
   runInNewContext(WORKSPACE_SCRIPT, { document, window, navigator: { language: document.documentElement.lang, ...locale }, HTMLElement: window.HTMLElement, customElements: window.customElements,
-    CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: fetcher, AbortController, EventSource: TestEventSource, IntersectionObserver: TestIntersectionObserver, ResizeObserver: TestResizeObserver, File, FileReader: TestFileReader, setTimeout, clearTimeout });
+    CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: fetcher, AbortController, EventSource: TestEventSource, IntersectionObserver: TestIntersectionObserver, ResizeObserver: TestResizeObserver, File, FileReader: TestFileReader, Date, setTimeout, clearTimeout });
   const files = document.querySelector("workspace-files") as HTMLElement & { controllers: Set<AbortController>; refreshFiles(): void };
   const app = document.querySelector("agentbot-workspace") as HTMLElement;
   Object.defineProperty(window.HTMLElement.prototype, "clientHeight", { configurable: true, get(this: HTMLElement) {
@@ -5288,35 +5288,46 @@ test("scrolls overflowing draft attachments with the wheel and keeps native hori
 });
 
 test.each(["file-tabs", "explorer-directory-tabs", "session-draft-images"])("shows the %s overlay scrollbar on hover or scroll without reserving space", async tabClass => {
-  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  const bar = f.document.querySelector<HTMLElement>("."+tabClass) ?? f.document.createElement("div"), window = f.document.defaultView!;
-  if (!bar.isConnected) { bar.className = tabClass; f.files.querySelector(".file-toolbar")!.append(bar); }
-  Object.defineProperties(bar, {
-    clientWidth: { get: () => bar.hidden ? 0 : 200 }, clientHeight: { get: () => bar.hidden ? 0 : 40 },
-    scrollWidth: { get: () => 1_000 }, scrollHeight: { get: () => 40 }, clientLeft: { get: () => 0 }, clientTop: { get: () => 0 },
-  });
-  bar.scrollLeft = 0; bar.getBoundingClientRect = () => ({ left: 10, top: 20, right: 210, bottom: 60 } as DOMRect);
-  Object.defineProperty(window, "innerWidth", { value: 1_200, configurable: true }); Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
-  window.getComputedStyle = (node: Element) => ({ overflowX: node === bar ? "auto" : "visible", overflowY: node === bar ? "hidden" : "visible" } as CSSStyleDeclaration);
-  const region = tabClass === "session-draft-images" ? "attachments" : "tabs";
-  const overlay = () => f.document.querySelector(`.workspace-scrollbar[data-region="${region}"]`);
-  expect(overlay()).toBeNull(); bar.dispatchEvent(new window.Event("pointerover", { bubbles: true }));
-  await vi.waitFor(() => expect(overlay()).not.toBeNull());
-  expect((overlay()!.querySelector(".scrollbar-x") as HTMLElement).style.top).toBe(region === "tabs" ? "1px" : "37px");
-  expect((overlay()!.querySelector(".scrollbar-x") as HTMLElement).style.width).toBe("40px");
-  expect((overlay()!.querySelector(".scrollbar-y") as HTMLElement).hidden).toBe(true);
-  expect((overlay()!.querySelector(".scrollbar-track-x") as HTMLElement).style.height).toBe("6px");
-  expect(f.document.querySelector(".workspace-scrollbars")!.getAttribute("aria-hidden")).toBe("true");
-  bar.dispatchEvent(new window.Event("pointerout", { bubbles: true })); await vi.waitFor(() => expect(overlay()).toBeNull());
-  const touch = new window.Event("pointerover", { bubbles: true }); Object.assign(touch, { pointerType: "touch" }); bar.dispatchEvent(touch); expect(overlay()).toBeNull();
-  bar.scrollLeft = 400; bar.dispatchEvent(new window.Event("scroll", { bubbles: true })); await vi.waitFor(() => expect(overlay()).not.toBeNull());
-  expect((overlay()!.querySelector(".scrollbar-x") as HTMLElement).style.left).toBe("80px");
-  const wheel = new window.Event('wheel',{bubbles:true,cancelable:true}); Object.assign(wheel,{deltaX:0,deltaY:40,deltaMode:0,ctrlKey:false,shiftKey:false});
-  overlay()!.querySelector('.scrollbar-track-x')!.dispatchEvent(wheel); expect(bar.scrollLeft).toBe(440); expect(wheel.defaultPrevented).toBe(true);
-  await vi.waitFor(() => expect(overlay()).toBeNull(), { timeout: 2_000 });
-  bar.dispatchEvent(new window.Event("pointerover", { bubbles: true })); await vi.waitFor(() => expect(overlay()).not.toBeNull());
-  bar.hidden = true; await vi.waitFor(() => expect(overlay()).toBeNull());
-  f.document.body.replaceChildren(); expect(f.document.querySelector(".workspace-scrollbars")).toBeNull();
+  vi.useFakeTimers();
+  const f = client();
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const bar = f.document.querySelector<HTMLElement>("."+tabClass) ?? f.document.createElement("div"), window = f.document.defaultView!;
+    if (!bar.isConnected) { bar.className = tabClass; f.files.querySelector(".file-toolbar")!.append(bar); }
+    Object.defineProperties(bar, {
+      clientWidth: { get: () => bar.hidden ? 0 : 200 }, clientHeight: { get: () => bar.hidden ? 0 : 40 },
+      scrollWidth: { get: () => 1_000 }, scrollHeight: { get: () => 40 }, clientLeft: { get: () => 0 }, clientTop: { get: () => 0 },
+    });
+    bar.scrollLeft = 0; bar.getBoundingClientRect = () => ({ left: 10, top: 20, right: 210, bottom: 60 } as DOMRect);
+    Object.defineProperty(window, "innerWidth", { value: 1_200, configurable: true }); Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    window.getComputedStyle = (node: Element) => ({ overflowX: node === bar ? "auto" : "visible", overflowY: node === bar ? "hidden" : "visible" } as CSSStyleDeclaration);
+    const region = tabClass === "session-draft-images" ? "attachments" : "tabs";
+    const overlay = () => f.document.querySelector(`.workspace-scrollbar[data-region="${region}"]`);
+    expect(overlay()).toBeNull(); bar.dispatchEvent(new window.Event("pointerover", { bubbles: true }));
+    await vi.waitFor(() => expect(overlay()).not.toBeNull());
+    expect((overlay()!.querySelector(".scrollbar-x") as HTMLElement).style.top).toBe(region === "tabs" ? "1px" : "37px");
+    expect((overlay()!.querySelector(".scrollbar-x") as HTMLElement).style.width).toBe("40px");
+    expect((overlay()!.querySelector(".scrollbar-y") as HTMLElement).hidden).toBe(true);
+    expect((overlay()!.querySelector(".scrollbar-track-x") as HTMLElement).style.height).toBe("6px");
+    expect(f.document.querySelector(".workspace-scrollbars")!.getAttribute("aria-hidden")).toBe("true");
+    bar.dispatchEvent(new window.Event("pointerout", { bubbles: true })); await vi.waitFor(() => expect(overlay()).toBeNull());
+    const touch = new window.Event("pointerover", { bubbles: true }); Object.assign(touch, { pointerType: "touch" }); bar.dispatchEvent(touch); expect(overlay()).toBeNull();
+    bar.scrollLeft = 400; bar.dispatchEvent(new window.Event("scroll", { bubbles: true })); await vi.waitFor(() => expect(overlay()).not.toBeNull());
+    expect((overlay()!.querySelector(".scrollbar-x") as HTMLElement).style.left).toBe("80px");
+    const wheel = new window.Event('wheel',{bubbles:true,cancelable:true}); Object.assign(wheel,{deltaX:0,deltaY:40,deltaMode:0,ctrlKey:false,shiftKey:false});
+    overlay()!.querySelector('.scrollbar-track-x')!.dispatchEvent(wheel); expect(bar.scrollLeft).toBe(440); expect(wheel.defaultPrevented).toBe(true);
+    await vi.advanceTimersByTimeAsync(899);
+    expect(overlay()).not.toBeNull();
+    // The idle timer queues a render on the next animation frame.
+    await vi.advanceTimersByTimeAsync(2);
+    expect(overlay()).toBeNull();
+    bar.dispatchEvent(new window.Event("pointerover", { bubbles: true })); await vi.waitFor(() => expect(overlay()).not.toBeNull());
+    bar.hidden = true; await vi.waitFor(() => expect(overlay()).toBeNull());
+  } finally {
+    f.document.body.replaceChildren();
+    vi.useRealTimers();
+  }
+  expect(f.document.querySelector(".workspace-scrollbars")).toBeNull();
 });
 
 test.each(['x','y'])("overlay scrollbar %s tracks seek and drag without moving the other axis or losing pointer capture", async axis => {
