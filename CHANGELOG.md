@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.28-alpha.1] - 2026-12-07
+
 - Load large Workspace source previews in bounded sections (up to 16 MiB), with direct line jumps, sticky line numbers, and restored reading positions. Reduce offscreen rendering in long Diff and chat views while keeping browser Find available for rendered content.
 
 - Open chat file links in the Workspace sidebar at the linked line, including files outside the current project through session-scoped previews. Refine launchpad file browsing, pane resizing, and attachment scrolling.
