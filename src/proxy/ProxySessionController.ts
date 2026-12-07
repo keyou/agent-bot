@@ -591,6 +591,7 @@ export class ProxySessionController {
   private readonly router = new CommandRouter();
   private readonly cardRenderer = new CardRenderer();
   private readonly messageQueues = new Map<string, Promise<void>>();
+  private readonly workspacePromptDeliveries = new Map<string, Promise<boolean>>();
   private readonly switchGroupOperations = new Set<string>();
   private readonly sessionLoads = new Map<string, Promise<LoadedSession>>();
   private readonly settingsOnlySessions = new Set<string>();
@@ -1684,6 +1685,7 @@ export class ProxySessionController {
     const modelPrompt = queued?.text ?? appendPromptQuotes(promptText, quotes);
     const echoedPrompt = files?.length ? `${promptText}\n\n附件：${files.map((file) => file.fileName).join("、")}` : promptText;
     if (!modelPrompt.trim() && !images?.length) throw new Error("The Prompt cannot be empty.");
+    const submissionText = !queued && files?.length ? appendDownloadedFiles(modelPrompt, files) : modelPrompt;
     const record = this.store.getSession(localSessionId);
     if (!record || record.status === "closed") throw new Error(`Task not found: ${localSessionId}`);
     const runtime = this.runtimes.forAgent(record.agentName);
@@ -1713,6 +1715,32 @@ export class ProxySessionController {
     }
     const scopedRecord = this.store.getSessionForContext(localSessionId, responseContextKey)
       ?? { ...record, contextKey: responseContextKey };
+    const post = (idempotencyKey?: string) => this.outbound.withReplyTarget(
+      responseContextKey,
+      existingReplyTarget,
+      () => images?.length
+        ? this.outbound.sendPromptImages(responseContextKey, echoedPrompt, images, undefined, idempotencyKey)
+        : this.outbound.sendText(responseContextKey, echoedPrompt, idempotencyKey),
+    );
+    let deliveryStarted = false;
+    const deliver = () => {
+      if (!workspace || queued?.messageId || deliveryStarted) return;
+      deliveryStarted = true;
+      const promptId = queued?.promptId ?? `workspace:${workspace.requestId}`;
+      const deliveryKey = createHash("sha256")
+        .update(JSON.stringify(["workspace-prompt", localSessionId, promptId, submissionText, images]))
+        .digest("hex").slice(0, 32);
+      this.deliverWorkspacePrompt(
+        post, localSessionId, deliveryKey, workspace,
+        !threaded || Boolean(existingReplyTarget),
+      );
+    };
+    // The Workspace request and its attachments are already saved. A queued send must claim its row first.
+    if (!queued) deliver();
+    const dispatch = workspace && queued ? {
+      ...workspace,
+      onSubmitting: () => { workspace.onSubmitting(); deliver(); },
+    } : workspace;
     const previous = this.messageQueues.get(responseContextKey) ?? Promise.resolve();
     const send = async () => {
       if (queued) {
@@ -1733,22 +1761,14 @@ export class ProxySessionController {
       );
       if (workspace && this.store.getSession(localSessionId)?.status === "closed") throw new Error("任务已归档。");
       assertWorkspaceSteerTurn(expectedTurnId, runtime.getSession(localSessionId)?.activeTurnId);
-      const post = () => this.outbound.withReplyTarget(
-        responseContextKey,
-        existingReplyTarget,
-        () => images?.length
-          ? this.outbound.sendPromptImages(responseContextKey, echoedPrompt, images)
-          : this.outbound.sendText(responseContextKey, echoedPrompt),
-      );
       const promptMessageId = workspace ? undefined : await post();
       const turnReplyTarget = threaded
         ? promptMessageId
           ? { messageId: promptMessageId, replyInThread: true as const }
           : existingReplyTarget
         : undefined;
-      await this.promptSession(scopedRecord, responseContextKey, !queued && files?.length ? appendDownloadedFiles(modelPrompt, files) : modelPrompt,
-        queued?.messageId, turnReplyTarget, images, queued?.displayPrompt ?? (files?.length || quotes?.length ? promptText : undefined), workspace);
-      if (workspace && !queued?.messageId) this.deliverWorkspacePrompt(post, localSessionId, workspace, !threaded || Boolean(existingReplyTarget));
+      await this.promptSession(scopedRecord, responseContextKey, submissionText,
+        queued?.messageId, turnReplyTarget, images, queued?.displayPrompt ?? (files?.length || quotes?.length ? promptText : undefined), dispatch);
       this.store.audit(responseContextKey, "task_prompt_sent", {
         localSessionId,
         source: workspace ? "workspace" : "cli",
@@ -1804,17 +1824,34 @@ export class ProxySessionController {
   }
 
   private deliverWorkspacePrompt(
-    post: () => Promise<string | undefined>, sessionId: string, request: { requestId: string; onPosted(): void }, routed: boolean,
+    post: (idempotencyKey: string) => Promise<string | undefined>, sessionId: string, key: string,
+    request: { requestId: string; onPosted(): void }, routed: boolean,
   ): void {
     const details = { sessionId, requestId: request.requestId };
     if (!routed) {
-      this.logger.warn(details, "Workspace Prompt submitted locally without a Feishu thread reply target.");
+      this.logger.warn(details, "No Feishu thread reply target for the saved Workspace Prompt.");
       return;
     }
-    this.inboundActionsInFlight += 1;
-    void Promise.resolve().then(post).then(() => request.onPosted()).catch((error: unknown) => {
-      this.logger.warn({ ...details, error }, "Failed to deliver a Workspace Prompt to Feishu.");
-    }).finally(() => { this.inboundActionsInFlight -= 1; });
+    let delivery = this.workspacePromptDeliveries.get(key);
+    if (!delivery) {
+      this.inboundActionsInFlight += 1;
+      delivery = Promise.resolve().then(async () => {
+        if (this.store.getTaskMetadata(sessionId, "workspace-prompt-delivery", key) === "posted") return true;
+        await post(key);
+        this.store.setTaskMetadata(sessionId, "workspace-prompt-delivery", key, "posted");
+        return true;
+      }).catch((error: unknown) => {
+        this.logger.warn({ ...details, error }, "Failed to deliver a Workspace Prompt to Feishu.");
+        return false;
+      }).finally(() => {
+        this.inboundActionsInFlight -= 1;
+        this.workspacePromptDeliveries.delete(key);
+      });
+      this.workspacePromptDeliveries.set(key, delivery);
+    }
+    void delivery.then((posted) => { if (posted) request.onPosted(); }).catch((error: unknown) => {
+      this.logger.warn({ ...details, error }, "Failed to record a Workspace Prompt delivery.");
+    });
   }
 
   async controlCreateTaskGroup(

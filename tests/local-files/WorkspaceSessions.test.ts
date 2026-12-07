@@ -531,6 +531,30 @@ test("pages the current branch without including reset siblings and protects tur
   expect((await f.get("/detail?task=task-a&turn=abandoned")).status).toBe(404);
 });
 
+test("renders sibling worktree file links with their source line for the workspace sidebar", async () => {
+  const f = await fixture();
+  const file = path.join(f.root, "other-worktree", "src", "runtime_limits.h");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "\n".repeat(5) + "constexpr int kRuntimeLimit = 42;\n");
+  const state = f.turn("task-a", "external-file-answer");
+  state.finalResponse = "[runtime_limits.h](" + pathToFileURL(file).pathname + ":6) [git internals](.git/config)";
+  f.store.saveTurnSnapshot(state.turnId, "task-a", state);
+  await f.login();
+  const data = await (await f.get("/task?task=task-a")).json();
+  const { document } = parseHTML(data.turns[0].answer.html);
+  const links = document.querySelectorAll("a");
+  expect(links[0]?.getAttribute("data-chat-file")).toBe(file);
+  expect(links[0]?.getAttribute("href")).toBe("#L6");
+  expect(links[1]?.getAttribute("href")).toBeNull();
+
+  const resolved = await f.post("/directory", { address: file });
+  expect(resolved.status).toBe(200);
+  const { id, entry } = await resolved.json();
+  expect(entry).toBe("runtime_limits.h");
+  const preview = await (await f.get("/directory?local=" + id + "&api=file&entry=" + entry)).json();
+  expect(parseHTML(preview.html).document.querySelector("#L6 .line-text")?.textContent).toBe("constexpr int kRuntimeLimit = 42;");
+});
+
 test("pages newer turns from the anchor in order through count and byte limits", async () => {
   const f = await fixture(), time = Date.now();
   const ids = Array.from({ length: 48 }, (_, index) => `turn-${index}`);
@@ -1069,13 +1093,12 @@ test("reconstructs older reasoning groups from their saved summary activities", 
 test("submits image-only and queued prompts from authenticated uploads without trusting names or paths", async () => {
   const f = await fixture();
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lTUAAAAASUVORK5CYII=";
-  const body = { request: randomUUID(), task: "task-a", action: "send", text: "", images: [png] };
+  const body = { request: randomUUID(), task: "task-a", action: "send", text: "", images: Array<string>(5).fill(png) };
   expect((await f.post("/operation", body)).status).toBe(401);
   await f.login();
   expect((await f.post("/operation", body, { "x-workspace-csrf": "bad" })).status).toBe(403);
   expect((await f.post("/operation", { ...body, images: [Buffer.from("<svg/>").toString("base64")] })).status).toBe(415);
   expect((await f.post("/operation", { ...body, images: ["../other.png"] })).status).toBe(415);
-  expect((await f.post("/operation", { ...body, images: Array(5).fill(png) })).status).toBe(400);
   expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
   let posted!: () => void;
   f.controller.controlSendTaskPrompt.mockImplementationOnce(async (_task,_text,hooks) => {
@@ -1090,6 +1113,7 @@ test("submits image-only and queued prompts from authenticated uploads without t
   expect((await retry.json()).status).toMatch(/accepted|pending/u);
   expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledTimes(1);
   const [task, text, hooks] = f.controller.controlSendTaskPrompt.mock.calls[0]!;
+  expect(hooks!.localImagePaths).toHaveLength(5);
   const file = hooks!.localImagePaths![0]!;
   expect([task, text]).toEqual(["task-a", ""]);
   expect(path.relative(f.images, file)).toMatch(/^workspace-[\w-]+[/\\]1\.png$/u);
@@ -1265,6 +1289,7 @@ test("stores inline quotes for chat history, queue edits, and scheduled prompts 
     {kind:"reference",source:{label:"Documentation",url:"https://example.test/docs"}},
     {kind:"reference",source:{path:"/project/src",directory:true}},
     {kind:"reference",source:{sessionId:"task-b",title:"Related task"}},
+    {kind:"reference",source:{label:"Snippet"},quote:"additional excerpt"},
   ];
   const request = randomUUID();
   const sent = await f.post("/operation",{task,request,action:"send",text:"Review this",quotes});
@@ -1302,6 +1327,30 @@ test("stores inline quotes for chat history, queue edits, and scheduled prompts 
   const scheduledQueue = await (await f.get(`/queue?task=${task}&prompt=${run.id}`)).json();
   expect(scheduledQueue).toMatchObject({text:job.spec.prompt,quotes});
   expect(fs.existsSync(f.images) ? fs.readdirSync(f.images) : []).toEqual([]);
+});
+
+test("accepts 20,000 characters across text attachments and rejects one character over for sending, queuing and scheduling", async () => {
+  const f = await fixture(); await f.login();
+  const task = "task-a";
+  const quotes: PromptQuote[] = [
+    { kind: "annotation", source: { label: "Chat" }, quote: "甲".repeat(9_994), note: "乙".repeat(10_000) },
+    { kind: "reference", source: { path: "/x" } },
+  ];
+  const submit = (action: "send" | "queue", items: PromptQuote[]) =>
+    f.post("/operation", { task, request: randomUUID(), action, text: "", quotes: items });
+  const schedule = (items: PromptQuote[]) => f.post("/schedules", {
+    task, request: randomUUID(), quotes: items,
+    schedule: { name: "Review", prompt: "", cron: "0 9 * * 1-5", timeZone: "Asia/Singapore" },
+  });
+  expect((await submit("send", quotes)).status).toBe(200);
+  expect((await submit("queue", quotes)).status).toBe(200);
+  expect((await schedule(quotes)).status).toBe(201);
+  const oversized = [...quotes];
+  oversized[1] = { kind: "reference", source: { path: "/xy" } };
+  for (const response of await Promise.all([submit("send", oversized), submit("queue", oversized), schedule(oversized)])) {
+    expect(response.status).toBe(413);
+    expect(await response.text()).toContain("文字附件合计不能超过 20,000 字符");
+  }
 });
 
 test("persists a scheduled attachment-only Prompt, deduplicates uploads, and exposes the same schedule and files across its runs", async () => {
@@ -1382,12 +1431,16 @@ test("deduplicates side effects through durable operation IDs and binds stop to 
   expect(stop.status).toBe("stale"); expect(f.controller.controlStopTask).toHaveBeenCalledWith("task-a", "original");
 });
 
-test("explicitly retries a proven unsubmitted request once and exposes its message identity", async () => {
+test.each([false, true])("explicitly retries a proven unsubmitted request once when posted is %s", async (posted) => {
   const f = await fixture(); await f.login();
   const request = randomUUID(), steer = randomUUID();
   const body = { request, task: "task-a", action: "send", text: "try once more" };
-  f.controller.controlSendTaskPrompt.mockRejectedValueOnce(new Error("Upload unavailable"));
-  expect(await (await f.post("/operation", body)).json()).toMatchObject({ status: "failed", posted: false });
+  f.controller.controlSendTaskPrompt.mockImplementationOnce(async (_task, _text, hooks) => {
+    if (posted) hooks?.onPosted();
+    hooks?.onSubmitting();
+    throw new TurnNotSubmittedError("Agent unavailable");
+  });
+  expect(await (await f.post("/operation", body)).json()).toMatchObject({ status: "failed", posted });
   expect(await (await f.post("/operation", body)).json()).toMatchObject({ status: "failed" });
   expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledTimes(1);
   expect((await f.post("/operation?retry=1", { ...body, text: "different" })).status).toBe(409);

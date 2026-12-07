@@ -53,7 +53,8 @@
   const noImages = [];
   const imageTypes = ['image/png','image/jpeg','image/gif','image/webp'];
   const imageTypesByExtension = {png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp'};
-  const imageLimit = 5 * 1024 * 1024, draftLimit = 12 * 1024 * 1024, imageCount = 4;
+  const imageLimit = 5 * 1024 * 1024, draftLimit = 12 * 1024 * 1024;
+  const quoteLimitMessage = '文字附件合计不能超过 20,000 字符。';
   const chatImageSizeLimit = 256;
   const chatAnchorParts = '.session-message-text,.session-prompt-quote,.session-message-images > *,.session-message-files,.markdown-body > *';
   const numberChatCode = (code,diff) => {
@@ -120,9 +121,13 @@
     if (size) return [Number(size[1]),Number(size[2])];
   };
   const annotationLocation = item => [item.line && `第 ${item.line} 行`,item.originalLine && `变更前第 ${item.originalLine} 行`].filter(Boolean).join(' · ');
+  const fileLineSource = item => Boolean(item.path && (item.line || item.originalLine));
+  const fileLocationTitle = (path,line) => (path.split(/[\\/]/u).filter(Boolean).at(-1) || path)+(line ? ':'+line : '');
   const sourceTitle = item => {
-    const line = item.line || item.originalLine;
-    return item.path ? (item.path.split(/[\\/]/u).filter(Boolean).at(-1) || item.path)+(line ? ':'+line : '') : item.title || item.label;
+    if (!item.path) return item.title || item.label;
+    if (!item.originalLine) return fileLocationTitle(item.path,item.line);
+    const original = fileLocationTitle(item.originalPath || item.path,item.originalLine)+'（变更前）';
+    return item.line ? fileLocationTitle(item.path,item.line)+' · '+original : original;
   };
   const attachmentPrompt = (text,attachments) => text.trim() || (attachments.some(item => item.annotation)
     ? '请阅读所附批注，并处理其中提出的要求。' : attachments.some(item => item.reference) ? '请查看所附引用。' : '');
@@ -130,7 +135,8 @@
     const command = /^\s*\/([a-z]+)(?=\s|$)/iu.exec(text);
     if (command && 'queue'.startsWith(command[1].toLowerCase())) return text.slice(command[0].length).trimStart();
   };
-  const validAnnotationNote = note => typeof note === 'string' && note.length <= 8000 && Boolean(note.trim());
+  const queueShortcuts = 'Control+Enter Meta+Enter Alt+Enter';
+  const validAnnotationNote = note => typeof note === 'string' && Boolean(note.trim());
   const quoteDetails = source => source.path
     ? [source.path,annotationLocation(source),source.originalPath && '变更前的文件：'+source.originalPath].filter(Boolean).join(' · ')
     : source.sessionId ? '会话 ID '+source.sessionId
@@ -141,6 +147,9 @@
     const {quote,note,anchor: _anchor,...source} = item;
     return [annotation ? {kind:'annotation',source,quote,note} : {kind:'reference',source,quote}];
   });
+  const quoteTextLength = quotes => quotes.reduce((total,quote) => total+workspacePromptQuoteTextLength(quote),0);
+  const draftQuoteTextLength = attachments => quoteTextLength(promptQuotes(attachments));
+  const exceedsQuoteLimit = attachments => draftQuoteTextLength(attachments) > workspacePromptQuoteTextLimit;
   const draftQuote = ({kind,source,quote,note}) => ({id:uuid(),...(kind === 'annotation'
     ? {annotation:{...source,quote,note}} : {reference:{...source,quote}})});
   const attachmentName = item => item.file?.name || sourceTitle(item.annotation || item.reference || {});
@@ -152,6 +161,7 @@
     && (item.turn === undefined || typeof item.turn === 'string' && item.turn.length <= 400);
   const encodeAttachments = async attachments => {
     const quotes = promptQuotes(attachments);
+    if (quoteTextLength(quotes) > workspacePromptQuoteTextLimit) throw new Error(quoteLimitMessage);
     const entries = await Promise.all(attachments.filter(attachment => attachment.file && !attachment.annotation && !attachment.reference)
       .map(async attachment => ({attachment,data:await readAttachment(attachment.file)})));
     const images = entries.filter(({attachment})=>attachment.src).map(({data})=>data);
@@ -390,7 +400,8 @@
       if (this.connected) void this.fetch('/focus',{body:{page:this.page,generation:this.generation}}).catch(() => {});
     }
     dispose() {
-      this.timelineObserver?.disconnect(); this.closeSettingsMenu(); this.resetImageDrafts(); this.resetOutboxes(); this.clearImageInteractions();
+      this.timelineObserver?.disconnect(); this.turnVisibility?.disconnect(); this.turnVisibilityEvents?.abort();
+      this.closeSettingsMenu(); this.resetImageDrafts(); this.resetOutboxes(); this.clearImageInteractions();
       this.chatImageResolution?.removeEventListener?.('change',this.syncChatImageDpr);
       window.removeEventListener('resize',this.syncChatImageDpr);
       this.scheduleDialog?.close();
@@ -524,7 +535,7 @@
     }
     addDraftQuote(task,item) {
       const items = this.images(task);
-      if (items.length >= imageCount) return '附件已达到上限，请先移除一个附件。';
+      if (exceedsQuoteLimit([...items,item])) return quoteLimitMessage;
       const position = this.position(true);
       this.replaceImages(task,[...items,{id:uuid(),...item}]);
       this.noticeImages(''); this.updateComposer(); this.keepComposerPosition(position);
@@ -537,8 +548,10 @@
       if (!existing?.annotation || fileOnly && !existing.annotation.path) return '这条批注已从草稿移除。';
       if (existing.annotation.note === note.trim()) return;
       const annotation = {...existing.annotation,note:note.trim()};
+      const updated = images.map(item => item === existing ? {...item,annotation} : item);
+      if (annotation.note.length > existing.annotation.note.length && exceedsQuoteLimit(updated)) return quoteLimitMessage;
       const position = this.position(true);
-      this.replaceImages(task,images.map(item => item === existing ? {...item,annotation} : item));
+      this.replaceImages(task,updated);
       this.updateComposer(); this.keepComposerPosition(position);
     }
     removeAnnotation(id,task,{fileOnly = false} = {}) {
@@ -1014,7 +1027,7 @@
           this.imageNotice.hidden = true;
           this.task = data.task; this.updateHead(data.head,data.headStatus,data.execution);
           this.setPlanOpen(false); this.updatePlan(data.plan);
-          this.turns = data.turns; this.more = data.more; this.turnNodes.clear(); this.timeline.replaceChildren();
+          this.turns = data.turns; this.more = data.more; this.turnVisibility?.disconnect(); this.turnNodes.clear(); this.timeline.replaceChildren();
           this.clearChatImageHandoffs();
           this.restoredPosition = undefined; this.pendingPosition = position || {bottom:true};
           this.input.value = this.draft(taskId); this.checkOperation(taskId,false);
@@ -1163,6 +1176,7 @@
       this.chatMeta.append(this.chatState,this.chatAgent,this.chatTurns,this.chatTokens,this.chatStorage);
       this.chatError = make('div','session-chat-error'); this.chatError.setAttribute('role','status'); this.chatError.hidden = true;
       const body = this.body = make('div','chat-body session-chat-body'); body.tabIndex = 0; body.setAttribute('role','region'); body.setAttribute('aria-label','对话记录');
+      this.readingScrollTop = undefined;
       const reading = make('div','session-chat-reading');
       this.planPanel = make('aside','session-plan-sidebar'); this.planPanel.id = 'workspace-plan-'+this.page;
       this.planPanel.setAttribute('aria-label','执行计划'); this.planPanel.tabIndex = -1;
@@ -1185,15 +1199,55 @@
       reading.append(body,this.planPanel);
       this.older = button('加载更早的对话',() => this.loadOlder(),'session-more session-older'); this.older.hidden = true;
       this.timeline = make('div','session-timeline'); this.turnNodes = new Map();
+      this.turnVisibility?.disconnect(); this.turnVisibility = undefined; this.turnVisibilityEvents?.abort();
+      if ('onbeforematch' in this.timeline && typeof IntersectionObserver === 'function') {
+        const timeline = this.timeline, {signal} = this.turnVisibilityEvents = new AbortController();
+        const visibility = this.turnVisibility = new IntersectionObserver(entries => {
+          if (this.body === body && body.clientHeight) this.updateTurnVisibility(entries);
+        },{root:body,rootMargin:'800px 0px'});
+        timeline.addEventListener('beforematch',event => {
+          this.pendingPosition = this.lastPosition = this.restoredPosition = undefined;
+          this.revealChatTurn(event.target);
+        },{signal});
+        body.addEventListener('scroll',event => {
+          const scroller = event.target, node = scroller.closest?.('.session-turn');
+          const turn = node && this.turnNodes.get(node.dataset.turn);
+          if (!turn) return;
+          const {scrollLeft,scrollTop} = scroller;
+          if (scrollLeft || scrollTop) (turn.scrollOffsets ??= new Map()).set(scroller,[scrollLeft,scrollTop]);
+          else turn.scrollOffsets?.delete(scroller);
+        },{capture:true,signal});
+        let selectAllTurns;
+        body.addEventListener('keydown',event => {
+          if (!['a','A'].includes(event.key) || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey
+            || event.target.closest?.('input,textarea,[contenteditable=true]')) return;
+          const parked = [...timeline.querySelectorAll(':scope > .session-turn[hidden=until-found]')];
+          if (!parked.length) return;
+          selectAllTurns = parked;
+          for (const turn of parked) this.revealChatTurn(turn);
+        },{signal});
+        document.addEventListener('selectionchange',() => {
+          if (!selectAllTurns || window.getSelection()?.isCollapsed === false) return;
+          for (const turn of selectAllTurns) if (turn.parentElement === timeline) { visibility.unobserve(turn); visibility.observe(turn); }
+          selectAllTurns = undefined;
+        },{signal});
+      }
       this.outbox = make('div','session-outbox'); this.outboxRows = new Map();
       this.draftPreview = make('div','session-outbox session-draft-preview'); this.draftPreview.hidden = true;
       this.timelineObserver?.disconnect(); this.closeSettingsMenu();
       this.chat.removeAttribute('data-draft');
+      let resizeFrame;
+      const canStabilize = () => this.body === body && body.isConnected && this.task && !this.newDraft && body.clientHeight;
       const stabilizeReadingPosition = () => {
-        if (!this.task || this.newDraft || !body.clientHeight) return;
-        this.pendingPosition ||= this.lastPosition;
-        if (body.clientHeight === this.chatBodyHeight) this.restorePosition();
-        else window.requestAnimationFrame(() => { if (this.body === body && body.isConnected) this.restorePosition(); });
+        if (!canStabilize() || resizeFrame !== undefined) return;
+        const restore = () => {
+          resizeFrame = undefined;
+          if (!canStabilize()) return;
+          if (!this.captureReadingScroll()) this.pendingPosition ||= this.lastPosition;
+          this.restorePosition();
+        };
+        if (body.clientHeight === this.chatBodyHeight) restore();
+        else resizeFrame = window.requestAnimationFrame(restore);
       };
       this.timelineObserver = new ResizeObserver(stabilizeReadingPosition);
       this.timelineObserver.observe(this.timeline);
@@ -1216,7 +1270,9 @@
         if (this.previewChatImage(event)) return;
         const link = event.target.closest?.('[data-chat-file]');
         if (!link || !plainLinkClick(event)) return;
-        event.preventDefault(); this.app.openChatFile(link.dataset.chatFile,'file',link.hash || undefined);
+        event.preventDefault();
+        const href = link.getAttribute('href');
+        this.app.openChatFile(link.dataset.chatFile,'file',href?.startsWith('#') && href.length > 1 ? href : undefined);
       });
       body.addEventListener('keydown',event => {
         if (event.key === 'Enter' || event.key === ' ') this.previewChatImage(event);
@@ -1224,13 +1280,10 @@
       this.jump = iconButton('回到最新','M12 4v16m-6-6 6 6 6-6','session-jump',() => this.jumpToBottom());
       this.jump.hidden = true;
       body.onscroll = () => {
-        if (!this.task || this.newDraft || !body.clientHeight) return;
-        this.jump.hidden = this.atBottom();
-        // A growing editor changes the scroll range before the resize observer restores the reading position.
-        if (body.clientHeight !== this.chatBodyHeight || this.pendingPosition) return;
-        if (this.restoredPosition?.top === body.scrollTop) return;
-        this.restoredPosition = undefined;
-        this.lastPosition = this.position(true);
+        if (this.body !== body || !this.task || this.newDraft || !body.clientHeight) return;
+        this.captureReadingScroll();
+        const atBottom = this.atBottom();
+        if (this.jump.hidden !== atBottom) this.jump.hidden = atBottom;
       };
       const form = this.composer = make('form','session-composer'), field = make('div','session-composer-field');
       this.composerMirror = window.CSS?.supports('field-sizing','content') ? undefined : field;
@@ -1248,15 +1301,9 @@
       this.input.onkeydown = event => {
         if (event.key !== 'Enter' || event.shiftKey || event.isComposing || this.composing || event.keyCode === 229) return;
         event.preventDefault();
-        if (event.altKey) {
-          const {value,selectionStart,selectionEnd,maxLength} = this.input;
-          if (value.length - (selectionEnd-selectionStart) < maxLength) {
-            this.input.setRangeText('\n',selectionStart,selectionEnd,'end');
-            this.input.dispatchEvent(new Event('input',{bubbles:true}));
-          }
-        } else this.submit(event.ctrlKey || event.metaKey ? 'queue' : 'send');
+        this.submit(event.ctrlKey || event.metaKey || event.altKey ? 'queue' : 'send');
       };
-      this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter Control+Enter Meta+Enter Alt+Enter');
+      this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter '+queueShortcuts);
       this.input.oncompositionstart = () => { this.composing = true; }; this.input.oncompositionend = () => { this.composing = false; };
       this.opNote = make('div','session-operation'); this.opNote.setAttribute('role','status'); this.opNote.hidden = true;
       const actions = make('div','session-composer-actions');
@@ -1297,6 +1344,7 @@
       for (const control of [this.attach,this.stop,this.schedule,this.send]) control.dataset.tooltip = '';
       form.onsubmit = event => { event.preventDefault(); void this.submit('send'); };
       this.attachments = make('div','session-draft-images'); this.attachments.setAttribute('role','group'); this.attachments.setAttribute('aria-label','待发送附件');
+      this.attachments.addEventListener('wheel',this.app.scrollbars.scrollStrip,{passive:false});
       this.imageNotice = make('div','session-image-notice session-error'); this.imageNotice.setAttribute('role','status'); this.imageNotice.hidden = true;
       this.draftStorageNote = make('div','session-image-notice session-error','草稿附件暂未保存，刷新可能会丢失。');
       this.draftStorageNote.setAttribute('role','status'); this.draftStorageNote.hidden = true;
@@ -1590,6 +1638,7 @@
       }
       if (!this.turns.length) {
         this.timeline.replaceChildren(...(messages.size ? [] : [make('div','session-empty','还没有对话。发送一条消息，开始新的轮次。')]));
+        this.turnVisibility?.disconnect();
         this.turnNodes.clear();
       }
       else {
@@ -1606,7 +1655,7 @@
           if (position?.turn === temporary) position = {...position,turn:turn.id};
         }
         const keep = new Set(this.turns.map(turn => turn.id));
-        for (const [id,state] of this.turnNodes) if (!keep.has(id)) { state.node.remove(); this.turnNodes.delete(id); }
+        for (const [id,state] of this.turnNodes) if (!keep.has(id)) { this.turnVisibility?.unobserve(state.node); state.node.remove(); this.turnNodes.delete(id); }
         let previous = null;
         for (const turn of this.turns) {
           const pendingSteers = steers.get(turn.id);
@@ -1621,7 +1670,11 @@
       }
       this.renderOutbox(messages,matched);
       for (const image of removed) if (!this.chatImageHandoffs.has(image.src)) revokeAttachment(image);
-      for (const [src,handoff] of this.chatImageHandoffs) if (!handoff.image.isConnected) this.releaseChatImageHandoff(src);
+      for (const [src,handoff] of this.chatImageHandoffs) {
+        if (!handoff.image.isConnected && ![...this.turnNodes.values()].some(entry => entry.searchIndex && entry.content.contains(handoff.image))) {
+          this.releaseChatImageHandoff(src);
+        }
+      }
       this.renderExecutionStatus();
       this.pendingPosition = position; this.restorePosition();
     }
@@ -1638,6 +1691,7 @@
         const outgoing = this.outboxRows.get(turn.promptRequestId);
         entry = outgoing?.meta ? outgoing : this.createTurnEntry(true);
         entry.node.dataset.turn = turn.id; this.turnNodes.set(turn.id,entry);
+        this.turnVisibility?.observe(entry.node);
       }
       const error = op?.error, closed = this.task.status === 'closed';
       const active = !closed && turn.id === this.head && !turn.final && (turn.status === 'starting' || turn.status === 'running' || turn.status === 'tool_running');
@@ -1739,6 +1793,7 @@
       }
       syncRows(entry.content,entry.rows,displayed);
       entry.rows = displayed;
+      if (entry.searchIndex) entry.searchIndex.textContent = entry.content.textContent;
       return entry.node;
     }
     answerActions(turn,closed,showActions) {
@@ -1842,7 +1897,8 @@
       if (text) node.append(make('div','session-message-text',text));
       for (const {source,quote,note} of quotes || []) {
         const block = make('blockquote','session-prompt-quote');
-        block.append(make('div','session-quote-text',quote || (source.directory ? source.path : sourceTitle(source))));
+        const content = fileLineSource(source) ? sourceTitle(source) : quote || (source.directory ? source.path : sourceTitle(source));
+        block.append(make('div','session-quote-text',content));
         if (note) block.append(make('div','session-quote-note',note));
         block.tabIndex = 0;
         block.dataset.tooltip = note ? '批注来源' : '引用来源';
@@ -2073,6 +2129,7 @@
       // The resize observer also uses this position when newly expanded content grows the timeline.
       this.pendingPosition = this.restoredPosition = undefined;
       this.lastPosition = this.position(true);
+      this.readingScrollTop = body.scrollTop;
       this.jump.hidden = this.atBottom();
     }
     bindExecutionSummary(details, summary) {
@@ -2210,7 +2267,7 @@
       body.loading = request.revision;
       const update = change => this.keepExecutionTitle(body.previousElementSibling,change);
       if (!body.firstChild) update(() => body.append(make('p','session-muted','正在读取…')));
-      const current = () => body.isConnected && generation === this.generation && body.loading === request.revision;
+      const current = () => generation === this.generation && body.loading === request.revision && this.chatTurnContains(request.params.turn,body);
       try {
         const data = await this.fetch(request.route,{params:{task,...request.params}});
         if (!current()) return;
@@ -2227,6 +2284,7 @@
       } catch (error) {
         if (current()) update(() => body.replaceChildren(make('span','session-error',error.message),button('重试',() => this.loadExecution(body,request),'session-quiet')));
       } finally {
+        if (current()) this.syncChatTurnSearch(request.params.turn);
         if (body.loading === request.revision) body.loading = undefined;
       }
     }
@@ -2287,7 +2345,7 @@
       const more = button('加载更多输出',() => void loadMore(true),'session-more');
       const issue = make('p','session-muted'); issue.setAttribute('role','status');
       let offset, revision = first.revision, failure;
-      const current = () => generation === this.generation && more.isConnected && body.loaded === request.revision;
+      const current = () => generation === this.generation && body.contains(more) && this.chatTurnContains(request.params.turn,body) && body.loaded === request.revision;
       const loadMore = async explicit => {
         if (!current() || offset === undefined || more.disabled || failure && !explicit) return;
         if (failure === 409) { body.loaded = undefined; void this.loadExecution(body,request); return; }
@@ -2300,7 +2358,10 @@
             failure = error.status ?? true; more.textContent = failure === 409?'重新读取':'重试读取';
             issue.textContent = error.message; issue.hidden = false;
           }
-        } finally { more.disabled = false; }
+        } finally {
+          more.disabled = false;
+          if (current()) this.syncChatTurnSearch(request.params.turn);
+        }
       };
       const append = data => {
         for (const [key,label,marker] of fields) {
@@ -2339,9 +2400,11 @@
       const empty = !files && !blocks.size && !first.next ? make('p','session-muted','该工具暂无输出。') : undefined;
       const timing = timeTool(request.tool);
       const footer = timing ? make('div','session-tool-footer',timing) : undefined;
-      const left = previous?.scrollLeft || 0, top = previous?.scrollTop || 0;
+      const offsets = this.turnNodes.get(request.params.turn)?.scrollOffsets;
+      const [left,top] = (!body.isConnected && offsets?.get(previous)) || [previous?.scrollLeft || 0,previous?.scrollTop || 0];
       const hadFocus = document.activeElement === previous;
       body.replaceChildren(...(files?[files]:[]),texts,...(empty?[empty]:[]),more,issue,...(footer?[footer]:[]));
+      if (offsets?.delete(previous) && (left || top)) offsets.set(texts,[left,top]);
       texts.scrollLeft = left; texts.scrollTop = top;
       if (hadFocus && blocks.size) texts.focus({preventScroll:true});
       let lastLeft = texts.scrollLeft, lastTop = texts.scrollTop;
@@ -2371,27 +2434,90 @@
       if (position.turn && !this.turnNodes.has(position.turn)) void this.refreshConversation(true,{anchor:position.turn,position});
       else { this.pendingPosition = position; this.restorePosition(); }
     }
+    updateTurnVisibility(entries) {
+      const selection = window.getSelection?.();
+      const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : undefined;
+      const entering = [], leaving = [];
+      for (const {target,boundingClientRect,isIntersecting} of entries) {
+        if (target.parentElement !== this.timeline) continue;
+        const parked = target.getAttribute('hidden') === 'until-found';
+        if (isIntersecting) {
+          if (parked) entering.push(target);
+          continue;
+        }
+        const turn = this.turnNodes.get(target.dataset.turn);
+        if (parked || !turn || !boundingClientRect.height || target.contains(document.activeElement) || range?.intersectsNode(target)) continue;
+        const style = window.getComputedStyle(target);
+        const insets = ['paddingTop','paddingBottom','borderTopWidth','borderBottomWidth']
+          .reduce((sum,property) => sum+(Number.parseFloat(style[property]) || 0),0);
+        leaving.push([turn,Math.max(0,boundingClientRect.height-insets)]);
+      }
+      if (!entering.length && !leaving.length) return;
+      const position = this.position();
+      for (const target of entering) this.revealChatTurn(target);
+      for (const [turn,height] of leaving) {
+        turn.searchIndex = make('div',undefined,turn.content.textContent);
+        turn.node.style.containIntrinsicBlockSize = `${height}px`;
+        turn.node.setAttribute('hidden','until-found');
+        turn.content.replaceWith(turn.searchIndex);
+      }
+      this.pendingPosition = position; this.restorePosition();
+    }
+    revealChatTurn(node) {
+      const turn = node && this.turnNodes.get(node.dataset?.turn);
+      if (!turn?.searchIndex) return;
+      turn.searchIndex.replaceWith(turn.content); turn.searchIndex = undefined;
+      node.removeAttribute('hidden'); node.style.removeProperty('contain-intrinsic-block-size');
+      for (const [scroller,[left,top]] of turn.scrollOffsets || []) {
+        if (turn.content.contains(scroller)) { scroller.scrollLeft = left; scroller.scrollTop = top; }
+        else turn.scrollOffsets.delete(scroller);
+      }
+    }
+    chatTurnContains(id,node) {
+      return this.body.isConnected && (this.body.contains(node) || Boolean(this.turnNodes.get(id)?.content.contains(node)));
+    }
+    syncChatTurnSearch(id) {
+      const turn = this.turnNodes.get(id);
+      if (turn?.searchIndex) turn.searchIndex.textContent = turn.content.textContent;
+    }
     jumpToBottom() {
       this.pendingPosition = {bottom:true}; this.restorePosition();
       this.jump.hidden = true;
       this.app.queuePersist();
     }
     atBottom() { return this.body.scrollHeight-this.body.scrollTop-this.body.clientHeight <= 2; }
+    captureReadingScroll() {
+      if (this.pendingPosition || this.readingScrollTop === undefined) return false;
+      const {scrollTop,scrollHeight,clientHeight} = this.body;
+      // A resize can clamp the previous offset before the scroll event is delivered.
+      const previous = Math.min(this.readingScrollTop,Math.max(0,scrollHeight-clientHeight));
+      if (Math.abs(scrollTop-previous) < .5) return false;
+      this.restoredPosition = undefined;
+      this.lastPosition = this.position(true);
+      this.readingScrollTop = this.body.scrollTop;
+      return true;
+    }
     position(measure = false) {
       if (this.pendingPosition && !measure) return this.pendingPosition;
       if (!this.task || !this.body?.clientHeight) return this.lastPosition;
       if (!measure && this.restoredPosition?.top === this.body.scrollTop) return this.restoredPosition.anchor;
       if (this.atBottom()) return {bottom:true};
-      return this.visibleChatPosition() || {bottom:true};
+      return this.visibleChatPosition() || {top:Math.round(this.body.scrollTop)};
     }
     visibleChatPosition() {
       const top = this.body.getBoundingClientRect().top;
       for (const node of this.timeline.children) {
-        const rect = node.getBoundingClientRect();
-        if (node.dataset.turn && rect.bottom > top + 1) {
-          const turn = node.dataset.turn, target = this.readingTarget(this.turnNodes.get(turn),top);
-          return {turn,offset:Math.round(top-rect.top),...(target ? {target} : {})};
+        const turn = node.dataset.turn;
+        if (!turn) continue;
+        let rect = node.getBoundingClientRect();
+        if (rect.bottom <= top+1) continue;
+        if (node.getAttribute('hidden') === 'until-found') {
+          this.revealChatTurn(node);
+          rect = node.getBoundingClientRect();
+          if (rect.bottom <= top+1) continue;
         }
+        const target = this.readingTarget(this.turnNodes.get(turn),top);
+        return {turn,offset:Math.round(top-rect.top),...(target ? {target} : {})};
       }
     }
     readingTarget(turn,top) {
@@ -2410,24 +2536,31 @@
       this.chatBodyHeight = this.body?.clientHeight;
       if (!this.chatBodyHeight) return;
       if (!this.pendingPosition) {
+        this.readingScrollTop ??= this.body.scrollTop;
         this.jump.hidden = this.atBottom();
         return;
       }
       const position = this.pendingPosition; this.pendingPosition = undefined;
       const turn = position.turn && this.turnNodes.get(position.turn);
+      this.revealChatTurn(turn?.node);
       const target = position.target;
       const row = target && turn?.rows.get(target.row)?.node;
       const part = target?.part === undefined ? row : row?.querySelectorAll(chatAnchorParts)[target.part];
       const node = part || turn?.node;
-      if (!node) this.body.scrollTop = this.body.scrollHeight;
-      else {
-        const offset = part ? target.offset : position.offset;
-        const top = this.body.scrollTop + node.getBoundingClientRect().top - this.body.getBoundingClientRect().top + offset;
-        this.body.scrollTop = top;
+      const max = Math.max(0,this.body.scrollHeight-this.chatBodyHeight);
+      let top = position.top ?? max;
+      if (node) {
+        const bounds = node.getBoundingClientRect();
+        let offset = part ? target.offset : position.offset;
+        if (part && bounds.height > 2) offset = Math.min(offset,bounds.height-2);
+        top = this.body.scrollTop + bounds.top - this.body.getBoundingClientRect().top + offset;
       }
+      top = Math.min(max,Math.max(0,top));
+      if (Math.abs(top-this.body.scrollTop) >= .5) this.body.scrollTop = top;
       // A short history page or unloaded image can temporarily clamp scrollTop.
-      this.lastPosition = node ? position : {bottom:true};
-      this.restoredPosition = {top:this.body.scrollTop,anchor:this.lastPosition};
+      this.readingScrollTop = this.body.scrollTop;
+      this.lastPosition = node || position.top !== undefined ? position : {bottom:true};
+      this.restoredPosition = {top:this.readingScrollTop,anchor:this.lastPosition};
       this.jump.hidden = this.atBottom();
     }
     images(id) { return this.imageDrafts.get(id) || noImages; }
@@ -2497,8 +2630,8 @@
       let total = images.reduce((size,image) => size+attachmentBytes(image),0);
       const issues = new Set();
       for (const file of files) {
-        if (added.length >= imageCount || file.size > imageLimit || total+file.size > draftLimit) {
-          issues.add('至多 4 个附件，单个不超过 5 MiB，合计不超过 12 MiB。'); continue;
+        if (file.size > imageLimit || total+file.size > draftLimit) {
+          issues.add('图片和文件单个不超过 5 MiB，合计不超过 12 MiB。'); continue;
         }
         total += file.size;
         added.push(draftAttachment(file));
@@ -2529,7 +2662,7 @@
     }
     renderPromptQueue() {
       const task = this.task;
-      const shortcut = !this.newDraft && task && task.status !== 'closed' ? 'Control+Enter Meta+Enter' : '';
+      const shortcut = !this.newDraft && task && task.status !== 'closed' ? queueShortcuts : '';
       if (this.send.dataset.tooltipDetailShortcut !== shortcut) this.send.dataset.tooltipDetailShortcut = shortcut;
       const prompts = !this.newDraft && task && task.status !== 'closed' ? [...(task.queuedPrompts ?? [])] : [];
       if (!this.newDraft && task && task.status !== 'closed') {
@@ -2717,7 +2850,8 @@
         const sources = [...(queued.images || []).map((url,index) => ({url,name:`图片 ${index+1}`})),...(queued.files || [])];
         const quotes = (queued.quotes || []).map(draftQuote);
         const previous = this.images(task), text = [queued.text,this.draft(task)].filter(Boolean).join('\n\n');
-        if (text.length > 24_000 || previous.length+sources.length+quotes.length > imageCount) throw new Error('请先处理已有草稿，合并后的消息超出输入框限制。');
+        if (text.length > 24_000) throw new Error('请先处理已有草稿，合并后的消息超出输入框限制。');
+        if (quotes.length && draftQuoteTextLength(previous) && exceedsQuoteLimit([...previous,...quotes])) throw new Error(quoteLimitMessage);
         const files = await Promise.all(sources.map(async ({url,name}) => {
           if (!url) throw new Error('排队消息中的附件已不可用。');
           const response = await fetch(url,{cache:'no-store',credentials:'same-origin',signal:controller.signal});
@@ -2765,16 +2899,18 @@
             label.append(this.app.createIcon(annotation ? 'annotation' : 'quote'),make('span',null,name));
           } else label.textContent = name;
           if (annotation) {
-            const excerpt = annotation.quote.trim().replace(/\s+/gu,' ');
+            const line = fileLineSource(annotation);
+            const excerpt = line ? '' : annotation.quote.trim().replace(/\s+/gu,' ');
+            const details = line ? quoteDetails(annotation) : `原文 · ${excerpt.length > 150 ? excerpt.slice(0,150)+'…' : excerpt}`;
             label.classList.add('session-annotation-label');
             label.dataset.tooltip = name; label.dataset.annotationTooltip = '';
             label.tooltipDetail = () => {
               const current = this.images(task).find(item => item.id === image.id)?.annotation;
-              return current ? `原文 · ${excerpt.length > 150 ? excerpt.slice(0,150)+'…' : excerpt}\n批注 · ${current.note}` : '';
+              return current ? `${details}\n批注 · ${current.note}` : '';
             };
           }
           if (reference) {
-            const details = [reference.path || reference.url || (reference.sessionId && quoteDetails(reference)),
+            const details = fileLineSource(reference) ? [quoteDetails(reference)] : [reference.path || reference.url || (reference.sessionId && quoteDetails(reference)),
               reference.quote?.trim().replace(/\s+/gu,' ').slice(0,160)].filter(Boolean);
             if (details.length) {
               label.dataset.tooltip = name; label.dataset.tooltipOnClick = '';
@@ -2923,6 +3059,8 @@
       if (action === 'stop') { if (task && !this.stop.disabled && !this.stop.hidden) void this.submitStop(task); return; }
       if (this.send.disabled) return;
       const queuedText = queueCommandText(this.input.value), text = queuedText ?? this.input.value;
+      const images = this.images(this.newDraft?.id ?? task);
+      if (exceedsQuoteLimit(images)) { this.noticeImages(quoteLimitMessage); return; }
       if (this.newDraft) {
         void this.submitDraft(this.newDraft,text);
         return;
@@ -2930,7 +3068,7 @@
       if (!task) return;
       if (queuedText !== undefined) action = 'queue';
       else if (action === 'queue' && !forceQueue && !this.shouldQueuePrompt()) action = 'send';
-      const request = uuid(), images = this.images(task);
+      const request = uuid();
       const position = action === 'queue' ? this.position() : {bottom:true};
       const turn = action === 'send' && activeTurn(this.headStatus) ? this.head : undefined;
       const message = {payload:{task,request,text:text.trim(),...(turn ? {action:'steer',turn} : {action})},images,startedAt:Date.now()};

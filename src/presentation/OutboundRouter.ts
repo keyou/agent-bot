@@ -262,12 +262,13 @@ export class OutboundRouter {
     return this.replyTargets.run({ contextKey, target }, operation);
   }
 
-  sendText(contextKey: string, text: string): Promise<string | undefined> {
+  sendText(contextKey: string, text: string, idempotencyKey?: string): Promise<string | undefined> {
     const outbound = this.route(contextKey).outbound;
     const target = this.currentReplyTarget(contextKey);
+    const key: [string?] = idempotencyKey ? [idempotencyKey] : [];
     return target && outbound.replyText
-      ? outbound.replyText(contextKey, target, text)
-      : outbound.sendText(contextKey, text);
+      ? outbound.replyText(contextKey, target, text, ...key)
+      : outbound.sendText(contextKey, text, ...key);
   }
 
   sendFile(contextKey: string, filePath: string): Promise<string | undefined> {
@@ -281,10 +282,11 @@ export class OutboundRouter {
     return outbound.sendFile(contextKey, filePath);
   }
 
-  sendPromptImages(contextKey: string, text: string, files: string[], onPosting?: () => void): Promise<string | undefined> {
+  sendPromptImages(contextKey: string, text: string, files: string[], onPosting?: () => void, idempotencyKey?: string): Promise<string | undefined> {
     const outbound = this.route(contextKey).outbound;
     if (!outbound.sendPromptImages) throw new Error("当前消息通道不支持发送图片附件。");
-    return outbound.sendPromptImages(contextKey, text, files, this.currentReplyTarget(contextKey), onPosting);
+    const key: [string?] = idempotencyKey ? [idempotencyKey] : [];
+    return outbound.sendPromptImages(contextKey, text, files, this.currentReplyTarget(contextKey), onPosting, ...key);
   }
 
   sendMarkdown(contextKey: string, markdown: string): Promise<string | undefined> {

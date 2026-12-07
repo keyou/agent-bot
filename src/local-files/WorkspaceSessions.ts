@@ -34,7 +34,7 @@ import { turnUsageFields } from "./TurnPreviewPage.js";
 import { toolTimestamp } from "../utils/toolTimestamp.js";
 import { formatStorageSize } from "../utils/formatStorageSize.js";
 import { defaultResourcePromptFromCounts, queuedPromptContent } from "../utils/promptAttachments.js";
-import { promptQuoteInstruction, promptQuotesSchema } from "../utils/promptQuotes.js";
+import { PROMPT_QUOTE_TEXT_LIMIT, promptQuoteInstruction, promptQuoteTextLength, promptQuotesSchema, type PromptQuote } from "../utils/promptQuotes.js";
 import type { TerminalWorkspaceAccess } from "../terminal/TerminalServer.js";
 
 const TTL = 8 * 60 * 60_000;
@@ -94,14 +94,17 @@ const queueSend = z.object({ task: id, prompt: id, request: key, revision: queue
 const queueEdit = z.object({ task: id, prompt: id, revision: queueRevision, text: z.string().trim().max(24_000) }).strict();
 const attachmentEntry = z.object({ name: z.string().min(1).max(255), entry: imageEntry });
 const uploadFields = {
-  images: z.array(attachmentData.min(1)).max(4).optional(),
-  files: z.array(z.object({ name: attachmentEntry.shape.name, data: attachmentData }).strict()).max(4).optional(),
+  images: z.array(attachmentData.min(1)).optional(),
+  files: z.array(z.object({ name: attachmentEntry.shape.name, data: attachmentData }).strict()).optional(),
   quotes: promptQuotesSchema.optional() };
-const promptAttachmentCount = (input: { images?: unknown[]; files?: unknown[]; quotes?: unknown[] }) =>
-  (input.images?.length ?? 0) + (input.files?.length ?? 0) + (input.quotes?.length ?? 0);
+const hasPromptAttachments = (input: { images?: unknown[]; files?: unknown[]; quotes?: unknown[] }) =>
+  Boolean(input.images?.length || input.files?.length || input.quotes?.length);
+function assertPromptQuoteTextLimit(quotes: PromptQuote[] = []): void {
+  const length = quotes.reduce((total, quote) => total + promptQuoteTextLength(quote), 0);
+  if (length > PROMPT_QUOTE_TEXT_LIMIT) throw new RequestError(413, "文字附件合计不能超过 20,000 字符。");
+}
 const scheduleCreate = z.object({ task: id, request: key, schedule: scheduleInputSchema, ...uploadFields }).strict()
-  .refine(input => Boolean(input.schedule.prompt || promptAttachmentCount(input))
-    && promptAttachmentCount(input) <= 4, "请输入 Prompt 或添加至多 4 个附件。");
+  .refine(input => Boolean(input.schedule.prompt || hasPromptAttachments(input)), "请输入 Prompt 或添加附件。");
 const scheduleActionFields = { task: id, job: id, revision: z.int().positive() };
 const scheduleAction = z.discriminatedUnion("action", [
   z.object({ ...scheduleActionFields, action: z.literal("edit"), schedule: scheduleInputSchema }).strict(),
@@ -112,7 +115,7 @@ const instruction = z.discriminatedUnion("action", [
   z.object({ action: z.enum(["send", "queue"]), ...promptFields }).strict(),
   z.object({ action: z.literal("steer"), turn: id, ...promptFields }).strict(),
   z.object({ action: z.literal("stop"), task: id, request: key, turn: id }).strict(),
-]).refine((input) => input.action === "stop" || (Boolean(input.text || promptAttachmentCount(input)) && promptAttachmentCount(input) <= 4));
+]).refine((input) => input.action === "stop" || Boolean(input.text || hasPromptAttachments(input)));
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true, highlight: highlightPreviewCode });
 markdown.renderer.rules.table_open = (tokens, index, options, _env, renderer) =>
   '<div class="markdown-table-scroll" role="region" aria-label="Markdown 表格" tabindex="0">' + renderer.renderToken(tokens, index, options);
@@ -761,6 +764,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       }
       return previous;
     }
+    assertPromptQuoteTextLimit(input.quotes);
     const { images, files } = this.decodeAttachments(input.images ?? [], input.files ?? []);
     const quotes = input.quotes?.length ? input.quotes : undefined;
     if (!images.length && !files.length) return create(quotes ? { images: [], files: [], quotes } : undefined);
@@ -1078,8 +1082,10 @@ export class WorkspaceSessions implements LocalFileViewerService {
   }
   private fileEntry(task: SessionRecord, file: string): string | undefined {
     const { root } = this.project(task);
-    if (!root) return;
-    return this.projectFileEntry(root, file);
+    if (root && (path.relative(root, file) === "" || this.relativeWorkspaceEntry(root, file))) {
+      return this.projectFileEntry(root, file);
+    }
+    return imageEntry.safeParse(file).success ? file : undefined;
   }
   private projectFileEntry(root: string, file: string): string | undefined {
     const entry = this.relativeWorkspaceEntry(root, file);
@@ -1208,18 +1214,20 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (text.length > 48_000) return plain();
     const env = {}, tokens = markdown.parse(text, env);
     const imagePrefix = this.base.origin + this.base.pathname + "/image?";
+    const fileLinks = new Map<string, string>();
     const visit = (items: typeof tokens): void => {
       for (const item of items) {
         if (item.type === "link_open") {
           item.attrSet("rel", "noreferrer noopener"); item.attrSet("target", "_blank");
           const href = item.attrGet("href");
-          if (typeof href === "string" && href.startsWith(this.base.origin + this.base.pathname + "/?file=")) {
-            const url = new URL(href); const entry = url.searchParams.get("file");
+          if (typeof href === "string") {
+            const entry = fileLinks.get(href.split("#", 1)[0]!);
             if (entry) {
+              const { hash } = new URL(href);
               item.attrSet("data-chat-file", entry);
-              item.attrSet("data-tooltip", entry + url.hash.replace(/^#L(\d+)$/u, ":$1"));
+              item.attrSet("data-tooltip", entry + hash.replace(/^#L(\d+)$/u, ":$1"));
+              item.attrSet("href", hash || "#");
             }
-            item.attrSet("href", url.hash || "#");
           }
         } else if (item.type === "image") {
           const src = item.attrGet("src");
@@ -1236,7 +1244,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
     rewriteMarkdownFileLinks(tokens, path.join(task.cwd, "reply.md"), (file) => {
       const entry = this.fileEntry(task, file);
       if (!entry) return;
-      const url = new URL(this.base); url.pathname += "/"; url.searchParams.set("file", entry); return url;
+      const url = new URL(this.base); url.pathname += "/"; url.searchParams.set("file", entry);
+      fileLinks.set(url.href, entry);
+      return url;
     }, (file) => this.imageUrl(file, task));
     visit(tokens);
     const html = markdown.renderer.render(tokens, markdown.options, env);
@@ -1335,11 +1345,12 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (previous) {
       if (previous.fingerprint !== fingerprint) throw new RequestError(409, "该请求标识已用于另一项操作。");
       // Only an explicit retry of a proven unsubmitted operation may reopen its ID.
-      if (!retry || previous.status !== "failed" || previous.posted || this.running.has(input.request)) return this.operation(input.request, previous);
+      if (!retry || previous.status !== "failed" || this.running.has(input.request)) return this.operation(input.request, previous);
     }
     if (task.status === "closed") throw new RequestError(409, "任务已归档，不能发送或停止。");
     if (!this.options.canSubmit()) throw new RequestError(503, "服务正在启动或切换，未提交此操作，请稍后重试。");
     if (this.running.size >= 16) throw new RequestError(429, "当前请求较多，未提交此操作。");
+    if (!previous && input.action !== "stop") assertPromptQuoteTextLimit(input.quotes);
     const { images, files } = input.action === "stop" ? { images: [], files: [] } : this.decodeAttachments(input.images ?? [], input.files ?? []);
     if (previous) store.updateWorkspaceRequest(input.request, "pending");
     else store.beginWorkspaceRequest(input.request, task.localSessionId, fingerprint);
@@ -1434,7 +1445,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const decode = (data: string) => {
       const bytes = Buffer.from(data, "base64");
       total += bytes.length;
-      if (bytes.length > MAX_ATTACHMENT_BYTES || total > MAX_ATTACHMENT_TOTAL) throw new RequestError(413, "附件至多 4 个；单个不超过 5 MiB，合计不超过 12 MiB。");
+      if (bytes.length > MAX_ATTACHMENT_BYTES || total > MAX_ATTACHMENT_TOTAL) throw new RequestError(413, "图片和文件单个不超过 5 MiB，合计不超过 12 MiB。");
       if (bytes.toString("base64") !== data) throw new RequestError(415, "附件编码无法读取。");
       return bytes;
     };

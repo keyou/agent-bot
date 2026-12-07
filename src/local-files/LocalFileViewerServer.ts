@@ -15,6 +15,7 @@ import { PREVIEW_CODE_FONT, PREVIEW_CODE_FONT_NAME, previewCodeFontCss } from ".
 import { highlightLines, highlightTextLines, MAX_SYNTAX_HIGHLIGHT_BYTES, syntaxLanguageFor } from "./PreviewSyntaxHighlight.js";
 import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
 import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
+import { WorkspaceSourcePreview, type WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
 import { readWebPageTitle } from "./WebPageTitle.js";
 import { WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceGitStatus, readWorkspaceChanges, readWorkspaceFileVersions, createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
@@ -46,6 +47,7 @@ const DIRECTORY_PAGE_SIZE = 100;
 const WORKSPACE_QUERY = z.object({
   api: z.string().optional(), entry: z.string().default(""),
   page: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+  line: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER).default(1),
   mode: z.enum(["all", "staged", "unstaged"]).default("all"), original: z.string().optional(),
   source: z.literal("1").optional(),
   prefetch: z.enum(["0", "1"]).optional(), query: z.string().trim().max(160).optional(),
@@ -369,6 +371,7 @@ export class LocalFileViewerServer {
   private basePath = "";
   private readonly services = new Map<string, LocalFileViewerService>();
   private readonly workspaceFileEvents = new WorkspaceFileEvents();
+  private readonly workspaceSourcePreview = new WorkspaceSourcePreview();
   private workspaceAppBase?: string;
 
   enableWorkspaceApp(base: string): void { this.workspaceAppBase = base; }
@@ -1145,7 +1148,7 @@ export class LocalFileViewerServer {
     }
     const parsed = WORKSPACE_QUERY.safeParse(Object.fromEntries(url.searchParams));
     if (!parsed.success) throw new WorkspaceError("工作台参数无效：" + parsed.error.issues.map((issue) => issue.message).join("；"));
-    const { api, entry, page, mode, original, prefetch, query, instance, refresh, source } = parsed.data;
+    const { api, entry, page, line, mode, original, prefetch, query, instance, refresh, source } = parsed.data;
     if (scopedBase && (api === "terminal" || api === "web-title")) throw new WorkspaceError("该目录只支持文件浏览。", 404);
     if (api === "events") {
       if (request.headers["sec-fetch-site"] === "cross-site" || (request.headers.origin && request.headers.origin !== origin)) {
@@ -1215,12 +1218,19 @@ export class LocalFileViewerServer {
     const type = binaryContentTypeFor(path.extname(file).toLowerCase());
     const canTogglePreview = classification.kind === "text" && isMarkdownFile(file);
     let html: string;
-    if (classification.kind === "text") {
+    let sourceRange: WorkspaceSourceRange | undefined;
+    if (classification.kind === "text" && canTogglePreview && source !== "1") {
       const preview = readTextPreview(file, stat.size, classification.encoding);
       const lines = preview.text.split(/\r\n?|\n/u);
       const text = lines.slice(0, 10_000).join("\n");
-      html = (preview.truncated || lines.length > 10_000 ? '<div class="workspace-notice">文件较大，仅显示前 2 MiB 或 10000 行。</div>' : "")
-        + (canTogglePreview && source !== "1" ? this.renderWorkspaceMarkdown(root, file, text, workspaceUrl) : renderText(text, file));
+      html = (preview.truncated || lines.length > 10_000 ? '<div class="workspace-notice">渲染预览最多处理前 2 MiB 或 10,000 行，可切换到源码继续查看。</div>' : "")
+        + this.renderWorkspaceMarkdown(root, file, text, workspaceUrl);
+    } else if (classification.kind === "text") {
+      const preview = await this.workspaceSourcePreview.read(file, stat, classification.encoding, line);
+      sourceRange = preview.range;
+      const notices = [preview.truncated ? "源码预览支持文件的前 16 MiB。" : "", preview.clipped ? "过长的单行只显示开头。" : ""].filter(Boolean);
+      html = notices.map(notice => '<div class="workspace-notice">' + notice + '</div>').join("")
+        + renderText(preview.text, file, preview.firstLine, sourceRange?.total);
     } else if (type.startsWith("image/")) {
       html = '<div class="workspace-media"><img src="' + escapeAttribute(raw.toString()) + '" alt="' + escapeAttribute(path.basename(file)) + '"></div>';
     } else if (type === "application/pdf") {
@@ -1234,7 +1244,7 @@ export class LocalFileViewerServer {
       const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
       change = (await readWorkspaceGitStatus(root)).changes.find(item => normalize(item.path) === normalize(relative));
     } catch (error) { gitError = error instanceof Error ? error.message : String(error); }
-    this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), canTogglePreview, change, gitError }, headOnly, request);
+    this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), canTogglePreview, sourceRange, change, gitError }, headOnly, request);
   }
 
   private renderWorkspaceMarkdown(root: string, file: string, value: string, workspaceUrl: string): string {
@@ -1832,12 +1842,12 @@ function hasTextLikeCharacters(value: string): boolean {
   return controls <= 2 || controls / Math.max(1, characters) <= 0.02;
 }
 
-function renderText(value: string, filePath: string): string {
+function renderText(value: string, filePath: string, firstLine = 1, total?: number): string {
   const language = syntaxLanguageFor(filePath), lines = highlightTextLines(value, filePath);
   const languageClass = language ? ` class="language-${escapeAttribute(language)}"` : "";
-  const numberWidth = Math.max(2, String(lines.length).length);
+  const numberWidth = Math.max(2, String(total ?? lines.length).length);
   return `<pre class="code hljs" style="--line-number-width:${numberWidth}ch"><code${languageClass}>${lines.map((line, index) => {
-    const lineNumber = index + 1;
+    const lineNumber = firstLine + index;
     return `<span class="line" id="L${lineNumber}"><a class="line-number" href="#L${lineNumber}">${lineNumber}</a><span class="line-text">${line}</span></span>`;
   }).join("")}</code></pre>`;
 }

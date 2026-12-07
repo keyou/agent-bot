@@ -12505,7 +12505,7 @@ describe("ProxySessionController", () => {
     let deliver!: (id: string) => void;
     outbound.sendPromptImages = vi.fn(() => new Promise<string>(resolve => {deliver = resolve;}));
     await controller.controlSendTaskPrompt(task, "", hooks);
-    expect(outbound.sendPromptImages).toHaveBeenCalledWith("chat_id:origin", "", files, undefined, undefined);
+    expect(outbound.sendPromptImages).toHaveBeenCalledWith("chat_id:origin", "", files, undefined, undefined, expect.stringMatching(/^[a-f0-9]{32}$/u));
     expect(runtime.steerTurn).toHaveBeenLastCalledWith(task, turn, { text:"", localImagePaths:files });
     expect(hooks.onSubmitting).toHaveBeenCalledOnce();
     expect(hooks.onPosted).not.toHaveBeenCalled();
@@ -12517,24 +12517,32 @@ describe("ProxySessionController", () => {
     expect(store.listQueuedPrompts(task)).toMatchObject([{ promptId: queued.promptId, text:"", localImagePaths:files }]);
   });
 
-  test("immediately steers the selected queued prompt and restores it after a known pre-submission failure", async () => {
-    const { controller, runtime, sessions, store, presenter } = fixture();
+  test.each([false, true])("immediately retries a restored queued prompt when edited is %s", async (edited) => {
+    const { controller, runtime, sessions, store, presenter, outbound } = fixture();
     await controller.onMessage(groupMessage("origin", "start the original turn"));
     const task = store.getUserContext("chat_id:origin")!.currentSessionId!;
     const turn = sessions.get(task)!.activeTurnId!;
     const common = {localSessionId:task,contextKey:"chat_id:origin"};
     store.enqueuePrompt({...common,promptId:"waiting",text:"Leave in queue"});
     const files = [path.resolve("queued-image.png")];
-    const prompt = store.enqueuePrompt({...common,promptId:"workspace:chosen",text:"Keep saved model payload",displayPrompt:"Send this",localImagePaths:files});
+    const original = store.enqueuePrompt({...common,promptId:"workspace:chosen",text:"Keep saved model payload",displayPrompt:"Send this",localImagePaths:files});
+    outbound.sendPromptImages = vi.fn(async () => "om_queued_image");
     const hooks = {requestId:"send-now",onSubmitting:vi.fn(),onPosted:vi.fn()};
     vi.mocked(runtime.steerTurn).mockRejectedValueOnce(new TurnNotSubmittedError("Busy"));
-    await expect(controller.controlSendWorkspaceQueuedPrompt(prompt,hooks)).rejects.toThrow("Busy");
+    await expect(controller.controlSendWorkspaceQueuedPrompt(original,hooks)).rejects.toThrow("Busy");
+    await vi.waitFor(() => expect(hooks.onPosted).toHaveBeenCalledOnce());
     expect(store.listQueuedPrompts(task).map(item => item.promptId)).toEqual(["waiting","workspace:chosen"]);
     expect(store.listQueuedPromptDispatches(task)).toEqual([]);
+    if (edited) await controller.controlEditWorkspaceQueue(original, { text: "Edited payload", displayPrompt: "Send this edit" });
+    const prompt = store.getQueuedPrompt(task, original.promptId)!;
     hooks.onSubmitting.mockImplementation(() => {
       expect(store.listQueuedPromptDispatches(task)).toEqual([prompt]);
     });
-    await controller.controlSendWorkspaceQueuedPrompt(prompt,hooks);
+    const retryHooks = { ...hooks, requestId: "retry-send-now", onPosted: vi.fn() };
+    await controller.controlSendWorkspaceQueuedPrompt(prompt,retryHooks);
+    await vi.waitFor(() => expect(retryHooks.onPosted).toHaveBeenCalledOnce());
+    expect(outbound.sendPromptImages).toHaveBeenCalledTimes(edited ? 2 : 1);
+    expect(outbound.sendPromptImages).toHaveBeenLastCalledWith("chat_id:origin", prompt.displayPrompt, files, undefined, undefined, expect.stringMatching(/^[a-f0-9]{32}$/u));
     expect(runtime.steerTurn).toHaveBeenLastCalledWith(task,turn,{text:prompt.text,localImagePaths:files});
     expect(presenter.appendSteerMessage).toHaveBeenCalledWith(task,turn,prompt.displayPrompt,"workspace:chosen",files);
     expect(store.listQueuedPrompts(task).map(item => item.promptId)).toEqual(["waiting"]);
@@ -12803,7 +12811,7 @@ describe("ProxySessionController", () => {
     });
     expect(runtime.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: directory, model: "gpt-test", reasoningEffort: "high" }));
     expect(runtime.startTurn).toHaveBeenCalledWith(task.localSessionId, expect.stringContaining(filePath));
-    expect(outbound.sendText).toHaveBeenCalledWith("open_id:owner", "Read this\n\n附件：example.bin");
+    expect(outbound.sendText).toHaveBeenCalledWith("open_id:owner", "Read this\n\n附件：example.bin", expect.stringMatching(/^[a-f0-9]{32}$/u));
   });
 
   test("sends locations for whole lines and carries excerpts for partial selections", async () => {
@@ -12837,6 +12845,45 @@ describe("ProxySessionController", () => {
     expect(hooks.onPosted).not.toHaveBeenCalled();
     expect(store.getSession(task.localSessionId)?.lastTurnStatus).toBe("running");
     await vi.waitFor(() => expect(controller.pendingInboundMessages).toBe(0));
+  });
+
+  test.each(["Feishu", "Agent"])("can finish the Workspace Prompt delivery to %s first", async (first) => {
+    const { controller, runtime, outbound, store } = fixture();
+    const task = controller.controlCreateWorkspaceTask("sess_parallel_send", "owner", "Parallel delivery", "codex", process.cwd());
+    const requestId = "request-parallel";
+    const hooks = { requestId, onSubmitting: vi.fn(), onPosted: vi.fn(() => store.markWorkspaceRequestPosted(requestId)) };
+    store.beginWorkspaceRequest(requestId, task.localSessionId, "prompt fingerprint");
+    let finishModel!: () => void;
+    let finishCopy!: (messageId: string) => void;
+    const model = new Promise<void>((resolve) => { finishModel = resolve; });
+    const copy = new Promise<string>((resolve) => { finishCopy = resolve; });
+    const startTurn = vi.mocked(runtime.startTurn).getMockImplementation()!;
+    vi.mocked(runtime.startTurn).mockImplementationOnce(async (...args) => {
+      await model;
+      return startTurn(...args);
+    });
+    vi.mocked(outbound.sendText).mockReturnValueOnce(copy);
+    const send = controller.controlSendTaskPrompt(task.localSessionId, "Submit independently", hooks);
+    try {
+      await vi.waitFor(() => {
+        expect(runtime.startTurn).toHaveBeenCalledOnce();
+        expect(outbound.sendText).toHaveBeenCalledWith(task.contextKey, "Submit independently", expect.stringMatching(/^[a-f0-9]{32}$/u));
+      });
+      if (first === "Feishu") {
+        finishCopy("om_workspace_prompt");
+        await vi.waitFor(() => expect(hooks.onPosted).toHaveBeenCalledOnce());
+        expect(store.workspaceRequest(hooks.requestId)?.posted).toBe(1);
+      } else {
+        finishModel();
+        await expect(send).resolves.toContain("submitted to the task");
+        expect(hooks.onPosted).not.toHaveBeenCalled();
+      }
+    } finally {
+      finishModel();
+      finishCopy("om_workspace_prompt");
+      await send;
+      await vi.waitFor(() => expect(hooks.onPosted).toHaveBeenCalledOnce());
+    }
   });
 
   test("supports targeted CLI new, queue, fork, and switch controls", async () => {

@@ -326,8 +326,8 @@ export class FeishuMessageClient implements FeishuOutbound {
     }
   }
 
-  async sendText(contextKey: string, text: string): Promise<string | undefined> {
-    return this.sendMessage(contextKey, "text", { text });
+  async sendText(contextKey: string, text: string, idempotencyKey?: string): Promise<string | undefined> {
+    return this.sendMessage(contextKey, "text", { text }, idempotencyKey);
   }
 
   async sendFile(contextKey: string, filePath: string): Promise<string | undefined> {
@@ -335,14 +335,14 @@ export class FeishuMessageClient implements FeishuOutbound {
     return this.sendMessage(contextKey, "file", { file_key: fileKey });
   }
 
-  async sendPromptImages(contextKey: string, text: string, files: string[], target?: MessageReplyTarget, onPosting?: () => void): Promise<string | undefined> {
+  async sendPromptImages(contextKey: string, text: string, files: string[], target?: MessageReplyTarget, onPosting?: () => void, idempotencyKey?: string): Promise<string | undefined> {
     const keys = await Promise.all(files.map((file) => this.uploadImageCached(file)));
     const content = { zh_cn: { content: [
       ...(text ? [[{ tag: "text", text }]] : []),
       ...keys.map((image_key) => [{ tag: "img", image_key }]),
     ] } };
     onPosting?.();
-    return target ? this.replyMessage(contextKey, target, "post", content) : this.sendMessage(contextKey, "post", content);
+    return target ? this.replyMessage(contextKey, target, "post", content, idempotencyKey) : this.sendMessage(contextKey, "post", content, idempotencyKey);
   }
 
   async sendMarkdown(contextKey: string, markdown: string, idempotencyKey?: string): Promise<string | undefined> {

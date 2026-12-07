@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const PROMPT_QUOTE_TEXT_LIMIT = 20_000;
+
 const lineNumber = z.string().regex(/^\d{1,10}(?:–\d{1,10})?$/u);
 const quoteSource = z.union([
   z.object({ path: z.string().min(1).max(4096), directory: z.literal(true).optional(), wholeLines: z.literal(true).optional(), line: lineNumber.optional(),
@@ -14,9 +16,17 @@ const sessionSource = z.object({
 }).strict();
 export const promptQuotesSchema = z.array(z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("reference"), source: z.union([quoteSource, sessionSource]), quote: excerpt.optional() }).strict(),
-  z.object({ kind: z.literal("annotation"), source: quoteSource, quote: excerpt, note: z.string().trim().min(1).max(8_000) }).strict(),
-])).max(4);
+  z.object({ kind: z.literal("annotation"), source: quoteSource, quote: excerpt, note: z.string().trim().min(1).max(PROMPT_QUOTE_TEXT_LIMIT) }).strict(),
+]));
 export type PromptQuote = z.output<typeof promptQuotesSchema>[number];
+
+export function promptQuoteTextLength(item: PromptQuote): number {
+  let length = (item.quote?.length ?? 0) + (item.kind === "annotation" ? item.note.trim().length : 0);
+  for (const value of Object.values(item.source)) {
+    if (typeof value === "string") length += value.length;
+  }
+  return length;
+}
 
 function indented(text: string): string {
   return text.split(/\r?\n/u).map(line => `    ${line}`).join("\n");

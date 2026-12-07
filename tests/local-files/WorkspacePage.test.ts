@@ -280,14 +280,37 @@ test.each(["html", "svg", "xml"])("file %s remains inert source and raw content 
   expect(raw.headers.get("content-security-policy")).toContain("sandbox;"); expect(raw.headers.get("content-security-policy")).not.toContain("allow-scripts");
 });
 
-test("keeps text decoding and bounds line DOM while downloads remain complete", async () => {
+test("keeps text decoding and loads bounded source ranges beyond the old line and byte limits", async () => {
   const { root, url } = await viewer(); fs.writeFileSync(path.join(root, "utf16.txt"), "\ufeff中文", "utf16le");
   expect((await (await fetch(api(url, "file", "utf16.txt"))).json()).html).toContain("中文");
-  const source = "line\n".repeat(20_000); fs.writeFileSync(path.join(root, "large.txt"), source);
-  const data = await (await fetch(api(url, "file", "large.txt"))).json();
-  expect(data.html).toContain("10000 行"); expect(parseHTML(data.html).document.querySelectorAll(".line")).toHaveLength(10_000);
-  expect(await (await fetch(data.rawUrl)).text()).toBe(source);
+  const source = ("\ufeff" + Array.from({length:34_000}, (_, index) => "line " + (index+1) + " 中文".repeat(15)).join("\r\n"));
+  const file = path.join(root, "large.txt"); fs.writeFileSync(file, source, "utf16le");
+  const first = await (await fetch(api(url, "file", "large.txt"))).json();
+  expect(first.sourceRange).toEqual({start:1,end:2048,total:34_000,next:2049,contextEnd:2176});
+  expect(parseHTML(first.html).document.querySelectorAll(".line")).toHaveLength(2176);
+  const target = await (await fetch(api(url,"file","large.txt",{line:"31001"}))).json();
+  expect(target.sourceRange).toEqual({start:30_721,end:32_768,total:34_000,previous:28_673,next:32_769,
+    contextStart:30_593,contextEnd:32_896});
+  const row = parseHTML(target.html).document.querySelector("#L31001 .line-text");
+  expect(row?.textContent).toBe("line 31001" + " 中文".repeat(15));
+  expect(Buffer.from(await (await fetch(first.rawUrl)).arrayBuffer()).equals(Buffer.from(source,"utf16le"))).toBe(true);
+  fs.appendFileSync(file, "\r\nappended", "utf16le");
+  const last = await (await fetch(api(url,"file","large.txt",{line:"34001"}))).json();
+  expect(last.sourceRange).toMatchObject({end:34_001,total:34_001});
+  expect(parseHTML(last.html).document.querySelector("#L34001 .line-text")?.textContent).toBe("appended");
   expect((await fetch(api(url, "file", "missing.txt"))).status).toBe(404);
+});
+
+test("keeps an overlong physical line on its own bounded source page", async () => {
+  const { root, url } = await viewer();
+  const line = "x".repeat(300_000);
+  fs.writeFileSync(path.join(root,"long.txt"),"before\n"+line+"\nafter");
+  const page = await (await fetch(api(url,"file","long.txt",{line:"2"}))).json();
+  expect(page.sourceRange).toEqual({start:2,end:2,total:3,previous:1,next:3});
+  expect(page.html).toContain("过长的单行");
+  expect(page.html.length).toBeLessThan(line.length);
+  const tail = await (await fetch(api(url,"file","long.txt",{line:"3"}))).json();
+  expect(parseHTML(tail.html).document.querySelector("#L3 .line-text")?.textContent).toBe("after");
 });
 
 test("returns explicit Git absence and non-Git notices without claiming a clean repository", async () => {
@@ -319,6 +342,7 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
   window.HTMLElement.prototype.focus = vi.fn();
   window.getSelection = () => null;
+  Object.defineProperty(window.HTMLElement.prototype, "onbeforematch", { configurable: true, value: null });
   Object.defineProperty(window.HTMLElement.prototype, "open", { configurable: true,
     get(this: HTMLElement) { return this.hasAttribute("open"); }, set(this: HTMLElement, value: boolean) { this.toggleAttribute("open", value); } });
   Object.defineProperties(window.HTMLElement.prototype, {
@@ -348,11 +372,13 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   const observers: TestIntersectionObserver[] = [];
   class TestIntersectionObserver {
     target?: Element;
+    targets = new Set<Element>();
     disconnected = false;
-    constructor(private callback: (entries: Array<{ isIntersecting: boolean }>) => void) { observers.push(this); }
-    observe(target: Element) { this.target = target; }
-    disconnect() { this.disconnected = true; }
-    fire() { if (!this.disconnected) this.callback([{ isIntersecting: true }]); }
+    constructor(private callback: (entries: Array<Pick<IntersectionObserverEntry,"isIntersecting"> & Partial<IntersectionObserverEntry>>) => void) { observers.push(this); }
+    observe(target: Element) { this.target = target; this.targets.add(target); this.disconnected = false; }
+    unobserve(target: Element) { this.targets.delete(target); }
+    disconnect() { this.targets.clear(); this.disconnected = true; }
+    fire(entries = [{ isIntersecting: true }] as Array<Pick<IntersectionObserverEntry,"isIntersecting"> & Partial<IntersectionObserverEntry>>) { if (!this.disconnected) this.callback(entries); }
   }
   const resizeObservers: TestResizeObserver[] = [];
   class TestResizeObserver {
@@ -1331,13 +1357,15 @@ test("edits a draft annotation in place and sends the updated note with its orig
     expect(labels.map(label => label.textContent)).toEqual(["example.ts:7–8","聊天 · Agent 回答"]);
     expect(labels[0]?.querySelector("svg.workspace-icon[aria-hidden=true]")).not.toBeNull();
     expect(labels[0]?.getAttribute("aria-label")).toBe("批注 · example.ts:7–8");
-    expect(labels[0]?.tooltipDetail()).toBe("原文 · return value; // next line\n批注 · "+note);
+    expect(labels[0]?.tooltipDetail()).toBe("/project/src/example.ts · 第 7–8 行\n批注 · "+note);
+    expect(labels[1]?.tooltipDetail()).toBe("原文 · 另一种写法\n批注 · 请给出示例。");
     const id = labels[0]!.closest<HTMLElement>("[data-image]")!.dataset.image!;
     const revised = "请给出这个返回值的示例。";
     expect(app.sessions.editAnnotation(id,revised,task.id)).toBeUndefined();
+    expect(app.sessions.editAnnotation(id,"字".repeat(20_000),task.id)).toBe("文字附件合计不能超过 20,000 字符。");
     expect(app.sessions.editAnnotation(id,"  ",task.id)).toBe("批注内容无效。");
     expect([...document.querySelectorAll(".session-annotation-label")]).toEqual(labels);
-    expect(labels[0]?.tooltipDetail()).toBe("原文 · return value; // next line\n批注 · "+revised);
+    expect(labels[0]?.tooltipDetail()).toBe("/project/src/example.ts · 第 7–8 行\n批注 · "+revised);
     expect(app.sessions.addAnnotation({path:"/project/removed.ts",line:"2",quote:"const value = 1;",note},task.id)).toBeUndefined();
     const cancelledId = document.querySelector<HTMLElement>(".session-draft-images [data-image]:last-child")!.dataset.image!;
     const chatId = labels[1]!.closest<HTMLElement>("[data-image]")!.dataset.image!;
@@ -1355,12 +1383,58 @@ test("edits a draft annotation in place and sends the updated note with its orig
       {kind:"annotation",source:{path:"/project/src/example.ts",line:"7–8",wholeLines:true},quote:"return value;\n  // next line",note:revised},
       {kind:"annotation",source:{label:"聊天 · Agent 回答",turn:"turn-1"},quote:"另一种写法",note:"请给出示例。"},
     ]);
-    const block = document.querySelector(".session-outbox blockquote.session-prompt-quote")!;
-    expect(block.querySelector(".session-quote-text")?.textContent).toBe("return value;\n  // next line");
+    const blocks = document.querySelectorAll(".session-outbox blockquote.session-prompt-quote");
+    const block = blocks[0]!;
+    expect([...blocks].map(quote => quote.querySelector(".session-quote-text")?.textContent)).toEqual(["example.ts:7–8","另一种写法"]);
     expect(block.querySelector(".session-quote-note")?.textContent).toBe(revised);
     expect(block.textContent).not.toContain("/project/src/example.ts");
     expect(block.getAttribute("data-tooltip-detail")).toBe("/project/src/example.ts · 第 7–8 行");
   } finally { document.body.replaceChildren(); }
+});
+
+test("grows the annotation editor without resizing on every character or resetting the textarea height", async () => {
+  const f = client();
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const { document } = f;
+    const app = document.querySelector<HTMLElement & { annotations: {
+      openEditor(entry: { content: HTMLElement; range: { getBoundingClientRect(): DOMRect } }): void;
+      refresh(): void;
+    } }>("agentbot-workspace")!;
+    const content = f.files.querySelector<HTMLElement>(".content-body")!;
+    const form = app.querySelector<HTMLFormElement>(".workspace-annotation-editor")!;
+    const input = form.querySelector("textarea")!;
+    const measure = form.querySelector<HTMLElement>(".workspace-annotation-measure")!;
+    const actions = form.querySelector<HTMLElement>(".workspace-annotation-actions")!;
+    let available = 520;
+    const rect = (left: number, top: number, width: number, height: number) =>
+      ({ left, top, right: left+width, bottom: top+height, width, height }) as DOMRect;
+    content.getBoundingClientRect = () => rect(10,10,available,450);
+    Object.defineProperties(content,{
+      clientWidth:{ get:()=>available }, clientHeight:{ value:450 }, clientLeft:{ value:0 }, clientTop:{ value:0 },
+    });
+    Object.defineProperties(document.documentElement,{clientWidth:{value:900},clientHeight:{value:700}});
+    Object.defineProperty(actions,"offsetWidth",{value:50});
+    measure.getBoundingClientRect = () => rect(0,0,(measure.textContent?.length ?? 0)*6.8,0);
+    form.getBoundingClientRect = () => rect(0,0,parseFloat(form.style.width),35);
+    app.annotations.openEditor({content,range:{getBoundingClientRect:()=>rect(15,20,75,20)}});
+    expect(form.style.width).toBe("220px");
+    const type = (value: string) => {
+      input.value = value;
+      input.dispatchEvent(new document.defaultView!.Event("input"));
+    };
+    type("a".repeat(28));
+    const expanded = form.style.width;
+    expect(parseFloat(expanded)).toBeGreaterThan(220);
+    type("a".repeat(29));
+    expect(form.style.width).toBe(expanded);
+    type("shorter again");
+    expect(form.style.width).toBe(expanded);
+    expect(input.style.height || "").toBe("");
+    available = 170;
+    app.annotations.refresh();
+    expect(form.style.width).toBe("170px");
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("offers one contextual reference and sends structured directory, file, selection and web quotes", async () => {
@@ -1425,10 +1499,13 @@ test("offers one contextual reference and sends structured directory, file, sele
     submitAddress(document);
     await vi.waitFor(() => expect(app.querySelector('.file-tab[data-kind="web"]')?.textContent).toContain("Example page"));
     context(app.querySelector<HTMLElement>('.file-tab[data-kind="web"] [role=tab]')!,"引用该网页","固定").click();
-    const labels = [...app.querySelectorAll(".session-file-label")];
-    expect(labels.map(label => label.textContent)).toEqual(["src","example.ts","example.ts:7–8","Example page"]);
+    expect(add({label:"Chat",quote:"字".repeat(20_000)})).toBe("文字附件合计不能超过 20,000 字符。");
+    expect(add({label:"Chat",quote:"Fifth reference"})).toBeUndefined();
+    const labels = [...app.querySelectorAll<HTMLElement & {tooltipDetail?():string}>(".session-file-label")];
+    expect(labels.map(label => label.textContent)).toEqual(["src","example.ts","example.ts:7–8","Example page","Chat"]);
     expect(labels.every(label => label.querySelector("svg.workspace-icon[aria-hidden=true]"))).toBe(true);
     expect(labels[1]?.getAttribute("aria-label")).toBe("引用 · example.ts");
+    expect(labels[2]?.tooltipDetail?.()).toBe("/project/example.ts · 第 7–8 行");
     expect(payload).toBeUndefined();
     app.querySelector(".session-composer")!.dispatchEvent(new document.defaultView!.Event("submit",{cancelable:true}));
     await vi.waitFor(() => expect(payload?.text).toBe(""));
@@ -1438,8 +1515,10 @@ test("offers one contextual reference and sends structured directory, file, sele
       {kind:"reference",source:{path:"/project/example.ts"}},
       {kind:"reference",source:{path:"/project/example.ts",line:"7–8",wholeLines:true},quote},
       {kind:"reference",source:{label:"Example page",url:page}},
+      {kind:"reference",source:{label:"Chat"},quote:"Fifth reference"},
     ]);
-    expect(app.querySelector(".session-prompt-quote .session-quote-text")?.textContent).toBe("/project/src");
+    expect([...app.querySelectorAll(".session-prompt-quote .session-quote-text")].map(block => block.textContent))
+      .toEqual(["/project/src","example.ts","example.ts:7–8","Example page","Fifth reference"]);
   } finally { document.body.replaceChildren(); }
 });
 
@@ -1576,15 +1655,15 @@ test.each([true,false])("keeps the saved position within a turn when its Prompt 
     const paragraph = turn.querySelector<HTMLElement>(".session-message.assistant p")!;
     const app = document.querySelector<HTMLElement & { sessions: {position():unknown} }>("agentbot-workspace")!;
     const observer = f.resizeObservers.find(observer => observer.target === body)!;
-    const rect = (top:number,bottom:number) => ({top,bottom}) as DOMRect;
-    let height = 0, top = 0;
+    const rect = (top:number,bottom:number) => ({top,bottom,height:bottom-top}) as DOMRect;
+    let height = 0, top = 0, paragraphHeight = 32;
     Object.defineProperties(body,{
       clientHeight:{value:300},scrollHeight:{get:() => 600+height},
       scrollTop:{get:() => top,set:(value:number) => { top = Math.max(0,Math.min(600+height-300,value)); }},
     });
     body.getBoundingClientRect = () => rect(0,300);
     turn.getBoundingClientRect = () => rect(-top,600+height-top);
-    paragraph.getBoundingClientRect = () => rect(70+height-top,102+height-top);
+    paragraph.getBoundingClientRect = () => rect(70+height-top,70+height-top+paragraphHeight);
     observer.fire();
     await vi.waitFor(() => expect(body.scrollTop).toBe(paragraphAnchor ? 80 : 300));
     expect(app.sessions.position()).toEqual(position);
@@ -1594,6 +1673,122 @@ test.each([true,false])("keeps the saved position within a turn when its Prompt 
     expect(body.scrollTop).toBe(540);
     expect(paragraph.getBoundingClientRect().top).toBe(-10);
     expect(app.sessions.position()).toEqual(position);
+    if (paragraphAnchor) {
+      paragraphHeight = 8;
+      observer.fire();
+      expect(paragraph.getBoundingClientRect().bottom).toBe(2);
+      paragraphHeight = 32;
+      observer.fire();
+      expect(body.scrollTop).toBe(540);
+    }
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("keeps manual chat scrolling ahead of resize corrections during a running turn", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",status:"running",project:{root:"/project"},workspace};
+  const previous = {id:"past",status:"completed",prompt:"Previous turn",timeline:[]};
+  const turn = {id:"active",status:"running",prompt:"Keep working",timeline:[]};
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,head:turn.id,turns:[previous,turn]};
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelector('[data-turn=active]')).not.toBeNull());
+    const body = document.querySelector<HTMLElement>(".session-chat-body")!;
+    const past = document.querySelector<HTMLElement>('[data-turn=past]')!;
+    const article = document.querySelector<HTMLElement>('[data-turn=active]')!;
+    const jump = document.querySelector<HTMLButtonElement>(".session-jump")!;
+    const observer = f.resizeObservers.find(observer => observer.target === body)!;
+    const app = document.querySelector("agentbot-workspace") as HTMLElement & {sessions:{applyTail(value:unknown):void}};
+    const rect = (top:number,bottom:number) => ({top,bottom,height:bottom-top}) as DOMRect;
+    let viewportHeight = 300, contentHeight = 1200, top = 0;
+    const parked = () => past.hasAttribute("hidden");
+    const scrollHeight = () => contentHeight-(parked() ? 200 : 0);
+    Object.defineProperties(body,{
+      clientHeight:{get:() => viewportHeight},scrollHeight:{get:scrollHeight},
+      scrollTop:{get:() => top,set:(value:number) => { top = Math.min(scrollHeight()-viewportHeight,Math.max(0,value)); }},
+    });
+    body.getBoundingClientRect = () => rect(0,viewportHeight);
+    past.getBoundingClientRect = () => rect(-top,(parked() ? 100 : 300)-top);
+    article.getBoundingClientRect = () => rect(past.getBoundingClientRect().bottom,scrollHeight()-top);
+    observer.fire();
+    await vi.waitFor(() => expect(body.scrollTop).toBe(900));
+
+    // A content resize can run before the browser delivers the user's scroll event.
+    body.scrollTop = 520;
+    contentHeight += 60;
+    observer.fire();
+    expect(body.scrollTop).toBe(520);
+    expect(jump.hidden).toBe(false);
+
+    // A viewport correction delayed until the next frame must also respect a newer scroll.
+    viewportHeight = 270;
+    observer.fire();
+    body.scrollTop = 420;
+    await new Promise<void>(resolve => window.requestAnimationFrame(() => resolve()));
+    expect(body.scrollTop).toBe(420);
+
+    contentHeight += 80;
+    app.sessions.applyTail({task,turn:{...turn,answer:{html:"<p>Streaming reply</p>"}}});
+    expect(article.querySelector("p")?.textContent).toBe("Streaming reply");
+    expect(body.scrollTop).toBe(420);
+
+    const visibility = f.observers.find(candidate => candidate.targets.has(past))!;
+    window.getComputedStyle = () => ({}) as CSSStyleDeclaration;
+    const readingOffset = article.getBoundingClientRect().top;
+    visibility.fire([{target:past,isIntersecting:false,boundingClientRect:rect(-300,-200)}]);
+    expect(parked()).toBe(true);
+    expect(article.getBoundingClientRect().top).toBe(readingOffset);
+
+    jump.click();
+    contentHeight += 100;
+    app.sessions.applyTail({task,turn:{...turn,answer:{html:"<p>More streaming reply</p>"}}});
+    expect(body.scrollTop).toBe(scrollHeight()-viewportHeight);
+    expect(jump.hidden).toBe(true);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("holds an offscreen turn's space and reveals it for scrolling or browser Find", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {
+      task:{id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace},
+      turns:[{id:"older",status:"completed",prompt:"Old prompt",answer:{html:"<p>Searchable older reply</p>"},timeline:[]}],
+    };
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelector(".session-message.assistant p")?.textContent).toBe("Searchable older reply"));
+    const turn = document.querySelector<HTMLElement>('[data-turn="older"]')!;
+    const body = document.querySelector<HTMLElement>(".session-chat-body")!;
+    const observer = f.observers.find(candidate=>candidate.targets.has(turn))!;
+    Object.defineProperty(body,"clientHeight",{value:400});
+    window.getComputedStyle = () => ({paddingTop:"16px",paddingBottom:"16px",borderTopWidth:"1px",borderBottomWidth:"0px"}) as CSSStyleDeclaration;
+    const scroller = turn.querySelector("p")!;
+    scroller.scrollLeft = 24; scroller.scrollTop = 36;
+    scroller.dispatchEvent(new window.Event("scroll",{bubbles:true}));
+    const visibility = (isIntersecting:boolean) => observer.fire([{target:turn,isIntersecting,boundingClientRect:{height:533} as DOMRect}]);
+    visibility(false);
+    expect(turn.getAttribute("hidden")).toBe("until-found");
+    expect(turn.style.getPropertyValue("contain-intrinsic-block-size")).toBe("500px");
+    expect(turn.querySelector(".markdown-body")).toBeNull();
+    expect(turn.textContent).toContain("Searchable older reply");
+    scroller.scrollLeft = scroller.scrollTop = 0;
+    visibility(true);
+    expect(turn.hasAttribute("hidden")).toBe(false);
+    expect(turn.style.getPropertyValue("contain-intrinsic-block-size")).toBe("");
+    expect(turn.querySelector(".markdown-body")!.textContent).toBe("Searchable older reply");
+    expect(scroller.scrollLeft).toBe(24);
+    expect(scroller.scrollTop).toBe(36);
+    visibility(false);
+    turn.dispatchEvent(new window.Event("beforematch",{bubbles:true}));
+    expect(turn.hasAttribute("hidden")).toBe(false);
+    expect(turn.style.getPropertyValue("contain-intrinsic-block-size")).toBe("");
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -1795,7 +1990,7 @@ test("sends and steers through the same composer while keeping the queue and sta
     const type = (text: string) => { input().value = text; input().dispatchEvent(new window.Event("input")); };
     await vi.waitFor(() => expect(document.querySelector(".session-composer .session-primary")?.getAttribute("aria-label")).toBe("追加到当前轮次"));
     const send = document.querySelector<HTMLButtonElement & {tooltipDetail():string}>(".session-composer .session-primary")!;
-    expect(send.getAttribute("data-tooltip-detail-shortcut")).toBe("Control+Enter Meta+Enter");
+    expect(send.getAttribute("data-tooltip-detail-shortcut")).toBe("Control+Enter Meta+Enter Alt+Enter");
     expect(send.tooltipDetail()).toBe("发送排队消息");
     type("Steer via Send");
     input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
@@ -1803,6 +1998,7 @@ test("sends and steers through the same composer while keeping the queue and sta
     type("Steer via shortcut"); pressEnter();
     type("Next turn Ctrl"); pressEnter({ctrlKey:true});
     type("Next turn Cmd"); pressEnter({metaKey:true});
+    type("Next turn Alt"); pressEnter({altKey:true});
     type("/queue\nNext turn slash\n  Keep indentation"); pressEnter();
     type("  /QU Next turn prefix");
     input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
@@ -1811,6 +2007,7 @@ test("sends and steers through the same composer while keeping the queue and sta
     type("Draft line");
     expect(pressEnter({shiftKey:true})).toBe(true);
     expect(pressEnter({ctrlKey:true,isComposing:true})).toBe(true);
+    expect(pressEnter({altKey:true,isComposing:true})).toBe(true);
     expect(input().value).toBe("Draft line");
     type("Late message");
     input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
@@ -1820,6 +2017,7 @@ test("sends and steers through the same composer while keeping the queue and sta
       {action:"steer",turn:"running-turn",text:"Steer via shortcut"},
       {action:"queue",turn:undefined,text:"Next turn Ctrl"},
       {action:"queue",turn:undefined,text:"Next turn Cmd"},
+      {action:"queue",turn:undefined,text:"Next turn Alt"},
       {action:"queue",turn:undefined,text:"Next turn slash\n  Keep indentation"},
       {action:"queue",turn:undefined,text:"Next turn prefix"},
       {action:"steer",turn:"running-turn",text:"/queueing is ordinary text"},
@@ -1827,7 +2025,7 @@ test("sends and steers through the same composer while keeping the queue and sta
     ]);
     document.querySelector<HTMLButtonElement>('[aria-label="恢复到输入框"]')!.click();
     expect(input().value).toBe("Late message");
-    expect(posts).toHaveLength(8);
+    expect(posts).toHaveLength(9);
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -1852,9 +2050,9 @@ test.each(['ack-first','stream-first'])("keeps queued submissions in the queue t
     await vi.waitFor(() => expect(document.querySelector('[data-turn=turn-a]')).not.toBeNull());
     const app = document.querySelector('agentbot-workspace') as HTMLElement & {sessions:{applyTail(value:unknown):void}};
     const input = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
-    const submit = (text: string) => {
+    const submit = (text: string, modifiers: object = {ctrlKey:true}) => {
       input.value = text; input.dispatchEvent(new Event('input'));
-      input.dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',ctrlKey:true}));
+      input.dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',...modifiers}));
     };
     submit('Queued message');
     const queue = document.querySelector<HTMLElement>('.session-prompt-queue')!, row = queue.firstElementChild;
@@ -1889,8 +2087,8 @@ test.each(['ack-first','stream-first'])("keeps queued submissions in the queue t
     expect(document.querySelector('[data-turn=queued-turn] .session-message-text')?.textContent).toBe('Queued message');
     const completed = {...queued,status:'completed',final:true}; turns = [original,completed];
     app.sessions.applyTail({task,turn:completed});
-    expect(document.querySelector('.session-composer .session-primary')?.getAttribute('data-tooltip-detail-shortcut')).toBe('Control+Enter Meta+Enter');
-    submit('Idle message');
+    expect(document.querySelector('.session-composer .session-primary')?.getAttribute('data-tooltip-detail-shortcut')).toBe('Control+Enter Meta+Enter Alt+Enter');
+    submit('Idle message',{altKey:true});
     expect(queue.hidden).toBe(true);
     expect(document.querySelector('.session-outbox .session-message-text')?.textContent).toBe('Idle message');
     await vi.waitFor(() => expect(posts).toHaveLength(2));
@@ -1922,7 +2120,7 @@ test("Ctrl+Enter joins the existing queue after a turn ends with Feishu delivery
     const {document} = f, Event = document.defaultView!.Event;
     await vi.waitFor(() => expect(document.querySelector('.session-queued-prompt')?.textContent).toBe('Already waiting'));
     expect(document.querySelector('[data-turn=turn-a]')?.textContent).toContain('飞书待投递');
-    expect(document.querySelector('.session-composer .session-primary')?.getAttribute('data-tooltip-detail-shortcut')).toBe('Control+Enter Meta+Enter');
+    expect(document.querySelector('.session-composer .session-primary')?.getAttribute('data-tooltip-detail-shortcut')).toBe('Control+Enter Meta+Enter Alt+Enter');
     const input = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
     input.value = 'Next in queue'; input.dispatchEvent(new Event('input'));
     input.dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',ctrlKey:true}));
@@ -2027,6 +2225,7 @@ test("restores a queued prompt above the composer and schedules the current draf
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = {id:"task-a",title:"Task",status:"ready",project:{name:"project",root:"/project"},workspace};
   const jobs = [{id:"earlier",prompt:"Previous plan",status:"completed",timeZone:"UTC",at:"2026-01-01T00:00:00Z"}];
+  const quotes = Array.from({length:5},(_,i) => ({kind:"reference",source:{path:`/project/${i}.md`}}));
   let cancelled = false, created: Record<string,unknown> | undefined, sent: Record<string,unknown> | undefined;
   const f = client(null,"",workspace+"&task=task-a",async (url,init) => ({ok:true,json:async()=>{
     if (url.pathname === base+"/session") return {csrf:"test-grant"};
@@ -2034,7 +2233,7 @@ test("restores a queued prompt above the composer and schedules the current draf
     if (url.pathname === base+"/task") return {task:{...task,queuedPrompts:cancelled?[]:[{id:"queue-one",text:"Return this"}]},headStatus:"completed",turns:[]};
     if (url.pathname === base+"/queue") {
       if (init?.method === "POST") { cancelled = true; return {cancelled:true}; }
-      return {text:"Return this"};
+      return {text:"Return this",quotes};
     }
     if (url.pathname === base+"/schedules") {
       if (init?.method === "POST") { created=JSON.parse(String(init.body)); return {id:"new"}; }
@@ -2066,7 +2265,7 @@ test("restores a queued prompt above the composer and schedules the current draf
     dialog.querySelector("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
     await vi.waitFor(() => expect(created).toMatchObject({task:"task-a",schedule:{prompt:"Return this\n\nExisting draft",
       startsAt:expect.any(String),timeZone:expect.any(String),cron:expect.stringMatching(/^\d+ \d+ \* \* [0-6]$/u)},
-      images:[Buffer.from("image").toString("base64")],files:[{name:"annotation.md",data:Buffer.from("# 文件批注").toString("base64")}]}));
+      images:[Buffer.from("image").toString("base64")],files:[{name:"annotation.md",data:Buffer.from("# 文件批注").toString("base64")}],quotes}));
     await vi.waitFor(() => expect(editor.value).toBe(""));
     expect(document.querySelectorAll(".session-draft-images .session-image-tile")).toHaveLength(0);
     dialog.close(); editor.value = "Idle shortcut"; editor.dispatchEvent(new window.Event("input"));
@@ -2836,7 +3035,7 @@ test("composer tooltips time out and list the send and queue shortcuts on the ri
     }
     expect(tip.children[1]?.textContent).toBe("Enter");
     expect(tip.querySelector(".workspace-tooltip-detail")?.textContent).toBe("发送排队消息");
-    expect(tip.querySelector("kbd.workspace-tooltip-detail-shortcut")?.textContent).toBe("Ctrl+Enter");
+    expect(tip.querySelector("kbd.workspace-tooltip-detail-shortcut")?.textContent).toBe("Ctrl+Enter / Alt+Enter");
     expect(tip.querySelector(".workspace-tooltip-note")?.textContent).toContain("/queue");
     await vi.advanceTimersByTimeAsync(4999);
     expect(tip.hidden).toBe(false);
@@ -3274,9 +3473,10 @@ test("changed-file previews jump to their existing Diff tab and reuse both reade
   const toolbar = f.document.querySelector('.workspace-view-actions')!;
   const actions = () => [...toolbar.children].map(button => button.getAttribute('aria-label'));
   expect(actions()).not.toContain('下载');
-  expect(actions().slice(-2)).toEqual(['查看文件变更','折叠文件列表']);
+  expect(actions().slice(-3)).toEqual(['查看文件变更','展开文件区','折叠文件列表']);
   (f.document.querySelector('.file-changes') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); expect(f.fetcher.mock.calls.at(-1)![0].searchParams.get('original')).toBe('old.ts'); expect(f.document.querySelectorAll('.file-tab')).toHaveLength(2);
-  expect(f.document.querySelector('.file-content')?.nextElementSibling?.classList.contains('toggle-explorer')).toBe(true);
+  expect(f.document.querySelector('.file-content')?.nextElementSibling?.classList.contains('toggle-file-expansion')).toBe(true);
+  expect(f.document.querySelector('.toggle-file-expansion')?.nextElementSibling?.classList.contains('toggle-explorer')).toBe(true);
   const select=f.document.querySelector('select')!; for(const option of select.querySelectorAll('option'))option.toggleAttribute('selected',option.value==='staged'); select.dispatchEvent(new f.document.defaultView!.Event('change')); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
   const diffReader=f.document.querySelector('.content-body')!.firstElementChild, order=[...f.document.querySelectorAll<HTMLElement>('.file-tab')].map(row=>row.dataset.key), calls=f.fetcher.mock.calls.length;
   (f.document.querySelector('.file-content') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); expect(f.document.querySelector('.content-body')!.firstElementChild).toBe(fileReader);
@@ -3512,6 +3712,45 @@ test("submitting an external host path replaces the current tab and restores its
   } finally { restored.document.body.replaceChildren(); }
 });
 
+test("opens external chat file links in the sidebar and keeps the line when reusing the directory", async () => {
+  const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const address = "/external/src/runtime_limits.h";
+  const directory = { id: "c".repeat(32), name: "External", path: "/external", entry: "src/runtime_limits.h" };
+  const task = { id:"task-a", title:"Task", project:{name:"project",root:"/project"}, workspace };
+  const html = '<p><a href="#L6" data-chat-file="'+address+'">runtime_limits.h</a> <a href="#L9" data-chat-file="'+address+'">another line</a></p>';
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => {
+    if (url.pathname === appBase+"/directory") {
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({ address });
+      return {ok:true,json:async () => directory};
+    }
+    return {ok:true,json:async () => {
+      if (url.pathname === appBase+"/session") return {csrf:"test-grant"};
+      if (url.pathname === appBase+"/task") return {task,turns:[{id:"turn-a",status:"completed",startedAt:1,timeline:[],answer:{html}}]};
+      if (url.pathname === appBase+"/tasks") return {groups:[]};
+      return {entries:[],total:0,page:0,totalPages:1};
+    }};
+  },"/project",undefined,appBase);
+  try {
+    const links = () => f.document.querySelectorAll("a[data-chat-file]");
+    await vi.waitFor(() => expect(links()).toHaveLength(2));
+    const click = (link: Element) => link.dispatchEvent(Object.assign(new f.document.defaultView!.Event("click",{bubbles:true,cancelable:true}),{button:0}));
+    expect(click(links()[0]!)).toBe(false);
+    await vi.waitFor(() => expect(f.document.querySelector("iframe")?.getAttribute("title")).toBe("浏览目录 External"));
+    const frame = f.document.querySelector("iframe")!, opened = new URL(frame.getAttribute("src")!);
+    expect(opened.searchParams.get("local")).toBe(directory.id);
+    expect(opened.searchParams.get("entry")).toBe(directory.entry);
+    expect(opened.hash).toBe("#L6");
+    const postMessage = vi.fn();
+    Object.defineProperty(frame,"contentWindow",{value:{postMessage}});
+    frame.dispatchEvent(new f.document.defaultView!.Event("load"));
+    expect(click(links()[1]!)).toBe(false);
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith(
+      {type:"agentbot-workspace-directory-entry",entry:directory.entry,hash:"#L9"}, "http://localhost"));
+    expect(f.document.querySelectorAll("iframe")).toHaveLength(1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("an explicitly opened directory file reveals the nested tree row even with a saved collapsed tree", async () => {
   const url = "http://localhost/workspace/token?path=/project";
   const storage = new Map([["agentbot-workspace-directory-tree:" + url, JSON.stringify({ v: 1, trees: { files: { expanded: [] } } })]]);
@@ -3616,6 +3855,7 @@ test("explorer directory chooser opens recorded and typed paths, keeps previews 
     let left = 0;
     Object.defineProperties(strip,{
       clientWidth: { get: () => 150 },
+      scrollWidth: { get: () => 250 },
       scrollLeft: { get: () => left, set: (value: number) => { left = Math.max(0,Math.min(100,value)); } },
     });
     const wheel = (deltaY: number) => {
@@ -4084,15 +4324,15 @@ test("header buttons independently fold the left tasks and right file workspace 
   left.click(); expect(app.dataset.sidebarCollapsed).toBe('true'); expect(app.dataset.filesCollapsed).toBe('true'); right.click(); expect(app.dataset.filesCollapsed).toBe('false'); expect(app.dataset.sidebarCollapsed).toBe('true'); expect(f.files.dataset.explorerCollapsed).toBe('false'); expect(f.history.length).toBe(historyLength); f.document.body.replaceChildren();
 });
 
-test("expands the file workspace from the address bar and restores chat without reopening the file", async () => {
+test("expands the file workspace beside the explorer toggle and restores chat without reopening the file", async () => {
   const f = client(null,"file.ts");
   try {
     await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
     const app = f.document.querySelector<HTMLElement>("agentbot-workspace")!;
-    const expand = app.querySelector<HTMLButtonElement>(".workspace-address .toggle-file-expansion")!;
+    const expand = app.querySelector<HTMLButtonElement>(".workspace-view-actions .toggle-file-expansion")!;
     const preview = f.files.querySelector(".content-body")!.firstChild;
     const historyLength = f.history.length, requests = f.fetcher.mock.calls.length;
-    expect(expand.previousElementSibling?.matches(".workspace-address-field")).toBe(true);
+    expect(expand.nextElementSibling?.matches(".toggle-explorer")).toBe(true);
     expect(expand.getAttribute("aria-pressed")).toBe("false");
     expand.click();
     expect(app.dataset.chatCollapsed).toBe("true");
@@ -4210,13 +4450,13 @@ test("medium layout previews, resizes, and pins tasks while retaining chat and f
     pointer(splitter,"pointerdown",255);
     await vi.waitFor(() => expect(splitter.classList.contains("is-dragging")).toBe(true));
     pointer(window,"pointermove",520);
-    expect(splitter.getAttribute("aria-valuenow")).toBe("400");
+    await vi.waitFor(() => expect(splitter.getAttribute("aria-valuenow")).toBe("400"));
     pointer(window,"pointermove",315);
-    expect(splitter.getAttribute("aria-valuenow")).toBe("315");
     expect(app.dataset.taskSidebar).toBe("preview");
     pointer(window,"pointerup",315);
     expect(splitter.classList.contains("is-dragging")).toBe(false);
-    expect(app.style.getPropertyValue("--task-sidebar-width")).toBe("315px");
+    expect(splitter.getAttribute("aria-valuenow")).toBe("315");
+    expect(tasks.style.getPropertyValue("--task-sidebar-width")).toBe("315px");
     left.click();
     expect(app.dataset.taskSidebar).toBe("pinned");
     files.click();
@@ -4236,7 +4476,7 @@ test("medium layout previews, resizes, and pins tasks while retaining chat and f
       width(reopened.document);
       const panel = reopened.document.querySelector<HTMLElement>("agentbot-workspace")!;
       expect(panel.dataset.taskSidebar).toBe("pinned");
-      expect(panel.style.getPropertyValue("--task-sidebar-width")).toBe("315px");
+      expect(panel.querySelector<HTMLElement>("workspace-task-list")!.style.getPropertyValue("--task-sidebar-width")).toBe("315px");
       reopened.document.querySelector<HTMLButtonElement>(".toggle-sidebar")!.click();
       expect(panel.dataset.taskSidebar).toBe("closed");
     } finally { reopened.document.body.replaceChildren(); }
@@ -4293,17 +4533,50 @@ test.each(["file", "diff"])("the explorer toggle belongs to the %s toolbar, not 
   expect(button.closest(".content-toolbar")).toBe(toolbar); expect(f.document.querySelector(".tab-actions .toggle-explorer")).toBeNull(); expect(f.document.querySelectorAll(".tab-actions button")).toHaveLength(1);
   expect(f.files.dataset.fileTab).toBe("true"); expect(f.files.dataset.specialTab).toBe("false");
   const preview = f.document.querySelector(".content-body")!.firstElementChild, requests = f.fetcher.mock.calls.length; button.click(); expect(f.files.dataset.explorerCollapsed).toBe("true");
-  (f.document.querySelector(".new-tab") as HTMLElement).click(); expect(f.document.querySelector(".toggle-explorer")).toBeNull(); expect(f.files.dataset.fileTab).toBe("false"); expect(f.files.dataset.specialTab).toBe("true");
+  (f.document.querySelector(".new-tab") as HTMLElement).click(); expect(f.document.querySelector(".toggle-explorer")).toBe(button); expect(f.files.dataset.fileTab).toBe("false"); expect(f.files.dataset.specialTab).toBe("true");
+  expect(button.dataset.tooltip).toBe("展开文件列表");
   const savedUrl = f.document.defaultView!.location.href;
   const original = [...f.document.querySelectorAll(".file-tab [role=tab]")].find(node => node.getAttribute("data-tab-path") === "file.ts") as HTMLElement; original.click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(f.document.querySelector(".toggle-explorer")).toBe(button); expect(button.dataset.tooltip).toBe("展开文件列表"); expect(f.files.dataset.explorerCollapsed).toBe("true");
   expect(f.document.querySelector(".content-body")!.firstElementChild).toBe(preview); expect(f.fetcher.mock.calls).toHaveLength(requests);
   button.click(); expect(f.files.dataset.explorerCollapsed).toBe("false"); f.document.body.replaceChildren();
   const restored = client(null, "", savedUrl); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
-  expect(restored.files.dataset.specialTab).toBe("true"); expect(restored.document.querySelector(".toggle-explorer")).toBeNull();
+  expect(restored.files.dataset.specialTab).toBe("true"); expect(restored.document.querySelector(".toggle-explorer")?.getAttribute("aria-label")).toBe("展开文件列表");
   (restored.document.querySelector('.file-tab [data-tab-path="file.ts"]') as HTMLElement).click(); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
   expect(restored.document.querySelector(".content-toolbar .toggle-explorer")!.getAttribute("aria-label")).toBe("展开文件列表"); restored.document.body.replaceChildren();
 });
+
+test.each([[1280,800,"content"],[850,800,"content"],[390,800,"list"],[850,430,"list"]])(
+  "opens the file browser from a new tab at %s × %s", async (width,height,view) => {
+    const f = client();
+    try {
+      await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+      const window = f.document.defaultView!;
+      Object.defineProperty(window,"innerWidth",{value:width,configurable:true});
+      Object.defineProperty(window,"innerHeight",{value:height,configurable:true});
+      f.document.querySelector<HTMLButtonElement>(".new-tab")!.click();
+      const launch = f.document.querySelector<HTMLButtonElement>('[data-launch="file"]')!;
+      const explorer = f.document.querySelector<HTMLButtonElement>(".toggle-explorer")!;
+      const newKey = f.document.querySelector<HTMLElement>(".file-tab.is-active")!.dataset.key;
+      expect(explorer.previousElementSibling?.matches(".toggle-file-expansion")).toBe(true);
+      expect(explorer.getAttribute("aria-pressed")).toBe("false");
+      if (view === "content") {
+        explorer.click();
+        expect(f.files.dataset.launcherExplorer).toBe("true");
+        explorer.click();
+        expect(f.files.dataset.launcherExplorer).toBe("false");
+      }
+      launch.click();
+      expect(f.files.dataset.view).toBe(view);
+      expect(f.files.dataset.launcherExplorer).toBe(String(view === "content"));
+      expect(f.files.dataset.explorerCollapsed).toBe("false");
+      f.document.querySelector<HTMLButtonElement>(".tree-file")!.click();
+      await vi.waitFor(() => expect(f.history.state?.route.tab?.kind).toBe("file"));
+      expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
+      expect(f.document.querySelector<HTMLElement>(".file-tab.is-active")!.dataset.key).toBe(newKey);
+    } finally { f.document.body.replaceChildren(); }
+  },
+);
 
 test.each(["web", "terminal"])("%s tabs have no explorer control and do not overwrite the file tab layout preference", async kind => {
   const f = client(null, "file.ts"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
@@ -4327,7 +4600,7 @@ test("closing the last collapsed file tab restores the initial file browser with
   (f.document.querySelector(".toggle-explorer") as HTMLElement).click(); (f.document.querySelector(".close-tab") as HTMLElement).click();
   expect(f.files.dataset.fileTab).toBe("false"); expect(f.files.dataset.specialTab).toBe("false"); expect(f.files.dataset.view).toBe("list");
   expect(f.document.querySelector(".toggle-explorer")).toBeNull(); expect(f.document.querySelector(".tree-file")).not.toBeNull();
-  expect(f.files.style.getPropertyValue("--explorer-size")).not.toBe("0px"); f.document.body.replaceChildren();
+  expect(f.files.querySelector<HTMLElement>(".file-explorer")!.style.width).toMatch(/^[1-9]\d*(?:\.\d+)?px$/); f.document.body.replaceChildren();
 });
 
 test("locate is the last file-list control, is disabled for non-file tabs and keeps the active preview and reading position", async () => {
@@ -4418,18 +4691,64 @@ test("drag feedback stays on the active separator until its own pointer ends or 
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const window = f.document.defaultView!, app = f.document.querySelector("agentbot-workspace") as HTMLElement;
   const separator = f.document.querySelector('.workspace-separator[data-panel="sidebar"]') as HTMLElement;
+  const layout = f.document.querySelector<HTMLElement>(".workspace-layout")!;
   Object.defineProperty(f.document.querySelector("workspace-task-list"), "getBoundingClientRect", { value: () => ({ width: 200 }) });
   separator.setPointerCapture = vi.fn();
   const pointer = (target: EventTarget, type: string, pointerId: number, clientX = 200) => target.dispatchEvent(Object.assign(new window.Event(type), { button: 0, pointerId, clientX }));
   pointer(separator, "pointerdown", 7);
   expect(separator.setPointerCapture).toHaveBeenCalledWith(7); expect(separator.classList.contains("is-dragging")).toBe(true); expect(app.classList.contains("is-resizing")).toBe(true);
-  pointer(window, "pointermove", 8, 900); expect(app.style.getPropertyValue("--sidebar-size")).not.toBe("400px");
-  pointer(window, "pointermove", 7, 220); expect(app.style.getPropertyValue("--sidebar-size")).toBe("220px");
+  const sidebarTrack = () => layout.style.gridTemplateColumns.split(" ")[0];
+  const before = sidebarTrack();
+  pointer(window, "pointermove", 8, 900);
+  pointer(window, "pointermove", 7, 210); pointer(window, "pointermove", 7, 220);
+  expect(sidebarTrack()).toBe(before);
+  await vi.waitFor(() => expect(sidebarTrack()).toBe("220px"));
+  pointer(window, "pointermove", 7, 235);
   pointer(window, "pointerup", 8); expect(separator.classList.contains("is-dragging")).toBe(true);
   pointer(window, "pointerup", 7); expect(separator.classList.contains("is-dragging")).toBe(false); expect(app.classList.contains("is-resizing")).toBe(false);
-  expect(JSON.parse(decodeURIComponent(window.location.hash.slice(11))).layout.sidebar).toBe(220); expect(f.history.length).toBe(1);
+  expect(sidebarTrack()).toBe("235px");
+  expect(JSON.parse(decodeURIComponent(window.location.hash.slice(11))).layout.sidebar).toBe(235); expect(f.history.length).toBe(1);
   pointer(separator, "pointerdown", 7); pointer(window, "pointercancel", 7); expect(separator.classList.contains("is-dragging")).toBe(false);
   pointer(separator, "pointerdown", 7); f.document.body.replaceChildren(); expect(separator.classList.contains("is-dragging")).toBe(false);
+});
+
+test("chat resize updates the column while dragging and saves the final width on release", async () => {
+  const f = client();
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const window = f.document.defaultView!, layout = f.document.querySelector<HTMLElement>(".workspace-layout")!;
+    const chat = layout.querySelector<HTMLElement>("workspace-chat")!;
+    const separator = layout.querySelector<HTMLElement>('.workspace-separator[data-panel="chat"]')!;
+    const width = () => Number.parseFloat(layout.style.gridTemplateColumns.split(" ")[2]!);
+    chat.getBoundingClientRect = () => ({width:width()}) as DOMRect;
+    separator.setPointerCapture = vi.fn();
+    const pointer = (target: EventTarget,type: string,clientX: number) =>
+      target.dispatchEvent(Object.assign(new window.Event(type),{button:0,pointerId:7,clientX,buttons:type === "lostpointercapture" ? 0 : 1}));
+    const before = width(), max = Number(separator.getAttribute("aria-valuemax"));
+    const historyLength = f.history.length;
+    pointer(separator,"pointerdown",400);
+    expect(f.document.querySelector(".workspace-resize-shield")).not.toBeNull();
+    expect(f.document.querySelector("agentbot-workspace")!.classList.contains("is-resizing")).toBe(false);
+    pointer(window,"pointermove",430); pointer(window,"pointermove",440);
+    await vi.waitFor(() => expect(width()).toBe(before+40));
+    expect(layout.style.getPropertyValue("--chat-size")).toBe("");
+    expect(separator.style.transform).toBe("");
+    pointer(window,"pointermove",450);
+    pointer(separator,"lostpointercapture",460); pointer(window,"pointerup",460);
+    expect(width()).toBe(before+60);
+    expect(separator.style.transform).toBe("");
+    expect(f.document.querySelector(".workspace-resize-shield")).toBeNull();
+    expect(JSON.parse(decodeURIComponent(window.location.hash.slice(11))).layout.chat).toBe(before+60);
+    expect(f.history.length).toBe(historyLength);
+
+    pointer(separator,"pointerdown",460); pointer(window,"pointermove",4_000);
+    await vi.waitFor(() => expect(Math.round(width())).toBe(max));
+    const clamped = width();
+    pointer(window,"pointermove",400);
+    pointer(window,"pointercancel",4_000);
+    expect(width()).toBe(clamped);
+    expect(f.document.querySelector(".workspace-resize-shield")).toBeNull();
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("large file filters ignore superseded responses, report partial results and retry explicit failures", async () => {
@@ -4589,6 +4908,106 @@ test("navigates continuous Diff blocks, including bottom-clamped targets, while 
   const node = content.firstElementChild; (file as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); expect(f.document.querySelector(".diff-next")).toBeNull();
   (f.document.querySelector('.file-tab [aria-label="查看改动 file.ts"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(content.firstElementChild).toBe(node); expect(content.scrollTop).toBe(510); expect(previous().disabled).toBe(true); expect(next().disabled).toBe(false); expect(f.fetcher.mock.calls).toHaveLength(calls + 1); f.document.body.replaceChildren();
+});
+
+test("jumps between source ranges and restores same-file history", async () => {
+  const f = client(null,"","http://localhost/workspace/token?path=/project&entry=large.ts&pane=files",async input => ({
+    ok:true, json:async () => {
+      if (input.searchParams.get("api") !== "file") return {entries:[],total:0,page:0,totalPages:1,repository:true};
+      const line = Number(input.searchParams.get("line") ?? 1);
+      const start = Math.floor((line-1)/2048)*2048+1;
+      const rows = [...new Set([start,line])].map(number => '<span class="line" id="L'+number+'">line '+number+'</span>').join('');
+      return {html:'<pre class="code"><code>'+rows+'</code></pre>',
+        sourceRange:{start,end:start+2047,total:16_384,previous:start === 1 ? undefined : start-2048,next:start+2048}};
+    },
+  }));
+  const content = f.document.querySelector<HTMLElement>(".content-body")!;
+  const address = f.document.querySelector<HTMLInputElement>(".workspace-address input")!;
+  vi.mocked(f.document.defaultView!.HTMLElement.prototype.scrollIntoView).mockImplementation(function(this: HTMLElement) {
+    const line = Number(/^L(\d+)$/u.exec(this.id)?.[1]);
+    if (Number.isFinite(line)) content.scrollTop = Math.max(0,8+(line-.5)*19.8-content.clientHeight/2);
+  });
+  await vi.waitFor(() => expect(content.querySelector("#L1")).toBeTruthy());
+  expect(f.document.querySelector(".workspace-source-range")?.textContent).toContain("1–2048 / 16384 行");
+  address.value = "large.ts:14001"; submitAddress(f.document);
+  await vi.waitFor(() => expect(content.querySelector(".workspace-anchor")?.id).toBe("L14001"));
+  expect(f.document.defaultView!.HTMLElement.prototype.scrollIntoView).toHaveBeenCalledWith({block:"center"});
+  expect(f.document.querySelector(".workspace-source-range")?.textContent).toContain("12289–14336 / 16384 行");
+  f.document.querySelector<HTMLElement>('[aria-label="下一段源码"]')!.click();
+  await vi.waitFor(() => expect(content.querySelector(".workspace-anchor")?.id).toBe("L14337"));
+  f.history.back();
+  await vi.waitFor(() => expect(content.querySelector(".workspace-anchor")?.id).toBe("L14001"));
+  f.history.back();
+  await vi.waitFor(() => expect(content.querySelector("#L1")).toBeTruthy());
+  expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
+  f.document.body.replaceChildren();
+});
+
+test("prefetches source near the edge while keeping the file scroll offset and history", async () => {
+  const f = client(null,"","http://localhost/workspace/token?path=/project&entry=large.ts&pane=files",async input => ({
+    ok:true, json:async () => {
+      if (input.searchParams.get("api") !== "file") return {entries:[],total:0,page:0,totalPages:1,repository:true};
+      const next = input.searchParams.get("line") === "2049";
+      const sourceRange = next ? {start:2049,end:4096,total:8192,previous:1,next:4097,contextStart:1921,contextEnd:4224}
+        : {start:1,end:2048,total:8192,next:2049,contextEnd:2176};
+      const first = sourceRange.contextStart ?? sourceRange.start;
+      return {html:'<pre class="code"><code><span class="line" id="L'+first+'">line '+first+'</span></code></pre>',sourceRange};
+    },
+  }));
+  const content = f.document.querySelector<HTMLElement>(".content-body")!;
+  const window = f.document.defaultView!;
+  Object.defineProperty(content,"clientHeight",{value:1800});
+  await vi.waitFor(() => expect(content.querySelector("#L1")).toBeTruthy());
+  const history = f.history.length;
+  const requestsForNext = () => f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("line") === "2049");
+  content.scrollTop = (1910-1)*19.8;
+  content.dispatchEvent(new window.Event("scroll"));
+  await vi.waitFor(() => expect(requestsForNext()).toHaveLength(1));
+  await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  expect(content.querySelector("#L1")).toBeTruthy();
+  const viewportTop = (2100-1)*19.8;
+  content.scrollTop = viewportTop;
+  content.dispatchEvent(new window.Event("scroll"));
+  await vi.waitFor(() => expect(content.querySelector("#L1921")).toBeTruthy());
+  expect(requestsForNext()).toHaveLength(1);
+  expect(content.scrollTop).toBeCloseTo(viewportTop);
+  const pre = content.querySelector<HTMLElement>(".workspace-source-window")!;
+  expect(pre.style.getPropertyValue("--source-total-lines")).toBe("8192");
+  expect(f.history.length).toBe(history);
+  expect(f.history.state?.route.tab).toMatchObject({hash:undefined});
+  f.document.body.replaceChildren();
+});
+
+test("keeps long Diff previews searchable and navigates changes across rendering chunks", async () => {
+  const rows = Array.from({length:640}, (_, index) =>
+    `<span id="L${index+1}" class="line diff-${[63,64,560].includes(index)?"addition":"context"}"><span class="diff-text">line ${index+1}</span></span>`);
+  const html = `<pre class="code git-diff"><code>${rows.join("")}</code></pre>`;
+  const f = client(null,"","http://localhost/workspace/token?path=/project&entry=file.ts&kind=diff",async input => ({
+    ok:true, json:async () => input.searchParams.get("api") === "diff" ? {html} : {entries:[],total:0,page:0,totalPages:1,repository:true},
+  }));
+  const window = f.document.defaultView!, content = f.document.querySelector<HTMLElement>(".content-body")!;
+  Object.defineProperty(content,"scrollHeight",{get:() => 12_800});
+  window.getComputedStyle = () => ({lineHeight:"20px"}) as CSSStyleDeclaration;
+  window.HTMLElement.prototype.getBoundingClientRect = function(this: HTMLElement) {
+    if (this.classList.contains("line")) throw new Error("Diff navigation measured an individual code row");
+    const index = this.classList.contains("workspace-code-page") ? [...this.parentElement!.children].indexOf(this) : -1;
+    const top = index < 0 ? 0 : index*64*20-content.scrollTop;
+    return {top,bottom:top+600} as DOMRect;
+  };
+  await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  expect(content.querySelectorAll(".workspace-code-page")).toHaveLength(10);
+  expect(content.querySelectorAll(".workspace-code-page .line")).toHaveLength(640);
+  expect(content.querySelector(".workspace-code-width")?.getAttribute("aria-hidden")).toBe("true");
+  expect(content.querySelector(".workspace-anchor")?.id).toBe("L64");
+  expect(content.scrollTop).toBe(970);
+  content.scrollLeft = 35;
+  const next = f.files.querySelector<HTMLButtonElement>(".diff-next")!;
+  next.click();
+  expect(content.querySelector(".workspace-anchor")?.id).toBe("L561");
+  expect(content.scrollTop).toBe(10_910);
+  expect(content.scrollLeft).toBe(35);
+  expect(next.disabled).toBe(true);
+  f.document.body.replaceChildren();
 });
 
 test.each(["files", "chat"])("centers the first changed line on a fresh %s route once the reader is visible", async (pane) => {
@@ -4833,7 +5252,42 @@ test("scrolls the tab strip with the wheel without swallowing horizontal gesture
   expect(wheel(0, 0, 30)).toBe(false); expect(left).toBe(160); f.document.body.replaceChildren();
 });
 
-test.each(["file-tabs", "explorer-directory-tabs"])("shows the %s overlay scrollbar on hover or scroll without reserving space", async tabClass => {
+test("scrolls overflowing draft attachments with the wheel and keeps native horizontal and zoom gestures", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,turns:[]};
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector(".session-chat-header h2")?.textContent).toBe("Task"));
+    const attachments = f.document.querySelector<HTMLElement>(".session-draft-images")!, window = f.document.defaultView!;
+    const input = f.document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const files = Array.from({length:12},(_,index) => new File(["content"],`attachment-${index}.txt`));
+    input.dispatchEvent(Object.assign(new window.Event("paste",{bubbles:true,cancelable:true}),{clipboardData:{files}}));
+    expect(attachments.childElementCount).toBe(12);
+    let left = 0;
+    Object.defineProperties(attachments,{
+      clientWidth:{value:100}, scrollWidth:{value:400},
+      scrollLeft:{get:()=>left,set:(value:number)=>{left=value;}},
+    });
+    const wheel = (deltaY:number, deltaX = 0, extra:object = {}) => {
+      const event = Object.assign(new window.Event("wheel",{bubbles:true,cancelable:true}),{deltaY,deltaX,deltaMode:0,...extra});
+      attachments.firstElementChild!.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(wheel(40)).toBe(true); expect(left).toBe(40);
+    expect(wheel(2,0,{deltaMode:1})).toBe(true); expect(left).toBe(72);
+    expect(wheel(40,0,{ctrlKey:true})).toBe(false); expect(left).toBe(72);
+    expect(wheel(0,60)).toBe(false); expect(left).toBe(72);
+    expect(wheel(400)).toBe(true); expect(left).toBe(300);
+    expect(wheel(40)).toBe(false); expect(left).toBe(300);
+    expect(wheel(-1,0,{deltaMode:2})).toBe(true); expect(left).toBe(200);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each(["file-tabs", "explorer-directory-tabs", "session-draft-images"])("shows the %s overlay scrollbar on hover or scroll without reserving space", async tabClass => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const bar = f.document.querySelector<HTMLElement>("."+tabClass) ?? f.document.createElement("div"), window = f.document.defaultView!;
   if (!bar.isConnected) { bar.className = tabClass; f.files.querySelector(".file-toolbar")!.append(bar); }
@@ -4844,12 +5298,14 @@ test.each(["file-tabs", "explorer-directory-tabs"])("shows the %s overlay scroll
   bar.scrollLeft = 0; bar.getBoundingClientRect = () => ({ left: 10, top: 20, right: 210, bottom: 60 } as DOMRect);
   Object.defineProperty(window, "innerWidth", { value: 1_200, configurable: true }); Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
   window.getComputedStyle = (node: Element) => ({ overflowX: node === bar ? "auto" : "visible", overflowY: node === bar ? "hidden" : "visible" } as CSSStyleDeclaration);
-  const overlay = () => f.document.querySelector('.workspace-scrollbar[data-region="tabs"]');
+  const region = tabClass === "session-draft-images" ? "attachments" : "tabs";
+  const overlay = () => f.document.querySelector(`.workspace-scrollbar[data-region="${region}"]`);
   expect(overlay()).toBeNull(); bar.dispatchEvent(new window.Event("pointerover", { bubbles: true }));
   await vi.waitFor(() => expect(overlay()).not.toBeNull());
-  expect((overlay()!.querySelector(".scrollbar-x") as HTMLElement).style.top).toBe("1px");
+  expect((overlay()!.querySelector(".scrollbar-x") as HTMLElement).style.top).toBe(region === "tabs" ? "1px" : "37px");
   expect((overlay()!.querySelector(".scrollbar-x") as HTMLElement).style.width).toBe("40px");
   expect((overlay()!.querySelector(".scrollbar-y") as HTMLElement).hidden).toBe(true);
+  expect((overlay()!.querySelector(".scrollbar-track-x") as HTMLElement).style.height).toBe("6px");
   expect(f.document.querySelector(".workspace-scrollbars")!.getAttribute("aria-hidden")).toBe("true");
   bar.dispatchEvent(new window.Event("pointerout", { bubbles: true })); await vi.waitFor(() => expect(overlay()).toBeNull());
   const touch = new window.Event("pointerover", { bubbles: true }); Object.assign(touch, { pointerType: "touch" }); bar.dispatchEvent(touch); expect(overlay()).toBeNull();
@@ -4883,17 +5339,20 @@ test.each(['x','y'])("overlay scrollbar %s tracks seek and drag without moving t
   const historyLength=f.history.length; expect(pointer(track,'pointerdown',midpoint).defaultPrevented).toBe(true); expect(node[property]).toBe(maximum/2); expect(captured).toBe(7);
   expect(app.classList.contains('is-scrollbar-dragging')).toBe(true);
   pointer(track,'pointermove',3000,8); expect(node[property]).toBe(maximum/2);
-  pointer(track,'pointermove',3000); expect(node[property]).toBe(maximum); pointer(track,'pointermove',-3000); expect(node[property]).toBe(0);
+  pointer(track,'pointermove',-3000); pointer(track,'pointermove',3000);
+  expect(node[property]).toBe(maximum/2); await vi.waitFor(()=>expect(node[property]).toBe(maximum));
   expect(node[other]).toBe(axis==='x'?23:17); expect(f.history.length).toBe(historyLength);
   pointer(track,'pointerout',0); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
-  pointer(track,'pointerup',0,8); expect(captured).toBe(7); pointer(track,'pointerup',0); expect(captured).toBeUndefined(); expect(track.releasePointerCapture).toHaveBeenCalledWith(7);
+  pointer(track,'pointermove',-3000);
+  pointer(track,'pointerup',0,8); expect(captured).toBe(7); expect(node[property]).toBe(maximum);
+  pointer(track,'pointerup',0); expect(node[property]).toBe(0); expect(captured).toBeUndefined(); expect(track.releasePointerCapture).toHaveBeenCalledWith(7);
   expect(app.classList.contains('is-scrollbar-dragging')).toBe(false);
   await vi.waitFor(()=>expect(overlay()).toBeNull(),{timeout:2000});
   node.scrollLeft=0; node.scrollTop=0; node.dispatchEvent(new window.Event('pointerover',{bubbles:true})); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
   const thumbTrack=overlay()!.querySelector('.scrollbar-track-'+axis) as typeof track;
   thumbTrack.setPointerCapture=vi.fn(); thumbTrack.hasPointerCapture=()=>false; thumbTrack.releasePointerCapture=vi.fn();
   const initial=axis==='x'?22:32; pointer(thumbTrack,'pointerdown',initial); expect(node[property]).toBe(0);
-  pointer(thumbTrack,'pointermove',initial+(axis==='x'?72:40)); expect(node[property]).toBe(maximum/2);
+  pointer(thumbTrack,'pointermove',initial+(axis==='x'?72:40)); await vi.waitFor(()=>expect(node[property]).toBe(maximum/2));
   pointer(thumbTrack,'pointerup',initial); f.document.body.replaceChildren();
 });
 

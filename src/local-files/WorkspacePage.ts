@@ -9,9 +9,11 @@ import { MARKDOWN_EXPORT_CLIENT_SCRIPT } from "./MarkdownExport.js";
 import { LIVE_MARKUP_CLIENT_SCRIPT } from "./LiveMarkup.js";
 import { WORKSPACE_IMAGE_CLIENT_SCRIPT } from "./WorkspaceImages.js";
 import { splitHighlightedLines } from "./PreviewSyntaxHighlight.js";
+import { PROMPT_QUOTE_TEXT_LIMIT, promptQuoteTextLength } from "../utils/promptQuotes.js";
 
 export const WORKSPACE_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + MARKDOWN_EXPORT_CLIENT_SCRIPT + LIVE_MARKUP_CLIENT_SCRIPT + WORKSPACE_IMAGE_CLIENT_SCRIPT
   + `const workspaceHighlightedLines = ${splitHighlightedLines.toString()};\nconst workspacePatchHunkHeader = ${PATCH_HUNK_HEADER};\n`
+  + `const workspacePromptQuoteTextLimit = ${PROMPT_QUOTE_TEXT_LIMIT};\nconst workspacePromptQuoteTextLength = ${promptQuoteTextLength.toString()};\n`
   + fs.readFileSync(new URL("../../assets/workspace-drafts.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/workspace-sessions.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/workspace.js", import.meta.url), "utf8");

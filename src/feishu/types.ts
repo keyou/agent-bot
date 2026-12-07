@@ -78,9 +78,9 @@ export interface FeishuOutbound {
   readMergedForward?(messageId: string): Promise<MergedForwardContent>;
   readRecentMessages?(request: RecentMessageRequest): Promise<RecentContextMessage[]>;
   readReferencedMessage?(messageId: string): Promise<ReferencedMessageContent>;
-  sendText(contextKey: string, text: string): Promise<string | undefined>;
+  sendText(contextKey: string, text: string, idempotencyKey?: string): Promise<string | undefined>;
   sendFile?(contextKey: string, filePath: string): Promise<string | undefined>;
-  sendPromptImages?(contextKey: string, text: string, files: string[], target?: MessageReplyTarget, onPosting?: () => void): Promise<string | undefined>;
+  sendPromptImages?(contextKey: string, text: string, files: string[], target?: MessageReplyTarget, onPosting?: () => void, idempotencyKey?: string): Promise<string | undefined>;
   sendMarkdown(contextKey: string, markdown: string, idempotencyKey?: string): Promise<string | undefined>;
   sendInteractiveCard(contextKey: string, card: Record<string, unknown>, idempotencyKey?: string): Promise<string | undefined>;
   replyText?(

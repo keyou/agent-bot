@@ -6,6 +6,14 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Load large Workspace source previews in bounded sections (up to 16 MiB), with direct line jumps, sticky line numbers, and restored reading positions. Reduce offscreen rendering in long Diff and chat views while keeping browser Find available for rendered content.
+
+- Open chat file links in the Workspace sidebar at the linked line, including files outside the current project through session-scoped previews. Refine launchpad file browsing, pane resizing, and attachment scrolling.
+
+- Replace the four-attachment cap with size limits: 5 MiB per upload, 12 MiB for files and images combined, and 20,000 characters for references and annotations. Apply the same limits to scheduled prompts.
+
+- Deliver Workspace prompt copies to Feishu independently of Agent submission. Keep the original conversation routing and deduplicate delivery across retries of the same prompt.
+
 ## [0.1.28-alpha.0] - 2026-12-07
 
 - Refine Git and recorded-patch Diff previews with neutral line-number gutters, separate insertion/replacement backgrounds, and consistent light/dark syntax colors. Keep reading-caret highlighting visible over changed code without tinting the entire row.
