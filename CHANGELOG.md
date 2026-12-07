@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Refine Git and recorded-patch Diff previews with neutral line-number gutters, separate insertion/replacement backgrounds, and consistent light/dark syntax colors. Keep reading-caret highlighting visible over changed code without tinting the entire row.
+
 ## [0.1.27] - 2026-12-06
 
 - Promote 0.1.27-alpha.5 to the stable release channel.
