@@ -10,7 +10,7 @@ Use local Codex, TraeX, and compatible ACP agents through Feishu.
 
 Agent Bot runs on your computer and connects a Feishu bot to your local coding agents. Send a message to start working; the bot updates a progress card while the agent runs and sends the final answer as Markdown.
 
-While a new thinking card is connecting or waiting for the first progress update, a compact plain-text line shows `Model: gpt-6.2-sol · xhigh` above the waiting text, which names the Agent. Provider and repeated field labels are omitted; unspecified model/effort values show Default/Auto. The placeholder settings disappear when progress arrives; later settings changes do not relabel a running or completed Turn.
+A thinking card appends the current Turn's model and reasoning effort to its existing subtitle, for example `· gpt-6.2-sol · xhigh`. It omits unavailable values and does not show a Provider or field labels. The body still names the Agent while connecting or waiting for the first progress update, without repeating the settings. Later settings changes do not relabel a running or completed Turn.
 
 Cards, task lists and Turn Preview show **Unverified** when execution cannot be confirmed. Connection loss is not a failed or completed task; a later verified result updates the same card. Preview connectivity and final-message delivery are tracked separately from execution.
 
@@ -437,7 +437,9 @@ Workspace reloads automatically when Agent Bot restarts or the Workspace build c
 
 Click a file preview or hover over it with no input focused, then press **Ctrl/⌘ + `+`** or **Ctrl/⌘ + `−`** to change the text size in file, Markdown and Diff previews. Workspace remembers the size in the browser. Hover over the icon at the right end of the address field to see the zoom percentage, or click it to return to 100%.
 
-Workspace previews up to the first 16 MiB of source files. Large source previews reserve the full scroll range and fetch nearby sections as you scroll. Enter a path such as `src/index.ts:25000` to center the target line where the scroll range allows. Browser Find and text selection work on the loaded lines. Source and Diff previews lay out and paint code near the viewport, with horizontal scrolling for long lines.
+Workspace previews up to the first 16 MiB of source files. Large source previews reserve the full scroll range and fetch nearby sections as you scroll. Enter a path such as `src/index.ts:25000` to center the target line where the scroll range allows. Source and Diff previews lay out and paint code near the viewport, with horizontal scrolling for long lines.
+
+With focus in a text file preview, press **Ctrl+F** or **⌘+F** to search the entire file, including sections outside the normal preview range. The find bar shows the current match and total count. Use the arrows or **Enter** and **Shift+Enter** to navigate, and **Esc** to close. Workspace highlights the match in the source and opens the relevant section when needed. Matches beyond the preview range and in clipped lines show the source excerpt with its line and column. Searching rendered Markdown opens the source at the match.
 
 The chat header shows the task title, status, Agent, and recorded turn count for the current branch on one line. It also shows the latest reported cumulative token total, including cached input, and the session log size when available. On narrow panes, scroll the task information horizontally to see more.
 
@@ -460,7 +462,9 @@ The toolbar shows the turn's end time and duration. Hover over or tap the timing
 
 Right-click a file workspace tab and choose **Pin** to show its icon in the fixed area on the left of the tab strip. Right-click the icon and choose **Unpin** to return it to the scrolling strip. Pin state is saved with the workspace tabs.
 
-Each task row shows the task name and last update time on the first line and a preview of the latest Prompt on the second. For a running task, the second line also shows its current status and the status dot gently pulses. Dates use your browser’s local time zone.
+Each task row shows the task name and last update time on the first line and a preview of the latest Prompt on the second. Completed tasks have a blue dot. For a running task, the second line also shows its current status and the green dot gently pulses. Dates use your browser’s local time zone.
+
+By default, each project shows up to 10 tasks updated in the last 15 days, newest first. When there are fewer than five recent tasks, the list fills up to five with the most recently updated older tasks. **More tasks** and search can reach the rest.
 
 Right-click a task to reference its session ID and title in the current chat draft or rename it in place. Press **Enter** to save the title or **Esc** to cancel.
 

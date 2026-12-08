@@ -6,6 +6,12 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Add whole-file text search to Workspace file previews, including matches beyond the preview limit. Navigate paged results, jump to source lines, and show excerpts for matches outside the rendered range.
+
+- Show up to ten recently updated tasks per project with a five-task fallback, preserve expanded task pages on refresh, and refine task status colors, dark-mode syntax highlighting, and restored chat images.
+
+- Show the current Turn's model and reasoning effort in the Feishu thinking card subtitle without repeating settings in the waiting message.
+
 ## [0.1.28-alpha.1] - 2026-12-07
 
 - Load large Workspace source previews in bounded sections (up to 16 MiB), with direct line jumps, sticky line numbers, and restored reading positions. Reduce offscreen rendering in long Diff and chat views while keeping browser Find available for rendered content.
