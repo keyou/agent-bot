@@ -16,6 +16,7 @@ import { highlightLines, highlightTextLines, MAX_SYNTAX_HIGHLIGHT_BYTES, syntaxL
 import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
 import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
 import { WorkspaceSourcePreview, type WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
+import { searchWorkspaceText } from "./WorkspaceTextSearch.js";
 import { readWebPageTitle } from "./WebPageTitle.js";
 import { WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceGitStatus, readWorkspaceChanges, readWorkspaceFileVersions, createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
@@ -51,6 +52,7 @@ const WORKSPACE_QUERY = z.object({
   mode: z.enum(["all", "staged", "unstaged"]).default("all"), original: z.string().optional(),
   source: z.literal("1").optional(),
   prefetch: z.enum(["0", "1"]).optional(), query: z.string().trim().max(160).optional(),
+  find: z.string().min(1).max(1024).regex(/^[^\r\n\x00]+$/u).optional(),
   refresh: z.enum(["1"]).optional(),
   instance: z.string().regex(/^[a-f0-9]{16}$/u).optional(),
 });
@@ -1148,7 +1150,7 @@ export class LocalFileViewerServer {
     }
     const parsed = WORKSPACE_QUERY.safeParse(Object.fromEntries(url.searchParams));
     if (!parsed.success) throw new WorkspaceError("工作台参数无效：" + parsed.error.issues.map((issue) => issue.message).join("；"));
-    const { api, entry, page, line, mode, original, prefetch, query, instance, refresh, source } = parsed.data;
+    const { api, entry, page, line, mode, original, prefetch, query, instance, refresh, source, find } = parsed.data;
     if (scopedBase && (api === "terminal" || api === "web-title")) throw new WorkspaceError("该目录只支持文件浏览。", 404);
     if (api === "events") {
       if (request.headers["sec-fetch-site"] === "cross-site" || (request.headers.origin && request.headers.origin !== origin)) {
@@ -1204,7 +1206,7 @@ export class LocalFileViewerServer {
       this.sendWorkspaceJson(response, 200, { html, canViewFile: versions.canViewFile }, headOnly, request);
       return;
     }
-    if (api !== "file" && api !== "raw") throw new WorkspaceError("工作台接口不存在。", 404);
+    if (api !== "file" && api !== "raw" && api !== "find") throw new WorkspaceError("工作台接口不存在。", 404);
     const file = resolveWorkspacePath(root, entry);
     const stat = fs.statSync(file);
     if (!stat.isFile()) throw new WorkspaceError("这不是普通文件，未读取内容。");
@@ -1212,9 +1214,25 @@ export class LocalFileViewerServer {
       this.serveRawFile(request, response, file, stat, url.searchParams.get("download") === "1");
       return;
     }
+    const classification = classifyFileContent(file, stat.size);
+    if (api === "find") {
+      if (!find) throw new WorkspaceError("请输入要查找的文字。");
+      if (classification.kind !== "text") throw new WorkspaceError("当前文件没有可搜索的文本内容。", 415);
+      if (headOnly) { this.sendWorkspaceJson(response, 200, {}, true); return; }
+      const controller = new AbortController(), cancel = () => controller.abort();
+      response.once("close", cancel);
+      try {
+        const results = await searchWorkspaceText(file, classification.encoding, find, page, controller.signal);
+        this.sendWorkspaceJson(response, 200, results, false);
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      } finally {
+        response.off("close", cancel);
+      }
+      return;
+    }
     const raw = new URL(workspaceUrl);
     raw.searchParams.set("api", "raw"); raw.searchParams.set("entry", entry);
-    const classification = classifyFileContent(file, stat.size);
     const type = binaryContentTypeFor(path.extname(file).toLowerCase());
     const canTogglePreview = classification.kind === "text" && isMarkdownFile(file);
     let html: string;

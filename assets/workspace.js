@@ -369,6 +369,16 @@
     prefix.setEnd(range.startContainer,range.startOffset);
     return {kind,start:prefix.toString().length,text:range.toString()};
   };
+  const textRange = (root,start,end) => {
+    const range = document.createRange(), nodes = document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+    let offset = 0, node, started = false;
+    while ((node = nodes.nextNode())) {
+      const next = offset+node.length;
+      if (!started && start < next) { range.setStart(node,start-offset); started = true; }
+      if (started && end <= next) { range.setEnd(node,end-offset); return range; }
+      offset = next;
+    }
+  };
   const restoreAnnotationRange = (root,anchor) => {
     if (!root || typeof anchor?.text !== 'string' || !anchor.text || anchor.text.length > 100_000) return;
     const text = root.textContent;
@@ -377,15 +387,7 @@
       start = text.indexOf(anchor.text);
       if (start < 0 || start !== text.lastIndexOf(anchor.text)) return;
     }
-    const range = document.createRange(), end = start+anchor.text.length;
-    const nodes = document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
-    let offset = 0, node, started = false;
-    while ((node = nodes.nextNode())) {
-      const next = offset+node.length;
-      if (!started && start < next) { range.setStart(node,start-offset); started = true; }
-      if (started && end <= next) { range.setEnd(node,end-offset); return range; }
-      offset = next;
-    }
+    return textRange(root,start,start+anchor.text.length);
   };
   const lineSpan = (first,last) => first === last ? String(first) : `${first}–${last}`;
   const codeText = '.line-text,.diff-text';
@@ -1888,6 +1890,137 @@
       });
     }
   }
+  class WorkspaceFileFind {
+    constructor(files) {
+      this.files = files;
+      const form = this.form = element('form',undefined,'workspace-file-find');
+      form.hidden = true; form.setAttribute('role','search'); form.setAttribute('aria-label','查找文件内容');
+      const input = this.input = element('input'); input.type = 'text'; input.maxLength = 1024;
+      input.placeholder = '在文件中查找'; input.setAttribute('aria-label',input.placeholder);
+      input.setAttribute('aria-keyshortcuts',applePlatform?'Meta+F':'Control+F');
+      const counter = this.counter = element('output',undefined,'workspace-file-find-count');
+      counter.setAttribute('role','status'); counter.setAttribute('aria-atomic','true');
+      this.previous = iconControl('button','up','上一项匹配');
+      this.next = iconControl('button','down','下一项匹配');
+      const close = iconControl('button','close','关闭文件查找');
+      this.previous.onclick = () => this.step(-1);
+      this.next.onclick = () => this.step(1);
+      close.onclick = () => this.close(true);
+      const excerpt = this.excerpt = element('div',undefined,'workspace-file-find-excerpt'); excerpt.hidden = true;
+      form.append(input,counter,this.previous,this.next,close,excerpt); files.content.after(form);
+      input.oninput = () => this.query();
+      form.onsubmit = event => event.preventDefault();
+      files.content.parentElement.addEventListener('keydown',event => this.handleKey(event));
+    }
+    get activeTab() { return this.files.tabs.get(this.files.activeKey); }
+    handleKey(event) {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.key?.toLowerCase() === 'f' && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+        const tab = this.activeTab;
+        if (tab?.kind !== 'file' || !this.files.hasTextPreview()) return;
+        event.preventDefault(); event.stopPropagation();
+        if (this.form.hidden) {
+          this.tab = tab; this.form.hidden = false; this.update('0 / 0');
+        }
+        this.input.focus(); this.input.select?.();
+      } else if (!this.form.hidden && event.key === 'Escape') {
+        event.preventDefault(); event.stopPropagation(); this.close(true);
+      } else if (event.target === this.input && event.key === 'Enter') {
+        event.preventDefault(); this.step(event.shiftKey ? -1 : 1);
+      }
+    }
+    close(focus = false) {
+      if (this.form.hidden) return;
+      this.form.hidden = true; this.input.value = ''; this.tab = undefined;
+      this.reset();
+      if (focus) this.files.content.focus({preventScroll:true});
+    }
+    reset() {
+      clearTimeout(this.timer);
+      this.state?.controller?.abort(); this.state = undefined;
+      this.paint();
+    }
+    query() {
+      this.reset();
+      const query = this.input.value;
+      if (!query) { this.update('0 / 0'); return; }
+      const state = this.state = {tab:this.tab,query,pages:new Map(),busy:true};
+      this.update('搜索中…');
+      this.timer = setTimeout(() => void this.go(state,0),150);
+    }
+    update(text) {
+      this.counter.textContent = text; this.counter.dataset.tooltip = text;
+      this.previous.disabled = this.next.disabled = this.state?.busy || !(this.state?.total > 1);
+    }
+    step(direction) {
+      const state = this.state;
+      if (state?.busy || !(state?.total > 1)) return;
+      void this.go(state,(state.index+direction+state.total)%state.total);
+    }
+    async go(state,index) {
+      const {tab,query,pages} = state;
+      const current = () => this.state === state && this.activeTab === tab;
+      state.controller = new AbortController();
+      state.busy = true; this.update('搜索中…');
+      try {
+        const page = state.pageSize ? Math.floor(index/state.pageSize) : 0;
+        let results = pages.get(page);
+        if (!results) {
+          results = await this.files.request('find',{entry:tab.path,find:query,page},state.controller,undefined,undefined,this.files.previewApi(tab.source));
+          if (!current()) return;
+          if (pages.size >= 3) pages.delete(pages.keys().next().value);
+          pages.set(page,results);
+        }
+        state.pageSize = results.pageSize; state.total = results.total;
+        const match = results.matches[index-results.start];
+        if (!match) {
+          if (index && state.total) { pages.clear(); return await this.go(state,0); }
+          state.match = undefined; this.paint(); this.update('0 / 0'); return;
+        }
+        const preview = tab.preview, row = this.row(match);
+        if (!row && (!preview?.sourceRange || match.line <= preview.sourceRange.total)) {
+          state.match = undefined;
+          await this.files.revealFileFind(tab,match.line,state.controller);
+          if (!current()) return;
+        }
+        state.index = index; state.match = match;
+        const range = this.paint(), target = this.row(match);
+        target?.scrollIntoView({block:'center',inline:'nearest'});
+        if (range?.getBoundingClientRect) {
+          const viewport = this.files.content.getBoundingClientRect(), hit = range.getBoundingClientRect();
+          const gutter = target.previousElementSibling?.getBoundingClientRect().width || 0;
+          if (hit.left < viewport.left+gutter || hit.right > viewport.right) {
+            this.files.content.scrollLeft += hit.left-viewport.left-gutter-12;
+          }
+        }
+        this.files.saveScroll(); this.files.queuePersist();
+        this.update(`${index+1} / ${state.total}`);
+      } catch (error) {
+        if (current()) { state.total = 0; state.match = undefined; this.paint(); this.update(error.message); }
+      } finally {
+        if (current()) { state.busy = false; this.update(this.counter.textContent); this.files.queueSourceWindow(); }
+      }
+    }
+    row(match) { return this.files.content.querySelector(`pre.code #L${match.line} .line-text`); }
+    paint() {
+      if (window.CSS?.highlights) CSS.highlights.delete('workspace-file-find');
+      this.excerpt.hidden = true;
+      const match = this.state?.match;
+      if (!match) return;
+      const row = this.row(match);
+      if (row?.textContent.startsWith(match.value,match.column)) {
+        if (!window.CSS?.highlights || typeof Highlight !== 'function') return;
+        const range = textRange(row,match.column,match.column+match.value.length);
+        if (range) CSS.highlights.set('workspace-file-find',new Highlight(range));
+        return range;
+      }
+      const code = element('code');
+      code.append(match.prefix,element('mark',match.value),match.suffix);
+      this.excerpt.replaceChildren(element('small',`第 ${match.line} 行 · 第 ${match.column+1} 列`),code);
+      this.excerpt.hidden = false;
+    }
+  }
+
   class WorkspaceFiles extends HTMLElement {
     connectedCallback() {
       this.dataset.noProject = String(!this.fileApi && !appBase);
@@ -1928,6 +2061,7 @@
       this.tabBar.addEventListener('scroll',() => this.rememberTabsScroll());
       this.tabResize = new ResizeObserver(() => this.resizeTabs()); this.tabResize.observe(this.tabBar);
       this.toolbar = this.querySelector('.content-toolbar'); this.content = this.querySelector('.content-body');
+      this.fileFind = new WorkspaceFileFind(this);
       this.sourceStatus = element('div',undefined,'workspace-source-status');
       this.sourceStatus.hidden = true; this.sourceStatus.setAttribute('role','status'); this.content.after(this.sourceStatus);
       this.navigationBack = iconControl('button','back','后退','navigation-back mobile-back'); this.navigationBack.onclick = () => this.closest('agentbot-workspace').goBack();
@@ -2313,6 +2447,7 @@
     }
     disconnectedCallback() {
       this.cancelSourceWindow();
+      this.fileFind.close();
       document.removeEventListener('selectionchange',this.previewSelectionChanged);
       this.endPreviewLineSelection();
       this.clearPreviewCaret();
@@ -2411,7 +2546,7 @@
       this.controllers.add(controller);
       const abort = () => controller.abort();
       if (signal?.aborted) abort(); else signal?.addEventListener('abort',abort,{once:true});
-      const timer = setTimeout(() => controller.abort(),15000);
+      const timer = api === 'find' ? undefined : setTimeout(() => controller.abort(),15000);
       try {
         const response = await fetch(url,{signal:controller.signal,credentials:embedded || api === 'terminal' || base !== this.fileApi?'same-origin':'omit',cache:'no-store',
           ...(conditional?.etag?{headers:{'if-none-match':conditional.etag}}:{})});
@@ -3041,12 +3176,14 @@
         tab.filePreviews?.clear();
       }
       const tab = this.tabs.get(this.activeKey);
+      if (tab?.stale && this.fileFind.tab === tab && this.fileFind.input.value) this.fileFind.query();
       if (tab?.stale) void this.refreshLivePreview(tab);
     }
     async refreshLivePreview(tab) {
       const visible = () => this.isConnected && !this.hidden && !document.hidden && this.content.clientHeight > 0
         && !this.previewLineDrag && !this.hasPreviewSelection();
-      if (tab.mode === 'recorded' || !visible() || !tab.preview || this.loadingTab || this.sourceLoad || this.livePreview || this.toolbar.contains(document.activeElement)) return;
+      if (tab.mode === 'recorded' || !visible() || !tab.preview || this.loadingTab || this.sourceLoad || this.livePreview
+        || this.fileFind.state?.busy || this.toolbar.contains(document.activeElement)) return;
       const generation = this.generation, revision = tab.stale, preview = tab.preview;
       this.livePreview = true;
       const current = () => visible() && generation === this.generation && tab.stale === revision && this.tabs.get(this.activeKey) === tab;
@@ -3430,6 +3567,7 @@
     }
     syncFrames() {
       const current = this.tabs.get(this.activeKey), framed = Boolean(current?.frame);
+      if (this.fileFind.tab && (this.fileFind.tab !== current || this.dataset.view !== 'content' || this.hidden)) this.fileFind.close();
       const fileTab = current?.kind === 'file' || current?.kind === 'diff', launcher = current?.kind === 'new';
       const launcherExplorer = launcher && Boolean(current.explorerExpanded);
       this.dataset.fileTab = String(fileTab);
@@ -3979,6 +4117,21 @@
     previewParams(tab,line) {
       return {entry:tab.path,mode:tab.mode,original:tab.original,source:tab.sourceView?'1':undefined,line};
     }
+    async revealFileFind(tab,line,controller) {
+      const generation = this.generation;
+      let etag;
+      const data = await this.request('file',{...this.previewParams(tab,line),source:'1'},controller,undefined,
+        value => { etag = value; },this.previewApi(tab.source));
+      if (controller.signal.aborted || generation !== this.generation || this.tabs.get(this.activeKey) !== tab) return;
+      if (tab.preview?.canTogglePreview && !tab.sourceView) {
+        this.saveScroll(); tab.sourceView = true;
+        await this.loadTab(tab,true,{...data,etag});
+      } else {
+        this.cancelSourceWindow();
+        this.mountFilePreview(tab,this.createFilePreview(tab,data,etag));
+        this.updateSourceRange(tab);
+      }
+    }
     createFilePreview(tab,data,etag) {
       const staging = element('div'); staging.innerHTML = data.html;
       const diffBlocks = tab.kind === 'diff'
@@ -4007,6 +4160,7 @@
       tab.preview = preview;
       if (preview.canTogglePreview) (tab.filePreviews ??= new Map()).set(Boolean(tab.sourceView),preview);
       this.showSourceStatus(preview.sourceNotice);
+      if (this.fileFind.tab === tab) this.fileFind.paint();
     }
     showSourceStatus(message) {
       const text = message || '';
@@ -4039,7 +4193,7 @@
     async updateSourceWindow(tab) {
       const previous = tab.preview, range = previous?.sourceRange, height = this.content.clientHeight;
       if (!range || this.activeKey !== tab.key || this.renderedKey !== tab.key || !height || this.loadingTab
-        || this.sourceLoad || this.livePreview || this.previewLineDrag || this.hasPreviewSelection()
+        || this.sourceLoad || this.livePreview || this.fileFind.state?.busy || this.previewLineDrag || this.hasPreviewSelection()
         || this.closest('agentbot-workspace')?.endDrag) return;
       const geometry = this.sourceGeometry(range), top = this.content.scrollTop;
       const firstVisible = geometry.lineAt(top), lastVisible = geometry.lineAt(top+height);

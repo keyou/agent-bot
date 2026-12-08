@@ -40,6 +40,9 @@ import type { TerminalWorkspaceAccess } from "../terminal/TerminalServer.js";
 const TTL = 8 * 60 * 60_000;
 const MAX_HISTORY = 20;
 const TASK_PAGE_SIZE = 20;
+const RECENT_TASK_WINDOW_MS = 15 * 24 * 60 * 60_000;
+const MIN_INITIAL_TASKS = 5;
+const MAX_INITIAL_TASKS = 10;
 const HISTORY_BYTES = 512 * 1024;
 const MAX_EXECUTION_CHARS = 32_000;
 const MAX_TOOL_FILE_ENTRIES = 200;
@@ -869,8 +872,14 @@ export class WorkspaceSessions implements LocalFileViewerService {
       const matches = all.filter((task) => this.project(task).id === project && (!search
         || `${task.title ?? "未命名任务"}\n${this.project(task).name}\n${task.cwd}\n${task.agentName}`.toLowerCase().includes(search)));
       const index = cursor ? matches.findIndex((task) => task.localSessionId === cursor) + 1 : 0;
-      return { items: matches.slice(index, index + TASK_PAGE_SIZE).map((task) => this.describeTaskRow(task)),
-        more: matches.length > index + TASK_PAGE_SIZE };
+      let pageSize = TASK_PAGE_SIZE;
+      if (!cursor && !search) {
+        const cutoff = Date.now() - RECENT_TASK_WINDOW_MS;
+        const recent = matches.slice(0, MAX_INITIAL_TASKS).filter((task) => Date.parse(task.updatedAt) >= cutoff).length;
+        pageSize = Math.max(MIN_INITIAL_TASKS, recent);
+      }
+      const end = index + pageSize;
+      return { items: matches.slice(index, end).map((task) => this.describeTaskRow(task)), more: matches.length > end };
     }
     const values = [...groups.values()];
     const index = cursor === null ? 0 : values.findIndex((group) => group.id === cursor) + 1;

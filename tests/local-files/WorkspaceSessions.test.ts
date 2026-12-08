@@ -1535,6 +1535,45 @@ test("uses a short latest Prompt for the Workspace title even when opening older
   expect(missing.task.project).not.toHaveProperty("root");
 });
 
+test("limits each project's initial task list to the last 15 days with a five-task fallback", async () => {
+  const f = await fixture();
+  await f.login();
+  const template = f.store.getSession("task-a")!;
+  const now = Date.now();
+  const day = 24 * 60 * 60_000;
+  const cases = [
+    { name: "no-recent", recent: 0, total: 8, initial: 5 },
+    { name: "few-recent", recent: 3, total: 8, initial: 5 },
+    { name: "five-recent", recent: 5, total: 8, initial: 5 },
+    { name: "several-recent", recent: 7, total: 8, initial: 7 },
+    { name: "many-recent", recent: 13, total: 32, initial: 10 },
+    { name: "small-project", recent: 1, total: 2, initial: 2 },
+  ];
+  const tasks = cases.flatMap(({ name, recent, total }) => Array.from({ length: total }, (_, index) => {
+    const localSessionId = `${name}-${index}`;
+    const daysAgo = index < recent ? 15 - (recent - index) / 10 : 15.1 + index - recent;
+    return { ...template, localSessionId, title: localSessionId, cwd: path.join(f.root, name), updatedAt: new Date(now - daysAgo * day).toISOString() };
+  })).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  vi.spyOn(f.store, "listAllSessions").mockReturnValue(tasks);
+  const listing = await (await f.get("/tasks")).json();
+  const read = async (name: string, params: Record<string, string> = {}) => {
+    const group = listing.groups.find((item: { name: string }) => item.name === name);
+    const query = new URLSearchParams({ project: group.id, ...params });
+    const page = await (await f.get(`/tasks?${query}`)).json();
+    return { ids: page.items.map((item: { id: string }) => item.id), more: page.more };
+  };
+  for (const { name, initial, total } of cases) {
+    const expected = Array.from({ length: initial }, (_, index) => `${name}-${index}`);
+    expect(await read(name)).toEqual({ ids: expected, more: initial < total });
+  }
+  const name = "many-recent";
+  expect(await read(name, { after: `${name}-9` })).toEqual({
+    ids: Array.from({ length: 20 }, (_, index) => `${name}-${index + 10}`), more: true,
+  });
+  expect(await read(name, { after: `${name}-29` })).toEqual({ ids: [`${name}-30`, `${name}-31`], more: false });
+  expect(await read(name, { q: `${name}-31` })).toEqual({ ids: [`${name}-31`], more: false });
+});
+
 test("task rows use the active turn's prompt and reflect approval state", async () => {
   const f = await fixture(); await f.login();
   f.turn("task-a", "previous");

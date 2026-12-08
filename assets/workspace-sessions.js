@@ -870,7 +870,7 @@
     }
     createGroup(group) {
       const node = make('details','session-project'), summary = make('summary'), title = make('span','session-project-title',group.name), count = make('span','session-project-count'), rows = make('div','session-task-rows');
-      const view = {node,summary,title,count,rows,group,items:[],sequence:0};
+      const view = {node,summary,title,count,rows,group,items:[],pages:1,sequence:0};
       summary.append(title,count); node.append(summary,rows); this.groupList.append(node);
       node.open = Boolean(this.search.value || this.openGroups.has(group.id) || this.task?.project.id === group.id || this.projects.size === 0);
       node.ontoggle = () => {
@@ -891,14 +891,18 @@
         const readPage = after => this.fetch('/tasks',{params:{...params,project:view.group.id,after}});
         let {items,more:hasMore} = await readPage(more ? view.items.at(-1)?.id : undefined);
         const current = () => view.node.isConnected && sequence === view.sequence && Boolean(this.csrf);
-        while (current() && refresh && hasMore && items.length && items.length < view.items.length) {
+        const pages = refresh ? view.pages : 1;
+        for (let page = 1; page < pages && current() && hasMore && items.length; page++) {
           const next = await readPage(items.at(-1).id);
           const merged = [...new Map([...items,...next.items].map(item => [item.id,item])).values()];
           if (merged.length === items.length) break;
           items = merged; hasMore = next.more;
         }
         if (!current() || this.taskRename?.view === view && this.taskRename.row.isConnected) return;
-        if (more) items = [...new Map([...view.items,...items].map(item => [item.id,item])).values()];
+        if (more) {
+          items = [...new Map([...view.items,...items].map(item => [item.id,item])).values()];
+          if (items.length > view.items.length) view.pages++;
+        } else if (!refresh) view.pages = 1;
         const signature = JSON.stringify([items,hasMore]);
         if (signature !== view.signature) {
           const focused = document.activeElement?.dataset?.sessionTask;
@@ -1260,7 +1264,7 @@
       body.addEventListener('error', event => {
         const image = event.target;
         if (image instanceof HTMLImageElement) {
-          image.replaceWith(make('span','session-image-unavailable',image.alt ? `图片不可用：${image.alt}` : '图片不可用'));
+          this.showChatImageError(image);
           stabilizeReadingPosition();
         }
       }, true);
@@ -2071,6 +2075,9 @@
       if (this.chatImageSizes.size > chatImageSizeLimit) this.chatImageSizes.delete(this.chatImageSizes.keys().next().value);
       save(this.chatImageSizeKey,[...this.chatImageSizes],'sessionStorage');
     }
+    showChatImageError(image) {
+      image.replaceWith(make('span','session-image-unavailable',image.alt ? `图片不可用：${image.alt}` : '图片不可用'));
+    }
     previewChatImage(event) {
       const image = event.target.closest?.('[data-chat-image][src]');
       if (!image || event.defaultPrevented) return false;
@@ -2468,6 +2475,12 @@
       if (!turn?.searchIndex) return;
       turn.searchIndex.replaceWith(turn.content); turn.searchIndex = undefined;
       node.removeAttribute('hidden'); node.style.removeProperty('contain-intrinsic-block-size');
+      // A detached image can finish loading outside the chat body's event listeners.
+      for (const image of turn.content.querySelectorAll('img[data-chat-image]')) {
+        if (!image.complete) continue;
+        if (image.naturalWidth) this.rememberChatImageSize(image);
+        else this.showChatImageError(image);
+      }
       for (const [scroller,[left,top]] of turn.scrollOffsets || []) {
         if (turn.content.contains(scroller)) { scroller.scrollLeft = left; scroller.scrollTop = top; }
         else turn.scrollOffsets.delete(scroller);

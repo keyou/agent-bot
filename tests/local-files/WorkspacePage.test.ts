@@ -260,7 +260,10 @@ test("requires the root signature on every API and confines paths and symlinks",
   expect((await fetch(api(tampered, "tree"))).status).toBe(403);
   const token = new URL(url); token.pathname = "/workspace/" + "a".repeat(16);
   expect((await fetch(api(token, "changes"))).status).toBe(403);
-  for (const entry of ["../secret.txt", outside, ".git/config"]) expect((await fetch(api(url, "file", entry))).status).toBe(403);
+  for (const entry of ["../secret.txt", outside, ".git/config"]) {
+    expect((await fetch(api(url, "file", entry))).status).toBe(403);
+    expect((await fetch(api(url, "find", entry, {find:"secret"}))).status).toBe(403);
+  }
   fs.symlinkSync(outside, path.join(root, "escape"), process.platform === "win32" ? "junction" : "dir");
   expect((await fetch(api(url, "file", "escape/secret.txt"))).status).toBe(403);
   expect((await fetch(api(url, "raw", "escape/secret.txt"))).status).toBe(403);
@@ -311,6 +314,28 @@ test("keeps an overlong physical line on its own bounded source page", async () 
   expect(page.html.length).toBeLessThan(line.length);
   const tail = await (await fetch(api(url,"file","long.txt",{line:"3"}))).json();
   expect(parseHTML(tail.html).document.querySelector("#L3 .line-text")?.textContent).toBe("after");
+});
+
+test("searches the entire file across chunks, source preview limits and result pages", async () => {
+  const { root, url } = await viewer();
+  const rows = "Needle\r\n".repeat(130);
+  const leading = "x".repeat(65_535 - Buffer.byteLength(rows));
+  const longLine = "x".repeat(16 * 1024 * 1024);
+  fs.writeFileSync(path.join(root, "large.log"), rows + leading + "nEeDlE after\r" + longLine + "needle end");
+  const first = await (await fetch(api(url, "find", "large.log", {find:"needle"}))).json();
+  expect(first).toMatchObject({total:132,start:0,pageSize:64});
+  expect(first.matches).toHaveLength(64);
+  expect(first.matches[0]).toEqual({line:1,column:0,prefix:"",value:"Needle",suffix:""});
+  const last = await (await fetch(api(url, "find", "large.log", {find:"needle",page:"2"}))).json();
+  expect(last).toMatchObject({total:132,start:128});
+  expect(last.matches).toHaveLength(4);
+  expect(last.matches[2]).toMatchObject({line:131,column:leading.length,value:"nEeDlE",suffix:" after"});
+  expect(last.matches[3]).toMatchObject({line:132,column:longLine.length,value:"needle",suffix:" end"});
+
+  fs.writeFileSync(path.join(root,"wide.txt"), "\ufeff中文\r\n😀 [a+b] [A+B] XY", "utf16le");
+  const literal = await (await fetch(api(url, "find", "wide.txt", {find:"[a+b]"}))).json();
+  expect(literal.total).toBe(2);
+  expect(literal.matches).toMatchObject([{line:2,column:3,value:"[a+b]"},{line:2,column:9,value:"[A+B]"}]);
 });
 
 test("returns explicit Git absence and non-Git notices without claiming a clean repository", async () => {
@@ -1020,13 +1045,15 @@ test("task rows show local update dates, prompts and live statuses across loaded
     { id:"recent", title:"昨天的任务", updatedAt:yesterday.toISOString(), status:"completed", promptPreview:"阅读说明" },
     { id:"older", title:"更早的任务", updatedAt:older.toISOString(), status:"waiting_for_approval", promptPreview:"确认操作" },
   ];
+  let firstPageSize = 2;
   const f = client(null,"","http://localhost"+base,async url => {
     const json = (data: unknown) => ({ok:true,json:async () => data});
     if (url.pathname === base+"/session") return json({csrf:"test-grant"});
     if (url.pathname === base+"/tasks") {
       if (!url.searchParams.has("project")) return json({groups:[project]});
-      return url.searchParams.get("after") === "recent" ? json({items:items.slice(2)})
-        : json({items:items.slice(0,2),more:true});
+      const after = url.searchParams.get("after");
+      return after ? json({items:items.slice(items.findIndex(item => item.id === after)+1)})
+        : json({items:items.slice(0,firstPageSize),more:true});
     }
     return json({entries:[],total:0,page:0,totalPages:1});
   },"",undefined,base);
@@ -1042,6 +1069,12 @@ test("task rows show local update dates, prompts and live statuses across loaded
     expect(subtitle("running")).toBe("正在执行：检查 <文件>");
     expect(subtitle("recent")).toBe("阅读说明");
     expect(row("running")?.querySelector(".session-dot")?.getAttribute("data-status")).toBe("running");
+
+    firstPageSize = 1;
+    f.eventSources[0]!.emit("tasks");
+    await vi.waitFor(() => expect(row("recent")).toBeNull());
+    expect(row("older")).toBeNull();
+
     f.document.querySelector<HTMLElement>(".session-task-rows .session-more")!.click();
     await vi.waitFor(() => expect(subtitle("older")).toBe("等待确认：确认操作"));
     expect(date("older")?.textContent).toMatch(new RegExp(`${older.getMonth()+1}月${older.getDate()}日$`));
@@ -1757,7 +1790,8 @@ test("holds an offscreen turn's space and reveals it for scrolling or browser Fi
     if (url.pathname === base+"/session") return {csrf:"test-grant"};
     if (url.pathname === base+"/task") return {
       task:{id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace},
-      turns:[{id:"older",status:"completed",prompt:"Old prompt",answer:{html:"<p>Searchable older reply</p>"},timeline:[]}],
+      turns:[{id:"older",status:"completed",prompt:"Old prompt",promptImages:["/prompt.png"],
+        answer:{html:'<p>Searchable older reply</p><p><img src="/missing.png" alt="图表"></p>'},timeline:[]}],
     };
     return {groups:[]};
   }}),"/project",undefined,base);
@@ -1770,6 +1804,8 @@ test("holds an offscreen turn's space and reveals it for scrolling or browser Fi
     Object.defineProperty(body,"clientHeight",{value:400});
     window.getComputedStyle = () => ({paddingTop:"16px",paddingBottom:"16px",borderTopWidth:"1px",borderBottomWidth:"0px"}) as CSSStyleDeclaration;
     const scroller = turn.querySelector("p")!;
+    const promptImage = turn.querySelector<HTMLImageElement>(".session-message-images img")!;
+    const missingImage = turn.querySelector<HTMLImageElement>(".markdown-body img")!;
     scroller.scrollLeft = 24; scroller.scrollTop = 36;
     scroller.dispatchEvent(new window.Event("scroll",{bubbles:true}));
     const visibility = (isIntersecting:boolean) => observer.fire([{target:turn,isIntersecting,boundingClientRect:{height:533} as DOMRect}]);
@@ -1778,11 +1814,18 @@ test("holds an offscreen turn's space and reveals it for scrolling or browser Fi
     expect(turn.style.getPropertyValue("contain-intrinsic-block-size")).toBe("500px");
     expect(turn.querySelector(".markdown-body")).toBeNull();
     expect(turn.textContent).toContain("Searchable older reply");
+    Object.defineProperties(promptImage,{complete:{value:true},naturalWidth:{value:1247},naturalHeight:{value:810}});
+    Object.defineProperties(missingImage,{complete:{value:true},naturalWidth:{value:0}});
+    promptImage.dispatchEvent(new window.Event("load"));
+    missingImage.dispatchEvent(new window.Event("error"));
     scroller.scrollLeft = scroller.scrollTop = 0;
     visibility(true);
     expect(turn.hasAttribute("hidden")).toBe(false);
     expect(turn.style.getPropertyValue("contain-intrinsic-block-size")).toBe("");
-    expect(turn.querySelector(".markdown-body")!.textContent).toBe("Searchable older reply");
+    expect(turn.querySelector(".markdown-body p")!.textContent).toBe("Searchable older reply");
+    expect(promptImage.hasAttribute("data-chat-image-sized")).toBe(true);
+    expect(promptImage.getAttribute("width")).toBe("1247");
+    expect(turn.querySelector(".markdown-body .session-image-unavailable")?.textContent).toBe("图片不可用：图表");
     expect(scroller.scrollLeft).toBe(24);
     expect(scroller.scrollTop).toBe(36);
     visibility(false);
@@ -4908,6 +4951,59 @@ test("navigates continuous Diff blocks, including bottom-clamped targets, while 
   const node = content.firstElementChild; (file as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); expect(f.document.querySelector(".diff-next")).toBeNull();
   (f.document.querySelector('.file-tab [aria-label="查看改动 file.ts"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(content.firstElementChild).toBe(node); expect(content.scrollTop).toBe(510); expect(previous().disabled).toBe(true); expect(next().disabled).toBe(false); expect(f.fetcher.mock.calls).toHaveLength(calls + 1); f.document.body.replaceChildren();
+});
+
+test("finds in the focused file with Ctrl or Command F and navigates loaded, distant and clipped matches", async () => {
+  const matches = [{line:1,column:0,prefix:"",value:"needle",suffix:""},
+    {line:14_001,column:0,prefix:"",value:"needle",suffix:""},
+    {line:99_001,column:400_000,prefix:"before ",value:"needle",suffix:" after"}];
+  const f = client(null,"","http://localhost/workspace/token?path=/project&entry=large.log&pane=files",async url => ({
+    ok:true,json:async () => {
+      const api = url.searchParams.get("api");
+      if (api === "find") {
+        const page = Number(url.searchParams.get("page"));
+        return {total:3,start:page,pageSize:1,matches:matches.slice(page,page+1)};
+      }
+      if (api !== "file") return {entries:[],total:0,page:0,totalPages:1};
+      const line = Number(url.searchParams.get("line") ?? 1), start = line === 1 ? 1 : 12_289;
+      return {html:`<pre class="code"><code><span class="line" id="L${line}"><span class="line-text">needle</span></span></code></pre>`,
+        sourceRange:{start,end:start+2047,total:16_384}};
+    },
+  }));
+  const {document} = f, window = document.defaultView!;
+  const key = (target: Element, props: object) => {
+    const event = Object.assign(new window.Event("keydown",{bubbles:true,cancelable:true}),props);
+    target.dispatchEvent(event);
+    return event;
+  };
+  try {
+    const content = document.querySelector(".content-body")!;
+    const form = document.querySelector<HTMLFormElement>(".workspace-file-find")!;
+    const input = form.querySelector("input")!;
+    const count = () => form.querySelector("output")!.textContent;
+    await vi.waitFor(() => expect(content.querySelector("#L1")).not.toBeNull());
+    expect(key(content,{key:"f",ctrlKey:true}).defaultPrevented).toBe(true);
+    expect(form.hidden).toBe(false);
+    input.value = "needle"; input.dispatchEvent(new window.Event("input"));
+    await vi.waitFor(() => expect(count()).toBe("1 / 3"));
+    key(input,{key:"Enter"});
+    await vi.waitFor(() => expect(count()).toBe("2 / 3"));
+    expect(content.querySelector("#L14001")).not.toBeNull();
+    expect(window.HTMLElement.prototype.scrollIntoView).toHaveBeenLastCalledWith({block:"center",inline:"nearest"});
+    form.querySelector<HTMLButtonElement>('[aria-label="下一项匹配"]')!.click();
+    await vi.waitFor(() => expect(count()).toBe("3 / 3"));
+    expect(form.querySelector(".workspace-file-find-excerpt small")?.textContent).toContain("99001 行");
+    expect(form.querySelector(".workspace-file-find-excerpt mark")?.textContent).toBe("needle");
+    key(input,{key:"Enter",shiftKey:true});
+    await vi.waitFor(() => expect(count()).toBe("2 / 3"));
+    expect(form.querySelector<HTMLElement>(".workspace-file-find-excerpt")!.hidden).toBe(true);
+    expect(f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "find").map(([url]) => url.searchParams.get("page")))
+      .toEqual(["0","1","2"]);
+    key(input,{key:"Escape"});
+    expect(form.hidden).toBe(true);
+    expect(key(content,{key:"f",metaKey:true}).defaultPrevented).toBe(true);
+    expect(form.hidden).toBe(false);
+  } finally { document.body.replaceChildren(); }
 });
 
 test("jumps between source ranges and restores same-file history", async () => {
