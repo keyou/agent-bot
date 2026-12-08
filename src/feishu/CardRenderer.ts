@@ -1328,11 +1328,16 @@ export class CardRenderer {
         },
       );
     }
+    const subtitle = [
+      renderTurnSubtitle(state),
+      state.model?.replace(/\s+/gu, " ").trim(),
+      state.reasoningEffort?.replace(/\s+/gu, " ").trim(),
+    ].filter(Boolean).join(" · ");
     return turnCard(
       turnTitle(state.status, state.prompt ?? state.taskTitle, modelQueueLabel(state)),
       turnTemplate(state.status),
       elements,
-      renderTurnSubtitle(state),
+      subtitle,
     );
   }
 
@@ -1817,14 +1822,6 @@ function renderGroupedTurnElements(
     elements.push(markdown(`**${heading}**\n${truncateText(state.assistantText, 3_000)}`));
   }
   if (elements.length === 0) {
-    if (state.status === "starting" || state.status === "running" || state.status === "tool_running") {
-      const value = (text: string | undefined, fallback: string): string =>
-        escapeCardMarkdownText(text?.trim().replace(/[\r\n]+/g, " ") || fallback);
-      elements.push({
-        ...markdown(`Model: ${value(state.model, "默认")} · ${value(state.reasoningEffort, "自动")}`),
-        text_size: "notation",
-      });
-    }
     elements.push(markdown(emptyTurnText(state.status, state.agentLabel)));
   }
   return elements;

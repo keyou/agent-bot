@@ -2829,7 +2829,7 @@ describe("CardRenderer", () => {
     };
 
     expect(card.schema).toBe("2.0");
-    expect(card.body.elements[1]).toEqual({ tag: "markdown", content: "正在连接 Codex…" });
+    expect(card.body.elements[0]).toEqual({ tag: "markdown", content: "正在连接 Codex…" });
     expect(JSON.stringify(card.body.elements.at(-1))).toContain("<font color='grey'>52s</font>");
   });
 
@@ -2849,46 +2849,45 @@ describe("CardRenderer", () => {
       body: { elements: Array<{ tag: string; content: string }> };
     };
 
-    expect(card.body.elements[1]).toEqual({ tag: "markdown", content: "正在连接 TraeX…" });
+    expect(card.body.elements[0]).toEqual({ tag: "markdown", content: "正在连接 TraeX…" });
     expect(JSON.stringify(card.body.elements.at(-1))).toContain("<font color='grey'>52s</font>");
 
     starting.status = "running";
     const waitingCard = new CardRenderer().renderTurn(starting) as {
       body: { elements: Array<{ tag: string; content: string }> };
     };
-    expect(waitingCard.body.elements[1]).toEqual({ tag: "markdown", content: "正在等待 TraeX 返回进度…" });
+    expect(waitingCard.body.elements[0]).toEqual({ tag: "markdown", content: "正在等待 TraeX 返回进度…" });
   });
 
-  test.each(["Codex", "TraeX", "ACP Agent"])("shows %s execution settings while connecting or waiting", (agentLabel) => {
+  test.each(["Codex", "TraeX", "ACP Agent"])("shows %s execution settings only in the subtitle while connecting or waiting", (agentLabel) => {
     const waiting: TurnViewState = { ...state(), agentLabel, modelProvider: "custom-provider", model: "selected-model",
       reasoningEffort: "xhigh", progressText: undefined, activeTool: undefined, plan: [], activities: [],
       completedTools: [], failedTools: [], fileSummary: [] };
     for (const status of ["starting", "running", "tool_running"] as const) {
       const card = new CardRenderer().renderTurn({ ...waiting, status }) as { body: { elements: unknown[] } };
-      expect(card.body.elements.slice(0, 2)).toEqual([
-        { tag: "markdown", text_size: "notation", content: "Model: selected-model · xhigh" },
-        { tag: "markdown", content: status === "starting" ? `正在连接 ${agentLabel}…` : `正在等待 ${agentLabel} 返回进度…` },
-      ]);
-      expect(JSON.stringify(card)).toContain(agentLabel);
+      expect(card).toMatchObject({ header: { subtitle: { tag: "plain_text", content: expect.stringMatching(/ · selected-model · xhigh$/u) } } });
+      expect(card.body.elements[0]).toEqual({
+        tag: "markdown", content: status === "starting" ? `正在连接 ${agentLabel}…` : `正在等待 ${agentLabel} 返回进度…`,
+      });
+      expect(JSON.stringify(card.body)).not.toMatch(/Model:|selected-model|xhigh/u);
       expect(JSON.stringify(card)).not.toContain("custom-provider");
     }
-    for (const status of ["completed", "cancelled", "failed", "unknown", "waiting_for_approval"] as const) {
-      expect(JSON.stringify(new CardRenderer().renderTurn({ ...waiting, status }))).not.toContain("Model: ");
-    }
-    expect(JSON.stringify(new CardRenderer().renderTurn({ ...waiting,
-      activities: [{ kind: "assistant", id: "commentary:1", text: "Started working" }] }))).not.toContain("Model: ");
   });
 
-  test("uses explicit defaults and escapes waiting-card execution settings", () => {
-    const waiting: TurnViewState = { ...state(), agentLabel: undefined, progressText: undefined, activeTool: undefined,
-      plan: [], activities: [], completedTools: [], failedTools: [], fileSummary: [] };
+  test.each([
+    ["selected-model", "  xhigh  ", " · selected-model · xhigh"],
+    ["  custom/selected\nmodel  ", undefined, " · custom/selected model"],
+    ["  ", "low", " · low"],
+    [undefined, undefined, ""],
+  ])("appends model %s and effort %s after all existing subtitle content", (model, reasoningEffort, suffix) => {
     const renderer = new CardRenderer();
-    expect(collectObjects(renderer.renderTurn(waiting))).toContainEqual({ tag: "markdown", text_size: "notation",
-      content: "Model: 默认 · 自动" });
-    const metadata = collectObjects(renderer.renderTurn({ ...waiting, modelProvider: "hidden-provider",
-      model: "<at id=all></at>\n`model`", reasoningEffort: "  high  " }))
-      .find((item) => item.text_size === "notation" && String(item.content).startsWith("Model: "));
-    expect(metadata?.content).toBe("Model: &lt;at id=all&gt;&lt;/at&gt; &#96;model&#96; · high");
+    for (const status of ["running", "completed", "failed"] as const) {
+      const current = { ...state(), status, durationMs: 52_000, totalTokens: 12_345, model, reasoningEffort };
+      const card = renderer.renderTurn(current);
+      expect(card).toMatchObject({ header: { subtitle: {
+        tag: "plain_text", content: `耗时 52s · 12.3K tokens · 2 个工具 · 1 个文件${suffix}`,
+      } } });
+    }
   });
 
   test("renders commentary assistant text as plain Markdown and keeps final-answer text out of progress cards", () => {

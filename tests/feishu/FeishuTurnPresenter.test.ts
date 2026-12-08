@@ -932,7 +932,9 @@ describe("FeishuTurnPresenter", () => {
     router.registerSession("s1", "chat_id:c1", undefined, undefined, "Codex", "old-model", "openai", "high");
     const pendingId = await presenter.startPendingTurn("s1", "chat_id:c1");
     expect(store.getTurnSnapshot(pendingId!)).toMatchObject({ model: "old-model", modelProvider: "openai", reasoningEffort: "high" });
-    expect(JSON.stringify(vi.mocked(outbound.sendInteractiveCard).mock.calls[0]?.[1])).toContain("Model: old-model · high");
+    expect(vi.mocked(outbound.sendInteractiveCard).mock.calls[0]?.[1]).toMatchObject({
+      header: { subtitle: { content: expect.stringMatching(/ · old-model · high$/u) } },
+    });
     router.updateSessionModel("s1", "old-model", "openai", "xhigh");
     expect(store.getTurnSnapshot(pendingId!)).toMatchObject({ model: "old-model", modelProvider: "openai", reasoningEffort: "xhigh" });
     router.updateSessionModel("s1", "new-model", undefined, "high");
@@ -942,8 +944,14 @@ describe("FeishuTurnPresenter", () => {
     router.updateSessionModel("s1", "next-model", "other", "low");
     expect(store.getTurnSnapshot("turn_1")).toMatchObject({ model: "new-model", modelProvider: "azure", reasoningEffort: "xhigh" });
     await presenter.onEvent(completed());
+    expect(vi.mocked(outbound.updateInteractiveCard).mock.lastCall?.[1]).toMatchObject({
+      header: { subtitle: { content: expect.stringMatching(/ · new-model · xhigh$/u) } },
+    });
     const nextPendingId = await presenter.startPendingTurn("s1", "chat_id:c1");
     expect(store.getTurnSnapshot(nextPendingId!)).toMatchObject({ model: "next-model", modelProvider: "other", reasoningEffort: "low" });
+    expect(vi.mocked(outbound.sendInteractiveCard).mock.lastCall?.[1]).toMatchObject({
+      header: { subtitle: { content: expect.stringMatching(/ · next-model · low$/u) } },
+    });
     router.updateSessionModel("s1", "next-model", "other", undefined);
     expect(store.getTurnSnapshot(nextPendingId!)).toMatchObject({ reasoningEffort: undefined });
     expect(store.getTurnSnapshot("turn_1")).toMatchObject({ model: "new-model", modelProvider: "azure", reasoningEffort: "xhigh", status: "completed" });
