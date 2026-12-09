@@ -1284,43 +1284,36 @@ export class CardRenderer {
     };
   }
 
-  renderTurn(state: TurnViewState, previewUrl?: string): Record<string, unknown> {
+  renderWorkspaceEntry(url: string): Record<string, unknown> {
+    return sectionCard("工作台", [taskActionRow([workspaceAction(url)])]);
+  }
+
+  renderTurn(state: TurnViewState, previewUrl?: string, workspaceUrl?: string): Record<string, unknown> {
     const elements = renderGroupedTurnElements(state, "hidden", this.fileChangeUrl);
     const footerActions: TaskListCardAction[] = [];
-    if (isTurnStoppable(state.status)) {
+    const stoppable = isTurnStoppable(state.status);
+    const completed = state.status === "completed";
+    if (stoppable) {
       footerActions.push({
         text: "Stop",
         type: "danger",
         value: { action: "turn_cancel", sessionId: state.sessionId, turnId: state.turnId },
       });
-      if (previewUrl) footerActions.push(turnPreviewAction(previewUrl));
-      elements.push(
-        { tag: "hr" },
-        taskActionRow(footerActions, renderTurnDuration(state), true),
-      );
-    } else if (state.status === "completed") {
+    } else if (completed) {
       footerActions.push({
         text: "Reset",
         value: { action: "turn_reset", sessionId: state.sessionId, turnId: state.turnId },
       });
-      if (previewUrl) footerActions.push(turnPreviewAction(previewUrl));
+    }
+    if (previewUrl) footerActions.push(turnPreviewAction(previewUrl));
+    if (workspaceUrl) footerActions.push(workspaceAction(workspaceUrl));
+    if (footerActions.length || state.status === "starting") {
       elements.push(
         { tag: "hr" },
-        taskActionRow(footerActions, undefined, true),
-      );
-    } else if (state.status === "starting") {
-      if (previewUrl) footerActions.push(turnPreviewAction(previewUrl));
-      elements.push(
-        { tag: "hr" },
-        taskActionRow(footerActions, renderTurnDuration(state), true),
-      );
-    } else if (previewUrl) {
-      elements.push(
-        { tag: "hr" },
-        taskActionRow([turnPreviewAction(previewUrl)], renderTurnDuration(state)),
+        taskActionRow(footerActions, completed ? undefined : renderTurnDuration(state), true),
       );
     }
-    if (state.status === "completed") {
+    if (completed) {
       elements.push(
         {
           ...markdown("<font color='grey'>Reset 会将当前任务的对话上下文恢复到本轮完成时；不会回退本地文件。</font>"),
@@ -1341,7 +1334,7 @@ export class CardRenderer {
     );
   }
 
-  renderTaskNotification(state: TurnViewState, previewUrl?: string, answer?: string, hasMore = false): Record<string, unknown> {
+  renderTaskNotification(state: TurnViewState, previewUrl?: string, answer?: string, hasMore = false, workspaceUrl?: string): Record<string, unknown> {
     const elements = (state.taskNotificationCard ?? []).map((notice) => markdown(notice.text));
     if (answer) {
       elements.push({ tag: "hr" }, markdown("**补充回答**"), markdown(answer));
@@ -1359,7 +1352,8 @@ export class CardRenderer {
       text: "Stop", type: "danger", value: { action: "turn_cancel", sessionId: state.sessionId, turnId: state.turnId },
     });
     if (previewUrl) actions.push(turnPreviewAction(previewUrl));
-    if (actions.length) elements.push({ tag: "hr" }, taskActionRow(actions));
+    if (workspaceUrl) actions.push(workspaceAction(workspaceUrl));
+    if (actions.length) elements.push({ tag: "hr" }, taskActionRow(actions, undefined, Boolean(workspaceUrl)));
     return turnCard("后台任务通知", state.error ? "red" : "blue", elements, truncateText(state.taskTitle ?? "", 80));
   }
 
@@ -3240,6 +3234,10 @@ function turnPreviewAction(previewUrl: string): TaskListCardAction {
     value: {},
     url: previewUrl,
   };
+}
+
+function workspaceAction(url: string): TaskListCardAction {
+  return { text: "Workspace", value: {}, url };
 }
 
 function escapeCardActionText(value: string): string {

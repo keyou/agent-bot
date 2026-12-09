@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { TurnPreviewJournal } from "./TurnPreviewJournal.js";
 import { compactTurnView } from "../presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
+import { WORKSPACE_CONTEXT_PREFIX } from "../presentation/WorkspaceContext.js";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { ScheduledTaskStore } from "../scheduling/ScheduledTaskStore.js";
@@ -48,6 +49,7 @@ export interface UserContextRecord {
 export interface ChatContextRecord {
   contextKey: string;
   chatType: "p2p" | "group";
+  name?: string;
   requiresMention: boolean;
   lastActivityAt?: string;
   createdAt: string;
@@ -223,6 +225,7 @@ interface UserContextRow {
 interface ChatContextRow {
   context_key: string;
   chat_type: "p2p" | "group";
+  chat_name: string | null;
   require_mention: number;
   last_activity_at: string | null;
   created_at: string;
@@ -521,15 +524,16 @@ export class StateStore {
     return rows.map(mapUserContext);
   }
 
-  recordChatContext(contextKey: string, chatType: "p2p" | "group"): void {
+  recordChatContext(contextKey: string, chatType: "p2p" | "group", name?: string): void {
     const now = new Date().toISOString();
     this.db.prepare(`
-      INSERT INTO chat_contexts (context_key, chat_type, created_at, updated_at)
-      VALUES (?, ?, ?, ?)
+      INSERT INTO chat_contexts (context_key, chat_type, chat_name, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(context_key) DO UPDATE SET
         chat_type = excluded.chat_type,
+        chat_name = coalesce(excluded.chat_name, chat_contexts.chat_name),
         updated_at = excluded.updated_at
-    `).run(contextKey, chatType, now, now);
+    `).run(contextKey, chatType, name?.trim() || null, now, now);
   }
 
   getChatContext(contextKey: string): ChatContextRecord | undefined {
@@ -1377,6 +1381,12 @@ export class StateStore {
       .all(localSessionId, kind) as { key: string; value: string }[];
   }
 
+  listTasksWithMetadata(kind: string, key: string): string[] {
+    const rows = this.db.prepare(`SELECT local_session_id FROM task_metadata
+      WHERE kind = ? AND key = ? ORDER BY value DESC, local_session_id`).all(kind, key) as { local_session_id: string }[];
+    return rows.map((row) => row.local_session_id);
+  }
+
   getTaskMetadata(localSessionId: string, kind: string, key: string): string | undefined {
     const row = this.db.prepare("SELECT value FROM task_metadata WHERE local_session_id = ? AND kind = ? AND key = ?")
       .get(localSessionId, kind, key) as { value: string } | undefined;
@@ -1447,6 +1457,23 @@ export class StateStore {
       nearest.push(id);
     }
     return { ids: [], more: false, cursorMissing: true };
+  }
+
+  workspaceRemovedTurns(localSessionId: string, head: string | undefined) {
+    const reset = this.db.prepare(`SELECT id AS revision, created_at AS resetAt,
+      json_extract(payload_json, '$.resetTurnId') AS anchor
+      FROM audit_events
+      WHERE event_type = 'session_reset_to_turn' AND json_extract(payload_json, '$.localSessionId') = ?
+      ORDER BY id DESC LIMIT 1`).get(localSessionId) as { revision: number; resetAt: string; anchor: string } | undefined;
+    if (!reset) return undefined;
+    const active = new Set(this.workspaceTurnChain(localSessionId, head));
+    const rows = this.db.prepare(`SELECT turn_id AS id,
+      coalesce(json_extract(snapshot_json, '$.startedAt'), unixepoch(updated_at, 'subsec') * 1000) AS startedAt
+      FROM turn_snapshots WHERE local_session_id = ?
+      ORDER BY startedAt, rowid`).all(localSessionId) as Array<{ id: string; startedAt: number }>;
+    const resetTime = Date.parse(reset.resetAt);
+    return { revision: reset.revision, anchor: reset.anchor,
+      ids: rows.filter(({ id, startedAt }) => startedAt <= resetTime && !active.has(id)).map(({ id }) => id) };
   }
 
   workspaceConversationMetrics(localSessionId: string, head: string | undefined) {
@@ -2209,6 +2236,14 @@ export class StateStore {
     return rows.map((row) => ({ ...mapSession(row), contextKey }));
   }
 
+  listSessionContextKeys(localSessionId: string): string[] {
+    const rows = this.db.prepare(`
+      SELECT context_key FROM context_sessions WHERE local_session_id = ?
+      ORDER BY updated_at DESC, context_key
+    `).all(localSessionId) as Array<{ context_key: string }>;
+    return rows.map(row => row.context_key);
+  }
+
   listSessionsForChat(contextKey: string): SessionRecord[] {
     const threadPrefix = `${contextKey}:thread_id:`;
     const rows = this.db.prepare(`
@@ -2237,6 +2272,7 @@ export class StateStore {
         AND (length(coalesce(json_extract(snapshots.snapshot_json, '$.finalResponse'), '')) > 0
           OR json_array_length(snapshots.snapshot_json, '$.taskNotificationCard') > 0)
         AND deliveries.final_delivered_at IS NULL
+        AND coalesce(snapshots.context_key, '') NOT LIKE '${WORKSPACE_CONTEXT_PREFIX}%'
       ORDER BY snapshots.updated_at ASC
     `).all() as Array<{
       turn_id: string;
@@ -2314,6 +2350,7 @@ export class StateStore {
       WHERE json_extract(s.snapshot_json, '$.status') = 'completed'
         AND length(coalesce(json_extract(s.snapshot_json, '$.finalResponse'), '')) > 0
         AND d.final_delivered_at IS NULL
+        AND coalesce(s.context_key, x.context_key) NOT LIKE '${WORKSPACE_CONTEXT_PREFIX}%'
     `).get() as { count: number };
     const inbound = this.db
       .prepare("SELECT max(created_at) AS latest FROM inbound_event_receipts")
@@ -2768,6 +2805,9 @@ export class StateStore {
     if (!existing.has("require_mention")) {
       this.db.exec("ALTER TABLE chat_contexts ADD COLUMN require_mention INTEGER NOT NULL DEFAULT 0");
     }
+    if (!existing.has("chat_name")) {
+      this.db.exec("ALTER TABLE chat_contexts ADD COLUMN chat_name TEXT");
+    }
   }
 
   private ensureTurnAttemptColumns(): void {
@@ -2840,6 +2880,7 @@ function mapChatContext(row: ChatContextRow): ChatContextRecord {
   return {
     contextKey: row.context_key,
     chatType: row.chat_type,
+    ...(row.chat_name ? { name: row.chat_name } : {}),
     requiresMention: row.require_mention === 1,
     lastActivityAt: row.last_activity_at ?? undefined,
     createdAt: row.created_at,

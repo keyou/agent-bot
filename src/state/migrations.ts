@@ -138,6 +138,7 @@ export const migrations = [
   CREATE TABLE IF NOT EXISTS chat_contexts (
     context_key TEXT PRIMARY KEY,
     chat_type TEXT NOT NULL,
+    chat_name TEXT,
     require_mention INTEGER NOT NULL DEFAULT 0,
     last_activity_at TEXT,
     created_at TEXT NOT NULL,

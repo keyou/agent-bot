@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TurnPreviewJournal } from "../../src/state/TurnPreviewJournal.js";
+import { StateStore } from "../../src/state/StateStore.js";
 import { OutboundRouter } from "../../src/presentation/OutboundRouter.js";
 
 function completed(finalResponse = "answer"): AgentEvent {
@@ -48,6 +49,39 @@ function createFixture(delivered = false, renderer?: CardRenderer) {
 }
 
 describe("FeishuTurnPresenter", () => {
+  test("saves Workspace-only progress and answers without creating Feishu delivery work", async () => {
+    const { outbound } = createFixture();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-local-turn-"));
+    const store = new StateStore(path.join(directory, "state.sqlite"));
+    const contextKey = "workspace:s1", presenter = new FeishuTurnPresenter(outbound, store);
+    try {
+      store.createSession({ localSessionId: "s1", contextKey, agentName: "codex", cwd: directory, status: "ready" });
+      presenter.registerSession("s1", contextKey, "Workspace task", directory);
+      await presenter.startPendingTurn("s1", contextKey, "Workspace task", undefined, "Local prompt", undefined, "request-id", true);
+      const event = { sessionId: "s1", turnId: "turn_1" };
+      await presenter.onEvent({ ...event, type: "turn_started", startedAt: Date.now() });
+      const group = "chat_id:new-group";
+      store.attachSessionToContext(group, "s1");
+      presenter.registerSession("s1", group, "Workspace task", directory);
+      await presenter.onEvent({ ...event, type: "progress", activityId: "commentary:local", text: "Local progress" });
+      await presenter.onEvent(completed("Local answer"));
+      await presenter.flushAll();
+      const restarted = new FeishuTurnPresenter(outbound, store);
+      await restarted.resumeDelivery("s1", group, "turn_1");
+      await restarted.resumeDelivery("s1", contextKey, "turn_1");
+      store.updateRuntimeSession("s1", { lastTurnId: "turn_1", lastTurnStatus: "completed" });
+      expect(store.getTurnSnapshot("turn_1")).toMatchObject({ prompt: "Local prompt", finalResponse: "Local answer", status: "completed" });
+      expect(store.previews.load("turn_1")).toMatchObject({ activities: expect.arrayContaining([expect.objectContaining({ text: "Local progress" })]) });
+      expect(store.listUndeliveredCompletedTurns()).toEqual([]);
+      expect(store.getServerActivityState().pendingFinalDeliveries).toBe(0);
+      expect(store.getTurnDelivery("turn_1")).toBeUndefined();
+      for (const send of Object.values(outbound)) expect(send).not.toHaveBeenCalled();
+    } finally {
+      store.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test("updates queue positions in place, persists them and sends no additional progress or final cards", async () => {
     const { presenter, outbound, store } = createFixture();
     const identity = { sessionId: "s1", turnId: "turn_1" };
@@ -445,8 +479,9 @@ describe("FeishuTurnPresenter", () => {
     const { outbound } = createFixture();
     const store = new MemoryStore();
     const url = vi.fn((turnId: string) => `https://viewer.example/prefix/turn-preview/signed?turn=${turnId}`);
-    const presenter = new FeishuTurnPresenter(outbound, store, undefined, { criticalGapMs: 0, turnPreviewUrl: url });
-    presenter.registerSession("s1", "chat_id:c1");
+    const workspace = vi.fn(() => "https://viewer.example/prefix/workspace/signed?task=s1&list=changes");
+    const presenter = new FeishuTurnPresenter(outbound, store, undefined, { criticalGapMs: 0, turnPreviewUrl: url, workspaceUrl: workspace });
+    presenter.registerSession("s1", "chat_id:c1", "Task", process.cwd());
     expect(presenter.getTurnPreviewUrl("missing")).toBeUndefined();
     expect(url).not.toHaveBeenCalled();
     const pending = await presenter.startPendingTurn("s1", "chat_id:c1", "Task");
@@ -454,7 +489,10 @@ describe("FeishuTurnPresenter", () => {
     await presenter.onEvent({ type: "turn_started", sessionId: "s1", turnId: "turn_1", startedAt: Date.now() });
     expect(presenter.getTurnPreviewUrl("turn_1")).toBe(url("turn_1"));
     await presenter.flushAll();
-    expect(JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1)?.[1])).toContain(url("turn_1"));
+    const progress = JSON.stringify(vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1)?.[1]);
+    expect(progress).toContain(url("turn_1"));
+    expect(workspace).toHaveBeenCalledWith(process.cwd(), "s1");
+    expect(progress).toContain(workspace.mock.results[0]?.value);
     await presenter.onEvent(completed());
     const recovered = new FeishuTurnPresenter(outbound, store, undefined, { turnPreviewUrl: url });
     expect(recovered.getTurnPreviewUrl("turn_1")).toBe(url("turn_1"));

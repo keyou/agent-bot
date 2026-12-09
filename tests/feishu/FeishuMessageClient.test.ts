@@ -98,13 +98,14 @@ describe("FeishuMessageClient", () => {
     await expect(client.createGroup({
       name: "[codex] 广州天气",
       userOpenId: "ou_current_user",
+      idempotencyKey: "workspace-group-key",
     })).resolves.toEqual({
       chatId: "oc_new_group",
       name: "[codex] 广州天气",
     });
 
     expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
-      "https://open.feishu.cn/open-apis/im/v1/chats?user_id_type=open_id",
+      "https://open.feishu.cn/open-apis/im/v1/chats?user_id_type=open_id&uuid=workspace-group-key",
     );
     expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
       method: "POST",

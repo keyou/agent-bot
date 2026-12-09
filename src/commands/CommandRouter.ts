@@ -33,6 +33,7 @@ export const COMMAND_NAMES = [
   "title",
   "turns",
   "update",
+  "workspace",
 ] as const;
 
 type CommandName = (typeof COMMAND_NAMES)[number];
@@ -150,6 +151,9 @@ export class CommandRouter {
           throw new Error("Turn 序号必须是从 1 开始的正整数。");
         }
         return args[0] ? { type: "turns", turnReference: args[0] } : { type: "turns" };
+      case "workspace":
+        if (args.length > 0) throw new Error("/workspace 不接受参数。");
+        return { type: "workspace" };
       case "model":
         return settingsCommand("/model", args, { type: "model" });
       case "provider":

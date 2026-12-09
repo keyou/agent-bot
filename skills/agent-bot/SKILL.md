@@ -78,6 +78,7 @@ agentbot task title "<title>"
 - `queue` creates a later turn instead of steering the active turn. `nosteer` is an alias.
 - `task status` lists pending Prompts from the same persistent task queue used by Workspace and Feishu. Workspace and CLI enqueues refresh open Feishu queue cards.
 - The Feishu `/status` card includes `Preview` for the active or latest Turn when a saved preview and the file viewer are available; opening it does not switch or control the task.
+- In Feishu, `/workspace` opens the current project's Workspace or the Workspace home page when there is no project. On the thinking card, `Workspace` appears to the right of `Preview` and opens the task's Git changes when it has a project.
 - `stop` requests an Agent interrupt; it does not kill the Agent process.
 - `release` sends a Lark confirmation card for releasing the Agent's shared App Server. It never releases automatically; the user must click **Release** or **Release Now** on the card.
 - `dismiss --yes` irreversibly dissolves the task's current Feishu group and archives its current task. Use it only after the user explicitly confirms.

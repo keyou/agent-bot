@@ -4,6 +4,12 @@ import { CommandRouter } from "../../src/commands/CommandRouter.js";
 describe("CommandRouter", () => {
   const router = new CommandRouter();
 
+  test("parses the Workspace command and its prefix without accepting a path", () => {
+    expect(router.parse("/workspace")).toEqual({ type: "workspace" });
+    expect(router.parse("/work")).toEqual({ type: "workspace" });
+    expect(() => router.parse("/workspace project")).toThrow("不接受参数");
+  });
+
   test("opens global settings without treating arguments as a Prompt", () => {
     expect(router.parse("/settings")).toEqual({ type: "settings" });
     expect(router.parse("/setting")).toEqual({ type: "settings" });

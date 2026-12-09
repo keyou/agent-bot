@@ -39,6 +39,7 @@ const requiredFiles = [
   ".env.example",
   "assets/agent-bot-logo.png",
   "assets/agent-bot.ico",
+  "assets/feishu-logo.png",
   "assets/workspace.js",
   "assets/workspace-sessions.js",
   "assets/workspace-drafts.js",

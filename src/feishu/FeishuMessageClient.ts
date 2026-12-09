@@ -57,6 +57,12 @@ interface DeleteGroupResponse {
   error?: unknown;
 }
 
+interface GetGroupResponse {
+  code: number;
+  msg: string;
+  data?: { name?: string };
+}
+
 interface UploadImageResponse {
   code: number;
   msg: string;
@@ -123,8 +129,10 @@ export class FeishuMessageClient implements FeishuOutbound {
       const avatar = input.avatarPng
         ? await this.uploadImageBytes(input.avatarPng, "avatar", "group-avatar.png")
         : undefined;
+      const params = new URLSearchParams({ user_id_type: "open_id" });
+      if (input.idempotencyKey) params.set("uuid", input.idempotencyKey);
       const response = await fetch(
-        "https://open.feishu.cn/open-apis/im/v1/chats?user_id_type=open_id",
+        `https://open.feishu.cn/open-apis/im/v1/chats?${params}`,
         {
           method: "POST",
           headers: {
@@ -179,6 +187,23 @@ export class FeishuMessageClient implements FeishuOutbound {
       }
     } catch (error) {
       throw normalizeTransportError(error, "delete group");
+    }
+  }
+
+  async getGroupName(chatId: string): Promise<string | undefined> {
+    try {
+      const token = await this.getTenantAccessToken();
+      const response = await fetch(`https://open.feishu.cn/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5_000),
+      });
+      const payload = await response.json() as GetGroupResponse;
+      if (!response.ok || payload.code !== 0) {
+        throw new FeishuApiError(payload.msg || response.statusText, payload.code, payload, "get group", response.status);
+      }
+      return typeof payload.data?.name === "string" ? payload.data.name.trim() || undefined : undefined;
+    } catch (error) {
+      throw normalizeTransportError(error, "get group");
     }
   }
 

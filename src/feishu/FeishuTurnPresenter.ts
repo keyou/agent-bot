@@ -10,6 +10,7 @@ import {
 import { splitMarkdown } from "../presentation/splitMarkdown.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
 import { canApplyTurnEvent, isSettledTurnStatus, isTerminalTurnStatus } from "../presentation/turnStatus.js";
+import { isWorkspaceContextKey } from "../presentation/WorkspaceContext.js";
 import { CardRenderer } from "./CardRenderer.js";
 import { CardUpdateScheduler } from "./CardUpdateScheduler.js";
 import { normalizeFeishuMarkdown, type LocalFileUrlResolver } from "./FeishuMarkdown.js";
@@ -62,6 +63,7 @@ export interface FeishuTurnPresenterOptions {
   finalRetryBackoffMs?: number[];
   localFileUrl?: LocalFileUrlResolver;
   turnPreviewUrl?: (turnId: string) => string | undefined;
+  workspaceUrl?: (directory: string | undefined, sessionId: string) => string | undefined;
 }
 
 const MAX_FINAL_TABLES_PER_CARD = 5;
@@ -300,7 +302,7 @@ export class FeishuTurnPresenter {
       if (this.pendingEntries.get(sessionId) === entry) this.pendingEntries.delete(sessionId);
     }
     const delivery = this.store.getTurnDelivery(turnId);
-    if (delivery?.progressMessageId) {
+    if (!isWorkspaceContextKey(contextKey) && delivery?.progressMessageId) {
       await this.outbound.updateInteractiveCard(delivery.progressMessageId, this.renderTurn(state));
     }
   }
@@ -463,7 +465,8 @@ export class FeishuTurnPresenter {
     }
 
     await entry.initializing;
-    if (!entry.scheduler && !entry.localFirst && !(event.type === "turn_completed" && entry.state.taskNotificationCard)) return;
+    if (!entry.scheduler && !entry.localFirst && !isWorkspaceContextKey(entry.contextKey)
+      && !(event.type === "turn_completed" && entry.state.taskNotificationCard)) return;
 
     if (event.type === "turn_status_unknown" && entry.state.status === "unknown") {
       if (this.pendingEntries.get(event.sessionId) === entry) this.pendingEntries.delete(event.sessionId);
@@ -497,6 +500,7 @@ export class FeishuTurnPresenter {
   }
 
   async showDetails(contextKey: string, turnId: string): Promise<void> {
+    if (isWorkspaceContextKey(contextKey)) return;
     const saved = this.store.getTurnSnapshot(turnId);
     const snapshot = this.store.previews?.load(isTurnViewState(saved) ? saved.previewTurnId ?? turnId : turnId) ?? saved;
     if (!isTurnViewState(snapshot)) {
@@ -512,6 +516,7 @@ export class FeishuTurnPresenter {
     page: number | "latest",
     messageId?: string,
   ): Promise<void> {
+    if (isWorkspaceContextKey(contextKey)) return;
     turnId = this.latestPresentationTurn(turnId, contextKey, messageId);
     const entry = this.entries.get(turnId);
     if (entry) await entry.initializing;
@@ -555,6 +560,8 @@ export class FeishuTurnPresenter {
   }
 
   async resumeDelivery(_sessionId: string, contextKey: string, turnId: string): Promise<void> {
+    const originalContext = this.store.getTurnContextKey?.(turnId);
+    if (isWorkspaceContextKey(contextKey) || (originalContext && originalContext !== contextKey)) return;
     const delivery = this.store.getTurnDelivery(turnId);
     if (delivery?.finalDelivered) return;
     const snapshot = this.store.getTurnSnapshot(turnId);
@@ -640,6 +647,7 @@ export class FeishuTurnPresenter {
   }
 
   private async initializeEntry(entry: TurnEntry): Promise<void> {
+    if (isWorkspaceContextKey(entry.contextKey)) return;
     const sentState = entry.state;
     const card = this.renderTurn(sentState);
     const delivery = this.store.getTurnDelivery(sentState.turnId);
@@ -689,11 +697,12 @@ export class FeishuTurnPresenter {
 
   private renderTurn(state: TurnViewState): Record<string, unknown> {
     const previewUrl = this.turnPreviewUrl(state);
+    const workspaceUrl = this.options.workspaceUrl?.(state.projectCwd, state.sessionId);
     if (state.taskNotificationCard) {
       const [answer, ...remaining] = this.taskNotificationAnswer(state);
-      return this.renderer.renderTaskNotification(state, previewUrl, answer, remaining.length > 0);
+      return this.renderer.renderTaskNotification(state, previewUrl, answer, remaining.length > 0, workspaceUrl);
     }
-    return this.renderer.renderTurn(normalizeTurnCardMarkdown(state, this.options.localFileUrl), previewUrl);
+    return this.renderer.renderTurn(normalizeTurnCardMarkdown(state, this.options.localFileUrl), previewUrl, workspaceUrl);
   }
 
   private taskNotificationAnswer(state: TurnViewState): string[] {
@@ -831,6 +840,7 @@ export class FeishuTurnPresenter {
     state: TurnViewState,
     scheduler?: CardUpdateScheduler<TurnViewState>,
   ): Promise<void> {
+    if (isWorkspaceContextKey(contextKey)) return;
     const delivery = this.store.getTurnDelivery(state.turnId);
     if (delivery?.finalDelivered) return;
     if (state.taskNotificationCard) {

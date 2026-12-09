@@ -29,7 +29,8 @@ import { isThreadContextKey } from "./feishu/contextKey.js";
 import type { MessageReplyTarget } from "./feishu/types.js";
 import { requireServerFeishuTransport } from "./feishu/transport.js";
 import { createLogger } from "./logging/logger.js";
-import { OutboundRouter, type OutboundRoute } from "./presentation/OutboundRouter.js";
+import { OutboundRouter, workspaceOutboundRoute, type OutboundRoute } from "./presentation/OutboundRouter.js";
+import { isWorkspaceContextKey } from "./presentation/WorkspaceContext.js";
 import { ProxySessionController } from "./proxy/ProxySessionController.js";
 import { recordTaskMetadata } from "./proxy/TaskMetadata.js";
 import type { AgentEnvironmentContext } from "./runtime/agentEnvironment.js";
@@ -148,8 +149,11 @@ if (feishuOutbound) {
     onError: (error) => logger.warn({ error }, "Failed to update Agent progress card."),
     localFileUrl: (filePath, reference) => localFileViewer?.createFileUrl(filePath, reference),
     turnPreviewUrl: (turnId) => localFileViewer?.createTurnPreviewUrl(turnId),
+    workspaceUrl: (directory, sessionId) => localFileViewer?.createWorkspaceEntryUrl(directory, sessionId),
   });
-  routes.push({ matches: (contextKey) => !contextKey.startsWith("console:"), outbound: feishuOutbound, presenter });
+  routes.push(workspaceOutboundRoute(presenter), {
+    matches: (contextKey) => !contextKey.startsWith("console:") && !isWorkspaceContextKey(contextKey), outbound: feishuOutbound, presenter,
+  });
   const defaultAgentName = config.defaults.agent!;
   const defaultAgent = config.agents[defaultAgentName];
   const metadataHydrator = new SessionMetadataHydrator(store, runtimes);
@@ -300,6 +304,7 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
   canStartScheduledTasks: () => serverReady && !shuttingDown && !restartRequested && !safeRestart.scheduled,
   supervised,
   terminalUrl: (jobId) => terminalServer?.createUrl(jobId),
+  workspaceUrl: (directory) => localFileViewer?.createWorkspaceEntryUrl(directory),
   authorizeTerminal: (action) => {
     if (!terminalServer) throw new Error("网页终端未启用。");
     return terminalServer.resolveApproval(action);
@@ -345,6 +350,7 @@ loadTurnDetails = (turnId) => controller.loadTurnDetails(turnId);
 if (localFileViewer && feishuOutbound) {
   workspaceSessions = new WorkspaceSessions(localFileViewer, {
     store, controller, logger,
+    getFeishuGroupName: (chatId) => feishuOutbound.getGroupName(chatId),
     loadTurnDetails: (turnId) => controller.loadTurnDetails(turnId),
     inboundImageDirectory: inboundImageDirectory(config.storage.sqlitePath),
     owner: () => config.feishu.userOpenId,
@@ -841,9 +847,10 @@ function inferControlRestartTarget(notificationSessionId?: string): RestartNotif
   return session ? restartNotificationTargetForSession(session) : undefined;
 }
 
-function inferServerRestartTarget(notificationSessionId?: string): RestartNotificationTarget {
+function inferServerRestartTarget(notificationSessionId?: string): RestartNotificationTarget | undefined {
   if (notificationSessionId?.trim()) {
     const target = inferControlRestartTarget(notificationSessionId);
+    if (isWorkspaceContextKey(target?.contextKey)) return undefined;
     if (target) return target;
   }
   return privateRestartNotificationTarget(config.feishu.userOpenId);

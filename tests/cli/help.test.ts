@@ -86,7 +86,7 @@ describe("CLI help", () => {
     expect(help).toContain("省略任务，CLI 会自动使用当前任务");
   });
 
-  test("documents a CLI or config-file counterpart for every Feishu slash command", () => {
+  test("documents how to access each Feishu slash command or its CLI equivalent", () => {
     const help = renderCliHelp("1.2.3", "en");
     const counterparts: Record<(typeof COMMAND_NAMES)[number], string> = {
       agent: "task agent",
@@ -120,6 +120,7 @@ describe("CLI help", () => {
       thinking: "task thinking",
       title: "task title",
       turns: "task turns",
+      workspace: "Use /workspace in Lark",
     };
 
     expect(Object.keys(counterparts).sort()).toEqual([...COMMAND_NAMES].sort());

@@ -47,6 +47,7 @@ export interface CreateGroupInput {
   name: string;
   userOpenId: string;
   avatarPng?: Uint8Array;
+  idempotencyKey?: string;
 }
 
 export interface CreatedGroup {

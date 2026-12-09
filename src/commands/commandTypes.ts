@@ -26,6 +26,7 @@ export type Command =
   | { type: "update" }
   | { type: "mute"; enabled: boolean }
   | { type: "turns"; turnReference?: string }
+  | { type: "workspace" }
   | { type: "model" }
   | { type: "provider" }
   | { type: "thinking" }

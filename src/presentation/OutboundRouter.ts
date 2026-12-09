@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isWorkspaceContextKey } from "./WorkspaceContext.js";
 import type { AgentEvent } from "../runtime/types.js";
 import type {
   CreatedGroup,
@@ -59,6 +60,14 @@ export interface OutboundRoute {
   matches(contextKey: string): boolean;
   outbound: FeishuOutbound;
   presenter: TurnPresenter;
+}
+
+export function workspaceOutboundRoute(presenter: TurnPresenter): OutboundRoute {
+  const local = async () => undefined;
+  return { matches: isWorkspaceContextKey, presenter, outbound: {
+    sendText: local, sendFile: local, sendPromptImages: local, sendMarkdown: local,
+    sendInteractiveCard: local, updateInteractiveCard: local,
+  } };
 }
 
 export class OutboundRouter {

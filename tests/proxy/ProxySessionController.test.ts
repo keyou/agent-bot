@@ -19,7 +19,7 @@ import { renderMergedForwardPrompt, renderReferencedMessage } from "../../src/fe
 import type { CardAction, FeishuOutbound, IncomingMessage } from "../../src/feishu/types.js";
 import type { TurnPresenter } from "../../src/presentation/OutboundRouter.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
-import { OutboundRouter } from "../../src/presentation/OutboundRouter.js";
+import { OutboundRouter, workspaceOutboundRoute } from "../../src/presentation/OutboundRouter.js";
 import { createTurnViewState, reduceTurnEvent } from "../../src/presentation/TurnStateReducer.js";
 import { TurnNotSubmittedError } from "../../src/runtime/submissionErrors.js";
 import { ProxySessionController } from "../../src/proxy/ProxySessionController.js";
@@ -562,7 +562,7 @@ function fixture(
     resumeDelivery: vi.fn(async () => undefined),
     flushAll: vi.fn(async () => undefined),
   };
-  const outboundRouter = new OutboundRouter([{ matches: () => true, outbound, presenter }]);
+  const outboundRouter = new OutboundRouter([workspaceOutboundRoute(presenter), { matches: () => true, outbound, presenter }]);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-controller-"));
   tempDirs.push(dir);
   const store = new StateStore(path.join(dir, "state.sqlite"));
@@ -597,6 +597,7 @@ function fixture(
   const cancelSafeRestart = vi.fn(async () => true);
   const forceSafeRestart = vi.fn(async () => true);
   const terminalUrl = vi.fn((id: string) => `https://terminal.example/open/${id}/signature`);
+  const workspaceUrl = vi.fn((directory?: string) => directory ? "https://viewer.example/workspace/signed" : "https://viewer.example/workspace-app");
   const authorizeTerminal = vi.fn(async () => "已授权终端");
   const stopSafeRestartTerminal = vi.fn(async (_action: CardAction) => "已请求结束对应终端");
   const cancelAutomaticUpdate = vi.fn(async () => undefined);
@@ -633,6 +634,7 @@ function fixture(
       cancelSafeRestart,
       forceSafeRestart,
       terminalUrl,
+      workspaceUrl,
       authorizeTerminal,
       stopSafeRestartTerminal,
       cancelAutomaticUpdate,
@@ -668,6 +670,7 @@ function fixture(
     cancelSafeRestart,
     forceSafeRestart,
     terminalUrl,
+    workspaceUrl,
     authorizeTerminal,
     stopSafeRestartTerminal,
     cancelAutomaticUpdate,
@@ -1008,7 +1011,7 @@ describe("scheduled prompt integration", () => {
   test("enables a Workspace plan silently and delivers it to its original task after switching tasks", async () => {
     const f = fixture();
     f.config.feishu.userOpenId = "ou_owner";
-    await f.controller.onMessage(message("/new Workspace schedule target"));
+    await f.controller.onMessage(groupMessage("c1", "/new Workspace schedule target"));
     const context = "chat_id:c1";
     const task = f.store.getOrCreateUserContext(context,"codex").currentSessionId!;
     const at = new Date(Date.now()+60_000).toISOString();
@@ -1018,7 +1021,7 @@ describe("scheduled prompt integration", () => {
     expect(plan).toMatchObject({status:"enabled",nextRunAt:Date.parse(at),localSessionId:task,contextKey:context});
     expect(f.outbound.sendText).not.toHaveBeenCalled();
     expect(f.outbound.sendInteractiveCard).not.toHaveBeenCalled();
-    await f.controller.onMessage(message("/new Different current task"));
+    await f.controller.onMessage(groupMessage("c1", "/new Different current task"));
     expect(f.store.getOrCreateUserContext(context,"codex").currentSessionId).not.toBe(task);
     const due = Date.parse(at);
     const run = f.store.schedules.dispatch(plan,due,due)!;
@@ -1044,8 +1047,9 @@ describe("scheduled prompt integration", () => {
     expect(f.runtime.startTurn).toHaveBeenCalledTimes(1);
   });
 
-  test("delivers an attached scheduled Prompt through the original chat and passes its assets to the runtime", async () => {
+  test.each([true, false])("starts a Workspace schedule with attachments when Feishu group binding is %s", async (bound) => {
     const f = await scheduledFixture();
+    if (bound) f.store.recordChatContext("chat_id:c1", "group");
     const root = fs.mkdtempSync(path.join(os.tmpdir(),"agentbot-scheduled-attachments-"));
     tempDirs.push(root);
     const image = path.join(root,"capture.png"), file = path.join(root,"annotation.md");
@@ -1056,7 +1060,8 @@ describe("scheduled prompt integration", () => {
       "86187120-8877-4ae3-a72a-a0b7dc9ee198",{fingerprint:"fixture",attachments:{images:[image],files:[{fileName:"annotation.md",filePath:file}]}});
     const run = f.store.schedules.dispatch(job,Date.now(),Date.now(),{manual:true})!;
     await f.controller.drainScheduledPrompts(f.id);
-    expect(send).toHaveBeenCalledWith(job.contextKey,expect.stringContaining("annotation.md"),[image],undefined,undefined);
+    if (bound) expect(send).toHaveBeenCalledWith(job.contextKey,expect.stringContaining("annotation.md"),[image],undefined,undefined);
+    else expect(send).not.toHaveBeenCalled();
     expect(send.mock.calls.flat()).not.toContain(file);
     expect(f.runtime.startTurn).toHaveBeenCalledOnce();
     expect(f.runtime.startTurn).toHaveBeenCalledWith(f.id,{text:expect.stringContaining(file),localImagePaths:[image]});
@@ -8534,6 +8539,8 @@ describe("ProxySessionController", () => {
     await controller.onChatUpdated({ chatId: "rename_scope", afterName: "新群名" });
 
     expect(runtime.setTitle).toHaveBeenCalledExactlyOnceWith(currentId, "新群名");
+    expect(store.getChatContext("chat_id:rename_scope")?.name).toBe("新群名");
+    expect(controller.controlWorkspaceGroupContext(store.getSession(topicId)!)).toBe("chat_id:rename_scope:thread_id:topic");
     expect(store.getSession(currentId)?.title).toBe("新群名");
     expect(store.getSession(oldId)?.title).toBe("old task");
     expect(store.getSession(topicId)?.title).toBe("topic task");
@@ -12176,7 +12183,7 @@ describe("ProxySessionController", () => {
 
   test("refreshes the existing task queue card when Workspace and the CLI enqueue prompts", async () => {
     const { controller, runtime, outbound, store } = fixture();
-    await controller.onMessage(message("active turn"));
+    await controller.onMessage(groupMessage("c1", "active turn"));
     const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
     await controller.onMessage({ messageId: "existing-queue", contextKey: "chat_id:c1", text: "/queue first prompt" });
 
@@ -12796,22 +12803,92 @@ describe("ProxySessionController", () => {
       .toBe(created.task.localSessionId);
   });
 
+  test("binds a single Feishu group to an existing Workspace task without starting an Agent session", async () => {
+    const { controller, runtime, store, outbound } = fixture();
+    const task = controller.controlCreateWorkspaceTask("sess_link_group", "ou_owner", "Link this task", "codex", process.cwd());
+    const creation = controller.controlCreateWorkspaceTaskGroup(task.localSessionId, "ou_owner");
+    await expect(controller.controlCreateWorkspaceTaskGroup(task.localSessionId, "ou_owner")).rejects.toThrow("正在为此任务创建群聊");
+    await creation;
+    await controller.controlCreateWorkspaceTaskGroup(task.localSessionId, "ou_owner");
+    expect(outbound.createGroup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      userOpenId: "ou_owner", name: expect.stringContaining("Link this task"), idempotencyKey: expect.stringMatching(/^[a-f0-9]{32}$/u),
+    }));
+    expect(store.getUserContext("chat_id:oc_new_group")?.currentSessionId).toBe(task.localSessionId);
+    expect(controller.controlWorkspaceGroupContext(task)).toBe("chat_id:oc_new_group");
+    expect(store.getSession(task.localSessionId)?.contextKey).toBe(task.contextKey);
+    expect(runtime.createSession).not.toHaveBeenCalled();
+  });
+
+  test("loads a linked Workspace task from Feishu without retargeting its previous final answer", async () => {
+    const { controller, runtime, store, presenter, remoteSessions } = fixture();
+    const task = controller.controlCreateWorkspaceTask("sess_link_history", "ou_owner", "Link history", "codex", process.cwd());
+    const previous = "workspace-turn";
+    store.updateRuntimeSession(task.localSessionId, {
+      remoteSessionId: "thr_link_history", lastTurnId: previous, lastTurnStatus: "completed",
+    });
+    store.saveTurnSnapshot(previous, task.localSessionId, {
+      ...createTurnViewState(task.localSessionId, previous, Date.now()),
+      status: "completed", finalResponse: "Workspace-only answer",
+    }, task.contextKey);
+    remoteSessions.push({
+      id: "thr_link_history", cwd: task.cwd, source: "agent-bot", status: "idle", lastTurnId: previous, lastTurnStatus: "completed",
+    });
+    await controller.controlCreateWorkspaceTaskGroup(task.localSessionId, "ou_owner");
+    await controller.onMessage(groupMessage("oc_new_group", "New Feishu turn"));
+
+    expect(presenter.resumeDelivery).toHaveBeenCalledExactlyOnceWith(task.localSessionId, task.contextKey, previous);
+    expect(presenter.startPendingTurn).toHaveBeenLastCalledWith(
+      task.localSessionId, "chat_id:oc_new_group", "Link history", undefined, "New Feishu turn",
+    );
+    expect(runtime.startTurn).toHaveBeenCalledExactlyOnceWith(task.localSessionId, "New Feishu turn");
+  });
+
+  test.each(["automatic", "manual"])("keeps a pre-link queued Prompt local on %s dispatch", async (dispatch) => {
+    const { controller, runtime, outbound, store, sessions, remoteSessions, presenter } = fixture();
+    const task = controller.controlCreateWorkspaceTask("sess_link_queue", "ou_owner", "Link queue", "codex", process.cwd());
+    await controller.controlSendTaskPrompt(task.localSessionId, "Active Workspace turn", {
+      requestId: "first-local", onSubmitting() {}, onPosted() {},
+    });
+    store.saveTurnSnapshot("turn_1", task.localSessionId,
+      createTurnViewState(task.localSessionId, "turn_1", Date.now()), task.contextKey);
+    const { promptId } = await controller.controlQueueTaskPrompt(task.localSessionId, "Private queued Prompt", undefined, "local-queue");
+    const pending = store.listQueuedPrompts(task.localSessionId).find((prompt) => prompt.promptId === promptId)!;
+    await controller.controlCreateWorkspaceTaskGroup(task.localSessionId, "ou_owner");
+    await controller.onMessage(groupMessage("oc_new_group", "/queue New group Prompt"));
+    const card = JSON.stringify(vi.mocked(outbound.sendInteractiveCard).mock.lastCall?.[1]);
+    expect(card).toContain("New group Prompt");
+    expect(card).not.toContain("Private queued Prompt");
+
+    sessions.get(task.localSessionId)!.activeTurnId = undefined;
+    Object.assign(remoteSessions[0]!, { status: "idle", lastTurnStatus: "completed" });
+    if (dispatch === "manual") {
+      await controller.controlSendWorkspaceQueuedPrompt(pending, { requestId: "send-now", onSubmitting() {}, onPosted() {} });
+    } else {
+      await controller.drainScheduledPrompts(task.localSessionId);
+    }
+    expect(runtime.startTurn).toHaveBeenLastCalledWith(task.localSessionId, "Private queued Prompt");
+    expect(vi.mocked(presenter.startPendingTurn).mock.lastCall?.slice(0, 2)).toEqual([task.localSessionId, task.contextKey]);
+    expect(vi.mocked(outbound.sendText).mock.calls.flat()).not.toContain("Private queued Prompt");
+    expect(store.listQueuedPrompts(task.localSessionId).map((prompt) => prompt.text)).toEqual(["New group Prompt"]);
+  });
+
   test("reserves a Workspace task without starting the runtime until its first Prompt", async () => {
     const { controller, runtime, outbound } = fixture();
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-workspace-draft-"));
     tempDirs.push(directory);
-    await controller.controlWorkspaceDraftSettings("codex");
-    const task = controller.controlCreateWorkspaceTask("sess_workspace", "owner", "Workspace task", "codex", directory, "gpt-test", "high");
-    expect(task).toMatchObject({ cwd: directory, contextKey: "open_id:owner", model: "gpt-test", reasoningEffort: "high" });
+    expect(await controller.controlWorkspaceDraftSettings("codex", "azure")).toMatchObject({ provider: "azure", model: "gpt-test" });
+    expect(runtime.listModels).toHaveBeenLastCalledWith("azure", undefined);
+    const task = controller.controlCreateWorkspaceTask("sess_workspace", "owner", "Workspace task", "codex", directory, "gpt-test", "high", "azure");
+    expect(task).toMatchObject({ cwd: directory, contextKey: "workspace:sess_workspace", modelProvider: "azure", model: "gpt-test", reasoningEffort: "high" });
     expect(runtime.createSession).not.toHaveBeenCalled();
     const filePath = path.join(directory, "example.bin");
     fs.writeFileSync(filePath, Buffer.from([0x00, 0xff]));
     await controller.controlSendTaskPrompt(task.localSessionId, "Read this", {
       requestId: "request-workspace", files: [{ fileName: "example.bin", filePath }], onSubmitting() {}, onPosted() {},
     });
-    expect(runtime.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: directory, model: "gpt-test", reasoningEffort: "high" }));
+    expect(runtime.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: directory, modelProvider: "azure", model: "gpt-test", reasoningEffort: "high" }));
     expect(runtime.startTurn).toHaveBeenCalledWith(task.localSessionId, expect.stringContaining(filePath));
-    expect(outbound.sendText).toHaveBeenCalledWith("open_id:owner", "Read this\n\n附件：example.bin", expect.stringMatching(/^[a-f0-9]{32}$/u));
+    expect(outbound.sendText).not.toHaveBeenCalled();
   });
 
   test("sends locations for whole lines and carries excerpts for partial selections", async () => {
@@ -12836,6 +12913,8 @@ describe("ProxySessionController", () => {
   test("starts a Workspace turn even if its Feishu copy fails", async () => {
     const { controller, runtime, outbound, store } = fixture();
     const task = controller.controlCreateWorkspaceTask("sess_local_first", "owner", "Local first", "codex", process.cwd());
+    store.recordChatContext("chat_id:origin", "group");
+    store.attachSessionToContext("chat_id:origin", task.localSessionId);
     vi.mocked(outbound.sendText).mockRejectedValueOnce(new Error("Feishu unavailable"));
     const hooks = {requestId:"request-workspace",onSubmitting:vi.fn(),onPosted:vi.fn()};
     await expect(controller.controlSendTaskPrompt(task.localSessionId,"Check locally",hooks))
@@ -12847,9 +12926,28 @@ describe("ProxySessionController", () => {
     await vi.waitFor(() => expect(controller.pendingInboundMessages).toBe(0));
   });
 
+  test("runs a Workspace Prompt locally on an existing private-chat task", async () => {
+    const { controller, runtime, outbound, presenter, store } = fixture();
+    await controller.onMessage(message("/new Private task"));
+    const task = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    vi.mocked(outbound.sendText).mockClear();
+    const hooks = { requestId: "private-workspace-prompt", onSubmitting: vi.fn(), onPosted: vi.fn() };
+    await controller.controlSendTaskPrompt(task, "Continue from Workspace", hooks);
+    expect(runtime.startTurn).toHaveBeenCalledWith(task, "Continue from Workspace");
+    expect(presenter.startPendingTurn).toHaveBeenLastCalledWith(
+      task, `workspace:${task}`, expect.anything(), undefined, "Continue from Workspace", undefined, hooks.requestId, true,
+    );
+    expect(outbound.sendText).not.toHaveBeenCalled();
+    expect(hooks.onPosted).not.toHaveBeenCalled();
+    expect(store.getUserContext("chat_id:c1")?.currentSessionId).toBe(task);
+  });
+
   test.each(["Feishu", "Agent"])("can finish the Workspace Prompt delivery to %s first", async (first) => {
     const { controller, runtime, outbound, store } = fixture();
     const task = controller.controlCreateWorkspaceTask("sess_parallel_send", "owner", "Parallel delivery", "codex", process.cwd());
+    const group = "chat_id:workspace-group";
+    store.recordChatContext(group, "group");
+    store.attachSessionToContext(group, task.localSessionId);
     const requestId = "request-parallel";
     const hooks = { requestId, onSubmitting: vi.fn(), onPosted: vi.fn(() => store.markWorkspaceRequestPosted(requestId)) };
     store.beginWorkspaceRequest(requestId, task.localSessionId, "prompt fingerprint");
@@ -12867,7 +12965,7 @@ describe("ProxySessionController", () => {
     try {
       await vi.waitFor(() => {
         expect(runtime.startTurn).toHaveBeenCalledOnce();
-        expect(outbound.sendText).toHaveBeenCalledWith(task.contextKey, "Submit independently", expect.stringMatching(/^[a-f0-9]{32}$/u));
+        expect(outbound.sendText).toHaveBeenCalledWith(group, "Submit independently", expect.stringMatching(/^[a-f0-9]{32}$/u));
       });
       if (first === "Feishu") {
         finishCopy("om_workspace_prompt");
@@ -12928,7 +13026,7 @@ describe("ProxySessionController", () => {
     const source = store.getSession(store.getUserContext("chat_id:origin")!.currentSessionId!)!;
     store.saveTurnSnapshot("older", source.localSessionId, {
       sessionId: source.localSessionId, turnId: "older", status: "completed", prompt: "earlier work", startedAt: 100, completedAt: 150,
-    });
+    }, "chat_id:origin");
     store.saveTurnRuntimeOrigin("older", source.localSessionId, source.agentName, "original-thread");
     store.updateRuntimeSession(source.localSessionId, { lastTurnId: "running-turn", lastTurnStatus: "running", model: "gpt-test" });
     store.updateSession(source.localSessionId, { status: "running" });
@@ -12941,6 +13039,11 @@ describe("ProxySessionController", () => {
     expect(store.getUserContext("chat_id:origin")?.currentSessionId).toBe(source.localSessionId);
     expect(store.getSession(source.localSessionId)?.lastTurnId).toBe("running-turn");
     expect(store.getForkHistorySource(branch.localSessionId)?.sourceTurnId).toBe("older");
+    expect(store.listSessionContextKeys(branch.localSessionId)).toEqual([`workspace:${branch.localSessionId}`]);
+    await controller.controlSendTaskPrompt(branch.localSessionId, "Continue on the branch", {
+      requestId: "fork-prompt", onSubmitting() {}, onPosted() {},
+    });
+    expect(runtime.startTurn).toHaveBeenCalledWith(branch.localSessionId, "Continue on the branch");
     expect(outbound.sendText).not.toHaveBeenCalled();
   });
 
@@ -14269,6 +14372,29 @@ describe("ProxySessionController", () => {
     expect(store.getOrCreateUserContext("chat_id:c1", "codex").currentSessionId).toBe(currentSessionId);
   });
 
+  test("opens the current project's Workspace and uses home in an unbound topic", async () => {
+    const { controller, outbound, runtime, store, workspaceUrl } = fixture();
+    const contextKey = "chat_id:c1";
+    store.getOrCreateUserContext(contextKey, "codex");
+    store.createSession({ localSessionId: "workspace-project", contextKey, agentName: "codex", cwd: process.cwd(), status: "ready" });
+    store.setCurrentSession(contextKey, "workspace-project");
+
+    await controller.onMessage(message("/workspace"));
+    const topic = threadMessage("c1", "p2p", "workspace-topic", "root", "/workspace");
+    await controller.onMessage(topic);
+
+    expect(workspaceUrl.mock.calls).toEqual([[process.cwd()], [undefined]]);
+    const [projectContext, projectCard] = vi.mocked(outbound.sendInteractiveCard).mock.calls[0]!;
+    const [topicContext, replyTarget, homeCard] = vi.mocked(outbound.replyInteractiveCard!).mock.calls[0]!;
+    expect(projectContext).toBe(contextKey);
+    expect(topicContext).toBe(topic.contextKey);
+    expect(replyTarget).toMatchObject({ messageId: topic.messageId, replyInThread: true });
+    expect(JSON.stringify(projectCard)).toContain('"default_url":"https://viewer.example/workspace/signed"');
+    expect(JSON.stringify(homeCard)).toContain('"default_url":"https://viewer.example/workspace-app"');
+    expect(runtime.createSession).not.toHaveBeenCalled();
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+  });
+
   test("renders grouped help without repeating command entries", async () => {
     const { controller, outbound } = fixture();
 
@@ -14293,6 +14419,7 @@ describe("ProxySessionController", () => {
       "/new",
       "/newgroup",
       "/dir",
+      "/workspace",
       "/forkgroup",
       "/fork",
       "/clone",

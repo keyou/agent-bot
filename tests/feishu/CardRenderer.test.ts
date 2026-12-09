@@ -221,9 +221,10 @@ describe("CardRenderer", () => {
     expect(serialized).not.toContain('"action":"stop"');
   });
 
-  test("renders Preview to the right of Stop using the same text action style", () => {
+  test("renders Preview and Workspace to the right of Stop using the same text action style", () => {
     const previewUrl = "https://preview.example.test/turn/turn_1";
-    const card = new CardRenderer().renderTurn(state(), previewUrl);
+    const workspaceUrl = "https://preview.example.test/workspace/signed";
+    const card = new CardRenderer().renderTurn(state(), previewUrl, workspaceUrl);
     const actions = collectObjects(card).filter((item) => item.tag === "interactive_container");
     const stopIndex = actions.findIndex((item) => JSON.stringify(item).includes("Stop"));
     const previewIndex = actions.findIndex((item) => JSON.stringify(item).includes("Preview"));
@@ -235,6 +236,10 @@ describe("CardRenderer", () => {
       behaviors: [{ type: "open_url", default_url: previewUrl }],
     });
     expect(JSON.stringify(actions[previewIndex])).toContain("color='blue'");
+    expect(actions[previewIndex + 1]).toMatchObject({
+      elements: [{ tag: "markdown", content: "<font color='blue'>Workspace</font>" }],
+      behaviors: [{ type: "open_url", default_url: workspaceUrl }],
+    });
     expect(collectObjects(card).some((item) => item.tag === "markdown"
       && item.content === "<font color='grey'>·</font>")).toBe(true);
     expect(collectObjects(card).some((item) => item.tag === "button"

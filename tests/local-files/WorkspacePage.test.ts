@@ -7,7 +7,7 @@ import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
-import { highlightRecordedPatch, renderRecordedDiff } from "../../src/local-files/GitDiffPreview.js";
+import { highlightRecordedPatch, renderGitFileDiff, renderRecordedDiff } from "../../src/local-files/GitDiffPreview.js";
 import { renderWorkspacePage, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "../../src/local-files/WorkspacePage.js";
 import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
 import * as webTitles from "../../src/local-files/WebPageTitle.js";
@@ -30,6 +30,54 @@ function git(root: string, ...args: string[]) {
   return execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, "absent-global-config") } });
 }
+
+test("Git Graph lists branch tips and opens immutable commit diffs, including root, rename and merge commits", async () => {
+  const { root, url, server } = await viewer();
+  expect(await (await fetch(api(url,"git-graph"))).json()).toMatchObject({ commits:[], more:false });
+  git(root,"init","-b","main");
+  expect(await (await fetch(api(url,"git-graph"))).json()).toMatchObject({ commits:[], more:false });
+  git(root,"config","user.name","Test Committer"); git(root,"config","user.email","test@example.invalid");
+  fs.mkdirSync(path.join(root,"src"));
+  fs.writeFileSync(path.join(root,"src","before.txt"),"first version\n");
+  fs.writeFileSync(path.join(root,"elsewhere.txt"),"outside\n");
+  git(root,"add","."); git(root,"commit","-m","initial");
+  const initial = git(root,"rev-parse","HEAD").trim();
+  git(root,"branch","feature"); git(root,"tag","initial-tag");
+  git(root,"mv","src/before.txt","src/renamed.txt"); git(root,"commit","-m","rename file");
+  const rename = git(root,"rev-parse","HEAD").trim();
+  git(root,"switch","feature");
+  fs.writeFileSync(path.join(root,"src","feature.txt"),"feature branch\n");
+  git(root,"add","."); git(root,"commit","-m","add feature");
+  const feature = git(root,"rev-parse","HEAD").trim();
+  git(root,"switch","main"); git(root,"merge","--no-ff","-m","merge feature","feature");
+  const merge = git(root,"rev-parse","HEAD").trim();
+  fs.writeFileSync(path.join(root,"src","feature.txt"),"only in working tree\n");
+
+  const graph = await (await fetch(api(url,"git-graph"))).json();
+  expect(graph.commits[0]).toMatchObject({ id:merge, parents:[rename,feature], subject:"merge feature",
+    author:"Test Committer", refs:[{ name:"main", kind:"branch", head:true }] });
+  expect(graph.commits).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id:feature, refs:[{ name:"feature", kind:"branch", head:false }] }),
+    expect.objectContaining({ id:initial, parents:[], refs:[{ name:"initial-tag", kind:"tag", head:false }] }),
+  ]));
+  expect(await (await fetch(api(url,"commit-files",undefined,{commit:merge}))).json())
+    .toEqual({ files:[{ path:"src/feature.txt",status:"A" }] });
+  const scoped = new URL(server.createWorkspaceUrl(path.join(root,"src"))!);
+  expect(await (await fetch(api(scoped,"commit-files",undefined,{commit:rename}))).json())
+    .toEqual({ files:[{ path:"renamed.txt",status:"R",original:"before.txt" }] });
+  expect(await (await fetch(api(scoped,"commit-files",undefined,{commit:initial}))).json())
+    .toEqual({ files:[{ path:"before.txt",status:"A" }] });
+  const mergeDiff = await (await fetch(api(scoped,"diff","feature.txt",{commit:merge}))).json();
+  expect(mergeDiff.html).toContain("feature branch");
+  expect(mergeDiff.html).not.toContain("only in working tree");
+  expect(mergeDiff.canViewFile).toBe(false);
+  const rootDiff = await (await fetch(api(scoped,"diff","before.txt",{commit:initial}))).json();
+  expect(rootDiff.html).toContain("first version");
+  const renameDiff = await (await fetch(api(scoped,"diff","renamed.txt",{commit:rename,original:"before.txt"}))).json();
+  expect(renameDiff.html).toContain("before.txt → renamed.txt");
+  expect((await fetch(api(scoped,"diff","../elsewhere.txt",{commit:initial}))).status).toBe(403);
+  expect((await fetch(api(scoped,"diff","renamed.txt",{commit:"HEAD"}))).status).toBe(400);
+},20_000);
 
 test("signed project events invalidate Git results and unchanged pages require no JSON transfer", async () => {
   const { root, url } = await viewer();
@@ -83,6 +131,43 @@ test("signed project events invalidate Git results and unchanged pages require n
     const list = await (await fetch(api(url,"changes","src"))).json();
     expect(list.entries.find((entry: { path:string }) => entry.path === "src/added.txt")).toMatchObject({ index:"A" });
   } finally { await reader.cancel(); }
+},20_000);
+
+test("a commit baseline compares the scoped working tree, including committed renames and untracked files", async () => {
+  const {root,url,server} = await viewer();
+  git(root,"init","-b","main");
+  git(root,"config","user.name","Baseline Tester"); git(root,"config","user.email","test@example.invalid");
+  fs.mkdirSync(path.join(root,"src"));
+  const save = (name:string,value:string) => fs.writeFileSync(path.join(root,name),value);
+  const unchanged = "keep line\n".repeat(15);
+  save("src/old.txt",unchanged+"baseline content\n");
+  save("src/deleted.txt","removed in HEAD\n"); save("sibling.txt","outside scope\n");
+  git(root,"add","."); git(root,"commit","-m","baseline");
+  const baseline = git(root,"rev-parse","HEAD").trim();
+  git(root,"mv","src/old.txt","src/new.txt"); git(root,"rm","src/deleted.txt","sibling.txt");
+  save("src/new.txt",unchanged+"committed content\n");
+  git(root,"add","."); git(root,"commit","-m","rename and remove");
+  save("src/new.txt",unchanged+"working content\n"); save("src/local.txt","untracked\n");
+  const scoped = new URL(server.createWorkspaceUrl(path.join(root,"src"))!);
+  const changes = await (await fetch(api(scoped,"changes","",{baseline,prefetch:"1"}))).json();
+  expect(changes.totalChanges).toBe(3);
+  expect(changes.entries).toEqual(expect.arrayContaining([
+    expect.objectContaining({path:"new.txt",originalPath:"old.txt",worktree:"R",additions:1,deletions:1}),
+    expect.objectContaining({path:"deleted.txt",worktree:"D"}),
+    expect.objectContaining({path:"local.txt",untracked:true,additions:1}),
+  ]));
+  expect((await (await fetch(api(url,"changes","",{baseline,query:"sibling"}))).json()).entries)
+    .toEqual([expect.objectContaining({path:"sibling.txt",worktree:"D"})]);
+  const compare = await (await fetch(api(scoped,"diff","new.txt",{baseline}))).json();
+  expect(compare.original).toBe("old.txt");
+  expect(compare.html).toContain("baseline content");
+  expect(compare.html).toContain("working content");
+  expect(compare.html).not.toContain("committed content");
+  expect((await (await fetch(api(scoped,"diff","new.txt",{baseline:"HEAD"}))).json()).html).toContain("committed content");
+  expect((await (await fetch(api(scoped,"changes-summary","",{baseline:"HEAD"}))).json()).totalChanges).toBe(2);
+  expect((await fetch(api(scoped,"changes","",{baseline:"HEAD~1"}))).status).toBe(400);
+  expect((await fetch(api(scoped,"diff","new.txt",{baseline,mode:"staged"}))).status).toBe(400);
+  expect((await fetch(api(scoped,"diff","../sibling.txt",{baseline}))).status).toBe(403);
 },20_000);
 
 test("renders Markdown and highlighted fences while local links and images remain inside the project", async () => {
@@ -162,7 +247,7 @@ test("uses source rather than rendered Markdown in Diff and decodes Git file ver
   fs.writeFileSync(path.join(root, "large.txt"), "line\n".repeat(10_001)); expect((await fetch(api(url, "diff", "large.txt"))).status).toBe(413);
 }, 20_000);
 
-test("serves a scoped workspace and offers it from Turn Preview without replacing directory previews", async () => {
+test("serves a scoped workspace linked from directory previews", async () => {
   const { server, root, url } = await viewer(); fs.writeFileSync(path.join(root, "file.txt"), "hello");
   const response = await fetch(url), html = await response.text();
   expect(response.status).toBe(200); expect(response.headers.get("cache-control")).toBe("no-store");
@@ -182,16 +267,9 @@ test("serves a scoped workspace and offers it from Turn Preview without replacin
   expect(await (await fetch(new URL("/assets/workspace.js", url))).text()).toBe(WORKSPACE_SCRIPT);
   const directoryPage = parseHTML(await (await fetch(server.createFileUrl(root)!)).text()).document;
   expect(directoryPage.querySelector('a[href="' + url.toString() + '"]')!.textContent).toBe("打开项目工作台");
-  const preview = parseHTML(await (await fetch(server.createTurnPreviewUrl("turn")!)).text()).document;
-  const link = preview.querySelector(".workspace-link")!, target = new URL(link.getAttribute("href")!);
-  expect(link.textContent).toBe("Workspace"); expect(link.previousElementSibling!.id).toBe("turn-status");
-  const expected = new URL(url); expected.searchParams.set("list", "changes"); expect(target.toString()).toBe(expected.toString());
-  const workspace = parseHTML(await (await fetch(target)).text()).document;
-  expect(workspace.querySelector("agentbot-workspace")).not.toBeNull(); expect(workspace.body.dataset.workspaceUrl).toBe(url.toString());
   server.enableWorkspaceApp("/workspace-app");
-  const appPreview = parseHTML(await (await fetch(server.createTurnPreviewUrl("turn")!)).text()).document;
-  expected.searchParams.set("task", "session");
-  expect(appPreview.querySelector(".workspace-link")!.getAttribute("href")).toBe(expected.toString());
+  const preview = parseHTML(await (await fetch(server.createTurnPreviewUrl("turn")!)).text()).document;
+  expect(preview.querySelector(".header-top a")).toBeNull();
   const head = await fetch(url, { method: "HEAD" }); expect(head.status).toBe(200); expect(await head.text()).toBe("");
   expect((await fetch(api(url, "file", "file.txt"), { method: "POST" })).status).toBe(405);
 });
@@ -336,6 +414,13 @@ test("searches the entire file across chunks, source preview limits and result p
   const literal = await (await fetch(api(url, "find", "wide.txt", {find:"[a+b]"}))).json();
   expect(literal.total).toBe(2);
   expect(literal.matches).toMatchObject([{line:2,column:3,value:"[a+b]"},{line:2,column:9,value:"[A+B]"}]);
+  const preview = await (await fetch(api(url, "file", "wide.txt"))).json();
+  expect(literal.fileRevision).toBe(preview.fileRevision);
+  expect(preview.fileRevision).toEqual(expect.any(String));
+  fs.appendFileSync(path.join(root,"wide.txt"), " [a+b]", "utf16le");
+  const edited = await (await fetch(api(url, "find", "wide.txt", {find:"[a+b]"}))).json();
+  expect(edited.total).toBe(3);
+  expect(edited.fileRevision).not.toBe(preview.fileRevision);
 });
 
 test("returns explicit Git absence and non-Git notices without claiming a clean repository", async () => {
@@ -360,8 +445,8 @@ test("serves only the requested changed directory while the project counter incl
 function submitAddress(document: Document) { const input = document.querySelector('.workspace-address input') as HTMLInputElement; input.dispatchEvent(Object.assign(new document.defaultView!.Event('keydown'), { key: 'Enter' })); }
 type WorkspaceHistoryState = { workspace: string; index: number; url?: string; route: { pane: string; listMode: string; view: string; tab: { path: string; kind: string; mode: string; original?: string } | null }; position: { listScrollTop: number } };
 type WorkspaceResponse = { ok: boolean; status?: number; headers?: Headers; json(): Promise<unknown> };
-function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL, init?: RequestInit) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>(), appBase?: string, sessionStorage = new Map<string,string>(), mobile = false, embedded = false, locale?: { language?: string; platform?: string }) {
-  const { document, window } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js", appBase, embedded));
+function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL, init?: RequestInit) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>(), appBase?: string, sessionStorage = new Map<string,string>(), mobile = false, locale?: { language?: string; platform?: string }) {
+  const { document, window } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js", appBase));
   window.requestAnimationFrame = (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()),0) as unknown as number;
   window.cancelAnimationFrame = (id: number) => clearTimeout(id);
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -463,6 +548,191 @@ function openFilePalette(document: Document, modifier: "ctrlKey" | "metaKey" = "
   window.dispatchEvent(event);
   expect(event.defaultPrevented).toBe(true);
 }
+
+test("Graph shows commit metadata, switches file layouts without refetching, and restores historical diffs", async () => {
+  const id = "a".repeat(40), parent = "b".repeat(40), storage = new Map<string,string>();
+  const file = "src/lib/file.ts", original = "src/lib/original.ts";
+  const response = async (input: URL): Promise<WorkspaceResponse> => {
+    const params = new URL(String(input)).searchParams;
+    const results = {
+      "git-graph": { commits:[{ id, parents:[parent], subject:"Update file", author:"Test Author", timestamp:1700000000,
+        refs:[{name:"main",kind:"branch",head:true}] }], more:false },
+      "commit-files": { files:[{path:file,original,status:"R"},{path:"src/other.ts",status:"A"},{path:"removed.txt",status:"D"}] },
+      changes: { entries:[{ name:"file.ts",path:file,directory:false,index:"M",worktree:" " }],
+        total:1,totalChanges:1,page:0,totalPages:1,repository:true },
+      diff: { html:`<pre class="code">${params.get("commit") || "working tree"}</pre>`,canViewFile:false },
+    };
+    return { ok:true,json:async () => results[params.get("api") as keyof typeof results] ?? {entries:[],total:0,page:0,totalPages:1} };
+  };
+  const f = client(null,"",undefined,response,"/project",storage);
+  f.document.querySelector<HTMLButtonElement>('[data-list="changes"]')!.click();
+  const toggle = f.document.querySelector<HTMLButtonElement>(".git-graph-toggle")!;
+  const view = f.document.querySelector<HTMLButtonElement>(".git-graph-file-view")!;
+  const calls = (api: string) => f.fetcher.mock.calls.filter(([input]) => new URL(String(input)).searchParams.get("api") === api);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(view.hidden).toBe(true);
+  expect(calls("git-graph")).toHaveLength(0);
+  toggle.click();
+  await vi.waitFor(() => expect(f.document.querySelector(".git-graph-subject .git-commit-ref")?.textContent).toBe("main"));
+  expect(calls("commit-files")).toHaveLength(0);
+  expect(view.hidden).toBe(false);
+  const graph = f.document.querySelector<HTMLElement>(".workspace-git-graph")!;
+  const divider = f.document.querySelector<HTMLElement>(".git-graph-divider")!;
+  Object.defineProperty(graph,"offsetHeight",{value:236});
+  Object.defineProperty(graph.parentElement,"clientHeight",{value:600});
+  divider.dispatchEvent(Object.assign(new f.document.defaultView!.Event("keydown",{cancelable:true}),{key:"ArrowUp"}));
+  expect(graph.style.getPropertyValue("--graph-height")).toBe("260px");
+  toggle.click();
+  expect(divider.hidden).toBe(true);
+  toggle.click();
+  expect(calls("git-graph")).toHaveLength(1);
+  const commit = f.document.querySelector<HTMLDetailsElement>(".git-graph-commit")!;
+  const subject = commit.querySelector<HTMLElement>(".git-graph-subject")!;
+  expect(subject.querySelector(".git-commit-author")?.textContent).toBe("Test Author");
+  expect(subject.textContent).not.toContain(id.slice(0,8));
+  expect(subject.dataset.tooltip).toBe("Update file");
+  for (const detail of ["提交 "+id.slice(0,8),"Test Author","提交时间","main"]) expect(subject.dataset.tooltipDetail).toContain(detail);
+  expect(subject.dataset.tooltipDetail).not.toContain(id);
+  expect(subject.dataset.tooltipDetail).not.toMatch(/GMT|UTC/u);
+  commit.open = true;
+  commit.dispatchEvent(new f.document.defaultView!.Event("toggle"));
+  await vi.waitFor(() => expect(f.document.querySelector(".git-graph-file")).not.toBeNull());
+  expect(commit.querySelector(".git-graph-folder")).toBeNull();
+  expect(commit.querySelector(".git-graph-file-name")?.textContent).toBe(file);
+  view.click();
+  expect(view.getAttribute("aria-pressed")).toBe("true");
+  const lib = () => commit.querySelector<HTMLDetailsElement>('.git-graph-folder[data-path="src/lib"]')!;
+  expect(lib().parentElement!.closest(".git-graph-folder")?.getAttribute("data-path")).toBe("src");
+  expect(lib().querySelector(".git-graph-file .git-graph-file-name")?.textContent).toBe("file.ts");
+  lib().open = false;
+  view.click();
+  expect(commit.querySelector(".git-graph-file-name")?.textContent).toBe(file);
+  view.click();
+  expect(lib().open).toBe(false);
+  expect(calls("commit-files")).toHaveLength(1);
+  lib().open = true;
+  lib().querySelector<HTMLButtonElement>(".git-graph-file")!.click();
+  await vi.waitFor(() => expect(f.document.querySelector(".git-preview-commit")?.textContent).toBe(id.slice(0,8)));
+  expect(f.location.searchParams.get("commit")).toBe(id);
+  expect(f.location.searchParams.get("original")).toBe(original);
+  expect(f.document.querySelector('select[aria-label="Diff 范围"]')).toBeNull();
+  await vi.waitFor(() => expect(f.document.querySelector(".content-body")?.textContent).toBe(id));
+  f.document.querySelector<HTMLButtonElement>(".change-file")!.click();
+  await vi.waitFor(() => expect(f.document.querySelector(".content-body")?.textContent).toBe("working tree"));
+  expect(f.document.querySelectorAll(".file-tab")).toHaveLength(2);
+  f.document.querySelector<HTMLButtonElement>(`.file-tab[data-commit="${id}"] [role=tab]`)!.click();
+  const reopened = client(null,"",f.location.href,response,"/project",storage);
+  await vi.waitFor(() => expect(reopened.document.querySelector(".content-body")?.textContent).toBe(id));
+  expect(reopened.document.querySelectorAll(".file-tab")).toHaveLength(2);
+  expect(reopened.document.querySelector(".git-graph-file-view")?.getAttribute("aria-pressed")).toBe("true");
+  expect(reopened.document.querySelector<HTMLElement>(".workspace-git-graph")!.style.getPropertyValue("--graph-height")).toBe("260px");
+});
+
+test("the baseline picker and Graph menu update the change list and active diff and can quote a commit", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/baseline-project";
+  const project = {name:"Baseline project",root:"/baseline-project"};
+  const task = {id:"baseline-task",title:"Baseline task",project,workspace};
+  const timestamp = Math.floor(Date.now()/1000)-120, id = "e".repeat(40), older = "b".repeat(40), branch = "c".repeat(40);
+  const headTimestamp = timestamp-8*86400;
+  const commits = [
+    {id,subject:"Recent change",author:"Recent author",timestamp,parents:[older,branch],refs:[
+      {name:"v1.0",kind:"tag",head:false},{name:"main",kind:"branch",head:false},{name:"topic",kind:"branch",head:false},
+      {name:"origin/main",kind:"remote",head:false},
+    ]},
+    {id:older,subject:"Older change",author:"Older author",timestamp:1700000000,parents:[],refs:[]},
+  ];
+  let sent: unknown;
+  const {document,fetcher} = client(null,"",workspace+"&task=baseline-task&pane=files&list=changes",async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data}), params = url.searchParams;
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/task") return json({task,turns:[]});
+    if (url.pathname === base+"/operation" && init?.body) { sent = JSON.parse(String(init.body)); return json({status:"accepted"}); }
+    const basis = params.get("baseline") || "HEAD";
+    if (params.get("api") === "git-graph") return json(params.get("page") === "1"
+      ? {commits:[{id:branch,subject:"Feature branch",author:"Branch author",timestamp:headTimestamp,parents:[],refs:[{name:"checked-out",kind:"branch",head:true}]}],more:false}
+      : {commits,more:true});
+    if (params.get("api") === "diff") return json({html:`<pre class="code">Basis ${basis}</pre>`,canViewFile:true});
+    if (params.get("api") === "changes") return json({total:1,totalChanges:1,repository:true,page:0,totalPages:1,entries:[{
+      name:basis === "HEAD"?"file.txt":basis === older?"older.txt":"recent.txt",path:"file.txt",directory:false,worktree:"M",
+    }]});
+    return json({groups:[],entries:[],total:0,page:0,totalPages:1});
+  },project.root,undefined,base);
+  const window = document.defaultView!;
+  const select = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+  try {
+    await vi.waitFor(() => expect(select(".session-chat-header h2")?.textContent).toBe(task.title));
+    if (select(".git-graph-toggle").parentElement!.parentElement!.hidden) select('[data-list="changes"]').click();
+    await vi.waitFor(() => expect(select(".change-file")?.textContent).toContain("file.txt"));
+    select(".change-file").click();
+    await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis HEAD"));
+    const picker = select(".diff-baseline-toggle");
+    expect(picker.nextElementSibling?.matches("input[type=search]")).toBe(true);
+    picker.click();
+    const choices = () => Array.from(document.querySelectorAll<HTMLElement>(".diff-baseline-option"));
+    await vi.waitFor(() => expect(choices()).toHaveLength(2));
+    expect(choices()[0]!.querySelectorAll(".git-graph-edge")).toHaveLength(2);
+    expect(choices()[0]!.querySelector(".git-graph-edge[data-color='1']")).not.toBeNull();
+    select(".diff-baseline-options .git-graph-more").click();
+    await vi.waitFor(() => expect(choices()).toHaveLength(3));
+    expect(choices()[1]!.querySelector(".git-graph-edge[data-color='1']")).not.toBeNull();
+    const head = choices()[2]!;
+    expect(head.querySelector(".git-graph-node.is-head[data-color='1']")).not.toBeNull();
+    expect(head.querySelector(".git-commit-ref")?.textContent).toBe("HEAD");
+    expect(head.dataset.tooltipDetail).toContain("checked-out");
+    expect(head.querySelector(".git-commit-time")?.textContent).toMatch(/^\d{2}\/\d{2}$/u);
+    expect(head.dataset.tooltipDetail).toContain(String(new Date(headTimestamp*1000).getFullYear()));
+    expect(head.getAttribute("aria-selected")).toBe("true");
+    const laneWidth = (row: HTMLElement) => parseInt(row.style.getPropertyValue("--graph-track-width"),10);
+    const recent = choices()[0]!;
+    expect(laneWidth(recent)).toBeGreaterThan(laneWidth(head));
+    expect(recent.querySelectorAll(".git-commit-ref")).toHaveLength(1);
+    expect(recent.querySelector(".git-commit-ref")?.textContent).toBe("main");
+    expect(recent.dataset.tooltipDetail).toContain("v1.0，main，topic，origin/main");
+    expect(recent.textContent).toContain("Recent author");
+    expect(recent.querySelector(".git-commit-time")?.textContent).toMatch(/分钟前/u);
+    expect(choices()[1]!.querySelector(".git-commit-time")?.textContent).toContain("2023");
+    expect(recent.dataset.tooltipDetail).toContain(String(new Date(timestamp*1000).getFullYear()));
+    expect(recent.dataset.tooltipDetail).toContain("提交 "+id.slice(0,8));
+    expect(recent.dataset.tooltipDetail).not.toContain(id);
+    expect(recent.dataset.tooltipDetail).not.toMatch(/GMT|UTC/u);
+    const pickerLabel = recent.querySelector(".git-commit-labels")?.textContent;
+    recent.click();
+    await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis "+id));
+    expect(select(".change-file")?.textContent).toContain("recent.txt");
+    select(".git-graph-toggle").click();
+    const oldSummary = `.git-graph-commit[data-commit="${older}"] > summary`;
+    await vi.waitFor(() => expect(select(oldSummary)).not.toBeNull());
+    const recentSummary = select(`.git-graph-commit[data-commit="${id}"] > summary`);
+    expect(recentSummary.querySelector(".git-commit-labels")?.textContent).toBe(pickerLabel);
+    expect(recentSummary.dataset.tooltipDetail).toContain("v1.0，main，topic，origin/main");
+    const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
+    const menu = select(".workspace-reference-menu"), summary = select(oldSummary);
+    Object.defineProperty(menu,"getBoundingClientRect",{value:bounds});
+    Object.defineProperty(summary,"getBoundingClientRect",{value:bounds});
+    const context = () => summary.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
+    context();
+    expect([...menu.children].map(item => item.textContent)).toEqual(["设为 Diff 基线","引用该提交"]);
+    (menu.firstElementChild as HTMLElement).click();
+    await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis "+older));
+    expect(select(".change-file")?.textContent).toContain("older.txt");
+    expect(document.querySelectorAll(".file-tab")).toHaveLength(1);
+    context();
+    (menu.lastElementChild as HTMLElement).click();
+    expect(select(".session-file-label").textContent).toBe("Older change");
+    select(".session-composer textarea").dispatchEvent(Object.assign(new window.Event("keydown",{bubbles:true,cancelable:true}),{key:"Enter"}));
+    await vi.waitFor(() => expect(sent).toMatchObject({quotes:[{kind:"reference",source:{
+      commitId:older,repository:project.root,title:"Older change",author:"Older author",committedAt:new Date(1700000000*1000).toISOString(),
+    }}]}));
+    picker.click();
+    await vi.waitFor(() => expect(select(".diff-baseline-reset")).not.toBeNull());
+    select(".diff-baseline-options .git-graph-more:not(.diff-baseline-reset)").click();
+    await vi.waitFor(() => expect(choices()).toHaveLength(3));
+    expect(select(".diff-baseline-reset")).toBeNull();
+    choices()[2]!.click();
+    await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis HEAD"));
+    expect(fetcher.mock.calls.some(([url]) => new URL(String(url)).searchParams.get("baseline") === "HEAD")).toBe(true);
+  } finally { document.body.replaceChildren(); }
+});
 
 function refreshPreview(files: HTMLElement) {
   const panel = files as HTMLElement & {
@@ -637,7 +907,7 @@ test.each([
   ["Win32", "Ctrl+P", "Ctrl+Shift+P", "Control+P"],
   ["MacIntel", "⌘P", "⇧⌘P", "Meta+P"],
 ])("shows bound shortcuts on %s without adding visible section titles", (platform, files, commands, accessibleFiles) => {
-  const f = client(null, "", undefined, undefined, "/project", undefined, undefined, undefined, false, false, {language:"en-US",platform});
+  const f = client(null, "", undefined, undefined, "/project", undefined, undefined, undefined, false, {language:"en-US",platform});
   try {
     const {document} = f;
     document.querySelector<HTMLButtonElement>(".open-command-palette")!.click();
@@ -657,7 +927,7 @@ test.each([
 });
 
 test("command search works from both shortcuts and the input prefix with bilingual matching", () => {
-  const f = client(null, "", undefined, undefined, "/project", undefined, undefined, undefined, false, false, {language:"zh-CN"});
+  const f = client(null, "", undefined, undefined, "/project", undefined, undefined, undefined, false, {language:"zh-CN"});
   try {
     const { document } = f, window = document.defaultView!;
     const dialog = document.querySelector<HTMLDialogElement>(".workspace-command-palette")!, input = dialog.querySelector("input")!;
@@ -690,7 +960,7 @@ test("command search works from both shortcuts and the input prefix with bilingu
 
 test("command search displays only English outside Chinese locales and keeps the five most recent commands after reload", () => {
   const storage = new Map<string,string>();
-  const f = client(null, "", undefined, undefined, "/project", storage, undefined, undefined, false, false, {language:"fr-FR"});
+  const f = client(null, "", undefined, undefined, "/project", storage, undefined, undefined, false, {language:"fr-FR"});
   try {
     const {document} = f, window = document.defaultView!;
     const dialog = document.querySelector<HTMLDialogElement>(".workspace-command-palette")!, input = dialog.querySelector("input")!;
@@ -709,7 +979,7 @@ test("command search displays only English outside Chinese locales and keeps the
     }
   } finally { f.document.body.replaceChildren(); }
 
-  const reloaded = client(null, "", undefined, undefined, "/project", storage, undefined, undefined, false, false, {language:"en-US"});
+  const reloaded = client(null, "", undefined, undefined, "/project", storage, undefined, undefined, false, {language:"en-US"});
   try {
     openFilePalette(reloaded.document, "ctrlKey", true);
     const recent = reloaded.document.querySelector(".command-palette-primary")!;
@@ -745,12 +1015,46 @@ test("new palette searches cancel pending reads and ignore results that arrive o
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("opens the bound Feishu group from an icon and creates it for an unbound task", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = { id: "task-a", title: "Workspace task", status: "ready", project: { root: "/project", name: "project" }, workspace };
+  const group = { id: "oc_group", name: "项目飞书群", url: "lark://applink.feishu.cn/client/chat/open?openChatId=oc_group" };
+  let posted: unknown;
+  const {document} = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,turns:[]};
+    if (url.pathname === base+"/task-feishu-group") { posted = JSON.parse(String(init?.body)); return {group}; }
+    return {groups:[],entries:[]};
+  }}),"/project",undefined,base);
+  try {
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe(task.title));
+    const link = document.querySelector<HTMLAnchorElement>("a.session-chat-group")!;
+    const create = document.querySelector<HTMLButtonElement>("button.session-chat-group")!;
+    expect(link.hidden).toBe(true);
+    expect(create.hidden).toBe(false);
+    create.click();
+    expect(create.disabled).toBe(true);
+    await vi.waitFor(() => expect(link.hidden).toBe(false));
+    expect(posted).toEqual({task:task.id});
+    expect(create.hidden).toBe(true);
+    expect(link.getAttribute("href")).toBe(group.url);
+    expect(link.textContent).toBe("");
+    expect(link.querySelector("img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/u);
+    expect(link.dataset.tooltip).toBe(group.name);
+    expect(link.dataset.tooltipDetail).toContain(group.id);
+  } finally { document.body.replaceChildren(); }
+});
+
 test("a new Workspace draft inherits the open project and submits only after its first Prompt", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const mutations: Array<{ route: string; body: Record<string, unknown> }> = [];
   const f = client(null, "", workspace + "&task=task-a", async (url, init) => ({ ok: true, json: async () => {
     if (url.pathname === base + "/session") return { csrf: "test-grant" };
     if (url.pathname === base + "/task-agents") return { agents: [{ name: "codex", title: "Codex" }], defaultAgent: "codex" };
+    if (url.pathname === base + "/draft-settings") return {
+      provider: "openai", providers: [{ id: "openai" }], model: "model-a",
+      models: [{ id: "model-a", isDefault: true, supportedReasoningEfforts: [{ value: "high" }] }],
+    };
     if (init?.method === "POST") {
       mutations.push({ route: url.pathname, body: JSON.parse(String(init.body)) });
       if (url.pathname.endsWith("/tasks")) return { id: "task-new" };
@@ -769,6 +1073,21 @@ test("a new Workspace draft inherits the open project and submits only after its
     expect(panel.dataset.filesCollapsed).toBe("false");
     click(".session-new-task");
     expect(panel.dataset.filesCollapsed).toBe("true");
+    await vi.waitFor(() => expect(f.document.querySelector<HTMLButtonElement>(".session-compose-model")?.disabled).toBe(false));
+    click(".session-compose-model");
+    const settings = () => f.document.querySelector<HTMLElement>(".session-settings-picker")!;
+    await vi.waitFor(() => expect(settings().querySelector('[data-setting="model"] [aria-pressed=true]')?.textContent).toBe("model-a✓"));
+    expect(settings().closest("form")).not.toBeNull();
+    expect(f.document.querySelector("dialog[open]")).toBeNull();
+    expect(settings().querySelector("[data-settings-submenu]")).toBeNull();
+    expect([...settings().querySelectorAll<HTMLElement>("[data-setting]")].map(node=>node.dataset.setting)).toEqual(["model"]);
+    click('.session-settings-picker [data-setting="model"] button');
+    expect(settings().hidden).toBe(true);
+    click(".session-compose-thinking");
+    await vi.waitFor(() => expect(settings().querySelectorAll('[data-setting="thinking"] button')).toHaveLength(2));
+    expect([...settings().querySelectorAll<HTMLElement>("[data-setting]")].map(node=>node.dataset.setting)).toEqual(["thinking"]);
+    click('.session-settings-picker [data-setting="thinking"] button:last-child');
+    expect(settings().hidden).toBe(true);
     click(".toggle-files");
     expect(panel.dataset.filesCollapsed).toBe("false");
     expect(f.document.querySelector<HTMLElement>(".session-draft-project")!.dataset.tooltip).toBe("/project");
@@ -801,12 +1120,59 @@ test("a new Workspace draft inherits the open project and submits only after its
     expect(panel.dataset.filesCollapsed).toBe("false");
     expect(f.document.querySelector(".session-draft-preview .session-message-text")?.textContent).toBe("First Prompt");
     await vi.waitFor(() => expect(mutations.map(item => item.route)).toEqual([base + "/tasks", base + "/operation"]));
-    expect(mutations[0]!.body).toMatchObject({ title: "First Prompt", agent: "codex", directory: "/other-project" });
+    expect(mutations[0]!.body).toMatchObject({ title: "First Prompt", agent: "codex", provider: "openai", thinking: "high", directory: "/other-project" });
     expect(mutations[1]!.body).toMatchObject({ task: "task-new", text: "First Prompt", request: mutations[0]!.body.request,
       files: [{ name: "example.bin", data: "AP8=" }] });
     await vi.waitFor(() => expect(f.location.searchParams.get("task")).toBe("task-new"));
     expect(panel.dataset.filesCollapsed).toBe("false");
   } finally { f.document.body.replaceChildren(); }
+});
+
+test("selects draft Agents and Providers in submenus and returns to the updated model list", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const f = client(null,"",workspace+"&pane=tasks",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task-agents") return {agents:[{name:"codex",title:"Codex"},{name:"traex",title:"TraeX"}],defaultAgent:"codex"};
+    if (url.pathname === base+"/draft-settings") {
+      const trae = url.searchParams.get("agent") === "traex";
+      const providers = trae ? [{id:"trae",displayName:"Trae"}] : [{id:"openai",displayName:"OpenAI"},{id:"cloud",displayName:"Cloud"}];
+      const provider = url.searchParams.get("provider") ?? providers[0]!.id;
+      const model = provider+"-model";
+      return {provider,providers,model,models:[{id:model,supportedReasoningEfforts:[]}]};
+    }
+    return {groups:[],entries:[]};
+  }}),"/project",undefined,base);
+  const {document} = f;
+  const click = (selector: string) => document.querySelector<HTMLElement>(selector)!.click();
+  const models = () => document.querySelector('[data-setting="model"] [aria-pressed=true]')?.firstElementChild?.textContent;
+  const open = () => !document.querySelector<HTMLElement>(".session-settings-picker")!.hidden;
+  try {
+    await vi.waitFor(() => expect(document.querySelector(".session-new-task")).not.toBeNull());
+    click(".session-new-task");
+    await vi.waitFor(() => expect(document.querySelector<HTMLButtonElement>(".session-compose-model")?.disabled).toBe(false));
+    click(".session-compose-model");
+    await vi.waitFor(() => expect(models()).toBe("openai-model"));
+    expect(document.querySelectorAll("[data-settings-submenu]")).toHaveLength(2);
+    expect(document.querySelector('[data-setting="agent"], [data-setting="provider"]')).toBeNull();
+    click('[data-settings-submenu="agent"]');
+    expect(models()).toBeUndefined();
+    expect(document.querySelector('[data-setting="agent"] [aria-pressed=true]')?.textContent).toBe("Codex✓");
+    click(".session-settings-back");
+    expect(models()).toBe("openai-model");
+    click('[data-settings-submenu="agent"]');
+    click('[data-setting="agent"] button:last-child');
+    await vi.waitFor(() => expect(models()).toBe("trae-model"));
+    expect(open()).toBe(true);
+    expect(document.querySelector('[data-settings-submenu="provider"]')).toBeNull();
+    click('[data-settings-submenu="agent"]');
+    click('[data-setting="agent"] button:first-child');
+    await vi.waitFor(() => expect(models()).toBe("openai-model"));
+    click('[data-settings-submenu="provider"]');
+    click('[data-setting="provider"] button:last-child');
+    await vi.waitFor(() => expect(models()).toBe("cloud-model"));
+    expect(open()).toBe(true);
+    expect(document.querySelector('[data-settings-submenu="provider"]')?.textContent).toBe("ProviderCloud");
+  } finally { document.body.replaceChildren(); }
 });
 
 test("keeps file sidebar visibility independent across tasks and restores it from a bare task link", async () => {
@@ -1136,11 +1502,16 @@ test("shows the current execution's settings, elapsed time and reported token us
   } finally { f.document.body.replaceChildren(); }
 });
 
-test("references a task from the list and renames it in place without losing the current draft", async () => {
+test("pins, references and renames tasks without removing them from their projects or losing the current draft", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const project = {id:"project",name:"project",root:"/project",count:2};
   const current = {id:"current",title:"Current task",project,workspace,status:"completed"};
   const related = {...current,id:"related",title:"Related task"};
+  let pinned = false;
+  const setPin = vi.fn((body: {task:string;pinned:boolean}) => {
+    pinned = body.pinned;
+    return {pinned};
+  });
   const rename = vi.fn((body: {task:string;title:string}) => {
     const item = body.task === related.id ? related : current;
     item.title = body.title;
@@ -1150,7 +1521,8 @@ test("references a task from the list and renames it in place without losing the
   const f = client(null,"",workspace+"&task=current",async (url,init) => {
     const json = (data: unknown) => ({ok:true,json:async () => data});
     if (url.pathname === base+"/session") return json({csrf:"test-grant"});
-    if (url.pathname === base+"/tasks") return json(url.searchParams.has("project") ? {items:[current,related]} : {groups:[project]});
+    if (url.pathname === base+"/tasks") return json(url.searchParams.has("project") ? {items:[current,related]} : {groups:[project],pinned:pinned?[current]:[]});
+    if (url.pathname === base+"/task-pin") return json(setPin(JSON.parse(String(init?.body))));
     if (url.pathname === base+"/task-title") return json(rename(JSON.parse(String(init?.body))));
     if (url.pathname === base+"/task" || url.pathname === base+"/focus") return json({task:{...current},turns:[]});
     if (url.pathname === base+"/operation") { sent = JSON.parse(String(init?.body)); return json({status:"accepted"}); }
@@ -1159,16 +1531,17 @@ test("references a task from the list and renames it in place without losing the
   const {document} = f, window = document.defaultView!;
   try {
     const menu = document.querySelector<HTMLElement>(".workspace-reference-menu")!;
-    const row = (id: string) => document.querySelector<HTMLElement>(`[data-session-task="${id}"]`)!;
+    const row = (id: string) => document.querySelector<HTMLElement>(`.session-projects [data-session-task="${id}"]`)!;
+    const pinSection = () => document.querySelector<HTMLElement>(".session-pinned-tasks")!;
+    const pinnedRow = () => pinSection().querySelector<HTMLElement>('[data-session-task="current"]')!;
     const composer = () => document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
     const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
     Object.defineProperty(menu,"getBoundingClientRect",{value:bounds});
-    const context = (id: string) => {
-      const target = row(id);
+    const context = (id: string, target = row(id), pinLabel = "Pin") => {
       Object.defineProperty(target,"getBoundingClientRect",{value:bounds,configurable:true});
       target.querySelector(".session-task-title")!.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
       expect(menu.hidden).toBe(false);
-      expect([...menu.children].map(item => item.textContent)).toEqual(["引用该会话","重命名"]);
+      expect([...menu.children].map(item => item.textContent)).toEqual(["引用该会话","重命名",pinLabel]);
       return [...menu.children] as HTMLButtonElement[];
     };
     const editor = () => document.querySelector<HTMLInputElement>(".session-task-rename")!;
@@ -1187,7 +1560,15 @@ test("references a task from the list and renames it in place without losing the
     expect(rename).not.toHaveBeenCalled();
     expect(editor()).toBeNull();
 
-    context("current")[1]!.click();
+    expect(pinSection().hidden).toBe(true);
+    context("current")[2]!.click();
+    await vi.waitFor(() => expect(pinnedRow()?.getAttribute("aria-current")).toBe("true"));
+    expect(setPin).toHaveBeenCalledWith({task:"current",pinned:true});
+    expect(pinSection().hidden).toBe(false);
+    expect(pinSection().nextElementSibling?.className).toBe("session-projects");
+    expect(row("current").getAttribute("aria-current")).toBe("true");
+
+    context("current", pinnedRow(), "Unpin")[1]!.click();
     const input = editor();
     input.value = "新标题";
     press(input,"Enter",{isComposing:true});
@@ -1195,8 +1576,13 @@ test("references a task from the list and renames it in place without losing the
     press(input,"Enter");
     await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("新标题"));
     expect(rename).toHaveBeenCalledWith({task:"current",title:"新标题"});
-    expect(row("current").querySelector(".session-task-title")?.textContent).toBe("新标题");
+    await vi.waitFor(() => expect(row("current").querySelector(".session-task-title")?.textContent).toBe("新标题"));
     expect(document.title).toContain("新标题");
+    context("current", pinnedRow(), "Unpin")[2]!.click();
+    await vi.waitFor(() => expect(pinnedRow()).toBeNull());
+    expect(setPin).toHaveBeenLastCalledWith({task:"current",pinned:false});
+    expect(pinSection().hidden).toBe(true);
+    expect(row("current").getAttribute("aria-current")).toBe("true");
     press(composer(),"Enter");
     await vi.waitFor(() => expect(sent).toMatchObject({
       task:"current",quotes:[{kind:"reference",source:{sessionId:"related",title:"Related task"}}],
@@ -1209,13 +1595,15 @@ test("browser tab title follows task navigation, prompts and live renaming until
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const project = { id: "project", name: "project", root: "/project", count: 2 };
   const first = { id: "first", title: "第一项任务", promptPreview: "先检查项目", project, workspace };
+  const group = { id: "oc_example", url: "lark://applink.feishu.cn/client/chat/open?openChatId=oc_example" };
   const second = { id: "second", title: "Second task", promptPreview: null, project, workspace, agent: "codex",
-    provider:"openai", model:"test-model", status:"running", metrics:{turnCount:52} };
+    provider:"openai", model:"test-model", status:"running", metrics:{turnCount:52}, feishuGroup: group };
   let signedIn = true;
   const f = client(null, "", "http://localhost"+base, async (url, init) => ({ ok: true, json: async () => {
     if (url.pathname === base+"/session") return signedIn ? { csrf: "test-grant" } : { available: true };
     if (url.pathname === base+"/logout") { signedIn = false; return {}; }
     if (url.pathname === base+"/tasks") return url.searchParams.has("project") ? { items: [first, second] } : { groups: [project] };
+    if (url.pathname === base+"/task-feishu-group") return { group: { ...group, name: "开发项目群" } };
     if (url.pathname === base+"/task" || url.pathname === base+"/focus") {
       const id = url.searchParams.get("task") ?? JSON.parse(String(init?.body)).task;
       const task = id === first.id ? first : second;
@@ -1231,8 +1619,14 @@ test("browser tab title follows task navigation, prompts and live renaming until
     await vi.waitFor(() => expect(document.querySelector("[data-session-task=first]")).not.toBeNull());
     const firstTitle = "第一项任务 · 先检查项目 · project · AgentBot Workspace";
     const secondTitle = "Second task · project · AgentBot Workspace";
+    const groupLink = () => document.querySelector<HTMLAnchorElement>("a.session-chat-group")!;
     click("[data-session-task=first]"); await title(firstTitle);
+    expect(groupLink().hidden).toBe(true);
     click("[data-session-task=second]"); await title(secondTitle);
+    await vi.waitFor(() => expect(groupLink().dataset.tooltip).toBe("开发项目群"));
+    expect(groupLink().textContent).toBe("");
+    expect(groupLink().href).toBe(group.url);
+    expect(groupLink().getAttribute("target")).toBe("_self");
     const headerItems = () => [...document.querySelectorAll('.session-chat-header .session-chat-meta > span:not([hidden])')].map(node=>node.textContent);
     expect(headerItems()).toEqual(["执行中","codex","52 轮"]);
     history.back(); await title(firstTitle);
@@ -1247,8 +1641,9 @@ test("browser tab title follows task navigation, prompts and live renaming until
       metrics: {turnCount:53,totalTokens:1_250_000,storageSize:"12 MB"} }, queued: 0 } }, 2);
     await title("改名 <测试> · 新轮次 · project · AgentBot Workspace");
     expect(headerItems()).toEqual(["执行中","codex","53 轮","1.3M tokens","磁盘 12 MB"]);
-    f.eventSources[0]!.emit("tail", { taskId: second.id, generation, value: { task: { ...second, title: null, promptPreview: null }, queued: 0 } }, 3);
+    f.eventSources[0]!.emit("tail", { taskId: second.id, generation, value: { task: { ...second, title: null, promptPreview: null, feishuGroup: null }, queued: 0 } }, 3);
     await title("project · AgentBot Workspace");
+    expect(groupLink().hidden).toBe(true);
     expect(document.querySelector(".workspace-title")?.textContent).toBe("project · Workspace");
     click("[aria-label='退出工作台']"); await title("AgentBot Workspace");
   } finally { f.document.body.replaceChildren(); }
@@ -1380,7 +1775,7 @@ test("edits a draft annotation in place and sends the updated note with its orig
     const app = document.querySelector<HTMLElement & { sessions: {
       addAnnotation(item:object,task:string):string|undefined;
       editAnnotation(id:string,note:string,task:string):string|undefined;
-      removeAnnotation(id:string,task:string,options?:{fileOnly:boolean}):string|undefined;
+      removeAnnotation(id:string,task:string):string|undefined;
     } }>("agentbot-workspace")!;
     const note = "请解释这里的返回值。";
     expect(app.sessions.addAnnotation({path:"/project/src/example.ts",line:"7–8",wholeLines:true,
@@ -1401,9 +1796,7 @@ test("edits a draft annotation in place and sends the updated note with its orig
     expect(labels[0]?.tooltipDetail()).toBe("/project/src/example.ts · 第 7–8 行\n批注 · "+revised);
     expect(app.sessions.addAnnotation({path:"/project/removed.ts",line:"2",quote:"const value = 1;",note},task.id)).toBeUndefined();
     const cancelledId = document.querySelector<HTMLElement>(".session-draft-images [data-image]:last-child")!.dataset.image!;
-    const chatId = labels[1]!.closest<HTMLElement>("[data-image]")!.dataset.image!;
-    expect(app.sessions.removeAnnotation(chatId,task.id,{fileOnly:true})).toBe("无法移除这条批注。");
-    expect(app.sessions.removeAnnotation(cancelledId,task.id,{fileOnly:true})).toBeUndefined();
+    expect(app.sessions.removeAnnotation(cancelledId,task.id)).toBeUndefined();
     expect(document.querySelector(`[data-image="${cancelledId}"]`)).toBeNull();
     expect([...document.querySelectorAll(".session-annotation-label")]).toEqual(labels);
     expect(payload).toBeUndefined();
@@ -1563,13 +1956,17 @@ test("opens prompt and Markdown images at their DPI-adjusted size and resets dim
     if (url.pathname === base+"/image") return {ok:true,status:206,json:async () => null,arrayBuffer:async () => Uint8Array.from(screenshot).buffer};
     return {ok:true,json:async () => {
       if (url.pathname === base+"/session") return {csrf:"test-grant"};
-      if (url.pathname === base+"/task") return {task,turns:[{id:"turn-1",status:"completed",timeline:[],prompt:"Prompt",promptImages:["/user.png#size=200x120"],
+      if (url.pathname === base+"/task") return {task,turns:[{id:"turn-1",status:"completed",timeline:[],prompt:"Prompt",promptImages:["/user.png#size=200x120","/second.png"],
         answer:{html:`<p><a href="/link"><img src="${local}" alt="示意图"></a><img src="/other.png" alt="默认大小"></p>`}}]};
       return {groups:[]};
     }};
   },"/project",undefined,base);
   try {
-    await vi.waitFor(() => expect(document.querySelectorAll(".session-chat-body img[data-chat-image]")).toHaveLength(3));
+    await vi.waitFor(() => expect(document.querySelectorAll(".session-chat-body img[data-chat-image]")).toHaveLength(4));
+    const prompt = document.querySelector(".session-message.user")!;
+    expect(prompt.firstElementChild?.matches(".session-message-images")).toBe(true);
+    expect(prompt.firstElementChild?.nextElementSibling?.textContent).toBe("Prompt");
+    expect([...prompt.querySelectorAll("img")].map(image => image.getAttribute("src"))).toEqual(["/user.png#size=200x120","/second.png"]);
     const window = document.defaultView!;
     Object.defineProperty(window,"devicePixelRatio",{value:2});
     window.dispatchEvent(new window.Event("resize"));
@@ -2691,6 +3088,15 @@ test("switches between Git scopes and the recorded tool patch in the same Diff t
     expect(f.history.state?.route.tab).toMatchObject({ id:tabId,path:'src/main.ts',kind:'diff',mode:'recorded',patch:reference });
     expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+'/tool' && url.searchParams.get('tool') === 'edit' && url.searchParams.get('patch') === patchId)).toBe(true);
     expect(f.files.querySelectorAll('.file-tab')).toHaveLength(2);
+    const keydown = (target: Element, key: string, modifiers = {}) => target.dispatchEvent(Object.assign(
+      new document.defaultView!.Event('keydown',{bubbles:true,cancelable:true}),{key,...modifiers}));
+    expect(keydown(f.files.querySelector('.content-body')!,'f',{ctrlKey:true})).toBe(false);
+    const search = f.files.querySelector<HTMLInputElement>('.workspace-file-find input')!;
+    search.value = 'name'; search.dispatchEvent(new document.defaultView!.Event('input'));
+    await vi.waitFor(() => expect(f.files.querySelector('.workspace-file-find-count')?.textContent).toBe('1 / 2'));
+    keydown(search,'Enter');
+    expect(f.files.querySelector('.workspace-file-find-count')?.textContent).toBe('2 / 2');
+    keydown(search,'Escape');
     const changeScope = (mode: string) => {
       const select = scope();
       for (const option of select.querySelectorAll('option')) option.toggleAttribute('selected',option.value === mode);
@@ -2800,6 +3206,57 @@ test("shows files and plan separately and acts on the final answer's exact turn"
     await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Branch"));
     expect(mutations()).toEqual([{task:"task-a",turn:"earlier",action:"reset"},{task:"task-a",turn:"earlier",action:"fork"}]);
   } finally { f.document.body.replaceChildren(); }
+});
+
+test("groups turns removed by reset in one initially closed disclosure before new turns", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};
+  const completed = (id: string) => ({id,timeline:[],status:"completed",prompt:id,final:true,answerExport:true,answer:{html:`<p>${id}</p>`}});
+  let reset = false, continued = false;
+  const respond = async (url: URL) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/turn-action") { reset = true; return {id:task.id}; }
+    if (url.pathname === base+"/task") {
+      const turns = [completed("kept"),...(reset ? continued ? [completed("new")] : [] : [completed("old-a"),completed("old-b")])];
+      return {task,head:turns.at(-1)?.id,turns,removedHistory:reset ? {revision:3,anchor:"kept",count:2} : undefined};
+    }
+    if (url.pathname === base+"/reset-history") {
+      expect(url.searchParams.get("revision")).toBe("3");
+      return url.searchParams.has("after") ? {turns:[{...completed("old-b"),removed:true}]}
+        : {turns:[{...completed("old-a"),removed:true}],next:"old-a"};
+    }
+    return {groups:[],entries:[],total:0,page:0,totalPages:1};
+  }});
+  const url = workspace+"&task=task-a&pane=chat";
+  const f = client(null,"",url,respond,"/project",undefined,base);
+  const directTurns = (document: Document) => [...document.querySelectorAll<HTMLElement>(".session-timeline > [data-turn]")].map(node => node.dataset.turn);
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(directTurns(document)).toEqual(["kept","old-a","old-b"]));
+    document.querySelector<HTMLButtonElement>('[data-turn=kept] [data-answer-action=reset]')!.click();
+    await vi.waitFor(() => expect(document.querySelector(".session-removed-history > summary")?.textContent).toBe("重置移除的轮次 · 2"));
+    const group = document.querySelector<HTMLDetailsElement>(".session-removed-history")!;
+    expect(group.hasAttribute("open")).toBe(false);
+    expect(directTurns(document)).toEqual(["kept"]);
+    expect(group.previousElementSibling?.getAttribute("data-turn")).toBe("kept");
+    expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/reset-history")).toBe(false);
+    group.open = true;
+    group.dispatchEvent(new document.defaultView!.Event("toggle"));
+    await vi.waitFor(() => expect(group.querySelector('[data-turn="old-a"]')).not.toBeNull());
+    expect(group.querySelector('[data-answer-action="reset"],[data-answer-action="fork"]')).toBeNull();
+    group.querySelector<HTMLButtonElement>("button.session-more")!.click();
+    await vi.waitFor(() => expect(group.querySelectorAll("[data-turn]")).toHaveLength(2));
+  } finally { f.document.body.replaceChildren(); }
+
+  continued = true;
+  const reopened = client(null,"",url,respond,"/project",undefined,base);
+  try {
+    await vi.waitFor(() => expect(directTurns(reopened.document)).toEqual(["kept","new"]));
+    const group = reopened.document.querySelector(".session-removed-history")!;
+    expect(group.previousElementSibling?.getAttribute("data-turn")).toBe("kept");
+    expect(group.nextElementSibling?.getAttribute("data-turn")).toBe("new");
+    expect(group.hasAttribute("open")).toBe(false);
+  } finally { reopened.document.body.replaceChildren(); }
 });
 
 test("opening execution details at the bottom holds their titles through a delayed tool response", async () => {
@@ -3299,7 +3756,13 @@ test("file and change trees use type icons, changed-file badges and directory co
   const folder=f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!; folder.setAttribute('open',''); folder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.tree-file[data-tooltip="src/main.ts"]')).not.toBeNull());
   for(const [file,type] of [['src/main.ts','typescript'],['src/new.py','python'],['README.md','readme'],['package.json','package'],['config.yaml','config'],['image.svg','image'],['sample.js','javascript'],['unknown.xyz','file']]) expect(f.document.querySelector('.tree-file[data-tooltip="'+file+'"] .file-icon')!.getAttribute('data-type')).toBe(type);
   expect(f.document.querySelector('.tree-file[data-tooltip="src/main.ts"] .change-status')!.textContent).toBe('M'); expect(f.document.querySelector('.tree-file[data-tooltip="src/new.py"] .change-status')!.textContent).toBe('U'); expect(f.document.querySelector('.tree-file[data-tooltip="README.md"] .change-status')).toBeNull();
+  expect(f.document.querySelector('.tree-file[data-file-path="src/main.ts"] .tree-file-name')?.getAttribute('data-git-status')).toBe('M');
+  expect(f.document.querySelector('.tree-file[data-file-path="src/new.py"] .tree-file-name')?.getAttribute('data-git-status')).toBe('U');
+  expect(f.document.querySelector('.tree-file[data-file-path="README.md"] .tree-file-name')?.hasAttribute('data-git-status')).toBe(false);
+  expect(f.document.querySelector('summary[data-tooltip="src"] .tree-directory-name')?.hasAttribute('data-git-status')).toBe(false);
   const search=f.document.querySelector('.file-search input') as HTMLInputElement; search.value='src/main'; search.dispatchEvent(new f.document.defaultView!.Event('input')); await vi.waitFor(()=>expect(f.document.querySelector('details[data-filter-directory="src"] .directory-git-status')!.textContent).toBe('2')); expect(f.document.querySelector('.tree-file .change-status')!.textContent).toBe('M');
+  expect(f.document.querySelector('details[data-filter-directory="src"] .tree-directory-name')?.textContent).toBe('src');
+  expect(f.document.querySelector('.tree-file .tree-file-name')?.getAttribute('data-git-status')).toBe('M');
   (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); const changedFolder=f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!; changedFolder.setAttribute('open',''); changedFolder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.change-file[data-tooltip="src/main.ts"]')).not.toBeNull()); expect(f.document.querySelector('.change-file[data-tooltip="src/main.ts"] .file-icon')!.getAttribute('data-type')).toBe('typescript'); f.document.body.replaceChildren();
 });
 
@@ -3707,7 +4170,7 @@ test("new tabs open a launchpad and project paths without starting terminal requ
   f.document.body.replaceChildren();
 });
 
-test("submitting an external host path replaces the current tab and restores its session-scoped directory", async () => {
+test("submitting an external file path uses the current top-level tab and restores its scoped preview", async () => {
   const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const directory = { id: "b".repeat(32), name: "External", path: "/external" };
   const outside = "/external/src/file.txt", other = "/external/src/other.txt";
@@ -3716,12 +4179,14 @@ test("submitting an external host path replaces the current tab and restores its
     if (url.pathname === appBase + "/tasks") return { groups: [] };
     if (url.pathname === appBase + "/directory") {
       if (init?.method === "POST") {
-        const { address } = JSON.parse(String(init.body));
-        expect([outside, other]).toContain(address);
-        return { ...directory, entry: address === outside ? "src/file.txt" : "src/other.txt" };
+        expect(JSON.parse(String(init.body))).toEqual({ address: outside });
+        return { ...directory, entry: "src/file.txt" };
       }
       expect(url.searchParams.get("local")).toBe(directory.id);
-      return directory;
+      const entry = url.searchParams.get("entry");
+      if (url.searchParams.get("info") === "1") return directory;
+      if (url.searchParams.get("api") === "file") return { html: `<pre>${entry}</pre>` };
+      if (url.searchParams.get("api") === "address") return { exact: entry };
     }
     return { entries: [], total: 0, page: 0, totalPages: 1 };
   } });
@@ -3732,45 +4197,44 @@ test("submitting an external host path replaces the current tab and restores its
     const launch = f.document.querySelector<HTMLElement>(".file-tab.is-active")!.dataset.key;
     f.document.querySelector<HTMLInputElement>(".workspace-address input")!.value = outside;
     submitAddress(f.document);
-    await vi.waitFor(() => expect(f.document.querySelector("iframe")?.getAttribute("title")).toBe("浏览目录 External"));
-    const active = f.document.querySelector<HTMLElement>(".file-tab.is-active")!;
-    expect(active.dataset.key).toBe(launch);
-    const frame = f.document.querySelector("iframe")!, url = new URL(frame.getAttribute("src")!);
-    expect(Object.fromEntries(url.searchParams)).toEqual({ local: directory.id, entry: "src/file.txt", reveal: "1" });
-    expect(f.document.querySelector<HTMLInputElement>(".workspace-address input")!.value).toBe(directory.path);
-    const postMessage = vi.fn();
-    Object.defineProperty(frame, "contentWindow", { value: { postMessage } });
-    frame.dispatchEvent(new f.document.defaultView!.Event("load"));
+    await vi.waitFor(() => expect(f.document.querySelector(".content-body")?.textContent).toBe("src/file.txt"));
+    expect(f.history.state?.route.tab).toMatchObject({ id: launch, kind: "file", path: "src/file.txt", source: "local-" + directory.id });
     f.document.querySelector<HTMLInputElement>(".workspace-address input")!.value = other;
     submitAddress(f.document);
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith({ type: "agentbot-workspace-directory-entry", entry: "src/other.txt" }, "http://localhost"));
-    expect(f.document.querySelectorAll("iframe")).toHaveLength(1);
+    await vi.waitFor(() => expect(f.document.querySelector(".content-body")?.textContent).toBe("src/other.txt"));
+    expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
+    expect(f.document.querySelector("iframe")).toBeNull();
     href = f.document.defaultView!.location.href;
     expect(href).not.toContain("external");
   } finally { f.document.body.replaceChildren(); }
   const restored = client(null, "", href, response, "/project", undefined, appBase);
   try {
-    await vi.waitFor(() => expect(restored.document.querySelector("iframe")?.getAttribute("title")).toBe("浏览目录 External"));
-    expect(new URL(restored.document.querySelector("iframe")!.getAttribute("src")!).searchParams.get("entry")).toBe("src/other.txt");
+    await vi.waitFor(() => expect(restored.document.querySelector(".content-body")?.textContent).toBe("src/other.txt"));
+    expect(restored.document.querySelector(".file-tab.is-active")?.textContent).toContain("other.txt");
   } finally { restored.document.body.replaceChildren(); }
 });
 
-test("opens external chat file links in the sidebar and keeps the line when reusing the directory", async () => {
+test("opens external chat file links in a top-level file tab and reuses it when jumping to another line", async () => {
   const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const address = "/external/src/runtime_limits.h";
   const directory = { id: "c".repeat(32), name: "External", path: "/external", entry: "src/runtime_limits.h" };
   const task = { id:"task-a", title:"Task", project:{name:"project",root:"/project"}, workspace };
   const html = '<p><a href="#L6" data-chat-file="'+address+'">runtime_limits.h</a> <a href="#L9" data-chat-file="'+address+'">another line</a></p>';
   const f = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => {
-    if (url.pathname === appBase+"/directory") {
-      expect(init?.method).toBe("POST");
-      expect(JSON.parse(String(init?.body))).toEqual({ address });
+    if (url.pathname === appBase+"/directory" && init?.method === "POST") {
+      expect(JSON.parse(String(init.body))).toEqual({ address, task: "task-a" });
       return {ok:true,json:async () => directory};
     }
     return {ok:true,json:async () => {
       if (url.pathname === appBase+"/session") return {csrf:"test-grant"};
       if (url.pathname === appBase+"/task") return {task,turns:[{id:"turn-a",status:"completed",startedAt:1,timeline:[],answer:{html}}]};
       if (url.pathname === appBase+"/tasks") return {groups:[]};
+      if (url.pathname === appBase+"/directory" && url.searchParams.get("api") === "file") {
+        expect(url.searchParams.get("task")).toBe("task-a");
+        expect(url.searchParams.get("directory")).toBe(directory.id);
+        expect(url.searchParams.get("entry")).toBe(directory.entry);
+        return {html:'<pre class="code"><code><span class="line" id="L6">example</span><span class="line" id="L9">another line</span></code></pre>'};
+      }
       return {entries:[],total:0,page:0,totalPages:1};
     }};
   },"/project",undefined,appBase);
@@ -3779,48 +4243,37 @@ test("opens external chat file links in the sidebar and keeps the line when reus
     await vi.waitFor(() => expect(links()).toHaveLength(2));
     const click = (link: Element) => link.dispatchEvent(Object.assign(new f.document.defaultView!.Event("click",{bubbles:true,cancelable:true}),{button:0}));
     expect(click(links()[0]!)).toBe(false);
-    await vi.waitFor(() => expect(f.document.querySelector("iframe")?.getAttribute("title")).toBe("浏览目录 External"));
-    const frame = f.document.querySelector("iframe")!, opened = new URL(frame.getAttribute("src")!);
-    expect(opened.searchParams.get("local")).toBe(directory.id);
-    expect(opened.searchParams.get("entry")).toBe(directory.entry);
-    expect(opened.hash).toBe("#L6");
-    const postMessage = vi.fn();
-    Object.defineProperty(frame,"contentWindow",{value:{postMessage}});
-    frame.dispatchEvent(new f.document.defaultView!.Event("load"));
+    await vi.waitFor(() => expect(f.document.querySelector(".content-body #L6")?.textContent).toBe("example"));
+    const tab = f.document.querySelector<HTMLElement>(".file-tab.is-active")!;
+    expect(tab.textContent).toContain("runtime_limits.h");
+    expect(f.history.state?.route.tab).toMatchObject({ id: tab.dataset.key, kind: "file", source: directory.id, hash: "#L6" });
     expect(click(links()[1]!)).toBe(false);
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith(
-      {type:"agentbot-workspace-directory-entry",entry:directory.entry,hash:"#L9"}, "http://localhost"));
-    expect(f.document.querySelectorAll("iframe")).toHaveLength(1);
+    await vi.waitFor(() => expect(f.history.state?.route.tab).toMatchObject({ id: tab.dataset.key, hash: "#L9" }));
+    expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
+    expect(f.document.querySelector("iframe")).toBeNull();
   } finally { f.document.body.replaceChildren(); }
 });
 
-test("an explicitly opened directory file reveals the nested tree row even with a saved collapsed tree", async () => {
-  const url = "http://localhost/workspace/token?path=/project";
-  const storage = new Map([["agentbot-workspace-directory-tree:" + url, JSON.stringify({ v: 1, trees: { files: { expanded: [] } } })]]);
-  const f = client(null, "src/file.txt", url + "&reveal=1", async (request) => ({ ok: true, json: async () => {
-    if (request.searchParams.get("api") === "file") return { html: "<pre>file preview</pre>" };
-    const entries = request.searchParams.get("entry") === "src"
-      ? [{ name: "file.txt", path: "src/file.txt", directory: false }]
-      : [{ name: "src", path: "src", directory: true }];
-    return { entries, page: 0, total: entries.length, totalPages: 1 };
-  } }), "/project", storage, undefined, undefined, false, true);
-  try {
-    await vi.waitFor(() => expect(f.document.querySelector('details[data-directory="src"][open] .tree-file[aria-current="true"]')?.textContent).toBe("file.txt"));
-    expect(f.document.querySelector(".content-body")?.textContent).toBe("file preview");
-    expect(f.files.dataset.view).toBe("content");
-  } finally { f.document.body.replaceChildren(); }
-});
-
-test("task directories replace the launch tab, retain their preview and restore from a task URL", async () => {
+test("a task directory shortcut opens the file tree and its files open in top-level tabs", async () => {
   const appBase = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const directory = { id: "b".repeat(32), name: "Other project", path: "/other/project" };
-  const response = async (url: URL) => ({ ok: true, json: async () => {
+  let panel = { tabs: [] as typeof directory[], active: null as string | null, directories: [directory] };
+  const response = async (url: URL, init?: RequestInit) => ({ ok: true, json: async () => {
     if (url.pathname === appBase + "/session") return { csrf: "test-grant" };
     if (url.pathname === appBase + "/tasks") return { groups: [] };
     if (url.pathname === appBase + "/task") return {
-      task: { id: "task-a", title: "Task A", project: { id: "/project", name: "project", root: "/project" }, workspace, directories: [directory] },
+      task: { id: "task-a", title: "Task A", project: { id: "/project", name: "project", root: "/project" }, workspace, directories: [directory], directoryPanel: panel },
       turns: [],
     };
+    if (url.pathname === appBase + "/directory-panel") {
+      expect(JSON.parse(String(init?.body))).toEqual({ task: "task-a", action: "open-recorded", directory: directory.id });
+      panel = { ...panel, tabs: [directory], active: directory.id };
+      return panel;
+    }
+    if (url.pathname === appBase + "/directory" && url.searchParams.get("directory") === directory.id) {
+      if (url.searchParams.get("api") === "file") return { html: "<pre>file preview</pre>" };
+      return { entries: [{ name: "file.txt", path: "file.txt", directory: false }], total: 1, page: 0, totalPages: 1 };
+    }
     return { entries: [], total: 0, page: 0, totalPages: 1 };
   } });
   const f = client(null, "", workspace + "&task=task-a", response, "/project", undefined, appBase);
@@ -3828,27 +4281,37 @@ test("task directories replace the launch tab, retain their preview and restore 
   try {
     await vi.waitFor(() => expect(f.document.querySelector("agentbot-workspace")?.getAttribute("data-has-task")).toBe("true"));
     f.document.querySelector<HTMLElement>(".new-tab")!.click();
-    const launchId = f.document.querySelector<HTMLElement>(".file-tab.is-active")!.dataset.key;
     const shortcut = f.document.querySelector<HTMLElement>(".launch-directory")!;
     expect(shortcut.textContent).toContain(directory.path);
     shortcut.click();
-    expect(f.history.state?.route.tab).toMatchObject({ kind: "directory", id: launchId });
-    const frame = f.document.querySelector("iframe")!;
-    const target = new URL(frame.getAttribute("src")!);
-    expect(target.pathname).toBe(appBase + "/directory");
-    expect(target.searchParams.get("task")).toBe("task-a");
-    expect(target.searchParams.get("directory")).toBe(directory.id);
-    expect(target.searchParams.has("path")).toBe(false);
-    f.document.querySelector<HTMLElement>(".new-tab")!.click();
-    f.document.querySelector<HTMLElement>(".launch-directory")!.click();
-    expect(f.document.querySelectorAll("iframe")).toHaveLength(1);
-    expect(f.document.querySelector("iframe")).toBe(frame);
+    await vi.waitFor(() => expect(f.document.querySelector(".explorer-directory-tab.is-active")?.textContent).toContain(directory.name));
+    expect(f.files.dataset.view).toBe("list");
+    await vi.waitFor(() => expect(f.document.querySelector('.tree-file[data-file-path="file.txt"]')).not.toBeNull());
+    f.document.querySelector<HTMLElement>('.tree-file[data-file-path="file.txt"]')!.click();
+    await vi.waitFor(() => expect(f.document.querySelector(".content-body")?.textContent).toBe("file preview"));
+    expect(f.history.state?.route.tab).toMatchObject({ kind: "file", path: "file.txt", source: directory.id });
+    expect(f.document.querySelector("iframe")).toBeNull();
     href = f.document.defaultView!.location.href;
   } finally { f.document.body.replaceChildren(); }
   const restored = client(null, "", href, response, "/project", undefined, appBase);
   try {
-    await vi.waitFor(() => expect(restored.document.querySelector("iframe")?.getAttribute("title")).toBe("浏览目录 Other project"));
+    await vi.waitFor(() => expect(restored.document.querySelector(".content-body")?.textContent).toBe("file preview"));
   } finally { restored.document.body.replaceChildren(); }
+});
+
+test("restores regular file tabs from a URL that also contains a retired directory tab", async () => {
+  const saved = new URL("http://localhost/workspace/token?path=/project&kind=directory&entry=" + "a".repeat(32));
+  const file = { id: "1".repeat(16), path: "file.ts" };
+  const directory = { id: "2".repeat(16), path: "a".repeat(32), kind: "directory", directoryEntry: "nested.ts" };
+  saved.hash = "workspace=" + encodeURIComponent(JSON.stringify({ v: 1, tabs: [file, directory], recentTabs: [file.id, directory.id] }));
+  const f = client(null, "", saved.href);
+  try {
+    expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
+    expect(f.document.querySelector(".file-tab")?.textContent).toContain("file.ts");
+    expect(f.history.state?.route).toMatchObject({ view: "list", tab: null });
+    expect(f.document.querySelector("iframe")).toBeNull();
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("explorer directory chooser opens recorded and typed paths, keeps previews distinct and restores the active directory", async () => {
@@ -4046,11 +4509,18 @@ test.each([
   ...['cc','cxx','c++','hh','hxx','h++','ixx','cppm','inl','inc','pyi','pyw','mts','cts','json5','markdown','mdown','mkd','mkdn'].map(extension => ['sample.'+extension,'file','sample.'+extension]),
   ["docs/file.ts", "file", "docs/file.ts"], ["./example.invalid", "file", "example.invalid"],
 ])("address %s detects files or completes a safe web protocol", async (address, kind, target) => {
-  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  (f.document.querySelector(".new-tab") as HTMLElement).click();
-  (f.document.querySelector(".workspace-address input") as HTMLInputElement).value = address;
-  submitAddress(f.document); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(f.history.state!.route.tab).toMatchObject({ kind, path: target }); expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1); f.document.body.replaceChildren();
+  const f = client();
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    f.document.querySelector<HTMLElement>(".new-tab")!.click();
+    f.document.querySelector<HTMLInputElement>(".workspace-address input")!.value = address;
+    submitAddress(f.document);
+    await vi.waitFor(() => {
+      expect(f.files.controllers.size).toBe(0);
+      expect(f.history.state?.route.tab).toMatchObject({ kind, path: target });
+    });
+    expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("launch shortcuts retain exact file matching and keep unsafe addresses out of frames", async () => {
@@ -4157,11 +4627,14 @@ test.each(["/project", "D:/project"])("line addresses display as path:line and r
     const scrollIntoView = vi.mocked(f.document.defaultView!.HTMLElement.prototype.scrollIntoView);
     scrollIntoView.mockClear();
     const reader = f.files.querySelector<HTMLElement>(".content-body")!;
+    expect(reader.querySelector('.workspace-code-scroll #L23 .line-text')?.textContent).toBe('content');
+    const lineLink = reader.querySelector<HTMLElement>('.workspace-code-gutter a[href="#L23"]')!;
     reader.scrollTop = 90;
-    f.document.querySelector<HTMLElement>('#L23 a')!.click();
+    lineLink.click();
     expect(reader.scrollTop).toBe(90);
     expect(scrollIntoView).not.toHaveBeenCalled();
     expect(reader.querySelector(".workspace-anchor")?.id).toBe("L23");
+    expect(lineLink.closest('.workspace-anchor')).not.toBeNull();
     const copied = address().value;
     expect(copied).toBe(`${path}:23`);
     expect(f.history.state?.route.tab).toMatchObject({hash:"#L23"});
@@ -4351,7 +4824,7 @@ test("small project metadata avoids descendant reads and filtering preserves the
 
 test("layout fold buttons and widths survive a copied URL without changing navigation history", async () => {
   const f = client(null, "file.ts"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(f.document.querySelectorAll('[role="separator"]')).toHaveLength(3);
+  expect(f.document.querySelectorAll('[role="separator"][aria-orientation="vertical"]')).toHaveLength(3);
   (f.document.querySelector(".toggle-sidebar") as HTMLElement).click(); (f.document.querySelector(".toggle-explorer") as HTMLElement).click();
   const data = JSON.parse(decodeURIComponent(f.document.defaultView!.location.hash.slice(11))); expect(data.layout).toMatchObject({ sidebarCollapsed: true, explorerCollapsed: true }); expect(f.history.length).toBe(1);
   const url = f.document.defaultView!.location.href; f.document.body.replaceChildren(); const restored = client(null, "", url);
@@ -5006,7 +5479,173 @@ test("finds in the focused file with Ctrl or Command F and navigates loaded, dis
   } finally { document.body.replaceChildren(); }
 });
 
-test("jumps between source ranges and restores same-file history", async () => {
+test("finds deleted, added and distant context matches in a Diff and follows the selected scope", async () => {
+  const header = "diff --git a/file.ts b/file.ts\n";
+  const patch = header + "@@ -1,3 +1,3 @@\n shared [a+b]\n-removed [A+B]\n+added [a+b]\n neutral\n";
+  const distant = " [a+b]".repeat(64);
+  const source = "shared [a+b]\nadded [a+b]\nneutral\n" + "padding\n".repeat(520) + distant;
+  const url = "http://localhost/workspace/token?path=/project&entry=file.ts&kind=diff&pane=files";
+  const f = client(null,"",url,async url => ({ok:true,json:async () => {
+    if (url.searchParams.get("api") === "diff") {
+      const mode = url.searchParams.get("mode");
+      return {html:mode === "all" ? renderGitFileDiff(patch,source) : renderGitFileDiff(header,mode+" [a+b]\n")};
+    }
+    return {entries:[],total:0,page:0,totalPages:1};
+  }}));
+  const {document} = f, window = document.defaultView!;
+  const content = document.querySelector(".content-body")!;
+  const control = document.querySelector<HTMLFormElement>(".workspace-file-find")!;
+  window.getComputedStyle = () => ({lineHeight:"20px"}) as CSSStyleDeclaration;
+  const input = control.querySelector("input")!, count = () => control.querySelector("output")?.textContent;
+  const key = (target: Element, props: object) => {
+    const event = Object.assign(new window.Event("keydown",{bubbles:true,cancelable:true}),props);
+    target.dispatchEvent(event);
+    return event;
+  };
+  const lastJump = () => vi.mocked(window.HTMLElement.prototype.scrollIntoView).mock.contexts.at(-1);
+  try {
+    await vi.waitFor(() => expect(content.querySelector(".workspace-chunked-code .diff-deletion")).not.toBeNull());
+    expect(key(content,{key:"f",metaKey:true}).defaultPrevented).toBe(true);
+    input.value = "[a+b]";
+    input.dispatchEvent(new window.Event("input"));
+    await vi.waitFor(() => expect(count()).toBe("1 / 67"));
+    expect(lastJump()).toBe(content.querySelector("#L1 .diff-text"));
+    key(input,{key:"Enter"});
+    expect(count()).toBe("2 / 67");
+    expect(lastJump()).toBe(content.querySelector("#D2 .diff-text"));
+    key(input,{key:"Enter"});
+    expect(count()).toBe("3 / 67");
+    expect(lastJump()).toBe(content.querySelector("#L2 .diff-text"));
+    control.querySelector<HTMLButtonElement>('[aria-label="上一项匹配"]')!.click();
+    key(input,{key:"Enter",shiftKey:true});
+    key(input,{key:"Enter",shiftKey:true});
+    expect(count()).toBe("67 / 67");
+    expect(lastJump()).toBe(content.querySelector("#L524 .diff-text"));
+    for (const mode of ["staged","unstaged"]) {
+      const select = document.querySelector<HTMLSelectElement>('select[aria-label="Diff 范围"]')!;
+      for (const option of select.options) option.toggleAttribute("selected",option.value === mode);
+      select.dispatchEvent(new window.Event("change"));
+      await vi.waitFor(() => expect(content.querySelector(".diff-text")?.textContent).toBe(mode+" [a+b]"));
+      expect(count()).toBe("1 / 1");
+      expect(input.value).toBe("[a+b]");
+    }
+    expect(f.fetcher.mock.calls.some(([url]) => ["file","find"].includes(url.searchParams.get("api")!))).toBe(false);
+    key(input,{key:"Escape"});
+    expect(control.hidden).toBe(true);
+  } finally { document.body.replaceChildren(); }
+});
+
+test("keeps file find steady on live notices and refreshes the result count quietly when the file changes", async () => {
+  const matches = [1,2,6000].map(line => ({line,column:0,prefix:"",value:"needle",suffix:""}));
+  const html = `<pre class="code"><code>${matches.slice(0,2).map(({line})=>`<span class="line" id="L${line}"><span class="line-text">needle</span></span>`).join("")}</code></pre>`;
+  let fileRevision = "v1", finish: ((response: WorkspaceResponse) => void) | undefined;
+  const json = (data: unknown) => ({ok:true,json:async () => data});
+  const reply = async (url: URL): Promise<WorkspaceResponse> => {
+    if (url.searchParams.get("api") === "file") return json({html,fileRevision,sourceRange:{start:1,end:2,total:10_000}});
+    if (url.searchParams.get("api") === "find") {
+      if (fileRevision === "v1") return json({fileRevision,total:2,start:0,pageSize:64,matches:matches.slice(0,2)});
+      return new Promise(resolve => { finish = resolve; });
+    }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  };
+  const f = client(null,"file.ts",undefined,reply);
+  const { document } = f, window = document.defaultView!;
+  const content = document.querySelector<HTMLElement>(".content-body")!;
+  const form = document.querySelector<HTMLFormElement>(".workspace-file-find")!;
+  const input = form.querySelector("input")!, count = () => form.querySelector("output")?.textContent;
+  const requests = (api: string) => f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === api).length;
+  try {
+    await vi.waitFor(() => expect(content.querySelector("#L2")).not.toBeNull());
+    content.dispatchEvent(Object.assign(new window.Event("keydown",{bubbles:true,cancelable:true}),{key:"f",ctrlKey:true}));
+    input.value = "needle";
+    input.dispatchEvent(new window.Event("input"));
+    await vi.waitFor(() => expect(count()).toBe("1 / 2"));
+    form.querySelector<HTMLButtonElement>('[aria-label="下一项匹配"]')!.click();
+    expect(count()).toBe("2 / 2");
+    const scroll = vi.mocked(window.HTMLElement.prototype.scrollIntoView), jumps = scroll.mock.calls.length;
+    const stream = f.fileEvents[0]!;
+    stream.emit("ready");
+    for (const change of [{git:true},{reset:true},{paths:["file.ts"]}]) {
+      const before = requests("file");
+      stream.emit("change",change);
+      await vi.waitFor(() => expect(requests("file")).toBe(before+1));
+      expect(requests("find")).toBe(1);
+      expect(count()).toBe("2 / 2");
+    }
+    fileRevision = "v2";
+    stream.emit("change",{paths:["file.ts"]});
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(count()).toBe("2 / 2");
+    finish!(json({fileRevision,total:3,start:0,pageSize:64,matches}));
+    await vi.waitFor(() => expect(count()).toBe("2 / 3"));
+    expect(requests("find")).toBe(2);
+    expect(scroll.mock.calls).toHaveLength(jumps);
+    expect(form.querySelector("input")).toBe(input);
+    expect(input.value).toBe("needle");
+  } finally { document.body.replaceChildren(); }
+});
+
+test("seeds file find from a single code line and browses search history without losing the draft", async () => {
+  const historyKey = "agentbot-workspace-file-find-history";
+  const storage = new Map([[historyKey, JSON.stringify(["most recent", "older"])]]);
+  const f = client(null,"","http://localhost/workspace/token?path=/project&entry=file.ts&pane=files",async url => ({
+    ok:true,json:async () => {
+      const api = url.searchParams.get("api");
+      if (api === "find") return {total:0,start:0,pageSize:20,matches:[]};
+      if (api === "file") return {html:'<pre class="code"><code><span class="line" id="L1"><span class="line-text"> <b>selected</b> </span></span><span class="line" id="L2"><span class="line-text">another line</span></span></code></pre>'};
+      return {entries:[],total:0,page:0,totalPages:1};
+    },
+  }),"/project",storage);
+  const {document} = f, window = document.defaultView!;
+  const content = document.querySelector(".content-body")!;
+  const form = document.querySelector<HTMLFormElement>(".workspace-file-find")!;
+  const input = form.querySelector("input")!;
+  const key = (target: Element, props: object) => {
+    const event = Object.assign(new window.Event("keydown",{bubbles:true,cancelable:true}),props);
+    target.dispatchEvent(event);
+    return event;
+  };
+  const selection = (startContainer: Node, endContainer: Node, text: string) => {
+    window.getSelection = () => ({rangeCount:1,isCollapsed:false,getRangeAt:() => ({startContainer,endContainer}),toString:() => text}) as unknown as Selection;
+  };
+  const searched = () => f.fetcher.mock.calls.map(([url]) => url.searchParams.get("find")).filter(Boolean);
+  try {
+    await vi.waitFor(() => expect(content.querySelector("#L2 .line-text")).not.toBeNull());
+    const first = content.querySelector("#L1 .line-text")!, second = content.querySelector("#L2 .line-text")!;
+    selection(first.firstChild!,second.firstChild!,"selected another line");
+    key(content,{key:"f",ctrlKey:true});
+    expect(form.hidden).toBe(false);
+    expect(input.value).toBe("");
+    expect(searched()).toEqual([]);
+    key(input,{key:"Escape"});
+
+    selection(first.firstChild!,first.lastChild!," selected ");
+    key(content,{key:"f",metaKey:true});
+    expect(input.value).toBe(" selected ");
+    await vi.waitFor(() => expect(searched()).toEqual([" selected "]));
+    expect(key(input,{key:"ArrowUp"}).defaultPrevented).toBe(true);
+    expect(input.value).toBe("most recent");
+    await vi.waitFor(() => expect(searched().at(-1)).toBe("most recent"));
+    key(input,{key:"ArrowUp"});
+    expect(input.value).toBe("older");
+    key(input,{key:"ArrowDown"});
+    expect(input.value).toBe("most recent");
+    key(input,{key:"ArrowDown"});
+    expect(input.value).toBe(" selected ");
+    await vi.waitFor(() => expect(searched()).toEqual([" selected ","most recent"," selected "]));
+    expect(JSON.parse(storage.get(historyKey)!)).toEqual([" selected ","most recent","older"]);
+
+    key(input,{key:"Escape"});
+    window.getSelection = () => null;
+    key(content,{key:"f",ctrlKey:true});
+    key(input,{key:"ArrowUp"});
+    expect(input.value).toBe(" selected ");
+    key(input,{key:"ArrowDown"});
+    expect(input.value).toBe("");
+  } finally { document.body.replaceChildren(); }
+});
+
+test("opens distant line addresses and restores same-file history without a range toolbar", async () => {
   const f = client(null,"","http://localhost/workspace/token?path=/project&entry=large.ts&pane=files",async input => ({
     ok:true, json:async () => {
       if (input.searchParams.get("api") !== "file") return {entries:[],total:0,page:0,totalPages:1,repository:true};
@@ -5024,15 +5663,10 @@ test("jumps between source ranges and restores same-file history", async () => {
     if (Number.isFinite(line)) content.scrollTop = Math.max(0,8+(line-.5)*19.8-content.clientHeight/2);
   });
   await vi.waitFor(() => expect(content.querySelector("#L1")).toBeTruthy());
-  expect(f.document.querySelector(".workspace-source-range")?.textContent).toContain("1–2048 / 16384 行");
+  expect(f.document.querySelector('[aria-label="源码分段"]')).toBeNull();
   address.value = "large.ts:14001"; submitAddress(f.document);
   await vi.waitFor(() => expect(content.querySelector(".workspace-anchor")?.id).toBe("L14001"));
   expect(f.document.defaultView!.HTMLElement.prototype.scrollIntoView).toHaveBeenCalledWith({block:"center"});
-  expect(f.document.querySelector(".workspace-source-range")?.textContent).toContain("12289–14336 / 16384 行");
-  f.document.querySelector<HTMLElement>('[aria-label="下一段源码"]')!.click();
-  await vi.waitFor(() => expect(content.querySelector(".workspace-anchor")?.id).toBe("L14337"));
-  f.history.back();
-  await vi.waitFor(() => expect(content.querySelector(".workspace-anchor")?.id).toBe("L14001"));
   f.history.back();
   await vi.waitFor(() => expect(content.querySelector("#L1")).toBeTruthy());
   expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
@@ -5072,6 +5706,44 @@ test("prefetches source near the edge while keeping the file scroll offset and h
   expect(f.history.length).toBe(history);
   expect(f.history.state?.route.tab).toMatchObject({hash:undefined});
   f.document.body.replaceChildren();
+});
+
+test.each([
+  ["diff", ".content-body .workspace-notice"],
+  ["file", ".workspace-source-status"],
+  ["file", ".content-toolbar .launch-hint"],
+])("dismisses %s notice %s without affecting the preview or reopening on the next refresh", async (kind, selector) => {
+  let text = "预览条幅提醒";
+  const url = "http://localhost/workspace/token?path=/project&entry=file.ts&pane=files&kind="+kind;
+  const f = client(null,"",url,async input => ({ok:true,json:async () => {
+    if (["file","diff"].includes(input.searchParams.get("api")!)) {
+      const code = '<pre class="code"><code><span class="line" id="L1"><span class="line-text">预览内容</span></span></code></pre>';
+      if (selector.endsWith(".launch-hint")) return {html:code,gitError:text};
+      const html = '<div class="workspace-notice">'+text+'</div>'+code;
+      return kind === "diff" ? {html} : {html,sourceRange:{start:1,end:1,total:1}};
+    }
+    return {entries:[],total:0,page:0,totalPages:1};
+  }}));
+  try {
+    const notice = () => f.document.querySelector<HTMLElement>(selector)!;
+    const content = () => f.document.querySelector(".content-body .line-text")?.textContent;
+    await vi.waitFor(() => expect(notice().textContent).toContain(text));
+    const button = notice().querySelector<HTMLButtonElement>('.workspace-notice-close[aria-label="关闭提醒"]')!;
+    expect(button.type).toBe("button");
+    expect(notice().hidden).toBe(false);
+    button.click();
+    expect(notice().hidden).toBe(true);
+    expect(content()).toBe("预览内容");
+    refreshPreview(f.files);
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    expect(notice().hidden).toBe(true);
+    expect(notice().querySelectorAll(".workspace-notice-close")).toHaveLength(1);
+
+    text = "另一条提醒";
+    refreshPreview(f.files);
+    await vi.waitFor(() => expect(notice().textContent).toContain(text));
+    expect(notice().hidden).toBe(false);
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("keeps long Diff previews searchable and navigates changes across rendering chunks", async () => {
@@ -5185,6 +5857,7 @@ test("summarizes mixed Git states without losing staged and unstaged description
   (f.document.querySelector('[data-list="changes"]') as HTMLElement).click();
   await vi.waitFor(() => expect(f.document.querySelectorAll(".change-status")).toHaveLength(states.length));
   expect([...f.document.querySelectorAll(".change-status")].map((status) => status.textContent)).toEqual(states.map(([, code]) => code));
+  expect([...f.document.querySelectorAll(".change-name")].map((name) => name.getAttribute("data-git-status"))).toEqual(states.map(([, code]) => code));
   expect(f.document.querySelector('.change-file[data-tooltip="1.txt"] .change-status')!.getAttribute("data-tooltip")).toBe("已暂存 · 新增 / 未暂存 · 修改");
   expect(f.document.querySelector('.change-file[data-tooltip="3.txt"] .change-status')!.getAttribute("data-kind")).toBe("deleted");
   expect(f.document.querySelectorAll('[data-kind="conflict"]')).toHaveLength(7); f.document.body.replaceChildren();
@@ -5303,7 +5976,7 @@ test("pins tabs in a separate icon rail, restores the pin on reload and keeps it
     await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   } finally { f.document.body.replaceChildren(); }
 
-  const reloaded = client(null,"",saved,undefined,"/project",undefined,undefined,undefined,false,false,{language:"en-US"});
+  const reloaded = client(null,"",saved,undefined,"/project",undefined,undefined,undefined,false,{language:"en-US"});
   try {
     const selected = reloaded.document.querySelector<HTMLElement>('.file-pinned-tabs [role=tab]')!;
     expect(selected.dataset.tabPath).toBe("one.ts");
@@ -5426,29 +6099,45 @@ test.each(["file-tabs", "explorer-directory-tabs", "session-draft-images"])("sho
   expect(f.document.querySelector(".workspace-scrollbars")).toBeNull();
 });
 
-test.each(['x','y'])("overlay scrollbar %s tracks seek and drag without moving the other axis or losing pointer capture", async axis => {
+test.each(['x','code-x','narrow-code-x','y'])("overlay scrollbar %s tracks seek and drag without moving the other axis or losing pointer capture", async variant => {
   const f = client(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
-  const node = f.document.querySelector('.content-body') as HTMLElement, window = f.document.defaultView!, app = f.document.querySelector('agentbot-workspace')!;
-  Object.defineProperties(node,{clientWidth:{get:()=>200},clientHeight:{get:()=>120},scrollWidth:{get:()=>1000},scrollHeight:{get:()=>600},clientLeft:{get:()=>0},clientTop:{get:()=>0}});
-  node.getBoundingClientRect=()=>({left:10,top:20,right:210,bottom:140} as DOMRect); node.scrollLeft=axis==='x'?0:17; node.scrollTop=axis==='y'?0:23;
+  const reader = f.document.querySelector('.content-body') as HTMLElement, window = f.document.defaultView!, app = f.document.querySelector('agentbot-workspace')!;
+  const narrow = variant === 'narrow-code-x', code = narrow || variant === 'code-x', axis = variant === 'y' ? 'y' : 'x';
+  const left = variant === 'code-x' ? 60 : 10;
+  if (narrow) Object.defineProperty(window,'innerWidth',{value:390,configurable:true});
+  let node = reader;
+  if (code) {
+    reader.innerHTML = '<div class="workspace-code-layout"><div class="workspace-code-scroll"></div><pre class="workspace-code-gutter"></pre></div>';
+    node = reader.querySelector(narrow ? '.workspace-code-layout' : '.workspace-code-scroll')!;
+    Object.defineProperties(reader,{clientWidth:{get:()=>250},clientHeight:{get:()=>120},scrollWidth:{get:()=>250},scrollHeight:{get:()=>600},clientLeft:{get:()=>0},clientTop:{get:()=>0}});
+    reader.getBoundingClientRect=()=>({left:10,top:20,right:260,bottom:140} as DOMRect);
+    reader.scrollTop=23;
+  }
+  Object.defineProperties(node,{clientWidth:{get:()=>200},clientHeight:{get:()=>code?600:120},scrollWidth:{get:()=>1000},scrollHeight:{get:()=>600},clientLeft:{get:()=>0},clientTop:{get:()=>0}});
+  node.getBoundingClientRect=()=>({left,top:20,right:left+200,bottom:code?620:140} as DOMRect); node.scrollLeft=axis==='x'?0:17; node.scrollTop=axis==='y'||code?0:23;
   Object.defineProperty(window,'innerHeight',{value:800,configurable:true});
-  window.getComputedStyle=(target:Element)=>({overflowX:target===node?'auto':'visible',overflowY:target===node?'auto':'visible'} as CSSStyleDeclaration);
+  window.getComputedStyle=(target:Element)=>({overflowX:target===node||target===reader?'auto':'visible',overflowY:target===reader?'auto':target===node?'hidden':'visible'} as CSSStyleDeclaration);
   const pointer=(target:Element,type:string,coordinate:number,id=7,relatedTarget:Element|null=null)=>{
     const event=new window.Event(type,{bubbles:true,cancelable:true});
     Object.assign(event,{pointerId:id,pointerType:'mouse',button:0,clientX:axis==='x'?coordinate:204,clientY:axis==='y'?coordinate:134,relatedTarget}); target.dispatchEvent(event); return event;
   };
   node.dispatchEvent(new window.Event('pointerover',{bubbles:true}));
-  const overlay=()=>f.document.querySelector('.workspace-scrollbar[data-region=content]'); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
+  const overlay=()=>f.document.querySelector<HTMLElement>(`.workspace-scrollbar[data-region=${code?'code':'content'}]`); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
   const track=overlay()!.querySelector('.scrollbar-track-'+axis) as HTMLElement & {setPointerCapture(id:number):void;hasPointerCapture(id:number):boolean;releasePointerCapture(id:number):void};
+  if (code) {
+    expect(overlay()!.style.left).toBe(left+'px');
+    expect(track.style.left).toBe('2px'); expect(track.style.top).toBe('108px');
+    expect(track.style.width).toBe('184px');
+  }
   let captured:number|undefined; track.setPointerCapture=vi.fn(id=>{captured=id;}); track.hasPointerCapture=id=>captured===id; track.releasePointerCapture=vi.fn(()=>{captured=undefined;});
   pointer(node,'pointerout',0,7,track); pointer(track,'pointerover',0); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
-  const property=axis==='x'?'scrollLeft':'scrollTop', other=axis==='x'?'scrollTop':'scrollLeft', maximum=axis==='x'?800:480, midpoint=axis==='x'?104:74;
+  const property=axis==='x'?'scrollLeft':'scrollTop', other=axis==='x'?'scrollTop':'scrollLeft', maximum=axis==='x'?800:480, midpoint=axis==='x'?left+94:74;
   const historyLength=f.history.length; expect(pointer(track,'pointerdown',midpoint).defaultPrevented).toBe(true); expect(node[property]).toBe(maximum/2); expect(captured).toBe(7);
   expect(app.classList.contains('is-scrollbar-dragging')).toBe(true);
   pointer(track,'pointermove',3000,8); expect(node[property]).toBe(maximum/2);
   pointer(track,'pointermove',-3000); pointer(track,'pointermove',3000);
   expect(node[property]).toBe(maximum/2); await vi.waitFor(()=>expect(node[property]).toBe(maximum));
-  expect(node[other]).toBe(axis==='x'?23:17); expect(f.history.length).toBe(historyLength);
+  expect((code?reader:node)[other]).toBe(axis==='x'?23:17); expect(f.history.length).toBe(historyLength);
   pointer(track,'pointerout',0); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
   pointer(track,'pointermove',-3000);
   pointer(track,'pointerup',0,8); expect(captured).toBe(7); expect(node[property]).toBe(maximum);
@@ -5458,7 +6147,7 @@ test.each(['x','y'])("overlay scrollbar %s tracks seek and drag without moving t
   node.scrollLeft=0; node.scrollTop=0; node.dispatchEvent(new window.Event('pointerover',{bubbles:true})); await vi.waitFor(()=>expect(overlay()).not.toBeNull());
   const thumbTrack=overlay()!.querySelector('.scrollbar-track-'+axis) as typeof track;
   thumbTrack.setPointerCapture=vi.fn(); thumbTrack.hasPointerCapture=()=>false; thumbTrack.releasePointerCapture=vi.fn();
-  const initial=axis==='x'?22:32; pointer(thumbTrack,'pointerdown',initial); expect(node[property]).toBe(0);
+  const initial=axis==='x'?left+12:32; pointer(thumbTrack,'pointerdown',initial); expect(node[property]).toBe(0);
   pointer(thumbTrack,'pointermove',initial+(axis==='x'?72:40)); await vi.waitFor(()=>expect(node[property]).toBe(maximum/2));
   pointer(thumbTrack,'pointerup',initial); f.document.body.replaceChildren();
 });

@@ -8,6 +8,7 @@ import path from "node:path";
 import { z } from "zod";
 import hljs from "highlight.js/lib/common";
 import MarkdownIt from "markdown-it";
+import { detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
 import { CSV_PREVIEW_CSS, renderCsvPreview, csvSourcePreview } from "./CsvPreview.js";
 import { GIT_DIFF_PREVIEW_CSS, readGitFileDiff, renderGitFileDiff } from "./GitDiffPreview.js";
 import { renderWorkspacePage, WORKSPACE_ICON, WORKSPACE_ICON_NAME, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
@@ -18,7 +19,9 @@ import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
 import { WorkspaceSourcePreview, type WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
 import { searchWorkspaceText } from "./WorkspaceTextSearch.js";
 import { readWebPageTitle } from "./WebPageTitle.js";
-import { WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceGitStatus, readWorkspaceChanges, readWorkspaceFileVersions, createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceChange } from "./WorkspaceFiles.js";
+import { WORKSPACE_COMMIT_ID, WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceGitStatus, readWorkspaceChanges,
+  readWorkspaceFileVersions, readWorkspaceGitGraph, readWorkspaceCommitFiles, readWorkspaceCommitVersions,
+  createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
 import {
@@ -50,6 +53,8 @@ const WORKSPACE_QUERY = z.object({
   page: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
   line: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER).default(1),
   mode: z.enum(["all", "staged", "unstaged"]).default("all"), original: z.string().optional(),
+  commit: z.string().regex(WORKSPACE_COMMIT_ID).optional(),
+  baseline: z.union([z.literal("HEAD"), z.string().regex(WORKSPACE_COMMIT_ID)]).optional(),
   source: z.literal("1").optional(),
   prefetch: z.enum(["0", "1"]).optional(), query: z.string().trim().max(160).optional(),
   find: z.string().min(1).max(1024).regex(/^[^\r\n\x00]+$/u).optional(),
@@ -521,6 +526,22 @@ export class LocalFileViewerServer {
     } catch { return undefined; }
   }
 
+  createWorkspaceEntryUrl(directory?: string, taskId?: string): string | undefined {
+    if (!this.address) return undefined;
+    const projectUrl = directory && !detectProjectlessWorkspace(directory) ? this.createWorkspaceUrl(directory) : undefined;
+    if (projectUrl) {
+      if (!taskId) return projectUrl;
+      const url = new URL(projectUrl);
+      url.searchParams.set("list", "changes");
+      if (this.workspaceAppBase) url.searchParams.set("task", taskId);
+      return url.toString();
+    }
+    if (!this.workspaceAppBase) return undefined;
+    const url = new URL(this.address.publicBaseUrl);
+    url.pathname = this.workspaceAppBase;
+    return url.toString();
+  }
+
   serveWorkspaceChatImage(request: IncomingMessage, response: ServerResponse, root: string, entry: string): void {
     const file = resolveWorkspacePath(root, entry);
     const stat = fs.statSync(file);
@@ -670,13 +691,8 @@ export class LocalFileViewerServer {
       eventsUrl.searchParams.set("events", "1");
       if (snapshot.previewCursor !== undefined) eventsUrl.searchParams.set("after", String(snapshot.previewCursor));
       const language = detectTurnPreviewLanguage(request.headers["accept-language"]);
-      const projectWorkspaceUrl = snapshot.projectCwd ? this.createWorkspaceUrl(snapshot.projectCwd) : undefined;
-      const workspaceUrl = projectWorkspaceUrl ? new URL(projectWorkspaceUrl) : undefined;
-      workspaceUrl?.searchParams.set("list", "changes");
-      if (this.workspaceAppBase && snapshot.sessionId) workspaceUrl?.searchParams.set("task", snapshot.sessionId);
       const html = renderTurnPreviewPage({
         state: snapshot,
-        workspaceUrl: workspaceUrl?.toString(),
         eventsUrl: eventsUrl.toString(),
         scriptPath: `${this.basePath}/assets/turn-preview.js`.replace(/\/{2,}/gu, "/"),
         localFileUrl: (filePath, options) => this.createFileUrl(filePath, undefined, options),
@@ -1126,8 +1142,7 @@ export class LocalFileViewerServer {
       if (response.headersSent) throw error;
       const status = this.workspaceErrorStatus(error);
       const message = status < 500 && error instanceof Error ? error.message : "暂时无法打开此目录，请重试。";
-      if (url.searchParams.has("api")) this.sendWorkspaceJson(response, status, { error: message }, request.method === "HEAD");
-      else this.sendHtml(response, status, errorPage("无法打开任务目录", message), request.method === "HEAD", "embedded");
+      this.sendWorkspaceJson(response, status, { error: message }, request.method === "HEAD");
     }
   }
 
@@ -1144,13 +1159,14 @@ export class LocalFileViewerServer {
     const origin = scopedBase?.origin ?? (request.headers.host === published.host ? published.origin : directWorkspaceOrigin(request));
     const workspaceUrl = scopedBase?.href ?? this.createWorkspaceUrl(root, origin)!;
     if (!url.searchParams.get("api")) {
-      this.sendHtml(response, 200, renderWorkspacePage(root, workspaceUrl, this.basePath + "/assets/workspace.js",
-        scopedBase ? undefined : this.workspaceAppBase, Boolean(scopedBase)), headOnly, scopedBase ? "embedded" : true);
+      if (scopedBase) throw new WorkspaceError("请在工作台文件区打开此目录。", 404);
+      this.sendHtml(response, 200, renderWorkspacePage(root, workspaceUrl, this.basePath + "/assets/workspace.js", this.workspaceAppBase), headOnly, true);
       return;
     }
     const parsed = WORKSPACE_QUERY.safeParse(Object.fromEntries(url.searchParams));
     if (!parsed.success) throw new WorkspaceError("工作台参数无效：" + parsed.error.issues.map((issue) => issue.message).join("；"));
-    const { api, entry, page, line, mode, original, prefetch, query, instance, refresh, source, find } = parsed.data;
+    const { api, entry, page, line, mode, original, prefetch, query, instance, refresh, source, find, commit, baseline } = parsed.data;
+    const selectedBase = baseline === "HEAD" ? undefined : baseline;
     if (scopedBase && (api === "terminal" || api === "web-title")) throw new WorkspaceError("该目录只支持文件浏览。", 404);
     if (api === "events") {
       if (request.headers["sec-fetch-site"] === "cross-site" || (request.headers.origin && request.headers.origin !== origin)) {
@@ -1164,7 +1180,8 @@ export class LocalFileViewerServer {
       if (refresh) this.workspaceFileEvents.invalidateGit(root);
       const read = api === "tree" ? readWorkspaceEntries : readWorkspaceChanges;
       const data = await read(root, entry, page, {
-        prefetch: prefetch === "1" && request.headers["save-data"] !== "on", query, readGitStatus: () => this.workspaceFileEvents.gitStatus(root),
+        prefetch: prefetch === "1" && request.headers["save-data"] !== "on", query,
+        readGitStatus: () => this.workspaceFileEvents.gitStatus(root, api === "changes" ? selectedBase : undefined),
       });
       if (!headOnly && !query && page === 0) {
         this.workspaceFileEvents.watchDirectory(root, entry);
@@ -1174,7 +1191,7 @@ export class LocalFileViewerServer {
       return;
     }
     if (api === "changes-summary") {
-      const { changes, repository, branch, notice } = await this.workspaceFileEvents.gitStatus(root);
+      const { changes, repository, branch, notice } = await this.workspaceFileEvents.gitStatus(root, selectedBase);
       this.sendWorkspaceJson(response, 200, { totalChanges: changes.length, repository, branch, notice }, headOnly, request);
       return;
     }
@@ -1193,17 +1210,34 @@ export class LocalFileViewerServer {
       else this.sendWorkspaceJson(response, 200, {}, true);
       return;
     }
+    if (api === "git-graph" || api === "commit-files") {
+      if (api === "commit-files" && !commit) throw new WorkspaceError("请选择一个提交。");
+      const data = api === "git-graph" ? await readWorkspaceGitGraph(root, page) : await readWorkspaceCommitFiles(root, commit!);
+      this.sendWorkspaceJson(response, 200, data, headOnly, request);
+      return;
+    }
     if (api === "diff") {
-      const versions = await readWorkspaceFileVersions(root, entry, mode, original);
-      const file = resolveWorkspacePath(root, entry, true);
+      if (baseline && (commit || mode !== "all")) throw new WorkspaceError("基线仅支持与当前工作区比较。");
+      let previousPath = original;
+      if (baseline) {
+        resolveWorkspacePath(root, entry, true);
+        const { changes } = await this.workspaceFileEvents.gitStatus(root, selectedBase, false);
+        const normalize = (value: string) => process.platform === "win32" ? value.replaceAll("\\", "/").toLowerCase() : value;
+        previousPath = changes.find(change => normalize(change.path) === normalize(entry))?.originalPath;
+      }
+      const versions = commit ? await readWorkspaceCommitVersions(root, entry, commit, original)
+        : await readWorkspaceFileVersions(root, entry, mode, previousPath, selectedBase);
+      const file = commit ? entry : resolveWorkspacePath(root, entry, true);
       const before = classifyContentSample(versions.before, true), after = classifyContentSample(versions.after, true);
       let html: string;
       if (before.kind === "binary" || after.kind === "binary") html = '<div class="workspace-notice">这个文件是二进制格式，无法显示文本 Diff。</div>';
       else {
         const previous = decodeText(versions.before, before.encoding, true), current = decodeText(versions.after, after.encoding, true);
-        html = renderWorkspaceDiff(await createWorkspaceDiff(root, previous, current), current, (value) => highlightTextLines(value, file));
+        const emptyNotice = commit || baseline ? (previousPath ? `路径变更 ${escapeHtml(previousPath)} → ${escapeHtml(entry)}，文件内容相同。`
+          : commit ? "这个提交中的该文件没有文本差异。" : "此文件与所选基线没有文本差异。") : undefined;
+        html = renderWorkspaceDiff(await createWorkspaceDiff(root, previous, current), current, (value) => highlightTextLines(value, file), emptyNotice);
       }
-      this.sendWorkspaceJson(response, 200, { html, canViewFile: versions.canViewFile }, headOnly, request);
+      this.sendWorkspaceJson(response, 200, { html, canViewFile: versions.canViewFile, ...(baseline ? { original: previousPath } : {}) }, headOnly, request);
       return;
     }
     if (api !== "file" && api !== "raw" && api !== "find") throw new WorkspaceError("工作台接口不存在。", 404);
@@ -1215,6 +1249,7 @@ export class LocalFileViewerServer {
       return;
     }
     const classification = classifyFileContent(file, stat.size);
+    const fileRevision = classification.kind === "text" ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` : undefined;
     if (api === "find") {
       if (!find) throw new WorkspaceError("请输入要查找的文字。");
       if (classification.kind !== "text") throw new WorkspaceError("当前文件没有可搜索的文本内容。", 415);
@@ -1223,7 +1258,7 @@ export class LocalFileViewerServer {
       response.once("close", cancel);
       try {
         const results = await searchWorkspaceText(file, classification.encoding, find, page, controller.signal);
-        this.sendWorkspaceJson(response, 200, results, false);
+        this.sendWorkspaceJson(response, 200, { ...results, fileRevision }, false);
       } catch (error) {
         if (!controller.signal.aborted) throw error;
       } finally {
@@ -1262,7 +1297,7 @@ export class LocalFileViewerServer {
       const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
       change = (await readWorkspaceGitStatus(root)).changes.find(item => normalize(item.path) === normalize(relative));
     } catch (error) { gitError = error instanceof Error ? error.message : String(error); }
-    this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), canTogglePreview, sourceRange, change, gitError }, headOnly, request);
+    this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), canTogglePreview, sourceRange, change, gitError, fileRevision }, headOnly, request);
   }
 
   private renderWorkspaceMarkdown(root: string, file: string, value: string, workspaceUrl: string): string {
@@ -1397,12 +1432,12 @@ export class LocalFileViewerServer {
     stream.pipe(response);
   }
 
-  private sendHtml(response: ServerResponse, status: number, html: string, headOnly = false, workspace: boolean | "embedded" = false): void {
+  private sendHtml(response: ServerResponse, status: number, html: string, headOnly = false, workspace = false): void {
     const body = Buffer.from(html, "utf8");
     setSecurityHeaders(response);
     // External frame redirects must not expose privileged viewer documents.
-    response.setHeader("X-Frame-Options", workspace === "embedded" ? "SAMEORIGIN" : "DENY");
-    if (workspace) response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data: blob:; media-src 'self'; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors " + (workspace === "embedded" ? "'self'" : "'none'"));
+    response.setHeader("X-Frame-Options", "DENY");
+    if (workspace) response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data: blob:; media-src 'self'; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
     else response.setHeader("Content-Security-Policy", String(response.getHeader("Content-Security-Policy")).replace("frame-ancestors 'self'", "frame-ancestors 'none'"));
     response.statusCode = status;
     response.setHeader("Cache-Control", "no-store");
