@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.28-alpha.3] - 2026-12-09
+
 - Browse Git history in Workspace Graph, open immutable historical file diffs, and use a commit as the working-tree comparison baseline. Search source and Diff views with selection-based queries and per-browser search history.
 
 - Improve Workspace task and file navigation: pin and reference tasks, restore scoped file tabs, browse reset history separately, and select Agents and Providers in draft menus.
