@@ -46,6 +46,7 @@ import { detectProjectlessWorkspace } from "./ProjectlessWorkspace.js";
 import { threadWriterLockPath } from "./ThreadWriterProcess.js";
 import { assertProviderSettingsApplied, PROVIDER_SWITCH_BUSY, PROVIDER_SWITCH_EMPTY, ProviderSwitchError, providerSwitchFailure } from "./ProviderSwitch.js";
 import { fetchProviderModels, type ProviderModelConfig } from "./ProviderModels.js";
+import { rolloutHistoryStorageBytes, rolloutStorageBytes } from "./RolloutStorage.js";
 
 const WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS = [
   "When capturing any screenshot on Windows, use one fresh process and make it Per-Monitor DPI Aware V2 before loading System.Windows.Forms, System.Drawing, or UI Automation, and before calling any screen, window, or bounds API.",
@@ -1463,7 +1464,7 @@ export class CodexRuntime implements AgentRuntime {
         compactionId: mapped.compactionId,
         timestampMs: mapped.timestampMs,
         turnCount: session.turnCount,
-        storageBytes: rolloutStorageBytes(session.rolloutPath),
+        storageBytes: rolloutHistoryStorageBytes(session.rolloutPath, session.remoteSessionId),
       });
     } else if (mapped.kind === "agent_message_phase") {
       session.messagePhases.set(mapped.itemId, mapped.phase);
@@ -1659,6 +1660,7 @@ export class CodexRuntime implements AgentRuntime {
     if (response.thread.id !== session.remoteSessionId) throw new Error("App Server 返回了不同的任务 ID，未恢复会话。");
     assertProviderSettingsApplied(response, { modelProvider: session.modelProvider });
     session.workspaceSandboxPolicy = workspaceSandboxFromResponse(response.sandbox);
+    session.rolloutPath = stringValue(response.thread.path)?.trim() || session.rolloutPath;
   }
 
   private async turnSandboxPolicy(session: CodexSession, client: AppServerClient): Promise<TurnSandboxPolicy> {
@@ -1688,6 +1690,7 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   private reconcileThreadSnapshot(session: CodexSession, thread: ThreadReadResponse["thread"]): void {
+    session.rolloutPath = stringValue(thread.path)?.trim() || session.rolloutPath;
     const turns = Array.isArray(thread.turns) ? thread.turns : [];
     const latest = turns.at(-1);
     const latestInProgress = [...turns].reverse().find((turn) => turn.status === "inProgress");
@@ -2086,16 +2089,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
-}
-
-function rolloutStorageBytes(filePath: string | undefined): number | undefined {
-  if (!filePath) return undefined;
-  try {
-    const stats = statSync(filePath);
-    return stats.isFile() ? stats.size : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function fallbackProviderModel(

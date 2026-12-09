@@ -1066,6 +1066,57 @@ describe("CodexRuntime", () => {
     });
   });
 
+  test("reports only the inherited prefix plus current fork growth during compaction", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-fork-compaction-"));
+    const rollout = path.join(dir, "fork.jsonl");
+    const client = new FakeAppServerClient();
+    client.forkResult = {
+      thread: { id: "thr_forked", path: rollout }, model: "gpt-test", reasoningEffort: "medium",
+    };
+    const input = {
+      localSessionId: "s1", remoteSessionId: "thr_1", lastTurnId: "source_turn",
+      agentName: "codex", cwd: dir, permissionMode: "auto" as const,
+    };
+    const runtime = new CodexRuntime(provider(client), logger());
+    const resumed = new CodexRuntime(provider(client), logger());
+    try {
+      await runtime.forkSession(input);
+      // The fork is allowed to return before the child rollout is materialized.
+      const header = JSON.stringify({
+        type: "session_meta",
+        payload: { id: "thr_forked", history_mode: "paginated",
+          history_base: { thread_id: "thr_1", end_byte_offset: 64_000 } },
+      }) + "\n";
+      fs.writeFileSync(rollout, header);
+      const turnId = await runtime.startTurn("s1", "Continue the fork");
+      const events: RuntimeEvent[] = [];
+      runtime.onEvent((event) => events.push(event));
+      const item = { type: "contextCompaction", id: "compact_1" };
+      client.emit("item/started", { threadId: "thr_forked", turnId, item });
+      const growth = '{"type":"compacted"}\n';
+      fs.appendFileSync(rollout, growth);
+      client.emit("item/completed", { threadId: "thr_forked", turnId, item });
+      expect(events.filter((event) => event.type === "context_compaction")).toMatchObject([
+        { phase: "started", storageBytes: 64_000 + Buffer.byteLength(header) },
+        { phase: "completed", storageBytes: 64_000 + Buffer.byteLength(header + growth) },
+      ]);
+      // A restart can recover the same baseline without Agent Bot metadata or another Fork.
+      client.resumeResult = client.forkResult;
+      await resumed.resumeSession({ ...input, remoteSessionId: "thr_forked", activeTurnId: turnId });
+      const resumedEvents: RuntimeEvent[] = [];
+      resumed.onEvent((event) => resumedEvents.push(event));
+      client.emit("item/started", { threadId: "thr_forked", turnId, item: { ...item, id: "compact_2" } });
+      expect(resumedEvents).toContainEqual(expect.objectContaining({
+        type: "context_compaction", storageBytes: 64_000 + Buffer.byteLength(header + growth),
+      }));
+      expect(client.requests.some(({ method }) => method === "thread/turns/list")).toBe(false);
+    } finally {
+      resumed.close();
+      runtime.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("creates a thread and emits active turn deltas and completion", async () => {
     const client = new FakeAppServerClient();
     const runtime = new CodexRuntime(provider(client), logger());
