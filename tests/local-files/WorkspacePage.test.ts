@@ -446,7 +446,13 @@ function submitAddress(document: Document) { const input = document.querySelecto
 type WorkspaceHistoryState = { workspace: string; index: number; url?: string; route: { pane: string; listMode: string; view: string; tab: { path: string; kind: string; mode: string; original?: string } | null }; position: { listScrollTop: number } };
 type WorkspaceResponse = { ok: boolean; status?: number; headers?: Headers; json(): Promise<unknown> };
 function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL, init?: RequestInit) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>(), appBase?: string, sessionStorage = new Map<string,string>(), mobile = false, locale?: { language?: string; platform?: string }) {
-  const { document, window } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js", appBase));
+  const { document, window: domWindow } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js", appBase));
+  // LinkeDOM proxies window properties to globalThis; delayed callbacks need their own history and storage.
+  const window = new Proxy({} as typeof domWindow, {
+    get: (target, key, receiver) => key === "window" || key === "self" ? receiver
+      : Reflect.has(target, key) ? Reflect.get(target, key, receiver) : Reflect.get(domWindow, key),
+  });
+  Object.defineProperty(document, "defaultView", { value: window });
   window.requestAnimationFrame = (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()),0) as unknown as number;
   window.cancelAnimationFrame = (id: number) => clearTimeout(id);
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
