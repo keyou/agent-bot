@@ -24,7 +24,7 @@ interface Project {
   heartbeat?: NodeJS.Timeout;
   gitRevision: number;
   directories: Map<string, fs.FSWatcher>;
-  status?: { expires: number; revision: number; pending: GitStatus };
+  statuses: Map<string, { expires: number; revision: number; pending: GitStatus }>;
 }
 
 function gitMetadata(entry: string): boolean {
@@ -42,7 +42,7 @@ export class WorkspaceFileEvents {
       throw new WorkspaceError("项目实时连接较多，请稍后重试。", 429);
     }
     if (!project) {
-      project = { root, responses: new Set(), watchers: [], paths: new Set(), git: false, reset: false, gitRevision: 0, directories: new Map() };
+      project = { root, responses: new Set(), watchers: [], paths: new Set(), git: false, reset: false, gitRevision: 0, directories: new Map(), statuses: new Map() };
       this.projects.set(root, project);
       this.startWatching(project);
     }
@@ -57,17 +57,22 @@ export class WorkspaceFileEvents {
     response.write("retry: 2500\nevent: ready\ndata: {}\n\n");
   }
 
-  gitStatus(root: string): GitStatus {
+  gitStatus(root: string, baseline?: string, lineStats = true): GitStatus {
     const project = this.projects.get(root);
-    if (!project) return readWorkspaceGitStatus(root, { lineStats: true });
-    if (project.status) {
-      const { expires, pending, revision } = project.status;
+    const read = () => readWorkspaceGitStatus(root, { lineStats, baseline });
+    if (!project) return read();
+    const key = baseline ?? "HEAD", cached = project.statuses.get(key);
+    if (cached) {
+      const { expires, pending, revision } = cached;
       if (revision === project.gitRevision && expires > Date.now()) return pending;
-      if (expires === Infinity) return pending.then(() => this.gitStatus(root), () => this.gitStatus(root));
+      if (expires === Infinity) return pending.then(() => this.gitStatus(root, baseline, lineStats), () => this.gitStatus(root, baseline, lineStats));
     }
-    const pending = readWorkspaceGitStatus(root, { lineStats: true });
-    const item = project.status = { expires: Infinity, revision: project.gitRevision, pending };
-    void pending.then(() => { item.expires = Date.now() + GIT_CACHE_MS; }, () => { if (project.status === item) project.status = undefined; });
+    if (!lineStats) return read();
+    const pending = read(), item = { expires: Infinity, revision: project.gitRevision, pending };
+    project.statuses.delete(key);
+    project.statuses.set(key, item);
+    if (project.statuses.size > 4) project.statuses.delete(project.statuses.keys().next().value!);
+    void pending.then(() => { item.expires = Date.now() + GIT_CACHE_MS; }, () => { if (project.statuses.get(key) === item) project.statuses.delete(key); });
     return pending;
   }
 
