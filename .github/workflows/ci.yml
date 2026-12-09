@@ -11,18 +11,23 @@ permissions:
 
 jobs:
   test:
-    name: Node ${{ matrix.node }} on ${{ matrix.os }}
+    name: Node ${{ matrix.node }} on ${{ matrix.os }}${{ matrix.shard && format(' / shard {0}/2', matrix.shard) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os:
           - ubuntu-latest
-          - windows-latest
           - macos-latest
         node:
           - 22
           - 24
+        include:
+          # Use separate disks while keeping one Vitest worker per Windows runner.
+          - { os: windows-latest, node: 22, shard: 1 }
+          - { os: windows-latest, node: 22, shard: 2 }
+          - { os: windows-latest, node: 24, shard: 1 }
+          - { os: windows-latest, node: 24, shard: 2 }
 
     steps:
       - uses: actions/checkout@v6
@@ -34,6 +39,18 @@ jobs:
 
       - run: npm ci
       - run: npm test
+        if: matrix.os != 'windows-latest'
+
+      - name: Run Windows unit test shard
+        if: matrix.os == 'windows-latest'
+        shell: cmd
+        run: npm run test:unit -- --shard=${{ matrix.shard }}/2
+
+      - run: npm run test:process
+        if: matrix.os == 'windows-latest' && matrix.shard == 2
+
+      - run: npm run test:render
+        if: matrix.os == 'windows-latest' && matrix.shard == 2
 
   package:
     name: Verify npm package

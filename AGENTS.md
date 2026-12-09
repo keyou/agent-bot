@@ -44,6 +44,8 @@ npm run package:smoke
 
 Release preparation requires a clean worktree. `npm run release` prepares the next Alpha by default. `npm run release:stable` can promote the current Alpha directly even when `Unreleased` is empty; when starting from an existing stable version, it still requires non-empty `Unreleased` notes before preparing the next stable patch.
 
+Run focused tests, typecheck, and package smoke before pushing a release. The local full suite can run while GitHub CI is in progress; do not report completion until the required verification finishes. CI runs all compatibility and package checks before automatically publishing the verified npm tarball. Each Windows Node version runs two unit shards on separate runners, with process and render tests on the second shard; keep the one-worker Windows limit. A successful npm upload does not guarantee immediate registry visibility. Confirm the intended dist-tag and tarball before reporting that the version is installable.
+
 Useful runtime commands after building:
 
 ```powershell
@@ -142,6 +144,7 @@ If work touches screenshot capture on Windows, use a fresh helper process, enabl
 ## Before Handoff
 
 - Check `git status --short` and do not overwrite unrelated user changes.
+- For visual changes, inspect the actual rendered UI at the relevant viewport sizes and correct visible issues before handing it off.
 - Run the most relevant tests for the files changed.
 - Run `npm run typecheck` for TypeScript changes.
 - Run `npm test` and `npm run build` for broad runtime, CLI, state, or packaging changes.
