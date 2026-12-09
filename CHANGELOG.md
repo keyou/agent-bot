@@ -6,6 +6,16 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Browse Git history in Workspace Graph, open immutable historical file diffs, and use a commit as the working-tree comparison baseline. Search source and Diff views with selection-based queries and per-browser search history.
+
+- Improve Workspace task and file navigation: pin and reference tasks, restore scoped file tabs, browse reset history separately, and select Agents and Providers in draft menus.
+
+- Open Workspace directly from a Feishu progress card or with `/workspace`. Create and open a private Feishu group for a Workspace task. Sync new messages only: earlier Workspace turns and queued prompts stay local, including after a restart.
+
+- Show inherited and current rollout storage together in context compaction notices for Forks without counting writes made to the source after the fork point.
+
+- Split Windows CI unit tests across two runners per Node version while retaining one worker per runner and all process, render, and package checks.
+
 ## [0.1.28-alpha.2] - 2026-12-08
 
 - Add whole-file text search to Workspace file previews, including matches beyond the preview limit. Navigate paged results, jump to source lines, and show excerpts for matches outside the rendered range.
