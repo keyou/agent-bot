@@ -517,6 +517,13 @@
     const path = directory.replace(/[\\/]$/u,'')+'/'+entry;
     return isWindowsRoot(directory) ? path.replaceAll('/','\\') : path;
   };
+  const annotationEntry = (address,root) => {
+    if (!root) return;
+    const windows = isWindowsRoot(root);
+    const path = windows ? address.replaceAll('\\','/') : address;
+    const prefix = (windows ? root.replaceAll('\\','/') : root).replace(/\/$/u,'')+'/';
+    if (projectPath(path,root).startsWith(projectPath(prefix,root))) return relativePath(path.slice(prefix.length));
+  };
   const fileReference = (directory,path,original) => {
     if (!path || !directory && !absoluteFilePath(path)) return;
     return {path:annotationPath(directory,path),originalPath:original && (directory || absoluteFilePath(original)) ? annotationPath(directory,original) : undefined};
@@ -575,8 +582,9 @@
       selectionActions.hidden = true; selectionActions.setAttribute('role','group'); selectionActions.setAttribute('aria-label','选区操作');
       const button = this.button = iconControl('button','annotation','添加批注','workspace-annotation');
       button.type = 'button';
+      button.setAttribute('aria-keyshortcuts','Enter');
       button.onpointerdown = event => event.preventDefault();
-      button.onclick = () => this.open();
+      button.onclick = () => { if (!selectionActions.hidden) this.open(this.offer); };
       const quote = iconControl('button','quote','引用该选区','workspace-add-reference');
       quote.type = 'button'; quote.onpointerdown = event => event.preventDefault();
       quote.onclick = () => this.addReference(this.selectionReference(this.offer),this.offer?.task);
@@ -627,7 +635,7 @@
       window.addEventListener('pointerup',this.endSelection,{signal});
       window.addEventListener('pointercancel',this.endSelection,{signal});
       window.addEventListener('blur',this.endSelection,{signal});
-      document.addEventListener('keydown',this.extendSelection,{signal});
+      document.addEventListener('keydown',this.selectionKeyDown,{signal});
       document.addEventListener('keyup',this.finishKeyboardSelection,{signal});
       app.addEventListener('pointermove',this.inspectOffer,{signal});
       app.addEventListener('pointerleave',event => {
@@ -678,7 +686,24 @@
       if (event.pointerType === 'mouse') this.offerPointer = event;
       this.selectionChanged();
     };
-    extendSelection = event => {
+    selectionKeyDown = event => {
+      if (event.key === 'Enter') {
+        if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat
+          || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey
+          || this.entry || this.pointer !== undefined || this.keyboard || !this.referenceMenu.hidden
+          || this.app.querySelector('dialog[open]')) return;
+        const target = event.target;
+        if (target?.closest?.('input,textarea,select,[contenteditable]:not([contenteditable=false])')) return;
+        const selected = this.selection();
+        if (!selected?.content.clientHeight) return;
+        if (target !== document.body && target !== document.documentElement && !selected.content.contains(target)) return;
+        const control = target?.closest?.('button,a[href],summary,[role=button]');
+        if (control && !selected.range.intersectsNode(control)) return;
+        if (this.open({...selected,range:selected.range.cloneRange(),selectedText:selected.range.toString()})) {
+          event.preventDefault(); event.stopPropagation();
+        }
+        return;
+      }
       if (event.key === 'Escape') this.hideNote();
       if (!event.shiftKey || !['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(event.key)
         || event.target.closest?.('textarea,input,[contenteditable=true]')) return;
@@ -927,15 +952,15 @@
       if (codeRows?.length === 0) return;
       return {range,backward,codeRows,content,preview,anchorKind:tab.kind,tab,directory,task};
     }
-    open() {
-      const selected = this.offer;
-      if (!selected || this.entry || this.selectionActions.hidden) return;
+    open(selected) {
+      if (!selected || this.entry) return false;
       const {label,turn,selectedText,task,content,range,codeRows,tab,preview,anchorKind} = selected;
       const annotation = label ? {label,turn,quote:selectedText} : annotationQuote(selected);
-      if (!annotation?.quote.trim()) return;
+      if (!annotation?.quote.trim()) return false;
       const anchor = annotationAnchor(range,annotationRoot(preview),anchorKind);
       if (preview.parentElement?.classList.contains('workspace-code-scroll')) anchor.codeOnly = true;
       this.openEditor({annotation:{...annotation,anchor},task,content,range,codeRows,tab});
+      return true;
     }
     openNote() {
       const selected = this.visibleAnnotations.find(mark => mark.id === this.noteMark?.id);
@@ -1458,7 +1483,7 @@
     };
     focus = event => {
       const node = this.control(event.target);
-      if (node && node !== this.tip && node.matches(':focus-visible')) {
+      if (node && node !== this.tip && !node.hasAttribute('data-tooltip-hover-only') && node.matches(':focus-visible')) {
         this.focused = node; this.schedule(node,0);
       }
     };
@@ -4935,12 +4960,19 @@
       let id; try { id = decodeURIComponent(tab.hash.slice(1)); } catch { return; }
       let target = document.getElementById(id);
       if (target && !this.content.contains(target)) target = [...this.content.querySelectorAll('[id]')].find(node => node.id === id);
+      const anchorLine = /^([LD])([1-9]\d*)$/u.exec(id);
+      if (!target && anchorLine) {
+        const [,side,number] = anchorLine;
+        if (side === 'D' && tab.kind === 'diff') target = this.content.querySelector(`pre.git-diff .line[data-old-line="${number}"]`);
+        if (side === 'L' && tab.kind === 'file') target = [...this.content.querySelectorAll('.markdown-body [data-source-start][data-source-end]')]
+          .find(node => Number(node.dataset.sourceStart) <= Number(number) && Number(number) <= Number(node.dataset.sourceEnd));
+      }
       if (target) {
         target.classList.add('workspace-anchor');
         target.gutterLine?.classList.add('workspace-anchor');
         if (tab.requestedHash && this.content.clientHeight > 0) {
           if (tab.kind === 'diff' && this.diffBlocks.includes(target)) this.content.scrollTop = this.diffBlockScrollTops([target])[0];
-          else target.scrollIntoView({block:line === undefined ? 'start' : 'center'});
+          else target.scrollIntoView({block:anchorLine ? 'center' : 'start'});
           this.saveScroll();
         }
       }
@@ -5907,26 +5939,50 @@
       const files = this.filesPanel;
       if (!this.taskId) return;
       if (kind === 'file' && localAddress(entry)) { void this.openChatLocalFile(files,entry,hash); return; }
+      this.chatFileJump = undefined;
       if (!patch && (!files.previewApi(source) || source && !files.previewRoot(source))) return;
       this.navigate(() => {
         this.selectPane('files');
         files.openFile(entry,kind,original,hash,undefined,source,patch);
       });
     }
-    async openChatLocalFile(files,address,hash) {
+    openQuoteFile({path,line,originalLine,originalPath}) {
+      const number = Number((originalLine || line)?.split('–')[0]);
+      const hash = Number.isSafeInteger(number) && number > 0 ? '#'+(originalLine?'D':'L')+number : undefined;
+      if (!originalLine) { this.openChatFile(path,'file',hash); return; }
+      if (localAddress(path)) void this.openChatLocalFile(this.filesPanel,path,hash,'diff',originalPath);
+      else this.openChatFile(path,'diff',hash,undefined,originalPath);
+    }
+    openQuoteWeb(url) {
+      try {
+        const address = webAddress(url);
+        this.navigate(() => {
+          this.selectPane('files');
+          this.filesPanel.openFile(address,'web');
+        });
+      } catch (error) { this.sessions.setChatError(error.message); }
+    }
+    async openChatLocalFile(files,address,hash,kind = 'file',originalPath) {
       const sessions = this.sessions, task = this.taskId;
-      if (!sessions) return;
-      const active = () => this.isConnected && this.filesPanel === files && this.taskId === task;
+      if (!sessions || !task) return;
+      const jump = this.chatFileJump = {};
+      const active = () => this.isConnected && this.filesPanel === files && this.taskId === task && this.chatFileJump === jump;
       try {
         await sessions.sessionCheck;
         if (!active()) return;
-        if (!sessions.csrf) { sessions.showLogin(() => { if (active()) void this.openChatLocalFile(files,address,hash); }); return; }
-        const {directory,entry,source} = await files.resolveLocalDirectory(address);
+        if (!sessions.csrf) { sessions.showLogin(() => { if (active()) void this.openChatLocalFile(files,address,hash,kind,originalPath); }); return; }
+        // A deleted file can still be opened as a Diff through a known task directory.
+        const scoped = kind === 'diff' && [undefined,...files.resolvedDirectories.keys(),...(files.taskDirectories ?? []).map(item => item.id)]
+          .map(source => ({source,root:files.previewRoot(source)}))
+          .sort((a,b) => (b.root?.length ?? 0)-(a.root?.length ?? 0))
+          .find(({root}) => annotationEntry(address,root));
+        const {directory,entry,source} = scoped ? {entry:annotationEntry(address,scoped.root),source:scoped.source} : await files.resolveLocalDirectory(address);
         if (!active()) return;
-        if (!entry) { await files.openDirectoryInTree(directory); return; }
+        if (!entry) { if (directory) await files.openDirectoryInTree(directory); return; }
+        const original = originalPath && annotationEntry(originalPath,files.previewRoot(source));
         this.navigate(() => {
           this.selectPane('files');
-          files.openFile(entry,'file',undefined,hash,undefined,source);
+          files.openFile(entry,kind,original,hash,undefined,source);
         });
       } catch (error) {
         if (active()) sessions.setChatError(error.message);

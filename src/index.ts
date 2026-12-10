@@ -357,7 +357,8 @@ if (localFileViewer && feishuOutbound) {
     owner: () => config.feishu.userOpenId,
     password: browserPassword,
     isAppServer: (name) => config.agents[name]?.kind === "app-server",
-    sessionStorageBytes: (task) => runtimes.forAgent(task.agentName).getSessionStorageBytes?.(task.localSessionId),
+    sessionStorageBytes: (task) => runtimes.forAgent(task.agentName)
+      .getSessionStorageBytes?.(task.localSessionId, task.remoteSessionId),
     safeRestartStatus: () => safeRestart.status,
     canSubmit: () => serverReady && !shuttingDown && controller.acceptingInboundMessages,
   });

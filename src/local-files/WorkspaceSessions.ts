@@ -91,7 +91,7 @@ const directoryPanelCommand = z.discriminatedUnion("action", [
 const imageQuery = z.object({ task: id.optional(), entry: imageEntry, proof: z.string().regex(/^[A-Za-z0-9_-]{43}$/u) });
 const selection = z.object({ page: key, task: id.optional(), generation: z.int().nonnegative(), anchor: id.optional() }).strict();
 const newTask = z.object({ request: key, title: z.string().trim().max(200), agent: id,
-  directory: imageEntry.optional(), provider: id.optional(), model: id.optional(), thinking: id.optional() }).strict();
+  sourceTask: id.optional(), directory: imageEntry.optional(), provider: id.optional(), model: id.optional(), thinking: id.optional() }).strict();
 const taskSetting = z.object({ task: id, setting: z.enum(["model", "thinking"]), value: id }).strict();
 const taskPin = z.object({ task: id, pinned: z.boolean() }).strict();
 const taskPinKind = "workspace-task-pin";
@@ -210,7 +210,7 @@ interface WorkspaceSessionOptions {
   getFeishuGroupName?(chatId: string): Promise<string | undefined>;
   logger: Pick<Logger, "warn">;
 }
-type ConversationMetrics = ReturnType<StateStore["workspaceConversationMetrics"]> & { storageSize?: string };
+type ConversationMetrics = Omit<ReturnType<StateStore["refreshTaskMetrics"]>, "storageBytes"> & { storageSize?: string };
 class RequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
@@ -226,7 +226,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private readonly failures: { address: string; at: number }[] = [];
   private readonly rendered = new Map<string, { html: string }>();
   private readonly attachmentSizes = new Map<string, [number, number] | null>();
-  private readonly metricsCache = new Map<string, { head?: string; expires: number; value: ConversationMetrics }>();
+  private readonly metricsCache = new Map<string, { head?: string; remoteSessionId?: string; expires: number; value: ConversationMetrics }>();
   private readonly groupNameLoads = new Map<string, Promise<void>>();
   private catalogue = 0;
   private catalogueHash = "";
@@ -430,8 +430,11 @@ export class WorkspaceSessions implements LocalFileViewerService {
         };
         if (alreadyCreated()) return;
         const cwd = input.directory ? (await resolveWorkspaceDirectoryAddress(input.directory, { directoryOnly: true })).root : undefined;
+        const source = input.sourceTask ? store.getSession(input.sourceTask) : undefined;
+        const inherited = source && this.eligible(source) && source.agentName === input.agent ? source : undefined;
         let model = input.model, thinking = input.thinking;
-        if (input.provider || model || thinking) {
+        const sameSettings = inherited && input.provider === inherited.modelProvider && model === inherited.model && thinking === inherited.reasoningEffort;
+        if (!sameSettings && (input.provider || model || thinking)) {
           const settings = await this.options.controller.controlWorkspaceDraftSettings(input.agent, input.provider);
           if (input.provider && settings.provider !== input.provider) throw new RequestError(400, "当前 Agent 不支持选中的 Provider。");
           const selected = settings.models.find((item) => item.id === (model ?? settings.model))
@@ -448,7 +451,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
         }
         if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
         if (alreadyCreated()) return;
-        this.options.controller.controlCreateWorkspaceTask(localId, grant.owner, input.title, input.agent, cwd, model, thinking, input.provider);
+        const permissionMode = inherited ? inherited.permissionMode ?? "auto" : undefined;
+        this.options.controller.controlCreateWorkspaceTask(localId, grant.owner, input.title, input.agent, cwd, model, thinking, input.provider, permissionMode);
         store.setTaskMetadata(localId, "workspace-create", "request", fingerprint);
         this.json(response, 201, { id: localId });
       });
@@ -1003,13 +1007,14 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private conversationMetrics(task: SessionRecord, head: string | undefined): ConversationMetrics {
     const session = task.localSessionId;
     const now = Date.now(), cached = this.metricsCache.get(session);
-    if (cached && cached.head === head && cached.expires > now) return cached.value;
-    const bytes = this.options.sessionStorageBytes?.(task);
-    const value = { ...this.options.store.workspaceConversationMetrics(session, head),
-      storageSize: bytes === undefined ? undefined : formatStorageSize(bytes) };
+    if (cached && cached.head === head && cached.remoteSessionId === task.remoteSessionId && cached.expires > now) {
+      return cached.value;
+    }
+    const { storageBytes, ...conversation } = this.options.store.refreshTaskMetrics(task, head, this.options.sessionStorageBytes?.(task));
+    const value = { ...conversation, storageSize: storageBytes === undefined ? undefined : formatStorageSize(storageBytes) };
     this.metricsCache.delete(session);
     if (this.metricsCache.size >= 64) this.metricsCache.delete(this.metricsCache.keys().next().value!);
-    this.metricsCache.set(session, { head, expires: now + 5_000, value });
+    this.metricsCache.set(session, { head, remoteSessionId: task.remoteSessionId, expires: now + 5_000, value });
     return value;
   }
   private requireBranchTurn(task: SessionRecord, turn: string, includeRemoved = false): string | undefined {
@@ -1174,8 +1179,11 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const fileDetails = offset === 0 && files?.length ? this.toolFiles(task, state.projectCwd ?? task.cwd, files) : {};
     if (page) {
       if (revision && revision !== page.revision) throw new RequestError(409, "工具日志已更新，请从开头重新读取。");
-      const { toolKind, files: _files, ...text } = page;
-      return { ...formatWorkspaceToolPage(text, offset, toolKind), ...fileDetails, partial: false };
+      const { toolKind, imagePath, files: _files, ...text } = page;
+      const savedImagePath = imagePath ?? (activity?.kind === "tool" ? activity.tool.imagePath : undefined);
+      const image = offset === 0 ? this.toolImage(task, state.projectCwd ?? task.cwd, toolKind, savedImagePath,
+        page.remaining.includes("command") ? undefined : page.command) : undefined;
+      return { ...formatWorkspaceToolPage(text, offset, toolKind), ...fileDetails, image, partial: false };
     }
     if (activity?.kind !== "tool") {
       throw new RequestError(404, state.historyDetailError ?? "未保存该工具的执行记录。");
@@ -1189,7 +1197,16 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const partial = Boolean(state.previewJournal || state.historyDetail === "summary");
     const pageText = { command: fields.command.slice(offset, end), output: fields.output.slice(offset, end), error: fields.error.slice(offset, end),
       remaining, next: remaining.length ? end : undefined, outputIsError: outputIsError || undefined };
-    return { ...formatWorkspaceToolPage(pageText, offset, tool.kind), ...fileDetails, partial, reason: partial ? state.historyDetailError : undefined };
+    const image = offset === 0 ? this.toolImage(task, state.projectCwd ?? task.cwd, tool.kind, tool.imagePath, tool.command) : undefined;
+    return { ...formatWorkspaceToolPage(pageText, offset, tool.kind), ...fileDetails, image, partial, reason: partial ? state.historyDetailError : undefined };
+  }
+  private toolImage(task: SessionRecord, cwd: string, kind: string | undefined, imagePath?: string, command?: string) {
+    if (kind !== "image_view") return undefined;
+    const recorded = imagePath || /^view_image (.+)$/su.exec(command ?? "")?.[1];
+    if (!recorded || !imageEntry.safeParse(recorded).success) return undefined;
+    const file = path.resolve(cwd, recorded);
+    const url = this.imageUrl(file, task, { absolute: true });
+    return { path: file, src: url ? url.pathname + url.search : undefined };
   }
   private toolFiles(task: SessionRecord, cwd: string, files: NonNullable<ToolState["files"]>) {
     const primary = this.project(task).root;
@@ -1235,15 +1252,16 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private imageProof(root: string, entry: string, task?: SessionRecord): string {
     return createHmac("sha256", this.imageSecret).update(JSON.stringify([root, entry, task?.localSessionId])).digest("base64url");
   }
-  private imageUrl(file: string, task?: SessionRecord): URL | undefined {
-    const root = this.imageRoot(task);
+  private imageUrl(file: string, task?: SessionRecord, options?: { absolute: true }): URL | undefined {
     if (!path.isAbsolute(file)) return;
-    const entry = path.relative(root, file).split(path.sep).join("/");
-    if (entry === ".." || entry.startsWith("../") || path.isAbsolute(entry) || !imageEntry.safeParse(entry).success) return;
+    const root = options?.absolute ? path.parse(file).root : this.imageRoot(task);
+    const relative = path.relative(root, file).split(path.sep).join("/");
+    const entry = options?.absolute ? file : relative;
+    if (relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) || !imageEntry.safeParse(entry).success) return;
     const url = new URL(this.base); url.pathname += "/image";
     url.searchParams.set("entry", entry);
     if (task) url.searchParams.set("task", task.localSessionId);
-    url.searchParams.set("proof", this.imageProof(root, entry, task));
+    url.searchParams.set("proof", this.imageProof(root, relative, task));
     return url;
   }
   private attachments(task: SessionRecord, paths: unknown): (string | null)[] | undefined {
@@ -1325,12 +1343,15 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private serveImage(request: IncomingMessage, response: ServerResponse, params: URLSearchParams): void {
     const { task: taskId, entry, proof } = parse(imageQuery, Object.fromEntries(params));
     const task = taskId ? this.task(taskId) : undefined;
-    const root = this.imageRoot(task);
-    if (!timingSafeEqual(Buffer.from(proof), Buffer.from(this.imageProof(root, entry, task)))) {
+    // Absolute links are issued only for recorded tool images and must carry the task's proof.
+    const absolute = path.isAbsolute(entry);
+    const root = absolute && task ? path.parse(entry).root : this.imageRoot(task);
+    const relative = absolute && task ? path.relative(root, entry).split(path.sep).join("/") : entry;
+    if (!timingSafeEqual(Buffer.from(proof), Buffer.from(this.imageProof(root, relative, task)))) {
       throw new RequestError(403, "聊天图片链接无效。");
     }
     this.headers(response);
-    try { this.viewer.serveWorkspaceChatImage(request, response, root, entry); }
+    try { this.viewer.serveWorkspaceChatImage(request, response, root, relative); }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (error instanceof WorkspaceError || code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") {

@@ -56,8 +56,8 @@ function newField(): FieldIndex { return { length: 0, checkpoints: [], hash: cre
 function copyField(field: FieldIndex): FieldIndex {
   return { ...field, hash: field.hash.copy(), checkpoints: [...field.checkpoints] };
 }
-type Entry = { end: number; through: number; index: ToolIndex; found: boolean; fileId: string; toolKind?: string; files?: ToolState["files"] };
-type Page = Texts & { remaining: Field[]; next?: number; revision: string; toolKind?: string; outputIsError?: boolean; files?: ToolState["files"] };
+type Entry = { end: number; through: number; index: ToolIndex; found: boolean; fileId: string; toolKind?: string; files?: ToolState["files"]; imagePath?: string };
+type Page = Texts & { remaining: Field[]; next?: number; revision: string; toolKind?: string; outputIsError?: boolean; files?: ToolState["files"]; imagePath?: string };
 
 /** Indexes recent tool reads by range, without retaining log text or rebuilding the full Turn. */
 export class TurnToolTextReader {
@@ -121,7 +121,8 @@ export class TurnToolTextReader {
       ...toolTextFields.map((field) => index[field].checkpoints[0]?.offset ?? -1),
     ])).digest("base64url");
     return { ...page, remaining, revision, next: remaining.length ? offset + limit : undefined,
-      toolKind: entry.toolKind, files: offset === 0 ? entry.files : undefined, outputIsError: sameError && index.output.length > 0 || undefined };
+      toolKind: entry.toolKind, files: offset === 0 ? entry.files : undefined, imagePath: offset === 0 ? entry.imagePath : undefined,
+      outputIsError: sameError && index.output.length > 0 || undefined };
   }
 
   clear() { this.cache.clear(); this.pending.clear(); }
@@ -129,16 +130,21 @@ export class TurnToolTextReader {
   private async index(tool: string, read: ReadBatch, through: number, fileId: string, previous?: Entry): Promise<Entry> {
     const index = previous ? { command: copyField(previous.index.command), output: copyField(previous.index.output), error: copyField(previous.index.error) }
       : { command: newField(), output: newField(), error: newField() };
-    let found = previous?.found ?? false, toolKind = previous?.toolKind, files = previous?.files;
+    let found = previous?.found ?? false, toolKind = previous?.toolKind, files = previous?.files, imagePath = previous?.imagePath;
     const end = await scan(read, previous?.end ?? 0, through, (record, offset) => {
       const event = record.kind === "event" ? record.event : undefined;
       if ((event?.type === "tool_started" || event?.type === "tool_updated") && event.tool.id === tool) {
         found = true;
         toolKind = event.tool.kind ?? toolKind;
         files = event.tool.files ?? files;
+        imagePath = event.tool.imagePath ?? imagePath;
       } else if (record.kind === "seed") {
         const activity = record.state.activities.find((item) => item.kind === "tool" && item.id === tool);
-        if (activity?.kind === "tool") { toolKind = activity.tool.kind ?? toolKind; files = activity.tool.files ?? files; }
+        if (activity?.kind === "tool") {
+          toolKind = activity.tool.kind ?? toolKind;
+          files = activity.tool.files ?? files;
+          imagePath = activity.tool.imagePath ?? imagePath;
+        }
       }
       for (const [field, text, append] of changes(record, tool)) {
         found = true;
@@ -151,6 +157,6 @@ export class TurnToolTextReader {
         current.hash.update(text, "utf16le");
       }
     });
-    return { end, through, index, found, fileId, toolKind, files };
+    return { end, through, index, found, fileId, toolKind, files, imagePath };
   }
 }

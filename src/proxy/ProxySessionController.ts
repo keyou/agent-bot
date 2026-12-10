@@ -2035,12 +2035,13 @@ export class ProxySessionController {
   }
 
   controlCreateWorkspaceTask(localSessionId: string, _owner: string, title: string, agentName: string, cwd?: string,
-    model?: string, reasoningEffort?: string, provider?: string): SessionRecord {
+    model?: string, reasoningEffort?: string, provider?: string, permissionMode?: PermissionMode): SessionRecord {
     const agent = this.ensureAgent(agentName);
     if (agent.kind !== "app-server") throw new Error("请选择支持 Workspace 的 App Server Agent。");
+    const defaults = { ...agent.defaults, permissionMode: permissionMode ?? agent.defaults?.permissionMode };
     const settings = model
-      ? { ...agent.defaults, modelProvider: provider ?? agent.defaults?.modelProvider, model, reasoningEffort }
-      : mergeExecutionSettings(agent.defaults ?? {}, { modelProvider: provider, reasoningEffort });
+      ? { ...defaults, modelProvider: provider ?? defaults.modelProvider, model, reasoningEffort }
+      : mergeExecutionSettings(defaults, { modelProvider: provider, reasoningEffort });
     const initialTitle = normalizeTaskTitle(title);
     const contextKey = workspaceContextKey(localSessionId);
     const root = cwd ?? createProjectlessWorkspace({ prompt: initialTitle }).cwd;
@@ -6039,6 +6040,14 @@ export class ProxySessionController {
         : undefined;
       if (latest?.lastTurnId === event.turnId && latest.status !== "closed" && !activeTurnId) {
         this.store.updateSession(event.sessionId, { status: event.type === "turn_failed" ? "failed" : "ready" });
+        if (this.isCodexSession(latest)) {
+          try {
+            const bytes = this.runtimes.forAgent(latest.agentName).getSessionStorageBytes?.(event.sessionId, latest.remoteSessionId);
+            this.store.refreshTaskMetrics(latest, event.turnId, bytes);
+          } catch (error) {
+            this.logger.warn({ error, sessionId: event.sessionId }, "Failed to save task metrics.");
+          }
+        }
         await this.applyPendingProviderWhenIdle(event.sessionId);
         await this.scheduleNextQueuedPrompt(event.sessionId);
       }

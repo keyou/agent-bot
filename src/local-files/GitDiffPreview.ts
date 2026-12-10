@@ -221,7 +221,8 @@ function renderDiffRows(
     const replacement = row.kind === "addition" && hasDeletion ? " diff-replacement" : "";
     const text = highlight(row, index);
     const header = row.hunk ? `<span class="line diff-hunk">${escapeHtml(row.hunk)}</span>` : "";
-    return `${header}<span class="line diff-${row.kind}${replacement}" id="${id}">${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${text ?? escapeHtml(row.text)}</span></span>`;
+    const oldLine = row.oldNumber === undefined ? "" : ` data-old-line="${row.oldNumber}"`;
+    return `${header}<span class="line diff-${row.kind}${replacement}" id="${id}"${oldLine}>${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${text ?? escapeHtml(row.text)}</span></span>`;
   }).join("");
   return `<pre class="code git-diff" aria-label="${label}" style="--old-line-number-width:${oldNumberWidth}ch;--new-line-number-width:${newNumberWidth}ch"><code>${content}</code></pre>`;
 }

@@ -1487,7 +1487,28 @@ export class StateStore {
       ids: rows.filter(({ id, startedAt }) => startedAt <= resetTime && !active.has(id)).map(({ id }) => id) };
   }
 
-  workspaceConversationMetrics(localSessionId: string, head: string | undefined) {
+  refreshTaskMetrics(task: SessionRecord, head: string | undefined, storageBytes?: number) {
+    const session = task.localSessionId;
+    const kind = "task-metrics", key = task.remoteSessionId ?? "";
+    const saved = this.getTaskMetadata(session, kind, key);
+    if (storageBytes === undefined && saved) {
+      try {
+        const recorded: unknown = JSON.parse(saved)?.storageBytes;
+        if (typeof recorded === "number" && Number.isSafeInteger(recorded) && recorded >= 0) storageBytes = recorded;
+      } catch { /* Ignore invalid saved metrics. */ }
+    }
+    const metrics = { ...this.workspaceConversationMetrics(session, head), storageBytes };
+    const value = JSON.stringify({ head, ...metrics });
+    if (value !== saved) {
+      const current = this.getSession(session);
+      if (current && current.remoteSessionId === task.remoteSessionId && this.workspaceTurnHead(current) === head) {
+        this.setTaskMetadata(session, kind, key, value);
+      }
+    }
+    return metrics;
+  }
+
+  private workspaceConversationMetrics(localSessionId: string, head: string | undefined) {
     const readUsage = this.db.prepare(`SELECT json_extract(snapshot_json, '$.tokenUsageTotalCumulative') AS totalTokens
       FROM turn_snapshots WHERE turn_id = ? AND local_session_id = ?`);
     let turnCount = 0;

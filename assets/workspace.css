@@ -98,6 +98,9 @@ button,select,.file-navigation summary,.file-tab{transition:background-color .12
 .workspace-resize-shield{position:fixed;inset:0;z-index:18;cursor:col-resize;user-select:none;touch-action:none}
 .content-body :is(pre.code,.markdown-body code){font-size:var(--workspace-preview-font-size,12px)}
 .content-body .markdown-body{font-size:calc(var(--workspace-preview-font-size,12px) * 7 / 6)}
+.content-body .markdown-table-scroll{container-type:inline-size;overscroll-behavior-x:contain}
+.content-body .markdown-body table{white-space:normal}
+.content-body .markdown-body :is(th,td){min-inline-size:6em;max-inline-size:clamp(16em,65cqi,38ch);overflow-wrap:anywhere;vertical-align:top}
 .workspace-address-field:has(.reset-preview-zoom:not([hidden])) :is(input,.address-breadcrumbs){padding-inline-end:30px}
 .workspace-address .reset-preview-zoom{position:absolute;inset-inline-end:2px;top:50%;transform:translateY(-50%);width:26px;height:26px;min-width:0;min-height:0;padding:4px;color:var(--accent)}
 .address-breadcrumbs{display:flex;flex:1;align-items:center;min-width:0;min-height:30px;padding:1px 6px;border:1px solid var(--line);border-radius:5px;background:var(--bg);overflow:auto;scrollbar-width:none;cursor:text}
@@ -325,9 +328,10 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .workspace-tooltip:is([data-commit],[data-restart-prompt]) .workspace-tooltip-detail{display:block;max-height:min(16em,48dvh);overflow:auto;overscroll-behavior:contain;white-space:pre-line;scrollbar-width:thin;scrollbar-color:var(--scrollbar) transparent}
 .workspace-tooltip[data-restart-prompt] .workspace-tooltip-detail{white-space:pre-wrap}
 .tree-directory-name{color:light-dark(var(--text),#f4f5f7)}
-.file-navigation{font-size:12px}.tree-git-meta{display:flex;align-items:center;justify-self:end;gap:4px;white-space:nowrap}.tree-git-meta>:is(.change-status,.directory-git-status){min-width:16px;text-align:center;font-size:10px}.tree-line-stats{display:inline-flex;align-items:center;flex-shrink:0;gap:4px;font:10px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums;color:var(--muted)}.tree-line-stats .line-additions{color:#116329}.tree-line-stats .line-deletions{color:#b42318}
-:where([data-workspace-theme=dark]) .tree-line-stats .line-additions{color:var(--git-diff-added-text)}
-:where([data-workspace-theme=dark]) .tree-line-stats .line-deletions{color:var(--git-diff-removed-text)}
+.file-navigation{font-size:12px}.tree-git-meta{display:flex;align-items:center;justify-self:end;gap:4px;white-space:nowrap}.tree-git-meta>:is(.change-status,.directory-git-status){min-width:16px;text-align:center;font-size:10px}.tree-line-stats{display:inline-flex;align-items:center;flex-shrink:0;gap:4px;font:10px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums;color:var(--muted)}
+.line-additions{color:#116329}.line-deletions{color:#b42318}
+:where([data-workspace-theme=dark]) .line-additions{color:var(--git-diff-added-text)}
+:where([data-workspace-theme=dark]) .line-deletions{color:var(--git-diff-removed-text)}
 .file-icon[data-type=javascript]{color:#aa761d}
 .file-icon[data-type=typescript]{color:#2686e5}
 .file-icon[data-type=cpp]{color:#218fdb}
@@ -582,7 +586,6 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .session-tool-file a{text-decoration:underline;text-underline-offset:2px}
 @media(hover:hover){.session-tool-file a:hover{color:color-mix(in srgb,var(--accent) 85%,var(--text))}}
 .session-tool-file-counts{display:inline-flex;gap:5px;flex:none;font-size:11px;font-variant-numeric:tabular-nums}
-.session-tool-file-additions{color:var(--session-success)}.session-tool-file-deletions{color:var(--tool-error-color)}
 .session-execution .session-tool-file-patch>summary{grid-template-columns:8px minmax(0,max-content) max-content;gap:5px;min-height:26px;padding:1px 0}
 .session-tool-file-patch>summary>.session-tool-file-name{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
 .session-tool-file-patch>summary::before{content:'';width:5px;height:5px;justify-self:center;border:solid currentColor;border-width:0 1px 1px 0;transform:rotate(-45deg)}
@@ -758,7 +761,10 @@ workspace-files[data-directory-chooser=true] .explorer-directory-tabs{min-width:
 .session-chat-pane .markdown-body pre{padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel)}
 .session-chat-pane .markdown-table-scroll{overscroll-behavior-x:contain}
 .session-chat-pane .markdown-body table{width:auto;max-width:100%;white-space:normal}
-:is(.session-message,.session-thought) img{width:auto;max-width:100%;height:auto;max-height:min(720px,60svh);border-radius:6px;vertical-align:middle}
+:is(.session-message,.session-thought,.session-tool-image) img{width:auto;max-width:100%;height:auto;max-height:min(720px,60svh);border-radius:6px;vertical-align:middle}
+.session-tool-image{margin-block:6px 3px;min-width:0}
+.session-tool-image-details .session-tool-command-section{width:auto}
+.session-tool-image-details .session-tool-command{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .session-image-unavailable{color:var(--muted);font-size:12px}
 .session-chat-body img[data-chat-image]:not([data-chat-image-sized]){visibility:hidden}
 :is(.session-chat-body img[data-chat-image-sized],.session-image-dialog>img[data-chat-image-sized]){
@@ -858,7 +864,10 @@ workspace-files[data-directory-chooser=true] .explorer-directory-tabs{min-width:
 .workspace-tooltip[data-annotation] .workspace-tooltip-detail{white-space:pre-line;-webkit-line-clamp:8}
 .session-message-files{list-style:none;margin:6px 0 0;padding:0;display:grid;gap:4px}.session-message-files li{overflow-wrap:anywhere}.session-message-files a{color:var(--accent)}
 .session-prompt-quote{margin:6px 0 0;padding:2px 0 2px 9px;border-inline-start:2px solid var(--line);white-space:pre-wrap;color:var(--muted)}
+.session-quote-text,.session-quote-note{display:block}
 .session-quote-note{margin-top:4px;color:var(--text)}
+.session-quote-jump{display:inline-block;max-width:100%;padding:0;border:0;border-radius:3px;background:none;color:var(--accent);text-align:start;white-space:inherit;overflow-wrap:inherit}
+.session-quote-jump:is(:hover,:focus-visible){text-decoration:underline;text-underline-offset:2px}
 
 :root :is(input,textarea,select):not(:where([type=checkbox],[type=radio],[type=range],[type=file])):focus,
 :is(.address-breadcrumbs,.session-settings-picker):focus-visible:where(:not([data-palette-hide-focus-ring])){border-color:var(--workspace-focus-border);outline:none}

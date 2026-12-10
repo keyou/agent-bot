@@ -18,6 +18,39 @@ afterEach(() => {
 });
 
 describe("StateStore runtime metadata", () => {
+  test("keeps task metrics across reopen and separates branch totals from rollout size", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-task-metrics-"));
+    tempDirectories.push(directory);
+    const file = path.join(directory, "state.sqlite");
+    const store = new StateStore(file);
+    try {
+      store.createSession({ localSessionId: "task", contextKey: "chat", agentName: "codex", cwd: directory, status: "ready" });
+      store.saveTurnSnapshot("first", "task", { startedAt: 1, tokenUsageTotalCumulative: 200 });
+      store.saveTurnSnapshot("second", "task", { startedAt: 2, tokenUsageTotalCumulative: 500 });
+      store.saveTurnParent("first", "task", undefined);
+      store.saveTurnParent("second", "task", "first");
+      store.updateRuntimeSession("task", { runtimeKind: "codex", remoteSessionId: "thread", lastTurnId: "second" });
+      expect(store.refreshTaskMetrics(store.getSession("task")!, "second", 4_096))
+        .toEqual({ turnCount: 2, totalTokens: 500, storageBytes: 4_096 });
+    } finally {
+      store.close();
+    }
+    const reopened = new StateStore(file);
+    stores.push(reopened);
+    expect(JSON.parse(reopened.getTaskMetadata("task", "task-metrics", "thread")!))
+      .toEqual({ head: "second", turnCount: 2, totalTokens: 500, storageBytes: 4_096 });
+
+    reopened.updateRuntimeSession("task", { lastTurnId: "first" });
+    const task = reopened.getSession("task")!;
+    expect(reopened.refreshTaskMetrics(task, "first")).toEqual({ turnCount: 1, totalTokens: 200, storageBytes: 4_096 });
+    reopened.refreshTaskMetrics(task, "second");
+    expect(JSON.parse(reopened.getTaskMetadata("task", "task-metrics", "thread")!))
+      .toEqual({ head: "first", turnCount: 1, totalTokens: 200, storageBytes: 4_096 });
+
+    reopened.updateRuntimeSession("task", { remoteSessionId: "replacement" });
+    expect(reopened.refreshTaskMetrics(reopened.getSession("task")!, "first").storageBytes).toBeUndefined();
+  });
+
   test("recovers notification cards without a final answer but ignores empty ordinary turns", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-notification-delivery-"));
     tempDirectories.push(directory);

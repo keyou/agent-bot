@@ -75,9 +75,10 @@ async function fixture(options: { publicBaseUrl?: string; storageBytes?: number;
       const context = "chat_id:oc_created";
       store.recordChatContext(context, "group", "已创建的群"); store.attachSessionToContext(context, task);
     }),
-    controlCreateWorkspaceTask: vi.fn((localSessionId: string, owner: string, title: string, agentName: string, directory?: string, model?: string, thinking?: string, provider?: string) => {
+    controlCreateWorkspaceTask: vi.fn((localSessionId: string, owner: string, title: string, agentName: string, directory?: string, model?: string,
+      thinking?: string, provider?: string, permissionMode?: SessionRecord["permissionMode"]) => {
       store.createSession({ localSessionId, contextKey: `open_id:${owner}`, agentName, cwd: directory ?? cwd, status: "ready" });
-      store.updateRuntimeSession(localSessionId, { runtimeKind: "codex", title, modelProvider: provider, model, reasoningEffort: thinking });
+      store.updateRuntimeSession(localSessionId, { runtimeKind: "codex", title, modelProvider: provider, model, reasoningEffort: thinking, permissionMode });
       return store.getSession(localSessionId)!;
     }),
     controlTaskSettings: vi.fn(async (task: string, setting?: string, value?: string, _options?: { quiet?: boolean }) => {
@@ -369,12 +370,31 @@ test("reads draft Provider models and reserves the first Prompt's task once with
   expect(created.status).toBe(201);
   const { id } = await created.json();
   expect((await (await f.post("/tasks", input)).json()).id).toBe(id);
-  expect(f.controller.controlCreateWorkspaceTask).toHaveBeenCalledExactlyOnceWith(id, "owner", "New task", "test-agent", f.cwd, "cloud-model", "high", "cloud");
+  expect(f.controller.controlCreateWorkspaceTask).toHaveBeenCalledExactlyOnceWith(id, "owner", "New task", "test-agent", f.cwd, "cloud-model", "high", "cloud", undefined);
   expect(f.store.getSession(id)?.modelProvider).toBe("cloud");
   expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
   expect(await (await f.get("/task-settings?task=" + id)).json()).toMatchObject({ model: "cloud-model", thinking: "high", provider: "cloud" });
   expect((await f.post("/task-settings", { task: id, setting: "thinking", value: "high" })).status).toBe(200);
   expect(f.controller.controlTaskSettings).toHaveBeenLastCalledWith(id, "thinking", "high", { quiet: true });
+});
+
+test("creates a draft with recorded source settings without requiring a fresh catalog and retains its permission mode on overrides", async () => {
+  const f = await fixture();
+  await f.login();
+  f.store.updateRuntimeSession("task-a", { modelProvider:"source-provider", model:"source-model", reasoningEffort:"high", permissionMode:"confirm" });
+  const input = { sourceTask:"task-a", request:randomUUID(), title:"Follow-up", agent:"test-agent", directory:f.cwd,
+    provider:"source-provider", model:"source-model", thinking:"high" };
+  const created = await f.post("/tasks", input);
+  expect(created.status).toBe(201);
+  const { id } = await created.json();
+  expect(f.controller.controlWorkspaceDraftSettings).not.toHaveBeenCalled();
+  expect(f.store.getSession(id)).toMatchObject({ cwd:f.cwd, agentName:"test-agent", modelProvider:"source-provider", model:"source-model",
+    reasoningEffort:"high", permissionMode:"confirm" });
+  const changed = { ...input, request:randomUUID(), provider:"cloud", model:"cloud-model" };
+  expect((await f.post("/tasks", { ...changed, model:"invalid" })).status).toBe(400);
+  const override = await f.post("/tasks", changed);
+  expect(override.status).toBe(201);
+  expect(f.store.getSession((await override.json()).id)).toMatchObject({ modelProvider:"cloud", model:"cloud-model", permissionMode:"confirm" });
 });
 
 test("uploads arbitrary file bytes with a Prompt and exposes a task-scoped download in history", async () => {
@@ -678,6 +698,8 @@ test("pages the current branch without including reset siblings and protects tur
   const data = await (await f.get("/task?task=task-a")).json();
   expect(data.turns).toHaveLength(20); expect(data.more).toBe(true);
   expect(data.task.metrics).toEqual({turnCount:25,totalTokens:1_250_000,storageSize:"12 MB"});
+  expect(JSON.parse(f.store.getTaskMetadata("task-a", "task-metrics", "task-a-remote")!))
+    .toEqual({head:"new-branch",turnCount:25,totalTokens:1_250_000,storageBytes:12 * 1024 * 1024});
   expect(data.turns.at(-1).id).toBe("new-branch");
   expect(data.turns.some((turn: { id: string }) => turn.id === "abandoned")).toBe(false);
   const html = data.turns.at(-2).answer.html as string;
@@ -868,6 +890,46 @@ test("renders image-only prompts, steering attachments, and Agent Markdown image
   expect((await f.get(image("相对路径").replace("task-a", "task-b"))).status).toBe(403);
   await f.post("/logout", {});
   expect((await f.get(attachment)).status).toBe(401);
+});
+
+test.each([false, true])("serves only the recorded view_image file through an authenticated link (journal: %s)", async (journaled) => {
+  const f = await fixture(), turn = f.turn("task-a", "tool-image");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4AQAAAADkzUKM1+", "base64");
+  const file = path.join(f.root, "old screenshot #1.png");
+  const relative = path.relative(f.cwd, file);
+  fs.writeFileSync(file, png);
+  const tool = { id: "image", kind: "image_view", title: "Viewed image", status: "completed" as const };
+  turn.activities = [
+    { kind: "tool", id: tool.id, tool: journaled ? tool : { ...tool, imagePath: relative } },
+    { kind: "tool", id: "legacy", tool: { ...tool, id: "legacy", command: `view_image ${file}` } },
+  ];
+  if (journaled) {
+    f.store.previews.seed(turn);
+    f.store.previews.event({ sessionId: "task-a", turnId: turn.turnId, type: "tool_updated", tool: { ...tool, imagePath: relative } });
+    f.store.previews.flush(turn.turnId);
+  }
+  f.store.saveTurnSnapshot(turn.turnId, "task-a", { ...turn, previewJournal: journaled });
+  await f.login();
+  const route = "/tool?task=task-a&turn=tool-image&tool=";
+  const { image } = await (await f.get(route + "image")).json();
+  expect(image.path).toBe(file);
+  const src = new URL(image.src, f.base);
+  const request = () => f.get(src.href.slice(f.base.length));
+  expect((await f.get(src.href.slice(f.base.length), false)).status).toBe(401);
+  const response = await request();
+  expect(response.headers.get("content-type")).toBe("image/png");
+  expect(Buffer.from(await response.arrayBuffer())).toEqual(png);
+  expect((await (await f.get(route + "legacy")).json()).image).toEqual(image);
+  expect(await (await f.get(route + "image&offset=1")).json()).not.toHaveProperty("image");
+  src.searchParams.set("task", "task-b");
+  expect((await request()).status).toBe(403);
+  src.searchParams.set("task", "task-a");
+  src.searchParams.set("entry", path.join(f.root, "other.png"));
+  expect((await request()).status).toBe(403);
+  src.searchParams.set("entry", file);
+  fs.unlinkSync(file);
+  expect((await request()).status).toBe(404);
+  expect((await (await f.get(route + "image")).json()).image.path).toBe(file);
 });
 
 test("preserves message and execution order without sending reasoning bodies or tool output until requested", async () => {

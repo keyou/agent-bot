@@ -1431,6 +1431,7 @@ describe("execution contract integration", () => {
 
   test("disconnect and late completion agree across task, card, Preview and delivery ledger", async () => {
     const f = integrationFixture();
+    f.runtime.getSessionStorageBytes = vi.fn(() => 4096);
     await f.controller.onMessage(message("one instruction"));
     const id = f.store.getUserContext("chat_id:c1")!.currentSessionId!;
     const cardId = f.store.getTurnDelivery("turn_1")!.progressMessageId;
@@ -1448,6 +1449,11 @@ describe("execution contract integration", () => {
     const completed = { type: "turn_completed" as const, sessionId: id, turnId: "turn_1", finalResponse: "verified result" };
     for (const listener of f.listeners) listener(completed);
     await vi.waitFor(() => expect(f.store.getTurnDelivery("turn_1")?.finalDelivered).toBe(true));
+    await vi.waitFor(() => {
+      const remote = f.store.getSession(id)!.remoteSessionId!;
+      expect(f.store.getTaskMetadata(id, "task-metrics", remote))
+        .toBe(JSON.stringify({ head: "turn_1", turnCount: 1, storageBytes: 4096 }));
+    });
     for (const listener of f.listeners) {
       listener(completed);
       listener({ type: "turn_started", sessionId: id, turnId: "turn_1", startedAt: 1 });
@@ -12878,15 +12884,16 @@ describe("ProxySessionController", () => {
     tempDirs.push(directory);
     expect(await controller.controlWorkspaceDraftSettings("codex", "azure")).toMatchObject({ provider: "azure", model: "gpt-test" });
     expect(runtime.listModels).toHaveBeenLastCalledWith("azure", undefined);
-    const task = controller.controlCreateWorkspaceTask("sess_workspace", "owner", "Workspace task", "codex", directory, "gpt-test", "high", "azure");
-    expect(task).toMatchObject({ cwd: directory, contextKey: "workspace:sess_workspace", modelProvider: "azure", model: "gpt-test", reasoningEffort: "high" });
+    const task = controller.controlCreateWorkspaceTask("sess_workspace", "owner", "Workspace task", "codex", directory, "gpt-test", "high", "azure", "confirm");
+    const execution = { cwd: directory, modelProvider: "azure", model: "gpt-test", reasoningEffort: "high", permissionMode: "confirm" };
+    expect(task).toMatchObject({ ...execution, contextKey: "workspace:sess_workspace" });
     expect(runtime.createSession).not.toHaveBeenCalled();
     const filePath = path.join(directory, "example.bin");
     fs.writeFileSync(filePath, Buffer.from([0x00, 0xff]));
     await controller.controlSendTaskPrompt(task.localSessionId, "Read this", {
       requestId: "request-workspace", files: [{ fileName: "example.bin", filePath }], onSubmitting() {}, onPosted() {},
     });
-    expect(runtime.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: directory, modelProvider: "azure", model: "gpt-test", reasoningEffort: "high" }));
+    expect(runtime.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(execution));
     expect(runtime.startTurn).toHaveBeenCalledWith(task.localSessionId, expect.stringContaining(filePath));
     expect(outbound.sendText).not.toHaveBeenCalled();
   });

@@ -6,6 +6,12 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Browse local and remote Git branches in Workspace Graph, identify the default branch, and compare working-tree changes against the Git index.
+- Add a resizable, tabbed terminal panel to file previews. Explicitly closing a terminal tab ends its Shell. Confirmed idle terminals no longer block safe restart, and Workspace displays pending blockers and their active prompts.
+- Inherit project and execution settings in new task drafts, preserve drafts per source task, and restore queued text immediately while attachments load.
+- Open annotation and reference sources at their chat excerpts or file lines, and show recorded image paths and previews in image-view tool results. Sent messages appear immediately with no send animation.
+- Persist turn count, token totals, and disk usage as task metadata. Count inherited Codex rollout storage through the fork point even when the live runtime session is absent.
+
 ## [0.1.28-alpha.3] - 2026-12-09
 
 - Browse Git history in Workspace Graph, open immutable historical file diffs, and use a commit as the working-tree comparison baseline. Search source and Diff views with selection-based queries and per-browser search history.
