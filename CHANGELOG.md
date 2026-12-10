@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.28-alpha.4] - 2026-12-10
+
 - Browse local and remote Git branches in Workspace Graph, identify the default branch, and compare working-tree changes against the Git index.
 - Add a resizable, tabbed terminal panel to file previews. Explicitly closing a terminal tab ends its Shell. Confirmed idle terminals no longer block safe restart, and Workspace displays pending blockers and their active prompts.
 - Inherit project and execution settings in new task drafts, preserve drafts per source task, and restore queued text immediately while attachments load.
