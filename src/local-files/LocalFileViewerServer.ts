@@ -19,7 +19,7 @@ import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
 import { WorkspaceSourcePreview, type WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
 import { searchWorkspaceText } from "./WorkspaceTextSearch.js";
 import { readWebPageTitle } from "./WebPageTitle.js";
-import { WORKSPACE_COMMIT_ID, WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceGitStatus, readWorkspaceChanges,
+import { WORKSPACE_COMMIT_ID, WORKSPACE_INDEX_BASELINE, WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceGitStatus, readWorkspaceChanges,
   readWorkspaceFileVersions, readWorkspaceGitGraph, readWorkspaceCommitFiles, readWorkspaceCommitVersions,
   createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
@@ -54,7 +54,8 @@ const WORKSPACE_QUERY = z.object({
   line: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER).default(1),
   mode: z.enum(["all", "staged", "unstaged"]).default("all"), original: z.string().optional(),
   commit: z.string().regex(WORKSPACE_COMMIT_ID).optional(),
-  baseline: z.union([z.literal("HEAD"), z.string().regex(WORKSPACE_COMMIT_ID)]).optional(),
+  baseline: z.union([z.literal(["HEAD", WORKSPACE_INDEX_BASELINE]), z.string().regex(WORKSPACE_COMMIT_ID)]).optional(),
+  branch: z.string().max(1024).regex(/^(?:HEAD|all|refs\/(?:heads|remotes)\/[^\x00-\x20\x7f]+)$/u).optional(),
   source: z.literal("1").optional(),
   prefetch: z.enum(["0", "1"]).optional(), query: z.string().trim().max(160).optional(),
   find: z.string().min(1).max(1024).regex(/^[^\r\n\x00]+$/u).optional(),
@@ -1165,7 +1166,7 @@ export class LocalFileViewerServer {
     }
     const parsed = WORKSPACE_QUERY.safeParse(Object.fromEntries(url.searchParams));
     if (!parsed.success) throw new WorkspaceError("工作台参数无效：" + parsed.error.issues.map((issue) => issue.message).join("；"));
-    const { api, entry, page, line, mode, original, prefetch, query, instance, refresh, source, find, commit, baseline } = parsed.data;
+    const { api, entry, page, line, mode, original, prefetch, query, instance, refresh, source, find, commit, baseline, branch } = parsed.data;
     const selectedBase = baseline === "HEAD" ? undefined : baseline;
     if (scopedBase && (api === "terminal" || api === "web-title")) throw new WorkspaceError("该目录只支持文件浏览。", 404);
     if (api === "events") {
@@ -1212,7 +1213,7 @@ export class LocalFileViewerServer {
     }
     if (api === "git-graph" || api === "commit-files") {
       if (api === "commit-files" && !commit) throw new WorkspaceError("请选择一个提交。");
-      const data = api === "git-graph" ? await readWorkspaceGitGraph(root, page) : await readWorkspaceCommitFiles(root, commit!);
+      const data = api === "git-graph" ? await readWorkspaceGitGraph(root, page, branch) : await readWorkspaceCommitFiles(root, commit!);
       this.sendWorkspaceJson(response, 200, data, headOnly, request);
       return;
     }

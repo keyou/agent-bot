@@ -60,6 +60,28 @@ test("Git Graph lists branch tips and opens immutable commit diffs, including ro
     expect.objectContaining({ id:feature, refs:[{ name:"feature", kind:"branch", head:false }] }),
     expect.objectContaining({ id:initial, parents:[], refs:[{ name:"initial-tag", kind:"tag", head:false }] }),
   ]));
+  expect(graph.commits.every((commit: { defaultBranch?: string }) => !commit.defaultBranch)).toBe(true);
+  git(root,"update-ref","refs/remotes/upstream/primary",merge);
+  git(root,"symbolic-ref","refs/remotes/upstream/HEAD","refs/remotes/upstream/primary");
+  const upstream = await (await fetch(api(url,"git-graph"))).json();
+  expect(upstream.commits[0]).toMatchObject({ id:merge, defaultBranch:"upstream/primary" });
+  git(root,"update-ref","refs/remotes/origin/trunk",feature);
+  git(root,"symbolic-ref","refs/remotes/origin/HEAD","refs/remotes/origin/trunk");
+  const origin = await (await fetch(api(url,"git-graph"))).json();
+  expect(origin.commits.filter((commit: { defaultBranch?: string }) => commit.defaultBranch))
+    .toEqual([expect.objectContaining({ id:feature, defaultBranch:"origin/trunk" })]);
+  const branchGraph = async (branch: string) => (await fetch(api(url,"git-graph",undefined,{branch}))).json();
+  const selected = await branchGraph("refs/remotes/origin/trunk");
+  expect(selected).toMatchObject({ selectedBranch:"refs/remotes/origin/trunk", currentBranch:"main", branches:expect.arrayContaining([
+    { ref:"refs/heads/feature", name:"feature" }, { ref:"refs/remotes/origin/trunk", name:"origin/trunk" },
+  ]) });
+  expect(selected.commits.map((commit: { id: string }) => commit.id)).toEqual([feature,initial]);
+  const allBranches = await branchGraph("all");
+  expect(allBranches.commits.map((commit: { id: string }) => commit.id)).toEqual(origin.commits.map((commit: { id: string }) => commit.id));
+  const missingBranch = await branchGraph("refs/heads/deleted");
+  expect(missingBranch.selectedBranch).toBe("HEAD");
+  expect(missingBranch.commits[0].id).toBe(merge);
+  expect(git(root,"symbolic-ref","--short","HEAD").trim()).toBe("main");
   expect(await (await fetch(api(url,"commit-files",undefined,{commit:merge}))).json())
     .toEqual({ files:[{ path:"src/feature.txt",status:"A" }] });
   const scoped = new URL(server.createWorkspaceUrl(path.join(root,"src"))!);
@@ -168,6 +190,58 @@ test("a commit baseline compares the scoped working tree, including committed re
   expect((await fetch(api(scoped,"changes","",{baseline:"HEAD~1"}))).status).toBe(400);
   expect((await fetch(api(scoped,"diff","new.txt",{baseline,mode:"staged"}))).status).toBe(400);
   expect((await fetch(api(scoped,"diff","../sibling.txt",{baseline}))).status).toBe(403);
+},20_000);
+
+test("the Index baseline compares the scoped working tree against staged content", async () => {
+  const {root,url,server} = await viewer();
+  git(root,"init","-b","main");
+  git(root,"config","user.name","Baseline Tester"); git(root,"config","user.email","test@example.invalid");
+  fs.mkdirSync(path.join(root,"src"));
+  const save = (name:string,value:string) => fs.writeFileSync(path.join(root,name),value+"\n");
+  save("src/changed.txt","committed content");
+  save("src/removed.txt","committed deletion source");
+  save("src/staged-only.txt","old content");
+  save("src/old.txt","committed rename source");
+  save("outside.txt","outside scope");
+  git(root,"add","."); git(root,"commit","-m","initial");
+  git(root,"mv","src/old.txt","src/renamed.txt");
+  save("src/renamed.txt","staged rename source");
+  save("src/changed.txt","staged content");
+  save("src/removed.txt","staged deletion source");
+  save("src/staged-only.txt","staged only");
+  save("src/new-staged.txt","new staged only");
+  git(root,"add","src");
+  save("src/changed.txt","working content");
+  save("src/renamed.txt","working rename target");
+  fs.unlinkSync(path.join(root,"src/removed.txt"));
+  save("src/untracked.txt","untracked note");
+  save("outside.txt","outside change");
+  const scoped = new URL(server.createWorkspaceUrl(path.join(root,"src"))!);
+  const baseline = "INDEX", index = fs.readFileSync(path.join(root,".git/index"));
+  const data = await (await fetch(api(scoped,"changes","",{baseline,prefetch:"1"}))).json();
+  expect(data.totalChanges).toBe(4);
+  expect(data.entries.map((entry:{path:string}) => entry.path).sort()).toEqual(["changed.txt","removed.txt","renamed.txt","untracked.txt"]);
+  expect(data.entries).toEqual(expect.arrayContaining([
+    expect.objectContaining({path:"changed.txt",index:" ",worktree:"M",additions:1,deletions:1}),
+    expect.objectContaining({path:"removed.txt",worktree:"D",additions:0,deletions:1}),
+    expect.objectContaining({path:"untracked.txt",untracked:true,additions:1,deletions:0}),
+  ]));
+  expect((await (await fetch(api(scoped,"changes-summary","",{baseline}))).json()).totalChanges).toBe(4);
+  const diff = async (entry:string) => (await (await fetch(api(scoped,"diff",entry,{baseline}))).json()).html as string;
+  const mixed = await diff("changed.txt");
+  expect(mixed).toContain("staged content");
+  expect(mixed).toContain("working content");
+  expect(mixed).not.toContain("committed content");
+  expect(await diff("renamed.txt")).toContain("staged rename source");
+  expect(await diff("removed.txt")).toContain("staged deletion source");
+  expect(await diff("untracked.txt")).toContain("untracked note");
+  expect(await diff("staged-only.txt")).toContain("此文件与所选基线没有文本差异");
+  expect(fs.readFileSync(path.join(root,".git/index"))).toEqual(index);
+  expect((await fetch(api(scoped,"diff","changed.txt",{baseline,mode:"staged"}))).status).toBe(400);
+  expect((await fetch(api(scoped,"diff","../outside.txt",{baseline}))).status).toBe(403);
+  git(root,"add","src/changed.txt");
+  expect((await (await fetch(api(scoped,"changes","",{baseline,refresh:"1"}))).json()).totalChanges).toBe(3);
+  expect((await (await fetch(api(url,"changes-summary","",{baseline}))).json()).totalChanges).toBe(4);
 },20_000);
 
 test("renders Markdown and highlighted fences while local links and images remain inside the project", async () => {
@@ -560,12 +634,15 @@ test("Graph shows commit metadata, switches file layouts without refetching, and
   const file = "src/lib/file.ts", original = "src/lib/original.ts";
   const response = async (input: URL): Promise<WorkspaceResponse> => {
     const params = new URL(String(input)).searchParams;
+    const selection = params.get("branch") || "HEAD", topic = selection === "refs/heads/topic";
     const results = {
-      "git-graph": { commits:[{ id, parents:[parent], subject:"Update file", author:"Test Author", timestamp:1700000000,
-        refs:[{name:"main",kind:"branch",head:true}] }], more:false },
+      "git-graph": { commits:[{ id:topic?parent:id, parents:topic?[]:[parent], subject:topic?"Topic commit":"Update file",
+        author:"Test Author", timestamp:1700000000, defaultBranch:topic?undefined:"origin/main",
+        refs:[{name:topic?"topic":"main",kind:"branch",head:!topic}] }], more:false,
+        selectedBranch:selection, currentBranch:"main", branches:[{ref:"refs/heads/main",name:"main"},{ref:"refs/heads/topic",name:"topic"}] },
       "commit-files": { files:[{path:file,original,status:"R"},{path:"src/other.ts",status:"A"},{path:"removed.txt",status:"D"}] },
       changes: { entries:[{ name:"file.ts",path:file,directory:false,index:"M",worktree:" " }],
-        total:1,totalChanges:1,page:0,totalPages:1,repository:true },
+        total:1,totalChanges:1,page:0,totalPages:1,repository:true,branch:"main" },
       diff: { html:`<pre class="code">${params.get("commit") || "working tree"}</pre>`,canViewFile:false },
     };
     return { ok:true,json:async () => results[params.get("api") as keyof typeof results] ?? {entries:[],total:0,page:0,totalPages:1} };
@@ -573,12 +650,14 @@ test("Graph shows commit metadata, switches file layouts without refetching, and
   const f = client(null,"",undefined,response,"/project",storage);
   f.document.querySelector<HTMLButtonElement>('[data-list="changes"]')!.click();
   const toggle = f.document.querySelector<HTMLButtonElement>(".git-graph-toggle")!;
+  const header = f.document.querySelector<HTMLElement>(".git-graph-header")!;
   const view = f.document.querySelector<HTMLButtonElement>(".git-graph-file-view")!;
   const calls = (api: string) => f.fetcher.mock.calls.filter(([input]) => new URL(String(input)).searchParams.get("api") === api);
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
   expect(view.hidden).toBe(true);
   expect(calls("git-graph")).toHaveLength(0);
-  toggle.click();
+  header.click();
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
   await vi.waitFor(() => expect(f.document.querySelector(".git-graph-subject .git-commit-ref")?.textContent).toBe("main"));
   expect(calls("commit-files")).toHaveLength(0);
   expect(view.hidden).toBe(false);
@@ -588,16 +667,19 @@ test("Graph shows commit metadata, switches file layouts without refetching, and
   Object.defineProperty(graph.parentElement,"clientHeight",{value:600});
   divider.dispatchEvent(Object.assign(new f.document.defaultView!.Event("keydown",{cancelable:true}),{key:"ArrowUp"}));
   expect(graph.style.getPropertyValue("--graph-height")).toBe("260px");
-  toggle.click();
+  header.click();
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
   expect(divider.hidden).toBe(true);
-  toggle.click();
+  header.click();
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
   expect(calls("git-graph")).toHaveLength(1);
   const commit = f.document.querySelector<HTMLDetailsElement>(".git-graph-commit")!;
   const subject = commit.querySelector<HTMLElement>(".git-graph-subject")!;
   expect(subject.querySelector(".git-commit-author")?.textContent).toBe("Test Author");
+  expect(subject.querySelector(".git-graph-node.is-head.is-default-branch")).not.toBeNull();
   expect(subject.textContent).not.toContain(id.slice(0,8));
   expect(subject.dataset.tooltip).toBe("Update file");
-  for (const detail of ["提交 "+id.slice(0,8),"Test Author","提交时间","main"]) expect(subject.dataset.tooltipDetail).toContain(detail);
+  for (const detail of ["提交 "+id.slice(0,8),"Test Author","提交时间","默认分支 origin/main"]) expect(subject.dataset.tooltipDetail).toContain(detail);
   expect(subject.dataset.tooltipDetail).not.toContain(id);
   expect(subject.dataset.tooltipDetail).not.toMatch(/GMT|UTC/u);
   commit.open = true;
@@ -632,6 +714,30 @@ test("Graph shows commit metadata, switches file layouts without refetching, and
   expect(reopened.document.querySelectorAll(".file-tab")).toHaveLength(2);
   expect(reopened.document.querySelector(".git-graph-file-view")?.getAttribute("aria-pressed")).toBe("true");
   expect(reopened.document.querySelector<HTMLElement>(".workspace-git-graph")!.style.getPropertyValue("--graph-height")).toBe("260px");
+  const branchButton = f.document.querySelector<HTMLButtonElement>(".git-graph-branch")!;
+  const branchLabel = f.document.querySelector<HTMLElement>(".git-graph-branch-label")!;
+  expect(branchLabel.textContent).toBe("main");
+  expect(branchButton.nextElementSibling).toBe(branchLabel);
+  branchLabel.click();
+  expect(branchButton.getAttribute("aria-expanded")).toBe("false");
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  branchLabel.click();
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(new URL(String(calls("git-graph")[0]![0])).searchParams.get("branch")).toBe("HEAD");
+  branchButton.click();
+  expect(f.document.querySelector(".git-graph-branch-option[aria-selected=true]")?.textContent).toBe("当前分支 · main");
+  f.document.querySelector<HTMLElement>(".git-graph-branches")!.click();
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  f.document.querySelector<HTMLButtonElement>('.git-graph-branch-option[data-branch="refs/heads/topic"]')!.click();
+  await vi.waitFor(() => expect(f.document.querySelector(".git-graph-subject .git-commit-title")?.textContent).toBe("Topic commit"));
+  expect(branchLabel.textContent).toBe("topic");
+  expect(branchButton.getAttribute("aria-expanded")).toBe("false");
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(f.location.searchParams.get("commit")).toBe(id);
+  branchButton.click();
+  f.document.querySelector<HTMLButtonElement>('.git-graph-branch-option[data-branch="all"]')!.click();
+  await vi.waitFor(() => expect(f.document.querySelector(".git-graph-subject .git-commit-title")?.textContent).toBe("Update file"));
+  expect(branchLabel.textContent).toBe("全部分支");
 });
 
 test("the baseline picker and Graph menu update the change list and active diff and can quote a commit", async () => {
@@ -641,7 +747,7 @@ test("the baseline picker and Graph menu update the change list and active diff 
   const timestamp = Math.floor(Date.now()/1000)-120, id = "e".repeat(40), older = "b".repeat(40), branch = "c".repeat(40);
   const headTimestamp = timestamp-8*86400;
   const commits = [
-    {id,subject:"Recent change",author:"Recent author",timestamp,parents:[older,branch],refs:[
+    {id,subject:"Recent change",author:"Recent author",timestamp,parents:[older,branch],defaultBranch:"origin/main",refs:[
       {name:"v1.0",kind:"tag",head:false},{name:"main",kind:"branch",head:false},{name:"topic",kind:"branch",head:false},
       {name:"origin/main",kind:"remote",head:false},
     ]},
@@ -659,7 +765,7 @@ test("the baseline picker and Graph menu update the change list and active diff 
       : {commits,more:true});
     if (params.get("api") === "diff") return json({html:`<pre class="code">Basis ${basis}</pre>`,canViewFile:true});
     if (params.get("api") === "changes") return json({total:1,totalChanges:1,repository:true,page:0,totalPages:1,entries:[{
-      name:basis === "HEAD"?"file.txt":basis === older?"older.txt":"recent.txt",path:"file.txt",directory:false,worktree:"M",
+      name:basis === "HEAD"?"file.txt":basis === "INDEX"?"unstaged.txt":basis === older?"older.txt":"recent.txt",path:"file.txt",directory:false,worktree:"M",
     }]});
     return json({groups:[],entries:[],total:0,page:0,totalPages:1});
   },project.root,undefined,base);
@@ -674,11 +780,21 @@ test("the baseline picker and Graph menu update the change list and active diff 
     const picker = select(".diff-baseline-toggle");
     expect(picker.nextElementSibling?.matches("input[type=search]")).toBe(true);
     picker.click();
-    const choices = () => Array.from(document.querySelectorAll<HTMLElement>(".diff-baseline-option"));
+    const indexChoice = () => select(".diff-baseline-index");
+    expect(indexChoice()?.textContent).toBe("暂存区Index");
+    indexChoice().click();
+    await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis INDEX"));
+    await vi.waitFor(() => expect(select(".change-file")?.textContent).toContain("unstaged.txt"));
+    expect(picker.getAttribute("aria-label")).toContain("暂存区");
+    expect(select(".git-preview-commit").textContent).toBe("暂存区");
+    expect(document.querySelectorAll(".file-tab")).toHaveLength(1);
+    picker.click();
+    expect(indexChoice().getAttribute("aria-selected")).toBe("true");
+    const choices = () => Array.from(document.querySelectorAll<HTMLElement>(".diff-baseline-option:not(.diff-baseline-index)"));
     await vi.waitFor(() => expect(choices()).toHaveLength(2));
     expect(choices()[0]!.querySelectorAll(".git-graph-edge")).toHaveLength(2);
     expect(choices()[0]!.querySelector(".git-graph-edge[data-color='1']")).not.toBeNull();
-    select(".diff-baseline-options .git-graph-more").click();
+    select(".diff-baseline-options .git-graph-more:not(.diff-baseline-reset)").click();
     await vi.waitFor(() => expect(choices()).toHaveLength(3));
     expect(choices()[1]!.querySelector(".git-graph-edge[data-color='1']")).not.toBeNull();
     const head = choices()[2]!;
@@ -687,9 +803,11 @@ test("the baseline picker and Graph menu update the change list and active diff 
     expect(head.dataset.tooltipDetail).toContain("checked-out");
     expect(head.querySelector(".git-commit-time")?.textContent).toMatch(/^\d{2}\/\d{2}$/u);
     expect(head.dataset.tooltipDetail).toContain(String(new Date(headTimestamp*1000).getFullYear()));
-    expect(head.getAttribute("aria-selected")).toBe("true");
+    expect(head.getAttribute("aria-selected")).toBe("false");
     const laneWidth = (row: HTMLElement) => parseInt(row.style.getPropertyValue("--graph-track-width"),10);
     const recent = choices()[0]!;
+    expect(recent.querySelector(".git-graph-node.is-default-branch")).not.toBeNull();
+    expect(head.querySelector(".git-graph-node.is-default-branch")).toBeNull();
     expect(laneWidth(recent)).toBeGreaterThan(laneWidth(head));
     expect(recent.querySelectorAll(".git-commit-ref")).toHaveLength(1);
     expect(recent.querySelector(".git-commit-ref")?.textContent).toBe("main");

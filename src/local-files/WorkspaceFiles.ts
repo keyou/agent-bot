@@ -163,6 +163,7 @@ async function readOnlyGit(cwd: string, mode: "worktree" | "metadata" | "history
 function gitText(value: Buffer): string { return new TextDecoder("utf-8", { fatal: true }).decode(value); }
 
 export const WORKSPACE_COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
+export const WORKSPACE_INDEX_BASELINE = "INDEX";
 const GRAPH_PAGE_SIZE = 50;
 
 async function workspaceHistory(root: string) {
@@ -172,18 +173,44 @@ async function workspaceHistory(root: string) {
   return { git, repoRoot: fs.realpathSync.native(gitText(repository.stdout).trimEnd()), scope: fs.realpathSync.native(root) };
 }
 
-export async function readWorkspaceGitGraph(root: string, page: number) {
+export async function readWorkspaceGitGraph(root: string, page: number, branch?: string) {
   const history = await workspaceHistory(root);
   if (!history) return { commits: [], more: false, notice: "这个目录不在 Git 仓库中。" };
   const { git, repoRoot, scope } = history;
-  const head = await git(["rev-parse", "--verify", "--quiet", "HEAD"]);
+  const [head, refList, current] = await Promise.all([
+    git(["rev-parse", "--verify", "--quiet", "HEAD"]),
+    git(["for-each-ref", "--format=%(refname)%09%(symref)%09%(objectname)",
+      ...(branch === undefined ? ["refs/remotes/*/HEAD"] : ["refs/heads", "refs/remotes"])]),
+    branch === undefined ? undefined : git(["symbolic-ref", "--quiet", "--short", "HEAD"]),
+  ]);
   if (head.code > 1) throw new WorkspaceError("读取 Git HEAD 失败：" + head.stderr.trim(), 502);
+  if (branch !== undefined && refList.code !== 0) throw new WorkspaceError("读取 Git 分支失败：" + refList.stderr.trim(), 502);
+  const refs = refList.code === 0 ? gitText(refList.stdout).trimEnd().split("\n").flatMap((line) => {
+    const [ref, target, id] = line.split("\t");
+    return ref && id && WORKSPACE_COMMIT_ID.test(id) ? [{ ref, target, id }] : [];
+  }) : [];
+  const remoteDefaults = refs.filter(({ ref, target }) =>
+    ref.startsWith("refs/remotes/") && ref.endsWith("/HEAD") && target?.startsWith("refs/remotes/"));
+  const defaultBranch = remoteDefaults.find(({ ref }) => ref === "refs/remotes/origin/HEAD")
+    ?? (remoteDefaults.length === 1 ? remoteDefaults[0] : undefined);
+  const branchRefs = refs.filter(({ target }) => !target);
+  const selected = branchRefs.find(({ ref }) => ref === branch);
+  const selectedBranch = branch === undefined || branch === "all" ? branch : selected?.ref ?? "HEAD";
+  const branchInfo = branch === undefined ? {} : {
+    selectedBranch,
+    currentBranch: current?.code === 0 ? gitText(current.stdout).trimEnd() : "分离 HEAD",
+    branches: branchRefs.map(({ ref }) => ({ ref, name: ref.replace(/^refs\/(?:heads|remotes)\//u, "") })),
+  };
+  const headId = head.code === 0 ? gitText(head.stdout).trim() : undefined;
+  if (selectedBranch === "HEAD" && !headId) return { commits: [], more: false, ...branchInfo };
+  const revisions = selected ? [selected.id] : selectedBranch === "HEAD" ? [headId!] :
+    ["--branches", "--remotes", "--tags", ...(headId ? [headId] : [])];
   const result = await git(["log", "--topo-order", "--full-history", "--parents", "--no-patch", "--no-show-signature", "--no-notes",
     "--decorate=full", "--decorate-refs=HEAD", "--decorate-refs=refs/heads/*", "--decorate-refs=refs/remotes/*", "--decorate-refs=refs/tags/*",
     "--format=%H%x00%P%x00%ct%x00%an%x00%D%x00%s", "-z", `--max-count=${GRAPH_PAGE_SIZE + 1}`, `--skip=${page * GRAPH_PAGE_SIZE}`,
-    "--branches", "--remotes", "--tags", ...(head.code === 0 ? [gitText(head.stdout).trim()] : []), "--", ...(scope === repoRoot ? [] : ["."])]);
+    ...revisions, "--", ...(scope === repoRoot ? [] : ["."])]);
   if (result.code !== 0) {
-    if (head.code === 1 && result.stderr.includes("does not have any commits yet")) return { commits: [], more: false };
+    if (head.code === 1 && result.stderr.includes("does not have any commits yet")) return { commits: [], more: false, ...branchInfo };
     throw new WorkspaceError("读取提交记录失败：" + result.stderr.trim(), 502);
   }
   const fields = result.stdout.toString("utf8").split("\0");
@@ -196,9 +223,10 @@ export async function readWorkspaceGitGraph(root: string, page: number) {
       const kind = value.startsWith("tag: ") ? "tag" : value.startsWith("refs/remotes/") ? "remote" : "branch";
       return { name: value.replace(/^(?:tag: )?refs\/(?:heads|remotes|tags)\//u, ""), kind, head };
     });
-    commits.push({ id, parents: parents.split(" ").filter(Boolean), timestamp: Number(timestamp), author, subject, refs });
+    commits.push({ id, parents: parents.split(" ").filter(Boolean), timestamp: Number(timestamp), author, subject, refs,
+      defaultBranch: defaultBranch?.id === id ? defaultBranch.target?.slice("refs/remotes/".length) : undefined });
   }
-  return { commits: commits.slice(0, GRAPH_PAGE_SIZE), more: commits.length > GRAPH_PAGE_SIZE };
+  return { commits: commits.slice(0, GRAPH_PAGE_SIZE), more: commits.length > GRAPH_PAGE_SIZE, ...branchInfo };
 }
 
 async function workspaceCommit(root: string, commit: string) {
@@ -424,20 +452,25 @@ async function assignUntrackedLineStats(root: string, changes: WorkspaceChange[]
 
 async function readWorkspaceBaselineChanges(root: string, baseline: string, lineStats: boolean) {
   const git = await readOnlyGit(root, "baseline");
-  await readWorkspaceCommitParent(git, baseline);
-  const args = ["-z", "--relative", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", baseline, "--", "."];
+  const revisions = baseline === WORKSPACE_INDEX_BASELINE ? [] : [baseline];
+  if (revisions.length) await readWorkspaceCommitParent(git, baseline);
+  const args = ["-z", "--relative", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", ...revisions, "--", "."];
   const [status, others, branch] = await Promise.all([
     git(["diff", "--name-status", ...args]),
     git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."]),
     git(["symbolic-ref", "--quiet", "--short", "HEAD"]),
   ]);
+  if (baseline === WORKSPACE_INDEX_BASELINE && /not a git repository/iu.test(others.stderr))
+    return { changes: [], repository: false, notice: "这个项目不是 Git 仓库，仍可浏览文件。" };
   if (status.code !== 0 || others.code !== 0)
     throw new WorkspaceError("读取相对基线的改动失败：" + (status.stderr || others.stderr).trim(), 502);
   const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
   const paths = new Map<string, WorkspaceChange>();
-  for (const file of parseWorkspaceNameStatus(status.stdout))
-    paths.set(normalize(file.path), { path: file.path, originalPath: file.original, index: " ", worktree: file.status,
+  for (const file of parseWorkspaceNameStatus(status.stdout)) {
+    const key = normalize(file.path);
+    if (!paths.get(key)?.conflict) paths.set(key, { path: file.path, originalPath: file.original, index: " ", worktree: file.status,
       untracked: false, conflict: file.status === "U" });
+  }
   const restored = new Set<string>();
   for (const entry of gitText(others.stdout).split("\0").filter(Boolean)) {
     const key = normalize(entry), tracked = paths.get(key);
@@ -614,24 +647,26 @@ export async function readWorkspaceChanges(root: string, entry: string, page: nu
 }
 
 export async function readWorkspaceFileVersions(root: string, entry: string, mode: WorkspaceDiffMode, originalEntry?: string, baseline?: string): Promise<{ before: Buffer; after: Buffer; beforeExists: boolean; canViewFile: boolean }> {
+  const indexBaseline = baseline === WORKSPACE_INDEX_BASELINE;
+  const compareIndex = indexBaseline || mode === "unstaged";
   const file = resolveWorkspacePath(root, entry, true);
   const original = originalEntry ? resolveWorkspacePath(root, originalEntry, true) : file;
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat && !stat.isFile() && !stat.isSymbolicLink()) throw new WorkspaceError("目录或子模块不支持文本 Diff。", 400);
   if (mode !== "staged" && stat && stat.size > MAX_FILE_BYTES) throw new WorkspaceError("文件超过 2 MiB，暂不生成 Diff；可以查看文件内容或下载。", 413);
   const git = await readOnlyGit(root, baseline ? "baseline" : "worktree");
-  const [repository, head] = await Promise.all([git(["rev-parse", "--show-toplevel"]), baseline
-    ? readWorkspaceCommitParent(git, baseline).then(() => undefined) : git(["rev-parse", "--verify", "--quiet", "HEAD"])]);
+  const [repository, head] = await Promise.all([git(["rev-parse", "--show-toplevel"]), compareIndex ? undefined
+    : baseline ? readWorkspaceCommitParent(git, baseline).then(() => undefined) : git(["rev-parse", "--verify", "--quiet", "HEAD"])]);
   if (repository.code !== 0) throw new WorkspaceError("读取 Git 仓库失败：" + repository.stderr.trim(), 502);
   if (head && head.code !== 0 && head.code !== 1) throw new WorkspaceError("读取 Git HEAD 失败：" + head.stderr.trim(), 502);
-  const revision = baseline ?? (head?.code === 0 ? gitText(head.stdout).trim() : undefined);
+  const revision = compareIndex ? undefined : baseline ?? (head?.code === 0 ? gitText(head.stdout).trim() : undefined);
   const repoRoot = fs.realpathSync.native(gitText(repository.stdout).trimEnd());
   const physicalRoot = fs.realpathSync.native(root);
   const previousPath = path.relative(repoRoot, path.resolve(physicalRoot, path.relative(root, original))).split(path.sep).join("/");
-  const currentPath = path.relative(root, file).split(path.sep).join("/");
+  const indexPath = path.relative(root, indexBaseline ? original : file).split(path.sep).join("/");
   const [tree, index] = await Promise.all([
     revision ? git(["ls-tree", "--full-tree", "-z", revision, "--", previousPath]) : Promise.resolve({ stdout: Buffer.alloc(0), stderr: "", code: 0 }),
-    git(["ls-files", "--stage", "-z", "--", currentPath]),
+    git(["ls-files", "--stage", "-z", "--", indexPath]),
   ]);
   if (tree.code !== 0 || index.code !== 0) throw new WorkspaceError("读取文件版本失败：" + (tree.stderr || index.stderr).trim(), 502);
   const headBlob = /^\d{6} blob ([a-f\d]+)\t/u.exec(gitText(tree.stdout))?.[1];
@@ -643,7 +678,7 @@ export async function readWorkspaceFileVersions(root: string, entry: string, mod
   if (stages.some((item) => item.mode === "160000")) throw new WorkspaceError("子模块不支持文本 Diff。", 400);
   const staged = stages.find((item) => item.stage === "0");
   if (!staged && stages.length && mode === "staged") throw new WorkspaceError("文件存在合并冲突，暂存区没有合并版本；请切换全部或未暂存范围。", 409);
-  const beforeId = mode === "unstaged" ? (staged ?? stages.find((item) => item.stage === "2"))?.id : headBlob;
+  const beforeId = compareIndex ? (staged ?? stages.find((item) => item.stage === "2"))?.id : headBlob;
   const readBlob = async (id: string | undefined): Promise<Buffer> => {
     if (!id) return Buffer.alloc(0);
     const result = await git(["cat-file", "blob", id]);

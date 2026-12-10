@@ -161,6 +161,8 @@ button,select,.file-navigation summary,.file-tab{transition:background-color .12
 .diff-baseline-option{width:100%;padding:0 7px;border:0;border-radius:4px}
 .diff-baseline-option:has(>.git-graph-track){min-width:calc(var(--graph-track-width) + 104px)}
 .diff-baseline-option[aria-selected=true]{background:var(--panel);color:var(--accent)}
+.diff-baseline-index{column-gap:7px;margin-bottom:3px}
+.diff-baseline-index>svg{flex:none;width:13px;height:13px;color:var(--muted)}
 .file-main{position:relative}.workspace-frame-layer{position:absolute;inset:0;display:flex;min-width:0;min-height:0}.workspace-frame{width:100%;height:100%;border:0;background:var(--bg)}.workspace-address{display:flex;align-items:center;gap:4px;flex:1;min-width:0}.workspace-address input{flex:1;min-width:0;border:1px solid var(--line);border-radius:5px;background:var(--bg);padding:5px 8px}.workspace-address button{border:0;background:transparent}.workspace-launchpad{max-width:520px;margin:40px auto;padding:20px;line-height:1.7}.launch-actions{display:flex;gap:8px;flex-wrap:wrap}.launch-actions button{display:flex;align-items:center;gap:8px;padding:12px 16px}.launch-hint{color:var(--muted);overflow-wrap:anywhere}.workspace-address-error{color:#b42318}.frame-hint{color:var(--muted);font-size:11px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* Keep resize values on the elements that use them, outside inherited preview styles. */
 @property --task-sidebar-width{syntax:"<length>";inherits:false;initial-value:255px}
@@ -224,19 +226,28 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .tree-file-name[data-git-status]{color:var(--accent)}
 .tree-file-name:is([data-git-status=A],[data-git-status=U]){color:light-dark(#116329,#79d5a0)}
 .tree-file-name:is([data-git-status=D],[data-git-status="!"]){color:light-dark(#b42318,#f39aa4)}
-.workspace-git-graph{display:flex;flex:0 0 auto;flex-direction:column;min-height:0;min-width:0;background:var(--bg)}
+.workspace-git-graph{position:relative;display:flex;flex:0 0 auto;flex-direction:column;min-height:0;min-width:0;background:var(--bg)}
 .workspace-git-graph.is-open{height:var(--graph-height,236px);max-height:80%}
-.git-graph-divider{position:relative;flex:0 0 7px;cursor:ns-resize;touch-action:none}
-.git-graph-divider::before{content:"";position:absolute;inset:3px 0 auto;border-top:1px solid var(--line)}
+.git-graph-divider{position:absolute;inset:-3px 0 auto;z-index:2;height:6px;cursor:ns-resize;touch-action:none}
+.git-graph-divider::before{content:"";position:absolute;inset:3px 0 auto;border-top:1px solid transparent}
 .git-graph-divider:focus-visible{outline:none}
 .git-graph-divider:focus-visible:where(:not([data-palette-hide-focus-ring]))::before{border-color:var(--workspace-focus-border)}
-.git-graph-divider:hover::before{border-color:var(--accent);border-width:2px}
-.git-graph-header{display:flex;flex:0 0 auto;align-items:center;border-top:1px solid var(--line);background:var(--panel)}
-.workspace-git-graph.is-open .git-graph-header{border-top-color:transparent;border-bottom:1px solid var(--line)}
-.git-graph-toggle{display:flex;flex:1;align-items:center;gap:6px;min-height:32px;padding:3px 9px;border:0;border-radius:0;background:transparent;text-align:left;font-weight:600}
-.git-graph-file-view.icon-control{min-height:28px;margin-inline:3px;border:0;background:transparent;color:var(--muted)}
+.git-graph-divider:hover::before{border-color:var(--accent)}
+.git-graph-header{position:relative;display:flex;flex:0 0 26px;align-items:center;min-width:0;border-top:1px solid var(--line);background:var(--panel);cursor:pointer}
+.workspace-git-graph.is-open .git-graph-header{border-bottom:1px solid var(--line)}
+.git-graph-toggle{display:flex;flex:none;align-items:center;gap:4px;height:23px;padding:0 6px;border:0;background:transparent;font-weight:600}
+.git-graph-branch.icon-control{width:22px;min-width:22px;min-height:22px;height:22px;padding:0;border:0;background:transparent;color:var(--muted)}
+.git-graph-branch-label{min-width:0;color:var(--muted);font-size:11px}
+.git-graph-branch-label,.git-graph-branch-option{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.git-graph-branch[aria-expanded=true]{color:var(--accent);background:var(--hover)}
+.git-graph-branches{position:absolute;inset:auto 4px calc(100% + 1px);z-index:22;max-height:min(240px,45dvh);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--scrollbar) transparent;border:1px solid var(--line);border-radius:6px;background:var(--bg);box-shadow:0 5px 18px #0003;padding:3px;cursor:default}
+.git-graph-branches[data-below]{inset:calc(100% + 1px) 4px auto}
+.git-graph-branch-option{display:block;width:100%;height:24px;padding:0 6px;border:0;text-align:left;font-size:12px}
+.git-graph-branch-option[aria-selected=true]{background:var(--panel);color:var(--accent)}
+.git-graph-file-view.icon-control{min-width:24px;min-height:23px;margin-inline:auto 3px;padding:3px;border:0;background:transparent;color:var(--muted)}
 .git-graph-file-view[aria-pressed=true]{color:var(--accent);background:var(--hover)}
-.git-graph-toggle>svg{width:14px;height:14px;color:var(--muted)}
+.git-graph-toggle>svg,.git-graph-branch>svg,.git-graph-file-view>svg{width:13px;height:13px}
+.git-graph-toggle>svg{color:var(--muted)}
 .git-graph-toggle[aria-expanded=false]>svg:first-child{transform:rotate(-90deg)}
 .git-graph-scroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--scrollbar) transparent}
 .git-graph-scroll::-webkit-scrollbar{display:block;width:6px;height:6px}
@@ -267,6 +278,8 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .git-graph-edge{width:hypot(var(--graph-dx),var(--graph-dy));height:var(--graph-stroke);margin-top:calc(var(--graph-stroke) / -2);transform:rotate(atan2(var(--graph-dy),var(--graph-dx)));transform-origin:0 50%}
 .git-graph-node{top:50%;width:7px;height:7px;border-radius:50%;transform:translate(-50%,-50%);box-shadow:0 0 0 1px var(--bg)}
 .git-graph-node:is(.is-head,.is-merge){width:9px;height:9px;border:var(--graph-stroke) solid var(--graph-color,light-dark(#1c66c0,#6aaff5));background:var(--bg)}
+.git-graph-node.is-default-branch{--default-branch-color:light-dark(#966000,#ffcf65);width:9px;height:9px;border:1px solid var(--default-branch-color);border-radius:1px;background:var(--default-branch-color);transform:translate(-50%,-50%) rotate(45deg)}
+.git-graph-node.is-default-branch:is(.is-head,.is-merge){box-shadow:0 0 0 1px var(--bg),inset 0 0 0 1px var(--bg)}
 .git-graph-carry{top:0;bottom:0;width:var(--graph-stroke);transform:translateX(-50%)}
 :is(.git-graph-track,.git-graph-continuation)>[data-color="1"]{--graph-color:light-dark(#865bc1,#bc9cf1)}
 :is(.git-graph-track,.git-graph-continuation)>[data-color="2"]{--graph-color:light-dark(#897019,#e1bd5a)}
