@@ -10,8 +10,7 @@ interface HistoryBase {
   endByteOffset: number;
 }
 
-export function rolloutStorageBytes(filePath: string | undefined): number | undefined {
-  if (!filePath) return undefined;
+function rolloutStorageBytes(filePath: string): number | undefined {
   try {
     const stats = statSync(filePath);
     return stats.isFile() ? stats.size : undefined;
@@ -20,7 +19,21 @@ export function rolloutStorageBytes(filePath: string | undefined): number | unde
   }
 }
 
-export function rolloutHistoryStorageBytes(filePath: string | undefined, threadId: string): number | undefined {
+export function indexedRolloutStorageBytes(codexHome: string, threadId: string): number | undefined {
+  let database: Database.Database | undefined;
+  try {
+    database = new Database(path.join(codexHome, "state_5.sqlite"), {
+      readonly: true, fileMustExist: true, timeout: 0,
+    });
+    return rolloutHistoryStorageBytes(indexedRolloutPath(database, threadId), threadId, database);
+  } catch {
+    return undefined;
+  } finally {
+    database?.close();
+  }
+}
+
+export function rolloutHistoryStorageBytes(filePath: string | undefined, threadId: string, index?: Database.Database): number | undefined {
   if (!filePath) return undefined;
   const ownBytes = rolloutStorageBytes(filePath);
   if (ownBytes === undefined) return undefined;
@@ -30,8 +43,8 @@ export function rolloutHistoryStorageBytes(filePath: string | undefined, threadI
   // Paginated forks persist their exact source prefix in the header, not in the child rollout.
   // The prefix stays fixed even if the source advances or is archived.
   const seen = new Set([threadId]);
-  const dbPath = rolloutStateDbPath(filePath);
-  let database: Database.Database | undefined;
+  const dbPath = index ? undefined : rolloutStateDbPath(filePath);
+  let database = index;
   let total = ownBytes;
   let base: HistoryBase | undefined = firstBase;
   try {
@@ -39,18 +52,23 @@ export function rolloutHistoryStorageBytes(filePath: string | undefined, threadI
       if (!Number.isSafeInteger(total + base.endByteOffset)) break;
       total += base.endByteOffset;
       seen.add(base.threadId);
-      if (!dbPath) break;
-      database ??= new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 0 });
-      const source = database.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(base.threadId) as
-        { rollout_path: string } | undefined;
-      base = source?.rollout_path ? readHistoryBase(source.rollout_path, base.threadId, base.endByteOffset) : undefined;
+      if (!database && dbPath) database = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 0 });
+      if (!database) break;
+      const sourcePath = indexedRolloutPath(database, base.threadId);
+      base = sourcePath ? readHistoryBase(sourcePath, base.threadId, base.endByteOffset) : undefined;
     }
   } catch {
     // An unavailable index or ancestor must not block the compaction notification.
   } finally {
-    database?.close();
+    if (database !== index) database?.close();
   }
   return total;
+}
+
+function indexedRolloutPath(database: Database.Database, threadId: string): string | undefined {
+  const row = database.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(threadId) as
+    { rollout_path?: string } | undefined;
+  return row?.rollout_path;
 }
 
 function rolloutStateDbPath(filePath: string): string | undefined {

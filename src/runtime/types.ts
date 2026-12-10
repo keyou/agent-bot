@@ -319,7 +319,7 @@ export interface AgentRuntime {
   listRemoteSessions?(input?: { searchTerm?: string; cursor?: string; limit?: number }): Promise<RemoteSessionPage>;
   readRemoteSession?(remoteSessionId: string, view?: "metadata" | "latest" | "latest-full"): Promise<RemoteSessionSummary>;
   readRemoteSessionMetrics?(remoteSessionId: string): Promise<RemoteSessionMetrics>;
-  getSessionStorageBytes?(localSessionId: string): number | undefined;
+  getSessionStorageBytes?(localSessionId: string, remoteSessionId?: string): number | undefined;
   readRemoteForkSource?(remoteSessionId: string): Promise<RemoteSessionSummary>;
   listRemoteTurnSummaries?(remoteSessionId: string, input: { cursor?: string; limit: number }): Promise<RemoteTurnPage>;
   readConversation?(remoteSessionId: string, throughTurnId?: string): AsyncIterable<ConversationTurn>;

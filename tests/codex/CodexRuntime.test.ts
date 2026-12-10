@@ -530,10 +530,43 @@ describe("CodexRuntime", () => {
     await expect(collect()).rejects.toThrow("历史发生变化");
   });
 
+  test("reads an unloaded Codex task's current disk usage from its persisted rollout", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-indexed-rollout-"));
+    const getClient = vi.fn();
+    const runtime = new CodexRuntime({ getClient, close: vi.fn(),
+      getAgentFamily: () => "codex", getCodexHome: () => home }, logger());
+    try {
+      const archived = path.join(home, "archived_sessions");
+      fs.mkdirSync(archived);
+      const rollout = path.join(archived, "completed.jsonl");
+      fs.writeFileSync(rollout, "completed\n");
+      const database = new Database(path.join(home, "state_5.sqlite"));
+      try {
+        database.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)");
+        database.prepare("INSERT INTO threads VALUES (?, ?)").run("completed", rollout);
+      } finally {
+        database.close();
+      }
+
+      expect(runtime.getSession("task")).toBeUndefined();
+      expect(runtime.getSessionStorageBytes("task", "completed")).toBe(10);
+      fs.appendFileSync(rollout, "done\n");
+      expect(runtime.getSessionStorageBytes("task", "completed")).toBe(15);
+      expect(runtime.getSessionStorageBytes("task", "unknown")).toBeUndefined();
+      expect(getClient).not.toHaveBeenCalled();
+    } finally {
+      runtime.close();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("counts paginated Turns and reads rollout disk usage without loading full history", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-metrics-"));
     const rolloutPath = path.join(directory, "rollout.jsonl");
-    fs.writeFileSync(rolloutPath, "x".repeat(12_345));
+    const header = JSON.stringify({ type: "session_meta", payload: {
+      id: "large", history_mode: "paginated", history_base: { thread_id: "parent", end_byte_offset: 900_000 },
+    } }) + "\n";
+    fs.writeFileSync(rolloutPath, header + "x".repeat(12_345));
     try {
       const client = new FakeAppServerClient();
       client.readResult = { thread: { id: "large", name: "Large task", path: rolloutPath } };
@@ -551,7 +584,7 @@ describe("CodexRuntime", () => {
 
       await expect(runtime.readRemoteSessionMetrics("large")).resolves.toEqual({
         turnCount: 123,
-        storageBytes: 12_345,
+        storageBytes: 900_000 + Buffer.byteLength(header) + 12_345,
       });
       expect(client.requests).toEqual([
         { method: "thread/read", params: { threadId: "large", includeTurns: false } },
@@ -1092,13 +1125,17 @@ describe("CodexRuntime", () => {
       const events: RuntimeEvent[] = [];
       runtime.onEvent((event) => events.push(event));
       const item = { type: "contextCompaction", id: "compact_1" };
+      const before = runtime.getSessionStorageBytes("s1", "thr_forked");
       client.emit("item/started", { threadId: "thr_forked", turnId, item });
       const growth = '{"type":"compacted"}\n';
       fs.appendFileSync(rollout, growth);
+      const after = runtime.getSessionStorageBytes("s1", "thr_forked");
       client.emit("item/completed", { threadId: "thr_forked", turnId, item });
+      expect(before).toBe(64_000 + Buffer.byteLength(header));
+      expect(after).toBe(64_000 + Buffer.byteLength(header + growth));
       expect(events.filter((event) => event.type === "context_compaction")).toMatchObject([
-        { phase: "started", storageBytes: 64_000 + Buffer.byteLength(header) },
-        { phase: "completed", storageBytes: 64_000 + Buffer.byteLength(header + growth) },
+        { phase: "started", storageBytes: before },
+        { phase: "completed", storageBytes: after },
       ]);
       // A restart can recover the same baseline without Agent Bot metadata or another Fork.
       client.resumeResult = client.forkResult;

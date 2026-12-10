@@ -46,7 +46,7 @@ import { detectProjectlessWorkspace } from "./ProjectlessWorkspace.js";
 import { threadWriterLockPath } from "./ThreadWriterProcess.js";
 import { assertProviderSettingsApplied, PROVIDER_SWITCH_BUSY, PROVIDER_SWITCH_EMPTY, ProviderSwitchError, providerSwitchFailure } from "./ProviderSwitch.js";
 import { fetchProviderModels, type ProviderModelConfig } from "./ProviderModels.js";
-import { rolloutHistoryStorageBytes, rolloutStorageBytes } from "./RolloutStorage.js";
+import { indexedRolloutStorageBytes, rolloutHistoryStorageBytes } from "./RolloutStorage.js";
 
 const WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS = [
   "When capturing any screenshot on Windows, use one fresh process and make it Per-Monitor DPI Aware V2 before loading System.Windows.Forms, System.Drawing, or UI Automation, and before calling any screen, window, or bounds API.",
@@ -433,8 +433,16 @@ export class CodexRuntime implements AgentRuntime {
     return this.decorateRemoteSession(remoteSessionId, remoteSessionSummary({ ...response.thread, turns }));
   }
 
-  getSessionStorageBytes(localSessionId: string): number | undefined {
-    return rolloutStorageBytes(this.sessions.get(localSessionId)?.rolloutPath);
+  getSessionStorageBytes(localSessionId: string, remoteSessionId?: string): number | undefined {
+    const session = this.sessions.get(localSessionId);
+    if (session && (!remoteSessionId || session.remoteSessionId === remoteSessionId)) {
+      const bytes = rolloutHistoryStorageBytes(session.rolloutPath, session.remoteSessionId);
+      if (bytes !== undefined) return bytes;
+    }
+    if (remoteSessionId && this.codexHome && this.provider.getAgentFamily?.() === "codex") {
+      return indexedRolloutStorageBytes(this.codexHome, remoteSessionId);
+    }
+    return undefined;
   }
 
   async readRemoteSessionMetrics(remoteSessionId: string): Promise<RemoteSessionMetrics> {
@@ -455,7 +463,7 @@ export class CodexRuntime implements AgentRuntime {
     const effectivePath = rolloutPath ?? loaded[0]?.rolloutPath;
     return {
       turnCount: loaded[0]?.turnCount ?? turnCount,
-      storageBytes: rolloutStorageBytes(effectivePath),
+      storageBytes: rolloutHistoryStorageBytes(effectivePath, remoteSessionId),
     };
   }
 
@@ -1464,7 +1472,7 @@ export class CodexRuntime implements AgentRuntime {
         compactionId: mapped.compactionId,
         timestampMs: mapped.timestampMs,
         turnCount: session.turnCount,
-        storageBytes: rolloutHistoryStorageBytes(session.rolloutPath, session.remoteSessionId),
+        storageBytes: this.getSessionStorageBytes(sessionId, session.remoteSessionId),
       });
     } else if (mapped.kind === "agent_message_phase") {
       session.messagePhases.set(mapped.itemId, mapped.phase);

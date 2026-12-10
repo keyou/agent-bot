@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { expect, test } from "vitest";
-import { rolloutHistoryStorageBytes } from "../../src/codex/RolloutStorage.js";
+import { indexedRolloutStorageBytes, rolloutHistoryStorageBytes } from "../../src/codex/RolloutStorage.js";
 
 test("adds nested fork prefixes without counting later writes to an ancestor", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-rollout-storage-"));
@@ -22,13 +22,16 @@ test("adds nested fork prefixes without counting later writes to an ancestor", (
     const database = new Database(path.join(home, "state_5.sqlite"));
     try {
       database.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)");
-      database.prepare("INSERT INTO threads VALUES (?, ?)").run("parent", parent);
+      const insert = database.prepare("INSERT INTO threads VALUES (?, ?)");
+      insert.run("parent", parent);
+      insert.run("child", child);
     } finally {
       database.close();
     }
 
-    expect(rolloutHistoryStorageBytes(child, "child"))
-      .toBe(500_000 + Buffer.byteLength(parentPrefix) + Buffer.byteLength(childRollout));
+    const expected = 500_000 + Buffer.byteLength(parentPrefix) + Buffer.byteLength(childRollout);
+    expect(rolloutHistoryStorageBytes(child, "child")).toBe(expected);
+    expect(indexedRolloutStorageBytes(home, "child")).toBe(expected);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
