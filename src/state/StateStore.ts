@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { TurnPreviewJournal } from "./TurnPreviewJournal.js";
 import { compactTurnView } from "../presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
+import { isTerminalTurnStatus } from "../presentation/turnStatus.js";
 import { WORKSPACE_CONTEXT_PREFIX } from "../presentation/WorkspaceContext.js";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -35,6 +36,16 @@ const RESTART_BLOCKING_WORK_SQL = `sessions.status = 'running'
     SELECT 1 FROM scheduled_jobs j JOIN scheduled_runs r ON r.job_id = j.id
     WHERE j.local_session_id = sessions.local_session_id AND r.status IN ('dispatching','submitting','running')
   )`;
+
+const RESTART_PENDING_DELIVERY_SQL = `
+  SELECT x.local_session_id
+  FROM sessions x
+  JOIN turn_snapshots s ON s.turn_id = x.last_turn_id
+  LEFT JOIN turn_deliveries d ON d.turn_id = s.turn_id
+  WHERE json_extract(s.snapshot_json, '$.status') = 'completed'
+    AND length(coalesce(json_extract(s.snapshot_json, '$.finalResponse'), '')) > 0
+    AND d.final_delivered_at IS NULL
+    AND coalesce(s.context_key, x.context_key) NOT LIKE '${WORKSPACE_CONTEXT_PREFIX}%'`;
 
 export interface UserContextRecord {
   contextKey: string;
@@ -1652,6 +1663,15 @@ export class StateStore {
     } : undefined;
   }
 
+  getActiveTaskPrompt(session: Pick<SessionRecord, "localSessionId" | "status" | "lastTurnId">): string | undefined {
+    if (session.status !== "running") return undefined;
+    const attempt = this.findIncompleteTurnAttemptForSession(session.localSessionId);
+    const turnId = attempt ? attempt.turnId ?? attempt.pendingTurnId : session.lastTurnId;
+    const summary = turnId ? this.getTurnPromptSummary(turnId) : undefined;
+    return summary && !isTerminalTurnStatus(summary.status ?? "")
+      ? summary.prompt ?? attempt?.promptText : attempt?.promptText;
+  }
+
   findLatestTurnSnapshotForSession(localSessionId: string): PersistedTurnSnapshotRecord | undefined {
     const row = this.db.prepare(`
       SELECT turn_id, local_session_id, context_key, snapshot_json, updated_at
@@ -2342,16 +2362,7 @@ export class StateStore {
         WHERE ${RESTART_BLOCKING_WORK_SQL}
       `)
       .get() as { count: number };
-    const pending = this.db.prepare(`
-      SELECT COUNT(*) AS count
-      FROM sessions x
-      JOIN turn_snapshots s ON s.turn_id = x.last_turn_id
-      LEFT JOIN turn_deliveries d ON d.turn_id = s.turn_id
-      WHERE json_extract(s.snapshot_json, '$.status') = 'completed'
-        AND length(coalesce(json_extract(s.snapshot_json, '$.finalResponse'), '')) > 0
-        AND d.final_delivered_at IS NULL
-        AND coalesce(s.context_key, x.context_key) NOT LIKE '${WORKSPACE_CONTEXT_PREFIX}%'
-    `).get() as { count: number };
+    const pending = this.db.prepare(`SELECT COUNT(*) AS count FROM (${RESTART_PENDING_DELIVERY_SQL})`).get() as { count: number };
     const inbound = this.db
       .prepare("SELECT max(created_at) AS latest FROM inbound_event_receipts")
       .get() as { latest: string | null };
@@ -2365,6 +2376,17 @@ export class StateStore {
   sessionBlocksSafeRestart(localSessionId: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM sessions WHERE local_session_id = ? AND (${RESTART_BLOCKING_WORK_SQL})`)
       .get(localSessionId));
+  }
+
+  listSafeRestartBlockingTasks(): Array<{ id: string; title: string | null; status: SessionStatus; turnId: string | null }> {
+    return this.db.prepare(`
+      SELECT sessions.local_session_id AS id, sessions.title, sessions.status, sessions.last_turn_id AS turnId
+      FROM sessions JOIN (
+        SELECT local_session_id FROM sessions WHERE ${RESTART_BLOCKING_WORK_SQL}
+        UNION ${RESTART_PENDING_DELIVERY_SQL}
+      ) AS blockers USING (local_session_id)
+      ORDER BY sessions.updated_at DESC, sessions.local_session_id
+    `).all() as Array<{ id: string; title: string | null; status: SessionStatus; turnId: string | null }>;
   }
 
   findSessionByRemoteSessionId(

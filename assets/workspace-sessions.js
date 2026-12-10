@@ -377,6 +377,7 @@
       if (!this.csrf) return;
       this.app.annotations?.cancel();
       this.csrf = undefined; this.stream?.close(); clearTimeout(this.watchdog); this.connected = false;
+      this.safeRestartStatus = undefined;
       clearTimeout(this.executionTimer); this.executionTimer = undefined; this.updateHead();
       if (!this.loggingOut) {
         if (this.newDraft) { this.parkedDraft = this.newDraft; this.newDraft = undefined; this.resumeNewDraft = true; }
@@ -439,6 +440,7 @@
         try {
           const version = JSON.parse(event.data);
           if (this.app.reloadWorkspaceIfUpdated(version?.revision,version?.instance)) return;
+          this.setSafeRestartStatus(version?.safeRestart);
         } catch { /* Older servers may omit restart metadata. */ }
         watch();
         const wasConnected = this.everConnected; this.connected = this.everConnected = true; this.connectionEpoch++;
@@ -447,6 +449,11 @@
         if (wasConnected) void this.loadGroups(true);
       });
       stream.addEventListener('tasks',() => { if (this.stream === stream) void this.loadGroups(true); });
+      stream.addEventListener('safe-restart',event => {
+        if (this.stream !== stream) return;
+        try { this.setSafeRestartStatus(JSON.parse(event.data).status); }
+        catch { /* A later status or reconnect will resync the banner. */ }
+      });
       stream.addEventListener('expired',() => this.expire());
       stream.addEventListener('tail',event => {
         if (this.stream !== stream) return;
@@ -1244,6 +1251,15 @@
       this.chatTurns = make('span','session-turn-count'); this.chatTokens = make('span','session-token-usage');
       this.chatStorage = make('span','session-storage-size');
       this.chatMeta.append(this.chatState,this.chatAgent,this.chatTurns,this.chatTokens,this.chatStorage);
+      const restart = this.safeRestartBar = make('div','session-safe-restart');
+      restart.setAttribute('role','status');
+      const details = make('span','session-safe-restart-details');
+      details.tabIndex = 0;
+      this.safeRestartLead = make('span'); this.safeRestartTaskList = make('span'); this.safeRestartTail = make('span');
+      this.safeRestartTaskSignature = undefined;
+      details.append(this.safeRestartLead,this.safeRestartTaskList,this.safeRestartTail);
+      restart.append(make('strong',null,'安全重启'),details);
+      this.chatHeader.append(restart); this.renderSafeRestartStatus();
       this.chatError = make('div','session-chat-error'); this.chatError.setAttribute('role','status'); this.chatError.hidden = true;
       const body = this.body = make('div','chat-body session-chat-body'); body.tabIndex = 0; body.setAttribute('role','region'); body.setAttribute('aria-label','对话记录');
       this.readingScrollTop = undefined;
@@ -3237,6 +3253,56 @@
     setOperation(id,op) {
       this.operations.set(id,op); save('agentbot-workspace-operation:'+id,op,'sessionStorage');
       if (this.task?.id === id) this.updateComposer();
+    }
+    setSafeRestartStatus(status) {
+      this.safeRestartStatus = status;
+      this.renderSafeRestartStatus();
+    }
+    renderSafeRestartStatus() {
+      const status = this.safeRestartStatus;
+      this.safeRestartBar.hidden = !status;
+      if (!status) {
+        this.safeRestartTaskList.replaceChildren(); this.safeRestartTaskSignature = undefined;
+        return;
+      }
+      const {phase,tasks,activeTerminals,pendingInboundMessages,remainingSeconds} = status;
+      const lead = [
+        phase === 'restarting' && '正在重启',
+        tasks.length && (phase === 'waiting_delivery' ? tasks.length+' 个任务待投递回复' : '等待 '+tasks.length+' 个任务'),
+      ].filter(Boolean).join(' · ');
+      const tail = [
+        activeTerminals && '等待 '+activeTerminals+' 个终端',
+        pendingInboundMessages && '正在处理 '+pendingInboundMessages+' 条消息',
+        phase === 'countdown' && '空闲确认中 '+remainingSeconds+' 秒',
+      ].filter(Boolean).join(' · ');
+      setText(this.safeRestartLead,lead + (tasks.length ? ' · ' : ''));
+      setText(this.safeRestartTail,tail ? (lead ? ' · ' : '')+tail : lead ? '' : '正在检查阻塞项');
+      const signature = JSON.stringify(tasks);
+      if (this.safeRestartTaskSignature === signature) return;
+      this.safeRestartTaskSignature = signature;
+      const list = document.createDocumentFragment();
+      for (const [index,task] of tasks.entries()) {
+        if (index) list.append('、');
+        list.append(this.safeRestartTask(task));
+      }
+      this.safeRestartTaskList.replaceChildren(list);
+    }
+    safeRestartTask(task) {
+      const title = task.title?.replace(/\s+/gu,' ').trim() || '未命名任务 '+task.id.slice(-8);
+      const node = make('span','session-safe-restart-task',title);
+      if (!task.running) return node;
+      node.tabIndex = 0; node.dataset.tooltip = title; node.dataset.restartPromptTooltip = '';
+      let loading = false;
+      node.onpointerenter = node.onfocus = () => {
+        if (loading) return;
+        loading = true; node.dataset.tooltipDetail = '正在读取 Prompt…';
+        void this.fetch('/safe-restart-prompt',{params:{task:task.id}}).then(({prompt}) => {
+          if (node.isConnected) node.dataset.tooltipDetail = prompt?.trim() ? prompt : '暂无执行中的 Prompt';
+        }).catch(() => {
+          if (node.isConnected) node.dataset.tooltipDetail = '读取 Prompt 失败。';
+        }).finally(() => { loading = false; });
+      };
+      return node;
     }
     renderExecutionStatus() {
       let execution;

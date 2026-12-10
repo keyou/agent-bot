@@ -274,7 +274,8 @@ if (feishuOutbound && localFileViewer && config.terminal?.enabled !== false) {
     ownerId: () => config.feishu.userOpenId,
     password: browserPassword,
     workspaceAccess: (request, origin) => workspaceSessions?.terminalAccess(request, origin),
-    canStart: () => !shuttingDown && !restartRequested && !safeRestart.scheduled && !safeRestart.restarting,
+    canStart: () => !shuttingDown && !restartRequested && !safeRestart.restarting,
+    canAcceptInput: () => !shuttingDown && controller?.acceptingInboundMessages === true,
     readJob: (jobId) => shellCommandJobs.readJob(jobId),
     requestApproval: (authorization) => sendTerminalAuthorization(feishuOutbound, authorization),
     updateCard: (messageId, view) => feishuOutbound.updateInteractiveCard(messageId, new CardRenderer().renderTerminalAuthorization(view)),
@@ -292,7 +293,7 @@ if (feishuOutbound && localFileViewer && config.terminal?.enabled !== false) {
 
 function serverActivity() {
   const activity = store.getServerActivityState();
-  const terminalBlockers = terminalServer?.listActiveTerminals() ?? [];
+  const terminalBlockers = terminalServer?.listRestartBlockers() ?? [];
   const pendingInboundMessages = (controller?.pendingInboundMessages ?? 0) + (workspaceSessions?.preparingActions ?? 0);
   const workspaceInboundAt = workspaceSessions?.latestInboundAt;
   const latestInboundAt = workspaceInboundAt && workspaceInboundAt > (activity.latestInboundAt ?? "") ? workspaceInboundAt : activity.latestInboundAt;
@@ -357,6 +358,7 @@ if (localFileViewer && feishuOutbound) {
     password: browserPassword,
     isAppServer: (name) => config.agents[name]?.kind === "app-server",
     sessionStorageBytes: (task) => runtimes.forAgent(task.agentName).getSessionStorageBytes?.(task.localSessionId),
+    safeRestartStatus: () => safeRestart.status,
     canSubmit: () => serverReady && !shuttingDown && controller.acceptingInboundMessages,
   });
   localFileViewer.enableWorkspaceApp(workspaceSessions.start());

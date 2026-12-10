@@ -49,6 +49,7 @@ export class SafeRestartScheduler {
   private polling?: Promise<void>;
   private pollAgain = false;
   private reason?: string;
+  private statusSnapshot?: SafeRestartStatus;
   private notificationTargets: RestartNotificationTarget[] = [];
   private idleSince?: number;
   private idleInboundAt?: string;
@@ -75,6 +76,10 @@ export class SafeRestartScheduler {
     return this.reason;
   }
 
+  get status(): SafeRestartStatus | undefined {
+    return this.statusSnapshot;
+  }
+
   isCurrentSchedule(scheduleId: number): boolean {
     return this.scheduled && !this.restartingNow && this.scheduleId === scheduleId;
   }
@@ -94,6 +99,7 @@ export class SafeRestartScheduler {
     this.scheduleId += 1;
     this.addNotificationTarget(notificationTarget, reason);
     this.reason = reason;
+    this.statusSnapshot = undefined;
     this.idleSince = undefined;
     this.idleInboundAt = undefined;
     if (!this.timer) {
@@ -138,6 +144,7 @@ export class SafeRestartScheduler {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     this.reason = undefined;
+    this.statusSnapshot = undefined;
     this.notificationTargets = [];
     this.idleSince = undefined;
     this.idleInboundAt = undefined;
@@ -266,6 +273,9 @@ export class SafeRestartScheduler {
   }
 
   private async emitStatus(status: SafeRestartStatus): Promise<void> {
+    if (this.scheduled && status.scheduleId === this.scheduleId && status.phase !== "cancelled") {
+      this.statusSnapshot = status;
+    }
     if (!this.options.onStatus) return;
     await Promise.resolve(this.options.onStatus(status)).catch((error: unknown) => {
       this.options.onStatusError?.(error);

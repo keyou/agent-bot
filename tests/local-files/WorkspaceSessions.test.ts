@@ -22,7 +22,7 @@ import { renderTurnPreviewSnapshot } from "../../src/local-files/TurnPreviewPage
 import { inboundImageDirectory } from "../../src/config/paths.js";
 import { DEFAULT_TERMINAL_PASSWORD } from "../../src/config/schema.js";
 import { TerminalServer } from "../../src/terminal/TerminalServer.js";
-import { SafeRestartScheduler } from "../../src/supervision/SafeRestartScheduler.js";
+import { SafeRestartScheduler, type SafeRestartStatus } from "../../src/supervision/SafeRestartScheduler.js";
 
 // Simulate a reverse proxy forwarding the published Host to the local listener.
 function requestWithHost(url: string, method: string, headers: Record<string, string>, body?: string): Promise<Response> {
@@ -46,7 +46,7 @@ function requestWithHost(url: string, method: string, headers: Record<string, st
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { await Promise.all(cleanup.splice(0).map((close) => close())); });
-async function fixture(options: { publicBaseUrl?: string; storageBytes?: number } = {}) {
+async function fixture(options: { publicBaseUrl?: string; storageBytes?: number; safeRestartStatus?: () => SafeRestartStatus | undefined } = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-workspace-sessions-")));
   const cwd = path.join(root, "project");
   fs.mkdirSync(cwd);
@@ -127,7 +127,8 @@ async function fixture(options: { publicBaseUrl?: string; storageBytes?: number 
   const browserPassword = () => password ?? DEFAULT_TERMINAL_PASSWORD;
   let acceptingInbound = true;
   const service = new WorkspaceSessions(viewer, { store, controller, inboundImageDirectory: images, owner: () => owner, password: browserPassword,
-    logger: pino({ level: "silent" }), getFeishuGroupName, canSubmit: () => acceptingInbound, sessionStorageBytes: () => options.storageBytes });
+    logger: pino({ level: "silent" }), getFeishuGroupName, canSubmit: () => acceptingInbound, sessionStorageBytes: () => options.storageBytes,
+    safeRestartStatus: options.safeRestartStatus });
   const basePath = service.start(); viewer.enableWorkspaceApp(basePath);
   const origin = new URL(app.publicBaseUrl).origin;
   const base = `http://127.0.0.1:${app.port}${basePath}`;
@@ -164,15 +165,20 @@ async function fixture(options: { publicBaseUrl?: string; storageBytes?: number 
     csrf = session.csrf;
     return { session, sessionCookie };
   };
-  async function mountTerminal() {
+  async function mountTerminal(canStart?: () => boolean) {
     const requestApproval = vi.fn(async () => "terminal-card");
     const readJob = vi.fn(async () => ({ cwd, contextKey: "owner", cardMessageId: "command-card" }));
-    const pty = { kill: vi.fn(), write: vi.fn(), resize: vi.fn(), onExit: () => ({ dispose() {} }), onData: () => ({ dispose() {} }) };
+    let commandStatus: "idle" | "running" | "unknown" = "unknown";
+    let exit: (() => void) | undefined;
+    const pty = { kill: vi.fn(), write: vi.fn(), resize: vi.fn(),
+      onExit: (listener: (value: { exitCode: number }) => void) => { exit = () => listener({ exitCode: 0 }); return { dispose() {} }; },
+      onData: () => ({ dispose() {} }), commandState: () => ({ status: commandStatus }),
+    };
     const spawn = vi.fn(async () => pty);
     terminal = new TerminalServer({
       stateDirectory: path.join(root, "terminal"), ownerId: () => owner, password: browserPassword,
       workspaceAccess: (request, requestOrigin) => service.terminalAccess(request, requestOrigin),
-      logger: pino({ level: "silent" }), requestApproval, readJob, spawn,
+      logger: pino({ level: "silent" }), requestApproval, readJob, spawn, canStart,
     });
     const terminalUrl = new URL(await terminal.start(viewer));
     const connect = async (access: object, credentials = cookie) => {
@@ -191,12 +197,17 @@ async function fixture(options: { publicBaseUrl?: string; storageBytes?: number 
     };
     const signed = new URL(viewer.createWorkspaceUrl(cwd)!);
     signed.searchParams.set("api", "terminal"); signed.searchParams.set("instance", "0123456789abcdef");
-    const locator = (headers?: Record<string, string>) => requestPath(signed, "GET", headers);
+    const locator = (headers?: Record<string, string>, instance?: string) => {
+      const url = new URL(signed);
+      if (instance) url.searchParams.set("instance",instance);
+      return requestPath(url, "GET", headers);
+    };
     const getPage = (url: URL, headers?: Record<string, string>) => requestPath(url, "GET", headers);
     const postTerminal = (route: string, body: object, headers?: Record<string, string>) => requestPath(new URL(terminalUrl.href + "/api/" + route), "POST", {
       Origin: origin, "Content-Type": "application/json", ...headers,
     }, body);
-    return { terminal, spawn, pty, requestApproval, readJob, locator, getPage, postTerminal, connect };
+    return { terminal, spawn, pty, requestApproval, readJob, locator, getPage, postTerminal, connect,
+      setCommandStatus: (status: typeof commandStatus) => { commandStatus = status; }, exit: () => exit?.() };
   }
   return { store, viewer, service, base, origin, cwd, turn, get, post, login, controller, root, images, mountTerminal, getFeishuGroupName,
     pauseInbound: () => { acceptingInbound = false; },
@@ -522,7 +533,7 @@ test.each([
   expect(url.origin).toBe(f.origin);
   expect((await t.getPage(url, { Cookie: "" })).status).toBe(401);
   const page = await t.getPage(url); expect(page.status).toBe(200);
-  expect(await page.text()).not.toContain('id="password"');
+  expect(await page.text()).not.toMatch(/id="(?:password|welcome)"|<header>/u);
   expect(page.headers.get("x-frame-options")).toBe("SAMEORIGIN");
   const launch = url.pathname, browserKey = randomBytes(32).toString("hex");
   expect((await t.postTerminal("request", { launch, browserKey }, { Cookie: "" })).status).toBe(401);
@@ -544,14 +555,80 @@ test.each([
   const resumed = await t.connect(access);
   await vi.waitFor(() => expect(resumed.messages[0]).toMatchObject({ type: "ready", replay: true }));
   expect(t.spawn).toHaveBeenCalledOnce();
+  const secondUrl = new URL((await (await t.locator(undefined,"fedcba9876543210")).json()).url);
+  expect(secondUrl.pathname).not.toBe(launch);
+  const secondKey = randomBytes(32).toString("hex");
+  const second = await t.postTerminal("request",{launch:secondUrl.pathname,browserKey:secondKey});
+  expect(second.status).toBe(200);
+  const secondSocket = await t.connect({...await second.json(),browserKey:secondKey});
+  await vi.waitFor(() => expect(secondSocket.messages[0]?.type).toBe("ready"));
+  expect(t.spawn).toHaveBeenCalledTimes(2);
   const otherLogin = await f.post("/login", !password || password === DEFAULT_TERMINAL_PASSWORD ? {} : { password }, { Cookie: "" });
   expect(otherLogin.status).toBe(200);
   const otherCookie = otherLogin.headers.get("set-cookie")!.split(";")[0]!;
   expect((await t.postTerminal("status", access, { Cookie: otherCookie })).status).toBe(401);
   expect((await f.post("/logout", {})).status).toBe(200);
   await vi.waitFor(() => expect(resumed.messages.at(-1)).toMatchObject({ type: "exit", clear: true }));
-  expect(t.pty.kill).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(secondSocket.messages.at(-1)).toMatchObject({type:"exit",clear:true}));
+  expect(t.pty.kill).toHaveBeenCalledTimes(2);
   expect((await t.postTerminal("status", access)).status).toBe(401);
+});
+
+test("safe restart ignores idle shells and waits for Workspace terminal commands and shutdown", async () => {
+  const f = await fixture();
+  await f.login();
+  let scheduler: SafeRestartScheduler;
+  const t = await f.mountTerminal(() => !scheduler.restarting);
+  const onReady = vi.fn();
+  scheduler = new SafeRestartScheduler({
+    readActivity: () => {
+      const terminalBlockers = t.terminal.listRestartBlockers();
+      return { runningSessions: 0, pendingFinalDeliveries: 0, activeTerminals: terminalBlockers.length, terminalBlockers };
+    },
+    onReady, quietPeriodMs: 60_000, pollIntervalMs: 20,
+  });
+  let finishSpawn: ((pty: typeof t.pty) => void) | undefined;
+  try {
+    scheduler.schedule("test restart");
+    await vi.waitFor(() => expect(scheduler.status?.phase).toBe("countdown"));
+    const link = await t.locator();
+    expect(link.status).toBe(200);
+    const launch = new URL((await link.json()).url).pathname;
+    const browserKey = randomBytes(32).toString("hex");
+    const access = await t.postTerminal("request", { launch, browserKey });
+    expect(access.status).toBe(200);
+    t.spawn.mockImplementationOnce(() => new Promise(resolve => { finishSpawn = resolve; }));
+    const grant = { ...await access.json(), browserKey };
+    const connection = await t.connect(grant);
+    await vi.waitFor(() => expect(scheduler.status).toMatchObject({
+      phase: "waiting_tasks", activity: { activeTerminals: 1, terminalBlockers: [{ state: "starting" }] },
+    }));
+    finishSpawn!(t.pty);
+    await vi.waitFor(() => expect(connection.messages[0]).toMatchObject({ type: "ready", cwd: f.cwd }));
+    await vi.waitFor(() => expect(scheduler.status).toMatchObject({
+      phase: "waiting_tasks", activity: { activeTerminals: 1, terminalBlockers: [{ state: "running" }] },
+    }));
+    t.setCommandStatus("idle");
+    connection.ws.send(JSON.stringify({ type: "visibility", foreground: true }));
+    await vi.waitFor(() => expect(t.terminal.listActiveTerminals()[0]).toMatchObject({ foreground: true, command: { status: "idle" } }));
+    await vi.waitFor(() => expect(scheduler.status).toMatchObject({ phase: "countdown", activity: { activeTerminals: 0 } }));
+    connection.ws.send(JSON.stringify({ type: "input", data: "example\r" }));
+    await vi.waitFor(() => expect(scheduler.status).toMatchObject({ phase: "waiting_tasks", activity: { activeTerminals: 1 } }));
+    t.setCommandStatus("running");
+    const closed = await t.postTerminal("close", grant);
+    expect(closed.status).toBe(200);
+    expect(await closed.json()).toMatchObject({ state: "closed" });
+    expect(t.pty.kill).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(scheduler.status).toMatchObject({
+      phase: "waiting_tasks", activity: { activeTerminals: 1, terminalBlockers: [{ state: "closing" }] },
+    }));
+    t.exit();
+    await vi.waitFor(() => expect(scheduler.status).toMatchObject({ phase: "countdown", activity: { activeTerminals: 0 } }));
+    expect(onReady).not.toHaveBeenCalled();
+  } finally {
+    finishSpawn?.(t.pty);
+    scheduler.cancel();
+  }
 });
 
 test("a terminal locator cannot survive a changed owner or a replaced project root", async () => {
@@ -1610,6 +1687,61 @@ test.each([false, true])("explicitly retries a proven unsubmitted request once w
   const history = await (await f.get("/task?task=task-a")).json();
   expect(history.turns[0]).toMatchObject({ promptRequestId: request, timeline: [{ kind: "user", requestId: steer, text: "follow up" }] });
 });
+
+test("streams the same blocking tasks that keep a safe restart pending", async () => {
+  let scheduler: SafeRestartScheduler;
+  const f = await fixture({ safeRestartStatus: () => scheduler.status });
+  scheduler = new SafeRestartScheduler({ readActivity: () => f.store.getServerActivityState(),
+    onReady: vi.fn(), quietPeriodMs: 20_000, pollIntervalMs: 30 });
+  f.store.updateSession("task-a", { status: "running" });
+  const active = f.turn("task-a", "active-restart-blocker", undefined, "running");
+  active.prompt = "检查回归结果\n\n验证安全重启倒计时";
+  f.store.saveTurnSnapshot(active.turnId,"task-a",active);
+  f.turn("task-b", "pending-final");
+  f.store.enqueuePrompt({ promptId:"queued", contextKey:"chat_id:private", localSessionId:"hidden-acp", text:"queued" });
+  await f.login();
+  scheduler.schedule("wait for tasks");
+  const response = await f.get("/events?page=" + randomUUID());
+  const reader = response.body!.getReader(), decoder = new TextDecoder();
+  let buffer = "";
+  const next = async (event: string) => {
+    for (;;) {
+      const end = buffer.indexOf("\n\n");
+      if (end < 0) {
+        const packet = await reader.read();
+        if (packet.done) throw new Error("Workspace stopped streaming before " + event);
+        buffer += decoder.decode(packet.value, { stream:true });
+        continue;
+      }
+      const frame = buffer.slice(0,end);
+      buffer = buffer.slice(end+2);
+      if (frame.includes("\nevent: " + event + "\n")) return JSON.parse(frame.split("\ndata: ")[1]!);
+    }
+  };
+  try {
+    const initial = (await next("sync")).safeRestart;
+    expect(initial.phase).toBe("waiting_tasks");
+    expect(initial.tasks.map(({id}: {id:string}) => id).sort()).toEqual(["hidden-acp","task-a","task-b"]);
+    expect(initial.tasks).toContainEqual({id:"task-a",title:"task-a",running:true,turnId:active.turnId});
+    expect((await f.get("/safe-restart-prompt?task=task-a",false)).status).toBe(401);
+    expect(await (await f.get("/safe-restart-prompt?task=task-a")).json()).toEqual({prompt:active.prompt});
+    expect(await (await f.get("/safe-restart-prompt?task=task-b")).json()).toEqual({});
+    expect(await (await f.get("/safe-restart-prompt?task=hidden-acp")).json()).toEqual({});
+    f.store.updateSession("task-a", { status: "ready" });
+    f.store.cancelQueuedPrompt("queued","hidden-acp");
+    let delivery = (await next("safe-restart")).status;
+    while (delivery.phase !== "waiting_delivery") delivery = (await next("safe-restart")).status;
+    expect(delivery.tasks).toEqual([{ id:"task-b", title:"task-b" }]);
+    f.store.markFinalDelivered("pending-final",["sent"]);
+    let countdown = (await next("safe-restart")).status;
+    while (countdown.phase !== "countdown") countdown = (await next("safe-restart")).status;
+    expect(countdown).toMatchObject({phase:"countdown",tasks:[]});
+    await scheduler.cancelCurrent();
+    let cancelled = (await next("safe-restart")).status;
+    while (cancelled !== null) cancelled = (await next("safe-restart")).status;
+    expect(cancelled).toBeNull();
+  } finally { scheduler.cancel(); await reader.cancel(); }
+}, 10_000);
 
 test("Workspace messages postpone a safe restart until the final handoff pauses inbound work", async () => {
   const f = await fixture(); await f.login();

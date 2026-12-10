@@ -41,8 +41,13 @@ test("a Workspace terminal connects on an explicit same-origin launch without a 
   const origin = "https://preview.example";
   const f = page(false, origin, undefined, false, false, undefined, false, true, true);
   expect(f.document.getElementById("password")).toBeNull();
-  const launch = (visible: boolean, start: boolean, from = origin) => f.message({ source: f.parent, origin: from,
-    data: { type: "agentbot-workspace-visibility", visible, start } });
+  expect(f.document.querySelector("header,#welcome")).toBeNull();
+  const launch = (visible: boolean, start: boolean, from = origin, scrollbar?: string) => f.message({ source: f.parent, origin: from,
+    data: { type: "agentbot-workspace-visibility", visible, start, scrollbar } });
+  launch(true, false, "https://other.example", "red");
+  expect(f.document.documentElement.style.getPropertyValue("--workspace-scrollbar")).toBe("");
+  launch(true, false, origin, "rgb(162 165 174 / 38%)");
+  expect(f.document.documentElement.style.getPropertyValue("--workspace-scrollbar")).toBe("rgb(162 165 174 / 38%)");
   launch(true, false); launch(true, true, "https://other.example");
   expect(f.fetch).not.toHaveBeenCalled();
   launch(true, true); launch(true, true);
@@ -53,10 +58,27 @@ test("a Workspace terminal connects on an explicit same-origin launch without a 
   expect(JSON.parse(starts[0]![1]?.body as string)).not.toHaveProperty("password");
   f.sockets[0]!.receive({ type: "ready", cwd: "/project" });
   expect(f.document.body.classList.contains("connected")).toBe(true);
+  expect(f.instances[0]?.options.fontFamily).toContain("monospace");
   f.sockets[0]!.receive({ type: "exit", clear: true, message: "工作台会话已失效，终端已关闭。" });
   expect(f.document.body.classList.contains("connected")).toBe(false);
   expect(f.stored.has(f.key)).toBe(false);
   f.event("pagehide");
+});
+
+test("closing an embedded Workspace terminal during launch releases its grant without opening a socket", async () => {
+  const origin = "https://preview.example";
+  const f = page(false, origin, undefined, false, false, undefined, false, true, true);
+  let finishRequest!: (result: Awaited<ReturnType<typeof f.fetch>>) => void;
+  f.fetch.mockImplementationOnce(() => new Promise(resolve => { finishRequest = resolve; }));
+  f.message({ source: f.parent, origin, data: { type: "agentbot-workspace-visibility", visible: true, start: true } });
+  const closing = f.closeWorkspaceTerminal!();
+  expect(f.fetch).toHaveBeenCalledOnce();
+  finishRequest({ ok: true, json: async () => ({ requestId: "request" }) });
+  await closing;
+  expect(f.fetch.mock.calls.map(([url]) => url.split("/").at(-1))).toEqual(["request", "close"]);
+  expect(JSON.parse(f.fetch.mock.calls[1]![1]!.body as string)).toMatchObject({ requestId: "request", browserKey: expect.stringMatching(/^[a-f0-9]{64}$/u) });
+  expect(f.stored.has(f.key)).toBe(false);
+  expect(f.sockets).toHaveLength(0);
 });
 
 test("empty passwords do not request a terminal and Enter submits the entered password", async () => {
@@ -153,7 +175,7 @@ function page(saved = false, origin = "https://preview.example", pathname = "/pr
     onResize(listener: typeof onResize) { onResize = listener; }
   }
   const confirm = vi.fn((_message: string) => true);
-  const browserWindow: { parent?: unknown; isSecureContext: boolean; addEventListener(name: string, listener: (event?: unknown) => void): void } = { isSecureContext: origin.startsWith("https:"), addEventListener: (name, listener) => { windowEvents.set(name, listener); } };
+  const browserWindow: { parent?: unknown; agentbotCloseWorkspaceTerminal?: () => Promise<void>; isSecureContext: boolean; addEventListener(name: string, listener: (event?: unknown) => void): void } = { isSecureContext: origin.startsWith("https:"), addEventListener: (name, listener) => { windowEvents.set(name, listener); } };
   const parentMessage = vi.fn();
   browserWindow.parent = embedded ? { postMessage: parentMessage } : browserWindow;
   runInNewContext(TERMINAL_SCRIPT, { document, window: browserWindow,
@@ -162,7 +184,8 @@ function page(saved = false, origin = "https://preview.example", pathname = "/pr
     FitAddon: { FitAddon: class { fit() {} } }, ResizeObserver: class { observe() {} disconnect() {} },
     setTimeout, clearTimeout, AbortController, confirm });
   return { document, fetch, sockets, stored, key, write, reset, instances, keyHandlers, confirm, select: (text: string) => { selection = text; },
-    parent: browserWindow.parent, parentMessage, message: (event: unknown) => windowEvents.get("message")?.(event),
+    parent: browserWindow.parent, parentMessage, closeWorkspaceTerminal: browserWindow.agentbotCloseWorkspaceTerminal,
+    message: (event: unknown) => windowEvents.get("message")?.(event),
     input: (data: string) => onInput(data), resize: (cols: number, rows: number) => onResize({ cols, rows }),
     event: (name: string, data?: unknown) => windowEvents.get(name)?.(data),
     visibility: (hidden: boolean) => { Object.defineProperty(document, "hidden", { configurable: true, value: hidden }); documentEvents.get("visibilitychange")?.(); },

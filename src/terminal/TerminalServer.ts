@@ -22,6 +22,7 @@ const AUTH_TTL = 5 * 60_000;
 const IDLE_TTL = 30 * 60_000;
 const DISCONNECT_TTL = 30 * 60_000;
 const FOREGROUND_TTL = 90_000;
+const COMMAND_START_GRACE = 1_000;
 const MAX_TTL = 8 * 60 * 60_000;
 const KEY = z.string().regex(/^[a-f0-9]{64}$/u);
 const credentials = z.object({ requestId: z.string().regex(/^[a-f0-9]{32}$/u), browserKey: KEY });
@@ -56,6 +57,7 @@ export interface TerminalServerOptions {
   ownerId(): string | undefined;
   password?(): string;
   canStart?(): boolean;
+  canAcceptInput?(): boolean;
   readJob(jobId: string): Promise<{ cwd: string; contextKey: string; cardMessageId?: string }>;
   requestApproval(authorization: TerminalCardView): Promise<string | undefined>;
   updateCard?(messageId: string, view: TerminalCardView): Promise<void>;
@@ -77,6 +79,7 @@ interface TerminalSession extends TerminalAuthorization {
   disconnectedAt?: number;
   disconnectTimer?: NodeJS.Timeout;
   foregroundUntil?: number;
+  lastSubmission?: number;
   approvalObserved?: boolean;
 }
 interface TerminalRecovery extends TerminalAuthorization {
@@ -186,15 +189,22 @@ export class TerminalServer {
     });
   }
 
+  listRestartBlockers(): ActiveTerminal[] {
+    const now = this.now();
+    return this.listActiveTerminals().filter(({ terminalId, state, command }) => {
+      // A submitted line can reach the PTY before the Shell reports the command.
+      const lastSubmission = this.sessions.get(terminalId)?.lastSubmission ?? -Infinity;
+      return state !== "running" || command.status !== "idle" || now - lastSubmission < COMMAND_START_GRACE;
+    });
+  }
+
   async stopActiveTerminal(terminalId: string, userId: string): Promise<boolean> {
     const ownerId = this.options.ownerId();
     if (!ownerId || userId !== ownerId) throw new Error("仅 AgentBot 所有者可结束终端。");
     const session = this.sessions.get(terminalId);
     if (!session || session.state === "closed" || (!session.pty && !session.starting)) return false;
     if (session.ownerId !== userId) throw new Error("终端所有者已变更，请刷新状态。");
-    // Keep blocking restart if the OS refuses to terminate the Shell.
-    if (session.pty) session.pty.kill();
-    this.disposeSession(session, "所有者已从安全重启卡片结束终端", true);
+    this.endSession(session, "所有者已从安全重启卡片结束终端");
     await this.cardUpdates;
     return true;
   }
@@ -395,7 +405,7 @@ export class TerminalServer {
       if (workspace) this.validateWorkspaceDirectory(workspace.cwd);
       if (!existing || existing.state === "approved") this.assertCanStart();
       while (this.requests[0] !== undefined && this.requests[0] < now - 3600_000) this.requests.shift();
-      if (this.requests.length >= 20 || (!resumeRunning && this.requests.length > 0 && now - this.requests.at(-1)! < 10_000)
+      if (this.requests.length >= 20 || (!workspace && !resumeRunning && this.requests.length > 0 && now - this.requests.at(-1)! < 10_000)
         || (!existing && [...this.sessions.values()].filter((s) => s.state !== "closed").length >= 3)) {
         this.json(res, 429, { error: "终端请求过于频繁或已达 3 个会话上限，请稍后重试。" }); return;
       }
@@ -455,7 +465,10 @@ export class TerminalServer {
       session.approvalObserved = true;
       this.options.logger.info({ requestId: session.requestId }, "Terminal approval observed by browser.");
     }
-    if (route === "/api/close") this.disposeSession(session, "终端已关闭");
+    if (route === "/api/close") {
+      if (session.workspace) this.endSession(session, "终端已关闭");
+      else this.disposeSession(session, "终端已关闭");
+    }
     this.json(res, 200, { state: session.state, message: session.message });
   }
 
@@ -506,7 +519,12 @@ export class TerminalServer {
         }
         if (session.workspace && this.workspaceAccess(request, origin)?.signal !== session.workspace.signal) this.disposeSession(session, "工作台会话已失效，终端已关闭。");
         if (session.state !== "running" || session.socket !== ws || session.activeAccessId !== accessId) throw new Error("Terminal is closed.");
-        if (value.type === "input") { session.lastActivity = this.now(); session.pty?.write(value.data); }
+        if (value.type === "input") {
+          if (this.options.canAcceptInput?.() === false) throw new Error("AgentBot 正在重启或关闭，暂时无法输入命令");
+          session.lastActivity = this.now();
+          if (/[\r\n]/u.test(value.data)) session.lastSubmission = session.lastActivity;
+          session.pty?.write(value.data);
+        }
         else if (value.type === "resize") session.pty?.resize(value.cols, value.rows);
         else if (value.type === "visibility") {
           if (value.foreground) session.foregroundUntil = this.now() + FOREGROUND_TTL;
@@ -551,7 +569,7 @@ export class TerminalServer {
     finally { session.starting = undefined; }
   }
   private assertCanStart(): void {
-    if (this.closed || this.options.canStart?.() === false) throw new Error("AgentBot 正在等待重启或关闭，暂时不能创建新终端。");
+    if (this.closed || this.options.canStart?.() === false) throw new Error("AgentBot 正在重启或关闭，暂时无法打开终端");
   }
 
   private sweep(): void {
@@ -575,6 +593,13 @@ export class TerminalServer {
       if (s.state === "closed" && !s.pty && !s.starting && now - s.lastActivity >= AUTH_TTL) this.sessions.delete(s.requestId);
     }
   }
+  private endSession(session: TerminalSession, message: string): void {
+    if (session.state === "closed") return;
+    // Keep the PTY as a restart blocker until its exit callback runs.
+    session.pty?.kill();
+    this.disposeSession(session, message, true);
+  }
+
   private disposeSession(s: TerminalSession, message: string, waitForExit = false): void {
     if (s.state === "closed") return;
     this.clearDisconnectTimer(s);

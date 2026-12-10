@@ -1577,6 +1577,38 @@ test("task rows show local update dates, prompts and live statuses across loaded
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("shows safe restart blockers and their running prompts under the chat title", async () => {
+  const base = "/workspace-app";
+  const prompt = "检查回归结果\n\n验证安全重启倒计时";
+  const f = client(null,"","http://localhost"+base,async url => ({ ok:true, json:async () =>
+    url.pathname === base+"/session" ? { csrf:"test-grant" } :
+      url.pathname === base+"/safe-restart-prompt" ? { prompt } : { groups:[] } }),"",undefined,base);
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(f.eventSources).toHaveLength(1));
+    const stream = f.eventSources[0]!;
+    const bar = document.querySelector<HTMLElement>(".session-safe-restart")!;
+    expect(bar.hidden).toBe(true);
+    expect(bar.parentElement?.matches(".session-chat-header")).toBe(true);
+    stream.emit("sync",{safeRestart:{ phase:"waiting_tasks",tasks:[{id:"a",title:"Workspace 优化",running:true},{id:"b",title:"<发布测试>"}] }});
+    expect(bar.hidden).toBe(false);
+    expect(bar.textContent).toContain("等待 2 个任务 · Workspace 优化、<发布测试>");
+    const active = bar.querySelector<HTMLElement>("[data-restart-prompt-tooltip]")!;
+    expect(active.textContent).toBe("Workspace 优化");
+    expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/safe-restart-prompt")).toBe(false);
+    active.dispatchEvent(new document.defaultView!.Event("pointerenter"));
+    await vi.waitFor(() => expect(active.dataset.tooltipDetail).toBe(prompt));
+    expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/safe-restart-prompt" && url.searchParams.get("task") === "a")).toBe(true);
+    stream.emit("safe-restart",{status:{phase:"waiting_delivery",tasks:[{id:"b",title:"<发布测试>"}]}});
+    expect(bar.textContent).toContain("1 个任务待投递回复");
+    expect(bar.textContent).not.toContain("Workspace 优化");
+    stream.emit("safe-restart",{status:{phase:"countdown",tasks:[],remainingSeconds:3}});
+    expect(bar.textContent).toContain("空闲确认中 3 秒");
+    stream.emit("safe-restart",{status:null});
+    expect(bar.hidden).toBe(true);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("shows the current execution's settings, elapsed time and reported token usage", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = { id:"task-a", title:"Task", status:"running", model:"next-model", thinking:"low",
@@ -4103,9 +4135,10 @@ test("changed-file previews jump to their existing Diff tab and reuse both reade
   const toolbar = f.document.querySelector('.workspace-view-actions')!;
   const actions = () => [...toolbar.children].map(button => button.getAttribute('aria-label'));
   expect(actions()).not.toContain('下载');
-  expect(actions().slice(-3)).toEqual(['查看文件变更','展开文件区','折叠文件列表']);
+  expect(actions().slice(-4)).toEqual(['查看文件变更','打开底部面板','展开文件区','折叠文件列表']);
   (f.document.querySelector('.file-changes') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); expect(f.fetcher.mock.calls.at(-1)![0].searchParams.get('original')).toBe('old.ts'); expect(f.document.querySelectorAll('.file-tab')).toHaveLength(2);
-  expect(f.document.querySelector('.file-content')?.nextElementSibling?.classList.contains('toggle-file-expansion')).toBe(true);
+  expect(f.document.querySelector('.file-content')?.nextElementSibling?.classList.contains('toggle-terminal-panel')).toBe(true);
+  expect(f.document.querySelector('.toggle-terminal-panel')?.nextElementSibling?.classList.contains('toggle-file-expansion')).toBe(true);
   expect(f.document.querySelector('.toggle-file-expansion')?.nextElementSibling?.classList.contains('toggle-explorer')).toBe(true);
   const select=f.document.querySelector('select')!; for(const option of select.querySelectorAll('option'))option.toggleAttribute('selected',option.value==='staged'); select.dispatchEvent(new f.document.defaultView!.Event('change')); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
   const diffReader=f.document.querySelector('.content-body')!.firstElementChild, order=[...f.document.querySelectorAll<HTMLElement>('.file-tab')].map(row=>row.dataset.key), calls=f.fetcher.mock.calls.length;
@@ -4662,16 +4695,97 @@ test("launch shortcuts retain exact file matching and keep unsafe addresses out 
   expect(f.history.state!.route.tab).toMatchObject({ kind: 'web', path: 'https://intranet:8080/docs' }); expect((f.document.querySelector('.file-tab.is-active') as HTMLElement).dataset.key).toBe(key); f.document.body.replaceChildren();
 });
 
-test("terminal launch reuses the new tab instance and preserves neighboring order", async () => {
+test("file previews keep independent bottom terminal tabs and share the bare terminal view", async () => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   (f.document.querySelector(".tree-file") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  const toggle = f.document.querySelector<HTMLButtonElement>(".toggle-terminal-panel")!;
+  const panel = f.document.querySelector<HTMLElement>(".workspace-terminal-panel")!;
+  const header = panel.querySelector<HTMLButtonElement>(".workspace-terminal-collapse")!;
+  const body = panel.querySelector<HTMLElement>(".workspace-terminal-body")!;
+  const divider = panel.querySelector<HTMLElement>(".workspace-terminal-divider")!;
+  const add = panel.querySelector<HTMLButtonElement>(".workspace-panel-add")!;
+  const bottomTabs = () => [...panel.querySelectorAll<HTMLButtonElement>("[role=tab]")];
+  const frames = () => [...body.querySelectorAll<HTMLIFrameElement>(".workspace-terminal-frame")];
+  const visibleFrame = () => frames().find(frame => !frame.parentElement!.hidden);
+  expect(toggle.nextElementSibling?.matches(".toggle-file-expansion")).toBe(true);
+  expect(panel.hidden).toBe(true);
+  f.fetcher.mockImplementationOnce(async () => ({ ok:true, json:async () => ({ url:"http://localhost/terminal/Bottom01" }) }));
+  toggle.click();
+  await vi.waitFor(() => expect(panel.querySelector(".workspace-terminal-frame")).not.toBeNull());
+  const bottomFrame = frames()[0]!;
+  const first = bottomTabs()[0]!;
+  expect(first.textContent).toBe("终端 1");
+  expect(visibleFrame()).toBe(bottomFrame);
+  expect(panel.hidden).toBe(false);
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  Object.defineProperty(panel.parentElement!, "clientHeight", { configurable: true, value: 700 });
+  Object.defineProperty(panel, "offsetHeight", { configurable: true, value: 250 });
+  Object.defineProperty(header.parentElement!, "offsetHeight", { configurable: true, value: 24 });
+  divider.dispatchEvent(Object.assign(new f.document.defaultView!.Event("keydown", { cancelable: true }), { key: "ArrowUp" }));
+  expect(panel.style.getPropertyValue("--terminal-panel-height")).toBe("274px");
+  header.click();
+  expect(panel.hidden).toBe(false);
+  expect(body.hidden).toBe(true);
+  expect(divider.hidden).toBe(true);
+  expect(header.getAttribute("aria-expanded")).toBe("false");
+  header.click();
+  expect(body.hidden).toBe(false);
+  expect(header.getAttribute("aria-expanded")).toBe("true");
+  expect(panel.style.getPropertyValue("--terminal-panel-height")).toBe("274px");
+  expect(visibleFrame()).toBe(bottomFrame);
+  f.fetcher.mockImplementationOnce(async () => ({ ok:true, json:async () => ({ url:"http://localhost/terminal/Bottom02" }) }));
+  add.click(); await vi.waitFor(() => expect(frames()).toHaveLength(2));
+  const second = bottomTabs()[1]!;
+  const secondFrame = frames()[1]!;
+  expect(second.textContent).toBe("终端 2");
+  expect(secondFrame.getAttribute('src')).not.toBe(bottomFrame.getAttribute('src'));
+  expect(visibleFrame()).toBe(secondFrame);
+  second.dispatchEvent(Object.assign(new f.document.defaultView!.Event("keydown", { bubbles: true, cancelable: true }), { key: "ArrowLeft" }));
+  expect(visibleFrame()).toBe(bottomFrame);
+  second.click(); expect(visibleFrame()).toBe(secondFrame);
   (f.document.querySelector(".new-tab") as HTMLElement).click(); const instance = f.history.state!.route.tab!.path;
+  expect(panel.hidden).toBe(true);
+  expect(f.document.querySelector(".content-toolbar .toggle-terminal-panel")).toBeNull();
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ url: "http://localhost/terminal/Abcd1234" }) }));
-  (f.document.querySelector('[data-launch=terminal]') as HTMLElement).click(); await vi.waitFor(() => expect(f.document.querySelector(".workspace-frame")).not.toBeNull());
-  const frame=f.document.querySelector('.workspace-frame') as HTMLIFrameElement;expect(frame.referrerPolicy).toBe('no-referrer');expect(frame.getAttribute('sandbox')).toBeNull();expect(frame.getAttribute('allow')).toBeNull();
+  (f.document.querySelector('[data-launch=terminal]') as HTMLElement).click();
+  await vi.waitFor(() => expect(f.document.querySelector(".workspace-frame-layer .workspace-terminal-frame")).not.toBeNull());
+  const frame = f.document.querySelector<HTMLIFrameElement>(".workspace-frame-layer .workspace-terminal-frame")!;
+  expect(frame.referrerPolicy).toBe("no-referrer");
+  expect(frame.getAttribute("sandbox")).toBeNull();
+  expect(frame.getAttribute("allow")).toBeNull();
+  expect(f.document.querySelector<HTMLElement>(".content-toolbar")!.hidden).toBe(true);
+  expect(panel.hidden).toBe(true);
   expect(f.history.state!.route.tab).toMatchObject({ kind: "terminal", path: instance });
   expect([...f.document.querySelectorAll<HTMLElement>(".file-tab")].map(row => row.dataset.kind + ':' + (row.querySelector('[role=tab]') as HTMLElement).dataset.tabPath)).toEqual(["file:file.ts", "terminal:" + instance]);
-  expect(f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "terminal").map(([url]) => url.searchParams.get("instance"))).toEqual([instance]); f.document.body.replaceChildren();
+  const files = f.files as typeof f.files & {openFile(path:string,kind:string):void};
+  files.openFile("two.ts","diff"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  expect(panel.hidden).toBe(false);
+  expect(visibleFrame()).toBe(secondFrame);
+  files.openFile("https://example.invalid/","web"); expect(panel.hidden).toBe(true);
+  files.openFile("file.ts","file");
+  expect(panel.hidden).toBe(false);
+  toggle.click(); expect(panel.hidden).toBe(true);
+  toggle.click(); expect(visibleFrame()).toBe(secondFrame);
+  let finishBottomClose!: () => void;
+  const closeBottomShell = vi.fn(() => new Promise<void>(resolve => { finishBottomClose = resolve; }));
+  Object.defineProperty(secondFrame,"contentWindow",{ value: { agentbotCloseWorkspaceTerminal: closeBottomShell, postMessage: vi.fn() } });
+  const closeButtons = body.parentElement!.querySelectorAll<HTMLButtonElement>(".workspace-panel-tab-close");
+  closeButtons[1]!.click();
+  expect(closeBottomShell).toHaveBeenCalledOnce(); expect(visibleFrame()).toBe(secondFrame);
+  finishBottomClose(); await vi.waitFor(() => expect(secondFrame.isConnected).toBe(false));
+  expect(visibleFrame()).toBe(bottomFrame);
+  closeButtons[0]!.click(); expect(body.hidden).toBe(true);
+  expect(panel.hidden).toBe(false);
+  expect(bottomTabs()).toHaveLength(0);
+  const launches = f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "terminal").map(([url]) => url.searchParams.get("instance"));
+  expect(launches).toEqual([expect.stringMatching(/^[a-f0-9]{16}$/u),expect.stringMatching(/^[a-f0-9]{16}$/u),instance]);
+  expect(new Set(launches).size).toBe(3);
+  const closeTopShell = vi.fn(async () => {});
+  Object.defineProperty(frame,"contentWindow",{ value: { agentbotCloseWorkspaceTerminal: closeTopShell, postMessage: vi.fn() } });
+  f.document.querySelector<HTMLButtonElement>('.file-tab[data-kind="terminal"] .close-tab')!.click();
+  expect(closeTopShell).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(frame.isConnected).toBe(false));
+  f.document.body.replaceChildren();
 });
 
 test("web tabs retain their isolated iframe across file switches and URL restoration rejects unsafe web targets", async () => {

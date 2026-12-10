@@ -145,11 +145,7 @@ export class SafeRestartNotifier {
         .filter((session) => this.store.sessionBlocksSafeRestart(session.localSessionId))
         .map((session) => {
           const isRunning = session.status === "running";
-          const attempt = isRunning ? this.store.findIncompleteTurnAttemptForSession(session.localSessionId) : undefined;
-          const turnId = attempt ? attempt.turnId ?? attempt.pendingTurnId : session.lastTurnId;
-          const summary = isRunning && turnId ? this.store.getTurnPromptSummary(turnId) : undefined;
-          const prompt = summary && !["completed", "cancelled", "failed"].includes(summary.status ?? "")
-            ? summary.prompt ?? attempt?.promptText : attempt?.promptText;
+          const prompt = this.store.getActiveTaskPrompt(session);
           return { localSessionId: session.localSessionId, isRunning, title: session.title, prompt };
         });
     await Promise.all(targets.map(async ({ contextKey, replyMessageId, reason }) => {

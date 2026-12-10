@@ -21,6 +21,7 @@ import type { FileSummary, TurnViewState } from "../presentation/turnViewTypes.j
 import { isTerminalTurnStatus } from "../presentation/turnStatus.js";
 import { isWorkspaceContextKey } from "../presentation/WorkspaceContext.js";
 import { toolTextFields } from "../state/TurnToolText.js";
+import type { SafeRestartStatus } from "../supervision/SafeRestartScheduler.js";
 import { formatPreviewToolCommand, normalizeToolOutput } from "./ToolCommandDisplay.js";
 import { recordedWorkspaceTimeline, workspaceTimeline, type WorkspaceActivity, type WorkspaceReasoning } from "./WorkspaceTimeline.js";
 import { WORKSPACE_PNG_HEADER_BYTES, workspaceImageExtension, workspacePngDisplaySize } from "./WorkspaceImages.js";
@@ -189,7 +190,7 @@ interface Grant extends TerminalWorkspaceAccess {
 }
 interface Stream {
   grant: Grant; response: ServerResponse; version: number; generation: number;
-  task?: string; tail?: string; queue?: string; catalogue: number; heartbeat: number;
+  task?: string; tail?: string; queue?: string; catalogue: number; heartbeat: number; safeRestart: string;
 }
 interface WorkspaceSessionOptions {
   store: StateStore;
@@ -205,6 +206,7 @@ interface WorkspaceSessionOptions {
   canSubmit(): boolean; // Closed during startup or the final shutdown handoff, not while waiting for a safe restart.
   isAppServer?(agentName: string): boolean;
   sessionStorageBytes?(task: SessionRecord): number | undefined;
+  safeRestartStatus?(): SafeRestartStatus | undefined;
   getFeishuGroupName?(chatId: string): Promise<string | undefined>;
   logger: Pick<Logger, "warn">;
 }
@@ -502,6 +504,12 @@ export class WorkspaceSessions implements LocalFileViewerService {
       const history = await this.history(task, origin, before, anchor, after);
       if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
       this.json(response, 200, { ...history, version }); return;
+    }
+    if (route === "/safe-restart-prompt" && request.method === "GET") {
+      const key = parse(id, url.searchParams.get("task"));
+      const task = this.options.safeRestartStatus?.() && this.options.store.getSession(key);
+      this.json(response, 200, { prompt: task ? this.options.store.getActiveTaskPrompt(task) : undefined });
+      return;
     }
     if (route === "/task-feishu-group" && request.method === "GET") {
       const task = this.task(parse(id, url.searchParams.get("task")));
@@ -1379,6 +1387,20 @@ export class WorkspaceSessions implements LocalFileViewerService {
     this.rendered.set(cacheKey, result); return result;
   }
 
+  private describeSafeRestart() {
+    const status = this.options.safeRestartStatus?.();
+    if (!status) return null;
+    return {
+      phase: status.phase,
+      tasks: this.options.store.listSafeRestartBlockingTasks().map(({ id, title, status, turnId }) => ({
+        id, title, ...(status === "running" ? { running: true, turnId } : {}),
+      })),
+      activeTerminals: status.activity.activeTerminals ?? 0,
+      pendingInboundMessages: status.activity.pendingInboundMessages ?? 0,
+      remainingSeconds: status.remainingMs === undefined ? undefined : Math.ceil(status.remainingMs / 1000),
+    };
+  }
+
   private connect(grant: Grant, page: string, response: ServerResponse): void {
     const current = this.streams.get(page);
     if (current && current.grant !== grant) throw new RequestError(409, "请重新打开工作台页面。");
@@ -1388,11 +1410,13 @@ export class WorkspaceSessions implements LocalFileViewerService {
     response.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     response.setHeader("X-Accel-Buffering", "no");
     response.flushHeaders();
-    const stream: Stream = { grant, response, version: 0, generation: 0, catalogue: this.catalogue, heartbeat: Date.now() };
+    const safeRestart = this.describeSafeRestart();
+    const stream: Stream = { grant, response, version: 0, generation: 0, catalogue: this.catalogue,
+      heartbeat: Date.now(), safeRestart: JSON.stringify(safeRestart) };
     this.streams.set(page, stream);
     response.once("close", () => { if (this.streams.get(page) === stream) this.streams.delete(page); });
     // Reconnects always reconcile with an authoritative snapshot; no per-token replay is needed.
-    this.event(stream, "sync", { revision: WORKSPACE_REVISION, instance: WORKSPACE_INSTANCE });
+    this.event(stream, "sync", { revision: WORKSPACE_REVISION, instance: WORKSPACE_INSTANCE, safeRestart });
   }
   private async poll(): Promise<void> {
     if (this.polling || (!this.streams.size && !this.grants.size)) return;
@@ -1412,8 +1436,12 @@ export class WorkspaceSessions implements LocalFileViewerService {
         })));
         if (this.catalogueHash !== next) { this.catalogueHash = next; this.catalogue++; }
       }
+      const safeRestart = this.describeSafeRestart(), restartKey = JSON.stringify(safeRestart);
       const tails = new Map<string, { value: object; queue: ReturnType<WorkspaceSessions["describeQueue"]>; queueKey: string } | null>();
       for (const stream of this.streams.values()) {
+        if (stream.safeRestart !== restartKey) {
+          stream.safeRestart = restartKey; this.event(stream, "safe-restart", { status: safeRestart });
+        }
         if (stream.catalogue !== this.catalogue) {
           stream.catalogue = this.catalogue; this.event(stream, "tasks", {});
         }

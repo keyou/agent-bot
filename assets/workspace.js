@@ -313,6 +313,7 @@
     exitFullscreen: '<path d="M3 9h6V3m12 6h-6V3M9 21v-6H3m12 6v-6h6"/>',
     web: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a17 17 0 0 1 0 18 17 17 0 0 1 0-18Z"/>',
     terminal: '<rect x="2" y="3" width="20" height="18" rx="2"/><path d="m6 8 4 4-4 4M13 16h5"/>',
+    bottomPanel: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 14h18"/>',
     pencil: '<path d="m14 6 4 4M4 20l4.5-1 11-11a2.8 2.8 0 0 0-4-4l-11 11Z"/>',
     trash: '<path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 3v7m4-7v7"/>',
     plug: '<path d="M9 3v5m6-5v5M6 8h12v3a6 6 0 0 1-12 0Zm6 9v4"/>',
@@ -1137,7 +1138,7 @@
     const count = element('span',String(item.changes),'directory-git-status count-badge'), label = '目录内 '+item.changes+' 个文件有 Git 变更', stats = lineStats(item), metadata = element('span',undefined,'tree-git-meta');
     count.dataset.tooltip = label; count.setAttribute('aria-hidden','true'); metadata.append(stats,count); summary.append(metadata); summary.setAttribute('aria-label',item.name+(item.ignored?'，Git 已忽略':'')+'，'+label+'，'+stats.dataset.tooltip);
   };
-  const tabStripSelector = '.file-tabs,.explorer-directory-tabs';
+  const tabStripSelector = '.file-tabs,.explorer-directory-tabs,.workspace-panel-tabs';
   const horizontalStripSelector = tabStripSelector+',.session-draft-images';
   const wheelScale = (mode,size) => mode === 1 ? 16 : mode === 2 ? size : 1;
   function scrollStripWheel(event,apply) {
@@ -1527,6 +1528,7 @@
       if (this.note.textContent !== note) this.note.textContent = note;
       this.tip.toggleAttribute('data-annotation',node.hasAttribute('data-annotation-tooltip'));
       this.tip.toggleAttribute('data-commit',node.hasAttribute('data-commit-tooltip'));
+      this.tip.toggleAttribute('data-restart-prompt',node.hasAttribute('data-restart-prompt-tooltip'));
       this.detail.toggleAttribute('hidden',!detail);
       this.note.toggleAttribute('hidden',!note);
       if (this.shortcut.textContent !== shortcut) this.shortcut.textContent = shortcut;
@@ -2817,7 +2819,10 @@
         else this.closest('agentbot-workspace').togglePanel('explorer');
       };
       const mobileAdd = iconControl('button','plus','新标签','mobile-new-tab'); mobileAdd.onclick = () => this.openNew(); this.querySelector('.file-toolbar').append(mobileAdd);
-      this.frameLayer = element('div',undefined,'workspace-frame-layer'); this.frameLayer.hidden = true; this.querySelector('.file-main').append(this.frameLayer);
+      const main = this.querySelector('.file-main');
+      this.installTerminalPanel(main);
+      this.frameLayer = element('div',undefined,'workspace-frame-layer'); this.frameLayer.hidden = true;
+      main.append(this.frameLayer);
       this.explorerPane = this.querySelector('.file-explorer');
       this.gitGraph = new WorkspaceGitGraph(this);
       this.explorerSplitter = this.closest('agentbot-workspace').separator('explorer','调整文件列表宽度');
@@ -3291,6 +3296,9 @@
       this.removeEventListener('keydown',this.clearTreePointerFocus,true);
       this.removeEventListener('scroll',this.trimTreeScroll,true);
       this.disposeAddressPicker(); window.removeEventListener('resize',this.diffResize);
+      this.endTerminalResize?.();
+      this.terminalPanelSize.disconnect();
+      for (const tab of this.panelTabs.values()) tab.controller?.abort();
       this.tabResize.disconnect();
       for (const controller of this.controllers) controller.abort();
       this.controllers.clear();
@@ -4434,11 +4442,225 @@
       for (const views of this.views.values()) for (const tab of views.values()) if (tab.frame) {
         tab.frame.hidden = tab.frame !== current?.frame;
         if (tab.kind === 'terminal') {
-          const visible = !this.hidden && !tab.frame.hidden && tab.frame.clientHeight > 0;
-          const start = visible && tab.frameReady && tab.startTerminal === true;
-          tab.frame.contentWindow?.postMessage({type:'agentbot-workspace-visibility',visible,start},window.location.origin);
-          if (start) tab.startTerminal = false;
+          this.syncTerminalFrame(tab,!this.hidden && this.dataset.view === 'content' && !tab.frame.hidden);
         }
+      }
+      this.syncTerminalPanel(fileTab);
+    }
+    syncTerminalFrame(terminal,shown) {
+      const frame = terminal.frame;
+      if (!frame) return;
+      const visible = shown && frame.clientHeight > 0;
+      const start = visible && terminal.frameReady && terminal.startTerminal === true;
+      const scrollbar = this.closest('agentbot-workspace')?.terminalScrollbarColor;
+      frame.contentWindow?.postMessage({type:'agentbot-workspace-visibility',visible,start,scrollbar},window.location.origin);
+      if (start) terminal.startTerminal = false;
+    }
+    installTerminalPanel(main) {
+      const panel = this.terminalPanel = element('section',undefined,'workspace-terminal-panel');
+      panel.id = 'workspace-terminal-panel-'+instanceId(); panel.hidden = true; panel.setAttribute('aria-label','底部面板');
+      const body = this.terminalPanelBody = element('div',undefined,'workspace-terminal-body');
+      body.id = panel.id+'-body';
+      const header = element('header',undefined,'workspace-terminal-header');
+      const collapse = this.terminalPanelCollapse = iconControl('button','moreTabs','折叠底部面板','workspace-terminal-collapse');
+      collapse.setAttribute('aria-controls',body.id);
+      const tabs = this.panelTabStrip = element('div',undefined,'workspace-panel-tabs');
+      tabs.setAttribute('role','tablist'); tabs.setAttribute('aria-label','底部面板标签');
+      tabs.addEventListener('wheel',scrollStripWheel,{passive:false});
+      const add = this.panelAddTab = iconControl('button','plus','新建终端','workspace-panel-add');
+      header.append(collapse,tabs,add);
+      const divider = this.terminalPanelDivider = element('div',undefined,'workspace-terminal-divider');
+      divider.tabIndex = 0; divider.setAttribute('role','separator'); divider.setAttribute('aria-orientation','horizontal');
+      divider.setAttribute('aria-controls',body.id); divider.setAttribute('aria-label','调整底部终端高度');
+      panel.append(divider,header,body); main.append(panel);
+      this.panelTabs = new Map(); this.panelTabNumber = 0; this.activePanelTab = undefined;
+      this.terminalPanelOpen = false; this.terminalPanelCollapsed = false;
+      const toggle = this.terminalPanelButton = iconControl('button','bottomPanel','打开底部面板','toggle-terminal-panel');
+      toggle.setAttribute('aria-controls',panel.id);
+      toggle.onclick = () => {
+        this.terminalPanelOpen = !this.terminalPanelOpen || this.terminalPanelCollapsed;
+        this.terminalPanelCollapsed = false;
+        if (this.terminalPanelOpen && !this.panelTabs.size) this.addPanelTerminal();
+        else this.updateTerminalPanel();
+      };
+      collapse.onclick = () => {
+        if (!this.panelTabs.size) { this.addPanelTerminal(); return; }
+        this.terminalPanelCollapsed = !this.terminalPanelCollapsed; this.updateTerminalPanel();
+      };
+      add.onclick = () => this.addPanelTerminal()?.button.focus({preventScroll:true});
+      tabs.onkeydown = event => {
+        if (event.target.getAttribute('role') !== 'tab' || !['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+        const list = [...this.panelTabs.values()], index = list.findIndex(tab => tab.button === event.target);
+        if (index === -1) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? list.length-1
+          : (list.length+index+(event.key === 'ArrowRight' ? 1 : -1))%list.length;
+        this.selectPanelTab(list[next]); list[next].button.focus({preventScroll:true});
+      };
+      const bounds = () => {
+        const height = main.clientHeight, headerHeight = header.offsetHeight;
+        return {min:Math.max(headerHeight,Math.min(120,Math.round(height*.55))),max:Math.max(headerHeight,Math.round(height*.72))};
+      };
+      const describe = (height,{min,max}) => {
+        divider.setAttribute('aria-valuemin',String(min)); divider.setAttribute('aria-valuemax',String(max));
+        divider.setAttribute('aria-valuenow',String(height));
+      };
+      this.terminalPanelSize = new ResizeObserver(() => {
+        if (!divider.hidden && panel.offsetHeight) describe(panel.offsetHeight,bounds());
+      });
+      this.terminalPanelSize.observe(panel);
+      const resize = (height,range) => {
+        const size = Math.round(Math.max(range.min,Math.min(height,range.max)));
+        panel.style.setProperty('--terminal-panel-height',size+'px');
+      };
+      divider.onkeydown = event => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        event.preventDefault(); resize(panel.offsetHeight+(event.key === 'ArrowUp'?24:-24),bounds());
+        this.updateDiffNavigation(); this.queueSourceWindow();
+      };
+      divider.onpointerdown = event => {
+        if (event.button !== 0 || this.endTerminalResize) return;
+        const {pointerId,clientY:startY} = event, startHeight = panel.offsetHeight, range = bounds();
+        divider.setPointerCapture(pointerId); event.preventDefault();
+        this.classList.add('is-terminal-resizing'); divider.classList.add('is-dragging');
+        let frame, pendingY;
+        const apply = y => resize(startHeight+startY-y,range);
+        const move = next => {
+          if (next.pointerId !== pointerId) return;
+          pendingY = next.clientY;
+          if (frame === undefined) frame = window.requestAnimationFrame(() => {
+            frame = undefined; apply(pendingY);
+          });
+        };
+        const end = next => {
+          if (next && next.pointerId !== pointerId) return;
+          this.endTerminalResize = undefined;
+          window.removeEventListener('pointermove',move);
+          window.removeEventListener('pointerup',end); window.removeEventListener('pointercancel',end);
+          divider.removeEventListener('lostpointercapture',end);
+          if (frame !== undefined) window.cancelAnimationFrame(frame);
+          if (next?.type === 'pointerup' && (pendingY !== undefined || next.clientY !== startY)) apply(next.clientY);
+          this.classList.remove('is-terminal-resizing'); divider.classList.remove('is-dragging');
+          if (divider.hasPointerCapture(pointerId)) divider.releasePointerCapture(pointerId);
+          if (this.isConnected) { this.updateDiffNavigation(); this.queueSourceWindow(); }
+        };
+        this.endTerminalResize = end;
+        window.addEventListener('pointermove',move);
+        window.addEventListener('pointerup',end); window.addEventListener('pointercancel',end);
+        divider.addEventListener('lostpointercapture',end);
+      };
+    }
+    updateTerminalPanel() {
+      this.saveScroll(); this.syncFrames();
+      this.updateDiffNavigation(); this.queueSourceWindow();
+    }
+    addPanelTerminal() {
+      if (!this.fileApi) return;
+      const path = instanceId(), title = '终端 '+(++this.panelTabNumber);
+      const row = element('div',undefined,'workspace-panel-tab');
+      const button = element('button',undefined,'workspace-panel-tab-label');
+      const close = iconControl('button','close','关闭'+title+'标签','workspace-panel-tab-close');
+      const content = element('div',undefined,'workspace-panel-tab-content');
+      const id = 'workspace-panel-tab-'+path;
+      button.type = 'button'; button.id = id; button.setAttribute('role','tab'); button.setAttribute('aria-controls',id+'-content');
+      button.append(icon('terminal'),element('span',title));
+      content.id = id+'-content'; content.setAttribute('role','tabpanel'); content.setAttribute('aria-labelledby',id);
+      const tab = {kind:'terminal',path,title,row,button,content,startTerminal:true};
+      button.onclick = () => this.selectPanelTab(tab);
+      close.onclick = () => this.closeTerminalTab(tab,close,() => this.closePanelTab(tab));
+      row.append(button,close); this.panelTabStrip.append(row); this.terminalPanelBody.append(content);
+      this.panelTabs.set(path,tab); this.selectPanelTab(tab);
+      return tab;
+    }
+    selectPanelTab(tab) {
+      this.activePanelTab = tab; this.terminalPanelOpen = true; this.terminalPanelCollapsed = false;
+      this.updateTerminalPanel(); tab.button.scrollIntoView({block:'nearest',inline:'nearest'});
+    }
+    closePanelTab(tab) {
+      if (!this.panelTabs.has(tab.path)) return;
+      const tabs = [...this.panelTabs.values()], index = tabs.indexOf(tab);
+      tab.controller?.abort(); this.panelTabs.delete(tab.path);
+      tab.content.remove(); tab.row.remove();
+      if (this.activePanelTab === tab) this.activePanelTab = tabs[index+1] || tabs[index-1];
+      if (!this.activePanelTab) this.terminalPanelCollapsed = true;
+      this.updateTerminalPanel();
+      (this.activePanelTab?.button || this.panelAddTab).focus({preventScroll:true});
+    }
+    closeTerminalTab(tab,button,remove) {
+      if (tab.closing) return;
+      const close = tab.frame?.contentWindow?.agentbotCloseWorkspaceTerminal;
+      if (!close) { remove(); return; }
+      tab.closing = button.disabled = true;
+      void close().then(remove,error => {
+        button.dataset.tooltip = '关闭终端失败：'+error.message;
+      }).finally(() => { tab.closing = button.disabled = false; });
+    }
+    syncTerminalPanel(fileTab) {
+      const open = Boolean(fileTab && this.dataset.view === 'content' && this.terminalPanelOpen && this.fileApi);
+      const expanded = open && !this.terminalPanelCollapsed;
+      this.terminalPanel.hidden = !open;
+      this.terminalPanelBody.hidden = this.terminalPanelDivider.hidden = !expanded;
+      this.terminalPanel.classList.toggle('is-collapsed',!expanded);
+      this.terminalPanelCollapse.setAttribute('aria-expanded',String(expanded));
+      const collapseLabel = expanded ? '折叠底部面板' : '展开底部面板';
+      this.terminalPanelCollapse.dataset.tooltip = collapseLabel; this.terminalPanelCollapse.setAttribute('aria-label',collapseLabel);
+      if (!expanded || this.hidden) this.endTerminalResize?.();
+      const label = expanded ? '隐藏底部面板' : open ? '展开底部面板' : '打开底部面板';
+      const button = this.terminalPanelButton;
+      button.disabled = !this.fileApi;
+      button.dataset.tooltip = label; button.setAttribute('aria-label',label); button.setAttribute('aria-pressed',String(expanded));
+      for (const tab of this.panelTabs.values()) {
+        const selected = tab === this.activePanelTab, visible = selected && expanded && !this.hidden;
+        tab.button.setAttribute('aria-selected',String(selected)); tab.button.tabIndex = selected ? 0 : -1;
+        tab.content.hidden = !selected;
+        if (tab.kind !== 'terminal') continue;
+        if (visible && !tab.frame && !tab.controller && !tab.error) void this.loadPanelTerminal(tab);
+        this.syncTerminalFrame(tab,visible);
+      }
+    }
+    async terminalFrame(terminal,controller) {
+      const app = this.closest('agentbot-workspace'), api = this.fileApi;
+      await app.sessions?.sessionCheck;
+      if (controller.signal.aborted) return;
+      const {url:address} = await this.request('terminal',{instance:terminal.path},controller,undefined,undefined,api);
+      if (controller.signal.aborted) return;
+      const url = new URL(address), terminalBase = new URL(api).pathname.split('/workspace/')[0]+'/terminal/';
+      if (url.origin !== window.location.origin || url.username || url.password || !url.pathname.startsWith(terminalBase)
+        || !/^[A-Za-z0-9_-]{8}$/u.test(url.pathname.slice(terminalBase.length)) || url.search || url.hash) throw new Error('终端服务返回了无效地址。');
+      const frame = element('iframe',undefined,'workspace-frame workspace-terminal-frame');
+      frame.title = terminal.title || 'Terminal'; frame.referrerPolicy = 'no-referrer';
+      frame.addEventListener('load',() => { terminal.frameReady = true; this.syncFrames(); });
+      frame.src = url.href;
+      return frame;
+    }
+    terminalFailure(container,error,retry,isCurrent) {
+      const app = this.closest('agentbot-workspace');
+      this.notice(container,'打开终端失败：'+error.message,retry);
+      if (error.status === 401 && app.sessions && !app.sessions.csrf) {
+        const login = element('button','登录工作台');
+        login.onclick = () => app.sessions.showLogin(() => {
+          if (app.filesPanel !== this || !isCurrent()) return;
+          app.navigate(() => app.selectPane('files')); void retry();
+        });
+        container.append(login);
+      }
+    }
+    async loadPanelTerminal(tab) {
+      const controller = tab.controller = new AbortController();
+      tab.content.replaceChildren();
+      try {
+        const frame = await this.terminalFrame(tab,controller);
+        if (!frame || !this.isConnected || controller.signal.aborted) return;
+        tab.frame = frame;
+        tab.content.replaceChildren(frame); this.syncFrames();
+      } catch (error) {
+        if (!this.isConnected || controller.signal.aborted) return;
+        tab.error = true;
+        this.terminalFailure(tab.content,error,() => {
+          tab.error = false; this.syncFrames();
+        },() => this.activePanelTab === tab && !this.terminalPanelBody.hidden);
+      } finally {
+        tab.controller = undefined;
       }
     }
     renderAddress(tab, hint) {
@@ -4587,6 +4809,25 @@
       tab.launch.append(section);
     }
     async loadSpecialTab(tab, forceRefresh, generation, controller) {
+      if (tab.kind === 'terminal') {
+        this.disposeAddressPicker(); this.toolbar.replaceChildren(); this.toolbar.hidden = true;
+        const current = () => this.isConnected && generation === this.generation && this.tabs.get(this.activeKey) === tab;
+        try {
+          if (!tab.frame) {
+            this.content.replaceChildren();
+            const frame = await this.terminalFrame(tab,controller);
+            if (!frame || !current()) return;
+            tab.frame = frame; this.frameLayer.append(frame);
+          } else if (forceRefresh) {
+            tab.frameReady = false; tab.frame.src = tab.frame.src;
+          }
+          this.renderedKey = tab.key; this.syncFrames(); this.queuePersist();
+        } catch (error) {
+          if (current()) this.terminalFailure(this.content,error,() => this.loadTab(tab,true),
+            () => this.dataset.view === 'content' && this.tabs.get(this.activeKey) === tab);
+        }
+        return;
+      }
       this.toolbar.hidden = false; this.toolbar.replaceChildren();
       const hint = element('p',tab.kind === 'web'?'网页仍可能受网站嵌入策略、第三方 Cookie 或混合内容限制，可在新窗口打开。':appBase?'输入文件、目录路径或 HTTP / HTTPS 网址。':'输入项目内文件路径或 HTTP / HTTPS 网址。','launch-hint'), input = this.renderAddress(tab,hint);
       const actions = element('div',undefined,'workspace-view-actions'); this.toolbar.append(actions);
@@ -4625,39 +4866,21 @@
       try {
         if (!tab.frame) {
           this.content.replaceChildren(element('div','正在打开…','content-empty')); this.syncFrames();
-          if (tab.kind === 'terminal') await this.closest('agentbot-workspace').sessions?.sessionCheck;
-          if (controller.signal.aborted) return;
-          const url = tab.kind === 'terminal' ? new URL((await this.request('terminal',{instance:tab.path},controller)).url) : new URL(webAddress(tab.path));
           if (!this.isConnected || generation !== this.generation || !this.tabs.has(tab.key)) return;
-          if (tab.kind === 'terminal') {
-            const terminalBase = new URL(this.fileApi).pathname.split('/workspace/')[0]+'/terminal/';
-            if (url.origin !== window.location.origin || url.username || url.password || !url.pathname.startsWith(terminalBase) || !/^[A-Za-z0-9_-]{8}$/u.test(url.pathname.slice(terminalBase.length)) || url.search || url.hash) throw new Error('终端服务返回了无效地址。');
-          }
-          const frame = element('iframe',undefined,'workspace-frame'); frame.title = this.tabTitle(tab); frame.referrerPolicy = tab.kind === 'web'?'strict-origin-when-cross-origin':'no-referrer';
-          if (tab.kind === 'web') {
-            frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-pointer-lock allow-orientation-lock allow-presentation allow-storage-access-by-user-activation');
-            frame.setAttribute('allow','autoplay; fullscreen; encrypted-media; picture-in-picture; clipboard-write; storage-access');
-          }
+          const url = new URL(webAddress(tab.path));
+          const frame = element('iframe',undefined,'workspace-frame'); frame.title = this.tabTitle(tab); frame.referrerPolicy = 'strict-origin-when-cross-origin';
+          frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-pointer-lock allow-orientation-lock allow-presentation allow-storage-access-by-user-activation');
+          frame.setAttribute('allow','autoplay; fullscreen; encrypted-media; picture-in-picture; clipboard-write; storage-access');
           frame.addEventListener('load',() => { tab.frameReady = true; this.syncFrames(); });
           frame.src = url.toString(); tab.frame = frame; this.frameLayer.append(frame);
         } else if (forceRefresh) tab.frame.src = tab.frame.src;
-        if (tab.kind === 'web') this.loadWebTitle(tab,forceRefresh);
-        const external = iconControl('a','external','新窗口打开'); external.href = tab.path; if (tab.kind === 'terminal') external.href = tab.frame.src; external.target = '_blank'; external.rel = 'noopener noreferrer'; actions.append(external);
-        if (tab.kind === 'web') { const label = element('span','无法内嵌时在新窗口打开','frame-hint'); label.dataset.tooltip = hint.textContent; actions.append(label); }
+        this.loadWebTitle(tab,forceRefresh);
+        const external = iconControl('a','external','新窗口打开'); external.href = tab.path; external.target = '_blank'; external.rel = 'noopener noreferrer'; actions.append(external);
+        const label = element('span','无法内嵌时在新窗口打开','frame-hint'); label.dataset.tooltip = hint.textContent; actions.append(label);
         this.renderedKey = tab.key; this.syncFrames(); this.queuePersist();
       } catch (error) {
         if (!this.isConnected || generation !== this.generation) return;
-        const app = this.closest('agentbot-workspace');
-        const retry = () => this.loadTab(tab,true);
-        this.notice(this.content,'打开'+(tab.kind === 'terminal'?'终端':'网页')+'失败：'+error.message,retry);
-        if (tab.kind === 'terminal' && error.status === 401 && app.sessions && !app.sessions.csrf) {
-          const login = element('button','登录工作台');
-          login.onclick = () => app.sessions.showLogin(() => {
-            if (app.filesPanel !== this || app.dataset.pane !== 'tasks' || this.dataset.view !== 'content' || this.tabs.get(this.activeKey) !== tab) return;
-            app.navigate(() => app.selectPane('files')); void retry();
-          });
-          this.content.append(login);
-        }
+        this.notice(this.content,'打开网页失败：'+error.message,() => this.loadTab(tab,true));
       }
     }
     get previewScroll() {
@@ -4855,7 +5078,8 @@
         const label = '关闭 '+title+(tab.kind === 'diff'?' 改动':'');
         if (close.getAttribute('aria-label') !== label) { close.dataset.tooltip = label; close.setAttribute('aria-label',label); }
         select.onclick = () => this.selectTab(tab.key);
-        close.onclick = () => this.navigate(() => {
+        const remove = () => this.navigate(() => {
+            if (this.tabs.get(tab.key) !== tab) return;
             const keys = [...this.tabs.keys()], index = keys.indexOf(tab.key);
             this.saveScroll(); this.tabs.delete(tab.key); this.closeViews(tab.key);
             this.recentTabs = this.recentTabs.filter(key => this.tabs.has(key));
@@ -4867,6 +5091,7 @@
             }
             this.renderTabs();
           },true);
+        close.onclick = () => tab.kind === 'terminal' ? this.closeTerminalTab(tab,close,remove) : remove();
         const rail = pinned ? this.pinnedTabBar : this.tabBar, position = pinned ? pinnedIndex++ : index++;
         if (rail.children[position] !== row) rail.insertBefore(row,rail.children[position] || null);
         if (!pinned) row.hidden = false;
@@ -5126,8 +5351,8 @@
         };
         actions.append(select);
       }
-      this.appendExplorerControls(actions);
-      const layoutActions = this.addressPicker?.expand ?? this.explorerToggle;
+      actions.append(this.terminalPanelButton); this.appendExplorerControls(actions);
+      const layoutActions = this.terminalPanelButton;
       const retained = this.renderedKey === tab.key;
       if (!retained && !cached) { this.renderedKey = undefined; this.content.replaceChildren(element('div','正在读取…','content-empty')); }
       try {
@@ -5276,7 +5501,9 @@
       this.handleTerminalShortcut = event => {
         if (event.origin !== window.location.origin || event.data?.type !== 'agentbot-workspace-open-file-search') return;
         const files = this.filesPanel, tab = files?.tabs.get(files.activeKey);
-        if (tab?.kind !== 'terminal' || !tab.frame || event.source !== tab.frame.contentWindow || files.dataset.view !== 'content') return;
+        if (!files || files.hidden || files.dataset.view !== 'content') return;
+        const frame = tab?.kind === 'terminal' ? tab.frame : !files.terminalPanelBody.hidden ? files.activePanelTab?.frame : undefined;
+        if (!frame || event.source !== frame.contentWindow) return;
         this.commandPalette.open(event.data.commands === true ? 'commands' : 'files');
       };
       if (appBase) window.addEventListener('message',this.handleTerminalShortcut);
@@ -5340,11 +5567,15 @@
       const dark = this.themePreference === 'dark' || (this.themePreference !== 'light' && this.systemTheme?.matches);
       const theme = dark ? 'dark' : 'light', previousTheme = document.documentElement.dataset.workspaceTheme;
       document.documentElement.dataset.workspaceTheme = theme;
+      this.terminalScrollbarColor = window.getComputedStyle?.(document.documentElement)?.getPropertyValue?.('--scrollbar')?.trim();
       const label = dark ? '切换到浅色模式' : '切换到深色模式';
       this.themeToggle.replaceChildren(icon(dark ? 'sun' : 'moon'));
       this.themeToggle.dataset.tooltip = label;
       this.themeToggle.setAttribute('aria-label',label);
-      if (theme !== previousTheme) window.agentBotDiagrams?.scan();
+      if (theme !== previousTheme) {
+        this.filesPanel?.syncFrames();
+        window.agentBotDiagrams?.scan();
+      }
     };
     installFullscreenToggle() {
       const page = document.documentElement;
