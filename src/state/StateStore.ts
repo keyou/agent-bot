@@ -3,15 +3,16 @@ import { TurnPreviewJournal } from "./TurnPreviewJournal.js";
 import { compactTurnView } from "../presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
 import { isTerminalTurnStatus } from "../presentation/turnStatus.js";
-import { WORKSPACE_CONTEXT_PREFIX } from "../presentation/WorkspaceContext.js";
+import { WORKSPACE_CONTEXT_PREFIX, workspaceContextKey } from "../presentation/WorkspaceContext.js";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { ScheduledTaskStore } from "../scheduling/ScheduledTaskStore.js";
 import { migrations } from "./migrations.js";
 import { ExecutionProvenanceStore } from "./ExecutionProvenanceStore.js";
 import { InboundMessageStore } from "./InboundMessageStore.js";
+import { readTaskMessageActivity, type TaskMessageActivity } from "./TaskMessageActivity.js";
 import type { UpdateCheckSchedule, UpdateNotice } from "../updates/types.js";
-import type { ConversationTurn, PlanStep, RuntimeExecutionSettings } from "../runtime/types.js";
+import type { ConversationTurn, PlanStep, RuntimeExecutionSettings, RuntimeSession } from "../runtime/types.js";
 import { previewToolHeading } from "../local-files/ToolCommandDisplay.js";
 
 export interface PendingProviderSettings {
@@ -148,6 +149,7 @@ export interface CompletedTurnIndexRecord {
 export interface TurnPromptSummary {
   status?: string;
   prompt?: string;
+  taskNotification?: boolean;
   taskTitle?: string;
   startedAt?: number;
   completedAt?: number;
@@ -311,14 +313,17 @@ export class StateStore {
   private readonly db: Database.Database;
   private readonly queuedPromptDispatches = new Map<string, QueuedPromptRecord>();
   readonly previews: TurnPreviewJournal;
+  readonly inMemory: boolean;
   readonly schedules: ScheduledTaskStore;
   readonly provenance: ExecutionProvenanceStore;
   readonly inboundMessages: InboundMessageStore;
 
   constructor(sqlitePath: string, onPreviewError?: (error: unknown) => void) {
-    this.previews = new TurnPreviewJournal(path.join(path.dirname(sqlitePath), "turn-previews"), onPreviewError);
-    fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
+    this.inMemory = sqlitePath === ":memory:";
+    this.previews = new TurnPreviewJournal(this.inMemory ? ":memory:" : path.join(path.dirname(sqlitePath), "turn-previews"), onPreviewError);
+    if (!this.inMemory) fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
     this.db = new Database(sqlitePath);
+    if (this.inMemory) this.db.pragma("temp_store = MEMORY");
     this.db.function("workspace_tool_heading", { deterministic: true }, (title: string | null, kind: string | null, command: string | null) => {
       const heading = previewToolHeading({ title: title ?? "", kind: kind ?? "工具", command: command ?? undefined }, "命令");
       return JSON.stringify({ ...heading, title: heading.title.slice(0, 240) });
@@ -341,6 +346,7 @@ export class StateStore {
     this.initializeContextSessionMappings();
     this.db.exec("DROP INDEX IF EXISTS idx_sessions_remote_session_id_unique");
     this.reconcileDuplicateRemoteSessions();
+    this.repairLegacyWorkspaceForkBindings();
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_agent_remote_session_unique
       ON sessions(agent_name, remote_session_id)
@@ -706,14 +712,16 @@ export class StateStore {
     return row ? mapQueuedPrompt(row) : undefined;
   }
 
-  listQueuedPromptSessionIds(): string[] {
+  listQueuedPromptSessionIds(includeDispatching = false): string[] {
     const rows = this.db.prepare(`
       SELECT local_session_id, min(created_at) AS first_created_at, min(rowid) AS first_rowid
       FROM queued_prompts
       GROUP BY local_session_id
       ORDER BY first_created_at ASC, first_rowid ASC
     `).all() as Array<{ local_session_id: string }>;
-    return rows.map((row) => row.local_session_id);
+    const sessions = rows.map((row) => row.local_session_id);
+    if (!includeDispatching) return sessions;
+    return [...new Set([...sessions, ...Array.from(this.queuedPromptDispatches.values(), (prompt) => prompt.localSessionId)])];
   }
 
   countQueuedPrompts(localSessionId: string): number {
@@ -1308,9 +1316,9 @@ export class StateStore {
     patch: Partial<
       Pick<
         SessionRecord,
-        "runtimeKind" | "remoteSessionId" | "title" | "modelProvider" | "model" | "reasoningEffort" | "permissionMode" | "lastTurnId" | "lastTurnStatus"
+        "runtimeKind" | "remoteSessionId" | "title" | "modelProvider" | "model" | "reasoningEffort" | "permissionMode"
       >
-    >,
+    > & { lastTurnId?: string | null; lastTurnStatus?: string | null },
   ): void {
     const existing = this.getSession(localSessionId);
     if (!existing) {
@@ -1334,8 +1342,8 @@ export class StateStore {
         patch.model ?? existing.model ?? null,
         patch.reasoningEffort ?? existing.reasoningEffort ?? null,
         patch.permissionMode ?? existing.permissionMode ?? null,
-        patch.lastTurnId ?? existing.lastTurnId ?? null,
-        patch.lastTurnStatus ?? existing.lastTurnStatus ?? null,
+        patch.lastTurnId === undefined ? existing.lastTurnId ?? null : patch.lastTurnId,
+        patch.lastTurnStatus === undefined ? existing.lastTurnStatus ?? null : patch.lastTurnStatus,
         new Date().toISOString(),
         localSessionId,
       );
@@ -1387,15 +1395,13 @@ export class StateStore {
     })();
   }
 
+  listTaskMessageActivity(since: string, through: string): TaskMessageActivity[] {
+    return readTaskMessageActivity(this.db, since, through);
+  }
+
   listTaskMetadata(localSessionId: string, kind: string): { key: string; value: string }[] {
     return this.db.prepare("SELECT key, value FROM task_metadata WHERE local_session_id = ? AND kind = ? ORDER BY value")
       .all(localSessionId, kind) as { key: string; value: string }[];
-  }
-
-  listTasksWithMetadata(kind: string, key: string): string[] {
-    const rows = this.db.prepare(`SELECT local_session_id FROM task_metadata
-      WHERE kind = ? AND key = ? ORDER BY value DESC, local_session_id`).all(kind, key) as { local_session_id: string }[];
-    return rows.map((row) => row.local_session_id);
   }
 
   getTaskMetadata(localSessionId: string, kind: string, key: string): string | undefined {
@@ -1437,10 +1443,38 @@ export class StateStore {
   workspaceTurnHead(task: SessionRecord): string | undefined {
     if (task.lastTurnId && task.status !== "running" && task.status !== "starting"
       && this.db.prepare("SELECT 1 FROM turn_snapshots WHERE turn_id = ?").get(task.lastTurnId)) return task.lastTurnId;
+    if (!task.lastTurnId && task.remoteSessionId && this.isRootReset(task.localSessionId, task.remoteSessionId)) return undefined;
     const row = this.db.prepare(`SELECT turn_id AS id FROM turn_snapshots
       WHERE local_session_id = ? ORDER BY coalesce(json_extract(snapshot_json, '$.startedAt'), 0) DESC, updated_at DESC, rowid DESC LIMIT 1`)
       .get(task.localSessionId) as { id: string } | undefined;
     return row?.id ?? this.findForkSourceTurnId(task.localSessionId);
+  }
+
+  private isRootReset(task: string, remote: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM audit_events WHERE event_type = 'session_reset_to_turn'
+        AND json_extract(payload_json, '$.localSessionId') = ?
+        AND json_extract(payload_json, '$.forkedRemoteSessionId') = ?
+        AND json_type(payload_json, '$.resetTurnId') = 'null'`).get(task, remote));
+  }
+
+  recordSessionReset(task: string, context: string, session: RuntimeSession, details: {
+    previousRemoteSessionId: string; sourceRemoteSessionId: string; resetTurnId: string | null; resetTurnStatus?: string; workspaceEditRequest?: string;
+  }): void {
+    this.db.transaction(() => {
+      this.updateRuntimeSession(task, { ...session, lastTurnId: details.resetTurnId,
+        lastTurnStatus: details.resetTurnStatus ?? null });
+      this.updateSession(task, { status: "ready" });
+      this.audit(context, "session_reset_to_turn", { localSessionId: task, ...details, forkedRemoteSessionId: session.remoteSessionId });
+    })();
+  }
+
+  workspacePromptEditReset(task: string, request: string): { remote: string; anchor: string | null } | undefined {
+    return this.db.prepare(`SELECT json_extract(payload_json, '$.forkedRemoteSessionId') AS remote,
+      json_extract(payload_json, '$.resetTurnId') AS anchor FROM audit_events
+      WHERE event_type = 'session_reset_to_turn' AND json_extract(payload_json, '$.localSessionId') = ?
+        AND json_extract(payload_json, '$.workspaceEditRequest') = ? ORDER BY id DESC LIMIT 1`).get(task, request) as
+      { remote: string; anchor: string | null } | undefined;
   }
 
   workspaceTurnPage(localSessionId: string, head: string | undefined, before?: string, limit = 20): {
@@ -1454,6 +1488,15 @@ export class StateStore {
       if (ids.length > limit) break;
     }
     return { ids: ids.slice(0, limit), more: ids.length > limit, beforeMissing: !found };
+  }
+
+  workspacePromptBeforeNotifications(localSessionId: string, head: string | undefined): string | undefined {
+    for (const id of this.workspaceTurnChain(localSessionId, head)) {
+      if (id === head) continue;
+      const turn = this.getTurnPromptSummary(id);
+      if (!turn?.taskNotification) return turn?.prompt;
+    }
+    return undefined;
   }
 
   workspaceTurnsAfter(localSessionId: string, head: string | undefined, after: string, limit: number): {
@@ -1475,7 +1518,7 @@ export class StateStore {
       json_extract(payload_json, '$.resetTurnId') AS anchor
       FROM audit_events
       WHERE event_type = 'session_reset_to_turn' AND json_extract(payload_json, '$.localSessionId') = ?
-      ORDER BY id DESC LIMIT 1`).get(localSessionId) as { revision: number; resetAt: string; anchor: string } | undefined;
+      ORDER BY id DESC LIMIT 1`).get(localSessionId) as { revision: number; resetAt: string; anchor: string | null } | undefined;
     if (!reset) return undefined;
     const active = new Set(this.workspaceTurnChain(localSessionId, head));
     const rows = this.db.prepare(`SELECT turn_id AS id,
@@ -1539,7 +1582,8 @@ export class StateStore {
         node = read.get(id) as Node;
       }
       yield id;
-      id = node.parent ?? (seen.size === 1 && node.owner === localSessionId
+      const origin = !node.parent && seen.size === 1 && node.owner === localSessionId ? this.getTurnRuntimeOrigin(id) : undefined;
+      id = node.parent ?? (seen.size === 1 && node.owner === localSessionId && !(origin && this.isRootReset(localSessionId, origin.remoteSessionId))
         ? this.findForkSourceTurnId(localSessionId) : undefined);
     }
   }
@@ -1547,6 +1591,7 @@ export class StateStore {
   workspaceTurnText(turnId: string) {
     return this.db.prepare(`SELECT updated_at AS revision, local_session_id AS ownerTask,
       substr(json_extract(snapshot_json, '$.prompt'), 1, 24001) AS prompt,
+      coalesce(json_array_length(snapshot_json, '$.taskNotificationCard'), 0) > 0 AS taskNotification,
       snapshot_json -> '$.promptImagePaths' AS promptImages,
       json_extract(snapshot_json, '$.promptRequestId') AS promptRequestId,
       json_extract(snapshot_json, '$.finalResponse') AS answer,
@@ -1588,7 +1633,8 @@ export class StateStore {
             WHERE part.type = 'text' AND trim(part.value) != '')) AS parts
         FROM json_each(snapshot_json, '$.reasoningItems') AS item)) AS reasoning
       FROM turn_snapshots WHERE turn_id = ?`).get(turnId) as {
-      revision: string; ownerTask: string; prompt: string | null; promptImages: string | null; promptRequestId: string | null; answer: string | null; live: string | null;
+      revision: string; ownerTask: string; prompt: string | null; taskNotification: 0 | 1;
+      promptImages: string | null; promptRequestId: string | null; answer: string | null; live: string | null;
       error: string | null; notice: string | null; status: string; startedAt: number; completedAt: number | null;
       durationMs: number | null; detail: string | null;
       totalTokens: number | null; cachedInputTokens: number | null; totalTokensIncludingCache: number | null;
@@ -1633,7 +1679,8 @@ export class StateStore {
   *readConversation(localSessionId: string, throughTurnId?: string): Iterable<ConversationTurn> {
     const index = this.listTaskTurnGraphIndex(localSessionId);
     const byId = new Map(index.map((turn) => [turn.turnId, turn]));
-    const current = this.getSession(localSessionId)?.lastTurnId;
+    const task = this.getSession(localSessionId), current = task?.lastTurnId;
+    if (!throughTurnId && task?.remoteSessionId && this.isRootReset(localSessionId, task.remoteSessionId) && !current) return;
     const parent = current ? this.getTurnParent(current, localSessionId) : undefined;
     const head = throughTurnId ?? (current && byId.has(current) ? current : undefined)
       ?? (parent && byId.has(parent) ? parent : undefined)
@@ -1673,12 +1720,14 @@ export class StateStore {
     const row = this.db.prepare(`SELECT
       json_extract(snapshot_json, '$.status') AS status,
       json_extract(snapshot_json, '$.prompt') AS prompt,
+      coalesce(json_array_length(snapshot_json, '$.taskNotificationCard'), 0) > 0 AS taskNotification,
       json_extract(snapshot_json, '$.taskTitle') AS taskTitle,
       json_extract(snapshot_json, '$.startedAt') AS startedAt,
       json_extract(snapshot_json, '$.completedAt') AS completedAt
-      FROM turn_snapshots WHERE turn_id = ?`).get(turnId) as TurnPromptSummary | undefined;
+      FROM turn_snapshots WHERE turn_id = ?`).get(turnId) as (Omit<TurnPromptSummary, "taskNotification"> & { taskNotification: 0 | 1 }) | undefined;
     return row ? {
       status: row.status ?? undefined, prompt: row.prompt ?? undefined,
+      taskNotification: Boolean(row.taskNotification),
       taskTitle: row.taskTitle ?? undefined, startedAt: row.startedAt ?? undefined,
       completedAt: row.completedAt ?? undefined,
     } : undefined;
@@ -1757,7 +1806,7 @@ export class StateStore {
       : undefined;
   }
 
-  saveTurnParent(turnId: string, localSessionId: string, parentTurnId?: string, replaceExisting = false): void {
+  saveTurnParent(turnId: string, localSessionId: string, parentTurnId?: string | null, replaceExisting = false): void {
     this.db.prepare(`
       INSERT INTO turn_parent_links (
         turn_id, local_session_id, parent_turn_id, created_at
@@ -1765,8 +1814,8 @@ export class StateStore {
       ON CONFLICT(turn_id) DO UPDATE SET
         parent_turn_id = excluded.parent_turn_id
       WHERE (turn_parent_links.parent_turn_id IS NULL OR ?)
-        AND excluded.parent_turn_id IS NOT NULL
-    `).run(turnId, localSessionId, parentTurnId ?? null, new Date().toISOString(), Number(replaceExisting));
+        AND (excluded.parent_turn_id IS NOT NULL OR ?)
+    `).run(turnId, localSessionId, parentTurnId ?? null, new Date().toISOString(), Number(replaceExisting), Number(parentTurnId === null));
   }
 
   importCompletedTurnHistory(input: {
@@ -2094,9 +2143,9 @@ export class StateStore {
     `).all(localSessionId) as Array<{ payload_json: string; created_at: string }>).flatMap((row) => {
       try {
         const payload = JSON.parse(row.payload_json) as { resetTurnId?: unknown };
-        const resetTurnId = typeof payload.resetTurnId === "string" ? payload.resetTurnId : undefined;
+        const resetTurnId = typeof payload.resetTurnId === "string" || payload.resetTurnId === null ? payload.resetTurnId : undefined;
         const at = Date.parse(row.created_at);
-        return resetTurnId && Number.isFinite(at) ? [{ resetTurnId, at }] : [];
+        return resetTurnId !== undefined && Number.isFinite(at) ? [{ resetTurnId, at }] : [];
       } catch {
         return [];
       }
@@ -2116,7 +2165,7 @@ export class StateStore {
     const backfill = this.db.transaction(() => {
       for (const turn of turns) {
         while (resetIndex < resets.length && resets[resetIndex]!.at <= turn.started_at) {
-          headTurnId = resets[resetIndex]!.resetTurnId;
+          headTurnId = resets[resetIndex]!.resetTurnId ?? undefined;
           resetIndex += 1;
         }
         upsert.run(turn.turn_id, localSessionId, headTurnId ?? null, new Date().toISOString());
@@ -2302,6 +2351,13 @@ export class StateStore {
       .prepare("SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC")
       .all() as SessionRow[];
     return rows.map(mapSession);
+  }
+
+  workspaceTurnCounts(): Map<string, number> {
+    // Each snapshot has a single owner, even when forks share its history.
+    const rows = this.db.prepare(`SELECT local_session_id AS task, count(*) AS turns
+      FROM turn_snapshots GROUP BY local_session_id`).all() as { task: string; turns: number }[];
+    return new Map(rows.map(row => [row.task, row.turns]));
   }
 
   listUndeliveredCompletedTurns(): TurnAnchorRecord[] {
@@ -2704,6 +2760,62 @@ export class StateStore {
       )
       WHERE context_key IS NULL;
     `);
+  }
+
+  private repairLegacyWorkspaceForkBindings(): void {
+    // Older Workspace forks inherited the source context but never activated it.
+    // Feishu forks activated their context after auditing the fork, touching the binding.
+    const repair = this.db.transaction(() => {
+      const forks = this.db.prepare(`
+        SELECT DISTINCT fork.local_session_id, fork.context_key, fork.created_at
+        FROM audit_events AS event
+        JOIN sessions AS fork ON fork.local_session_id = json_extract(event.payload_json, '$.forkedLocalSessionId')
+          AND fork.context_key = event.context_key
+        JOIN context_sessions AS inherited ON inherited.local_session_id = fork.local_session_id
+          AND inherited.context_key = fork.context_key
+        JOIN context_sessions AS source ON source.local_session_id = json_extract(event.payload_json, '$.sourceLocalSessionId')
+          AND source.context_key = inherited.context_key
+          AND source.created_at <= inherited.created_at
+        JOIN chat_contexts AS chat ON chat.context_key = CASE
+          WHEN instr(fork.context_key, ':thread_id:') > 0
+            THEN substr(fork.context_key, 1, instr(fork.context_key, ':thread_id:') - 1)
+          ELSE fork.context_key
+        END AND chat.chat_type = 'group'
+        WHERE event.event_type = 'session_forked'
+          AND fork.status = 'ready'
+          AND inherited.created_at = fork.created_at
+          AND inherited.updated_at = inherited.created_at
+          AND event.created_at > inherited.created_at
+          AND NOT EXISTS (
+            SELECT 1 FROM user_contexts
+            WHERE current_session_id = fork.local_session_id OR previous_session_id = fork.local_session_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM context_sessions AS other
+            WHERE other.local_session_id = fork.local_session_id AND other.context_key <> inherited.context_key
+              AND other.context_key <> ? || fork.local_session_id
+          )
+          AND NOT EXISTS (SELECT 1 FROM queued_prompts WHERE local_session_id = fork.local_session_id)
+          AND NOT EXISTS (SELECT 1 FROM scheduled_jobs WHERE local_session_id = fork.local_session_id)
+          AND NOT EXISTS (
+            SELECT 1 FROM turn_attempts
+            WHERE local_session_id = fork.local_session_id AND status IN ('accepted', 'running', 'recovering', 'cancelling')
+          )
+      `).all(WORKSPACE_CONTEXT_PREFIX) as Array<{ local_session_id: string; context_key: string; created_at: string }>;
+      const addWorkspace = this.db.prepare(`
+        INSERT OR IGNORE INTO context_sessions (context_key, local_session_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?)
+      `);
+      const updateSession = this.db.prepare("UPDATE sessions SET context_key = ? WHERE local_session_id = ?");
+      const removeInherited = this.db.prepare("DELETE FROM context_sessions WHERE context_key = ? AND local_session_id = ?");
+      for (const fork of forks) {
+        const contextKey = workspaceContextKey(fork.local_session_id);
+        addWorkspace.run(contextKey, fork.local_session_id, fork.created_at, fork.created_at);
+        updateSession.run(contextKey, fork.local_session_id);
+        removeInherited.run(fork.context_key, fork.local_session_id);
+      }
+    });
+    repair.immediate();
   }
 
   private reconcileDuplicateRemoteSessions(): void {

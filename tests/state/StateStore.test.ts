@@ -17,6 +17,58 @@ afterEach(() => {
   }
 });
 
+test("repairs legacy Workspace forks with an untouched source-group binding on reopen", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-workspace-fork-binding-"));
+  tempDirectories.push(directory);
+  const file = path.join(directory, "state.sqlite");
+  const group = "chat_id:oc_source";
+  const linkedGroup = "chat_id:oc_new_group";
+  const topic = `${group}:thread_id:omt_source`;
+  const initial = new StateStore(file);
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    initial.recordChatContext(group, "group");
+    initial.recordChatContext(linkedGroup, "group");
+    initial.getOrCreateUserContext(group, "codex");
+    initial.createSession({ localSessionId: "source", contextKey: group, agentName: "codex", cwd: directory, status: "ready" });
+    initial.attachSessionToContext(topic, "source");
+    for (const localSessionId of ["legacy", "activated", "linked", "topic-fork", "running"]) {
+      initial.createSession({
+        localSessionId, contextKey: localSessionId === "topic-fork" ? topic : group,
+        agentName: "codex", cwd: directory, status: localSessionId === "running" ? "running" : "ready",
+      });
+    }
+    vi.setSystemTime(new Date("2026-01-01T00:00:01Z"));
+    for (const forkedLocalSessionId of ["legacy", "activated", "linked", "running"]) {
+      initial.audit(group, "session_forked", { sourceLocalSessionId: "source", sourceTurnId: "source-turn", forkedLocalSessionId });
+    }
+    initial.audit(topic, "thread_forked", { sourceLocalSessionId: "source", forkedLocalSessionId: "topic-fork" });
+    initial.setCurrentSession(group, "activated");
+    initial.setCurrentSession(group, "source");
+    initial.setCurrentSession(group, undefined);
+    initial.setCurrentSession(group, "source");
+    initial.attachSessionToContext(linkedGroup, "linked");
+    initial.saveTurnSnapshot("legacy-turn", "legacy", { status: "completed", prompt: "Old group message" }, group);
+  } finally {
+    initial.close();
+    vi.useRealTimers();
+  }
+
+  const store = new StateStore(file);
+  stores.push(store);
+  expect(store.getSession("legacy")?.contextKey).toBe("workspace:legacy");
+  expect(store.listSessionContextKeys("legacy")).toEqual(["workspace:legacy"]);
+  expect(store.getSessionForContext("legacy", group)).toBeUndefined();
+  expect(store.getForkHistorySource("legacy")?.sourceTurnId).toBe("source-turn");
+  expect(store.getTurnContextKey("legacy-turn")).toBe(group);
+  expect(store.getUserContext(group)?.currentSessionId).toBe("source");
+  expect(store.listSessionContextKeys("activated")).toEqual([group]);
+  expect(store.listSessionContextKeys("linked")).toEqual(expect.arrayContaining([group, linkedGroup]));
+  expect(store.listSessionContextKeys("topic-fork")).toEqual([topic]);
+  expect(store.listSessionContextKeys("running")).toEqual([group]);
+});
+
 describe("StateStore runtime metadata", () => {
   test("keeps task metrics across reopen and separates branch totals from rollout size", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-task-metrics-"));

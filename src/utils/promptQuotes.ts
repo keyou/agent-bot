@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const PROMPT_QUOTE_TEXT_LIMIT = 20_000;
+export const PROMPT_ANNOTATION_INSTRUCTION = "请阅读所附批注，并处理其中提出的要求。";
 
 const lineNumber = z.string().regex(/^\d{1,10}(?:–\d{1,10})?$/u);
 const quoteSource = z.union([
@@ -24,7 +25,8 @@ const commitSource = z.object({
 }).strict();
 export const promptQuotesSchema = z.array(z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("reference"), source: z.union([quoteSource, sessionSource, commitSource]), quote: excerpt.optional() }).strict(),
-  z.object({ kind: z.literal("annotation"), source: quoteSource, quote: excerpt, note: z.string().trim().min(1).max(PROMPT_QUOTE_TEXT_LIMIT) }).strict(),
+  z.object({ kind: z.literal("annotation"), source: quoteSource, quote: z.string().max(100_000), note: z.string().trim().min(1).max(PROMPT_QUOTE_TEXT_LIMIT) }).strict()
+    .refine(({ quote, source }) => Boolean(quote.trim()) || ("path" in source && source.wholeLines === true && Boolean(source.line || source.originalLine)), { path: ["quote"] }),
 ]));
 export type PromptQuote = z.output<typeof promptQuotesSchema>[number];
 
@@ -53,7 +55,7 @@ function quoteSourceText(source: PromptQuote["source"]): string {
 }
 
 export function promptQuoteInstruction(quotes: readonly PromptQuote[] = []): string {
-  if (quotes.some(item => item.kind === "annotation")) return "请阅读所附批注，并处理其中提出的要求。";
+  if (quotes.some(item => item.kind === "annotation")) return PROMPT_ANNOTATION_INSTRUCTION;
   return quotes.length ? "请查看所附引用。" : "";
 }
 

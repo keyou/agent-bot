@@ -27,14 +27,23 @@ export class TurnPreviewJournal {
   private detailExpiry?: NodeJS.Timeout;
   private readonly detailReaders = new Map<string, Reader>();
   private readonly toolText = new TurnToolTextReader();
-  constructor(readonly directory: string, private readonly onError: (error: unknown) => void = () => {}) {}
+  private readonly eventListeners = new Set<(event: AgentEvent) => void>();
+  private readonly memory?: Map<string, string[]>;
+  constructor(readonly directory: string, private readonly onError: (error: unknown) => void = () => {}) {
+    if (directory === ":memory:") this.memory = new Map();
+  }
+
+  onEventRecorded(listener: (event: AgentEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => { this.eventListeners.delete(listener); };
+  }
 
   file(turnId: string): string {
     const hash = createHash("sha256").update(turnId).digest("hex");
     return path.join(this.directory, hash.slice(0, 2), hash + ".jsonl");
   }
 
-  has(turnId: string): boolean { return this.writers.has(turnId) || fs.existsSync(this.file(turnId)); }
+  has(turnId: string): boolean { return this.memory?.has(turnId) ?? (this.writers.has(turnId) || fs.existsSync(this.file(turnId))); }
 
   seed(state: TurnViewState): void {
     const turnId = state.previewTurnId ?? state.turnId;
@@ -110,9 +119,11 @@ export class TurnPreviewJournal {
       }
     }
     this.append(journalId, { kind: "event", event: copy, texts });
+    for (const listener of this.eventListeners) listener(event);
   }
 
   flush(turnId?: string, durable = false): void {
+    if (this.memory) return;
     if (!turnId) { for (const id of this.writers.keys()) this.flush(id, durable); return; }
     const writer = this.writers.get(turnId);
     if (!writer) return;
@@ -151,13 +162,21 @@ export class TurnPreviewJournal {
     try { this.flush(undefined, true); } finally {
       for (const writer of this.writers.values()) if (writer.timer) clearTimeout(writer.timer);
       this.writers.clear();
+      this.memory?.clear();
       this.detailReaders.clear();
       this.toolText.clear();
+      this.eventListeners.clear();
       if (this.detailExpiry) clearTimeout(this.detailExpiry);
     }
   }
 
   async toolTextPage(turnId: string, toolId: string, offset: number, limit: number) {
+    if (this.memory) {
+      const size = this.memory.get(turnId)?.length;
+      if (!size) return;
+      return this.toolText.page(JSON.stringify([turnId, toolId]), toolId,
+        (start, through) => this.read(turnId, start, 256 * 1024, through), size, turnId, offset, limit);
+    }
     this.flush(turnId);
     const file = fs.statSync(this.file(turnId), { throwIfNoEntry: false, bigint: true });
     if (!file) return;
@@ -168,6 +187,19 @@ export class TurnPreviewJournal {
 
   /** Bounded byte cursor; a partial final record is ignored until its newline is present. */
   read(turnId: string, offset = 0, maxBytes = 256 * 1024, through = Infinity): { records: PreviewRecord[]; starts: number[]; offset: number; end: boolean } {
+    if (this.memory) {
+      // In-memory cursors count records. Keep the same bounded batches and immutable snapshots as the file reader.
+      const lines = this.memory.get(turnId) ?? [];
+      const end = Math.min(lines.length, through), records: PreviewRecord[] = [], starts: number[] = [];
+      let bytes = 0;
+      while (offset < end && bytes < maxBytes) {
+        const line = lines[offset]!;
+        starts.push(offset++);
+        records.push(JSON.parse(line));
+        bytes += Buffer.byteLength(line);
+      }
+      return { records, starts, offset, end: offset >= end };
+    }
     const file = this.file(turnId);
     if (!fs.existsSync(file)) return { records: [], starts: [], offset, end: true };
     const fd = fs.openSync(file, "r");
@@ -247,7 +279,7 @@ export class TurnPreviewJournal {
     this.flush(turnId);
     const cacheKey = this.readerKey(turnId, details, throughTurnId);
     let cached = details !== true ? this.detailReaders.get(cacheKey) : undefined;
-    if (cached && (!fs.existsSync(this.file(turnId)) || fs.statSync(this.file(turnId)).size < cached.offset)) {
+    if (cached && !this.memory && (!fs.existsSync(this.file(turnId)) || fs.statSync(this.file(turnId)).size < cached.offset)) {
       this.detailReaders.delete(cacheKey);
       cached = undefined;
     }
@@ -310,7 +342,7 @@ export class TurnPreviewJournal {
     writer = { pending: [], bytes: 0, streams: new Map(), timings: new Map() };
     // On first write after restart, rebuild only stream fingerprints, not the full execution.
     let offset = 0;
-    if (fs.existsSync(this.file(turnId))) {
+    if (this.has(turnId)) {
       for (;;) {
         const batch = this.read(turnId, offset);
         for (const record of batch.records) {
@@ -330,8 +362,7 @@ export class TurnPreviewJournal {
         offset = batch.offset;
         if (batch.end || !batch.records.length) break;
       }
-      const size = fs.statSync(this.file(turnId)).size;
-      if (offset < size) fs.truncateSync(this.file(turnId), offset);
+      if (!this.memory && offset < fs.statSync(this.file(turnId)).size) fs.truncateSync(this.file(turnId), offset);
     }
     this.writers.set(turnId, writer);
     return writer;
@@ -341,6 +372,12 @@ export class TurnPreviewJournal {
     const writer = this.writer(turnId);
     if (writer.error) throw writer.error;
     const line = JSON.stringify(record) + "\n";
+    if (this.memory) {
+      const records = this.memory.get(turnId) ?? [];
+      records.push(line);
+      this.memory.set(turnId, records);
+      return;
+    }
     writer.pending.push(line);
     writer.bytes += Buffer.byteLength(line);
     if (writer.bytes >= 256 * 1024) this.flush(turnId);
