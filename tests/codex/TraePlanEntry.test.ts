@@ -11,6 +11,12 @@ const output = { type: "function_call_output", call_id: "call_1", output: "Enter
 function record(items: unknown[], turnId = "turn_1", operation = "append"): string {
   return JSON.stringify({ type: "history_mutation", payload: { version: 1, turn_id: turnId, operation, items } }) + "\n";
 }
+function responseItem(item: object, turnId: string | null = "turn_1"): string {
+  return JSON.stringify({ type: "response_item", payload: {
+    ...item,
+    ...(turnId === null ? {} : { internal_chat_message_metadata_passthrough: { turn_id: turnId } }),
+  } }) + "\n";
+}
 async function check(text: string): Promise<boolean> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-plan-entry-"));
   dirs.push(dir);
@@ -41,6 +47,28 @@ describe("TraeX completed plan entry evidence", () => {
     record([call]) + record([output]).trimEnd(),
     "not json\n",
   ])("rejects incomplete, unrelated or invalidated evidence (%#)", async (text) => {
+    expect(await check(text)).toBe(false);
+  });
+
+  test("matches separate response items in the same turn", async () => {
+    expect(await check(responseItem(call) + responseItem({ ...output, call_id: "another_call" }) + responseItem(output))).toBe(true);
+  });
+
+  test.each([
+    responseItem(call),
+    responseItem(output),
+    responseItem(output) + responseItem(call),
+    responseItem(call, null) + responseItem(output),
+    responseItem(call) + responseItem(output, null),
+    responseItem(call, "another_turn") + responseItem(output),
+    responseItem(call) + responseItem(output, "another_turn"),
+    responseItem(call) + responseItem({ ...output, call_id: "another_call" }),
+    responseItem(call) + responseItem({ ...output, output: "User rejected EnterPlanMode" }),
+    responseItem(call) + responseItem({ ...output, type: "message" }),
+    responseItem(call) + responseItem(output).trimEnd(),
+    responseItem(call) + responseItem(output) + record([], "turn_1", "truncate"),
+    responseItem(call) + responseItem(output) + responseItem({ ...output, output: "failed" }),
+  ])("rejects incomplete, unrelated or invalidated response items (%#)", async (text) => {
     expect(await check(text)).toBe(false);
   });
 

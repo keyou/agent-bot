@@ -302,6 +302,8 @@ describe("FeishuTurnPresenter", () => {
         { messageId: "root", replyInThread: true }, "original prompt", ["prompt.png"]);
       await presenter.onEvent({ ...id, type: "turn_started", startedAt });
       await presenter.onEvent({ ...id, type: "progress", activityId: "commentary:plan", text: "Plan: preserve the old content" });
+      const planningSteps = [{ text: "Previous planning checklist", status: "completed" as const }];
+      await presenter.onEvent({ ...id, type: "plan_updated", steps: planningSteps });
       const fullOutput = "original output\n".repeat(10_000);
       await presenter.onEvent({ ...id, type: "tool_updated", tool: { id: "before", title: "Inspect", kind: "command",
         status: "completed", output: fullOutput } });
@@ -333,7 +335,10 @@ describe("FeishuTurnPresenter", () => {
       expect(card).toContain('"action":"turn_cancel","sessionId":"s1","turnId":"implementation"');
       expect(card).toContain("https://preview.test/?turn=plan");
       expect(card).not.toContain('"action":"approval"');
-      expect(store.getTurnSnapshot("plan")).toMatchObject({ status: "completed", continuedToTurnId: "implementation" });
+      expect(card).not.toContain("Previous planning checklist");
+      expect(store.getTurnSnapshot("plan")).toMatchObject({
+        status: "completed", continuedToTurnId: "implementation", plan: planningSteps,
+      });
       expect(store.getTurnSnapshot("implementation")).toMatchObject({ status: "running", prompt: "original prompt",
         promptImagePaths: ["prompt.png"], previewTurnId: "plan", startedAt });
       expect(store.previews.has("implementation")).toBe(false);
@@ -341,6 +346,7 @@ describe("FeishuTurnPresenter", () => {
       expect(store.previews.load("plan")?.fullToolOutputs?.before).toBe(fullOutput);
       expect(store.previews.load("plan")?.fullToolOutputs?.["implementation:before"]).toBe("new output");
       const history = store.previews.load("plan")!;
+      expect(history.plan).toEqual([]);
       expect(history.activities.filter((a) => a.id.startsWith("approval:"))).toHaveLength(1);
       const reopened = new FeishuTurnPresenter(outbound, store, undefined, { criticalGapMs: 0,
         turnPreviewUrl: (id) => "https://preview.test/?turn=" + id });

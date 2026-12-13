@@ -225,6 +225,7 @@ export interface RemoteSessionMetrics {
 
 export interface RuntimeSession {
   localSessionId: string;
+  ephemeral?: boolean;
   remoteSessionId: string;
   runtimeKind: RuntimeKind;
   agentName: string;
@@ -241,6 +242,7 @@ export interface RuntimeSession {
 
 export interface CreateRuntimeSessionInput {
   localSessionId: string;
+  ephemeral?: boolean;
   agentName: string;
   cwd: string;
   title?: string;
@@ -302,8 +304,18 @@ export interface ReasoningEffortOption {
   description?: string;
 }
 
+export interface SubscriptionQuota {
+  plan?: string;
+  buckets: Array<{
+    name?: string;
+    windows: Array<{ remaining: number; minutes?: number; resetsAt?: number }>;
+    credits?: string;
+  }>;
+}
+
 export interface AgentRuntime {
   readonly kind: RuntimeKind;
+  readSubscriptionQuota?(localSessionId?: string, provider?: string): Promise<SubscriptionQuota | undefined>;
   getProcessInfo?(): AgentProcessInfo;
   getThreadWriterLockPath?(remoteSessionId: string): string | undefined;
   createSession(input: CreateRuntimeSessionInput): Promise<RuntimeSession>;

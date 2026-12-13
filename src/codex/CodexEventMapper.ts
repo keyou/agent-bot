@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ModelQueueStatus, PlanStep, ToolState } from "../runtime/types.js";
+import type { TraeTaskPlanStep } from "./TraeTaskPlan.js";
 import { toolTimestamp } from "../utils/toolTimestamp.js";
 import { readTaskNotification, readTaskNotifications, type TaskNotificationActivity } from "./TraeTaskNotification.js";
 
@@ -69,7 +70,7 @@ export type MappedCodexNotification =
   | { kind: "reasoning_completed"; threadId: string; turnId: string; itemId: string; summary: string[]; content: string[] }
   | ({ kind: "mode_change_requested"; threadId: string; turnId: string } & z.infer<typeof modeChangeRequest>)
   | ({ kind: "mode_change_resolved"; threadId: string; turnId: string } & z.infer<typeof modeChangeResolution>)
-  | { kind: "plan"; threadId: string; turnId: string; steps: PlanStep[] }
+  | { kind: "plan"; threadId: string; turnId: string; steps: TraeTaskPlanStep[]; source?: "taskV2" }
   | { kind: "tool"; phase: "started" | "updated"; threadId: string; turnId: string; tool: ToolState }
   | { kind: "tool_output_delta"; threadId: string; turnId: string; toolId: string; delta: string }
   | {
@@ -194,11 +195,13 @@ export function mapCodexNotification(method: string, params: unknown): MappedCod
     return { kind: "reasoning_delta", threadId, turnId, itemId, contentIndex, text };
   }
   if (method === "turn/plan/updated" && Array.isArray(params.plan)) {
-    const steps = params.plan.flatMap((value): PlanStep[] => {
+    const source = params.source === "taskV2" ? "taskV2" : undefined;
+    const steps = params.plan.flatMap((value): TraeTaskPlanStep[] => {
       if (!isRecord(value) || typeof value.step !== "string") return [];
-      return [{ text: value.step, status: mapPlanStatus(value.status) }];
+      const taskId = source ? stringValue(value.taskId) : undefined;
+      return [{ text: value.step, status: mapPlanStatus(value.status), ...(taskId ? { taskId } : {}) }];
     });
-    return { kind: "plan", threadId, turnId, steps };
+    return { kind: "plan", threadId, turnId, steps, ...(source ? { source } : {}) };
   }
   if ((method === "item/started" || method === "item/completed") && isRecord(params.item)) {
     if (params.item.type === "taskNotification") {

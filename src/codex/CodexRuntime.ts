@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
+import { AppServerQuota } from "./SubscriptionQuota.js";
 import type {
   AgentRuntime,
   AgentProcessInfo,
@@ -40,6 +41,7 @@ import { workspaceSandboxFromConfig, workspaceSandboxFromResponse, type TurnSand
 import { formatCodexError, mapCodexNotification } from "./CodexEventMapper.js";
 import { CodexLocalActivityDetector } from "./CodexLocalActivityDetector.js";
 import { hasCompletedTraePlanEntry } from "./TraePlanEntry.js";
+import { TraeTaskPlan } from "./TraeTaskPlan.js";
 import { readTaskNotifications } from "./TraeTaskNotification.js";
 import { TASK_NOTIFICATION_ACTIVITY_PREFIX } from "../runtime/types.js";
 import { detectProjectlessWorkspace } from "./ProjectlessWorkspace.js";
@@ -96,6 +98,7 @@ interface CodexSession extends RuntimeSession {
   terminalTurnIds: Set<string>;
   modeChangeRequestIds: Set<string>;
   planContinuationTurnId?: string;
+  traeTaskPlan?: TraeTaskPlan;
   responseFailureTurnId?: string;
   finalText: string;
   generatedImagePaths: string[];
@@ -136,6 +139,8 @@ export class CodexRuntime implements AgentRuntime {
   private readonly approvals = new Map<string, PendingApproval>();
   private readonly modeChanges = new Map<string, PendingModeChange>();
   private attachedClient?: AppServerClient;
+  private readonly quota = new AppServerQuota();
+  private released = false;
   private unsubscribe?: () => void;
   private readonly unsubscribeDisconnect?: () => void;
   private readonly sessionSyncs = new Map<string, Promise<RuntimeSession>>();
@@ -177,14 +182,19 @@ export class CodexRuntime implements AgentRuntime {
     const client = await this.client();
     const response = await client.request<ThreadResponse>("thread/start", {
       cwd: input.cwd,
+      ...(input.ephemeral ? { ephemeral: true } : {}),
       model: input.model,
       ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}),
       threadSource: "user",
       ...threadLifecycleParams(input.cwd),
       ...permissionParams(input.permissionMode),
     }, SESSION_REQUEST_TIMEOUT_MS);
+    if (input.ephemeral && response.thread.ephemeral !== true) {
+      await this.releaseUnusedSettingsThread(client, response.thread.id);
+      throw new Error("当前 App Server 未确认临时对话，未发送消息。");
+    }
     const requestedTitle = normalizeTaskTitle(input.title);
-    if (requestedTitle) {
+    if (requestedTitle && !input.ephemeral) {
       await client.request("thread/name/set", {
         threadId: response.thread.id,
         name: requestedTitle,
@@ -344,7 +354,7 @@ export class CodexRuntime implements AgentRuntime {
     try {
       response = await start();
     } catch (error) {
-      if (responseContinuation || !isInvalidWorkingDirectoryError(error)) throw error;
+      if (session.ephemeral || responseContinuation || !isInvalidWorkingDirectoryError(error)) throw error;
       this.logger.warn(
         { error, sessionId: session.localSessionId, cwd: session.cwd },
         "App Server rejected the task working directory; refreshing the current thread before retrying.",
@@ -747,6 +757,17 @@ export class CodexRuntime implements AgentRuntime {
   async closeSession(sessionId: string): Promise<void> {
     await this.runSessionOperation(sessionId, async () => {
       const session = this.requireSession(sessionId);
+      if (session.ephemeral) {
+        if (session.activeTurnId) throw new Error("临时任务正在执行，无法归档。");
+        const result = await (await this.client()).request<{ status: string }>(
+          "thread/unsubscribe", { threadId: session.remoteSessionId }, CONTROL_REQUEST_TIMEOUT_MS,
+        );
+        if (!["unsubscribed", "notLoaded", "notSubscribed"].includes(result.status)) {
+          throw new Error(`App Server 返回了未知的取消订阅状态：${result.status}`);
+        }
+        this.sessions.delete(sessionId);
+        return;
+      }
       await this.archiveRemoteSession(session.remoteSessionId);
     });
   }
@@ -804,6 +825,10 @@ export class CodexRuntime implements AgentRuntime {
     const session = this.requireSession(sessionId);
     const normalizedTitle = normalizeTaskTitle(title);
     if (!normalizedTitle) throw new Error("任务标题不能为空。");
+    if (session.ephemeral) {
+      session.title = normalizedTitle;
+      return;
+    }
     await (await this.client()).request(
       "thread/name/set",
       { threadId: session.remoteSessionId, name: normalizedTitle },
@@ -909,6 +934,7 @@ export class CodexRuntime implements AgentRuntime {
   ): Promise<RuntimeSession> {
     const session = this.requireSession(sessionId);
     if (session.activeTurnId) throw new Error(PROVIDER_SWITCH_BUSY);
+    if (session.ephemeral) throw new Error("临时任务不支持切换 Provider，请在新建时选择。");
     let client = await this.client();
     const metadata = await client.request<ThreadReadResponse>("thread/read", {
       threadId: session.remoteSessionId, includeTurns: false,
@@ -1236,6 +1262,16 @@ export class CodexRuntime implements AgentRuntime {
     }));
   }
 
+  async readSubscriptionQuota(localSessionId?: string, provider?: string) {
+    if (this.released || this.releaseInFlight) return;
+    if (!this.attachedClient && this.provider.getAgentFamily?.() !== "codex") return;
+    const client = this.attachedClient ?? await this.client();
+    const session = localSessionId ? this.sessions.get(localSessionId) : undefined;
+    if (session?.modelProvider && provider && session.modelProvider !== provider) return;
+    const threadId = session && !session.needsResume ? session.remoteSessionId : undefined;
+    return this.quota.read(client, threadId, provider ?? session?.modelProvider);
+  }
+
   async listModelProviders(): Promise<ModelProviderOption[]> {
     const config = await this.readConfig();
     const defaultProvider = stringValue(config.model_provider)?.trim();
@@ -1322,6 +1358,8 @@ export class CodexRuntime implements AgentRuntime {
 
   private attachClient(client: AppServerClient): void {
     this.unsubscribe?.();
+    this.quota.clear();
+    this.released = false;
     this.attachedClient = client;
     this.unsubscribe = client.onNotification((method, params) => this.handleNotification(method, params));
     for (const method of [
@@ -1334,6 +1372,10 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   private handleNotification(method: string, params: unknown): void {
+    if (method === "account/updated" || method === "account/rateLimits/updated") {
+      this.quota.clear();
+      return;
+    }
     if (method === "thread/name/updated" && isRecord(params)) {
       const threadId = stringValue(params.threadId);
       const title = normalizeTaskTitle(stringValue(params.threadName));
@@ -1342,6 +1384,12 @@ export class CodexRuntime implements AgentRuntime {
       if (!session) return;
       session.title = title;
       this.emit({ type: "session_metadata_updated", sessionId: session.localSessionId, title });
+      return;
+    }
+    if (method === "thread/closed" && isRecord(params)) {
+      for (const session of this.sessions.values()) {
+        if (session.ephemeral && session.remoteSessionId === params.threadId) this.endTemporarySession(session);
+      }
       return;
     }
     if (method === "thread/status/changed" && isRecord(params)) {
@@ -1367,7 +1415,10 @@ export class CodexRuntime implements AgentRuntime {
       return;
     }
     if (mapped.kind === "turn_started") {
-      if (session.activeTurnId === mapped.turnId) return;
+      if (session.activeTurnId === mapped.turnId) {
+        session.activeTurnStartedAt ??= mapped.startedAt;
+        return;
+      }
       if (
         session.activeTurnId
         && session.activeTurnStartedAt !== undefined
@@ -1529,7 +1580,14 @@ export class CodexRuntime implements AgentRuntime {
         append: mapped.append,
       });
     } else if (mapped.kind === "plan") {
-      this.emit({ type: "plan_updated", sessionId, turnId: mapped.turnId, steps: mapped.steps });
+      let steps = mapped.steps;
+      if (mapped.source === "taskV2" && this.provider.getAgentFamily?.() === "traex") {
+        session.traeTaskPlan ??= new TraeTaskPlan(
+          session.remoteSessionId, this.provider.getEnvironmentVariable?.("TRAE_HOME"),
+        );
+        steps = session.traeTaskPlan.forTurn(mapped.turnId, session.activeTurnStartedAt, steps);
+      }
+      this.emit({ type: "plan_updated", sessionId, turnId: mapped.turnId, steps });
     } else if (mapped.kind === "tool") {
       // A backend that resumes tool execution itself needs no client handoff.
       if (mapped.phase === "started") this.clearPlanContinuation(session, mapped.turnId);
@@ -1651,6 +1709,7 @@ export class CodexRuntime implements AgentRuntime {
   private async ensureSessionResumed(session: CodexSession, client: AppServerClient): Promise<void> {
     if (session.settingsRecoveryError) throw new Error(session.settingsRecoveryError);
     if (!session.needsResume) return;
+    if (session.ephemeral) throw new Error("临时对话已结束，请新建任务。");
     await this.resumeAppServerSession(session, client);
     session.needsResume = false;
   }
@@ -1685,6 +1744,8 @@ export class CodexRuntime implements AgentRuntime {
 
   private async synchronizeSessionNow(sessionId: string): Promise<RuntimeSession> {
     const session = this.requireSession(sessionId);
+    // Ephemeral threads have no rollout to reconcile. Their live notifications are authoritative.
+    if (session.ephemeral) return session;
     const client = await this.client();
     const response = await client.request<ThreadReadResponse>(
       "thread/read",
@@ -1712,6 +1773,7 @@ export class CodexRuntime implements AgentRuntime {
     }
 
     if (latestInProgress?.id === activeTurnId) {
+      session.activeTurnStartedAt ??= remoteTurnStartedAt(latestInProgress);
       if (thread.status?.type === "active") return;
       this.supersedeTurn(session, activeTurnId);
       return;
@@ -1837,6 +1899,7 @@ export class CodexRuntime implements AgentRuntime {
     return {
       localSessionId: input.localSessionId,
       remoteSessionId: response.thread.id,
+      ...(input.ephemeral ? { ephemeral: true } : {}),
       runtimeKind: "codex",
       agentName: input.agentName,
       cwd: input.cwd,
@@ -1963,12 +2026,31 @@ export class CodexRuntime implements AgentRuntime {
     for (const listener of this.listeners) listener(event);
   }
 
+  private endTemporarySession(session: CodexSession, released = false): void {
+    this.sessions.delete(session.localSessionId);
+    session.needsResume = true;
+    const turnId = session.activeTurnId;
+    if (!turnId) return;
+    session.activeTurnId = undefined;
+    this.emit({
+      type: released ? "turn_cancelled" : "turn_failed",
+      sessionId: session.localSessionId, turnId,
+      message: "App Server 临时对话已结束，无法恢复本轮。请新建任务。",
+    });
+  }
+
   private handleDisconnect(error: Error, intentionalRelease = false): void {
+    if (intentionalRelease) this.released = true;
+    this.quota.clear();
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.attachedClient = undefined;
     this.modeChanges.clear();
     for (const session of this.sessions.values()) {
+      if (session.ephemeral) {
+        this.endTemporarySession(session, intentionalRelease);
+        continue;
+      }
       session.needsResume = true;
       session.planContinuationTurnId = undefined;
       session.responseFailureTurnId = undefined;
@@ -1994,7 +2076,7 @@ export class CodexRuntime implements AgentRuntime {
 }
 
 interface ThreadResponse {
-  thread: { id: string; name?: string | null; preview?: string; path?: string | null };
+  thread: { id: string; name?: string | null; preview?: string; path?: string | null; ephemeral?: boolean };
   modelProvider?: string;
   model?: string;
   reasoningEffort?: string | null;

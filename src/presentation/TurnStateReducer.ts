@@ -440,7 +440,8 @@ export function continueTurnView(state: TurnViewState, turnId: string, startedAt
     continuedFromTurnId: state.turnId, continuedToTurnId: undefined, segmentStartedAt: startedAt,
     status: "running", completedAt: undefined, durationMs: undefined, finalResponse: undefined,
     error: undefined, statusMessage: undefined, modelQueue: undefined, modelQueueActivityId: undefined,
-    modelQueueStartedAt: undefined, approval: undefined, activeTool: undefined, assistantText: "", progressText: undefined };
+    modelQueueStartedAt: undefined, approval: undefined, activeTool: undefined, assistantText: "", progressText: undefined,
+    plan: [] };
 }
 
 function reduceModelQueue(state: TurnViewState, event: Extract<AgentEvent, { type: "model_queue_updated" }>): TurnViewState {

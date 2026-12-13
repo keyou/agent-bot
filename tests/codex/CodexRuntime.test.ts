@@ -11,6 +11,134 @@ import * as traePlanEntry from "../../src/codex/TraePlanEntry.js";
 import { PROVIDER_SWITCH_EMPTY, ProviderSwitchError } from "../../src/codex/ProviderSwitch.js";
 
 describe("CodexRuntime", () => {
+  test("starts an ephemeral thread without persisted title or history requests", async () => {
+    const client = new FakeAppServerClient();
+    client.startResult = { thread: { id: "tmp-thread", ephemeral: true }, model: "test", reasoningEffort: "medium" };
+    const runtime = new CodexRuntime(provider(client), logger());
+    const session = await runtime.createSession({ localSessionId: "tmp", agentName: "codex", cwd: process.cwd(),
+      permissionMode: "auto", title: "First", ephemeral: true });
+    expect(session).toMatchObject({ ephemeral: true, title: "First" });
+    await runtime.setTitle("tmp", "Renamed");
+    expect((await runtime.synchronizeSession("tmp")).title).toBe("Renamed");
+    await runtime.startTurn("tmp", "Temporary text");
+    expect(client.requests.filter(r => r.method.startsWith("thread/"))).toEqual([
+      { method: "thread/start", params: expect.objectContaining({ ephemeral: true }) },
+    ]);
+    expect(client.requests).toContainEqual({ method: "turn/start", params: expect.objectContaining({ threadId: "tmp-thread" }) });
+    const event = vi.fn();
+    runtime.onEvent(event);
+    client.emit("thread/closed", { threadId: "tmp-thread" });
+    expect(event).toHaveBeenCalledWith(expect.objectContaining({ type: "turn_failed", sessionId: "tmp" }));
+    expect(runtime.getSession("tmp")).toBeUndefined();
+  });
+
+  test("closes an idle ephemeral task by unsubscribing its thread", async () => {
+    const client = new FakeAppServerClient();
+    client.startResult = { thread: { id: "tmp-thread", ephemeral: true }, model: "test", reasoningEffort: "medium" };
+    const runtime = new CodexRuntime(provider(client), logger());
+    await runtime.createSession({ localSessionId: "tmp", agentName: "codex", cwd: process.cwd(), permissionMode: "auto", ephemeral: true });
+    client.requests.length = 0;
+    await runtime.closeSession("tmp");
+    expect(client.requests).toEqual([{ method: "thread/unsubscribe", params: { threadId: "tmp-thread" } }]);
+    expect(runtime.getSession("tmp")).toBeUndefined();
+  });
+
+  test("does not send a temporary prompt if the server ignores the ephemeral flag", async () => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime(provider(client), logger());
+    await expect(runtime.createSession({ localSessionId: "tmp", agentName: "codex", cwd: process.cwd(),
+      permissionMode: "auto", title: "Do not save", ephemeral: true })).rejects.toThrow("未确认临时对话");
+    expect(client.requests.map(r => r.method)).toEqual(["thread/start", "thread/unsubscribe"]);
+    expect(runtime.getSession("tmp")).toBeUndefined();
+  });
+
+  test("reads subscription quota for a loaded thread, coalesces requests and strips account data", async () => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "codex" }, logger());
+    await runtime.createSession({ localSessionId: "s", agentName: "codex", cwd: process.cwd(), permissionMode: "auto" });
+    client.requests.length = 0;
+    const main = { limitId: "codex", planType: "plus", primary: { usedPercent: 30, windowDurationMins: 300, resetsAt: 2_000_000_000 },
+      secondary: { usedPercent: 103, windowDurationMins: 10080 } };
+    client.quotaResult = { accountId: "private", rateLimits: main, rateLimitsByLimitId: {
+      codex: main, extra: { limitName: "Extra", credits: { unlimited: false, balance: "1.20" } },
+    } };
+    const [quota, duplicate] = await Promise.all([runtime.readSubscriptionQuota("s"), runtime.readSubscriptionQuota("s")]);
+    expect(quota).toEqual({ plan: "plus", buckets: [
+      { name: "codex", windows: [{ remaining: 70, minutes: 300, resetsAt: 2_000_000_000_000 }, { remaining: 0, minutes: 10080 }] },
+      { name: "Extra", windows: [], credits: "1.20" },
+    ] });
+    expect(duplicate).toEqual(quota);
+    expect(client.requests).toEqual([{ method: "account/rateLimits/read", params: { threadId: "thr_1", excludeResetCreditDetails: true } }]);
+    client.emit("account/updated", {});
+    client.quotaResult = { rateLimits: { primary: { usedPercent: -1 }, planType: "plus" } };
+    expect(await runtime.readSubscriptionQuota("s")).toBeUndefined();
+    await runtime.release();
+    expect(await runtime.readSubscriptionQuota("s")).toBeUndefined();
+    expect(client.requests).toHaveLength(2);
+  });
+
+  test("does not substitute the default subscription quota for another provider or resume a thread", async () => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "codex" }, logger());
+    client.quotaResult = { rateLimits: { secondary: { usedPercent: 0, windowDurationMins: 10080 } } };
+    expect(await runtime.readSubscriptionQuota("unloaded", "custom")).toBeUndefined();
+    expect(client.requests.map(r => r.method)).toEqual(["config/read"]);
+    expect(await runtime.readSubscriptionQuota(undefined, "openai")).toMatchObject({ buckets: [{ windows: [{ remaining: 100 }] }] });
+    expect(client.requests.map(r => r.method)).toEqual(["config/read", "config/read", "account/rateLimits/read"]);
+    client.emit("account/rateLimits/updated", {});
+    client.quotaResult = new Error("unsupported");
+    expect(await runtime.readSubscriptionQuota(undefined, "openai")).toBeUndefined();
+  });
+
+  test("only emits TraeX taskV2 steps written or advanced in the current turn", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-trae-plan-"));
+    try {
+      const client = new FakeAppServerClient();
+      const runtime = new CodexRuntime({
+        ...provider(client), getAgentFamily: () => "traex",
+        getEnvironmentVariable: (name) => name === "TRAE_HOME" ? home : undefined,
+      }, logger());
+      const events: RuntimeEvent[] = [];
+      runtime.onEvent((event) => events.push(event));
+      await runtime.createSession({ localSessionId: "s1", agentName: "traex", cwd: process.cwd(), permissionMode: "auto" });
+      const threadId = "thr_1";
+      const directory = path.join(home, "tasks", threadId);
+      fs.mkdirSync(directory, { recursive: true });
+      const time = 1_790_000_000;
+      const writeTask = (id: string, seconds: number) => {
+        const file = path.join(directory, id + ".json");
+        fs.writeFileSync(file, "{}");
+        fs.utimesSync(file, seconds, seconds);
+      };
+      writeTask("1", time - 30);
+      writeTask("2", time - 20);
+      writeTask("3", time + 2);
+      const old = { taskId: "1", step: "Inspect", status: "completed" };
+      const pending = { taskId: "2", step: "Follow up", status: "pending" };
+      const current = { taskId: "3", step: "Inspect", status: "completed" };
+      const plan = (turnId: string, steps: unknown[], source: string | null = "taskV2") =>
+        client.emit("turn/plan/updated", { threadId, turnId, source, plan: steps });
+      client.emit("turn/started", { threadId, turn: { id: "current", startedAt: time } });
+      plan("current", [old, pending, current]);
+      expect(events.at(-1)).toMatchObject({ type: "plan_updated", turnId: "current",
+        steps: [{ text: "Inspect", status: "completed" }] });
+      plan("current", [old, { ...pending, status: "inProgress" }, current]);
+      plan("current", [old, { ...pending, status: "completed" }, current]);
+      expect(events.at(-1)).toMatchObject({ type: "plan_updated", turnId: "current",
+        steps: [{ text: "Follow up", status: "completed" }, { text: "Inspect", status: "completed" }] });
+      client.emit("turn/completed", { threadId, turn: { id: "current", status: "completed" } });
+
+      client.emit("turn/started", { threadId, turn: { id: "next", startedAt: time + 10 } });
+      plan("next", [old, { ...pending, status: "completed" }, current]);
+      expect(events.at(-1)).toMatchObject({ type: "plan_updated", turnId: "next", steps: [] });
+      plan("next", [{ step: "Ordinary turn-local plan", status: "pending" }], null);
+      expect(events.at(-1)).toMatchObject({ type: "plan_updated", turnId: "next",
+        steps: [{ text: "Ordinary turn-local plan", status: "pending" }] });
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("forwards and deduplicates TraeX queue status without changing execution or submitting RPCs", async () => {
     const client = new FakeAppServerClient();
     const log = logger();
@@ -3514,19 +3642,22 @@ describe("CodexRuntime mode confirmations", () => {
 
   const missingModeError = () => new AppServerRequestError("mode/change/respond", -32600,
     "failed to respond to mode change request: No pending mode change found for request_id: request_1");
-  function planEntryRecords(callId: string): string {
+  function planEntryRecords(callId: string, format: "history_mutation" | "response_item"): string {
     return [
       { type: "function_call", name: "EnterPlanMode", call_id: callId, arguments: "{}" },
       { type: "function_call_output", call_id: callId, output: "Entered plan mode. More instructions." },
-    ].map((item) => JSON.stringify({ type: "history_mutation", payload: {
+    ].map((item) => JSON.stringify({ type: format, payload: format === "history_mutation" ? {
       version: 1, turn_id: "turn_1", operation: "append", items: [item],
-    } }) + "\n").join("");
+    } : { ...item, internal_chat_message_metadata_passthrough: { turn_id: "turn_1" } } }) + "\n").join("");
   }
 
-  test.each([undefined, "source_call"])("verifies an already completed plan entry without manual controls (%s)", async (sourceToolCallId) => {
+  test.each([
+    ["history_mutation", undefined], ["history_mutation", "source_call"],
+    ["response_item", undefined], ["response_item", "source_call"],
+  ] as const)("verifies an already completed %s plan entry without manual controls (%s)", async (format, sourceToolCallId) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-plan-"));
     const file = path.join(dir, "rollout.jsonl");
-    fs.writeFileSync(file, planEntryRecords(sourceToolCallId ?? "request_1"));
+    fs.writeFileSync(file, planEntryRecords(sourceToolCallId ?? "request_1", format));
     const { client, runtime, events, log } = await setup("auto", "traex", file);
     try {
       client.modeChangeResponse = async () => { throw missingModeError(); };
@@ -3894,6 +4025,7 @@ describe("CodexRuntime mode confirmations", () => {
 });
 
 class FakeAppServerClient {
+  quotaResult: unknown;
   requests: Array<{ method: string; params: unknown }> = [];
   timeouts: Array<{ method: string; timeoutMs: number | undefined }> = [];
   startResult: unknown = { thread: { id: "thr_1" }, model: "gpt-test", reasoningEffort: "medium" };
@@ -3937,6 +4069,10 @@ class FakeAppServerClient {
   async request<T>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
     this.requests.push({ method, params });
     this.timeouts.push({ method, timeoutMs });
+    if (method === "account/rateLimits/read") {
+      if (this.quotaResult instanceof Error) throw this.quotaResult;
+      return this.quotaResult as T;
+    }
     if (method === "mode/change/respond") {
       await this.modeChangeResponse?.();
       return {} as T;
