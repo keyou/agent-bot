@@ -3,7 +3,7 @@ import { webcrypto } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { runInNewContext } from "node:vm";
+import { Script } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
@@ -706,6 +706,8 @@ test("serves only the requested changed directory while the project counter incl
 function submitAddress(document: Document) { const input = document.querySelector('.workspace-address input') as HTMLInputElement; input.dispatchEvent(Object.assign(new document.defaultView!.Event('keydown'), { key: 'Enter' })); }
 type WorkspaceHistoryState = { workspace: string; index: number; url?: string; route: { task?: string; pane: string; listMode: string; view: string; tab: { path: string; kind: string; mode: string; original?: string } | null }; position: { listScrollTop: number } };
 type WorkspaceResponse = { ok: boolean; status?: number; headers?: Headers; json(): Promise<unknown> };
+// Compile the bundled client once, but keep a separate global environment for every window.
+const workspaceScript = new Script(WORKSPACE_SCRIPT, { filename: "workspace.js" });
 function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL, init?: RequestInit) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>(), appBase?: string, sessionStorage = new Map<string,string>(), mobile = false, locale?: { language?: string; platform?: string }, width = 1280) {
   const { document, window: domWindow } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js", appBase));
   // LinkeDOM proxies window properties to globalThis; delayed callbacks need their own history and storage.
@@ -798,7 +800,7 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   class TestHighlight extends Set<Range> {
     constructor(...ranges: Range[]) { super(ranges); }
   }
-  runInNewContext(WORKSPACE_SCRIPT, { document, window, navigator: { language: document.documentElement.lang, ...locale }, HTMLElement: window.HTMLElement,
+  workspaceScript.runInNewContext({ document, window, navigator: { language: document.documentElement.lang, ...locale }, HTMLElement: window.HTMLElement,
     HTMLImageElement: window.HTMLImageElement, customElements: window.customElements, atob, TextDecoder,
     NodeFilter: { SHOW_TEXT:4 }, Highlight: TestHighlight, get CSS() { return window.CSS; }, getComputedStyle: (node: Element) => window.getComputedStyle(node),
     CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: fetcher, AbortController, EventSource: TestEventSource, IntersectionObserver: TestIntersectionObserver, ResizeObserver: TestResizeObserver, File, FileReader: TestFileReader, Date, setTimeout, clearTimeout });
@@ -5283,7 +5285,7 @@ test("groups turns removed by reset in one initially closed disclosure before ne
     await vi.waitFor(() => expect(group.querySelector('[data-turn="old-a"]')).not.toBeNull());
     expect(group.querySelector('[data-answer-action="reset"],[data-answer-action="fork"]')).toBeNull();
     group.querySelector<HTMLButtonElement>("button.session-more")!.click();
-    await vi.waitFor(() => expect(group.querySelectorAll("[data-turn]")).toHaveLength(2));
+    await vi.waitFor(() => expect(group.querySelectorAll("[data-turn]").length).toBe(2));
   } finally { f.document.body.replaceChildren(); }
 
   continued = true;
