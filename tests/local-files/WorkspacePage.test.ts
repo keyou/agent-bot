@@ -4157,13 +4157,13 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
     f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
       task, parent: reply.id, turn: { ...reply, id: 'sent', status: 'running', startedAt: 1_700_000_000_000, prompt: 'Same text', promptRequestId: posts[0]!.payload.request },
     } }, 2);
-    await vi.waitFor(() => expect(document.querySelectorAll('.session-outbox .session-message.user')).toHaveLength(1));
+    await vi.waitFor(() => expect(document.querySelectorAll('.session-outbox .session-message.user').length).toBe(1));
     expect(bubbles()).toEqual(['Same text', 'Same text']);
     expect(document.querySelector('[data-turn=sent] time')?.getAttribute('datetime')).toBe('2023-11-14T22:13:20.000Z');
     expect(document.querySelector('[data-turn=sent] .session-pending-output')?.textContent).toBe('等待 Agent 输出');
     posts[0]!.reject(new Error('Acknowledgement lost after SSE'));
     posts[1]!.reject(new Error('Connection dropped before delivery'));
-    await vi.waitFor(() => expect(document.querySelectorAll('.session-send-retry')).toHaveLength(1));
+    await vi.waitFor(() => expect(document.querySelectorAll('.session-send-retry').length).toBe(1));
     expect(posts).toHaveLength(2);
     expect(statusBar.hidden).toBe(true);
     expect(editor.value).toBe('A different draft');
@@ -4207,7 +4207,7 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
     disclosure.querySelector('summary')!.dispatchEvent(new document.defaultView!.Event('click',{bubbles:true,cancelable:true}));
     expect(disclosure.open).toBe(true);
     updateThinking(6,'Reading tests','<p>Trace the updated fixture.</p>');
-    expect(summary.querySelector('details')).toBe(disclosure);
+    expect(summary.querySelector('details') === disclosure).toBe(true);
     expect(disclosure.open).toBe(true);
     expect(disclosure.querySelector('.session-execution-title')?.textContent).toBe('Reading tests');
     expect(disclosure.querySelector('.markdown-body')?.textContent).toBe('Trace the updated fixture.');
@@ -5873,11 +5873,14 @@ test.each(['files','changes'])("selecting a %s filename does not open it or disc
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   if (mode === 'changes') { (f.document.querySelector('[data-list=changes]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); }
   const button = f.document.querySelector(mode === 'files'?'.tree-file':'.change-file') as HTMLButtonElement;
-  const containsNode = vi.fn((node: Node) => node === button);
+  const containsNode = vi.fn((node: Node, partial?: boolean) => node === button && partial === true);
   const selection = {isCollapsed:false,containsNode} as unknown as Selection; f.document.defaultView!.getSelection = () => selection;
   const click = () => { const event = new f.document.defaultView!.Event('click',{bubbles:true,cancelable:true}); Object.assign(event,{button:0,detail:1}); button.dispatchEvent(event); };
   const calls = f.fetcher.mock.calls.length; click();
-  expect(f.files.dataset.view).toBe('list'); expect(f.fetcher.mock.calls).toHaveLength(calls); expect(containsNode).toHaveBeenCalledWith(button,true); expect(f.document.defaultView!.getSelection()).toBe(selection);
+  expect(f.files.dataset.view).toBe('list');
+  expect(f.fetcher.mock.calls).toHaveLength(calls);
+  expect(containsNode.mock.results.some(result => result.value === true)).toBe(true);
+  expect(f.document.defaultView!.getSelection() === selection).toBe(true);
   containsNode.mockReturnValue(false); click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(f.files.dataset.view).toBe('content'); expect(f.document.querySelector('.content-body')!.textContent).toBe(mode === 'files'?'file:all':'diff:all'); f.document.body.replaceChildren();
 });
