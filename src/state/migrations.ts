@@ -285,4 +285,15 @@ export const migrations = [
   CREATE INDEX IF NOT EXISTS idx_turn_attempts_pending_turn ON turn_attempts(pending_turn_id);
   CREATE INDEX IF NOT EXISTS idx_workspace_turn_head ON turn_snapshots(local_session_id, coalesce(json_extract(snapshot_json, '$.startedAt'), 0) DESC, updated_at DESC);
   `,
+  `
+  CREATE TABLE IF NOT EXISTS workspace_schedule_failure_views (
+    run_id TEXT PRIMARY KEY
+  );
+  `,
+  `
+  CREATE INDEX IF NOT EXISTS idx_inbound_messages_created_at ON inbound_messages(created_at);
+  CREATE INDEX IF NOT EXISTS idx_queued_prompts_created_at ON queued_prompts(created_at);
+  CREATE INDEX IF NOT EXISTS idx_task_message_audits_created_at ON audit_events(created_at)
+    WHERE event_type IN ('task_prompt_sent', 'queued_prompt_added', 'inbound_prompt_queued');
+  `,
 ] as const;

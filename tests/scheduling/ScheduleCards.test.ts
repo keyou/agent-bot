@@ -52,12 +52,10 @@ describe("scheduled plan and run-history cards", () => {
   test("keeps one plan-action row and moves navigation to borderless links", () => {
     const card = renderSchedule(job, "Target task", []);
     expect(buttons(card).map((item) => item.value)).toEqual([
-      expect.objectContaining({ action: "schedule_confirm", revision: "3" }),
       expect.objectContaining({ action: "schedule_edit", revision: "3" }),
       expect.objectContaining({ action: "schedule_delete", revision: "3" }),
     ]);
-    expect(buttons(card)[0]).toMatchObject({ type: "primary" });
-    expect(buttons(card)[2]).toMatchObject({
+    expect(buttons(card)[1]).toMatchObject({
       type: "danger",
       confirm: expect.any(Object),
     });

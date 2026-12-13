@@ -83,6 +83,7 @@ export const scheduleCommandSchema = z
 export interface ScheduledJob {
   id: string;
   revision: number;
+  // "draft" is only retained for schedules created by older versions.
   status: "draft" | "enabled" | "paused" | "completed" | "deleted";
   localSessionId: string;
   contextKey: string;

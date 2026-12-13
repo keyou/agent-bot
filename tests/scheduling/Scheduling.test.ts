@@ -5,6 +5,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { StateStore } from "../../src/state/StateStore.js";
 import { TaskScheduler } from "../../src/scheduling/TaskScheduler.js";
 import { parseScheduleCommand } from "../../src/scheduling/ScheduleCommand.js";
+import { commitRestartHandoff, SafeRestartScheduler } from "../../src/supervision/SafeRestartScheduler.js";
 import {
   scheduleInputSchema,
   nextScheduleTime,
@@ -50,8 +51,7 @@ function fixture() {
     contextKey: "chat_id:c",
     ownerId: "ou_owner",
   };
-  const draft = store.schedules.create(input, target);
-  const job = store.schedules.change(draft.id, draft.revision, "confirm");
+  const job = store.schedules.create(input, target);
   return { store, target, job, dbPath };
 }
 
@@ -187,19 +187,15 @@ describe("scheduled task rules and persistence", () => {
     expect(nextScheduleTime(spec,Date.parse(end))).toBeUndefined();
     expect(latestScheduleTime(spec,Date.parse(end)+86400_000)).toBe(Date.parse(end));
   });
-  test("requires confirmation, rejects stale cards, and never enables a paused draft", () => {
-    const { store, target } = fixture();
-    const draft = store.schedules.create(input, target);
-    expect(
-      store.schedules.due(now + 86_400_000).some((job) => job.id === draft.id),
-    ).toBe(false);
-    expect(() =>
-      store.schedules.change(draft.id, draft.revision, "pause"),
-    ).toThrow();
-    store.schedules.change(draft.id, draft.revision, "confirm");
-    expect(() =>
-      store.schedules.change(draft.id, draft.revision, "confirm"),
-    ).toThrow();
+  test("creates enabled plans and leaves pre-existing drafts inactive until explicitly saved", () => {
+    const { store, job } = fixture();
+    expect(job.status).toBe("enabled");
+    expect(store.schedules.due(now + 86_400_000)).toContainEqual(job);
+    const legacy = store.schedules.update({ ...job, status: "draft", nextRunAt: undefined });
+    expect(store.schedules.due(now + 86_400_000)).toEqual([]);
+    expect(() => store.schedules.dispatch(legacy, now, now, { manual: true })).toThrow("尚未启用");
+    expect(store.schedules.edit(job.id, legacy.revision, input)).toMatchObject({ status: "enabled", nextRunAt: job.nextRunAt });
+    expect(() => store.schedules.edit(job.id, legacy.revision, input)).toThrow("已过期");
   });
   test("atomically enqueues one occurrence and creates its attempt only when consumed", () => {
     const { store, job } = fixture();
@@ -303,7 +299,7 @@ describe("scheduled task rules and persistence", () => {
     });
     expect(store.getServerActivityState().runningSessions).toBe(1);
   });
-  test("edits preserve routing, cancel pending work and require confirmation again", () => {
+  test("edits preserve routing and pause state, and cancel work queued under the old settings", () => {
     const { store, job } = fixture();
     const run = store.schedules.dispatch(job, now, now)!;
     const edited = store.schedules.edit(
@@ -312,12 +308,15 @@ describe("scheduled task rules and persistence", () => {
       { ...input, prompt: "changed" },
     );
     expect(edited).toMatchObject({
-      status: "draft",
+      status: "enabled",
+      nextRunAt: job.nextRunAt,
       contextKey: job.contextKey,
       localSessionId: "task",
     });
     expect(store.countQueuedPrompts("task")).toBe(0);
     expect(store.schedules.getRun(run.id)?.status).toBe("cancelled");
+    const paused = store.schedules.change(job.id, edited.revision, "pause");
+    expect(store.schedules.edit(job.id, paused.revision, input)).toMatchObject({ status: "paused", nextRunAt: undefined });
   });
   test("reopening an existing database preserves schedules and deduplication", () => {
     const { store, job, dbPath } = fixture();
@@ -375,8 +374,7 @@ describe("scheduler lifecycle", () => {
   test("a bounded startup scan never runs remaining missed plans on the next poll", async () => {
     const { scheduler, store, target, job } = schedulerFixture();
     for (let index = 0; index < 51; index++) {
-      const draft = store.schedules.create(input, target);
-      store.schedules.change(draft.id, draft.revision, "confirm");
+      store.schedules.create(input, target);
     }
     vi.setSystemTime(job.nextRunAt! + 10_000);
     await scheduler.start();
@@ -387,11 +385,10 @@ describe("scheduler lifecycle", () => {
   });
   test("explicit catch-up only queues the latest occurrence inside its window", async () => {
     const { scheduler, store, job } = schedulerFixture();
-    const edited = store.schedules.edit(job.id, job.revision, {
+    store.schedules.edit(job.id, job.revision, {
       ...input,
       catchUpMinutes: 10,
     });
-    store.schedules.change(job.id, edited.revision, "confirm");
     vi.setSystemTime(Date.parse("2026-10-30T09:05:00+08:00"));
     await scheduler.start();
     const runs = store.schedules.runs(job.id);
@@ -399,16 +396,34 @@ describe("scheduler lifecycle", () => {
     expect(runs[0]?.status).toBe("queued");
     expect(runs[0]?.scheduledFor).toBe(Date.parse("2026-10-30T09:00:00+08:00"));
   });
-  test("safe restart suppresses dispatch until cancelled", async () => {
-    const { scheduler, store, job, options } = schedulerFixture();
+  test("polls due schedules while safe restart waits and stops only after handoff", async () => {
+    const { scheduler, store, job, options, drain } = schedulerFixture();
+    let busy = true;
+    let accepting = true;
+    const readActivity = () => ({ runningSessions: Number(busy), pendingFinalDeliveries: 0 });
+    const restart = new SafeRestartScheduler({
+      readActivity,
+      onReady: () => commitRestartHandoff(readActivity(), undefined, () => { accepting = false; }),
+    });
+    cleanups.push(() => restart.cancel());
+    options.canDispatch = () => accepting;
     await scheduler.start();
-    options.canDispatch = () => false;
+    restart.schedule("Update", undefined, { restartImmediatelyIfIdle: true });
+    expect(restart.status?.phase).toBe("waiting_tasks");
     vi.setSystemTime(job.nextRunAt!);
     await scheduler.tick();
-    expect(store.schedules.runs(job.id)).toHaveLength(0);
-    options.canDispatch = () => true;
+    expect(store.schedules.runs(job.id)).toHaveLength(1);
+    expect(store.schedules.runs(job.id)[0]?.status).toBe("queued");
+    expect(drain).toHaveBeenCalledExactlyOnceWith(job.localSessionId);
+    expect(restart.scheduled).toBe(true);
+
+    busy = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(accepting).toBe(false);
+    vi.setSystemTime(store.schedules.get(job.id)!.nextRunAt!);
     await scheduler.tick();
     expect(store.schedules.runs(job.id)).toHaveLength(1);
+    expect(drain).toHaveBeenCalledOnce();
   });
   test("submitted work with no known turn is not requeued after restart", async () => {
     const { scheduler, store, job, drain } = schedulerFixture();
@@ -431,9 +446,10 @@ describe("scheduler lifecycle", () => {
 
 test("cards preserve fixed targets and revisions and never include execution buttons on a draft", () => {
   const { store, job } = fixture();
-  const draft = store.schedules.edit(job.id, job.revision, input);
+  const draft = { ...job, status: "draft" as const, nextRunAt: undefined };
   const content = JSON.stringify(renderSchedule(draft, "target task", []));
-  expect(content).toContain("schedule_confirm");
+  expect(content).not.toContain("schedule_confirm");
+  expect(content).toContain("未启用");
   expect(content).not.toContain("schedule_run");
   expect(content).toContain(String(draft.revision));
   expect(

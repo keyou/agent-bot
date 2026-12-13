@@ -16,6 +16,9 @@ interface JsonRow {
   value_json: string;
 }
 const active = "'queued','dispatching','submitting','running','unknown'";
+const unviewedFailure = `r.status = 'failed' AND NOT EXISTS (
+  SELECT 1 FROM workspace_schedule_failure_views AS viewed WHERE viewed.run_id = r.id
+)`;
 
 export class ScheduledTaskStore {
   constructor(private readonly db: Database.Database) {}
@@ -31,12 +34,12 @@ export class ScheduledTaskStore {
       "localSessionId" | "contextKey" | "replyMessageId" | "ownerId"
     >,
     now = Date.now(),
-    enableRequest?: string,
+    creationRequest?: string,
     upload?: { attachments?: ScheduledJob["attachments"]; fingerprint: string },
   ): ScheduledJob {
     const spec = scheduleInputSchema.parse(input);
-    const id = `sched_${enableRequest ? enableRequest.replaceAll("-", "") : randomUUID().replaceAll("-", "").slice(0, 12)}`;
-    const existing = enableRequest ? this.get(id) : undefined;
+    const id = `sched_${creationRequest ? creationRequest.replaceAll("-", "") : randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const existing = creationRequest ? this.get(id) : undefined;
     if (existing) {
       const matches = existing.creationFingerprint
         ? existing.creationFingerprint === upload?.fingerprint
@@ -56,8 +59,8 @@ export class ScheduledTaskStore {
     const job: ScheduledJob = {
       id,
       revision: 1,
-      status: enableRequest ? "enabled" : "draft",
-      ...(enableRequest ? { nextRunAt } : {}),
+      status: "enabled",
+      nextRunAt,
       ...target,
       spec,
       ...(upload?.attachments ? { attachments: upload.attachments } : {}),
@@ -111,6 +114,45 @@ export class ScheduledTaskStore {
     return rows.map((row) => JSON.parse(row.value_json) as ScheduledJob);
   }
 
+  workspaceSummary(localSessionId: string, ownerId: string): { count: number; unreadFailure: boolean } {
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS count, MAX(EXISTS (
+        SELECT 1 FROM scheduled_runs AS r WHERE r.job_id = j.id AND ${unviewedFailure}
+      )) AS unread_failure
+      FROM scheduled_jobs AS j WHERE j.local_session_id = ? AND j.status != 'deleted'
+        AND json_extract(j.value_json, '$.ownerId') = ?
+    `).get(localSessionId, ownerId) as { count: number; unread_failure: number | null };
+    return { count: row.count, unreadFailure: Boolean(row.unread_failure) };
+  }
+
+  workspaceUnreadFailures(id: string): number {
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS count FROM scheduled_runs AS r WHERE r.job_id = ? AND ${unviewedFailure}
+    `).get(id) as { count: number };
+    return row.count;
+  }
+
+  workspaceRuns(id: string, limit: number): { runs: ScheduledRun[]; unread: string[] } {
+    const rows = this.db.prepare(`
+      SELECT r.id, r.value_json, (${unviewedFailure}) AS unread
+      FROM scheduled_runs AS r WHERE r.job_id = ? ORDER BY unread DESC, r.rowid DESC LIMIT ?
+    `).all(id, limit) as Array<JsonRow & { id: string; unread: number }>;
+    return {
+      runs: rows.map((row) => JSON.parse(row.value_json) as ScheduledRun),
+      unread: rows.filter((row) => row.unread).map((row) => row.id),
+    };
+  }
+
+  markWorkspaceFailuresViewed(jobId: string, ids: string[]): void {
+    const insert = this.db.prepare(`
+      INSERT OR IGNORE INTO workspace_schedule_failure_views (run_id)
+      SELECT id FROM scheduled_runs WHERE id = ? AND job_id = ? AND status = 'failed'
+    `);
+    this.db.transaction(() => {
+      for (const id of ids) insert.run(id, jobId);
+    })();
+  }
+
   due(now: number): ScheduledJob[] {
     return (
       this.db
@@ -144,18 +186,16 @@ export class ScheduledTaskStore {
   change(
     id: string,
     revision: number,
-    operation: "confirm" | "pause" | "resume" | "delete",
+    operation: "pause" | "resume" | "delete",
     now = Date.now(),
   ): ScheduledJob {
     return this.db.transaction(() => {
       const job = this.require(id, revision);
-      if (operation === "confirm" && job.status !== "draft")
-        throw new Error("计划草稿已失效。");
       if (operation === "pause" && job.status === "draft")
-        throw new Error("草稿尚未启用。");
+        throw new Error("计划尚未启用。");
       if (operation === "resume" && job.status !== "paused")
-        throw new Error("仅已暂停的计划可以恢复；草稿需先确认。");
-      if (operation === "confirm" || operation === "resume") {
+        throw new Error("仅已暂停的计划可以恢复。");
+      if (operation === "resume") {
         job.nextRunAt = nextScheduleTime(job.spec, now);
         if (job.nextRunAt === undefined)
           throw new Error("一次性时间已过期，请编辑计划。");
@@ -175,7 +215,6 @@ export class ScheduledTaskStore {
     revision: number,
     input: ScheduleInput,
     now = Date.now(),
-    status: "draft" | "enabled" | "paused" = "draft",
   ): ScheduledJob {
     const spec = scheduleInputSchema.parse(input);
     const nextRunAt = nextScheduleTime(spec, now);
@@ -187,7 +226,8 @@ export class ScheduledTaskStore {
         if (!job.attachments) throw new Error("请输入 Prompt 或添加附件。");
         spec.prompt = promptQuoteInstruction(job.attachments.quotes) || defaultResourcePromptFromCounts(job.attachments.images.length, job.attachments.files.length);
       }
-      this.cancelPending(id, "计划已编辑，等待重新确认。");
+      const status = job.status === "paused" ? "paused" : "enabled";
+      this.cancelPending(id, "计划已编辑，已取消按旧设置排队的运行。");
       return this.update(
         { ...job, spec, notice: undefined, status, nextRunAt: status === "enabled" ? nextRunAt : undefined },
         now,
@@ -259,7 +299,7 @@ export class ScheduledTaskStore {
     return this.db.transaction(() => {
       const current = this.require(job.id, job.revision);
       if (current.status !== "enabled" && !options.manual) return undefined;
-      if (current.status === "draft") throw new Error("草稿需要先确认。");
+      if (current.status === "draft") throw new Error("旧计划尚未启用，请编辑并保存。");
       const manual = options.manual === true;
       const busy = this.db
         .prepare(

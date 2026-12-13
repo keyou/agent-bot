@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type { ScheduledJob, ScheduledRun } from "./types.js";
-import { scheduleTime, nextScheduleTime, scheduleDisplayPrompt } from "./types.js";
+import { scheduleTime, scheduleDisplayPrompt } from "./types.js";
 
 const labels: Record<string, string> = {
-  draft: "待确认",
+  draft: "未启用",
   enabled: "已启用",
   paused: "已暂停",
   completed: "已完成",
@@ -158,7 +159,7 @@ export function renderSchedule(
   if (!history) {
     const time = job.spec.at
       ? `执行时间：${scheduleTime(Date.parse(job.spec.at), job.spec.timeZone)}`
-      : `周期：${escape(job.spec.cron!)}\n下次执行：${scheduleTime(job.nextRunAt ?? (job.status === "draft" ? nextScheduleTime(job.spec, Date.now()) : undefined), job.spec.timeZone)}`;
+      : `周期：${escape(job.spec.cron!)}\n下次执行：${scheduleTime(job.nextRunAt, job.spec.timeZone)}`;
     const boundaries = [job.spec.startsAt && `从 ${scheduleTime(Date.parse(job.spec.startsAt), job.spec.timeZone)} 起`,
       job.spec.endsAt && `至 ${scheduleTime(Date.parse(job.spec.endsAt), job.spec.timeZone)}`].filter(Boolean);
     const prompt = scheduleDisplayPrompt(job);
@@ -222,9 +223,6 @@ export function renderSchedule(
     elements.push(
       { tag: "hr" },
       row([
-        ...(job.status === "draft"
-          ? [button("确认启用", "confirm", "primary")]
-          : []),
         ...(job.status === "enabled" ? [button("暂停", "pause")] : []),
         ...(job.status === "paused" ? [button("恢复", "resume")] : []),
         ...(["enabled", "paused", "completed"].includes(job.status)
@@ -303,13 +301,13 @@ export function renderScheduleForm(
         ),
         {
           ...action(
-            "保存草稿",
+            !job ? "创建并启用" : job.status === "draft" ? "保存并启用" : "保存修改",
             {
               action: "schedule_submit",
               contextKey,
               ...(job
                 ? { scheduleId: job.id, revision: String(job.revision) }
-                : { sessionId: localSessionId! }),
+                : { sessionId: localSessionId!, requestId: randomUUID() }),
             },
             "primary",
           ),

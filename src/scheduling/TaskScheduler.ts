@@ -6,6 +6,7 @@ interface SchedulerOptions {
   store: StateStore;
   logger: Pick<Logger, "warn">;
   canDispatch(): boolean;
+  isTaskArchiving?(localSessionId: string): boolean;
   ownerId(): string | undefined;
   drain(localSessionId: string): Promise<void>;
   notify(job: ScheduledJob, text: string): Promise<void>;
@@ -116,6 +117,7 @@ export class TaskScheduler {
     if (!this.options.canDispatch() || (this.stopped && !startup)) return;
     for (const job of store.schedules.due(now)) {
       if (!this.options.canDispatch()) break;
+      if (this.options.isTaskArchiving?.(job.localSessionId)) continue;
       const session = store.getSession(job.localSessionId);
       if (
         !session ||
