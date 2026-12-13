@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.28-alpha.5] - 2026-12-13
+
 - Create temporary Workspace tasks backed by in-memory conversation and queue storage. Clone a conversation to a different Agent or archive a task from the sidebar.
 - Open an existing Feishu private chat instead of creating a group for a task already linked to the bot's private chat. Only sync new work after linking a group.
 - Enable scheduled tasks on creation without a second confirmation. Keep dispatching while a safe restart is pending, and show unread failures in Workspace.
