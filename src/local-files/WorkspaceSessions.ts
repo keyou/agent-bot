@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { PetError } from "../pet/Companion.js";
 import type { PetContext } from "../pet/World.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { closeSync, mkdtempSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import type { Duplex } from "node:stream";
@@ -1952,7 +1952,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private attachmentRoot(task?: string) {
     if (!task || !isTemporaryWorkspaceTask(task)) return this.options.inboundImageDirectory;
     // App Server reads attachments by local path. Keep them out of the persistent inbound cache.
-    return this.temporaryAttachments ??= mkdtempSync(path.join(tmpdir(), "agentbot-temporary-"));
+    return this.temporaryAttachments ??= mkdtempSync(path.join(realpathSync(tmpdir()), "agentbot-temporary-"));
   }
   private promptFileEntries(files: ScheduledPromptAttachments["files"], task?: string) {
     const root = this.attachmentRoot(task);

@@ -442,8 +442,12 @@ test("temporary Workspace tasks and history are visible across requests but neve
   expect(await (await f.post("/tasks", input)).json()).toEqual({ id });
   expect((await f.post("/tasks", { ...input, ephemeral: false })).status).toBe(409);
   const request = randomUUID();
+  // macOS commonly provides a temporary directory under /var, a link to /private/var.
+  const alias = path.join(f.root, "linked-tmp");
+  fs.symlinkSync(f.cwd, alias, process.platform === "win32" ? "junction" : "dir");
+  vi.stubEnv(process.platform === "win32" ? "TEMP" : "TMPDIR", alias);
   const submitted = await f.post("/operation", { task: id, action: "send", request, text: "In memory",
-    files: [{ name: "private.txt", data: "YWJj" }] });
+    files: [{ name: "private.txt", data: "YWJj" }] }).finally(() => vi.unstubAllEnvs());
   expect(await submitted.json()).toMatchObject({ status: "accepted" });
   expect(f.store.getSession(id)).toBeUndefined();
   expect(f.store.workspaceRequest(request)).toBeUndefined();
@@ -461,6 +465,7 @@ test("temporary Workspace tasks and history are visible across requests but neve
   expect((await f.post("/turn-action", { task: id, action: "fork", turn: turn.turnId })).status).toBe(409);
   const attachment = f.controller.controlSendTaskPrompt.mock.calls[0]![2]!.files![0]!.filePath;
   expect(attachment).not.toContain(f.images);
+  expect(attachment).toBe(fs.realpathSync(attachment));
   expect(fs.readFileSync(attachment, "utf8")).toBe("abc");
   expect(await (await f.get(`/attachment?task=${id}&request=${request}&index=0`)).text()).toBe("abc");
   await f.service.close();
