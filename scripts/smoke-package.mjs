@@ -67,6 +67,28 @@ try {
   }
 
   const cliEntry = path.join(installedPackageRoot, "dist", "cli.js");
+  const searchFixture = path.join(temporaryRoot, "search");
+  fs.mkdirSync(searchFixture);
+  fs.writeFileSync(path.join(searchFixture, "example.ts"), "const sample = 'project search';\n");
+  fs.writeFileSync(path.join(searchFixture, "smoke.mjs"), `
+    import { spawnSync } from "node:child_process";
+    import { pathToFileURL } from "node:url";
+    import { createRequire } from "node:module";
+    import { realpathSync } from "node:fs";
+    const require = createRequire(pathToFileURL(process.argv[2]));
+    const { rgPath } = await import(pathToFileURL(require.resolve("@vscode/ripgrep")));
+    if (spawnSync(rgPath, ["--version"], { windowsHide: true }).status !== 0) throw new Error("Packaged ripgrep cannot run.");
+    const { WorkspaceProjectSearch, projectSearchSchema } = await import(pathToFileURL(process.argv[3]));
+    const search = new WorkspaceProjectSearch(), matches = [];
+    try {
+      const options = projectSearchSchema.parse({ kind: "content", query: "project search", include: "**/*.ts" });
+      await search.run(realpathSync("."), options, new AbortController().signal, event => {
+        if (event.type === "row") matches.push(event.row.path);
+      });
+      if (matches.join() !== "example.ts") throw new Error("Installed project search did not find the fixture.");
+    } finally { search.close(); }
+  `);
+  run(process.execPath, ["smoke.mjs", cliEntry, path.join(installedPackageRoot, "dist", "local-files", "WorkspaceProjectSearch.js")], searchFixture);
   run(process.execPath, ["--input-type=module", "-e", `
     import { createRequire } from 'node:module';
     import fs from 'node:fs';
