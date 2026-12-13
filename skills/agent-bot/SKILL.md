@@ -120,7 +120,7 @@ Feishu group renames update only the group's currently bound task title, not top
 
 Fork creation stores source-task and branch-Turn references without synchronizing the full local Turn list. The Feishu Turn card reuses local records and loads only the summary pages needed for the requested page, not the entire history. `task turns` loads the first page if necessary and returns available local records. This does not change the Agent's inherited context. Retry listing Turns after a temporary history-read failure; unsupported summary pagination never falls back to downloading full history.
 
-TraeX plan-mode confirmations follow the task permission mode. With `auto`, Agent Bot automatically accepts Enter Plan Mode and Approve Plan; do not also approve or send a continuation prompt. With `confirm`, `Approve Plan` / `Enter Plan Mode`, `Reject`, and `Cancel Request` require the user's choice. Approval requests and decisions stay in the same thinking card and live Preview, explicitly labeling automatic approvals. If TraeX reports no pending request after automatically entering Plan mode, Agent Bot verifies the matching completed EnterPlanMode call before recording success. Missing requests alone are not proof of approval. Unverified automatic failures still offer manual confirmation with an error notice; never pretend they succeeded. Approved implementation continues in the same task and card. Explicit discussion-only or no-implementation instructions still apply. Preview cannot approve, cancelling a request does not itself stop the task, and waiting turns still block safe restart. Do not stop or force-restart merely to clear that wait. Missed notifications from older versions are not automatically replayed.
+TraeX plan-mode confirmations follow the task permission mode. With `auto`, Agent Bot automatically accepts Enter Plan Mode and Approve Plan; do not also approve or send a continuation prompt. With `confirm`, `Approve Plan` / `Enter Plan Mode`, `Reject`, and `Cancel Request` require the user's choice. Approval requests and decisions stay in the same thinking card and live Preview, explicitly labeling automatic approvals. If TraeX reports no pending request after automatically entering Plan mode, Agent Bot verifies the matching completed EnterPlanMode call in either supported rollout format before recording success. Missing requests alone are not proof of approval. Unverified automatic failures still offer manual confirmation with an error notice; never pretend they succeeded. Approved implementation continues in the same task and card. Explicit discussion-only or no-implementation instructions still apply. Preview cannot approve, cancelling a request does not itself stop the task, and waiting turns still block safe restart. Do not stop or force-restart merely to clear that wait. Missed notifications from older versions are not automatically replayed.
 
 ## Change Settings
 
@@ -155,25 +155,26 @@ After the specific Codex Responses failure `unsupported_persisted_item_context` 
 Use `agentbot schedule` for explicitly requested future or recurring Agent work:
 
 ```powershell
-agentbot schedule add --task <task> --cron "0 9 * * 1-5" --timezone Asia/Singapore --prompt "Check the build"
-agentbot schedule add --task <task> --at "2026-12-01T10:00:00+08:00" --prompt "Check results"
+agentbot schedule add --task <task> --name "Build check" --cron "0 9 * * 1-5" --timezone Asia/Singapore --prompt "Check the build"
+agentbot schedule add --task <task> --name "Build result check" --at "2026-12-01T10:00:00+08:00" --prompt "Check results"
 agentbot schedule list
 agentbot schedule show|history <schedule-id>
 agentbot schedule pause|resume|run|delete <schedule-id>
-agentbot schedule edit <schedule-id> --cron "0 10 * * 1-5" --prompt "Check the build"
+agentbot schedule edit <schedule-id> --name "Build check" --cron "0 10 * * 1-5" --prompt "Check the build"
 ```
 
 - Only create a schedule when the user explicitly requests scheduling; an ordinary task is not permission to add recurrence.
+- Pass `--name` when creating a schedule. Use the user's title when supplied; otherwise choose a short name that describes the work. Cards and status notices show this plan name, not the linked Agent task's title.
 - `add` may omit `--task` inside an Agent Bot Agent. Bind the requested existing task; never fork or replace it to create a schedule.
-- Creation/editing sends a draft confirmation card to the task's original conversation. Wait for the owner to confirm; do not activate drafts on their behalf.
+- Creation enables the schedule immediately. Confirm the intended timing and task from the user's request before creating it. Edits take effect on save and keep paused plans paused. Legacy drafts stay inactive until explicitly edited and saved; never activate them without the user's request.
 - Plan details contain plan-editing controls; run history only contains per-run detail and verification actions. Use the card's navigation to switch views or refresh the current view.
-- `edit` replaces the timing and Prompt specification and retains saved attachments. Preserve unchanged fields from `show`. Specify exactly one of five-field `--cron` and offset-aware ISO `--at`. Recurring plans accept optional offset-aware `--starts-at` and `--ends-at`. CLI and Workspace accept up to 24,000 Prompt characters. Feishu's editing form accepts 1,000 replacement characters and can retain a longer existing Prompt.
+- `edit` replaces the timing and Prompt specification and retains saved attachments. Preserve unchanged fields from `show`, including the existing `--name` unless renaming. Specify exactly one of five-field `--cron` and offset-aware ISO `--at`. Recurring plans accept optional offset-aware `--starts-at` and `--ends-at`. CLI and Workspace accept up to 24,000 Prompt characters. Feishu's editing form accepts 1,000 replacement characters and can retain a longer existing Prompt.
 - The Workspace clock uses the same scheduled jobs and run history. A Workspace chat draft can include images, files, and annotations. The schedule stores copies of those attachments for later runs, including across restarts.
 - Agent Bot persists timezone and reply route, uses the task's execution-time settings, queues without steering, skips overlap, and expires starts after `--max-delay` minutes (default 60).
 - At execution start, Agent Bot posts the original Prompt to the saved conversation/topic before the thinking card and model submission. Queueing alone sends nothing; recovery and approved-plan continuation do not repost it. Failed Prompt delivery prevents submission and pauses enabled plans.
 - Missed slots are skipped by default. Use `--catch-up <minutes>` only when requested; it permits only the latest missed slot within the window and maximum start deadline.
 - Do not automatically rerun ambiguous submissions. Ask the user to verify run history/Agent state; the owner can acknowledge an ended unknown run in its history card. Pause/delete cancels unsubmitted work only; Stop active work separately when requested.
-- Scheduling requires the host and Agent Bot to remain running. Safe restart suspends dispatch and does not bulk-replay old Prompts.
+- Scheduling requires the host and Agent Bot to remain running. A pending safe restart does not stop scheduling or dispatch; only the final shutdown handoff pauses dispatch. Old Prompts are not replayed in bulk.
 
 ## Goals And Turns
 
@@ -188,7 +189,7 @@ agentbot task reset <turn-id>
 
 In Feishu, `/turn` (also `/turns`) opens history. `/turn <Turn ID>` or `/turn <index>` shows saved runtime details for the current task without resetting, resuming, or interrupting it. Indices match the history card: one-based, newest first, including a running Turn at the top. Missing records use only necessary summary pages; Fork queries stay within the branch anchor. Summary-only external Turns do not contain unrecorded tool output. This does not change the CLI's `task turns [task]` task-reference argument.
 
-The Feishu `/sessions` card also has `SwitchGroup`: create a new group bound to the selected existing task, without forking or creating a new Agent task. Source bindings remain unchanged, and active Agent Bot Turns keep their original delivery route; messages from the new group queue instead of steering them. External active tasks are not taken over.
+The Feishu `/sessions` card also has `SwitchGroup`: create a new group bound to the selected existing task, without forking or creating a new Agent task. Tasks already bound to a bot private chat do not offer `SwitchGroup`; Workspace opens the existing Feishu chat instead of creating a group. Source bindings remain unchanged, and active Agent Bot Turns keep their original delivery route; messages from a new group queue instead of steering them. External active tasks are not taken over.
 
 The Feishu `/sessions` card provides `Turns` for each task, including unbound external tasks. Browsing and pagination never switch, resume, or bind a task; Reset is available only for the current task.
 

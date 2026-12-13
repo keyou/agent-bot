@@ -6,6 +6,33 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Create temporary Workspace tasks backed by in-memory conversation and queue storage. Clone a conversation to a different Agent or archive a task from the sidebar.
+- Open an existing Feishu private chat instead of creating a group for a task already linked to the bot's private chat. Only sync new work after linking a group.
+- Enable scheduled tasks on creation without a second confirmation. Keep dispatching while a safe restart is pending, and show unread failures in Workspace.
+- Preview local images and follow Markdown file links across directories and drives in authenticated Workspace sessions. Shared project links remain scoped to the project directory.
+- Page through large Git diffs, search using regular expressions and whole words, and preview HTML in a sandbox. Open recorded changes separately from the current working tree.
+- Open kaka’s house in the Workspace header to browse and place creations. Plants grow, animals roam and objects age before returning home after 24 hours. The landscape stays behind text and pieces can travel with scrolling content.
+- Give kaka local, composable actions for collecting materials, building, growing plants and borrowing Workspace objects. The pet shares progress across windows and uses gravity and live surfaces for landings.
+- Let kaka follow local time for meals, tea and sleep. Choose a city in the pet settings to sync sunlight, weather, clothing and garden care across windows.
+- Keep weather and activity preferences in a single settings panel.
+- Search Workspace paths, project contents and changed lines. Use directory scopes, live grouped matches and reusable preview tabs. Installed packages include ripgrep with a Git fallback.
+
+- Keep available Agent quotas side by side in the Workspace header, with per-window balances and reset times on hover or click.
+- Preserve task order within Recently used and each project during live updates. Reload the page to apply the latest ranking.
+- Add daily greetings and usage statistics to the new task page. The interactive AgentBot pet moves around Workspace and can show task notifications.
+- Compose Workspace pet adventures from live page elements, movement, costumes, props, food, and personality. In super active mode the pet can climb text, dive through the composer, and juggle reply icons.
+- Add nine Workspace pet interactions with letters, digits, buttons, and the composer. Combine local filters to animate merging droplets, ripples, and glowing waves.
+- Move outgoing Workspace messages from the composer into the conversation as the chat scrolls up. Respect the system's reduced motion setting.
+- Edit sent Workspace messages in place, reset the same task to before the selected turn, and rerun with the original attachments.
+
+- Show only the current turn's TraeX plan steps in thinking cards and Turn Preview without changing the session's native task list.
+- Verify completed automatic TraeX Plan mode entry in both rollout formats, including the response items written by TraeX 0.221.0 and 0.222.0-alpha.5.
+- Remove task pinning from the Workspace sidebar and its context menu. Previously pinned tasks remain in their project lists and are eligible for Recently used. File tab pinning is unchanged.
+- Rank Workspace's Recently used tasks by the recency and frequency of actual user messages, not by task switches or page opens.
+- Add Show more to Workspace's Recently used section, with independent scrolling in a list capped at five rows.
+- Preserve the Workspace task subtitle when a standalone TraeX background task notification arrives.
+- Copy a Workspace chat draft with its text and attachments using Select All, then paste it into another chat in the same Workspace.
+
 ## [0.1.28-alpha.4] - 2026-12-10
 
 - Browse local and remote Git branches in Workspace Graph, identify the default branch, and compare working-tree changes against the Git index.
