@@ -1,0 +1,199 @@
+(() => {
+  const make = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  };
+  const period = minutes => {
+    if (!minutes) return '使用额度';
+    if (minutes === 10080) return '每周';
+    if (minutes % 1440 === 0) return minutes / 1440 + ' 天';
+    if (minutes % 60 === 0) return minutes / 60 + ' 小时';
+    return minutes + ' 分钟';
+  };
+  const resetTime = new Intl.DateTimeFormat('zh-CN',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+  const creditNumber = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
+  const balance = value => {
+    if (value === 'unlimited') return '不限量';
+    const amount = Number(value);
+    if (amount === 0) return '0';
+    if (Math.abs(amount) < 0.01) return amount > 0 ? '< 0.01' : '> -0.01';
+    return creditNumber.format(value);
+  };
+
+  window.AgentBotWorkspaceQuota = class {
+    constructor(sessions) {
+      this.sessions = sessions;
+      this.controller = new AbortController();
+      const root = this.root = make('div','workspace-quota');
+      root.hidden = true;
+      const list = this.list = make('div','quota-list');
+      const panel = this.panel = make('section','quota-panel');
+      panel.hidden = true;
+      panel.id = 'quota-details';
+      panel.setAttribute('aria-label','订阅额度详情');
+      root.append(list,panel);
+      sessions.app.querySelector('.workspace-status').append(root);
+      this.position = () => {
+        if (!this.active) return;
+        const edge = this.active.toggle.getBoundingClientRect().right;
+        panel.style.right = Math.max(8,Math.min(window.innerWidth-edge,window.innerWidth-panel.offsetWidth-8))+'px';
+      };
+      root.parentElement.addEventListener('scroll',this.position,{signal:this.controller.signal});
+      window.addEventListener('resize',this.position,{signal:this.controller.signal});
+      root.addEventListener('pointerenter',() => clearTimeout(this.leaveTimer));
+      root.addEventListener('pointerleave',() => {
+        if (!this.pinned) this.leaveTimer = setTimeout(() => this.close(),180);
+      });
+      this.outside = event => { if (!root.contains(event.target)) this.close(); };
+      this.escape = event => { if (event.key === 'Escape') this.close(); };
+      this.visibility = () => { if (!document.hidden) void this.poll(); };
+      document.addEventListener('visibilitychange',this.visibility);
+      void this.poll();
+    }
+    async poll() {
+      const {signal} = this.controller;
+      if (signal.aborted || document.hidden || this.loading) return;
+      clearTimeout(this.timer);
+      if (!this.items) {
+        this.loading = true;
+        try {
+          const {agents} = await this.sessions.fetch('/task-agents',{signal});
+          if (signal.aborted) return;
+          this.items = agents.map(agent => this.createItem(agent));
+        } catch { /* Retry discovery after a temporary connection failure. */ }
+        finally { this.loading = false; }
+      }
+      if (signal.aborted) return;
+      for (const item of this.items ?? []) void this.refresh(item);
+      this.timer = setTimeout(() => this.poll(),60_000);
+    }
+    createItem({name,title}) {
+      const toggle = make('button','quota-toggle');
+      toggle.hidden = true;
+      toggle.type = 'button';
+      toggle.dataset.agent = name;
+      toggle.setAttribute('aria-expanded','false');
+      toggle.setAttribute('aria-controls',this.panel.id);
+      const item = {name,label:title && title !== name ? title + ' (' + name + ')' : name,toggle};
+      toggle.addEventListener('pointerenter',event => {
+        if (event.pointerType !== 'touch' && !this.pinned && !this.sessions.pet?.menuAnchor) this.open(item);
+      });
+      toggle.onclick = () => {
+        if (this.active === item && this.pinned) return this.close();
+        this.pinned = true;
+        this.open(item);
+      };
+      return item;
+    }
+    async refresh(item) {
+      const {signal} = this.controller;
+      if (signal.aborted || item.pending || Date.now() < item.nextRead) return;
+      item.pending = true;
+      let quota;
+      try {
+        ({quota} = await this.sessions.fetch('/agent-quota',{params:{agent:item.name},signal}));
+      } catch { /* A single Agent can be unavailable while others still report usage. */ }
+      finally { item.pending = false; }
+      if (signal.aborted) return;
+      const {toggle} = item;
+      if (!quota?.buckets?.length) {
+        if (item.quota && !item.stale) {
+          item.stale = true;
+          item.nextRead = Date.now() + 30_000;
+          if (this.active === item) this.details(item);
+          return;
+        }
+        if (this.active === item) this.close();
+        item.quota = undefined;
+        item.nextRead = Date.now() + 180_000;
+        if (toggle.parentNode) {
+          toggle.remove();
+          this.root.hidden = !this.list.childElementCount;
+          this.sessions.app.statusBar.refresh();
+          this.position();
+        }
+        return;
+      }
+      item.quota = quota;
+      item.stale = false;
+      item.nextRead = Date.now() + 30_000;
+      const main = quota.buckets.find(bucket => bucket.windows.length) ?? quota.buckets[0];
+      const remaining = main.windows.length ? Math.min(...main.windows.map(w => w.remaining)) : undefined;
+      const summary = remaining == null ? '积分余额 ' + balance(main.credits) : '订阅额度剩余 ' + remaining + '%';
+      toggle.setAttribute('aria-label',item.label + ' ' + summary);
+      toggle.style.setProperty('--remaining',(remaining ?? 0) + '%');
+      toggle.textContent = remaining != null ? String(Math.round(remaining)) : main.credits === 'unlimited' ? '∞' : '—';
+      if (!toggle.parentNode) {
+        const next = this.items.slice(this.items.indexOf(item) + 1).find(other => other.toggle.parentNode);
+        this.list.insertBefore(toggle,next?.toggle ?? null);
+        toggle.hidden = false;
+        this.root.hidden = false;
+        this.sessions.app.statusBar.refresh();
+        this.position();
+      }
+      if (this.active === item) this.details(item);
+    }
+    details({label,quota:{plan,buckets},stale}) {
+      const header = make('header');
+      header.append(make('strong',null,label + ' · 订阅额度'));
+      if (plan) header.append(make('span','quota-plan',plan.replaceAll('_',' ')));
+      this.panel.replaceChildren(header);
+      if (stale) this.panel.append(make('small',null,'暂时无法更新，显示上次查询结果'));
+      for (const bucket of buckets) {
+        const group = make('div','quota-group');
+        if (bucket.name && buckets.length > 1) group.append(make('strong',null,bucket.name));
+        for (const window of bucket.windows) {
+          const row = make('div','quota-window');
+          const title = make('div','quota-row');
+          title.append(make('span',null,period(window.minutes)),make('strong',null,'剩余 ' + window.remaining + '%'));
+          const bar = make('div','quota-meter'), fill = make('div');
+          fill.style.width = window.remaining + '%';
+          bar.toggleAttribute('data-low',window.remaining <= 10);
+          bar.append(fill);
+          row.append(title,bar);
+          if (window.resetsAt) row.append(make('small',null,resetTime.format(window.resetsAt) + ' 重置'));
+          group.append(row);
+        }
+        if (bucket.credits != null) {
+          const credits = make('div','quota-row');
+          credits.append(make('span',null,'积分余额'),make('strong',null,balance(bucket.credits)));
+          group.append(credits);
+        }
+        this.panel.append(group);
+      }
+    }
+    open(item) {
+      if (!item.quota) return;
+      clearTimeout(this.leaveTimer);
+      this.active?.toggle.setAttribute('aria-expanded','false');
+      this.active = item;
+      this.details(item);
+      this.panel.hidden = false;
+      this.position();
+      item.toggle.setAttribute('aria-expanded','true');
+      document.addEventListener('pointerdown',this.outside,true);
+      document.addEventListener('focusin',this.outside,true);
+      document.addEventListener('keydown',this.escape,true);
+      void this.refresh(item);
+    }
+    close() {
+      clearTimeout(this.leaveTimer);
+      this.pinned = false;
+      this.panel.hidden = true;
+      this.active?.toggle.setAttribute('aria-expanded','false');
+      this.active = undefined;
+      document.removeEventListener('pointerdown',this.outside,true);
+      document.removeEventListener('focusin',this.outside,true);
+      document.removeEventListener('keydown',this.escape,true);
+    }
+    dispose() {
+      this.controller.abort();
+      clearTimeout(this.timer);
+      this.close();
+      document.removeEventListener('visibilitychange',this.visibility);
+      this.root.remove();
+    }
+  };
+})();

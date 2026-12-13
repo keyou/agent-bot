@@ -21,7 +21,7 @@ export function rewriteMarkdownFileLinks(
         const image = token.type === "image";
         const url = image && createImageUrl ? createImageUrl(local.filePath) : createPreviewUrl(local.filePath);
         if (url) {
-          url.hash = local.hash;
+          if (local.hash) url.hash = local.hash;
           if (image && !createImageUrl) url.searchParams.set("raw", "1");
           token.attrSet(attribute, url.toString());
         } else {

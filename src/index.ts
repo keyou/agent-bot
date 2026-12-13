@@ -59,6 +59,7 @@ import { SafeRestartNotifier } from "./supervision/SafeRestartNotifier.js";
 import { privateRestartNotificationTarget } from "./supervision/restartNotificationTarget.js";
 import { LocalFileViewerServer } from "./local-files/LocalFileViewerServer.js";
 import { WorkspaceSessions } from "./local-files/WorkspaceSessions.js";
+import { workspacePet } from "./integrations/pet/WorkspacePet.js";
 import { WorkspaceError } from "./local-files/WorkspaceFiles.js";
 import {
   nodeDiagnosticReportArguments,
@@ -94,6 +95,7 @@ const logger = createLogger(config);
 const store = new StateStore(config.storage.sqlitePath, (error) => logger.error({ error }, "Failed to persist Turn preview journal."));
 let localFileViewer: LocalFileViewerServer | undefined;
 let workspaceSessions: WorkspaceSessions | undefined;
+let temporaryWorkspace: { store: StateStore; controller: ProxySessionController; outbound: OutboundRouter } | undefined;
 let terminalServer: TerminalServer | undefined;
 const shellCommandJobs = new ShellCommandJobManager(path.join(path.dirname(config.storage.sqlitePath), "command-jobs"));
 let loadTurnDetails: ((turnId: string) => Promise<unknown>) | undefined;
@@ -293,16 +295,26 @@ if (feishuOutbound && localFileViewer && config.terminal?.enabled !== false) {
 
 function serverActivity() {
   const activity = store.getServerActivityState();
+  const temporary = temporaryWorkspace?.store.getServerActivityState();
+  if (temporary) {
+    activity.runningSessions += temporary.runningSessions;
+    activity.pendingFinalDeliveries += temporary.pendingFinalDeliveries;
+  }
   const terminalBlockers = terminalServer?.listRestartBlockers() ?? [];
-  const pendingInboundMessages = (controller?.pendingInboundMessages ?? 0) + (workspaceSessions?.preparingActions ?? 0);
+  const pendingInboundMessages = (controller?.pendingInboundMessages ?? 0) + (temporaryWorkspace?.controller.pendingInboundMessages ?? 0)
+    + (workspaceSessions?.preparingActions ?? 0);
   const workspaceInboundAt = workspaceSessions?.latestInboundAt;
   const latestInboundAt = workspaceInboundAt && workspaceInboundAt > (activity.latestInboundAt ?? "") ? workspaceInboundAt : activity.latestInboundAt;
   return { ...activity, latestInboundAt, pendingInboundMessages, activeTerminals: terminalBlockers.length, terminalBlockers };
 }
 
+function canDispatchWork(): boolean {
+  return serverReady && !shuttingDown && controller?.acceptingInboundMessages === true;
+}
+
 controller = new ProxySessionController(config, store, runtimes, outbound, logger, {
   settings: new SettingsStore(activeConfigPath, config),
-  canStartScheduledTasks: () => serverReady && !shuttingDown && !restartRequested && !safeRestart.scheduled,
+  canStartScheduledTasks: canDispatchWork,
   supervised,
   terminalUrl: (jobId) => terminalServer?.createUrl(jobId),
   workspaceUrl: (directory) => localFileViewer?.createWorkspaceEntryUrl(directory),
@@ -349,8 +361,19 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
 }, undefined, undefined, shellCommandJobs);
 loadTurnDetails = (turnId) => controller.loadTurnDetails(turnId);
 if (localFileViewer && feishuOutbound) {
+  const memory = new StateStore(":memory:");
+  const presenter = new FeishuTurnPresenter(feishuOutbound, memory, new CardRenderer(), {
+    normalIntervalMs: 2_000, criticalGapMs: 500,
+    onError: (error) => logger.warn({ error }, "Failed to update temporary task."),
+  });
+  const localOnly = new OutboundRouter([workspaceOutboundRoute(presenter)]);
+  temporaryWorkspace = {
+    store: memory, outbound: localOnly,
+    controller: new ProxySessionController(config, memory, runtimes, localOnly, logger),
+  };
   workspaceSessions = new WorkspaceSessions(localFileViewer, {
-    store, controller, logger,
+    store, controller, logger, temporary: temporaryWorkspace,
+    pet: workspacePet(config, logger),
     getFeishuGroupName: (chatId) => feishuOutbound.getGroupName(chatId),
     loadTurnDetails: (turnId) => controller.loadTurnDetails(turnId),
     inboundImageDirectory: inboundImageDirectory(config.storage.sqlitePath),
@@ -360,7 +383,7 @@ if (localFileViewer && feishuOutbound) {
     sessionStorageBytes: (task) => runtimes.forAgent(task.agentName)
       .getSessionStorageBytes?.(task.localSessionId, task.remoteSessionId),
     safeRestartStatus: () => safeRestart.status,
-    canSubmit: () => serverReady && !shuttingDown && controller.acceptingInboundMessages,
+    canSubmit: canDispatchWork,
   });
   localFileViewer.enableWorkspaceApp(workspaceSessions.start());
 }
@@ -406,7 +429,8 @@ if (feishuConnector && startupNotifier) {
 }
 taskScheduler = new TaskScheduler({
   store, logger,
-  canDispatch: () => serverReady && !shuttingDown && !restartRequested && !safeRestart.scheduled,
+  canDispatch: canDispatchWork,
+  isTaskArchiving: (sessionId) => controller.isWorkspaceTaskArchiving(sessionId),
   ownerId: () => config.feishu.userOpenId,
   drain: (sessionId) => controller.drainScheduledPrompts(sessionId),
   notify: (job, text) => controller.notifySchedule(job, text),
@@ -781,14 +805,17 @@ async function shutdown(
   feishuConnector?.stop();
   consoleConnector?.stop();
   controller.close();
+  temporaryWorkspace?.controller.close();
   await Promise.race([
-    outbound.flushAll().catch((error: unknown) => logger.warn({ error }, "Failed to flush presenters.")),
+    Promise.all([outbound.flushAll(), temporaryWorkspace?.outbound.flushAll()])
+      .catch((error: unknown) => logger.warn({ error }, "Failed to flush presenters.")),
     delay(5_000),
   ]);
   await terminalServer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close terminals."));
   runtimes.close();
   await controlServer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close local control endpoint."));
   await localFileViewer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close local file viewer."));
+  temporaryWorkspace?.store.close();
   store.close();
   if (restartReason) startReplacementSupervisor(restartReason, restartNotificationTargets);
   process.exit(exitCode);

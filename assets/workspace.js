@@ -1,5 +1,11 @@
 (() => {
-  const apiBase = document.body.dataset.workspaceUrl;
+  // A proxy may forward its upstream Host. Keep signed file requests on the page origin.
+  const workspaceFileApi = value => {
+    if (!value) return '';
+    const url = new URL(value,window.location.href);
+    return window.location.origin + url.pathname + url.search;
+  };
+  const apiBase = workspaceFileApi(document.body.dataset.workspaceUrl);
   const project = document.body.dataset.project;
   const root = document.body.dataset.root || '';
   const workspacePageTitle = document.title;
@@ -30,6 +36,8 @@
   const defaultPreviewFontSize = 12, minPreviewFontSize = 8, maxPreviewFontSize = 28;
   const taskSidebarKey = 'agentbot-workspace-medium-task-sidebar';
   const taskSidebarWidthKey = 'agentbot-workspace-medium-task-sidebar-width';
+  const lastPaneKey = 'agentbot-workspace-narrow-pane';
+  const workspacePanes = ['tasks','chat','files'];
   const treeCacheKey = 'agentbot-workspace-directory-cache-v1', treeCacheAge = 30 * 60_000;
   const conserveData = () => {
     const network = window.navigator?.connection;
@@ -81,15 +89,20 @@
   const isLocalDirectory = id => id?.startsWith(localDirectoryPrefix);
   const previewSource = (kind,value) => appBase && ['file','diff'].includes(kind) && /^(?:local-)?[a-f0-9]{32}$/u.test(value || '') ? value : undefined;
   const previewKey = (kind,path,source,commit) => (source ? source+':' : '')+kind+':'+(commit ? commit+':' : '')+path;
+  const fileKind = kind => kind === 'file' || kind === 'diff';
+  const documentKey = (kind,path,source,commit) => previewKey(fileKind(kind)?'file':kind,path,source,commit);
+  const previewRequest = tab => tab.commit || tab.mode !== 'all' ? 'diff' : tab.kind;
+  const previewCacheKey = tab => previewRequest(tab) === 'diff' ? 'diff' : Boolean(tab.sourceView);
   const commitReference = (kind,mode,value) => {
     if (value == null) return;
-    if (kind !== 'diff' || mode !== 'all' || typeof value !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(value))
+    if (!fileKind(kind) || mode !== 'all' || typeof value !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(value))
       throw new Error('提交标识无效。');
     return value;
   };
   const diffModes = ['all','staged','unstaged','recorded'];
   const diffScrollKey = tab => tab.mode === 'recorded' ? tab.patch : tab.mode;
   const sourceLine = tab => {
+    if (tab.preview?.diffWindow) return tab.preview.comparison.lineOf(tab.hash?.slice(1)) ?? tab.preview.diffWindow.center;
     if (tab.kind !== 'file') return;
     const line = Number(/^#L([1-9]\d*)$/u.exec(tab.hash || '')?.[1]);
     return Number.isSafeInteger(line) ? line : undefined;
@@ -117,7 +130,7 @@
   };
   const patchReference = (kind,mode,value) => {
     if (value == null && mode !== 'recorded') return;
-    if (!appBase || kind !== 'diff' || typeof value !== 'string' || value.length > 4096) throw new Error('补丁标识无效。');
+    if (!appBase || !fileKind(kind) || typeof value !== 'string' || value.length > 4096) throw new Error('补丁标识无效。');
     const ref = JSON.parse(value);
     const id = part => typeof part === 'string' && part.length > 0 && part.length <= 200 && !/[\x00-\x1f\x7f]/u.test(part);
     if (!Array.isArray(ref) || ref.length !== 3 || !id(ref[0]) || !id(ref[1])
@@ -181,7 +194,10 @@
         if (!Array.isArray(item) || item.length !== 2 || !Number.isSafeInteger(item[1]) || item[1] < 1) throw new Error('本地目录页数无效。'); return [relativePath(item[0],true),item[1]];
       });
       if (value.query !== undefined && (typeof value.query !== 'string' || value.query.length > 160)) throw new Error('本地过滤状态无效。');
-      trees[mode] = {expanded:(value.expanded || []).map(item => relativePath(item)),pages,scrollTop:offset(value.scrollTop),query:value.query || '',filterScrollTop:offset(value.filterScrollTop),filterCollapsed:(value.filterCollapsed || []).map(item => relativePath(item))};
+      const searchOptions = {};
+      for (const key of ['content','expanded','matchCase','wholeWord','regex']) if (value.searchOptions?.[key] === true) searchOptions[key] = true;
+      for (const key of ['include','exclude']) if (typeof value.searchOptions?.[key] === 'string') searchOptions[key] = value.searchOptions[key].slice(0,1024);
+      trees[mode] = {searchOptions,expanded:(value.expanded || []).map(item => relativePath(item)),pages,scrollTop:offset(value.scrollTop),query:value.query || '',filterScrollTop:offset(value.filterScrollTop),filterCollapsed:(value.filterCollapsed || []).map(item => relativePath(item))};
     }
     return trees;
   };
@@ -191,13 +207,15 @@
     const entry = retiredDirectoryTab ? null : params.get('entry'), kind = retiredDirectoryTab ? 'file' : choice(params.get('kind'),tabKinds,'file');
     const mode = choice(params.get('mode'),diffModes,'all');
     const patch = patchReference(kind,mode,params.get('patch'));
-    const route = {pane:choice(params.get('pane'),['tasks','chat','files'],'files'),listMode:choice(params.get('list'),['files','changes'],'files'),view:retiredDirectoryTab?'list':choice(params.get('view'),['list','content'],entry?'content':'list'),tab:entry?{id:params.has('tab')?tabId(params.get('tab')):undefined,path:tabPath(entry,kind,patch),kind,mode,patch,original:params.has('original')?relativePath(params.get('original')):undefined}:null};
+    const route = {pane:choice(params.get('pane'),workspacePanes,'files'),listMode:choice(params.get('list'),['files','changes'],'files'),view:retiredDirectoryTab?'list':choice(params.get('view'),['list','content'],entry?'content':'list'),tab:entry?{id:params.has('tab')?tabId(params.get('tab')):undefined,path:tabPath(entry,kind,patch),kind,mode,patch,original:params.has('original')?relativePath(params.get('original')):undefined}:null};
     if (route.tab) {
       route.tab.source = previewSource(kind,params.get('sourceDir'));
       route.tab.commit = commitReference(kind,mode,params.get('commit'));
       if (route.tab.commit) relativePath(route.tab.path);
     }
-    if (route.tab?.kind === 'file' && params.get('source') === '1') route.tab.sourceView = true;
+    if (fileKind(route.tab?.kind)) {
+      if (params.get('source') === '1') route.tab.sourceView = true;
+    }
     let extra = {v:1}; const encoded = url.hash.startsWith('#workspace=');
     if (encoded) {
       extra = JSON.parse(decodeURIComponent(url.hash.slice(11)));
@@ -216,7 +234,7 @@
         if (commit) relativePath(path);
         const tab = {id:value.id===undefined?resolveId?.(kind,path,source,commit) || instanceId():tabId(value.id),path,kind,source,mode,patch,commit,original:value.original===undefined?undefined:relativePath(value.original),scrollTop:offset(value.scrollTop),scrollLeft:offset(value.scrollLeft),hash:undefined,requestedHash:undefined};
         if (value.pinned === true) tab.pinned = true;
-        if (kind === 'file' && value.sourceView === true) tab.sourceView = true;
+        if (fileKind(kind) && value.sourceView === true) tab.sourceView = true;
         for (const key of ['hash','requestedHash']) if (value[key] !== undefined) { if (typeof value[key] !== 'string' || !value[key].startsWith('#')) throw new Error('链接中的文件锚点无效。'); tab[key] = value[key]; }
         tabs.push(tab);
       }
@@ -246,9 +264,9 @@
     if (new Set(tabs.map(tab => tab.id)).size !== tabs.length) throw new Error('链接中的标签标识重复。');
     if (!Array.isArray(recentTabs) || recentTabs.some(key => typeof key !== 'string' || !keys.has(key) && !retiredTabs.has(key))) throw new Error('链接中的标签浏览顺序无效。');
     const diffTabs = new Map();
-    const diffKey = tab => previewKey(tab.kind,tab.path,tab.source,tab.commit);
+    const diffKey = tab => documentKey(tab.kind,projectPath(tab.path),tab.source,tab.commit);
     for (const tab of tabs) {
-      if (tab.kind !== 'diff') continue;
+      if (!fileKind(tab.kind)) continue;
       const key = diffKey(tab), previous = diffTabs.get(key);
       if (!previous || tab.id === route.tab?.id) {
         tab.patch ??= previous?.patch;
@@ -259,8 +277,8 @@
         previous.pinned ||= tab.pinned;
       }
     }
-    if (route.tab?.kind === 'diff') route.tab.patch = diffTabs.get(diffKey(route.tab))?.patch;
-    const ids = new Map(tabs.map(tab => [tab.id,tab.kind==='diff'?diffTabs.get(diffKey(tab)).id:tab.id]));
+    if (fileKind(route.tab?.kind)) route.tab.patch = diffTabs.get(diffKey(route.tab))?.patch;
+    const ids = new Map(tabs.map(tab => [tab.id,fileKind(tab.kind)?diffTabs.get(diffKey(tab)).id:tab.id]));
     return {route,tabs:tabs.filter(tab => ids.get(tab.id)===tab.id),trees,treeDirectory:previewSource('file',extra.treeDirectory),scroll,layout,
       recentTabs:[...new Set(recentTabs.filter(key => keys.has(key)).map(key => ids.get(keys.get(key))))]};
   };
@@ -285,11 +303,22 @@
     preview: '<path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/>',
     openFile: '<path d="M9 11v9a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9l-6-6h-2M16 3v6h6"/><path d="M3 10V6a2 2 0 0 1 2-2h7m-3-3 3 3-3 3"/>',
     diff: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 8h6M10 5v6M11 16h6"/>',
+    highlighter: '<path d="m6 11 8.5-8.5a1.5 1.5 0 0 1 2.1 0l4.9 4.9a1.5 1.5 0 0 1 0 2.1L13 18h-3l-4-4zM6 11l7 7"/><path d="m6 14-4 4 5 2 3-3z" fill="currentColor" stroke="none"/><path d="M3 21h18"/>',
+    unfold: '<path d="M6 9l6-6 6 6M6 15l6 6 6-6"/>',
+    fold: '<path d="M6 4l6 6 6-6M6 20l6-6 6 6"/>',
     index: '<rect x="4" y="4" width="16" height="5" rx="1"/><path d="M4 13h16M4 18h16"/>',
     hourglass: '<path d="M6 3h12M6 21h12M7 3v3c0 2 1 3 3 4l2 2 2-2c2-1 3-2 3-4V3M7 21v-3c0-2 1-3 3-4l2-2 2 2c2 1 3 2 3 4v3"/>',
+    draft: '<path d="M11 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7l4 4v3m-4-7v4h4M7 11h3m-3 4h2m3 6 1-4 6.5-6.5 3 3L16 20Z"/>',
+    circle: '<circle cx="12" cy="12" r="7"/>',
+    warning: '<path d="M12 3 2 20h20L12 3Zm0 6v5m0 3h.01"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+    help: '<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 5 2.2c-1 .8-2 1.3-2 2.8m0 3h.01"/>',
+    archive: '<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9m-9 4h4"/>',
     refresh: '<path d="M20 7a8 8 0 1 0 1 9M20 2v5h-5"/>',
     back: '<path d="m14 5-7 7 7 7"/>',
     forward: '<path d="m10 5 7 7-7 7"/>',
+    chevronUp: '<path d="m5 15 7-7 7 7"/>',
+    chevronDown: '<path d="m5 9 7 7 7-7"/>',
     up: '<path d="M12 20V4m-6 6 6-6 6 6"/>',
     down: '<path d="M12 4v16m-6-6 6 6 6-6"/>',
     close: '<path d="m6 6 12 12M6 18 18 6"/>',
@@ -303,6 +332,8 @@
     send: '<path d="m22 2-7 20-4-9-9-4Z M22 2 11 13"/>',
     lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V6a4 4 0 0 1 8 0v4M12 14v3"/>',
     branch: '<circle cx="6" cy="4" r="2"/><circle cx="6" cy="20" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 6v12M18 8a10 10 0 0 1-12 9"/>',
+    network: '<path d="M2 8a15 15 0 0 1 20 0M5.5 11.5a10 10 0 0 1 13 0M9 15a5 5 0 0 1 6 0"/><circle cx="12" cy="18.5" r="1.25" fill="currentColor" stroke="none"/>',
+    paw: '<ellipse cx="9" cy="5.5" rx="1.65" ry="2.5"/><ellipse cx="15" cy="5.5" rx="1.65" ry="2.5"/><ellipse cx="4" cy="10" rx="1.65" ry="2.3" transform="rotate(-24 4 10)"/><ellipse cx="20" cy="10" rx="1.65" ry="2.3" transform="rotate(24 20 10)"/><path d="M12 11c-2.6 0-3.5 2.4-5.4 4.3-3 3.2-.6 6.9 3.1 5.4a6.5 6.5 0 0 1 4.6 0c3.7 1.5 6.1-2.2 3.1-5.4C15.5 13.4 14.6 11 12 11Z"/>',
     plus: '<path d="M12 4v16M4 12h16"/>',
     new: '<rect x="3" y="3" width="18" height="18" rx="2.5"/><path d="M3 8h18M7 5.5h.01M10 5.5h.01"/>',
     sidebar: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>',
@@ -320,6 +351,9 @@
     tool: '<path d="M14 6l4 4 3-3a6 6 0 0 1-7 8l-5 5a2.8 2.8 0 1 1-4-4l5-5a6 6 0 0 1 8-7Z"/>',
     external: '<path d="M14 3h7v7M21 3 10 14M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/>',
     locate: '<circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>',
+    searchFile: '<path d="M13 3H5v18h7M13 3v6h6l-6-6Z"/><circle cx="15" cy="15" r="4"/><path d="m18 18 3 3"/>',
+    searchText: '<path d="M3 5h17M3 10h7M3 15h4M3 20h7"/><circle cx="15" cy="14" r="4.5"/><path d="m18 17 4 4"/>',
+    searchStop: '<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/>',
     search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/>',
     sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
     moon: '<path d="M21 14a9 9 0 0 1-11-11 9 9 0 1 0 11 11Z"/>',
@@ -409,10 +443,173 @@
   const codeGutter = '.line-number,.diff-number';
   const codeScrollRegion = '.workspace-code-layout,.workspace-code-scroll';
   const narrowFileLayout = () => window.innerWidth <= 650 || window.innerWidth <= 950 && window.innerHeight <= 500;
+  const workspacePanePanels = {tasks:'workspace-task-list',chat:'workspace-chat',files:'workspace-files'};
+  const paneSwipeControls = 'input,textarea,select,[contenteditable]:not([contenteditable=false]),[draggable=true],dialog,[role=menu],[role=listbox],'
+    +'.session-composer,.session-prompt-queue,.workspace-separator,.workspace-terminal-divider,.git-graph-divider,.session-recent-divider,'+codeGutter;
   const filePreviewScroll = content => {
     const layout = content.querySelector(':scope > .workspace-code-layout');
+    if (narrowFileLayout() && layout?.classList.contains('workspace-paged-comparison')) return content;
     return (narrowFileLayout() ? layout : layout?.querySelector(':scope > .workspace-code-scroll')) ?? content;
   };
+  const previewWordCharacter = /[A-Za-z0-9_$]/u;
+  const previewMatchHighlight = 'workspace-preview-match';
+  const previewCurrentHighlight = 'workspace-preview-current';
+  const previewBracketHighlight = 'workspace-preview-bracket-pair';
+  const nearbySearchHighlight = 'workspace-preview-search-match';
+  const workspaceFindWorkerUrl = document.currentScript?.src && new URL('workspace-find-worker.js',document.currentScript.src);
+  const runWorkspaceRegex = (request,signal) => new Promise((resolve,reject) => {
+    if (signal.aborted) { reject(signal.reason); return; }
+    const worker = new Worker(workspaceFindWorkerUrl);
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort',cancel);
+      worker.terminate();
+    };
+    const cancel = () => { cleanup(); reject(signal.reason); };
+    const timeout = () => { cleanup(); reject(new Error('正则搜索超时，请简化表达式。')); };
+    const timer = setTimeout(timeout,3000);
+    signal.addEventListener('abort',cancel,{once:true});
+    worker.onmessage = event => { cleanup(); resolve(event.data); };
+    worker.onerror = () => { cleanup(); reject(new Error('无法运行正则搜索。')); };
+    worker.postMessage(request);
+  });
+  const previewCaretOffset = (root,caret) => {
+    if (!root.contains(caret.startContainer)) return;
+    const prefix = document.createRange(); prefix.selectNodeContents(root);
+    prefix.setEnd(caret.startContainer,caret.startOffset);
+    return prefix.toString().length;
+  };
+  const previewWordAt = (root,offset,x,y) => {
+    const text = root.textContent;
+    let start = offset, end = offset;
+    while (start > 0 && previewWordCharacter.test(text[start-1])) start--;
+    while (end < text.length && previewWordCharacter.test(text[end])) end++;
+    const word = text.slice(start,end);
+    if (!/[A-Za-z]/u.test(word)) return;
+    if (start < offset && offset < end) return word;
+    const range = textRange(root,start,end);
+    const codeRow = root.matches(codeText);
+    if (range && [...range.getClientRects()].some(rect => x >= rect.left && x <= rect.right && (codeRow || y >= rect.top && y <= rect.bottom))) return word;
+  };
+  function* nearbyPreviewBlocks(children,top,bottom) {
+    // Folded rows have zero rectangles and would break the binary search.
+    if (children[0]?.classList.contains('line')) children = [...children].filter(row => !row.hidden);
+    let first = 0, end = children.length;
+    while (first < end) {
+      const middle = (first+end) >>> 1;
+      if (children[middle].getBoundingClientRect().bottom <= top) first = middle+1;
+      else end = middle;
+    }
+    for (let index = first; index < children.length; index++) {
+      const node = children[index];
+      if (node.getBoundingClientRect().top >= bottom) break;
+      if (node.classList.contains('workspace-code-page')) yield* nearbyPreviewBlocks(node.children,top,bottom);
+      else yield node;
+    }
+  }
+  class WorkspacePreviewMatches {
+    constructor(files) {
+      this.files = files;
+      this.resize = new ResizeObserver(this.queue);
+      this.resize.observe(files.content);
+    }
+    queue = () => {
+      if (!window.CSS?.highlights || typeof Highlight !== 'function' || this.frame !== undefined) return;
+      if (!this.word && !this.highlight && !this.files.fileFind.nearbySearch && !this.files.hasPreviewSelection()) return;
+      this.frame = window.requestAnimationFrame(() => { this.frame = undefined; this.paint(); });
+    };
+    clear() {
+      if (this.highlight && CSS.highlights.get(this.highlightName) === this.highlight) CSS.highlights.delete(this.highlightName);
+      this.highlight = undefined;
+      this.setCurrent();
+    }
+    setCurrent(range) {
+      if (range) {
+        this.current = new Highlight(range);
+        CSS.highlights.set(previewCurrentHighlight,this.current);
+      } else if (this.current) {
+        if (CSS.highlights.get(previewCurrentHighlight) === this.current) CSS.highlights.delete(previewCurrentHighlight);
+        this.current = undefined;
+      }
+    }
+    disconnect() {
+      this.resize.disconnect();
+      if (this.frame !== undefined) window.cancelAnimationFrame(this.frame);
+      this.regexPaint?.abort();
+      this.clear();
+    }
+    async paint() {
+      this.regexPaint?.abort();
+      this.regexPaint = undefined;
+      const files = this.files, content = files.content, tab = files.tabs.get(files.activeKey);
+      const search = files.fileFind.nearbySearch;
+      if (!['file','diff'].includes(tab?.kind) || files.renderedKey !== tab.key || !content.clientHeight
+        || (!search && content.classList.contains('workspace-line-selection'))) { this.clear(); return; }
+      const selection = window.getSelection();
+      const selected = files.hasPreviewSelection() ? selection.toString().replace(/\r\n?/gu,'\n') : '';
+      const word = search || selected ? undefined : this.word;
+      const query = search?.query || selected || word;
+      if (!query || !search && !query.trim()) { this.clear(); return; }
+
+      const height = content.clientHeight, top = content.getBoundingClientRect().top-height, bottom = top+3*height;
+      const code = tab.preview?.code?.firstElementChild, markdown = content.querySelector(':scope > .markdown-body');
+      const rows = code?.firstElementChild?.matches('.line,.workspace-code-page');
+      const targets = rows ? [...nearbyPreviewBlocks(code.children,top,bottom)].map(row => row.querySelector(codeText)).filter(Boolean)
+        : code ? [code] : markdown ? nearbyPreviewBlocks(markdown.children,top,bottom) : [];
+      const segments = [];
+      let length = 0;
+      for (const node of targets) {
+        const text = node.textContent;
+        segments.push({node,text,offset:length}); length += text.length+1;
+      }
+      const text = segments.map(segment => segment.text).join('\n');
+      const highlight = new Highlight(); highlight.priority = -1;
+      const caret = word && files.previewCaret?.range;
+      let current;
+      let matches;
+      if (search?.options.regex) {
+        const controller = this.regexPaint = new AbortController();
+        try {
+          // Coalesce scroll and resize events before searching newly visible text.
+          await new Promise(resolve => setTimeout(resolve,80));
+          if (controller.signal.aborted) return;
+          matches = await runWorkspaceRegex({text,query,options:search.options},controller.signal);
+          if (controller.signal.aborted || files.fileFind.nearbySearch !== search) return;
+        } catch {
+          if (!controller.signal.aborted) this.clear();
+          return;
+        }
+      } else {
+        const pattern = workspaceFindPattern(query,search?.options ?? {matchCase:true});
+        matches = workspaceFindOccurrences(text,pattern);
+      }
+      let first = 0;
+      for (const {index:start,value} of matches) {
+        const end = start+value.length;
+        if (word && (previewWordCharacter.test(text[start-1] ?? '') || previewWordCharacter.test(text[end] ?? ''))) continue;
+        while (segments[first].offset+segments[first].text.length <= start) first++;
+        for (let index = first; index < segments.length && segments[index].offset < end; index++) {
+          const {node,text,offset} = segments[index];
+          const from = Math.max(0,start-offset), to = Math.min(text.length,end-offset);
+          if (from >= to) continue;
+          const range = textRange(node,from,to);
+          if (!range) continue;
+          if (!rows) {
+            const rect = range.getBoundingClientRect();
+            if (rect.bottom <= top || rect.top >= bottom) continue;
+          }
+          highlight.add(range);
+          if (caret && !current && node.contains(caret.startContainer) && range.isPointInRange(caret.startContainer,caret.startOffset)) current = range;
+        }
+      }
+      const name = search ? nearbySearchHighlight : previewMatchHighlight;
+      if (!highlight.size || name !== this.highlightName) this.clear();
+      if (!highlight.size) return;
+      this.highlight = highlight; this.highlightName = name;
+      CSS.highlights.set(name,highlight);
+      this.setCurrent(current);
+    }
+  }
   const codePreviewChunkSize = 64;
   const annotationRoot = preview => preview.classList.contains('workspace-chunked-code') ? preview.firstElementChild : preview;
   const restoreAnnotationRange = (preview,anchor) => {
@@ -447,11 +644,12 @@
   };
   const splitCodeGutter = pre => {
     const code = pre?.firstElementChild;
-    if (!code?.matches('code') || !code.querySelector(codeGutter)) return;
+    if (!code?.matches('code') || !code.querySelector(codeGutter) && !pre.matches('.workspace-source-window.git-diff')) return;
     const gutter = pre.cloneNode(false), gutterCode = element('code');
     gutter.classList.add('workspace-code-gutter'); gutter.removeAttribute('aria-label'); gutter.append(gutterCode);
     for (const line of code.children) {
       const row = element('span',undefined,'line');
+      for (const change of ['diff-addition','diff-replacement','diff-deletion']) if (line.classList.contains(change)) row.classList.add(change);
       row.append(...[...line.children].filter(node => node.matches(codeGutter)));
       row.codeLine = line; line.gutterLine = row; gutterCode.append(row);
     }
@@ -489,7 +687,7 @@
   const annotationCodeRows = (preview,range) => {
     const selected = [];
     for (const source of preview.querySelectorAll(codeText)) {
-      if (!range.intersectsNode(source)) continue;
+      if (source.parentElement.hidden || !range.intersectsNode(source)) continue;
       const portion = selectedNodeRange(source,range);
       selected.push({source,range:portion,text:portion.toString()});
     }
@@ -530,15 +728,22 @@
   };
   const previewFileLocation = (target,{path,originalPath}) => {
     const gutter = target.closest(codeGutter), gutterLine = gutter?.textContent.trim();
-    const row = /^([LD])([1-9]\d*)$/u.exec(previewCodeLine(target)?.id ?? '');
+    const codeRow = previewCodeLine(target);
+    const row = /^([LD])([1-9]\d*)$/u.exec(codeRow?.id ?? '');
     const clickedNumber = /^[1-9]\d*$/u.test(gutterLine ?? '');
     const original = clickedNumber ? gutter.matches('.diff-number:first-child') : row?.[1] === 'D';
-    const line = clickedNumber ? gutterLine : row?.[2] ?? target.closest('.markdown-body [data-source-start]')?.dataset.sourceStart;
+    const line = clickedNumber ? gutterLine : original && codeRow.dataset.oldLine || row?.[2] || target.closest('.markdown-body [data-source-start]')?.dataset.sourceStart;
     return {path:original && originalPath || path,line:/^[1-9]\d*$/u.test(line ?? '') ? line : undefined};
   };
   const directoryReference = (directory,entry) => {
     const reference = fileReference(directory,entry);
     if (reference) return {...reference,directory:true};
+  };
+  const directoryAddressKey = (address,base = address) => projectPath(address,base).replace(/\/+$/u,'');
+  const treeRowAncestorsOpen = node => {
+    const row = node.matches('summary') ? node.parentElement : node;
+    for (let parent = row.parentElement?.closest('details'); parent; parent = parent.parentElement?.closest('details')) if (!parent.open) return false;
+    return true;
   };
   const coversMarkdownBlocks = (range,start,end) => {
     const edge = range.cloneRange();
@@ -547,7 +752,7 @@
     edge.selectNodeContents(end); edge.setStart(range.endContainer,range.endOffset);
     return !edge.toString();
   };
-  const annotationQuote = ({range,codeRows,selectedText,directory,tab}) => {
+  const annotationQuote = ({range,codeRows,selectedText,directory,tab,gutterRow}) => {
     let quote, line, originalLine, wholeLines;
     if (codeRows) {
       const rows = codeRows.map(({source}) => source.parentElement);
@@ -556,7 +761,7 @@
       const current = rows.map(row => /^L(\d+)$/u.exec(row.id)?.[1]).filter(Boolean);
       if (current.length) line = lineSpan(current[0],current.at(-1));
       if (rows.some(row => row.classList.contains('diff-deletion'))) {
-        const original = rows.map(row => (row.gutterLine ?? row).querySelector('.diff-number')?.textContent).filter(Boolean);
+        const original = rows.map(row => row.dataset.oldLine || (row.gutterLine ?? row).querySelector('.diff-number')?.textContent).filter(Boolean);
         originalLine = lineSpan(original[0],original.at(-1));
       }
     } else {
@@ -567,16 +772,124 @@
       quote = selectedText;
       wholeLines = coversMarkdownBlocks(range,start,end);
     }
-    if (!quote.trim() || !line && !originalLine) return;
+    if ((!quote.trim() && !gutterRow) || !line && !originalLine) return;
     return {path:annotationPath(directory,tab.path),line,originalLine,quote,
       ...(wholeLines ? {wholeLines:true} : {}),
       ...(originalLine && tab.original ? {originalPath:annotationPath(directory,tab.original)} : {})};
   };
+  const draftDiffSource = (tab,directory) => tab?.kind === 'diff' || tab?.commit || tab?.mode === 'recorded' ? {
+    kind:'diff',commit:tab.commit,patch:tab.mode === 'recorded' ? tab.patch : undefined,
+    originalPath:tab.original && annotationPath(directory,tab.original),
+  } : undefined;
+  const draftSelectionAnchor = ({range,preview,anchorKind,tab,directory}) => {
+    const anchor = {...annotationAnchor(range,annotationRoot(preview),anchorKind),...draftDiffSource(tab,directory)};
+    if (preview.parentElement?.classList.contains('workspace-code-scroll')) anchor.codeOnly = true;
+    return anchor;
+  };
+  const adjacentPreviewCodeRow = (row,forward = true) => {
+    const sibling = forward ? 'nextElementSibling' : 'previousElementSibling';
+    return row?.[sibling] ?? (row?.parentElement?.classList.contains('workspace-code-page')
+      ? row.parentElement[sibling]?.[forward ? 'firstElementChild' : 'lastElementChild'] : undefined);
+  };
+  const previewBracketPairs = {'(':')',')':'(','{':'}','}':'{','[':']',']':'[','<':'>','>':'<'};
+  const previewOpeningBrackets = '([{<';
+  const previewBracketCache = new WeakMap();
+  const previewBracketTokens = source => {
+    const cached = previewBracketCache.get(source);
+    if (cached) return cached;
+    const text = source.textContent, tokens = [];
+    if (/[()[\]{}<>;]/u.test(text)) {
+      const walker = document.createTreeWalker(source,NodeFilter.SHOW_TEXT);
+      let offset = 0;
+      for (let node; (node = walker.nextNode()); offset += node.length) {
+        const token = node.parentElement.closest('.hljs-comment,.hljs-quote,.hljs-string,.hljs-regexp,.hljs-subst');
+        const header = token?.matches('.hljs-meta .hljs-string') && /^<[^<>]*>$/u.test(token.textContent);
+        const string = !header && token?.classList.contains('hljs-string') ? token : undefined;
+        if (token && !string && !token.classList.contains('hljs-subst') && !header) continue;
+        for (const match of node.data.matchAll(/[()[\]{}<>;]/gu)) {
+          const character = match[0], position = offset+match.index;
+          const before = text[position-1], after = text[position+1];
+          if (header && !'<>'.includes(character)) continue;
+          if (character === '<' && (before === '<' || after === '<' || after === '=')) continue;
+          if (character === '>' && (before === '=' || before === '-' || after === '=')) continue;
+          if ('<>'.includes(character) && before && after && /\s/u.test(before) && /\s/u.test(after)) continue;
+          tokens.push({character,offset:position,string});
+        }
+      }
+    }
+    previewBracketCache.set(source,tokens);
+    return tokens;
+  };
+  const matchingPreviewBracket = (source,row,anchor) => {
+    const forward = previewOpeningBrackets.includes(anchor.character), step = forward ? 1 : -1;
+    const angle = '<>'.includes(anchor.character);
+    const expected = [previewBracketPairs[anchor.character]];
+    const diff = source.matches('.diff-text'), original = row?.classList.contains('diff-deletion');
+    const number = candidate => original ? Number(candidate.dataset.oldLine) : Number(/^L(\d+)$/u.exec(candidate.id)?.[1]);
+    let line = diff ? number(row) : undefined;
+    for (let current = row, text = source; text || current; current = adjacentPreviewCodeRow(current,forward)) {
+      if (current !== row) {
+        text = current.querySelector(codeText);
+        if (!text) continue;
+        if (diff) {
+          const next = number(current);
+          if (!next) continue;
+          if (next !== line+step) return;
+          line = next;
+        }
+      }
+      const tokens = previewBracketTokens(text);
+      for (let i = forward ? 0 : tokens.length-1; i >= 0 && i < tokens.length; i += step) {
+        const {character,offset,string} = tokens[i];
+        if (string !== anchor.string || current === row && (offset-anchor.offset)*step <= 0) continue;
+        if (character === ';') {
+          if (angle && expected.length === 1) return;
+          continue;
+        }
+        if ('<>'.includes(character) && (!angle || !'<>'.includes(expected.at(-1)))) continue;
+        if (previewOpeningBrackets.includes(character) === forward) expected.push(previewBracketPairs[character]);
+        else if (expected.pop() !== character) return;
+        else if (!expected.length) return textRange(text,offset,offset+1);
+      }
+      if (!current || anchor.string) return;
+      text = undefined;
+    }
+  };
+  const previewBracketRanges = (source,row,offset,x) => {
+    const text = source.textContent;
+    if (!Object.hasOwn(previewBracketPairs,text[offset]) && !Object.hasOwn(previewBracketPairs,text[offset-1])) return;
+    const candidates = previewBracketTokens(source).filter(token => token.character !== ';' && (token.offset === offset || token.offset === offset-1));
+    const at = candidates.map(token => ({token,range:textRange(source,token.offset,token.offset+1)}));
+    if (at.length === 2 && x >= at[1].range.getBoundingClientRect().left) at.reverse();
+    for (const {token,range} of at) {
+      const match = matchingPreviewBracket(source,row,token);
+      if (match) return [range,match];
+    }
+  };
+  function referenceCodeRows(preview,{anchor,line,originalLine,quote}) {
+    const id = anchor?.row || (originalLine ? 'D'+originalLine.split('–')[0] : line && 'L'+line.split('–')[0]);
+    if (!/^[LD]\d+$/u.test(id ?? '')) return;
+    let row = preview.querySelector('#'+id);
+    if (!row && !anchor?.row && id.startsWith('D')) row = preview.querySelector(`.line[data-old-line="${id.slice(1)}"]`);
+    const parts = quote.split('\n'), rows = [];
+    for (const [index,part] of parts.entries()) {
+      let source;
+      while (row && (row.hidden || !(source = row.querySelector(codeText)))) row = adjacentPreviewCodeRow(row);
+      if (!source) return [];
+      const text = source.textContent, first = index === 0, last = index === parts.length-1;
+      const start = first && last ? findAnnotationOffset(text,{text:part,start:anchor?.column}) : first ? text.length-part.length : 0;
+      if (start === undefined || start < 0 || !text.startsWith(part,start) || !first && !last && text !== part) return [];
+      const range = part && textRange(source,start,start+part.length);
+      if (range) rows.push({source,range,text:part});
+      row = adjacentPreviewCodeRow(row);
+    }
+    return rows;
+  }
   class WorkspaceAnnotations {
     constructor(app) {
       this.app = app;
-      this.draftAnnotations = [];
-      this.visibleAnnotations = [];
+      this.draftMarks = [];
+      this.visibleMarks = [];
       this.offerSize = new ResizeObserver(this.refresh);
       const selectionActions = this.selectionActions = element('div',undefined,'workspace-selection-actions');
       selectionActions.hidden = true; selectionActions.setAttribute('role','group'); selectionActions.setAttribute('aria-label','选区操作');
@@ -598,6 +911,11 @@
       const note = this.note = element('button',undefined,'workspace-annotation-note');
       note.type = 'button'; note.hidden = true; note.setAttribute('aria-description','点击编辑批注');
       note.onclick = () => this.openNote();
+      const markActions = this.markActions = element('div',undefined,'workspace-draft-mark-actions'); markActions.hidden = true;
+      const removeReference = this.removeReference = iconControl('button','close','取消引用','workspace-reference-remove');
+      removeReference.hidden = true; removeReference.onpointerdown = event => event.preventDefault();
+      removeReference.onclick = () => this.cancelReference();
+      markActions.append(note,removeReference);
       const form = this.form = element('form',undefined,'workspace-annotation-editor');
       form.hidden = true; form.setAttribute('aria-label','添加批注');
       const field = element('div',undefined,'workspace-annotation-field');
@@ -628,7 +946,7 @@
       form.addEventListener('focusout',event => {
         if (!form.contains(event.relatedTarget)) this.saveOnBlur();
       });
-      app.append(selectionActions,note,form,menu,referenceStatus);
+      app.append(selectionActions,markActions,form,menu,referenceStatus);
       this.listeners = new AbortController(); const {signal} = this.listeners;
       document.addEventListener('selectionchange',this.selectionChanged,{signal});
       document.addEventListener('pointerdown',this.beginSelection,{capture:true,signal});
@@ -640,17 +958,17 @@
       app.addEventListener('pointermove',this.inspectOffer,{signal});
       app.addEventListener('pointerleave',event => {
         if (event.pointerType !== 'mouse') return;
-        this.offerPointer = undefined; this.setOfferHover(false); this.hideNote();
+        this.offerPointer = undefined; this.setOfferHover(false); this.hideMarkActions();
       },{signal});
-      app.addEventListener('click',this.tapNote,{capture:true,signal});
+      app.addEventListener('click',this.tapDraftMark,{capture:true,signal});
       app.addEventListener('contextmenu',this.referenceContext,{signal});
       app.addEventListener('scroll',event => {
         if (event.target === this.input || event.target === app.sessions?.attachments) return;
         if (this.referenceTrigger && event.target.contains?.(this.referenceTrigger)) this.closeReferenceMenu();
-        if (event.target !== this.note) this.hideNote();
+        if (event.target !== this.note) this.hideMarkActions();
         this.refresh();
       },{capture:true,signal});
-      window.addEventListener('resize',this.hideNote,{signal});
+      window.addEventListener('resize',this.hideMarkActions,{signal});
       window.addEventListener('resize',() => this.closeReferenceMenu(),{signal});
       window.addEventListener('resize',this.refresh,{signal});
       window.visualViewport?.addEventListener('resize',this.refresh,{signal});
@@ -658,7 +976,7 @@
       if (window.CSS?.highlights && typeof MutationObserver === 'function') {
         this.observer = new MutationObserver(records => {
           const preview = this.app.filesPanel?.content, chat = this.app.sessions?.body;
-          if (this.draftAnnotations.length && records.some(({target}) => preview?.contains(target) || chat?.contains(target))) this.paintDrafts();
+          if (this.draftMarks.length && records.some(({target}) => preview?.contains(target) || chat?.contains(target))) this.paintDrafts();
         });
         this.observer.observe(app,{subtree:true,childList:true,characterData:true});
       }
@@ -670,9 +988,9 @@
     beginSelection = event => {
       if (this.referenceMenu.contains(event.target) || this.app.tooltips?.tip.contains(event.target)) return;
       this.closeReferenceMenu();
-      if (event.button !== 0 || this.selectionActions.contains(event.target) || this.note.contains(event.target) || this.form.contains(event.target)) return;
+      if (event.button !== 0 || this.selectionActions.contains(event.target) || this.markActions.contains(event.target) || this.form.contains(event.target)) return;
       clearTimeout(this.settleTimer); this.touchSettling = event.pointerType === 'touch'; this.offerPointer = undefined;
-      this.pointer = event.pointerId; this.dismissedRange = undefined; this.hideOffer(); this.hideNote();
+      this.pointer = event.pointerId; this.dismissedRange = undefined; this.hideOffer(); this.hideMarkActions();
     };
     endSelection = event => {
       if (event.type !== 'blur' && this.pointer !== event.pointerId) return;
@@ -680,7 +998,7 @@
       if (event.type === 'blur') {
         clearTimeout(this.settleTimer); this.keyboard = this.touchSettling = false;
         this.offerPointer = undefined;
-        this.hideOffer(); this.hideNote(); this.closeReferenceMenu(); this.saveOnBlur();
+        this.hideOffer(); this.hideMarkActions(); this.closeReferenceMenu(); this.saveOnBlur();
         return;
       }
       if (event.pointerType === 'mouse') this.offerPointer = event;
@@ -694,7 +1012,7 @@
           || this.app.querySelector('dialog[open]')) return;
         const target = event.target;
         if (target?.closest?.('input,textarea,select,[contenteditable]:not([contenteditable=false])')) return;
-        const selected = this.selection();
+        const selected = this.selection() ?? (this.offer?.gutterRow ? this.offer : undefined);
         if (!selected?.content.clientHeight) return;
         if (target !== document.body && target !== document.documentElement && !selected.content.contains(target)) return;
         const control = target?.closest?.('button,a[href],summary,[role=button]');
@@ -704,7 +1022,7 @@
         }
         return;
       }
-      if (event.key === 'Escape') this.hideNote();
+      if (event.key === 'Escape') this.hideMarkActions();
       if (!event.shiftKey || !['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(event.key)
         || event.target.closest?.('textarea,input,[contenteditable=true]')) return;
       this.keyboard = true; this.dismissedRange = undefined; this.hideOffer();
@@ -715,6 +1033,7 @@
     };
     selectionChanged = () => {
       if (this.entry || this.pointer !== undefined || this.keyboard || this.app.tooltips?.isSelecting()) return;
+      if (this.offer?.gutterRow && window.getSelection()?.isCollapsed !== false) return;
       if (!this.touchSettling && !window.matchMedia?.('(pointer:coarse)').matches) { this.offerSelection(); return; }
       this.hideOffer(); clearTimeout(this.settleTimer);
       this.settleTimer = setTimeout(() => { this.touchSettling = false; this.offerSelection(); },210);
@@ -732,9 +1051,23 @@
       else this.dismissOfferAfter(3000);
     }
     showOffer(selected) {
-      this.offer = {...selected,range:selected.range.cloneRange(),selectedText:window.getSelection().toString()};
+      this.offer = {...selected,range:selected.range.cloneRange(),selectedText:selected.selectedText ?? window.getSelection().toString()};
       this.offerSize.observe(selected.content);
       this.refresh();
+    }
+    offerPreviewLine(row,files) {
+      this.hideOffer(); this.hideMarkActions();
+      if (this.entry) return;
+      const task = this.app.sessions?.annotationTask(), tab = files.tabs.get(files.activeKey);
+      const source = row.querySelector(codeText);
+      const directory = files.previewRoot(tab?.source);
+      if (!task || !tab || !source || (!directory && !absoluteFilePath(tab.path))) return;
+      const text = source.textContent;
+      const range = document.createRange(); range.selectNodeContents(source);
+      this.showOffer({range,backward:false,content:files.content,preview:row.closest('pre.code'),anchorKind:tab.kind,
+        tab,directory,task,selectedText:text,codeRows:[{source,range,text}],gutterRow:row});
+      if (this.offerPointer?.target && previewCodeLine(this.offerPointer.target) === row) this.setOfferHover(true);
+      else this.dismissOfferAfter(3000);
     }
     dismissOfferAfter(delay) {
       clearTimeout(this.offerTimer);
@@ -757,7 +1090,9 @@
       const tooltips = this.app.tooltips;
       if (tooltips?.visible && this.selectionActions.contains(tooltips.visible)
         && (tooltips.isSelecting() || tooltips.tip.contains(point.target))) return true;
-      return point.target && (this.selectionActions.contains(point.target) || this.pointerInSelection(point,this.offer.range,this.offer.content));
+      return point.target && (this.selectionActions.contains(point.target)
+        || this.offer.gutterRow && previewCodeLine(point.target) === this.offer.gutterRow
+        || this.pointerInSelection(point,this.offer.range,this.offer.content));
     }
     inspectOffer = event => {
       if (event.pointerType !== 'mouse' || event.buttons) return;
@@ -773,61 +1108,86 @@
           }
         }
       }
-      if (this.offerHovered) this.hideNote(); else this.inspectNote(event);
+      if (this.offerHovered) this.hideMarkActions(); else this.inspectMarkActions(event);
     };
-    noteAt(event) {
-      if (this.entry || this.pointer !== undefined || !this.visibleAnnotations.length) return;
+    draftMarkAt(event) {
+      if (this.entry || this.pointer !== undefined || !this.visibleMarks.length) return;
       const {clientX:x,clientY:y,target} = event, source = target.closest?.(codeText);
-      for (const mark of this.visibleAnnotations) {
+      let note, reference, anchor;
+      for (const mark of this.visibleMarks) {
+        if (mark.isReference ? reference : note) continue;
         if (!mark.content.contains(target)) continue;
         const range = mark.codeRows ? mark.codeRows.find(row => row.source === source)?.range : mark.range;
         if (!range?.intersectsNode(target)) continue;
-        for (const rect of range.getClientRects()) {
-          if (rect.width && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom+2) {
-            return {mark,anchor:{left:x-10,top:rect.top,bottom:rect.bottom}};
-          }
-        }
+        const rect = [...range.getClientRects()].find(rect => rect.width && x >= rect.left && x <= rect.right
+          && y >= rect.top && y <= rect.bottom+3);
+        if (!rect) continue;
+        if (mark.isReference) reference = mark; else note = mark;
+        anchor ??= {left:x-10,top:rect.top,bottom:rect.bottom};
+        if (note && reference) break;
       }
+      if (anchor) return {note,reference,anchor};
     }
-    showNote({mark,anchor}) {
-      this.noteMark = mark;
-      this.note.textContent = mark.note;
-      this.position(this.note,mark,false,anchor);
+    showMarkActions({note,reference,anchor}) {
+      this.noteMark = note; this.referenceMark = reference;
+      this.note.hidden = !note; this.removeReference.hidden = !reference;
+      this.note.textContent = note?.note || '';
+      this.position(this.markActions,note ?? reference,false,anchor);
     }
-    hideNote = () => {
-      clearTimeout(this.noteTimer); this.noteTimer = undefined;
-      this.noteMark = undefined;
-      if (!this.note.hidden) this.note.hidden = true;
+    hideMarkActions = () => {
+      clearTimeout(this.markTimer); this.markTimer = undefined;
+      this.noteMark = this.referenceMark = undefined;
+      if (!this.markActions.hidden) this.markActions.hidden = true;
+      this.note.hidden = this.removeReference.hidden = true;
     };
-    inspectNote = event => {
+    inspectMarkActions = event => {
       if (event.pointerType !== 'mouse' || event.buttons) return;
-      if (this.note.contains(event.target)) {
-        clearTimeout(this.noteTimer); this.noteTimer = undefined; return;
+      if (this.markActions.contains(event.target)) {
+        clearTimeout(this.markTimer); this.markTimer = undefined; return;
       }
-      const hit = this.noteAt(event);
+      const hit = this.draftMarkAt(event);
       if (hit) {
-        clearTimeout(this.noteTimer); this.noteTimer = undefined;
-        if (this.note.hidden || this.noteMark?.id !== hit.mark.id) this.showNote(hit);
-      } else if (this.noteMark && !this.noteTimer) this.noteTimer = setTimeout(this.hideNote,220);
+        clearTimeout(this.markTimer); this.markTimer = undefined;
+        if (this.markActions.hidden || this.noteMark?.id !== hit.note?.id || this.referenceMark?.id !== hit.reference?.id) this.showMarkActions(hit);
+      } else if (!this.markActions.hidden && !this.markTimer) this.markTimer = setTimeout(this.hideMarkActions,220);
     };
-    tapNote = event => {
-      if (event.pointerType !== 'touch' || this.note.contains(event.target) || window.getSelection()?.isCollapsed === false) return;
-      const hit = this.noteAt(event);
+    tapDraftMark = event => {
+      if (event.pointerType !== 'touch' || this.markActions.contains(event.target) || window.getSelection()?.isCollapsed === false) return;
+      const hit = this.draftMarkAt(event);
       if (!hit) return;
       event.preventDefault(); event.stopPropagation();
-      this.showNote(hit);
+      this.showMarkActions(hit);
     };
+    cancelReference() {
+      const sessions = this.app.sessions, mark = this.referenceMark;
+      if (!mark || sessions?.annotationTask() !== this.draftTask) return;
+      const focused = document.activeElement === this.removeReference;
+      sessions.removeImage(this.draftTask,mark.id,{focus:false}); this.hideMarkActions();
+      if (focused) mark.content.focus({preventScroll:true});
+      this.showReferenceStatus(undefined,'已取消引用');
+    }
     selectionReference(selected) {
       if (!selected) return;
       const quote = selected.selectedText ?? window.getSelection()?.toString();
-      if (!quote?.trim()) return;
-      if (selected.label) return {label:selected.label,turn:selected.turn,quote};
-      return annotationQuote({...selected,selectedText:quote}) ?? {...fileReference(selected.directory,selected.tab.path),quote};
+      if (typeof quote !== 'string' || (!quote.trim() && !selected.gutterRow)) return;
+      const anchor = draftSelectionAnchor(selected);
+      if (selected.label) return {label:selected.label,turn:selected.turn,quote,anchor};
+      const {tab,directory} = selected;
+      const first = selected.codeRows?.[0];
+      if (first?.source.parentElement.id) {
+        anchor.row = first.source.parentElement.id;
+        anchor.column = annotationAnchor(first.range,first.source,anchor.kind).start;
+      }
+      const source = annotationQuote({...selected,selectedText:quote}) ?? {...fileReference(directory,tab.path),quote};
+      return {...source,quote:quote.trim() ? source.quote : undefined,anchor};
     }
     addReference(reference,task) {
       if (!reference || !task) { this.showReferenceStatus('无法添加这个引用。'); return; }
       this.hideOffer();
-      this.showReferenceStatus(this.app.sessions.addReference(reference,task));
+      const error = this.app.sessions.addReference(reference,task);
+      const selection = !error && reference.anchor?.text && window.getSelection();
+      if (selection?.rangeCount && selection.getRangeAt(0).toString() === reference.anchor.text) selection.removeAllRanges?.();
+      this.showReferenceStatus(error);
     }
     showReferenceStatus(error,success = '已添加引用到草稿') {
       clearTimeout(this.referenceTimer);
@@ -850,7 +1210,7 @@
       const directoryRow = target.closest('.file-navigation details:is([data-directory],[data-filter-directory]) > summary');
       const directoryControl = target.closest('[data-reference-directory]');
       const inPreview = !files.hidden && files.renderedKey === files.activeKey && files.content.contains(target);
-      if (!task && !inPreview && !contextTab) return;
+      if (!task && !inPreview && !contextTab && !directoryRow) return;
       let reference, trigger, location;
       if (fileRow && !fileRow.disabled) {
         reference = fileReference(files.previewRoot(files.explorerDirectory),fileRow.dataset.filePath,fileRow.dataset.originalPath);
@@ -866,7 +1226,9 @@
         const tab = files.tabs.get(tabRow?.dataset.key ?? files.activeKey);
         if (tab?.kind === 'web') reference = {url:tab.path,label:tab.pageTitle};
         else if (['file','diff'].includes(tab?.kind)) {
-          reference = fileReference(files.previewRoot(tab.source),tab.path,tab.original);
+          const directory = files.previewRoot(tab.source);
+          reference = fileReference(directory,tab.path,tab.original);
+          if (reference) reference.anchor = draftDiffSource(tab,directory);
           if (inPreview && reference) {
             location = previewFileLocation(target,reference);
             const selection = this.selection();
@@ -879,6 +1241,13 @@
       if (task && reference) {
         const label = reference.url ? '引用该网页' : reference.quote ? '引用该选区' : reference.directory ? '引用该路径' : '引用该文件';
         items.push(['quote',label,() => this.addReference(reference,task)]);
+      }
+      if (directoryRow) {
+        const path = directoryRow.parentElement.dataset.directory;
+        if (path) {
+          items.push(['searchText','在此目录中搜索',() => files.projectSearch.scope(path,false)]);
+          items.push(['close','排除此目录',() => files.projectSearch.scope(path,true)]);
+        }
       }
       if (contextTab) {
         const pinned = files.pinnedTabs.has(contextTab.key);
@@ -893,7 +1262,7 @@
     };
     showReferenceMenu(event,trigger,actions) {
       event.preventDefault();
-      this.closeReferenceMenu(); this.hideOffer(); this.hideNote();
+      this.closeReferenceMenu(); this.hideOffer(); this.hideMarkActions();
       const menu = this.referenceMenu;
       const items = actions.map(([name,label,action]) => {
         const button = element('button'); button.type = 'button'; button.setAttribute('role','menuitem');
@@ -954,18 +1323,17 @@
     }
     open(selected) {
       if (!selected || this.entry) return false;
-      const {label,turn,selectedText,task,content,range,codeRows,tab,preview,anchorKind} = selected;
+      const {label,turn,selectedText,task,content,range,codeRows,tab,gutterRow} = selected;
       const annotation = label ? {label,turn,quote:selectedText} : annotationQuote(selected);
-      if (!annotation?.quote.trim()) return false;
-      const anchor = annotationAnchor(range,annotationRoot(preview),anchorKind);
-      if (preview.parentElement?.classList.contains('workspace-code-scroll')) anchor.codeOnly = true;
-      this.openEditor({annotation:{...annotation,anchor},task,content,range,codeRows,tab});
+      if (!annotation || (!annotation.quote.trim() && !gutterRow)) return false;
+      const anchor = draftSelectionAnchor(selected);
+      this.openEditor({annotation:{...annotation,anchor},task,content,range,codeRows,tab,gutterRow});
       return true;
     }
     openNote() {
-      const selected = this.visibleAnnotations.find(mark => mark.id === this.noteMark?.id);
+      const selected = this.visibleMarks.find(mark => mark.id === this.noteMark?.id);
       const task = this.app.sessions?.annotationTask();
-      if (!selected || this.entry || this.note.hidden || !task || task !== this.draftTask) return;
+      if (!selected || this.entry || this.markActions.hidden || this.note.hidden || !task || task !== this.draftTask) return;
       this.openEditor({...selected,task});
     }
     openEditor(entry) {
@@ -975,8 +1343,9 @@
       this.form.setAttribute('aria-label',entry.id ? '编辑批注' : '添加批注');
       const action = entry.id ? '保存批注' : '添加到聊天';
       this.submit.setAttribute('aria-label',action); this.submit.dataset.tooltip = action;
+      if (entry.codeRows) this.app.filesPanel.renderPreviewLine();
       this.highlight('workspace-annotation-selection',entry.codeRows?.map(row => row.range) ?? [entry.range]);
-      this.hideNote();
+      this.hideMarkActions();
       this.hideOffer(); this.form.hidden = false;
       this.grow(); this.input.focus({preventScroll:true});
     }
@@ -1015,19 +1384,25 @@
       this.status.textContent = error; this.grow();
     }
     cancel() {
-      if (this.entry) this.dismissedRange = this.entry.range;
+      const entry = this.entry;
+      if (entry) this.dismissedRange = entry.range;
       this.entry = undefined;
       this.form.hidden = true; this.input.value = this.status.textContent = '';
-      this.hideOffer(); this.hideNote(); this.closeReferenceMenu(); this.highlight('workspace-annotation-selection',[]);
+      this.hideOffer(); this.hideMarkActions(); this.closeReferenceMenu(); this.highlight('workspace-annotation-selection',[]);
+      if (entry?.codeRows) this.app.filesPanel.renderPreviewLine();
     }
     highlight(name,ranges) {
       if (!window.CSS?.highlights || typeof Highlight !== 'function') return;
       if (ranges.length) CSS.highlights.set(name,new Highlight(...ranges)); else CSS.highlights.delete(name);
     }
     updateDrafts(task,attachments) {
-      if (task !== this.draftTask) this.hideNote();
+      if (task !== this.draftTask) this.hideMarkActions();
       this.draftTask = task;
-      this.draftAnnotations = attachments.flatMap(({id,annotation}) => annotation?.anchor ? [{...annotation,id}] : []);
+      this.draftMarks = attachments.flatMap(({id,annotation,reference}) => {
+        if (annotation?.anchor) return [{...annotation,id}];
+        if (reference?.quote && (reference.anchor?.text || reference.path || reference.turn)) return [{...reference,id,isReference:true}];
+        return [];
+      });
       this.paintDrafts();
     }
     paintDrafts() {
@@ -1035,33 +1410,44 @@
       const files = this.app.filesPanel, tab = files?.tabs.get(files.activeKey), sessions = this.app.sessions;
       const file = files?.renderedKey === tab?.key && ['file','diff'].includes(tab?.kind)
         ? fileReference(files.previewRoot(tab.source),tab.path)?.path : undefined;
-      const ranges = [], visible = [];
-      for (const item of [...this.draftAnnotations].reverse()) {
-        const {path,turn,anchor} = item;
+      const annotations = [], references = [], visible = [];
+      for (const item of [...this.draftMarks].reverse()) {
+        const {path,turn,anchor,isReference} = item;
+        const kind = anchor?.kind ?? (path ? (item.originalLine ? 'diff' : 'file') : 'turn');
         let root;
         if (path) {
-          if (file !== path || tab.kind !== anchor.kind) continue;
+          if (!file || projectPath(file,file) !== projectPath(path,file) || tab.kind !== kind && !tab.preview?.comparison) continue;
+          if (isReference && (anchor?.commit !== tab.commit || anchor?.patch && (tab.mode !== 'recorded' || tab.patch !== anchor.patch))) continue;
           const range = tab.preview?.sourceRange;
-          if (range && item.line) {
+          if (range && item.line && !tab.preview.diffWindow) {
             const [first,last = first] = item.line.split('–').map(Number);
             if (first < (range.contextStart ?? range.start) || last > (range.contextEnd ?? range.end)) continue;
           }
-          root = files.content.querySelector('pre.code,.markdown-body');
-        } else if (anchor.kind === 'turn') root = sessions?.turnNodes.get(turn)?.content;
-        else root = anchor.kind === 'outbox' ? sessions?.outbox : sessions?.body;
-        const range = restoreAnnotationRange(root,anchor);
+          root = files.content.querySelector('pre.code:not(.workspace-code-gutter),.markdown-body');
+        } else if (kind === 'turn') root = sessions?.turnNodes.get(turn)?.content;
+        else root = kind === 'outbox' ? sessions?.outbox : sessions?.body;
+        if (!root) continue;
+        const code = path && root.matches('.code');
+        let codeRows = code && isReference ? referenceCodeRows(root,item) : undefined;
+        const range = codeRows ? codeRows[0]?.range : restoreAnnotationRange(root,anchor?.text ? anchor : {text:item.quote,codeOnly:true});
         if (!range) continue;
-        const codeRows = path && root.matches('.code') ? annotationCodeRows(root,range) : undefined;
+        if (code && !codeRows) codeRows = annotationCodeRows(root,range);
         if (codeRows?.length === 0) continue;
         visible.push({...item,range,codeRows,content:path ? files.content : sessions.body,tab:path ? tab : undefined});
+        const ranges = isReference ? references : annotations;
         for (const part of codeRows?.map(row => row.range) ?? [range]) ranges.push(part);
       }
-      this.visibleAnnotations = visible;
-      if (this.noteMark && !visible.some(mark => mark.id === this.noteMark.id && mark.note === this.noteMark.note && mark.tab === this.noteMark.tab)) this.hideNote();
-      this.highlight('workspace-annotation-draft',ranges);
+      this.visibleMarks = visible;
+      const stillVisible = previous => !previous || visible.some(mark => mark.id === previous.id && mark.note === previous.note
+        && mark.tab === previous.tab && mark.content.contains(previous.range.startContainer));
+      if (!stillVisible(this.noteMark) || !stillVisible(this.referenceMark)) this.hideMarkActions();
+      this.highlight('workspace-annotation-draft',annotations);
+      this.highlight('workspace-reference-draft',references);
     }
     hasDraft() { return Boolean(this.entry); }
     refresh = () => {
+      const mark = this.noteMark ?? this.referenceMark;
+      if (mark && (!mark.content.isConnected || !mark.content.clientHeight)) this.hideMarkActions();
       const entry = this.entry;
       if (entry) {
         this.form.hidden = !entry.content.isConnected || !entry.content.clientHeight
@@ -1076,27 +1462,37 @@
       }
     };
     position(node,selection,editing,anchor) {
-      const {content,range,codeRows} = selection, bounds = content.getBoundingClientRect();
+      const {content,range,codeRows,gutterRow} = selection, bounds = content.getBoundingClientRect();
       const viewport = window.visualViewport, gap = 5;
       const leftEdge = viewport?.offsetLeft || 0, topEdge = viewport?.offsetTop || 0;
       const rightEdge = leftEdge+(viewport?.width || document.documentElement.clientWidth);
       const bottomEdge = topEdge+(viewport?.height || document.documentElement.clientHeight);
       const first = codeRows?.[0], last = codeRows?.at(-1);
       const contentLeft = bounds.left+content.clientLeft, contentTop = bounds.top+content.clientTop;
-      const codeLeft = editing && first ? first.source.getBoundingClientRect().left : contentLeft;
-      const minLeft = Math.max(contentLeft,leftEdge,codeLeft), maxRight = Math.min(contentLeft+content.clientWidth,rightEdge);
+      let minLeft = Math.max(contentLeft,leftEdge), maxRight = Math.min(contentLeft+content.clientWidth,rightEdge);
+      if (editing && first) {
+        const scroll = first.source.closest('.workspace-code-scroll');
+        const padding = parseFloat(window.getComputedStyle?.(first.source)?.paddingInlineStart) || 0;
+        const gutterEdge = scroll?.getBoundingClientRect().left ?? minLeft;
+        minLeft = Math.max(minLeft+gap,gutterEdge+gap,first.source.getBoundingClientRect().left+padding);
+        maxRight -= gap;
+      }
       const minTop = Math.max(contentTop,topEdge), maxBottom = Math.min(contentTop+content.clientHeight,bottomEdge);
       if (maxRight <= minLeft || maxBottom <= minTop) { node.hidden = true; return; }
       const lineStart = !editing && last && coversCodeRows(codeRows);
       let rect;
-      if (!editing) {
+      if (gutterRow) {
+        const {left} = last.source.getBoundingClientRect(), {top,bottom} = gutterRow.getBoundingClientRect();
+        rect = {left,top,bottom};
+        if (!editing && (bottom <= minTop || top >= maxBottom)) { node.hidden = true; return; }
+      } else if (!editing) {
         rect = anchor ?? (lineStart ? last.source.getBoundingClientRect() : annotationFocusRect(selection,minLeft,maxRight));
         if (!rect || rect.bottom <= minTop || rect.top >= maxBottom || !anchor && lineStart && (rect.right <= minLeft || rect.left >= maxRight)) {
           node.hidden = true; return;
         }
       } else if (first) {
-        const start = first.range.getBoundingClientRect(), end = last.range.getBoundingClientRect();
-        rect = {left:first === last ? start.left : codeLeft,top:start.top,bottom:end.bottom};
+        const left = first === last ? first.range.getBoundingClientRect().left : minLeft;
+        rect = {left,top:first.source.parentElement.getBoundingClientRect().top,bottom:last.source.parentElement.getBoundingClientRect().bottom};
       } else rect = range.getBoundingClientRect();
       node.hidden = false;
       if (anchor) node.style.maxWidth = `${Math.max(1,Math.min(360,maxRight-minLeft-2*gap))}px`;
@@ -1123,8 +1519,9 @@
     disconnect() {
       this.listeners.abort(); this.observer?.disconnect(); clearTimeout(this.settleTimer); this.cancel();
       this.highlight('workspace-annotation-draft',[]);
+      this.highlight('workspace-reference-draft',[]);
       clearTimeout(this.referenceTimer);
-      this.selectionActions.remove(); this.note.remove(); this.form.remove(); this.referenceMenu.remove(); this.referenceStatus.remove();
+      this.selectionActions.remove(); this.markActions.remove(); this.form.remove(); this.referenceMenu.remove(); this.referenceStatus.remove();
     }
   }
   const toolIcons = {
@@ -1165,6 +1562,7 @@
   };
   const tabStripSelector = '.file-tabs,.explorer-directory-tabs,.workspace-panel-tabs';
   const horizontalStripSelector = tabStripSelector+',.session-draft-images';
+  const chatScrollRegion = '.session-chat-body';
   const wheelScale = (mode,size) => mode === 1 ? 16 : mode === 2 ? size : 1;
   function scrollStripWheel(event,apply) {
     if (!event.cancelable || event.defaultPrevented || event.ctrlKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
@@ -1184,6 +1582,8 @@
       this.layer.addEventListener('pointerup',this.endDrag); this.layer.addEventListener('pointercancel',this.endDrag); this.layer.addEventListener('lostpointercapture',this.endDrag);
       this.layer.addEventListener('wheel',this.wheel,{passive:false});
       host.addEventListener('pointerover',this.pointer); host.addEventListener('pointerout',this.pointer);
+      host.addEventListener('wheel',this.chatScrollInput,{passive:true}); host.addEventListener('keydown',this.chatScrollInput);
+      host.addEventListener('touchmove',this.chatScrollInput,{passive:true}); host.addEventListener('scrollend',this.chatScrollEnded,true);
       host.addEventListener('scroll',this.scrolled,true); host.addEventListener('load',this.queue,true); window.addEventListener('resize',this.queue);
       this.observer = new window.MutationObserver(records => { if (records.some(record => !this.layer.contains(record.target))) this.queue(); });
       this.observer.observe(host,{subtree:true,childList:true,attributes:true,attributeFilter:['class','hidden','open','style','data-pane','data-view','data-file-tab','data-special-tab']});
@@ -1260,12 +1660,39 @@
       }
       if (moved) { event.preventDefault(); this.queue(); }
     };
+    chatScrollInput = event => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+      const node = event.target.closest?.(chatScrollRegion);
+      if (!node) return;
+      if (event.type === 'wheel' && !event.deltaX && !event.deltaY) return;
+      if (event.type === 'touchmove' && event.touches?.length !== 1) return;
+      if (event.type === 'keydown' && (event.target !== node || !['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Home','End',' '].includes(event.key))) return;
+      // A scroll event can also come from a script or the browser clamping the position on resize.
+      this.chatScrollIntent = {node,until:Date.now()+500,touch:event.type === 'touchmove',height:node.clientHeight,content:node.scrollHeight};
+    };
+    chatScrollEnded = event => this.clearChatScrollIntent(event.target);
+    clearChatScrollIntent(node) {
+      if (this.chatScrollIntent?.node === node) this.chatScrollIntent = undefined;
+    }
+    resetChatScroll(node) {
+      if (this.dragging?.node === node) this.endDrag();
+      this.clearChatScrollIntent(node);
+      if (this.recent.delete(node)) this.queue();
+    }
     scrolled = event => {
-      if (event.target.nodeType === 1) this.recent.set(event.target,Date.now()+900);
+      const node = event.target;
+      if (node.nodeType === 1) {
+        const now = Date.now(), intent = this.chatScrollIntent;
+        if (!node.matches(chatScrollRegion)) this.recent.set(node,now+900);
+        else if (intent?.node === node && intent.until > now && intent.height === node.clientHeight && intent.content === node.scrollHeight) {
+          this.recent.set(node,now+900);
+          if (intent.touch) intent.until = now+200;
+        }
+      }
       this.queue();
     };
     queue = () => {
-      if (!this.host.isConnected || this.frame !== undefined) return;
+      if (!this.host.isConnected || this.host.dataset.paneSwipe || this.frame !== undefined) return;
       this.frame = window.requestAnimationFrame(() => { this.frame = undefined; this.render(); });
     };
     axes(node) {
@@ -1322,7 +1749,7 @@
           const trackX = element('div',undefined,'scrollbar-track scrollbar-track-x'), trackY = element('div',undefined,'scrollbar-track scrollbar-track-y');
           box.dataset.region = node.matches(tabStripSelector) ? 'tabs' : node.classList.contains('session-draft-images') ? 'attachments'
             : node.classList.contains('content-body') ? 'content' : node.matches(codeScrollRegion) ? 'code'
-            : node.classList.contains('file-navigation') ? 'tree' : 'other';
+            : node.classList.contains('file-navigation') ? 'tree' : node.matches(chatScrollRegion) ? 'chat' : 'other';
           box.append(trackX,trackY,x,y); this.layer.append(box); entry = {box,x,y,trackX,trackY}; this.entries.set(node,entry);
           this.targets.set(trackX,{node,axis:'x'}); this.targets.set(trackY,{node,axis:'y'});
         }
@@ -1354,7 +1781,10 @@
       this.layer.removeEventListener('pointerup',this.endDrag); this.layer.removeEventListener('pointercancel',this.endDrag); this.layer.removeEventListener('lostpointercapture',this.endDrag);
       this.layer.removeEventListener('wheel',this.wheel);
       this.host.removeEventListener('pointerover',this.pointer); this.host.removeEventListener('pointerout',this.pointer);
+      this.host.removeEventListener('wheel',this.chatScrollInput); this.host.removeEventListener('keydown',this.chatScrollInput);
+      this.host.removeEventListener('touchmove',this.chatScrollInput); this.host.removeEventListener('scrollend',this.chatScrollEnded,true);
       this.host.removeEventListener('scroll',this.scrolled,true); this.host.removeEventListener('load',this.queue,true); window.removeEventListener('resize',this.queue);
+      this.chatScrollIntent = undefined;
       this.hovered.clear(); this.recent.clear(); this.entries.clear();
     }
   }
@@ -1497,7 +1927,7 @@
     click = event => {
       const node = this.control(event.target);
       if (node === this.tip || this.hasSelection()) return;
-      if (node?.matches('[data-annotation-tooltip],[data-tooltip-on-click]')) {
+      if (node?.matches(':is([data-annotation-tooltip],[data-tooltip-on-click]):not([data-tooltip-hover-only])')) {
         this.focused = node; this.schedule(node,0);
       } else this.dismiss();
     };
@@ -1763,6 +2193,10 @@
       if (!files.locateButton.disabled) add('reveal-file','定位当前文件','Reveal Active File in Explorer',
         () => this.showFiles(panel => { void panel.revealCurrentFile(); },true));
       if (sessions?.csrf) add('new-task','新建任务','New Task',() => sessions.openNewTask(),true);
+      if (sessions?.pet?.life) add('pet-settings','kaka 设置','Pet settings',()=>sessions.pet.life.panel.open());
+      if (sessions?.pet?.life && !sessions.pet.hidden) add('pet-view',sessions.pet.life.habitat.enabled?'退出宠物视角':'宠物视角','Pet view',()=>sessions.pet.life.habitat.toggle());
+      if (sessions?.pet) add('workspace-pet',sessions.pet.hidden ? '显示 AgentBot 宠物' : 'AgentBot 宠物设置',
+        sessions.pet.hidden ? 'Show AgentBot Pet' : 'AgentBot Pet Settings',() => sessions.pet.settings());
       if (sessions) {
         add('tasks','打开任务列表','Show Tasks',() => this.app.navigate(() => {
           this.app.selectPane('tasks');
@@ -1959,7 +2393,7 @@
     }
   }
   const fileFindHistoryKey = 'agentbot-workspace-file-find-history';
-  const fileFindQueryLimit = 1024, fileFindHistoryLimit = 50, diffFindPageSize = 64;
+  const fileFindQueryLimit = 1024, fileFindHistoryLimit = 50;
   const validFileFindQuery = value => typeof value === 'string' && value.length > 0
     && value.length <= fileFindQueryLimit && !/[\r\n\x00]/u.test(value);
   const readFileFindHistory = () => {
@@ -1971,34 +2405,95 @@
       this.files = files;
       const form = this.form = element('form',undefined,'workspace-file-find');
       form.hidden = true; form.setAttribute('role','search'); form.setAttribute('aria-label','查找文件内容');
+      const field = element('div',undefined,'workspace-file-find-field');
       const input = this.input = element('input'); input.type = 'text'; input.maxLength = fileFindQueryLimit;
       input.placeholder = '在文件中查找'; input.setAttribute('aria-label',input.placeholder);
       input.setAttribute('aria-keyshortcuts',applePlatform?'Meta+F':'Control+F');
+      this.options = {};
+      const modes = element('div',undefined,'workspace-file-find-modes');
+      modes.setAttribute('role','group'); modes.setAttribute('aria-label','查找选项');
+      for (const [option,label,tooltip] of [['matchCase','Aa','区分大小写'],['wholeWord','ab','全词匹配'],['regex','.*','使用正则表达式']]) {
+        const button = element('button',label,'workspace-file-find-mode');
+        button.type = 'button'; button.setAttribute('aria-label',tooltip); button.dataset.tooltip = tooltip;
+        button.setAttribute('aria-pressed','false');
+        button.onclick = () => {
+          const pressed = this.options[option] = !this.options[option];
+          button.setAttribute('aria-pressed',String(pressed));
+          this.query(false);
+          this.input.focus({preventScroll:true});
+        };
+        modes.append(button);
+      }
+      field.append(input,modes);
       const counter = this.counter = element('output',undefined,'workspace-file-find-count');
       counter.setAttribute('role','status'); counter.setAttribute('aria-atomic','true');
-      this.previous = iconControl('button','up','上一项匹配');
-      this.next = iconControl('button','down','下一项匹配');
+      this.previous = iconControl('button','chevronUp','上一项匹配');
+      this.next = iconControl('button','chevronDown','下一项匹配');
       const close = iconControl('button','close','关闭文件查找');
       this.previous.onclick = () => this.step(-1);
       this.next.onclick = () => this.step(1);
       close.onclick = () => this.close(true);
       const excerpt = this.excerpt = element('div',undefined,'workspace-file-find-excerpt'); excerpt.hidden = true;
-      form.append(input,counter,this.previous,this.next,close,excerpt); files.content.after(form);
+      form.append(field,counter,this.previous,this.next,close,excerpt); files.content.after(form);
       input.oninput = () => { this.historyNavigation = undefined; this.query(); };
       form.onsubmit = event => event.preventDefault();
       files.content.parentElement.addEventListener('keydown',event => this.handleKey(event));
     }
     get activeTab() { return this.files.tabs.get(this.files.activeKey); }
+    get nearbySearch() { return this.state?.tab === this.activeTab ? this.state : undefined; }
+    focusedOrigin() {
+      const {content,previewCaret,previewLine} = this.files, selection = window.getSelection?.();
+      const selected = selection?.rangeCount && selection.getRangeAt(0);
+      const range = selected && content.contains(selected.startContainer) ? selected : previewCaret?.range ?? this.selectionRange;
+      const node = range && content.contains(range.startContainer) ? selectionElement(range.startContainer) : undefined;
+      const row = node && previewCodeLine(node);
+      const focus = row ?? (previewLine && content.contains(previewLine) ? previewLine : undefined);
+      const view = content.getBoundingClientRect();
+      const rect = (node && range.getBoundingClientRect?.()) ?? focus?.getBoundingClientRect();
+      if (rect && view.height && (rect.bottom <= view.top || rect.top >= view.bottom || rect.right < view.left || rect.left >= view.right)) return;
+      const block = node?.closest('.markdown-body [data-source-start]');
+      if (block) return {line:Number(block.dataset.sourceStart),column:0};
+      const root = row?.querySelector(codeText) ?? node?.closest('pre.code > code');
+      const column = root && Number.isInteger(range.startOffset) ? previewCaretOffset(root,range) ?? 0 : 0;
+      if (focus?.id && /^[LD]\d+$/u.test(focus.id)) return {id:focus.id,line:Number(focus.id.slice(1)),column,after:Boolean(root)};
+      if (root) return {line:1,column,after:true};
+    }
+    viewportOrigin(backward = false) {
+      const {content} = this.files, preview = this.tab.preview, range = preview?.sourceRange;
+      if (!content.clientHeight) return;
+      const root = preview?.code?.firstElementChild ?? content.querySelector('.markdown-body');
+      if (!root) return;
+      // Ignore rows where only the space above or below the text is visible.
+      const inset = Math.min(content.clientHeight/2,parseFloat(window.getComputedStyle?.(root).lineHeight)/2 || 0);
+      const column = backward ? Number.MAX_SAFE_INTEGER : 0;
+      if (range) {
+        const y = content.scrollTop+(backward ? content.clientHeight-inset : inset);
+        const line = Math.floor(this.files.sourceGeometry(range).lineAt(y));
+        if (preview.diffWindow) {
+          const row = preview.comparison.rows.find(row => row.previewIndex+1 >= line);
+          if (row) return {id:row.id,line:Number(row.id.slice(1)),column};
+        }
+        return {line:Math.max(1,Math.min(range.total,line)),column};
+      }
+      const view = content.getBoundingClientRect();
+      const visible = nearbyPreviewBlocks(root.children,view.top+inset,view.bottom-inset);
+      const row = backward ? [...visible].at(-1) : visible.next().value;
+      if (row?.dataset.sourceStart) return {line:Number(backward ? row.dataset.sourceEnd : row.dataset.sourceStart),column};
+      if (row && /^[LD]\d+$/u.test(row.id)) return {id:row.id,line:Number(row.id.slice(1)),column};
+    }
     selectedQuery() {
+      this.selectionRange = undefined;
       const selection = window.getSelection?.(), content = this.files.content;
       if (!selection?.rangeCount || selection.isCollapsed) return;
-      const {startContainer,endContainer} = selection.getRangeAt(0);
+      const range = selection.getRangeAt(0), {startContainer,endContainer} = range;
       if (!content.contains(startContainer) || !content.contains(endContainer)) return;
       const start = selectionElement(startContainer)?.closest('pre.code .line');
       const end = selectionElement(endContainer)?.closest('pre.code .line');
       if (start !== end) return;
       const text = selection.toString();
-      if (validFileFindQuery(text)) return text;
+      if (!validFileFindQuery(text)) return;
+      this.selectionRange = range.cloneRange?.() ?? range;
+      return text;
     }
     handleKey(event) {
       if (event.defaultPrevented || event.isComposing) return;
@@ -2006,14 +2501,18 @@
         const tab = this.activeTab;
         if (!['file','diff'].includes(tab?.kind) || !this.files.hasTextPreview()) return;
         event.preventDefault(); event.stopPropagation();
-        const selected = this.form.contains(event.target) ? undefined : this.selectedQuery();
+        const fromPreview = !this.form.contains(event.target);
+        const selected = fromPreview && this.selectedQuery();
         if (this.form.hidden) {
           this.tab = tab; this.form.hidden = false; this.update('0 / 0');
         }
-        if (selected && selected !== this.input.value) {
-          this.input.value = selected; this.historyNavigation = undefined; this.query();
+        if (selected) {
+          this.input.value = this.options.regex ? workspaceFindPattern(selected,{}).source : selected;
+          this.historyNavigation = undefined; this.query(true,true);
+        } else if (fromPreview && this.input.value) {
+          this.query(false,true);
         }
-        this.input.focus(); this.input.select?.();
+        this.input.focus({preventScroll:true}); this.input.select?.();
       } else if (!this.form.hidden && event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation(); this.close(true);
       } else if (event.target === this.input && event.key === 'Enter') {
@@ -2034,115 +2533,157 @@
     }
     close(focus = false) {
       if (this.form.hidden) return;
-      this.form.hidden = true; this.input.value = ''; this.tab = undefined;
+      this.form.hidden = true; this.input.value = ''; this.tab = this.selectionRange = undefined;
+      this.input.removeAttribute('aria-invalid');
+      this.horizontalReveal = undefined;
+      this.form.removeAttribute('data-bottom');
       this.historyNavigation = undefined;
       this.reset();
       if (focus) this.files.content.focus({preventScroll:true});
     }
     reset() {
       clearTimeout(this.timer);
+      this.clearPulse();
       this.state?.controller?.abort(); this.state = undefined;
       this.paint();
     }
-    query(remember = true) {
+    query(remember = true, nearby = false) {
       this.reset();
       const query = this.input.value;
+      this.input.removeAttribute('aria-invalid');
       if (!query) { this.update('0 / 0'); return; }
-      const state = this.state = {tab:this.tab,query,pages:new Map(),busy:true,previewRevision:this.previewRevision(this.tab)};
+      const options = {...this.options};
+      if (options.regex) {
+        try { workspaceFindPattern(query,options); }
+        catch { this.input.setAttribute('aria-invalid','true'); this.update('正则无效'); return; }
+      }
+      const state = this.state = {tab:this.tab,query,options,nearby,pages:[],busy:true,previewRevision:this.previewRevision(this.tab)};
+      this.files.previewMatches.queue();
       this.update('搜索中…');
       this.timer = setTimeout(() => {
         if (remember && validFileFindQuery(query)) {
           const history = readFileFindHistory().filter(item => item !== query);
           put(fileFindHistoryKey,[query,...history].slice(0,fileFindHistoryLimit));
         }
-        void this.go(state,0);
+        state.origin = this.focusedOrigin() ?? this.viewportOrigin();
+        this.initialOrigin = undefined;
+        void this.go(state,0,{jump:!nearby,origin:state.origin});
       },150);
     }
     update(text) {
       if (this.counter.textContent !== text) {
         this.counter.textContent = text; this.counter.dataset.tooltip = text;
       }
-      this.previous.disabled = this.next.disabled = this.state?.busy || !(this.state?.total > 1);
+      this.previous.disabled = this.next.disabled = !this.canStep();
     }
-    previewRevision(tab) { return tab.kind === 'diff' ? tab.preview : tab.preview?.fileRevision; }
+    previewRevision(tab) { return tab.preview?.diffWindow?.revision ?? (tab.preview?.comparison || tab.kind === 'diff' ? tab.preview : tab.preview?.fileRevision); }
     refresh(tab) {
       const state = this.state, revision = this.previewRevision(tab);
       if (!state || state.tab !== tab || state.busy || !revision || revision === state.previewRevision) return;
       state.previewRevision = revision;
       if (revision === state.resultsRevision) return;
-      state.pages.clear();
-      void this.go(state,state.index ?? 0,false);
+      state.pages.length = 0;
+      void this.go(state,state.index ?? 0,{jump:false,origin:state.index === undefined ? state.origin : undefined});
     }
     step(direction) {
       const state = this.state;
-      if (state?.busy || !(state?.total > 1) || state.tab.kind === 'diff' && !this.files.hasTextPreview()) return;
-      void this.go(state,(state.index+direction+state.total)%state.total);
-    }
-    diffPage(preview,query,page) {
-      const code = preview?.code?.firstElementChild;
-      const targets = code?.parentElement.classList.contains('git-diff') ? code.querySelectorAll('.diff-text') : code ? [code] : [];
-      const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/gu,'\\$&'),'giu');
-      const matches = [], start = page*diffFindPageSize, end = start+diffFindPageSize;
-      let total = 0;
-      for (const target of targets) {
-        const text = target.textContent;
-        pattern.lastIndex = 0;
-        for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
-          if (total >= start && total < end) matches.push({target,column:match.index,value:match[0]});
-          total++;
+      if (!this.canStep() || state.tab.kind === 'diff' && !this.files.hasTextPreview()) return;
+      const content = this.files.content;
+      if (Math.abs(content.scrollTop-state.scrollTop) > 1) {
+        const hit = state.match && this.row(state.match)?.getBoundingClientRect(), view = content.getBoundingClientRect();
+        if (!hit || hit.bottom <= view.top || hit.top >= view.bottom) {
+          const backward = direction < 0, origin = this.viewportOrigin(backward);
+          if (origin) { void this.go(state,0,{origin,backward,pulse:true}); return; }
         }
       }
-      return {matches,start,total,pageSize:diffFindPageSize};
+      const index = state.index === undefined
+        ? state.firstIndex + (direction < 0 ? -1 : state.skipSelected ? 1 : 0)
+        : state.index+direction;
+      void this.go(state,(index+state.total)%state.total,{pulse:true});
     }
-    async go(state,index,jump = true) {
-      const {tab,query,pages} = state;
-      const diff = tab.kind === 'diff';
+    canStep() {
+      const state = this.state;
+      return !state?.busy && (state?.total > 1 || state?.total === 1 && state.index === undefined);
+    }
+    diffPage(preview,query,options,page,origin,signal) {
+      const code = preview?.code?.firstElementChild;
+      const targets = code?.parentElement.classList.contains('git-diff') ? [...code.querySelectorAll('.diff-text')] : code ? [code] : [];
+      const rows = targets.map(target => ({id:target === code ? origin?.id : target.parentElement.id,text:target.textContent}));
+      const targetMatches = result => ({...result,matches:result.matches.map(({row,column,value}) => ({target:targets[row],column,value}))});
+      return options.regex ? runWorkspaceRegex({rows,query,options,page,origin},signal).then(targetMatches)
+        : targetMatches(workspaceFindRows(rows,query,options,page,origin));
+    }
+    async go(state,index,options) {
+      const {jump = true,pulse = false,origin} = options;
+      if (jump) this.clearPulse();
+      const {tab,query,options:searchOptions,pages} = state;
+      const diff = Boolean(tab.preview?.comparison) || tab.kind === 'diff';
+      const previewAtStart = tab.preview;
       const controller = state.controller = new AbortController();
       const current = () => this.state === state && this.activeTab === tab && state.controller === controller;
       state.busy = true; this.update(jump ? '搜索中…' : this.counter.textContent);
       try {
         const page = state.pageSize ? Math.floor(index/state.pageSize) : 0;
-        let results = pages.get(page);
+        // The first window can start at the caret, between ordinary result page boundaries.
+        let results = !origin && pages.find(item => index >= item.start && index < item.start+item.matches.length);
         if (!results) {
-          results = diff ? this.diffPage(tab.preview,query,page)
-            : await this.files.request('find',{entry:tab.path,find:query,page},controller,undefined,undefined,this.files.previewApi(tab.source));
+          if (diff && !previewAtStart?.diffWindow) {
+            const found = this.diffPage(tab.preview,query,searchOptions,page,origin,controller.signal);
+            results = searchOptions.regex ? await found : found;
+          } else {
+            const params = {entry:tab.path,find:query,page,line:origin?.line,findColumn:origin?.column,
+              findCase:searchOptions.matchCase?'1':undefined,findWord:searchOptions.wholeWord?'1':undefined,findRegex:searchOptions.regex?'1':undefined};
+            if (previewAtStart?.diffWindow) Object.assign(params,this.files.diffWindowParams(tab,undefined,origin?.id));
+            results = await this.files.request(diff?'diff':'find',params,controller,undefined,undefined,this.files.previewApi(tab.source));
+          }
           if (!current()) return;
-          const revision = diff ? tab.preview : results.fileRevision;
-          if (revision !== state.resultsRevision) pages.clear();
+          if (diff && tab.preview !== previewAtStart) return await this.go(state,index,options);
+          const revision = diff ? this.previewRevision(tab) : results.fileRevision;
+          if (revision !== state.resultsRevision) pages.length = 0;
           state.resultsRevision = revision;
-          if (pages.size >= 3) pages.delete(pages.keys().next().value);
-          pages.set(page,results);
+          if (pages.length >= 3) pages.shift();
+          pages.push(results);
         }
         state.pageSize = results.pageSize; state.total = results.total;
+        if (origin) index = results.focusIndex ?? 0;
         const match = results.matches[index-results.start];
+        const atFocus = origin?.after && match && match.column <= origin.column && origin.column < match.column+match.value.length
+          && (diff ? match.id ? match.id === origin.id : match.target === tab.preview.code.firstElementChild || match.target.parentElement.id === origin.id : match.line === origin.line);
+        if (!jump && state.nearby && state.index === undefined) {
+          state.firstIndex = index;
+          state.skipSelected = atFocus;
+          state.scrollTop = this.files.content.scrollTop;
+          this.update(`0 / ${state.total}`); return;
+        }
+        if (jump && (atFocus || options.backward) && state.total > 1) {
+          const direction = options.backward ? -1 : 1;
+          return await this.go(state,(index+direction+state.total)%state.total,{jump,pulse});
+        }
         if (!match) {
-          if (index && state.total) { pages.clear(); return await this.go(state,0,jump); }
+          if (index && state.total) { pages.length = 0; return await this.go(state,0,{jump,pulse}); }
           state.match = undefined; this.paint(); this.update('0 / 0'); return;
         }
         const preview = tab.preview, row = this.row(match);
-        if (jump && !diff && !row && (!preview?.sourceRange || match.line <= preview.sourceRange.total)) {
+        if (jump && match.id && !row && preview?.diffWindow) {
+          state.match = undefined;
+          await this.files.revealDiffRow(tab,match.id,controller);
+          if (!current()) return;
+        } else if (jump && !diff && !row && (!preview?.sourceRange || match.line <= preview.sourceRange.total)) {
           state.match = undefined;
           await this.files.revealFileFind(tab,match.line,controller);
           if (!current()) return;
         }
+        if (jump && match.target) tab.preview?.comparison?.reveal(match.target.parentElement);
         state.index = index; state.match = match;
         const range = this.paint(), target = this.row(match);
         this.update(`${index+1} / ${state.total}`);
         if (!jump) return;
-        target?.scrollIntoView({block:'center',inline:'nearest'});
-        if (range?.getBoundingClientRect) {
-          const scroller = this.files.previewScroll, viewport = scroller.getBoundingClientRect(), hit = range.getBoundingClientRect();
-          if (diff && target === tab.preview?.code?.firstElementChild) {
-            const content = this.files.content;
-            content.scrollTop += hit.top+hit.height/2-content.getBoundingClientRect().top-content.clientHeight/2;
-          }
-          if (hit.left < viewport.left || hit.right > viewport.right) {
-            scroller.scrollLeft += hit.left-viewport.left-12;
-          }
-        }
+        this.revealMatch(target,range);
+        state.scrollTop = this.files.content.scrollTop;
+        if (pulse) this.pulseMatch(range);
         this.files.saveScroll(); this.files.queuePersist();
       } catch (error) {
-        if (current() && jump) { state.total = 0; state.match = undefined; this.paint(); this.update(error.message); }
+        if (current() && (jump || state.nearby)) { state.total = 0; state.match = undefined; this.paint(); this.update(error.message); }
       } finally {
         if (current()) {
           state.busy = false; this.update(this.counter.textContent); this.files.queueSourceWindow(); this.refresh(tab);
@@ -2150,12 +2691,78 @@
         }
       }
     }
+    revealMatch(target,range) {
+      const {content,previewScroll} = this.files;
+      const scrollLeft = previewScroll.scrollLeft;
+      const previous = this.horizontalReveal;
+      const preferred = previous && previous.last === scrollLeft ? previous.preferred : scrollLeft;
+      const matchBounds = range?.getBoundingClientRect?.();
+      const hit = matchBounds?.height ? matchBounds : target?.getBoundingClientRect();
+      const view = content.getBoundingClientRect();
+      if (!hit?.height || !content.clientHeight) {
+        target?.scrollIntoView({block:'center',inline:'nearest'});
+        if (previewScroll.scrollLeft !== scrollLeft) previewScroll.scrollLeft = scrollLeft;
+      } else if (hit.top < view.top || hit.bottom > view.bottom) {
+        content.scrollTop += hit.top+hit.height/2-view.top-content.clientHeight/2;
+      }
+      let result = range?.getBoundingClientRect?.();
+      if (!result?.height) return;
+      const viewport = previewScroll.getBoundingClientRect();
+      const left = viewport.left + previewScroll.clientLeft;
+      const right = left + previewScroll.clientWidth;
+      const startDelta = result.left - left, endDelta = result.right - right;
+      if ((startDelta < 0 && endDelta < 0) || (endDelta > 0 && startDelta > 0)) {
+        // A wide match can move the viewport. Reuse the user's original offset when it can show the next hit.
+        const preferredDelta = preferred - scrollLeft;
+        if (startDelta >= preferredDelta && endDelta <= preferredDelta) {
+          previewScroll.scrollLeft = preferred;
+        } else if (startDelta < 0) {
+          previewScroll.scrollLeft += Math.floor(Math.max(startDelta,endDelta));
+        } else {
+          previewScroll.scrollLeft += Math.ceil(Math.min(startDelta,endDelta));
+        }
+        result = range.getBoundingClientRect();
+      }
+      this.horizontalReveal = {preferred,last:previewScroll.scrollLeft};
+      const bar = this.form.getBoundingClientRect();
+      if (result.left < bar.right && result.right > bar.left && result.top < bar.bottom && result.bottom > bar.top) {
+        this.form.toggleAttribute('data-bottom');
+      }
+    }
+    clearPulse() {
+      this.pulse?.remove(); this.pulse = undefined;
+    }
+    pulseMatch(range) {
+      if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+      if (!this.excerpt.hidden) {
+        this.excerpt.querySelector('mark')?.classList.add('workspace-file-find-pulse');
+        return;
+      }
+      const hit = range?.getBoundingClientRect?.();
+      if (!hit?.width || !hit.height) return;
+      // Keep the ring in the same scroll region without touching syntax or selection nodes.
+      const host = range.startContainer.parentElement.closest('.workspace-code-scroll') ?? this.files.content;
+      const box = host.getBoundingClientRect();
+      const ring = this.pulse = element('span',undefined,'workspace-file-find-pulse');
+      ring.setAttribute('aria-hidden','true');
+      Object.assign(ring.style,{
+        left:`${hit.left-box.left+host.scrollLeft-host.clientLeft}px`,
+        top:`${hit.top-box.top+host.scrollTop-host.clientTop}px`,
+        width:`${hit.width}px`,height:`${hit.height}px`,
+      });
+      const finish = () => { if (this.pulse === ring) this.clearPulse(); };
+      ring.addEventListener('animationend',finish);
+      ring.addEventListener('animationcancel',finish);
+      host.append(ring);
+    }
     row(match) {
+      if (match.id) return this.files.content.querySelector('pre.code #'+match.id+' .diff-text');
       if (match.target) return this.files.content.contains(match.target) ? match.target : undefined;
       return this.files.content.querySelector(`pre.code #L${match.line} .line-text`);
     }
     paint() {
       if (window.CSS?.highlights) CSS.highlights.delete('workspace-file-find');
+      this.files.previewMatches?.queue();
       this.excerpt.hidden = true;
       const match = this.state?.match;
       if (!match) return;
@@ -2209,17 +2816,20 @@
       '提交 '+commit.id.slice(0,8),commit.defaultBranch && '默认分支 '+commit.defaultBranch,
       refs && '分支或标签 '+refs].filter(Boolean).join('\n');
   }
-  function gitCommitDetails(row,commit) {
+  function gitCommitDetails(row) {
     const details = element('span',undefined,'git-commit-details');
     const labels = element('span',undefined,'git-commit-labels');
+    const subject = element('span',undefined,'git-commit-title');
+    const author = element('span',undefined,'git-commit-author');
     const ref = element('span',undefined,'git-commit-ref');
     const time = element('span',undefined,'git-commit-time');
-    labels.append(element('span',commitTitle(commit),'git-commit-title'),ref,
-      element('span',commit.author || '未知作者','git-commit-author'),time);
+    labels.append(subject,ref,author,time);
     details.append(labels); row.append(details);
-    return {ref,time};
+    return {subject,ref,author,time};
   }
   function drawGitCommitDetails(row,details,commit) {
+    details.subject.textContent = commitTitle(commit);
+    details.author.textContent = commit.author || '未知作者';
     const ref = commit.refs.find(ref => ref.head) ?? commit.refs.find(ref => ref.kind === 'branch')
       ?? commit.refs.find(ref => ref.kind === 'remote') ?? commit.refs[0];
     details.ref.hidden = !ref;
@@ -2291,7 +2901,7 @@
       options.tabIndex = -1;
       options.setAttribute('aria-label','选择 Diff 基线'); options.setAttribute('role','listbox'); options.hidden = true;
       button.setAttribute('aria-haspopup','listbox'); button.setAttribute('aria-controls',options.id);
-      searchBox.prepend(button); searchBox.append(options);
+      files.querySelector('.file-toolbar').append(button); searchBox.append(options);
       button.onclick = () => this.options.hidden ? this.open() : this.close(true);
       button.onkeydown = event => {
         if (event.key !== 'ArrowDown') return;
@@ -2304,7 +2914,7 @@
     }
     sync() {
       const api = this.files.treeApi, baseline = this.files.baselineFor(this.files.explorerDirectory);
-      this.button.hidden = !api || this.files.listMode !== 'changes';
+      this.button.hidden = !api;
       if (this.api !== api || this.button.hidden) this.close();
       this.api = api;
       const indexed = baseline?.id === indexBaseline.id;
@@ -2361,7 +2971,7 @@
       graph.setAttribute('aria-hidden','true');
       drawGitGraphTrack(graph,track,commit);
       option.append(graph);
-      const details = gitCommitDetails(option,commit);
+      const details = gitCommitDetails(option);
       drawGitCommitDetails(option,details,commit);
       if (head) {
         details.ref.textContent = 'HEAD';
@@ -2458,7 +3068,8 @@
       this.body.setAttribute('role','region'); this.body.setAttribute('aria-label','Git 提交记录');
       this.toggle.setAttribute('aria-controls',this.body.id);
       this.fileViewButton.setAttribute('aria-controls',this.body.id);
-      this.list = element('div',undefined,'git-graph-list'); this.body.append(this.list);
+      this.quotedCommit = element('div',undefined,'git-graph-quoted-commit');
+      this.list = element('div',undefined,'git-graph-list'); this.body.append(this.quotedCommit,this.list);
       header.append(this.toggle,this.branchButton,this.branchLabel,this.fileViewButton,this.branchOptions);
       this.panel.append(header,this.body,this.divider);
       files.explorerPane.append(this.panel);
@@ -2479,6 +3090,7 @@
         state.tree = !state.tree;
         this.store(); this.updateFileView();
         for (const row of state.rows.values()) if (row.details.open) row.renderFiles();
+        state.quoted?.renderFiles();
       };
       this.branchButton.onclick = () => this.branchOptions.hidden ? this.openBranches() : this.closeBranches(true);
       this.branchButton.onkeydown = event => {
@@ -2590,9 +3202,47 @@
       this.closeBranches(true);
       if (!state || branch === state.branch) return;
       state.controller.abort();
-      this.state = {...state,branch,controller:new AbortController(),commits:[],rows:new Map(),page:0,more:false,dirty:true,pending:false};
+      this.state = {...state,branch,controller:new AbortController(),commits:[],rows:new Map(),page:0,more:false,dirty:true,pending:false,quoted:undefined};
+      this.quotedCommit.replaceChildren();
       this.body.scrollTop = 0;
       this.sync();
+    }
+    revealCommit({commitId,title,author,committedAt}) {
+      const row = this.openCommitRow({commitId,title,author,committedAt});
+      if (!row) return;
+      void row.load();
+      row.title.scrollIntoView({block:'nearest'});
+    }
+    openCommitRow({commitId,title,author,committedAt}) {
+      const state = this.state;
+      if (!state || this.panel.hidden) return;
+      state.open = true; this.store(); this.sync();
+      let row = state.rows.get(commitId) || (state.quoted?.details.dataset.commit === commitId ? state.quoted : undefined);
+      if (row !== state.quoted) { this.quotedCommit.replaceChildren(); state.quoted = undefined; }
+      if (!row) {
+        const commit = {id:commitId,subject:title,author,timestamp:Date.parse(committedAt)/1000,parents:[],refs:[]};
+        row = state.quoted = this.commitRow(state,commit);
+        this.draw(row,gitGraphTrack([],commit,() => 0),commit);
+        this.quotedCommit.append(row.details);
+        if (!state.pending && !state.commits.length) this.list.replaceChildren();
+      }
+      row.details.open = true;
+      return row;
+    }
+    async findCommitFile(tab) {
+      const row = this.openCommitRow({commitId:tab.commit,title:'提交 '+tab.commit.slice(0,8)});
+      if (!row) return;
+      await row.load();
+      const files = [...row.details.querySelectorAll('[data-commit-file-path]')];
+      return files.find(file => this.files.pathKey(file.dataset.commitFilePath) === this.files.pathKey(tab.path));
+    }
+    updateCurrentFile(tab) {
+      for (const button of this.body.querySelectorAll('[data-commit-file-path]')) {
+        const active = tab?.commit === button.closest('[data-commit]')?.dataset.commit
+          && this.files.pathKey(button.dataset.commitFilePath) === this.files.pathKey(tab?.path);
+        button.classList.toggle('is-current-file',active);
+        if (active) button.setAttribute('aria-current','true'); else button.removeAttribute('aria-current');
+      }
     }
     resize(height) {
       const max = Math.floor(this.files.explorerPane.clientHeight*.8);
@@ -2615,11 +3265,11 @@
     }
     sync() {
       const {treeApi:api,treeRoot:root,explorerDirectory:source} = this.files;
-      this.panel.hidden = !api || this.files.listMode !== 'changes';
+      this.panel.hidden = !api;
       if (this.state?.api !== api) {
         this.closeBranches();
         this.state?.controller.abort(); this.state = undefined;
-        this.drag = undefined; this.list.replaceChildren(); this.body.scrollTop = 0;
+        this.drag = undefined; this.quotedCommit.replaceChildren(); this.list.replaceChildren(); this.body.scrollTop = 0;
         if (api) {
           const key = 'agentbot-workspace-git-graph:'+root, saved = stored(key);
           this.state = {api,source,key,open:saved?.open === true,tree:saved?.tree === true,height:Number.isFinite(saved?.height)?Math.max(50,saved.height):236,
@@ -2697,15 +3347,21 @@
       }
     }
     render(state,notice) {
-      if (!state.commits.length) { state.rows.clear(); this.list.replaceChildren(this.message(notice || '暂无提交记录。')); return; }
-      let lanes = [], color = 0;
+      if (!state.commits.length) {
+        state.rows.clear(); this.list.replaceChildren();
+        if (!state.quoted) this.list.append(this.message(notice || '暂无提交记录。'));
+        return;
+      }
+      let lanes = [], color = 0, movedQuote;
       const rows = new Map(), nodes = [];
       const more = element('button','加载更多提交','git-graph-more');
       more.onclick = () => void this.load(state,state.page+1);
       for (const commit of state.commits) {
         const track = gitGraphTrack(lanes,commit,() => color++ % 6);
         lanes = track.lanes;
-        const row = state.rows.get(commit.id) || this.commitRow(state,commit);
+        const quoted = state.quoted?.details.dataset.commit === commit.id ? state.quoted : undefined;
+        const row = state.rows.get(commit.id) || quoted || this.commitRow(state,commit);
+        if (quoted) { state.quoted = undefined; movedQuote = row.title; }
         rows.set(commit.id,row); nodes.push(row.details);
         this.draw(row,track,commit);
       }
@@ -2717,6 +3373,7 @@
         const next = this.list.children[index];
         if (next !== node) this.list.insertBefore(node,next ?? null);
       });
+      movedQuote?.scrollIntoView({block:'nearest'});
     }
     commitRow(state,commit) {
       const details = element('details',undefined,'git-graph-commit');
@@ -2724,7 +3381,7 @@
       const title = element('summary',undefined,'git-graph-subject git-commit-row');
       const graph = element('span',undefined,'git-graph-track'); graph.setAttribute('aria-hidden','true');
       title.append(graph);
-      const commitDetails = gitCommitDetails(title,commit);
+      const commitDetails = gitCommitDetails(title);
       title.oncontextmenu = event => {
         const app = this.files.closest('agentbot-workspace'), task = app.sessions?.annotationTask();
         const actions = [['diff','设为 Diff 基线',() => this.files.setBaseline(title.commit)]];
@@ -2738,7 +3395,7 @@
       const content = element('div',undefined,'git-graph-files');
       const continuation = element('span',undefined,'git-graph-continuation'); continuation.setAttribute('aria-hidden','true');
       const files = element('div'); content.append(continuation,files);
-      let changes, renderedMode;
+      let changes, renderedMode, pending;
       const collapsed = new Set();
       const renderFiles = () => {
         if (!changes || renderedMode === state.tree) return;
@@ -2753,11 +3410,9 @@
         if (state.tree) this.renderFileTree(list,changes,collapsed,openDiff);
         else for (const file of changes) list.append(this.commitFileButton(file,file.path,openDiff));
         files.replaceChildren(list);
+        this.files.updateCurrentFile();
       };
-      const load = async () => {
-        if (changes) { renderFiles(); return; }
-        if (details.loading || state.controller.signal.aborted) return;
-        details.loading = true;
+      const loadFiles = async () => {
         files.replaceChildren(this.message('正在读取修改文件…'));
         try {
           const data = await this.files.request('commit-files',{commit:commit.id},undefined,undefined,undefined,state.api,state.controller.signal);
@@ -2766,14 +3421,19 @@
           renderFiles();
         } catch (error) {
           if (state === this.state && !state.controller.signal.aborted) files.replaceChildren(this.message('读取提交文件失败。'+error.message,load));
-        } finally { details.loading = false; }
+        } finally { pending = undefined; }
+      };
+      const load = () => {
+        if (changes) { renderFiles(); return; }
+        if (!state.controller.signal.aborted) return pending ??= loadFiles();
       };
       details.addEventListener('toggle',() => { if (details.open) void load(); });
       details.append(title,content);
-      return {details,title,commitDetails,graph,continuation,renderFiles};
+      return {details,title,commitDetails,graph,continuation,renderFiles,load};
     }
     commitFileButton(file,label,openDiff) {
       const button = element('button',undefined,'git-graph-file');
+      button.dataset.commitFilePath = file.path;
       const status = element('span',file.status,'git-graph-file-status');
       status.dataset.gitStatus = file.status;
       button.append(fileIcon(file.path),element('span',label,'git-graph-file-name'),status);
@@ -2855,15 +3515,21 @@
       const searchBox = element('div',undefined,'file-search'), search = element('input'); search.type = 'search'; search.placeholder = '过滤文件 / 路径'; search.maxLength = 160; search.setAttribute('aria-label','过滤文件');
       searchBox.append(search); this.querySelector('.file-toolbar').after(searchBox); this.search = search;
       this.baselinePicker = new WorkspaceDiffBaselinePicker(this,searchBox);
-      search.addEventListener('input',() => this.setFilter(search.value));
       const scroll = left => this.scrollTabs(left);
       this.tabBar.addEventListener('wheel',event => scrollStripWheel(event,scroll),{passive:false});
       this.tabBar.addEventListener('scroll',() => this.rememberTabsScroll());
       this.tabResize = new ResizeObserver(() => this.resizeTabs()); this.tabResize.observe(this.tabBar);
       this.toolbar = this.querySelector('.content-toolbar'); this.content = this.querySelector('.content-body');
+      this.previewNotice = element('p',undefined,'workspace-preview-notice');
+      this.previewNotice.hidden = true; this.previewNotice.setAttribute('role','status'); this.content.before(this.previewNotice);
       this.fileFind = new WorkspaceFileFind(this);
       this.sourceStatus = element('div',undefined,'workspace-source-status');
       this.sourceStatus.hidden = true; this.sourceStatus.setAttribute('role','status'); this.content.after(this.sourceStatus);
+      this.bracketMarks = element('div',undefined,'workspace-preview-bracket-marks');
+      this.bracketMarks.hidden = true; this.bracketMarks.setAttribute('aria-hidden','true'); this.content.after(this.bracketMarks);
+      this.revealToast = element('div',undefined,'workspace-reveal-toast');
+      this.revealToast.hidden = true; this.revealToast.setAttribute('role','status'); this.content.after(this.revealToast);
+      this.previewMatches = new WorkspacePreviewMatches(this);
       this.navigationBack = iconControl('button','back','后退','navigation-back mobile-back'); this.navigationBack.onclick = () => this.closest('agentbot-workspace').goBack();
       this.navigationForward = iconControl('button','forward','前进','navigation-forward'); this.navigationForward.onclick = () => this.closest('agentbot-workspace').traverseHistory(1);
       this.content.addEventListener('scroll',event => {
@@ -2875,7 +3541,8 @@
           tab.scrollTop = this.content.scrollTop;
           tab.scrollLeft = this.previewScroll.scrollLeft;
         }
-        if (vertical) this.queueSourceWindow();
+        if (vertical) { this.queueSourceWindow(); this.previewMatches.queue(); }
+        this.queuePreviewBracketPosition();
       },true);
       let narrow = narrowFileLayout();
       this.diffResize = () => {
@@ -2885,18 +3552,26 @@
         }
         narrow = mode;
         this.updateDiffNavigation(); this.queueSourceWindow();
+        this.queuePreviewBracketPosition();
       };
       window.addEventListener('resize',this.diffResize);
       this.caretResize = new ResizeObserver(() => this.positionPreviewCaret());
       this.previewSelectionChanged = () => {
         const selected = this.hasPreviewSelection(), wasSelected = this.previewHasSelection;
         this.previewHasSelection = selected;
-        if (selected) this.clearPreviewCaret();
-        else if (wasSelected) {
-          const tab = this.tabs.get(this.activeKey);
+        const tab = this.tabs.get(this.activeKey);
+        if (selected && tab && this.renderedKey === tab.key) {
+          this.clearPreviewCaret();
+          const node = window.getSelection().focusNode;
+          const focus = node && previewCodeLine(selectionElement(node));
+          tab.focusedLine = focus?.id ? '#'+focus.id : '';
+          this.paintPreviewSelection();
+        } else if (wasSelected) {
+          if (tab && this.renderedKey === tab.key) this.restoreHash(tab);
           this.queueSourceWindow();
           if (tab?.stale) void this.refreshLivePreview(tab);
         }
+        if (selected || wasSelected) this.previewMatches.queue();
       };
       document.addEventListener('selectionchange',this.previewSelectionChanged);
       this.content.addEventListener('pointerdown',this.beginPreviewLineSelection);
@@ -2905,13 +3580,21 @@
         const gutter = event.target.closest(codeGutter), row = gutter && previewCodeLine(gutter);
         if (row?.id && this.renderedKey === this.activeKey) {
           event.preventDefault();
-          if (!this.ignorePreviewLineClick || event.detail === 0) this.highlightPreviewLine(row);
+          if (!this.ignorePreviewLineClick || event.detail === 0) {
+            this.highlightPreviewLine(row);
+            this.closest('agentbot-workspace').annotations?.offerPreviewLine(row,this);
+          }
           return;
         }
         const link = event.target.closest('a');
         if (!link) { this.placePreviewCaret(event); return; }
         this.clearPreviewCaret();
-        if (link.dataset.workspaceEntry !== undefined) { event.preventDefault(); this.openFile(link.dataset.workspaceEntry,'file',undefined,new URL(link.href).hash,undefined,this.tabs.get(this.activeKey)?.source); }
+        if (link.dataset.workspaceEntry !== undefined) {
+          event.preventDefault();
+          const entry = link.dataset.workspaceEntry, hash = new URL(link.href,window.location.href).hash;
+          if (localAddress(entry)) void this.closest('agentbot-workspace').openChatLocalFile(this,entry,hash);
+          else this.openFile(entry,'file',undefined,hash,undefined,this.tabs.get(this.activeKey)?.source);
+        }
         else if (link.getAttribute('href')?.startsWith('#')) {
           event.preventDefault(); this.navigate(() => { const tab = this.tabs.get(this.activeKey); tab.hash = tab.requestedHash = link.getAttribute('href'); this.restoreHash(tab); });
         }
@@ -2925,6 +3608,7 @@
         this.closest('agentbot-workspace').annotations?.selectionChanged();
       };
       this.navigationViews = new Map([['files',this.createNavigationView(this.navigation)]]);
+      this.projectSearch = new WorkspaceProjectSearchUI(this,searchBox,{element,icon,iconControl,fileIcon,textRange});
       this.addEventListener('click',this.keepTreeRow,true);
       this.addEventListener('mousedown',this.startTreeToggle,true);
       this.addEventListener('keydown',this.clearTreePointerFocus,true);
@@ -2954,12 +3638,38 @@
       const selection = window.getSelection?.();
       return Boolean(selection?.rangeCount && !selection.isCollapsed && this.content.contains(selection.getRangeAt(0).commonAncestorContainer));
     }
+    paintPreviewSelection() {
+      const range = window.getSelection().getRangeAt(0);
+      const row = previewCodeLine(selectionElement(range.commonAncestorContainer));
+      const whole = row && range.toString() === row.querySelector(codeText)?.textContent;
+      this.paintPreviewLine(whole ? row : undefined);
+    }
+    paintPreviewLine(row) {
+      this.previewLine = row;
+      this.renderPreviewLine();
+    }
+    renderPreviewLine() {
+      // Focusing the editor can collapse the native selection. Keep the quoted range authoritative until it closes.
+      const rows = this.closest('agentbot-workspace')?.annotations?.entry?.codeRows;
+      const editing = rows && this.content.contains(rows[0].source);
+      let line = this.previewLine;
+      if (editing) line = rows.length === 1 && coversCodeRows(rows) ? rows[0].source.parentElement : undefined;
+      this.content.classList.toggle('workspace-line-selection',Boolean(line && (editing || this.hasPreviewSelection())));
+      if (this.highlightedPreviewLine === line) return;
+      this.highlightedPreviewLine?.classList.remove('workspace-anchor');
+      this.highlightedPreviewLine?.gutterLine?.classList.remove('workspace-anchor');
+      line?.classList.add('workspace-anchor');
+      line?.gutterLine?.classList.add('workspace-anchor');
+      this.highlightedPreviewLine = line;
+    }
     highlightPreviewLine(row) {
       this.clearPreviewCaret();
+      if (this.hasPreviewSelection()) window.getSelection()?.removeAllRanges();
       this.navigate(() => {
         const tab = this.tabs.get(this.activeKey);
         if (!tab) return;
-        tab.hash = '#'+row.id; tab.requestedHash = undefined;
+        tab.hash = '#'+row.id;
+        tab.requestedHash = tab.focusedLine = undefined;
         this.restoreHash(tab);
       });
     }
@@ -3016,13 +3726,27 @@
       const backward = Boolean(anchor.compareDocumentPosition(focus) & window.Node.DOCUMENT_POSITION_PRECEDING);
       selection.setBaseAndExtent(first,backward ? first.childNodes.length : 0,last,backward ? 0 : last.childNodes.length);
     }
+    previewCaretOrigin() {
+      const line = this.previewCaret?.line;
+      if (!line?.isConnected || !window.KeyframeEffect || !('pseudoElement' in window.KeyframeEffect.prototype)
+        || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || !this.content.matches(':focus-within')) return;
+      const box = line.getBoundingClientRect(), style = getComputedStyle(line,'::after');
+      // Sample the visible position if another click interrupts a slide.
+      const offset = style.transform === 'none' ? undefined : new DOMMatrixReadOnly(style.transform);
+      return {
+        x:box.left+line.clientLeft-line.scrollLeft+parseFloat(style.left)+(offset?.e ?? 0),
+        y:box.top+line.clientTop-line.scrollTop+parseFloat(style.top)+parseFloat(style.height)/2+(offset?.f ?? 0),
+        page:line.closest('.workspace-code-page'),
+      };
+    }
     placePreviewCaret(event) {
+      const origin = this.previewCaretOrigin();
       this.clearPreviewCaret();
       const selection = window.getSelection();
       if (!selection?.isCollapsed || event.detail > 1 || this.renderedKey !== this.activeKey
-        || event.target.closest('button,input,select,textarea,summary,img,svg,.diff-number,.diff-marker')) return;
-      const codeLine = event.target.closest('.code .line'), markdown = event.target.closest('.markdown-body');
-      if (!codeLine && !markdown) return;
+        || event.target.closest('button,input,select,textarea,summary,img,svg,.diff-number')) return;
+      const codeLine = event.target.closest('.code .line'), pre = event.target.closest('pre.code'), markdown = event.target.closest('.markdown-body');
+      if (!pre && !markdown) return;
       const {clientX:x,clientY:y} = event;
       const point = document.caretPositionFromPoint?.(x,y);
       const range = document.createRange();
@@ -3036,17 +3760,38 @@
         range.selectNodeContents(text);
         range.collapse(x <= text.getBoundingClientRect().left);
       }
-      const line = codeLine ?? selectionElement(range.startContainer)?.closest('p,pre,h1,h2,h3,h4,h5,h6,li,td,th,blockquote');
-      if (!line || (!text && (!markdown?.contains(line) || !line.contains(event.target)))) return;
+      const line = codeLine ?? pre ?? selectionElement(range.startContainer)?.closest('p,pre,h1,h2,h3,h4,h5,h6,li,td,th,blockquote');
+      if (!line || (!text && (!(pre ?? markdown)?.contains(line) || !line.contains(event.target)))) return;
+      const tab = this.tabs.get(this.activeKey);
+      if (tab) tab.focusedLine = codeLine?.id ? '#'+codeLine.id : '';
       this.content.focus({preventScroll:true});
       selection.removeAllRanges(); selection.addRange(range);
       this.previewCaret = {line,range,text};
+      const root = text ?? event.target.closest('code') ?? line;
+      const offset = previewCaretOffset(root,range);
+      if (offset !== undefined) {
+        const pair = window.CSS?.highlights && typeof Highlight === 'function' && root.closest('pre,code')
+          ? previewBracketRanges(root,text ? codeLine : undefined,offset,x) : undefined;
+        if (pair) {
+          this.bracketHighlight = new Highlight(...pair);
+          this.bracketHighlight.priority = 1;
+          CSS.highlights.set(previewBracketHighlight,this.bracketHighlight);
+          this.bracketMarks.replaceChildren(...pair.map(range => {
+            const mark = element('span',undefined,'workspace-preview-bracket-mark');
+            mark.dataset.bracket = range.toString();
+            return mark;
+          }));
+          this.bracketMarks.hidden = false;
+          this.caretResize.observe(this.content);
+        } else this.previewMatches.word = previewWordAt(root,offset,x,y);
+      }
+      this.paintPreviewLine(codeLine);
+      this.previewMatches.queue();
       line.classList.add('preview-caret-line');
-      line.gutterLine?.classList.add('preview-caret-line');
-      this.positionPreviewCaret();
+      this.positionPreviewCaret(origin);
       this.caretResize.observe(line);
     }
-    positionPreviewCaret() {
+    positionPreviewCaret(origin) {
       const caret = this.previewCaret;
       if (!caret) return;
       const {line,range,text} = caret, bounds = line.getBoundingClientRect();
@@ -3054,24 +3799,77 @@
       const hit = range.getBoundingClientRect();
       const rect = hit.height ? hit : text?.getBoundingClientRect();
       if (!rect?.height) { this.clearPreviewCaret(); return; }
-      const top = rect.top-bounds.top-line.clientTop+line.scrollTop;
+      const height = text ? bounds.height : Math.max(rect.height,parseFloat(getComputedStyle(line).lineHeight) || 0);
+      const center = text ? bounds.top+bounds.height/2 : rect.top+rect.height/2;
+      const y = center-bounds.top-line.clientTop+line.scrollTop;
+      const caretHeight = Math.round(height*.86);
       const left = !hit.height && range.startOffset > 0 ? rect.right : rect.left;
       line.style.setProperty('--preview-caret-x',`${left-bounds.left-line.clientLeft+line.scrollLeft}px`);
-      line.style.setProperty('--preview-caret-y',`${top}px`);
-      line.style.setProperty('--preview-caret-height',`${rect.height}px`);
+      line.style.setProperty('--preview-caret-y',`${y-caretHeight/2}px`);
+      line.style.setProperty('--preview-caret-height',`${caretHeight}px`);
       if (!text) {
-        const height = Math.max(rect.height,parseFloat(getComputedStyle(line).lineHeight) || 0);
-        line.style.setProperty('--preview-band-y',`${top-(height-rect.height)/2}px`);
+        line.style.setProperty('--preview-band-y',`${y-height/2}px`);
         line.style.setProperty('--preview-band-height',`${height}px`);
       }
+      this.positionPreviewBrackets();
+      if (origin) {
+        const dx = origin.x-left, dy = origin.y-center, distance = Math.hypot(dx,dy);
+        if (!(distance >= 1)) return;
+        const slide = distance <= Math.min(240,height*10) && origin.page === line.closest('.workspace-code-page');
+        const start = slide ? {transform:`translate(${dx}px,${dy}px)`} : {transform:'scaleY(.65)',opacity:.4};
+        caret.motion = line.animate([start,{transform:'none',opacity:1}],{
+          pseudoElement:'::after',duration:slide ? Math.min(145,75+distance*.35) : 115,easing:'cubic-bezier(.22,.75,.25,1)',
+        });
+      }
     }
-    clearPreviewCaret() {
+    queuePreviewBracketPosition() {
+      if (!this.bracketHighlight || this.bracketFrame !== undefined) return;
+      this.bracketFrame = window.requestAnimationFrame(() => {
+        this.bracketFrame = undefined;
+        this.positionPreviewBrackets();
+      });
+    }
+    positionPreviewBrackets() {
+      if (!this.bracketHighlight) return;
+      const layer = this.bracketMarks, main = layer.parentElement.getBoundingClientRect();
+      const area = this.content.getBoundingClientRect(), scroller = this.previewScroll;
+      const code = scroller === this.content ? area : scroller.getBoundingClientRect();
+      const left = Math.max(area.left,code.left), right = Math.min(area.right,code.right);
+      const marks = [...this.bracketHighlight].map(range => {
+        const parent = selectionElement(range.startContainer);
+        const page = parent.closest('.workspace-code-page')?.getBoundingClientRect();
+        if (page && (page.bottom <= area.top || page.top >= area.bottom)) return;
+        const rect = range.getBoundingClientRect();
+        if (!rect.width || rect.bottom <= area.top || rect.top >= area.bottom) return;
+        const font = getComputedStyle(parent);
+        const band = parent.closest('pre.code .line')?.getBoundingClientRect() ?? rect;
+        return {x:(rect.left+rect.right)/2-left,y:band.top+band.height/2-area.top,
+          height:rect.height,fontSize:font.fontSize,fontFamily:font.fontFamily,fontStyle:font.fontStyle};
+      });
+      Object.assign(layer.style,{left:`${left-main.left}px`,top:`${area.top-main.top}px`,width:`${Math.max(0,right-left)}px`,height:`${area.height}px`});
+      for (const [index,mark] of [...layer.children].entries()) {
+        const position = marks[index];
+        if (position) Object.assign(mark.style,{left:`${position.x}px`,top:`${position.y}px`,lineHeight:`${position.height}px`,
+          fontSize:position.fontSize,fontFamily:position.fontFamily,fontStyle:position.fontStyle});
+        mark.style.visibility = position ? '' : 'hidden';
+      }
+    }
+    clearPreviewCaret(preserveWord = false) {
+      if (!preserveWord) this.previewMatches.word = undefined;
+      if (this.bracketHighlight) {
+        if (CSS.highlights.get(previewBracketHighlight) === this.bracketHighlight) CSS.highlights.delete(previewBracketHighlight);
+        this.bracketHighlight = undefined;
+        this.bracketMarks.hidden = true; this.bracketMarks.replaceChildren();
+        if (this.bracketFrame !== undefined) window.cancelAnimationFrame(this.bracketFrame);
+        this.bracketFrame = undefined;
+      }
+      this.previewMatches.queue();
       const caret = this.previewCaret;
       if (!caret) return;
+      caret.motion?.cancel();
       this.previewCaret = undefined;
       this.caretResize.disconnect();
       caret.line.classList.remove('preview-caret-line');
-      caret.line.gutterLine?.classList.remove('preview-caret-line');
       for (const property of ['--preview-caret-x','--preview-caret-y','--preview-caret-height','--preview-band-y','--preview-band-height']) caret.line.style.removeProperty(property);
     }
     directoryApi(directory) {
@@ -3124,7 +3922,7 @@
       return diffBaselines.get(key);
     }
     previewBaseline(tab) {
-      if (tab?.kind === 'diff' && !tab.commit && tab.mode === 'all') {
+      if (fileKind(tab?.kind) && !tab.commit && tab.mode === 'all') {
         return this.baselineFor(tab.source)?.id ?? (tab.followBaseline ? 'HEAD' : undefined);
       }
     }
@@ -3134,23 +3932,24 @@
       this.saveScroll();
       diffBaselines.set(key,commit); put(key,commit ?? null); this.baselinePicker.sync();
       this.summaryRequest = this.changesSummary = undefined;
-      clearTimeout(this.searchTimer); this.searchController?.abort(); this.searchSequence = (this.searchSequence || 0)+1;
-      const view = this.navigationView('changes');
-      view.filterQuery = view.filterResponse = undefined;
-      view.filterNode?.replaceChildren();
-      void this.loadNavigation('changes');
+      this.projectSearch.cancel();
+      for (const [mode,view] of this.navigationViews) {
+        view.filterQuery = undefined;
+        view.filterNode?.replaceChildren();
+        void this.loadNavigation(mode);
+      }
       const active = this.tabs.get(this.activeKey);
       for (const views of this.views.values()) for (const tab of views.values()) {
-        if (tab.kind !== 'diff' || this.baselineKey(tab.source) !== key || tab.commit || tab.mode === 'recorded') continue;
+        if (!fileKind(tab.kind) || this.baselineKey(tab.source) !== key || tab.commit || tab.mode === 'recorded') continue;
         tab.followBaseline = true;
         tab.original = undefined;
         tab.diffScroll = undefined;
         this.setDiffMode(tab,'all');
       }
-      if (active?.kind !== 'diff' || this.baselineKey(active.source) !== key) return;
-      if (active.commit || active.mode === 'recorded') {
-        if (this.content.clientHeight > 0) this.openFile(active.path,'diff',undefined,undefined,undefined,active.source);
-      } else {
+      if (!fileKind(active?.kind) || this.baselineKey(active.source) !== key) return;
+      if (active.commit) this.openFile(active.path,active.kind,undefined,undefined,undefined,active.source);
+      else {
+        if (active.mode === 'recorded' && !absoluteFilePath(active.path)) this.setDiffMode(active,'all');
         void this.loadTab(active,true);
       }
     }
@@ -3194,7 +3993,7 @@
       if (!this.directoryPanel) return;
       const {tabs,directories} = this.directoryPanel, strip = this.directoryStrip, left = strip.scrollLeft;
       const directoryCount = tabs.length + (this.fileApi ? 1 : 0);
-      strip.hidden = directoryCount < 2 && !this.choosingDirectory;
+      strip.hidden = directoryCount < 2 && !this.choosingDirectory && this.locatedDirectory !== '';
       this.addDirectory.hidden = Boolean(this.choosingDirectory); strip.replaceChildren();
       this.addDirectory.disabled = Boolean(this.directoryPending);
       this.directorySubmit.disabled = Boolean(this.directoryPending);
@@ -3254,7 +4053,7 @@
       if (!this.treeApi) this.showDirectoryChooser(true);
       else this.renderDirectoryPanel();
     }
-    async directoryAction(action, params) {
+    async directoryAction(action,params,quiet = false) {
       if (this.directoryPending) return false;
       const app = this.closest('agentbot-workspace');
       this.directoryPending = true; this.directoryError.hidden = true; this.renderDirectoryPanel();
@@ -3267,7 +4066,7 @@
         this.restoreScroll(); this.queuePersist();
         return true;
       } catch (error) {
-        if (!this.isConnected) return false;
+        if (!this.isConnected || quiet) return false;
         if (this.choosingDirectory) { this.directoryError.hidden = false; this.directoryError.textContent = error.message; }
         else { this.revealMessage.hidden = false; this.notice(this.revealMessage,error.message); }
         return false;
@@ -3280,12 +4079,14 @@
       const app = this.closest('agentbot-workspace'), mode = this.listMode;
       this.explorerDirectory = directory;
       this.dataset.noPrimary = String(!this.treeApi);
-      clearTimeout(this.searchTimer); this.searchController?.abort(); this.searchSequence = (this.searchSequence || 0)+1;
+      this.projectSearch.cancel();
       clearTimeout(this.syncTimer); this.syncTimer = undefined; this.fileChanges = undefined;
       clearTimeout(this.warmTimer); this.warmTimer = undefined;
       this.liveReady = false; this.usedDirectoryCache = false; this.summaryRequest = this.changesSummary = undefined;
       this.revealing = this.pendingFilterTarget = this.pendingTreeTarget = undefined;
+      this.locatedDirectory = undefined;
       this.locateButton.removeAttribute('aria-busy'); this.revealMessage.hidden = true;
+      this.clearRevealToast();
       for (const view of this.navigationViews.values()) {
         view.generation = ++this.navigationSequence;
         for (const observer of view.observers) observer.disconnect();
@@ -3308,6 +4109,7 @@
       this.content.replaceChildren(element('div',this.treeApi?'选择一个文件或改动。':'此任务没有可浏览的目录。','content-empty'));
     }
     disconnectedCallback() {
+      this.clearRevealToast();
       this.gitGraph.state?.controller.abort();
       this.gitGraph.closeBranches();
       this.baselinePicker.close();
@@ -3316,6 +4118,7 @@
       document.removeEventListener('selectionchange',this.previewSelectionChanged);
       this.endPreviewLineSelection();
       this.clearPreviewCaret();
+      this.previewMatches.disconnect();
       this.removeEventListener('click',this.keepTreeRow,true);
       this.removeEventListener('mousedown',this.startTreeToggle,true);
       this.removeEventListener('keydown',this.clearTreePointerFocus,true);
@@ -3324,12 +4127,12 @@
       this.endTerminalResize?.();
       this.terminalPanelSize.disconnect();
       for (const tab of this.panelTabs.values()) tab.controller?.abort();
+      this.projectSearch.destroy();
       this.tabResize.disconnect();
       for (const controller of this.controllers) controller.abort();
       this.controllers.clear();
       for (const view of this.navigationViews.values()) for (const observer of view.observers) observer.disconnect();
       this.tabs.clear(); this.pinnedTabs.clear(); this.views.clear();
-      clearTimeout(this.searchTimer); this.searchController?.abort();
       clearTimeout(this.syncTimer); clearTimeout(this.warmTimer);
     }
     navigate(action, replace = false) {
@@ -3377,6 +4180,7 @@
         const changed = [...view.expanded].some(path => !expanded.has(path)) || [...expanded].some(path => !view.expanded.has(path));
         const pages = new Map(conserveData() ? [] : saved?.pages || []), needsPages = [...pages].some(([entry,count]) => count > (view.pages.get(entry) || 0));
         view.expanded = expanded; view.restorePages = pages; view.scrollTop = saved?.scrollTop || 0;
+        view.searchOptions = {...saved?.searchOptions};
         view.filterScrollTop = saved?.filterScrollTop || 0; view.filterCollapsed = new Set(saved?.filterCollapsed || []);
         for (const details of view.node.querySelectorAll('details[data-directory]')) details.open = expanded.has(details.dataset.directory);
         for (const details of view.filterNode?.querySelectorAll('details[data-filter-directory]') || []) details.open = !view.filterCollapsed.has(details.dataset.filterDirectory);
@@ -3391,15 +4195,16 @@
           this.baselinePicker.sync();
           const view = this.navigationView(mode), node = view.query?view.filterNode:view.node;
           if (this.navigation !== node) { this.navigation.replaceWith(node); this.navigation = node; }
-          this.search.value = view.query || ''; if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
+          this.projectSearch.sync(); this.search.value = view.query || ''; if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
           if (this.treeApi && !view.ready && !view.pending) this.loadNavigation(mode);
           return;
         }
         this.saveScroll(); const previous = this.navigationViews.get(this.listMode);
-        previous.scrollTop = this.listScrollTop;
+        if (!previous.query) previous.scrollTop = this.listScrollTop;
+        this.projectSearch.cancel();
         const view = this.navigationView(mode);
         const node = view.query ? view.filterNode : view.node;
-        this.navigation.replaceWith(node); this.navigation = node; this.listMode = mode; this.search.value = view.query || '';
+        this.navigation.replaceWith(node); this.navigation = node; this.listMode = mode; this.projectSearch.sync(); this.search.value = view.query || '';
         this.gitGraph.sync();
         this.baselinePicker.sync();
         if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
@@ -3420,7 +4225,7 @@
       if (signal?.aborted) abort(); else signal?.addEventListener('abort',abort,{once:true});
       const timer = api === 'find' ? undefined : setTimeout(() => controller.abort(),15000);
       try {
-        const response = await fetch(url,{signal:controller.signal,credentials:api === 'terminal' || base !== this.fileApi?'same-origin':'omit',cache:'no-store',
+        const response = await fetch(url,{signal:controller.signal,credentials:'same-origin',cache:'no-store',
           ...(conditional?.etag?{headers:{'if-none-match':conditional.etag}}:{})});
         if (response.status === 304 && conditional) { onEtag?.(conditional.etag); return conditional.data; }
         let data;
@@ -3436,7 +4241,7 @@
       } finally { clearTimeout(timer); signal?.removeEventListener('abort',abort); this.controllers.delete(controller); }
     }
     requestTree(api, params, controller, conditional, onEtag) {
-      const baseline = api === 'changes' || api === 'changes-summary' ? this.baselineFor(this.explorerDirectory)?.id : undefined;
+      const baseline = ['tree','changes','changes-summary'].includes(api) ? this.baselineFor(this.explorerDirectory)?.id : undefined;
       return this.request(api,baseline?{...params,baseline}:params,controller,conditional,onEtag,this.treeApi);
     }
     notice(container, text, retry) {
@@ -3481,7 +4286,7 @@
       return pending;
     }
     directoryKey(mode,entry,page) {
-      const baseline = mode === 'changes' ? this.baselineFor(this.explorerDirectory)?.id : undefined;
+      const baseline = this.baselineFor(this.explorerDirectory)?.id;
       return JSON.stringify([this.treeApi,mode,entry,page,...(baseline?[baseline]:[])]);
     }
     cachedDirectory(mode,entry,page) {
@@ -3543,7 +4348,7 @@
       button.dataset.tooltip = item.error || title; button.disabled = item.blocked;
       if (!item.error && !item.originalPath) button.dataset.tooltipOverflow = ':scope > span:first-of-type';
       if (item.ignored) { button.classList.add('is-git-ignored'); button.setAttribute('aria-label',title+' · Git 已忽略'); }
-      const baseline = changed && this.baselineFor(this.explorerDirectory);
+      const baseline = this.baselineFor(this.explorerDirectory);
       const status = gitStatus(item,baseline && baseline.id !== indexBaseline.id);
       if (status) {
         name.dataset.gitStatus = status.textContent;
@@ -3562,68 +4367,82 @@
       const path = hasFile && tab.source === (this.explorerDirectory || undefined) ? tab.path : undefined;
       const currentPath = this.pathKey(path);
       this.locateButton.disabled = !hasFile || this.revealing || (!path && !this.previewRoot(tab.source));
-      for (const view of this.navigationViews.values()) for (const node of [view.node,view.filterNode]) if (node) {
+      for (const [mode,view] of this.navigationViews) for (const node of [view.node,view.filterNode]) if (node) {
+        const directory = mode === 'files' ? this.pathKey(this.locatedDirectory) : undefined;
         for (const button of node.querySelectorAll('[data-file-path]')) {
-          const active = this.pathKey(button.dataset.filePath) === currentPath; button.classList.toggle('is-current-file',active);
+          const active = directory === undefined && this.pathKey(button.dataset.filePath) === currentPath;
+          button.classList.toggle('is-current-file',active);
           if (active) button.setAttribute('aria-current','true'); else button.removeAttribute('aria-current');
         }
         for (const details of node.querySelectorAll('details[data-directory],details[data-filter-directory]')) {
-          const directory = this.pathKey(details.dataset.directory ?? details.dataset.filterDirectory);
-          details.classList.toggle('is-current-path',Boolean(currentPath?.startsWith(directory+'/')));
+          const entry = this.pathKey(details.dataset.directory ?? details.dataset.filterDirectory);
+          const summary = details.firstElementChild, selected = directory === entry;
+          summary.classList.toggle('is-current-file',selected);
+          if (selected) summary.setAttribute('aria-current','true'); else summary.removeAttribute('aria-current');
+          details.classList.toggle('is-current-path',Boolean((directory ?? currentPath)?.startsWith(entry+'/')));
         }
       }
+      this.gitGraph.updateCurrentFile(path ? tab : undefined);
     }
     async revealCurrentFile(keepView = false, replacePending = false, switchDirectory = !keepView) {
       const tab = this.tabs.get(this.activeKey);
       if ((this.revealing && !replacePending) || !tab || absoluteFilePath(tab.path) || !['file','diff'].includes(tab.kind)) return;
+      if (!keepView) { this.clearRevealToast(); this.clearLocatedDirectory(); }
       if (tab.source !== (this.explorerDirectory || undefined)) {
-        if (!switchDirectory || !this.directoryPanel || isLocalDirectory(tab.source) || !this.previewRoot(tab.source)) return;
+        if (!switchDirectory || !this.directoryPanel || isLocalDirectory(tab.source) || !this.previewRoot(tab.source)) {
+          if (!keepView) this.showRevealFailure(tab,'文件所在的目录未在列表中打开。');
+          return;
+        }
         const open = tab.source && !this.directoryPanel.tabs.some(directory => directory.id === tab.source);
-        const selected = await this.directoryAction(open?'open-recorded':'activate',{directory:tab.source || null});
+        const selected = await this.directoryAction(open?'open-recorded':'activate',{directory:tab.source || null},!keepView);
+        if (!selected && !keepView && this.tabs.get(this.activeKey) === tab && this.isConnected) this.showRevealFailure(tab,'无法打开文件所在的目录。');
         if (!selected || this.hidden || this.tabs.get(this.activeKey) !== tab) return;
         if (keepView) this.navigate(() => this.prepareAddressFile(),true);
       }
-      const mode = keepView?this.listMode:tab.kind === 'diff' && tab.mode !== 'recorded' ? 'changes' : 'files';
+      let mode = this.listMode;
       if (keepView && this.navigationView(mode).query) { this.pendingFilterTarget = {key:tab.key,mode,path:tab.path,query:this.navigationView(mode).query}; this.revealFilteredFile(); return; }
-      const reveal = this.revealing = {}; this.revealMessage.hidden = true; this.locateButton.setAttribute('aria-busy','true'); this.updateCurrentFile();
-      if (!keepView) this.navigate(() => {
-        this.saveScroll(); this.selectList(mode);
-        if (this.navigationView(mode).query) { this.search.value = ''; this.setFilter(''); }
-        this.dataset.view = 'list';
-        const app = this.closest('agentbot-workspace'); app.selectPane('files'); if (app.layout.explorerCollapsed) { app.layout.explorerCollapsed = false; app.applyLayout(); }
-      });
-      const view = this.navigationView(mode), generation = view.generation;
-      const current = () => this.isConnected && this.revealing === reveal && this.tabs.get(this.activeKey) === tab && this.listMode === mode && (keepView || this.dataset.view === 'list' && this.closest('agentbot-workspace').dataset.pane === 'files') && this.navigation === view.node && generation === view.generation && !view.query;
-      const find = async (container, path) => {
-        let loaded;
-        while (current()) {
-          if (loaded !== container.loading) { const pending = container.loading; await pending; loaded = pending; continue; }
-          const item = [...container.children].find(node => this.pathKey(node.dataset.directory) === this.pathKey(path) || this.pathKey(node.dataset.filePath) === this.pathKey(path));
-          if (item) return item;
-          const continuation = [...container.children].find(node => node.classList.contains('navigation-continuation'));
-          if (!continuation) throw new Error(container.querySelector('.navigation-message.error')?.textContent || '当前文件不在'+(mode === 'changes'?'未提交改动':'文件')+'列表中，可能已移动、删除或状态已变化。');
-          await continuation.loadNext();
-        }
-      };
+      const reveal = this.revealing = {}, directory = this.explorerDirectory, app = this.closest('agentbot-workspace');
+      const pane = app.dataset.pane, presentation = this.dataset.view, filter = this.navigationView(mode).query;
+      this.locateButton.setAttribute('aria-busy','true'); this.updateCurrentFile();
+      const current = () => this.isConnected && this.revealing === reveal && this.tabs.get(this.activeKey) === tab
+        && this.explorerDirectory === directory && this.listMode === mode && app.dataset.pane === pane
+        && this.dataset.view === presentation && this.navigationView(mode).query === filter;
       try {
-        await view.loading;
-        if (!current()) return;
-        let container = view.node.firstElementChild; const parts = this.pathKey(tab.path).split('/');
-        for (let index = 1; index < parts.length; index++) {
-          const path = parts.slice(0,index).join('/'), directory = await find(container,path); if (!directory || !current()) return;
-          if (!directory.dataset.directory) throw new Error('父目录不是可访问目录：'+directory.dataset.tooltip);
-          if (directory.firstElementChild.getAttribute('aria-disabled') === 'true') throw new Error(directory.textContent);
-          view.expanded.add(directory.dataset.directory); directory.open = true; await directory.loadChildren(); if (!current() || !directory.open) return; container = directory.lastElementChild;
+        const modes = keepView ? [mode] : [mode,mode === 'files'?'changes':'files'];
+        let failure;
+        for (const candidate of modes) {
+          const view = this.navigationView(candidate);
+          try {
+            if (!keepView && view.failures?.size) await this.loadNavigation(candidate,true);
+            else if (!view.ready && !view.pending) void this.loadNavigation(candidate);
+            await view.loading;
+            if (!current()) return;
+            const generation = view.generation;
+            const target = await this.findTreeEntry(view,tab.path,() => current() && view.generation === generation);
+            if (!current() || view.generation !== generation || target === null) return;
+            if (!target) continue;
+            if (!keepView) this.showLocatedList(candidate);
+            this.updateCurrentFile();
+            this.pendingTreeTarget = {key:tab.key,mode:candidate,node:target}; this.centerTreeTarget();
+            if (!keepView) target.focus({preventScroll:true});
+            this.saveScroll(); this.queuePersist();
+            return;
+          } catch (error) { failure ??= error.message; }
         }
-        const target = await find(container,tab.path); if (!target || !current()) return;
-        for (let parent = target.closest('details'); parent; parent = parent.parentElement.closest('details')) if (!parent.open) return;
-        if (!target.dataset.filePath) throw new Error('当前路径已变成目录，无法定位原文件。');
-        if (target.disabled) throw new Error(target.dataset.tooltip);
-        this.updateCurrentFile();
-        this.pendingTreeTarget = {key:tab.key,mode,node:target}; this.centerTreeTarget();
-        if (!keepView) target.focus({preventScroll:true}); this.saveScroll(); this.queuePersist();
-      } catch (error) {
-        if (current()) { this.revealMessage.hidden = false; this.notice(this.revealMessage,'定位失败：'+error.message,() => { this.loadNavigation(mode,true).then(() => this.revealCurrentFile(keepView)); }); }
+        if (keepView || !current()) return;
+        if (tab.commit) {
+          this.showLocatedList(mode);
+          const target = await this.gitGraph.findCommitFile(tab);
+          if (!this.isConnected || this.revealing !== reveal || this.tabs.get(this.activeKey) !== tab || this.listMode !== mode || app.dataset.pane !== 'files') return;
+          if (target && this.gitGraph.body.contains(target)) {
+            for (let parent = target.closest('details'); parent; parent = parent.parentElement.closest('details')) parent.open = true;
+            const body = this.gitGraph.body, row = target.getBoundingClientRect();
+            body.scrollTop += row.top-body.getBoundingClientRect().top-(body.clientHeight-row.height)/2;
+            this.updateCurrentFile(); target.focus({preventScroll:true});
+            return;
+          }
+        }
+        this.showRevealFailure(tab,failure || '文件不在当前目录的文件或 Diff 列表中。');
       } finally {
         if (this.revealing === reveal) {
           this.revealing = undefined;
@@ -3631,11 +4450,84 @@
         }
       }
     }
+    async findTreeEntry(view,path,current,directory = false) {
+      const find = async (container,key) => {
+        let previous;
+        while (current()) {
+          const pending = container?.loading;
+          if (previous !== pending) { await pending; previous = pending; continue; }
+          const rows = [...(container?.children ?? [])];
+          const match = rows.find(node => this.pathKey(node.dataset.directory ?? node.dataset.filePath) === key);
+          if (match) return match;
+          const continuation = rows.find(node => node.classList.contains('navigation-continuation'));
+          if (!continuation) {
+            const error = container?.querySelector('.navigation-message.error');
+            if (error) throw new Error(error.firstChild?.textContent || error.textContent);
+            return;
+          }
+          const loaded = continuation.loadNext();
+          if (!loaded) return;
+          await loaded;
+        }
+      };
+      const key = this.pathKey(path), parts = key.split('/');
+      let container = view.node.firstElementChild;
+      for (let index = 1; index < parts.length; index++) {
+        const directory = await find(container,parts.slice(0,index).join('/'));
+        if (!directory?.dataset.directory || !current()) return;
+        if (directory.firstElementChild.hasAttribute('aria-disabled')) throw new Error(directory.textContent);
+        view.expanded.add(directory.dataset.directory); directory.open = true;
+        await directory.loadChildren();
+        if (!directory.open) return null;
+        if (!current()) return;
+        container = directory.lastElementChild;
+      }
+      const target = await find(container,key);
+      if (!target?.dataset[directory?'directory':'filePath'] || !current()) return;
+      const row = directory ? target.firstElementChild : target;
+      if (!treeRowAncestorsOpen(row)) return null;
+      if (target.disabled || target.blocked) throw new Error(row.dataset.tooltip);
+      return row;
+    }
+    showLocatedList(mode) {
+      const app = this.closest('agentbot-workspace');
+      this.navigate(() => {
+        const presentation = this.dataset.view;
+        this.selectList(mode,false);
+        if (this.navigationView(mode).query) this.setFilter('');
+        this.search.value = '';
+        this.dataset.view = narrowFileLayout() || this.dataset.specialTab === 'true' ? 'list' : presentation;
+        app.selectPane('files');
+        if (app.panelCollapsed('explorer')) { app.setPanelCollapsed('explorer',false); app.applyLayout(); }
+      });
+    }
+    clearLocatedDirectory() {
+      if (this.locatedDirectory === undefined) return;
+      this.locatedDirectory = this.pendingTreeTarget = undefined;
+      this.renderDirectoryPanel(); this.updateCurrentFile();
+    }
+    clearRevealToast() {
+      clearTimeout(this.revealToastTimer);
+      this.revealToastTimer = undefined;
+      this.revealToast.hidden = true;
+      this.revealToast.replaceChildren();
+    }
+    showRevealFailure(tab,message) {
+      if (narrowFileLayout() && this.dataset.view !== 'content') {
+        this.navigate(() => { this.saveScroll(); this.dataset.view = 'content'; this.restoreScroll(); this.syncFrames(); });
+      }
+      this.clearRevealToast();
+      const suffix = (tab.hash || '').replace(/^#L(\d+)$/u,':$1');
+      const label = element('strong','定位失败'), location = element('span',tab.path+suffix,'workspace-reveal-location');
+      this.revealToast.append(label,location,element('span',message));
+      this.revealToast.hidden = false;
+      this.revealToastTimer = setTimeout(() => this.clearRevealToast(),3000);
+    }
     centerTreeTarget() {
       const target = this.pendingTreeTarget; if (!target) return;
       if (target.key !== this.activeKey || target.mode !== this.listMode || !this.navigation.contains(target.node)) { this.pendingTreeTarget = undefined; return; }
       if (this.navigation.clientHeight <= 0) return;
-      for (let parent = target.node.closest('details'); parent; parent = parent.parentElement.closest('details')) if (!parent.open) { this.pendingTreeTarget = undefined; return; }
+      if (!treeRowAncestorsOpen(target.node)) { this.pendingTreeTarget = undefined; return; }
       const row = target.node.getBoundingClientRect(), viewport = this.navigation.getBoundingClientRect();
       this.navigation.scrollTop = Math.max(0,this.navigation.scrollTop+row.top-viewport.top-(this.navigation.clientHeight-row.height)/2); this.pendingTreeTarget = undefined; this.saveScroll();
     }
@@ -3649,80 +4541,30 @@
       for (let parent = node.closest('details'); parent; parent = parent.parentElement.closest('details')) { parent.open = true; view.filterCollapsed?.delete(parent.dataset.filterDirectory); }
       this.pendingTreeTarget = {key:target.key,mode:target.mode,node}; this.centerTreeTarget(); this.queuePersist();
     }
-    setFilter(query) {
-      const view = this.navigationView(this.listMode); if (!view.query) this.saveScroll();
-      if (view.query !== query.trim()) { view.filterScrollTop = 0; view.filterCollapsed = new Set(); }
-      view.query = query.trim(); this.searchController?.abort(); this.searchSequence = (this.searchSequence || 0)+1; clearTimeout(this.searchTimer);
+    setFilter(query,immediate = false,scope = false) {
+      const view = this.navigationView(this.listMode);
+      if (!view.query) this.saveScroll();
+      this.projectSearch.cancel();
+      const content = this.projectSearch.options.content;
+      view.query = content && query.trim() ? query : query.trim();
+      view.filterQuery = undefined;
+      view.filterScrollTop = 0; view.filterCollapsed = new Set();
       if (!view.query) {
-        this.navigation.replaceWith(view.node); this.navigation = view.node; this.navigation.scrollTop = view.scrollTop; this.listScrollTop = view.scrollTop;
+        if (this.navigation !== view.node) this.navigation.replaceWith(view.node);
+        this.navigation = view.node; this.navigation.scrollTop = view.scrollTop; this.listScrollTop = view.scrollTop;
         if (this.liveReady) this.resumeDirtyDirectories();
       } else {
-        if (!view.filterNode) view.filterNode = view.node.cloneNode(false);
+        view.filterNode ??= view.node.cloneNode(false);
         if (this.navigation !== view.filterNode) { this.navigation.replaceWith(view.filterNode); this.navigation = view.filterNode; }
-        this.notice(view.filterNode,'正在过滤…'); view.filterNode.scrollTop = this.listScrollTop = 0;
-        this.searchTimer = setTimeout(() => this.filterNavigation(this.listMode),180);
+        view.filterNode.scrollTop = this.listScrollTop = 0;
+        const wait = content && view.query.length === 1 && !immediate;
+        this.notice(view.filterNode,wait?'按 Enter 开始搜索':'正在搜索…');
+        if (immediate) void this.filterNavigation(this.listMode);
+        else if (!wait) this.searchTimer = setTimeout(() => this.filterNavigation(this.listMode),content || scope ? 400 : 120);
       }
       this.queuePersist();
     }
-    async filterNavigation(mode,background = false) {
-      const view = this.navigationView(mode), query = view.query; if (!query) return;
-      if (!view.filterNode) view.filterNode = view.node.cloneNode(false);
-      if (mode !== this.listMode) return;
-      const sequence = this.searchSequence = (this.searchSequence || 0)+1;
-      if (mode === this.listMode && this.navigation !== view.filterNode) { this.navigation.replaceWith(view.filterNode); this.navigation = view.filterNode; }
-      const node = view.filterNode;
-      if (!background || view.filterQuery !== query) this.notice(node,'正在过滤…');
-      this.searchController?.abort(); const controller = this.searchController = new AbortController();
-      try {
-        const normalized = query.replaceAll('\\','/').toLowerCase();
-        const cached = view.filterResponse?.query === query ? view.filterResponse : undefined;
-        let etag;
-        const data = view.preloaded ? {entries:view.preloaded.filter(item => item.path.toLowerCase().includes(normalized)),truncated:false,gitError:view.gitError}
-          : await this.requestTree(mode === 'changes'?'changes':'tree',{query},controller,cached,value => { etag = value; });
-        if (!this.isConnected || sequence !== this.searchSequence || query !== view.query) return;
-        view.filterResponse = etag ? {query,data,etag} : undefined;
-        if (background && view.filterQuery === query && data === cached?.data) { node.querySelector('.filter-failure')?.remove(); return; }
-        view.filterQuery = query;
-        const flat = new Map(), ignored = new Set((data.ignoredPaths || view.preloaded?.filter(item => item.directory && item.ignored).map(item => item.path) || []).map(value => this.pathKey(value)));
-        const directoryChanges = new Map((data.directoryChanges || view.preloaded?.filter(item => item.directory) || []).map(item => [this.pathKey(item.path),item]));
-        for (const item of data.entries) {
-          flat.set(item.path,item);
-          for (let path = item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):''; path; path = path.includes('/')?path.slice(0,path.lastIndexOf('/')):'') {
-            if (!flat.has(path)) flat.set(path,{...directoryChanges.get(this.pathKey(path)),path,name:path.split('/').pop(),directory:true,ignored:ignored.has(this.pathKey(path))});
-          }
-        }
-        const list = element('div',undefined,'navigation-tree'); node.replaceChildren(list); const folders = new Map([['',list]]);
-        const entries = [...flat.values()].sort((a,b) => a.path.split('/').length-b.path.split('/').length || Number(b.directory)-Number(a.directory) || a.path.localeCompare(b.path,undefined,{numeric:true}));
-        for (const item of entries) {
-          const parent = folders.get(item.path.includes('/')?item.path.slice(0,item.path.lastIndexOf('/')):'');
-          if (item.directory) {
-            const details = element('details'), summary = element('summary'), children = element('div'); summary.append(element('span',item.name,'tree-directory-name'));
-            summary.dataset.tooltip = item.path; summary.dataset.tooltipOverflow = ':scope > span:first-of-type';
-            directoryGitStatus(summary,item);
-            details.dataset.filterDirectory = item.path;
-            details.open = !view.filterCollapsed?.has(item.path); details.append(summary,children); parent.append(details); folders.set(item.path,children);
-            details.addEventListener('toggle',() => { if (query !== view.query || !node.contains(details)) return; view.filterCollapsed ??= new Set(); if (details.open) view.filterCollapsed.delete(item.path); else view.filterCollapsed.add(item.path); this.queuePersist(); });
-          }
-          else parent.append(this.createFileButton(item,mode));
-        }
-        if (!entries.length) list.append(element('div',data.notice || '没有匹配的文件。','navigation-message'));
-        if (data.gitError) list.append(element('div','读取 Git 状态失败：'+data.gitError,'navigation-message error'));
-        if (data.truncated) list.append(element('div','结果未完整加载（最多扫描 20000 条 / 1 秒，返回 300 个匹配）。请用目录前缀缩小范围，例如 src/名称。','navigation-message'));
-        if (mode === this.listMode) this.search.value = view.query;
-        this.reserveTreeScroll(view.filterScrollTop || 0);
-        node.scrollTop = view.filterScrollTop || 0; this.listScrollTop = view.filterScrollTop || 0;
-        this.updateCurrentFile();
-        this.revealFilteredFile();
-      } catch (error) {
-        if (this.isConnected && sequence === this.searchSequence && query === view.query) {
-          if (background && view.filterQuery === query) {
-            node.querySelector('.filter-failure')?.remove();
-            const failure = element('div',undefined,'filter-failure'); node.append(failure);
-            this.notice(failure,'过滤结果未更新：'+error.message,() => this.filterNavigation(mode,true));
-          } else this.notice(node,'过滤失败：'+error.message,() => this.filterNavigation(mode));
-        }
-      }
-    }
+    filterNavigation(mode,background = false) { return this.projectSearch.run(mode,background); }
     refreshFiles() {
       this.saveScroll();
       void this.loadNavigation(this.listMode,true);
@@ -3746,7 +4588,7 @@
       view.loading = this.loadDirectory(list,'',0,generation,mode,false,refresh); await view.loading;
       if (this.isConnected && generation === view.generation) {
         view.ready = true;
-        if (view.query) this.filterNavigation(mode);
+        if (view.query && view.filterQuery !== view.query && !this.searchController) this.filterNavigation(mode);
         if (this.navigation === view.node) { this.listScrollTop = view.scrollTop; this.restoreScroll(); }
         this.warmDirectories();
       }
@@ -3873,7 +4715,7 @@
         },{root:view.node,rootMargin:conserveData()?'0px':'120px 0px'});
         continuation.loadNext = () => {
           if (continuation.loading) return continuation.loading;
-          if (!continuation.isConnected || generation !== view.generation) return;
+          if (!this.isConnected || !container.contains(continuation) || generation !== view.generation) return;
           observer.disconnect(); view.observers.delete(observer); continuation.remove();
           return continuation.loading = this.loadDirectory(container,entry,records.length,generation,mode);
         };
@@ -4047,7 +4889,7 @@
         }));
         if (!current()) return;
         view.needsSync = false;
-        if (view.query) void this.filterNavigation(mode,true);
+        if (view.query) { view.searchRefresh = manual; void this.filterNavigation(mode,!manual); }
         this.updateCurrentFile(); this.queuePersist();
       };
       view.refreshing = work();
@@ -4076,22 +4918,23 @@
       const generation = this.generation, revision = tab.stale, preview = tab.preview;
       this.livePreview = true;
       const current = () => visible() && generation === this.generation && tab.stale === revision && this.tabs.get(this.activeKey) === tab;
-      const hint = this.toolbar.querySelector('.launch-hint');
+      const hint = this.previewNotice;
       try {
         let etag;
-        const data = await this.request(tab.kind,this.previewParams(tab,preview.sourceRange?.start ?? sourceLine(tab)),undefined,
+        const params = preview.diffWindow ? this.diffWindowParams(tab,preview.diffWindow.center) : this.previewParams(tab,preview.sourceRange?.start ?? sourceLine(tab));
+        const data = await this.request(previewRequest(tab),{...params,diffRevision:undefined},undefined,
           {etag:preview.etag,data:preview}, value => { etag = value; },this.previewApi(tab.source));
         if (!current() || this.toolbar.contains(document.activeElement)) return;
         if (data.html === preview.html && (!preview.baseline || data.original === preview.original) && JSON.stringify(data.change) === JSON.stringify(preview.change)
-          && JSON.stringify(data.sourceRange) === JSON.stringify(preview.sourceRange)
+          && data.diffWindow?.revision === preview.diffWindow?.revision && JSON.stringify(data.sourceRange) === JSON.stringify(preview.sourceRange)
           && data.gitError === preview.gitError && data.canViewFile === preview.canViewFile
           && (data.canTogglePreview === true) === preview.canTogglePreview) {
           preview.etag = etag; preview.fileRevision = data.fileRevision; tab.stale = undefined;
           this.fileFind.refresh(tab);
-          if (hint) this.showPreviewNotice(hint,tab,data.gitError ? '读取 Git 状态失败：'+data.gitError : '','toolbar');
+          this.showPreviewNotice(hint,tab,data.gitError ? '读取 Git 状态失败：'+data.gitError : '','toolbar');
         } else { this.saveScroll(); await this.loadTab(tab,true,{...data,etag}); }
       } catch (error) {
-        if (current() && hint) this.showPreviewNotice(hint,tab,
+        if (current()) this.showPreviewNotice(hint,tab,
           error.status === 404 ? '该文件已移动或删除，下方保留上一次预览。' : '预览暂未更新：'+error.message,'toolbar');
       } finally {
         this.livePreview = false;
@@ -4100,17 +4943,23 @@
       }
     }
     activateTab(key) {
-      if (key !== this.activeKey) { this.cancelSourceWindow(); this.endPreviewLineSelection(); this.clearPreviewCaret(); }
+      this.clearLocatedDirectory();
+      if (key !== this.activeKey) { this.cancelSourceWindow(); this.endPreviewLineSelection(); this.clearPreviewCaret(); this.paintPreviewLine(); this.clearRevealToast(); }
       this.activeKey = key; this.recentTabs = this.recentTabs.filter(current => current !== key && this.tabs.has(current));
       if (key) this.recentTabs.push(key);
     }
     tabView(key, path, kind, original, source, patch, commit) {
       let views = this.views.get(key); if (!views) { views = new Map(); this.views.set(key,views); }
-      const viewKey = previewKey(kind,path,source,commit); let tab = views.get(viewKey);
+      const viewKey = documentKey(kind,path,source,commit); let tab = views.get(viewKey);
       if (!tab) { tab = {key,path,kind,original,source,patch,commit,mode:patch?'recorded':'all',scrollTop:0,scrollLeft:0}; views.set(viewKey,tab); }
       return tab;
     }
-    showTab(tab) {
+    showTab(tab,hash) {
+      this.projectSearch.clearHighlight();
+      if (hash) {
+        tab.hash = tab.requestedHash = hash;
+        tab.revealDeletion = hash.startsWith('#D') ? hash : undefined;
+      }
       if (this.tabs.get(tab.key) !== tab) this.renderedKey = undefined;
       this.tabs.set(tab.key,tab); this.activateTab(tab.key); this.dataset.view = 'content';
       this.renderTabs(); this.restoreScroll(); this.loadTab(tab);
@@ -4121,13 +4970,17 @@
     }
     setDiffMode(tab,mode,patch = tab.patch) {
       tab.mode = mode; tab.patch = patch;
-      tab.preview = tab.stale = tab.hash = tab.requestedHash = undefined;
+      tab.filePreviews = tab.foldOverrides = undefined;
+      tab.diffOpen = tab.diffOverrides = tab.diffReveals = undefined;
+      tab.preview = tab.stale = tab.hash = tab.requestedHash = tab.focusedLine = undefined;
       [tab.scrollTop,tab.scrollLeft] = tab.diffScroll?.get(diffScrollKey(tab)) ?? [0,0];
       if (tab.key === this.activeKey) this.renderedKey = undefined;
     }
     toggleFileView(tab) {
       this.navigate(() => {
         this.saveScroll();
+        tab.kind = 'file';
+        this.renderTabs();
         tab.sourceView = tab.sourceView ? undefined : true;
         [tab.scrollTop,tab.scrollLeft] = tab.fileScroll?.get(Boolean(tab.sourceView)) ?? [0,0];
         tab.requestedHash = tab.hash;
@@ -4135,19 +4988,37 @@
         this.loadTab(tab);
       });
     }
-    openFile(path, kind, original, hash, replaceKey, source, patch, commit) {
+    openFile(path, kind, original, hash, replaceKey, source, patch, commit, search) {
       this.navigate(() => {
         this.saveScroll(); this.dataset.view = 'content';
         const root = this.previewRoot(source);
-        let tab = [...this.tabs.values()].find(tab => tab.kind === kind && tab.source === source && tab.commit === commit && projectPath(tab.path,root) === projectPath(path,root));
+        let tab = [...this.tabs.values()].find(tab => (tab.kind === kind || fileKind(tab.kind) && fileKind(kind))
+          && tab.source === source && tab.commit === commit && projectPath(tab.path,root) === projectPath(path,root));
+        const prepare = tab => {
+          if (!search?.temporary) tab.temporary = false;
+          tab.searchMatch = search?.match;
+          if (search?.match) {
+            if (tab.mode !== 'all') this.setDiffMode(tab,'all');
+            if (kind === 'file') tab.sourceView = true;
+          }
+        };
         if (tab && ['file','diff'].includes(kind)) {
+          prepare(tab);
+          tab.kind = kind;
+          if (kind === 'diff' && tab.preview?.canTogglePreview) tab.sourceView = true;
           if (original !== undefined && (!patch || tab.original === undefined)) tab.original = original;
           if (patch) {
             if (tab.patch !== patch || tab.mode !== 'recorded') this.setDiffMode(tab,'recorded',patch);
             else tab.preview = undefined;
           }
-          if (hash) tab.hash = tab.requestedHash = hash;
-          this.showTab(tab); this.revealActiveTab(); return;
+          this.showTab(tab,hash); this.revealActiveTab(); return;
+        }
+        const temporary = search && [...this.tabs.values()].find(item => item.temporary && !this.pinnedTabs.has(item.key));
+        if (temporary) {
+          const replacement = this.tabView(temporary.key,path,kind,original,source,patch,commit);
+          replacement.temporary = search.temporary; prepare(replacement);
+          this.views.get(temporary.key)?.delete(documentKey(temporary.kind,temporary.path,temporary.source,temporary.commit));
+          this.showTab(replacement,hash); this.revealActiveTab(); return;
         }
         const replace = replaceKey === this.activeKey && this.tabs.get(replaceKey)?.kind === 'new';
         if (!tab || replace) {
@@ -4164,9 +5035,10 @@
           if (this.tabs.get(key) && this.tabs.get(key) !== tab) this.renderedKey = undefined;
           this.tabs = tabs; this.revealTabKey = key;
         }
-        if (hash) tab.hash = tab.requestedHash = hash;
+        tab.kind = kind;
+        if (search) { tab.temporary = search.temporary; prepare(tab); }
         if (kind === 'terminal' && replace) tab.startTerminal = true;
-        this.showTab(tab);
+        this.showTab(tab,hash);
       });
     }
     openNew() { this.openFile(instanceId(),'new'); }
@@ -4182,21 +5054,64 @@
         if (kind === 'file') {
           if (source === (this.explorerDirectory || undefined)) this.prepareAddressFile();
           const root = this.previewRoot(source);
-          const existing = [...this.tabs.values()].find(tab => tab.kind === kind && tab.source === source && projectPath(tab.path,root) === projectPath(path,root));
+          const existing = [...this.tabs.values()].find(tab => fileKind(tab.kind) && !tab.commit && tab.source === source && projectPath(tab.path,root) === projectPath(path,root));
           if (existing) { current.draft = existing.draft = undefined; this.openFile(path,kind,undefined,hash,undefined,source); return; }
         }
         this.saveScroll(); const tab = this.tabView(tabKey,path,kind,undefined,source); current.draft = tab.draft = undefined;
+        tab.kind = kind;
         if (kind === 'file') tab.hash = tab.requestedHash = hash;
         this.showTab(tab);
       });
       if (kind === 'file') void this.revealCurrentFile(true,true,true);
     }
-    async resolveLocalDirectory(address,signal) {
-      const {entry,...directory} = await this.closest('agentbot-workspace').sessions.fetch('/directory',{body:{address,task:this.taskId},signal});
+    async resolveLocalDirectory(address,signal,locateDirectory) {
+      const {entry,...directory} = await this.closest('agentbot-workspace').sessions.fetch('/directory',{body:{address,task:this.taskId,locateDirectory},signal});
       const source = this.taskId ? directory.id : localDirectoryPrefix+directory.id;
       this.resolvedDirectories.set(source,directory);
       const primary = this.fileApi && projectPath(this.projectRoot,directory.path) === projectPath(directory.path,directory.path);
       return {directory:directory.id,source:primary?undefined:source,entry};
+    }
+    async revealQuotedDirectory(address,active) {
+      if (!localAddress(address)) {
+        const root = this.previewRoot() || this.treeRoot;
+        if (!root) throw new Error('此任务没有可浏览的项目目录。');
+        address = annotationPath(root,relativePath(address));
+      }
+      const sources = new Set([undefined,this.explorerDirectory || undefined,...this.resolvedDirectories.keys(),
+        ...(this.directoryPanel?.directories ?? []).map(item => item.id),...(this.taskDirectories ?? []).map(item => item.id)]);
+      const matches = [];
+      for (const source of sources) {
+        const root = this.previewRoot(source);
+        if (!root || !this.previewApi(source)) continue;
+        const key = directoryAddressKey(address,root), base = directoryAddressKey(root);
+        if (key === base) matches.push({source,entry:'',length:base.length});
+        else if (key.startsWith(base+'/')) matches.push({source,entry:relativePath(key.slice(base.length+1)),length:base.length});
+      }
+      matches.sort((a,b) => b.length-a.length);
+      const {source,entry = ''} = matches.find(match => match.entry) ?? matches[0] ?? await this.resolveLocalDirectory(address,undefined,true);
+      if (!active()) return;
+      if (source !== (this.explorerDirectory || undefined)) {
+        const open = source && !this.directoryPanel?.tabs.some(directory => directory.id === source);
+        const action = open ? 'open-recorded' : 'activate';
+        if (!this.directoryPanel || !await this.directoryAction(action,{directory:source || null},true)) throw new Error('无法打开引用所在的目录。');
+      }
+      if (!active()) return;
+      const view = this.navigationView('files');
+      if (!view.ready && !view.pending) void this.loadNavigation('files');
+      await view.loading;
+      if (!active()) return;
+      const generation = view.generation, current = () => active() && this.navigationViews.get('files') === view && view.generation === generation;
+      const target = entry ? await this.findTreeEntry(view,entry,current,true) : undefined;
+      if (!current() || target === null) return;
+      if (entry && !target) throw new Error('文件列表中找不到引用的目录。');
+      this.locatedDirectory = entry;
+      if (this.choosingDirectory) this.showDirectoryChooser(false);
+      this.showLocatedList('files'); this.renderDirectoryPanel(); this.updateCurrentFile();
+      if (target) {
+        this.pendingTreeTarget = {key:this.activeKey,mode:'files',node:target}; this.centerTreeTarget();
+        target.focus({preventScroll:true});
+      } else this.directoryStrip?.querySelector('.is-active button')?.focus({preventScroll:true});
+      this.saveScroll(); this.queuePersist();
     }
     async openDirectoryInTree(directory) {
       if (!this.directoryStrip) throw new Error('请先打开任务，再到文件列表添加目录。');
@@ -4227,7 +5142,11 @@
           const line = parseAddressLine(input);
           const sameFile = line && (!line.path || projectPath(line.path.replaceAll('\\','/'),base) === projectPath(current.path,base));
           const hash = input.startsWith('#') ? input : sameFile ? line.hash : undefined;
-          if (hash) { this.navigate(() => { current.draft = undefined; current.hash = current.requestedHash = hash; this.restoreHash(current); }); return; }
+          if (hash) { this.navigate(() => {
+            current.draft = undefined;
+            current.hash = current.requestedHash = hash;
+            this.restoreHash(current);
+          }); return; }
         }
         if (input.startsWith('#') && current.kind === 'web') { this.navigateAddress(webAddress(new URL(input,current.path).toString()),'web',tabKey); return; }
         const hostPath = localAddress(input) ? input : base && /^\.{1,2}(?:[\\/]|$)/u.test(input)
@@ -4452,6 +5371,7 @@
       const current = this.tabs.get(this.activeKey), framed = Boolean(current?.frame);
       if (this.fileFind.tab && (this.fileFind.tab !== current || this.dataset.view !== 'content' || this.hidden)) this.fileFind.close();
       const fileTab = current?.kind === 'file' || current?.kind === 'diff', launcher = current?.kind === 'new';
+      if (!fileTab) this.previewNotice.hidden = true;
       const launcherExplorer = launcher && Boolean(current.explorerExpanded);
       this.dataset.fileTab = String(fileTab);
       this.dataset.launcherExplorer = String(launcherExplorer);
@@ -4471,10 +5391,11 @@
         }
       }
       this.syncTerminalPanel(fileTab);
+      this.previewMatches.queue();
     }
     syncTerminalFrame(terminal,shown) {
       const frame = terminal.frame;
-      if (!frame) return;
+      if (!frame || this.dataset.paneSwipePanel === 'incoming') return;
       const visible = shown && frame.clientHeight > 0;
       const start = visible && terminal.frameReady && terminal.startTerminal === true;
       const scrollbar = this.closest('agentbot-workspace')?.terminalScrollbarColor;
@@ -4621,7 +5542,9 @@
       }).finally(() => { tab.closing = button.disabled = false; });
     }
     syncTerminalPanel(fileTab) {
-      const open = Boolean(fileTab && this.dataset.view === 'content' && this.terminalPanelOpen && this.fileApi);
+      // Switching explorer lists only hides the preview in the single-pane layout.
+      const previewVisible = this.dataset.view === 'content' || !narrowFileLayout();
+      const open = Boolean(fileTab && previewVisible && this.terminalPanelOpen && this.fileApi);
       const expanded = open && !this.terminalPanelCollapsed;
       this.terminalPanel.hidden = !open;
       this.terminalPanelBody.hidden = this.terminalPanelDivider.hidden = !expanded;
@@ -4630,12 +5553,12 @@
       const collapseLabel = expanded ? '折叠底部面板' : '展开底部面板';
       this.terminalPanelCollapse.dataset.tooltip = collapseLabel; this.terminalPanelCollapse.setAttribute('aria-label',collapseLabel);
       if (!expanded || this.hidden) this.endTerminalResize?.();
-      const label = expanded ? '隐藏底部面板' : open ? '展开底部面板' : '打开底部面板';
+      const label = !this.fileApi ? '当前预览没有可用的终端目录' : expanded ? '隐藏底部面板' : open ? '展开底部面板' : '打开底部面板';
       const button = this.terminalPanelButton;
       button.disabled = !this.fileApi;
       button.dataset.tooltip = label; button.setAttribute('aria-label',label); button.setAttribute('aria-pressed',String(expanded));
       for (const tab of this.panelTabs.values()) {
-        const selected = tab === this.activePanelTab, visible = selected && expanded && !this.hidden;
+        const selected = tab === this.activePanelTab, visible = selected && expanded && !this.hidden && this.dataset.paneSwipePanel !== 'incoming';
         tab.button.setAttribute('aria-selected',String(selected)); tab.button.tabIndex = selected ? 0 : -1;
         tab.content.hidden = !selected;
         if (tab.kind !== 'terminal') continue;
@@ -4672,7 +5595,8 @@
     }
     async loadPanelTerminal(tab) {
       const controller = tab.controller = new AbortController();
-      tab.content.replaceChildren();
+      const loading = element('div','正在连接终端…','workspace-terminal-loading');
+      loading.setAttribute('role','status'); tab.content.replaceChildren(loading);
       try {
         const frame = await this.terminalFrame(tab,controller);
         if (!frame || !this.isConnected || controller.signal.aborted) return;
@@ -4752,14 +5676,29 @@
         field.append(breadcrumbs);
       }
       field.append(list);
-      if (fileAddress) {
-        const zoom = picker.zoom = iconControl('button','zoomIn','恢复预览缩放','reset-preview-zoom');
-        zoom.onclick = () => {
-          this.hideAddressSuggestions(picker);
-          this.closest('agentbot-workspace').setPreviewFontSize(defaultPreviewFontSize);
-          this.content.focus({preventScroll:true});
+      if (fileAddress || tab.kind === 'web') {
+        const actions = element('div',undefined,'address-field-actions');
+        if (fileAddress) {
+          const zoom = picker.zoom = iconControl('button','zoomIn','恢复预览缩放','reset-preview-zoom');
+          zoom.onclick = () => {
+            this.hideAddressSuggestions(picker);
+            this.closest('agentbot-workspace').setPreviewFontSize(defaultPreviewFontSize);
+            this.content.focus({preventScroll:true});
+          };
+          actions.append(zoom); this.updatePreviewZoom();
+        }
+        const refresh = picker.refresh = iconControl('button','refresh','刷新视图','refresh-address');
+        refresh.type = 'button';
+        refresh.onclick = event => {
+          if (!active()) return;
+          const refocus = event.detail === 0 && document.activeElement === refresh;
+          this.dismissAddress(picker);
+          this.saveScroll();
+          tab.filePreviews?.clear();
+          void this.loadTab(tab,true);
+          if (refocus && !refresh.isConnected) this.addressPicker?.refresh?.focus({preventScroll:true});
         };
-        field.append(zoom); this.updatePreviewZoom();
+        actions.append(refresh); field.append(actions);
       }
       address.append(this.navigationBack,this.navigationForward,field);
       const app = this.closest('agentbot-workspace');
@@ -4887,7 +5826,6 @@
         tab.launch.querySelector('.launch-hint')?.remove(); tab.launch.append(hint); this.renderTaskDirectories(tab);
         this.content.replaceChildren(tab.launch); this.renderedKey = tab.key; this.syncFrames(); return;
       }
-      const refresh = iconControl('button','refresh','刷新视图'); refresh.onclick = () => this.loadTab(tab,true); actions.append(refresh);
       try {
         if (!tab.frame) {
           this.content.replaceChildren(element('div','正在打开…','content-empty')); this.syncFrames();
@@ -4915,9 +5853,10 @@
       const previous = this.tabs.get(this.activeKey);
       if (previous && this.renderedKey === this.activeKey && this.content.clientHeight > 0) {
         previous.scrollTop = this.content.scrollTop; previous.scrollLeft = this.previewScroll.scrollLeft;
-        if (previous.kind === 'diff') {
+        if (fileKind(previous.kind)) {
           (previous.diffScroll ??= new Map()).set(diffScrollKey(previous),[previous.scrollTop,previous.scrollLeft]);
-        } else if (previous.preview?.canTogglePreview) {
+        }
+        if (previous.preview?.canTogglePreview) {
           (previous.fileScroll ??= new Map()).set(Boolean(previous.sourceView),[previous.scrollTop,previous.scrollLeft]);
         }
       }
@@ -4950,31 +5889,53 @@
     }
     restoreHash(tab) {
       this.updateAddress();
+      if (tab.requestedHash) {
+        this.clearPreviewCaret(); tab.focusedLine = undefined;
+        if (this.hasPreviewSelection()) window.getSelection()?.removeAllRanges();
+      }
+      if (tab.preview?.diffWindow && tab.revealDeletion === tab.requestedHash && tab.revealDeletion) {
+        const id = tab.revealDeletion.slice(1), block = tab.preview.comparison.deletion(id);
+        tab.revealDeletion = undefined;
+        if (block && !block.visible) {
+          (tab.diffReveals ??= new Set()).add(block.old);
+          void this.loadTab(tab,true); return;
+        }
+      }
       const line = sourceLine(tab);
       if (tab.requestedHash && (!sourceRangeContains(tab.preview?.sourceRange,line)
-        || this.loadingTab?.key === tab.key && tab.preview?.sourceRange && this.loadingTab.line !== line)) {
+        || this.loadingTab?.key === tab.key && tab.preview?.sourceRange && !tab.preview.diffWindow && this.loadingTab.line !== line)) {
+        this.paintPreviewLine();
         void this.loadTab(tab); return;
       }
-      for (const node of this.content.querySelectorAll('.workspace-anchor')) node.classList.remove('workspace-anchor');
-      if (!tab.hash) return;
-      let id; try { id = decodeURIComponent(tab.hash.slice(1)); } catch { return; }
-      let target = document.getElementById(id);
+      const hash = tab.focusedLine ?? tab.hash;
+      let id; try { if (hash) id = decodeURIComponent(hash.slice(1)); } catch { /* Ignore invalid anchors. */ }
+      let target = id && document.getElementById(id);
       if (target && !this.content.contains(target)) target = [...this.content.querySelectorAll('[id]')].find(node => node.id === id);
       const anchorLine = /^([LD])([1-9]\d*)$/u.exec(id);
       if (!target && anchorLine) {
         const [,side,number] = anchorLine;
-        if (side === 'D' && tab.kind === 'diff') target = this.content.querySelector(`pre.git-diff .line[data-old-line="${number}"]`);
+        if (side === 'D') target = this.content.querySelector(`pre.git-diff .line[data-old-line="${number}"]`);
         if (side === 'L' && tab.kind === 'file') target = [...this.content.querySelectorAll('.markdown-body [data-source-start][data-source-end]')]
           .find(node => Number(node.dataset.sourceStart) <= Number(number) && Number(number) <= Number(node.dataset.sourceEnd));
       }
-      if (target) {
-        target.classList.add('workspace-anchor');
-        target.gutterLine?.classList.add('workspace-anchor');
-        if (tab.requestedHash && this.content.clientHeight > 0) {
-          if (tab.kind === 'diff' && this.diffBlocks.includes(target)) this.content.scrollTop = this.diffBlockScrollTops([target])[0];
-          else target.scrollIntoView({block:anchorLine ? 'center' : 'start'});
-          this.saveScroll();
+      // Follow a link to deleted text without unfolding blocks during ordinary change navigation.
+      if (tab.revealDeletion && tab.revealDeletion === hash && target) {
+        tab.revealDeletion = undefined;
+        tab.preview?.comparison?.reveal?.(target);
+      }
+      if (!target && tab.preview?.diffWindow) target = tab.preview.comparison.deletion(id)?.mark;
+      const anchor = target?.comparisonGroup ? tab.preview.comparison.anchor(target) : target;
+      if (this.hasPreviewSelection()) this.paintPreviewSelection();
+      else this.paintPreviewLine(anchor || undefined);
+      if (target && tab.requestedHash && this.content.clientHeight > 0) {
+        const block = tab.preview?.diffWindow ? this.diffBlocks.find(item => item.id === id) : this.diffBlocks.includes(target) ? target : undefined;
+        if (block) this.content.scrollTop = this.diffBlockScrollTops([block])[0];
+        else {
+          const scroller = this.previewScroll, left = scroller.scrollLeft;
+          anchor.scrollIntoView({block:anchorLine ? 'center' : 'start'});
+          if (scroller.scrollLeft !== left) scroller.scrollLeft = left;
         }
+        this.saveScroll();
       }
       if (this.content.clientHeight > 0) tab.requestedHash = undefined;
     }
@@ -4984,12 +5945,21 @@
     diffBlockScrollTops(blocks) {
       const {scrollTop,scrollHeight,clientHeight} = this.content;
       const origin = scrollTop-this.content.getBoundingClientRect().top-clientHeight/2;
-      const chunked = blocks[0]?.closest('.workspace-chunked-code');
-      const lineHeight = chunked && parseFloat(window.getComputedStyle(chunked).lineHeight);
+      const preview = this.tabs.get(this.activeKey)?.preview;
+      if (preview?.diffWindow) {
+        const geometry = this.sourceGeometry(preview.sourceRange);
+        return blocks.map(block => Math.max(0,Math.min(scrollHeight-clientHeight,
+          geometry.yAt(block.previewIndex+1+(block.hidden ? 0 : .5))-clientHeight/2)));
+      }
+      const code = blocks[0]?.closest('pre.code'), chunked = code?.classList.contains('workspace-chunked-code');
+      const lineHeight = parseFloat(code && window.getComputedStyle?.(code).lineHeight) || 20;
+      const start = code && code.getBoundingClientRect().top+8;
       const pageTops = new Map();
       return blocks.map(block => {
         let center;
-        if (chunked) {
+        if (block.previewIndex !== undefined) {
+          center = start+(block.previewIndex+(block.hidden?0:.5))*lineHeight;
+        } else if (chunked) {
           // Reading a skipped row's bounds can make the browser lay out its whole section.
           const page = block.parentElement;
           if (!pageTops.has(page)) pageTops.set(page,page.getBoundingClientRect().top);
@@ -5012,6 +5982,7 @@
       }
       const selected = blocks.findIndex(block => '#'+block.id === tab?.hash);
       if (selected >= 0 && Math.abs(top-positions[selected]) <= 1) { previous = selected-1; next = selected+1 < blocks.length ? selected+1 : -1; }
+      else if (selected < 0 && top <= 1 && !tab?.hash) next = 0;
       this.diffControls.previous.disabled = previous < 0; this.diffControls.next.disabled = next < 0;
       return {blocks,previous,next};
     }
@@ -5046,6 +6017,7 @@
     setTabPinned(key,pinned,trigger) {
       if (!this.tabs.has(key) || pinned === this.pinnedTabs.has(key)) return;
       this.navigate(() => {
+        if (pinned) this.tabs.get(key).temporary = false;
         if (pinned) this.pinnedTabs.add(key); else this.pinnedTabs.delete(key);
         this.renderTabs();
         (trigger.closest('.file-tab').hidden ? this.pinnedTabsMore : trigger).focus({preventScroll:true});
@@ -5095,12 +6067,12 @@
         const select = row.querySelector('[role=tab]'), close = row.querySelector('.close-tab');
         if (select.dataset.tabPath !== tab.path || row.dataset.kind !== tab.kind || row.dataset.commit !== (tab.commit || '')) {
           select.replaceChildren(this.tabIcon(tab),element('span',this.tabTitle(tab),'tab-name'));
-          if (tab.kind === 'diff') { const badge = element('span',tab.commit?.slice(0,8) || '±','tab-diff-badge'); badge.setAttribute('aria-hidden','true'); select.append(badge); }
+          if (tab.kind === 'diff' || tab.commit) { const badge = element('span',tab.commit?.slice(0,8) || '±','tab-diff-badge'); badge.setAttribute('aria-hidden','true'); select.append(badge); }
           select.dataset.tabPath = tab.path; row.dataset.kind = tab.kind; row.dataset.commit = tab.commit || '';
         }
         const name = select.querySelector('.tab-name'), title = this.tabTitle(tab); if (name.textContent !== title) name.textContent = title;
         name.hidden = close.hidden = pinned;
-        if (tab.kind === 'diff') select.querySelector('.tab-diff-badge').hidden = pinned;
+        if (tab.kind === 'diff' || tab.commit) select.querySelector('.tab-diff-badge').hidden = pinned;
         const source = tab.source ? this.previewRoot(tab.source) : undefined;
         const location = tab.commit ? tab.path+' · '+tab.commit : tab.path;
         const fullPath = source ? source+' · '+location : ['file','diff','web'].includes(tab.kind) ? location : undefined;
@@ -5109,6 +6081,8 @@
         select.setAttribute('aria-label',(tab.kind === 'diff'?'查看改动 ':tab.kind === 'web'?'查看网页 ':tab.kind === 'terminal'?'查看终端 ':tab.kind === 'new'?'':'查看文件 ')+(tab.kind === 'new'?'新标签':tab.kind === 'web' && tab.pageTitle?tab.pageTitle+' · '+tab.path:location));
         const label = '关闭 '+title+(tab.kind === 'diff'?' 改动':'');
         if (close.getAttribute('aria-label') !== label) { close.dataset.tooltip = label; close.setAttribute('aria-label',label); }
+        row.classList.toggle('search-preview',!!tab.temporary);
+        select.ondblclick = () => { if (tab.temporary) { tab.temporary = false; this.renderTabs(); } };
         select.onclick = () => this.selectTab(tab.key);
         const remove = () => this.navigate(() => {
             if (this.tabs.get(tab.key) !== tab) return;
@@ -5167,7 +6141,48 @@
     }
     previewParams(tab,line) {
       const baseline = this.previewBaseline(tab);
-      return {entry:tab.path,mode:tab.mode,original:baseline?undefined:tab.original,commit:tab.commit,baseline,source:tab.sourceView?'1':undefined,line};
+      return {entry:tab.path,mode:tab.mode,original:baseline?undefined:tab.original,commit:tab.commit,baseline,
+        compare:previewRequest(tab) === 'file'?'1':undefined,source:tab.sourceView?'1':undefined,line,
+        diffStyle:tab.kind,diffTarget:tab.kind === 'diff' && /^#[LD]\d+$/u.test(tab.hash) ? tab.hash.slice(1) : undefined};
+    }
+    diffWindowParams(tab,diffRow,diffTarget) {
+      const open = tab.diffOpen ?? (tab.kind === 'diff');
+      const exceptions = new Map(tab.diffOverrides);
+      for (const old of tab.diffReveals ?? []) exceptions.set(old,true);
+      const folds = [...exceptions].filter(([,value]) => value !== open).map(([old]) => old);
+      return {...this.previewParams(tab),diffRow,diffTarget,diffRevision:tab.preview.diffWindow.revision,
+        diffOpen:open?'1':'0',diffFolds:folds.join(',') || undefined};
+    }
+    async revealDiffRow(tab,id,controller) {
+      const previous = tab.preview, block = previous.comparison.deletion(id);
+      if (block && !block.visible) (tab.diffReveals ??= new Set()).add(block.old);
+      this.cancelSourceWindow();
+      const data = await this.request('diff',this.diffWindowParams(tab,undefined,id),controller,undefined,undefined,this.previewApi(tab.source));
+      if (controller.signal.aborted || this.activeKey !== tab.key || tab.preview !== previous) return;
+      this.mountSourceWindow(tab,this.createFilePreview(tab,{...data,change:previous.change}),this.previewScroll.scrollLeft);
+    }
+    async changeDiffWindow(tab,block) {
+      const previous = tab.preview, comparison = previous.comparison;
+      const geometry = this.sourceGeometry(previous.sourceRange), top = this.content.scrollTop;
+      const row = comparison.rows.find(row => row.previewIndex+1 >= geometry.lineAt(top));
+      const target = block ? 'D'+block.old : top > 0 ? row?.id : undefined;
+      const offset = target && top > 0 ? Math.max(0,geometry.yAt(comparison.lineOf(target))-top) : undefined;
+      this.cancelSourceWindow();
+      const controller = this.sourceLoad = new AbortController();
+      try {
+        const data = await this.request('diff',this.diffWindowParams(tab,target ? undefined : 1,target),controller,undefined,undefined,this.previewApi(tab.source));
+        if (this.sourceLoad !== controller || this.activeKey !== tab.key || tab.preview !== previous) return;
+        const preview = this.createFilePreview(tab,{...data,change:previous.change});
+        this.mountSourceWindow(tab,preview,this.previewScroll.scrollLeft);
+        if (preview.diffWindow && offset !== undefined) {
+          this.content.scrollTop = this.sourceGeometry(preview.sourceRange).yAt(preview.comparison.lineOf(target))-offset;
+        }
+        this.saveScroll(); this.updateDiffNavigation(); this.queuePersist();
+      } catch (error) {
+        if (!controller.signal.aborted) this.showSourceStatus('读取 Diff 失败：'+error.message);
+      } finally {
+        if (this.sourceLoad === controller) { this.sourceLoad = undefined; this.queueSourceWindow(); }
+      }
     }
     async revealFileFind(tab,line,controller) {
       const generation = this.generation;
@@ -5180,13 +6195,11 @@
         await this.loadTab(tab,true,{...data,etag});
       } else {
         this.cancelSourceWindow();
-        this.mountFilePreview(tab,this.createFilePreview(tab,data,etag));
+        this.mountSourceWindow(tab,this.createFilePreview(tab,data,etag),this.previewScroll.scrollLeft);
       }
     }
     createFilePreview(tab,data,etag) {
       const staging = element('div'); staging.innerHTML = data.html;
-      const diffBlocks = tab.kind === 'diff'
-        ? [...staging.querySelectorAll('.git-diff .diff-addition,.git-diff .diff-deletion')].filter(block => !block.previousElementSibling?.matches('.diff-addition,.diff-deletion')) : [];
       const code = staging.querySelector(':scope > pre.code'), sourceRange = data.sourceRange;
       const notices = staging.querySelectorAll(':scope > .workspace-notice');
       let sourceNotice;
@@ -5201,19 +6214,42 @@
         for (const notice of notices) notice.remove();
       } else for (const notice of notices) this.preparePreviewNotice(notice,tab,'body');
       const gutter = splitCodeGutter(code);
+      const compare = gutter && code.matches('.git-diff') && (data.diffWindow || code.querySelector('.diff-text'));
+      const blocks = compare ? [] : [...staging.querySelectorAll('.git-diff .diff-addition,.git-diff .diff-deletion')]
+        .filter(block => !block.previousElementSibling?.matches('.diff-addition,.diff-deletion'));
       chunkCodePreview(code);
       chunkCodePreview(gutter);
-      return {mode:tab.mode,original:tab.original,baseline:this.previewBaseline(tab),patch:tab.mode === 'recorded'?tab.patch:undefined,sourceView:tab.sourceView,etag,html:data.html,
-        nodes:[...staging.childNodes],code,diffBlocks,sourceRange,sourceNotice,canViewFile:data.canViewFile,canTogglePreview:data.canTogglePreview === true,
+      const comparison = data.diffWindow && gutter ? new WorkspacePagedComparison(code,gutter,data,tab,block => void this.changeDiffWindow(tab,block)) : compare
+        ? new WorkspaceComparison(code,gutter,tab,(group,action) => this.reflowComparison(tab,group,action)) : undefined;
+      return {kind:tab.kind,comparison,diffWindow:data.diffWindow,mode:tab.mode,original:tab.original,baseline:this.previewBaseline(tab),patch:tab.mode === 'recorded'?tab.patch:undefined,sourceView:tab.sourceView,etag,html:data.html,
+        nodes:[...staging.childNodes],code,diffBlocks:blocks,sourceRange,sourceNotice,canViewFile:data.canViewFile,canTogglePreview:data.canTogglePreview === true,
         change:data.change,gitError:data.gitError,fileRevision:data.fileRevision};
     }
-    mountFilePreview(tab,preview) {
-      this.clearPreviewCaret();
+    mountFilePreview(tab,preview,preserveWord = false) {
+      preview.comparison?.apply?.(tab);
+      this.clearPreviewCaret(preserveWord);
+      this.paintPreviewLine();
       this.content.replaceChildren(...preview.nodes);
       tab.preview = preview;
-      if (preview.canTogglePreview) (tab.filePreviews ??= new Map()).set(Boolean(tab.sourceView),preview);
+      if (tab.mode === 'all') {
+        const cache = tab.filePreviews ??= new Map();
+        cache.set(previewCacheKey(tab),preview);
+        if (preview.comparison) {
+          cache.set('diff',preview);
+          cache.set(Boolean(tab.sourceView),preview);
+        }
+      }
       this.showSourceStatus(preview.sourceNotice);
       if (this.fileFind.tab === tab) { this.fileFind.paint(); this.fileFind.refresh(tab); }
+    }
+    mountSourceWindow(tab,preview,left,preserveWord = false) {
+      if (left && preview.code) {
+        const width = tab.preview?.code?.parentElement?.clientWidth ?? this.previewScroll.clientWidth;
+        preview.code.style.minInlineSize = 'max(100%,'+(width+left)+'px)';
+      }
+      this.mountFilePreview(tab,preview,preserveWord);
+      if (preview.diffWindow) this.syncComparisonControls(tab);
+      this.previewScroll.scrollLeft = left;
     }
     preparePreviewNotice(notice,tab,area) {
       const key = JSON.stringify([diffScrollKey(tab),Boolean(tab.sourceView),area,notice.textContent]);
@@ -5226,6 +6262,7 @@
       addNoticeClose(notice,this.content,() => (tab.dismissedNotices ??= new Set()).add(key));
     }
     showPreviewNotice(notice,tab,text,area) {
+      notice.classList.remove('workspace-address-error');
       if (notice.textContent !== text) notice.textContent = text;
       if (text && tab) this.preparePreviewNotice(notice,tab,area);
       else if (!notice.hidden) notice.hidden = true;
@@ -5253,7 +6290,7 @@
     }
     sourceGeometry(range) {
       const fontSize = this.closest('agentbot-workspace').previewFontSize ?? defaultPreviewFontSize;
-      return sourceWindowGeometry(range,fontSize*1.65);
+      return sourceWindowGeometry(range,workspacePreviewRowHeight*fontSize/defaultPreviewFontSize);
     }
     async updateSourceWindow(tab) {
       const previous = tab.preview, range = previous?.sourceRange, height = this.content.clientHeight;
@@ -5273,12 +6310,13 @@
       if (line === undefined || sourceRangeContains(range,line)) return;
 
       const controller = this.sourceLoad = new AbortController();
-      if (outside) this.showSourceStatus('正在读取第 '+line+' 行附近的源码…');
+      if (outside) this.showSourceStatus(previous.diffWindow ? '正在读取 Diff…' : '正在读取第 '+line+' 行附近的源码…');
       let retry = false;
       try {
         const ready = this.sourceReady?.previous === previous && sourceRangeContains(this.sourceReady.data.sourceRange,line) ? this.sourceReady : undefined;
         let etag = ready?.etag;
-        const data = ready?.data ?? await this.request(tab.kind,this.previewParams(tab,line),controller,undefined,value => { etag = value; },this.previewApi(tab.source));
+        const params = previous.diffWindow ? this.diffWindowParams(tab,line) : {...this.previewParams(tab,line),compare:undefined};
+        const data = ready?.data ?? await this.request(previous.diffWindow?'diff':'file',params,controller,undefined,value => { etag = value; },this.previewApi(tab.source));
         if (this.sourceLoad !== controller || tab.preview !== previous || this.activeKey !== tab.key || this.renderedKey !== tab.key) return;
         this.sourceReady = {previous,data,etag};
         if (!this.content.clientHeight || this.previewLineDrag || this.hasPreviewSelection() || this.closest('agentbot-workspace')?.endDrag) {
@@ -5301,22 +6339,16 @@
           }
         }
 
-        const preview = this.createFilePreview(tab,data,etag);
+        const preview = this.createFilePreview(tab,previous.diffWindow ? {...data,change:previous.change} : data,etag);
         this.sourceReady = undefined;
-        const code = left && preview.code;
-        if (code) {
-          const width = previous.code?.parentElement?.clientWidth ?? this.previewScroll.clientWidth;
-          code.style.minInlineSize = 'max(100%,'+(width+left)+'px)';
-        }
-        this.mountFilePreview(tab,preview);
+        this.mountSourceWindow(tab,preview,left,true);
         if (replacement) this.content.scrollTop = replacement.yAt(logicalCenter)-viewportMiddle;
-        this.previewScroll.scrollLeft = left;
         this.sourceTop = this.content.scrollTop;
         this.restoreHash(tab);
         this.queuePersist();
         retry = Boolean(replacement);
       } catch (error) {
-        if (this.sourceLoad === controller && !controller.signal.aborted) this.showSourceStatus('暂时无法读取更多源码。'+error.message);
+        if (this.sourceLoad === controller && !controller.signal.aborted) this.showSourceStatus((previous.diffWindow?'暂时无法读取更多 Diff。':'暂时无法读取更多源码。')+error.message);
       } finally {
         if (this.sourceLoad === controller) {
           this.sourceLoad = undefined;
@@ -5325,37 +6357,79 @@
         }
       }
     }
-    async loadTab(tab, forceRefresh = false, liveData) {
-      const selectedBase = tab.kind === 'diff' && !tab.commit && tab.mode !== 'recorded' ? this.baselineFor(tab.source) : undefined;
-      if (selectedBase && tab.mode !== 'all') this.setDiffMode(tab,'all');
-      const baseline = this.previewBaseline(tab);
-      const line = tab.requestedHash ? sourceLine(tab) : tab.preview?.sourceRange?.start ?? sourceLine(tab);
-      if (!forceRefresh && this.loadingTab?.key === tab.key && this.loadingTab.path === tab.path && this.loadingTab.kind === tab.kind && this.loadingTab.mode === tab.mode && this.loadingTab.baseline === baseline && this.loadingTab.original === tab.original && this.loadingTab.source === tab.source && this.loadingTab.patch === tab.patch && this.loadingTab.sourceView === tab.sourceView && this.loadingTab.line === line && !this.tabController.signal.aborted) return;
-      this.cancelSourceWindow();
-      const generation = ++this.generation, revision = tab.stale;
-      this.tabController?.abort(); const controller = new AbortController(); this.tabController = controller;
-      this.syncFrames();
-      if (['new','web','terminal'].includes(tab.kind)) { this.loadingTab = undefined; this.diffBlocks = []; this.diffControls = undefined; await this.loadSpecialTab(tab,forceRefresh,generation,controller); return; }
-      const recorded = tab.mode === 'recorded';
-      const candidate = tab.filePreviews?.get(Boolean(tab.sourceView)) ?? tab.preview;
-      const cached = !forceRefresh && candidate?.mode === tab.mode && candidate.baseline === baseline && candidate.original === tab.original
-        && candidate.sourceView === tab.sourceView && (!recorded || candidate.patch === tab.patch)
-        && sourceRangeContains(candidate.sourceRange,line) ? candidate : undefined;
-      const focusFirstDiff = tab.kind === 'diff' && !tab.preview && !tab.hash && tab.scrollTop === 0;
-      this.loadingTab = cached ? undefined : {key:tab.key,path:tab.path,kind:tab.kind,mode:tab.mode,baseline,original:tab.original,source:tab.source,patch:tab.patch,sourceView:tab.sourceView,line};
-      this.diffBlocks = []; this.diffControls = undefined;
-      if (!cached && this.renderedKey !== tab.key) tab.preview = undefined;
+    reflowComparison(tab,group,action) {
+      const comparison = tab.preview.comparison, content = this.content;
+      const top = content.getBoundingClientRect().top, start = comparison.code.getBoundingClientRect().top+8;
+      const height = parseFloat(window.getComputedStyle?.(comparison.code).lineHeight) || 20;
+      const index = Math.max(0,Math.floor((top-start)/height));
+      const row = group?.before[0] ?? comparison.rows.find(item => !item.hidden && item.previewIndex >= index);
+      const offset = group ? group.mark.getBoundingClientRect().top-top : row && start+row.previewIndex*height-top;
+      const left = this.previewScroll.scrollLeft;
+      this.clearPreviewCaret();
+      action();
+      if (row) {
+        const position = comparison.anchor(row).previewIndex ?? row.previewIndex;
+        const current = group ? group.mark.getBoundingClientRect().top : comparison.code.getBoundingClientRect().top+8+position*height;
+        const inset = row.hidden && (!group || offset < 10) ? 3*height : offset;
+        content.scrollTop += current-top-inset;
+      }
+      this.previewScroll.scrollLeft = left;
+      this.syncComparisonControls(tab);
+      this.saveScroll(); this.updateDiffNavigation(); this.previewMatches.queue(); this.queuePersist();
+    }
+    setPreviewStyle(tab,kind) {
+      if (tab.kind === kind) return;
+      this.navigate(() => {
+        this.saveScroll(); tab.kind = kind;
+        this.renderTabs();
+        if (tab.preview?.diffWindow) {
+          tab.diffReveals = undefined;
+          void this.changeDiffWindow(tab);
+        } else if (tab.preview?.comparison) {
+          tab.preview.comparison.apply(tab,this.content.scrollTop > 0);
+          this.syncComparisonControls(tab);
+        } else {
+          if (kind === 'diff' && tab.preview?.canTogglePreview) tab.sourceView = true;
+          this.loadTab(tab);
+        }
+      });
+    }
+    syncComparisonControls(tab) {
+      const {highlight,fold,previous,next} = this.diffControls;
+      const comparison = tab.preview?.comparison;
+      if (comparison) this.diffBlocks = comparison.blocks ?? comparison.groups.map(group => group.after[0] ?? group.first);
+      const visible = Boolean(comparison || tab.preview?.change || tab.kind === 'diff' || tab.mode !== 'all' || tab.commit || tab.patch);
+      previous.hidden = next.hidden = highlight.hidden = !visible;
+      highlight.setAttribute('aria-pressed',String(tab.kind === 'diff'));
+      highlight.dataset.tooltip = tab.kind === 'diff' ? '关闭 Diff 高亮' : '高亮 Diff';
+      fold.hidden = !comparison?.folds.length;
+      if (!fold.hidden) {
+        const label = comparison.anyOpen?'折叠全部删除行':'展开全部删除行';
+        fold.dataset.tooltip = label; fold.setAttribute('aria-label',label);
+        fold.replaceChildren(icon(comparison.anyOpen?'fold':'unfold'));
+      }
+    }
+    renderPreviewToolbar(tab, selectedBase) {
+      const mode = JSON.stringify([tab.mode,tab.patch,selectedBase?.id,this.listMode]);
+      if (!this.toolbar.hidden && this.addressPicker?.tab === tab && this.diffControls?.toolbarMode === mode
+        && this.toolbar.contains(this.terminalPanelButton)) return;
+      this.diffControls = undefined;
       this.toolbar.hidden = false; this.toolbar.replaceChildren();
-      const hint = element('p',undefined,'launch-hint'); hint.hidden = true; this.renderAddress(tab,hint); this.toolbar.append(hint);
+      this.previewNotice.hidden = true; this.renderAddress(tab,this.previewNotice);
       const actions = element('div',undefined,'workspace-view-actions'); this.toolbar.append(actions);
       const list = iconControl('button','tree',this.listMode === 'changes'?'返回改动列表':'返回文件列表','mobile-list');
       list.onclick = () => this.showList();
       actions.append(list);
-      if (tab.kind === 'diff') {
-        const previous = iconControl('button','up','上一处改动','diff-previous'), next = iconControl('button','down','下一处改动','diff-next');
-        previous.disabled = next.disabled = true; previous.onclick = () => this.jumpDiff('previous'); next.onclick = () => this.jumpDiff('next');
-        this.diffControls = {previous,next}; actions.append(previous,next);
-      }
+      const highlight = iconControl('button','highlighter','高亮 Diff','diff-highlight');
+      highlight.onclick = () => this.setPreviewStyle(tab,tab.kind === 'diff' ? 'file' : 'diff');
+      const previous = iconControl('button','up','上一处改动','diff-previous'), next = iconControl('button','down','下一处改动','diff-next');
+      const fold = iconControl('button','unfold','展开全部删除行','diff-fold');
+      fold.onclick = () => tab.preview?.comparison?.toggle();
+      previous.disabled = next.disabled = true; previous.onclick = () => this.jumpDiff('previous'); next.onclick = () => this.jumpDiff('next');
+      this.diffControls = {previous,next,highlight,fold,toolbarMode:mode};
+      const display = element('div',undefined,'diff-toolbar-group'), navigation = element('div',undefined,'diff-toolbar-group');
+      display.append(highlight,fold); navigation.append(previous,next);
+      actions.append(display,navigation);
       if (tab.commit) {
         const commit = element('span',tab.commit.slice(0,8),'git-preview-commit');
         commit.dataset.tooltip = '提交 '+tab.commit;
@@ -5366,24 +6440,49 @@
         if (indexed) { base.dataset.tooltip = indexBaselineTitle; base.dataset.tooltipDetail = indexBaselineDetail; }
         else commitTooltip(base,selectedBase);
         actions.append(base);
-      } else if (tab.kind === 'diff') {
-        const select = element('select'); select.setAttribute('aria-label','Diff 范围');
-        const scopes = [['all','全部'],['staged','已暂存'],['unstaged','未暂存']];
-        if (this.taskId) scopes.push(['recorded','本次修改']);
-        const gitAvailable = !absoluteFilePath(tab.path) && Boolean(this.previewApi(tab.source));
-        for (const [value,label] of scopes) {
-          const option = element('option',label); option.value = value; option.selected = value === tab.mode;
-          option.disabled = value === 'recorded' ? !tab.patch : !gitAvailable;
-          select.append(option);
+      } else {
+        const scopes = [];
+        if (!absoluteFilePath(tab.path) && this.previewApi(tab.source)) {
+          scopes.push(['all','全部改动'],['staged','已暂存'],['unstaged','未暂存']);
         }
-        select.onchange = () => {
-          const mode = select.value;
-          if (mode === tab.mode || ![...select.options].some(option => option.value === mode && !option.disabled)) return;
-          this.navigate(() => { this.saveScroll(); this.setDiffMode(tab,mode); this.loadTab(tab,true); });
-        };
-        actions.append(select);
+        if (tab.patch) scopes.push(['recorded','本次修改']);
+        if (scopes.length > 1) {
+          highlight.dataset.tooltipDetail = '右键选择比较范围 · '+scopes.find(([mode]) => mode === tab.mode)[1];
+          highlight.oncontextmenu = event => {
+            const items = scopes.map(([mode,label]) => [mode === tab.mode?'check':'diff',label,() => {
+              if (tab.key !== this.activeKey || tab.mode === mode) return;
+              this.navigate(() => { this.saveScroll(); this.setDiffMode(tab,mode); this.loadTab(tab,true); });
+            }]);
+            this.closest('agentbot-workspace').annotations.showReferenceMenu(event,highlight,items);
+          };
+        }
       }
+      this.syncComparisonControls(tab);
       actions.append(this.terminalPanelButton); this.appendExplorerControls(actions);
+    }
+    async loadTab(tab, forceRefresh = false, liveData) {
+      const selectedBase = fileKind(tab.kind) && !tab.commit && tab.mode !== 'recorded' ? this.baselineFor(tab.source) : undefined;
+      if (selectedBase && tab.mode !== 'all') this.setDiffMode(tab,'all');
+      const baseline = this.previewBaseline(tab);
+      const line = tab.requestedHash ? sourceLine(tab) : tab.preview?.diffWindow?.center ?? tab.preview?.sourceRange?.start ?? sourceLine(tab);
+      if (!forceRefresh && this.loadingTab?.key === tab.key && this.loadingTab.path === tab.path && this.loadingTab.kind === tab.kind && this.loadingTab.mode === tab.mode && this.loadingTab.baseline === baseline && this.loadingTab.original === tab.original && this.loadingTab.source === tab.source && this.loadingTab.patch === tab.patch && this.loadingTab.sourceView === tab.sourceView && this.loadingTab.line === line && !this.tabController.signal.aborted) return;
+      this.cancelSourceWindow();
+      const generation = ++this.generation, revision = tab.stale;
+      this.tabController?.abort(); const controller = new AbortController(); this.tabController = controller;
+      this.syncFrames();
+      if (['new','web','terminal'].includes(tab.kind)) { this.loadingTab = undefined; this.diffBlocks = []; this.diffControls = undefined; await this.loadSpecialTab(tab,forceRefresh,generation,controller); return; }
+      const recorded = tab.mode === 'recorded';
+      const candidate = tab.filePreviews?.get(previewCacheKey(tab)) ?? tab.preview;
+      const cached = !forceRefresh && candidate?.mode === tab.mode && candidate.baseline === baseline && candidate.original === tab.original
+        && (!candidate.diffWindow || candidate.kind === tab.kind)
+        && (candidate.comparison || candidate.kind === tab.kind || tab.mode !== 'all' || tab.commit)
+        && candidate.sourceView === tab.sourceView && (!recorded || candidate.patch === tab.patch)
+        && sourceRangeContains(candidate.sourceRange,line) ? candidate : undefined;
+      const focusFirstDiff = tab.kind === 'diff' && !tab.preview && !tab.hash && tab.scrollTop === 0;
+      this.loadingTab = cached ? undefined : {key:tab.key,path:tab.path,kind:tab.kind,mode:tab.mode,baseline,original:tab.original,source:tab.source,patch:tab.patch,sourceView:tab.sourceView,line};
+      this.diffBlocks = [];
+      if (!cached && this.renderedKey !== tab.key) tab.preview = undefined;
+      this.renderPreviewToolbar(tab,selectedBase);
       const layoutActions = this.terminalPanelButton;
       const retained = this.renderedKey === tab.key;
       if (!retained && !cached) { this.renderedKey = undefined; this.content.replaceChildren(element('div','正在读取…','content-empty')); }
@@ -5398,41 +6497,46 @@
           this.resolvedDirectories.set(tab.source,directory); this.renderTabs();
         }
         let etag = liveData?.etag;
+        const windowed = tab.preview?.diffWindow && tab.preview.baseline === baseline && tab.preview.mode === tab.mode;
+        const params = windowed ? this.diffWindowParams(tab,line,tab.requestedHash?.slice(1)) : this.previewParams(tab,line);
+        if (forceRefresh) params.diffRevision = undefined;
         const data = liveData || cached || await (recorded ? this.loadRecordedDiff(tab,controller.signal)
-          : this.request(tab.kind,this.previewParams(tab,line),controller,undefined,value => { etag = value; },this.previewApi(tab.source)));
+          : this.request(previewRequest(tab),params,controller,undefined,value => { etag = value; },this.previewApi(tab.source)));
         if (!this.isConnected || generation !== this.generation || !this.tabs.has(tab.key)) return;
         const visible = retained && this.content.clientHeight > 0;
+        if (cached && retained && tab.preview === cached) cached.comparison?.apply?.(tab,visible && this.content.scrollTop > 0);
         const top = visible ? this.content.scrollTop : tab.scrollTop, left = visible ? this.previewScroll.scrollLeft : tab.scrollLeft;
         if (cached) {
-          if (!retained) this.mountFilePreview(tab,cached);
-          else { tab.preview = cached; this.showSourceStatus(cached.sourceNotice); }
+          if (!retained || tab.preview !== cached) this.mountFilePreview(tab,cached);
+          else this.showSourceStatus(cached.sourceNotice);
         } else {
-          if (baseline) tab.original = data.original;
-          this.mountFilePreview(tab,this.createFilePreview(tab,data,etag));
+          if (baseline || data.change) tab.original = data.original ?? data.change?.originalPath;
+          if (data.canTogglePreview && tab.kind === 'diff') tab.sourceView = true;
+          this.mountFilePreview(tab,this.createFilePreview(tab,data,etag),Boolean(liveData));
           if (tab.stale === revision) tab.stale = undefined;
         }
         this.renderedKey = tab.key;
         this.updatePreviewZoom();
         if (!forceRefresh && !recorded && !tab.commit) this.rememberRecentFile(tab);
         this.diffBlocks = tab.preview.diffBlocks;
+        this.syncComparisonControls(tab);
+        this.toolbar.querySelector('.toggle-file-preview')?.remove();
+        if (data.canTogglePreview) {
+          const toggle = iconControl('button',tab.sourceView?'preview':'code',tab.sourceView?'切换到预览模式':'查看原文件','toggle-file-preview');
+          toggle.onclick = () => this.toggleFileView(tab);
+          layoutActions.before(toggle);
+        }
         this.content.scrollTop = top; this.previewScroll.scrollLeft = left;
         if (focusFirstDiff && this.diffBlocks.length) tab.hash = tab.requestedHash = '#'+this.diffBlocks[0].id;
         window.agentBotDiagrams?.scan();
-        this.restoreHash(tab); this.updateDiffNavigation(); this.queuePersist();
-        if (tab.kind === 'diff' && !recorded && !tab.commit) {
-          const file = iconControl('button','openFile','查看文件内容','file-content'); file.disabled = !data.canViewFile;
-          file.onclick = () => this.openFile(tab.path,'file',undefined,undefined,undefined,tab.source); layoutActions.before(file);
-        } else if (tab.kind === 'file' && data.canTogglePreview) {
-          const toggle = iconControl('button',tab.sourceView?'preview':'code',tab.sourceView?'切换到预览模式':'查看原文件','toggle-file-preview');
-          toggle.onclick = () => this.toggleFileView(tab); layoutActions.before(toggle);
-        }
-        if (tab.kind === 'file' && data.change) { const changes = iconControl('button','diff','查看文件变更','file-changes'); changes.onclick = () => this.openFile(data.change.path,'diff',data.change.originalPath,undefined,undefined,tab.source); layoutActions.before(changes); }
-        if (data.gitError) this.showPreviewNotice(hint,tab,'读取 Git 状态失败：'+data.gitError,'toolbar');
+        this.restoreHash(tab); this.projectSearch.reveal(tab); this.updateDiffNavigation(); this.queuePersist();
+        this.showPreviewNotice(this.previewNotice,tab,data.gitError ? '读取 Git 状态失败：'+data.gitError : '','toolbar');
       } catch (error) {
         if (this.isConnected && generation === this.generation) {
           this.renderedKey = undefined;
           this.updatePreviewZoom();
           this.updateDiffNavigation();
+          this.previewNotice.hidden = true;
           this.notice(this.content,'读取'+(tab.kind === 'diff'?' Diff':'文件')+'失败：'+error.message,() => this.loadTab(tab,true));
         }
       } finally {
@@ -5455,21 +6559,41 @@
       this.positions = new Map(); this.historyRoutes = new Map(); this.paneScrollPositions = new Map(); this.navigating = this.restoring = false;
       this.taskPanels = new Map(); this.guestPanel = undefined;
       this.directoryCache = new DirectoryCache(); this.fileRevision = 0;
-      const initialHref = window.location.href, initialTask = appBase ? this.taskFromUrl(initialHref) : undefined;
+      const initialHref = window.location.href, initialUrl = new URL(initialHref);
+      const initialTask = appBase ? this.taskFromUrl(initialHref) : undefined;
       this.guestUrl = root ? apiBase : historyScope;
       const state = window.history.state; this.historyIndex = state?.workspace === historyScope ? state.index : 0;
       this.historyMaximum = state?.workspace === historyScope ? state.maximum ?? state.index : 0;
       this.historyMaximumKnown = state?.workspace !== historyScope || state.maximum !== undefined;
       this.historyGuard = Boolean(state?.workspace === historyScope && state.guarded);
-      this.dataset.pane = 'files';
-      this.dataset.taskSidebar = stored(taskSidebarKey) === true ? 'pinned' : 'closed';
+      this.layoutWidth = window.innerWidth;
+      const params = initialUrl.searchParams, requestedPane = params.get('pane');
+      const historyPane = state?.workspace === historyScope && state.route?.task === initialTask ? state.route?.pane : undefined;
+      const bareEntry = !params.has('entry') && !params.has('view') && !initialUrl.hash;
+      const lastPane = appBase && this.layoutWidth <= 950 && bareEntry ? stored(lastPaneKey) : undefined;
+      const rememberedPane = !params.has('pane')
+        ? [historyPane,lastPane].find(pane => workspacePanes.includes(pane)) : undefined;
+      const defaultPane = root || params.has('entry') || params.has('view') ? 'files'
+        : !initialTask ? 'tasks' : params.has('list') ? 'files' : 'chat';
+      const entryPane = this.homePane(initialUrl) ?? (workspacePanes.includes(requestedPane) ? requestedPane : rememberedPane ?? defaultPane);
+      const initialPane = this.mainPane(entryPane);
+      this.dataset.pane = initialPane;
+      this.taskSidebarPinned = stored(taskSidebarKey) === true;
+      if (entryPane !== initialPane) this.setTaskSidebarPinned(true);
+      this.dataset.taskSidebar = 'closed';
       this.taskSidebarWidth = stored(taskSidebarWidthKey);
       this.innerHTML = '<header class="workspace-header"><div class="workspace-title"></div><small class="workspace-status">只读工作台</small><nav class="workspace-nav" aria-label="工作台区域"><button data-pane="tasks">任务</button><button data-pane="chat">聊天</button><button data-pane="files" aria-pressed="true">文件</button></nav></header><main class="workspace-layout"><workspace-task-list></workspace-task-list><workspace-chat></workspace-chat></main>';
       this.layout = appBase ? this.globalLayout() : {};
       this.taskSplitter = this.separator('sidebar','调整任务侧栏宽度');
       this.querySelector('workspace-chat').before(this.taskSplitter);
       this.chatSplitter = this.separator('chat','调整聊天区域宽度');
-      this.querySelector('.workspace-layout').append(this.chatSplitter);
+      const layout = this.querySelector('.workspace-layout');
+      layout.append(this.chatSplitter);
+      layout.addEventListener('touchstart',this.startPaneSwipe,{passive:true});
+      layout.addEventListener('touchmove',this.movePaneSwipe,{passive:false});
+      layout.addEventListener('touchend',this.finishPaneSwipe,{passive:false});
+      layout.addEventListener('touchcancel',() => { if (!this.paneSwipe?.animations) this.cancelPaneSwipe(); });
+      layout.addEventListener('contextmenu',this.cancelPaneSwipe);
       // The signed entry authorizes this project's files, not the task's conversation.
       const files = root && initialTask ? this.createFilesPanel(initialTask,apiBase,root) : this.getGuestPanel();
       this.showFilesPanel(files);
@@ -5478,7 +6602,7 @@
       this.taskSidebar.id = 'workspace-task-sidebar'; collapse.setAttribute('aria-controls',this.taskSidebar.id);
       collapse.onclick = () => this.toggleTaskSidebar();
       collapse.onpointerenter = event => {
-        if (event.pointerType === 'mouse' && this.mediumLayout() && this.dataset.pane !== 'tasks') this.setTaskPreview(true);
+        if (event.pointerType === 'mouse') this.setTaskPreview(true);
       };
       this.taskSidebar.onpointerenter = this.taskSplitter.onpointerenter = () => clearTimeout(this.taskPreviewTimer);
       collapse.onpointerleave = this.taskSidebar.onpointerleave = this.taskSplitter.onpointerleave = () => this.deferTaskPreviewClose();
@@ -5505,7 +6629,6 @@
       window.addEventListener('keydown',this.zoomPreviewText);
       this.applyPreviewFontSize(stored(previewFontKey));
       this.applyTheme();
-      this.layoutWidth = window.innerWidth;
       window.addEventListener('resize',this.layoutResize);
       this.scrollbars = new WorkspaceScrollbars(this);
       this.scrollbars.layer.addEventListener('pointerout',() => this.deferTaskPreviewClose());
@@ -5517,10 +6640,18 @@
       search.onclick = () => this.commandPalette.open('overview');
       collapse.after(search);
       this.updateProjectHeading(project,root);
-      const status = this.querySelector('.workspace-status'); status.replaceChildren(icon('lock'),element('span','只读'));
+      const status = this.querySelector('.workspace-status');
+      if (appBase) {
+        this.networkButton = iconControl('button','network','正在连接工作台','workspace-network');
+        this.networkButton.type = 'button';
+        this.networkButton.dataset.tooltipOnClick = '';
+        status.replaceChildren(this.networkButton);
+        this.statusBar = new window.AgentBotWorkspaceStatusBar(this,status,stored,put);
+      } else status.replaceChildren(icon('lock'),element('span','只读'));
       for (const button of this.querySelectorAll('[data-pane]')) {
         const pane = button.dataset.pane, label = {tasks:'任务',chat:'聊天',files:'文件与改动列表'}[pane];
         button.replaceChildren(icon(pane === 'files'?'folder':pane)); button.classList.add('icon-control'); button.dataset.tooltip = label; button.setAttribute('aria-label',label);
+        button.setAttribute('aria-pressed',String(pane === initialPane));
         button.onclick = () => this.navigate(() => {
           if (pane === 'files' && this.dataset.pane === pane) this.filesPanel.showList();
           else this.selectPane(pane);
@@ -5533,8 +6664,9 @@
       this.handleTerminalShortcut = event => {
         if (event.origin !== window.location.origin || event.data?.type !== 'agentbot-workspace-open-file-search') return;
         const files = this.filesPanel, tab = files?.tabs.get(files.activeKey);
-        if (!files || files.hidden || files.dataset.view !== 'content') return;
-        const frame = tab?.kind === 'terminal' ? tab.frame : !files.terminalPanelBody.hidden ? files.activePanelTab?.frame : undefined;
+        if (!files || files.hidden) return;
+        const frame = tab?.kind === 'terminal' && files.dataset.view === 'content' ? tab.frame
+          : !files.terminalPanelBody.hidden ? files.activePanelTab?.frame : undefined;
         if (!frame || event.source !== frame.contentWindow) return;
         this.commandPalette.open(event.data.commands === true ? 'commands' : 'files');
       };
@@ -5550,17 +6682,13 @@
       this.annotations = new WorkspaceAnnotations(this);
       // Reload may snapshot its URL before beforeunload saves the final reading position.
       const reload = state?.workspace === historyScope && window.performance?.getEntriesByType('navigation')[0]?.type === 'reload';
-      if (root || !initialTask) this.restoreFilesPanel(reload?state.position:undefined,reload?state.url:undefined);
+      if (root || !initialTask) this.restoreFilesPanel(reload?state.position:undefined,reload?state.url:undefined,
+        appBase && !params.has('pane') ? initialPane : undefined);
       else {
-        const params = new URL(initialHref).searchParams;
-        const rememberedPane = state?.workspace === historyScope && state.route?.task === initialTask ? state.route.pane : undefined;
-        const pane = params.get('pane') || rememberedPane;
         this.layout.filesCollapsed = true;
-        this.selectPane(['tasks','chat','files'].includes(pane) ? pane : params.has('list') || params.has('entry') ? 'files' : 'chat');
         this.applyLayout();
       }
       this.addEventListener('scroll',this.queuePersist,true);
-      if (appBase && !root && !initialTask && !new URL(initialHref).searchParams.has('entry')) this.selectPane('tasks');
       window.addEventListener('hashchange',this.urlChanged);
       if (state?.workspace === historyScope && state.boundary) { this.syncedUrl = window.location.href; this.stepHistory(1,false,true); return; }
       if (state?.workspace !== historyScope && files.tabs.get(files.activeKey)?.kind === 'web') {
@@ -5573,6 +6701,8 @@
       }
     }
     disconnectedCallback() {
+      this.cancelPaneSwipe();
+      this.statusBar?.dispose();
       this.removeEventListener('workspace-status',this.statusChanged);
       this.sessions?.dispose(); this.stopFileEvents();
       this.annotations?.disconnect();
@@ -5647,9 +6777,11 @@
       const top = content?.querySelector('pre.code') ? content.scrollTop : 0;
       this.previewFontSize = size;
       this.style.setProperty('--workspace-preview-font-size',`${size}px`);
+      this.style.setProperty('--workspace-preview-zoom',String(size/defaultPreviewFontSize));
       if (previous && top > 0) content.scrollTop = top*size/previous;
       files?.updatePreviewZoom();
       files?.updateDiffNavigation();
+      files?.previewMatches.queue();
       this.annotations?.refresh();
     }
     setPreviewFontSize(size) {
@@ -5670,8 +6802,132 @@
       if (size < minPreviewFontSize || size > maxPreviewFontSize) return;
       this.setPreviewFontSize(size);
     };
-    selectPane(pane) {
+    cancelPaneSwipe = () => {
+      const swipe = this.paneSwipe;
+      this.paneSwipe = undefined;
+      if (!swipe?.incoming) return;
+      if (swipe.frame !== undefined) window.cancelAnimationFrame(swipe.frame);
+      for (const animation of swipe.animations ?? []) animation.cancel();
+      for (const panel of [swipe.panel,swipe.incoming]) {
+        delete panel.dataset.paneSwipePanel;
+        panel.style.removeProperty('transform');
+      }
+      swipe.incoming.removeAttribute('inert');
+      delete this.dataset.paneSwipe;
+      this.scrollbars.queue();
+    };
+    startPaneSwipe = event => {
+      if (this.paneSwipe?.animations) return;
+      this.cancelPaneSwipe();
+      if (!narrowFileLayout() || event.touches.length !== 1 || event.defaultPrevented || window.visualViewport?.scale > 1
+        || this.querySelector('dialog[open],.workspace-reference-menu:not([hidden])') || window.getSelection?.()?.isCollapsed === false) return;
+      const {identifier,clientX:x,clientY:y} = event.touches[0];
+      // Leave the screen edges to the browser and system navigation gestures.
+      if (x < 24 || x > window.innerWidth-24) return;
+      const target = event.target, pane = this.dataset.pane, panel = target.closest?.(workspacePanePanels[pane]);
+      if (!panel || target.closest(paneSwipeControls) || (this.mediumLayout() && (this.taskSidebarPinned || this.dataset.taskSidebar === 'preview'))) return;
+      this.paneSwipe = {identifier,x,y,target,pane,panel};
+    };
+    movePaneSwipe = event => {
+      const swipe = this.paneSwipe;
+      if (!swipe) return;
+      const touch = event.touches[0];
+      if (swipe.animations) return;
+      if (event.touches.length !== 1 || touch.identifier !== swipe.identifier || event.defaultPrevented
+        || this.dataset.pane !== swipe.pane || window.getSelection?.()?.isCollapsed === false) { this.cancelPaneSwipe(); return; }
+      if (!swipe.direction) {
+        const dx = touch.clientX-swipe.x, dy = touch.clientY-swipe.y;
+        if (Math.max(Math.abs(dx),Math.abs(dy)) < 10) return;
+        if (!event.cancelable || Math.abs(dx) < Math.abs(dy)*1.5) { this.cancelPaneSwipe(); return; }
+        const direction = Math.sign(dx), next = workspacePanes[workspacePanes.indexOf(swipe.pane)-direction];
+        if (!next) { this.cancelPaneSwipe(); return; }
+        // Code, tables and tab strips keep their native horizontal scrolling, even at their edges.
+        for (let node = swipe.target; node && node !== swipe.panel.parentElement; node = node.parentElement) {
+          if (node.clientWidth > 0 && node.scrollWidth > node.clientWidth+1
+            && ['auto','scroll'].includes(window.getComputedStyle(node).overflowX)) { this.cancelPaneSwipe(); return; }
+        }
+        Object.assign(swipe,{direction,next});
+        this.previewPaneSwipe(swipe,touch.clientX);
+      }
+      if (event.cancelable) event.preventDefault();
+      if (!swipe.incoming) return;
+      swipe.offset = this.paneSwipeOffset(swipe,touch.clientX);
+      if (swipe.frame === undefined) swipe.frame = window.requestAnimationFrame(() => {
+        swipe.frame = undefined;
+        this.paintPaneSwipe(swipe);
+      });
+    };
+    previewPaneSwipe(swipe,x) {
+      if (swipe.next === 'tasks' && this.mediumLayout()) return;
+      if (typeof swipe.panel.animate !== 'function' || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+      const layout = swipe.panel.parentElement;
+      const incoming = swipe.next === 'files' ? this.filesPanel : layout.querySelector(workspacePanePanels[swipe.next]);
+      if (!incoming || incoming.hidden) return;
+      const width = layout.clientWidth || window.innerWidth;
+      Object.assign(swipe,{incoming,width});
+      swipe.offset = this.paneSwipeOffset(swipe,x);
+      swipe.panel.dataset.paneSwipePanel = 'outgoing'; incoming.dataset.paneSwipePanel = 'incoming';
+      incoming.setAttribute('inert',''); this.dataset.paneSwipe = 'dragging';
+      this.paintPaneSwipe(swipe);
+      this.tooltips.dismiss();
+      this.restorePaneScrollers(this.paneScrollers().filter(node => incoming.contains(node)));
+      if (swipe.next === 'files') { this.filesPanel.restoreScroll(); this.filesPanel.resizeTabs(); }
+      if (swipe.next === 'chat') this.sessions?.restorePosition();
+    }
+    paneSwipeOffset({x,width,direction},position) {
+      return direction*Math.min(width,Math.max(0,direction*(position-x)));
+    }
+    paintPaneSwipe({panel,incoming,offset,direction,width}) {
+      panel.style.transform = `translate3d(${offset}px,0,0)`;
+      incoming.style.transform = `translate3d(${offset-direction*width}px,0,0)`;
+    }
+    finishPaneSwipe = event => {
+      const swipe = this.paneSwipe;
+      if (!swipe || swipe.animations) return;
+      const touch = event.changedTouches?.[0];
+      if (!swipe.next || touch?.identifier !== swipe.identifier || event.touches.length || event.defaultPrevented
+        || !narrowFileLayout() || !swipe.panel.isConnected || this.dataset.pane !== swipe.pane || window.getSelection?.()?.isCollapsed === false) {
+        this.cancelPaneSwipe(); return;
+      }
+      const dx = swipe.direction*(touch.clientX-swipe.x), dy = Math.abs(touch.clientY-swipe.y);
+      const commit = dx >= Math.max(56,Math.min(96,window.innerWidth*.16)) && dx >= dy*1.5;
+      if (commit && event.cancelable) event.preventDefault();
+      const finish = () => {
+        if (this.paneSwipe !== swipe) return;
+        this.cancelPaneSwipe();
+        if (commit) this.navigate(() => this.selectPane(swipe.next));
+      };
+      if (!swipe.incoming || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) { finish(); return; }
+      if (swipe.frame !== undefined) { window.cancelAnimationFrame(swipe.frame); swipe.frame = undefined; }
+      swipe.offset = this.paneSwipeOffset(swipe,touch.clientX);
+      this.paintPaneSwipe(swipe);
+      const end = commit ? swipe.direction*swipe.width : 0, distance = Math.abs(end-swipe.offset);
+      if (distance < 1) { finish(); return; }
+      this.dataset.paneSwipe = 'settling';
+      const timing = {duration:Math.round(120+140*distance/swipe.width),easing:'cubic-bezier(.22,.72,.25,1)',fill:'forwards'};
+      swipe.animations = [swipe.panel,swipe.incoming].map((panel,index) => {
+        const start = index ? swipe.direction*swipe.width : 0;
+        return panel.animate([{transform:`translate3d(${swipe.offset-start}px,0,0)`},
+          {transform:`translate3d(${end-start}px,0,0)`}],timing);
+      });
+      void Promise.all(swipe.animations.map(animation => animation.finished)).then(finish,() => {
+        if (this.paneSwipe === swipe) this.cancelPaneSwipe();
+      });
+    };
+    mainPane(pane) {
+      // A task link opens the sidebar alongside the current pane at medium widths.
+      if (pane !== 'tasks' || !this.mediumLayout()) return pane;
+      if (this.dataset.pane === 'chat' || this.dataset.pane === 'files') return this.dataset.pane;
+      return this.layout?.chatCollapsed ? 'files' : 'chat';
+    }
+    selectPane(requestedPane) {
+      this.cancelPaneSwipe();
       this.setTaskPreview(false);
+      const pane = this.mainPane(requestedPane);
+      if (pane !== requestedPane && !this.taskSidebarPinned) {
+        this.setTaskSidebarPinned(true);
+        this.applyLayout();
+      }
       if (!this.restoring && (pane === 'files' || pane === 'chat' && window.innerWidth > 950) && this.panelCollapsed(pane)) {
         this.setPanelCollapsed(pane,false);
         this.applyLayout();
@@ -5685,11 +6941,15 @@
       for (const button of this.querySelectorAll('[data-pane]')) button.setAttribute('aria-pressed',String(button.dataset.pane === pane));
       this.updateTaskSidebarButton();
       files.restoreScroll();
+      this.restorePaneScrollers(scrollers);
+      files.resizeTabs(); this.sessions?.restorePosition(); this.annotations?.refresh();
+    }
+    restorePaneScrollers(scrollers) {
+      const files = this.filesPanel;
       for (const node of scrollers) {
         const position = this.paneScrollPositions.get(node);
         if (position && node.clientHeight > 0) { node.scrollTop = position.top; if (node === files.tabBar) files.scrollTabs(position.left); else node.scrollLeft = position.left; }
       }
-      files.resizeTabs(); this.sessions?.restorePosition(); this.annotations?.refresh();
     }
     globalLayout() { const saved = stored('agentbot-workspace-layout') || {}; return {
       ...(typeof saved.sidebar === 'number' ? {sidebar:saved.sidebar} : {}),
@@ -5700,6 +6960,13 @@
       this.treeStates = {};
       try { const saved = stored(this.treeStorageKey); if (saved?.v === 1) this.treeStates = readTreeState(saved.trees); } catch {}
       this.savedTreeModes = new Set(Object.keys(this.treeStates));
+    }
+    homePane(url = new URL(window.location.href)) {
+      // History adds pane and layout state even when no task or file has been opened.
+      const params = url.searchParams, pane = params.get('pane');
+      if (!appBase || url.pathname !== new URL(historyScope).pathname || params.has('task')
+        || params.has('entry') || params.has('view') || params.has('list') || pane === 'files') return;
+      return pane === 'tasks' ? 'tasks' : 'chat';
     }
     taskFromUrl(href) {
       const id = new URL(href).searchParams.get('task'); return id && id.length <= 200 && !/[\x00-\x1f\x7f]/u.test(id) ? id : undefined;
@@ -5737,6 +7004,7 @@
     showFilesPanel(files) {
       const previous = this.filesPanel;
       if (previous === files) return;
+      this.cancelPaneSwipe();
       this.commandPalette?.close();
       if (previous?.isConnected) {
         previous.saveScroll(); previous.panelLayout = this.rightLayout();
@@ -5809,7 +7077,7 @@
     }
     activateTaskPanel(task, nav, render) {
       const apply = () => {
-        const previous = this.filesPanel, fileApi = task.workspace || '';
+        const previous = this.filesPanel, fileApi = workspaceFileApi(task.workspace);
         let files = this.taskPanels.get(task.id);
         if (files?.fileApi !== fileApi) {
           if (files) this.removeFilesPanel(files);
@@ -5865,8 +7133,11 @@
       this.updateTaskTitle();
       const guest = this.getGuestPanel(), returning = this.filesPanel !== guest;
       this.showFilesPanel(guest);
-      if (href) this.restoreFilesPanel(undefined,href,root ? 'files' : 'tasks');
-      else if (returning && !guest.panelLayout) this.restoreFilesPanel(undefined,this.guestUrl,this.dataset.pane);
+      if (href) {
+        const homePane = this.homePane(new URL(href));
+        this.restoreFilesPanel(undefined,href,homePane ?? (root ? 'files' : 'tasks'));
+        if (homePane) this.sessions.openNewTask(undefined,{showChat:false});
+      } else if (returning && !guest.panelLayout) this.restoreFilesPanel(undefined,this.guestUrl,this.dataset.pane);
       this.applyLayout();
       this.updateProjectHeading(project,root);
     }
@@ -5880,9 +7151,13 @@
       const title = task ? [task.title,task.promptPreview,task.project.root && task.project.name,'AgentBot Workspace'].filter(Boolean).join(' · ') : workspacePageTitle;
       if (document.title !== title) document.title = title;
     }
-    updateSessionStatus(connected,label) {
-      this.sessionConnection = label; this.dataset.liveConnection = String(connected);
-      this.statusChanged({target:this.filesPanel,detail:this.filesPanel.lastStatus || {label:'只读',repository:false}});
+    updateSessionStatus(quality,label) {
+      const button = this.networkButton;
+      if (button.dataset.quality === quality && button.dataset.tooltip === label) return;
+      this.dataset.liveConnection = String(quality === 'good' || quality === 'weak');
+      button.dataset.quality = quality;
+      button.dataset.tooltip = label;
+      button.setAttribute('aria-label',label);
     }
     scheduleWorkspaceVersionCheck(delay = 30_000) {
       if (!workspaceRevision || !workspaceScript || this.reloadingWorkspace || !this.isConnected) return;
@@ -5937,7 +7212,7 @@
     }
     openChatFile(entry,kind,hash,source,original,patch) {
       const files = this.filesPanel;
-      if (!this.taskId) return;
+      if (!this.taskId && !this.sessions?.newDraft) return;
       if (kind === 'file' && localAddress(entry)) { void this.openChatLocalFile(files,entry,hash); return; }
       this.chatFileJump = undefined;
       if (!patch && (!files.previewApi(source) || source && !files.previewRoot(source))) return;
@@ -5946,12 +7221,14 @@
         files.openFile(entry,kind,original,hash,undefined,source,patch);
       });
     }
-    openQuoteFile({path,line,originalLine,originalPath}) {
+    openQuoteFile({path,line,originalLine,originalPath,anchor,directory}) {
+      if (directory) { void this.openChatLocalFile(this.filesPanel,path,undefined,'directory'); return; }
       const number = Number((originalLine || line)?.split('–')[0]);
       const hash = Number.isSafeInteger(number) && number > 0 ? '#'+(originalLine?'D':'L')+number : undefined;
-      if (!originalLine) { this.openChatFile(path,'file',hash); return; }
-      if (localAddress(path)) void this.openChatLocalFile(this.filesPanel,path,hash,'diff',originalPath);
-      else this.openChatFile(path,'diff',hash,undefined,originalPath);
+      const kind = originalLine || anchor?.kind === 'diff' ? 'diff' : 'file';
+      const original = originalPath || anchor?.originalPath;
+      if (localAddress(path)) void this.openChatLocalFile(this.filesPanel,path,hash,kind,original,anchor?.patch,anchor?.commit);
+      else this.openChatFile(path,kind,hash,undefined,original,anchor?.patch);
     }
     openQuoteWeb(url) {
       try {
@@ -5962,15 +7239,29 @@
         });
       } catch (error) { this.sessions.setChatError(error.message); }
     }
-    async openChatLocalFile(files,address,hash,kind = 'file',originalPath) {
-      const sessions = this.sessions, task = this.taskId;
-      if (!sessions || !task) return;
+    async openQuoteCommit(source) {
+      const files = this.filesPanel, repository = source.repository;
+      if (!files.treeRoot || projectPath(files.treeRoot,repository) !== projectPath(repository,repository)) {
+        if (!files.directoryStrip) { this.sessions.setChatError('请先打开提交所在的任务。'); return; }
+        if (!await files.directoryAction('open-path',{address:repository}) || files !== this.filesPanel) return;
+      }
+      this.navigate(() => {
+        this.selectPane('files'); this.setPanelCollapsed('explorer',false);
+        files.gitGraph.sync();
+        if (narrowFileLayout()) files.showList();
+        this.applyLayout(); files.gitGraph.revealCommit(source);
+      });
+    }
+    async openChatLocalFile(files,address,hash,kind = 'file',originalPath,patch,commit) {
+      const sessions = this.sessions, task = this.taskId, draft = sessions?.newDraft;
+      if (!sessions) return;
       const jump = this.chatFileJump = {};
-      const active = () => this.isConnected && this.filesPanel === files && this.taskId === task && this.chatFileJump === jump;
+      const active = () => this.isConnected && this.filesPanel === files && this.taskId === task && sessions.newDraft === draft && this.chatFileJump === jump;
       try {
         await sessions.sessionCheck;
         if (!active()) return;
-        if (!sessions.csrf) { sessions.showLogin(() => { if (active()) void this.openChatLocalFile(files,address,hash,kind,originalPath); }); return; }
+        if (!sessions.csrf) { sessions.showLogin(() => { if (active()) void this.openChatLocalFile(files,address,hash,kind,originalPath,patch,commit); }); return; }
+        if (kind === 'directory') { await files.revealQuotedDirectory(address,active); return; }
         // A deleted file can still be opened as a Diff through a known task directory.
         const scoped = kind === 'diff' && [undefined,...files.resolvedDirectories.keys(),...(files.taskDirectories ?? []).map(item => item.id)]
           .map(source => ({source,root:files.previewRoot(source)}))
@@ -5982,7 +7273,7 @@
         const original = originalPath && annotationEntry(originalPath,files.previewRoot(source));
         this.navigate(() => {
           this.selectPane('files');
-          files.openFile(entry,kind,original,hash,undefined,source);
+          files.openFile(entry,kind,original,hash,undefined,source,patch,commit);
         });
       } catch (error) {
         if (active()) sessions.setChatError(error.message);
@@ -5990,23 +7281,31 @@
     }
     paneScrollers() { return [...this.querySelectorAll('workspace-task-list,.chat-body,workspace-chat textarea'),this.filesPanel.tabBar]; }
     mediumLayout() { return window.innerWidth > 650 && window.innerWidth <= 950; }
+    canPreviewTaskSidebar() {
+      return this.mediumLayout() ? !this.taskSidebarPinned
+        : window.innerWidth > 950 && Boolean(this.layout.sidebarCollapsed);
+    }
     layoutResize = () => {
+      this.cancelPaneSwipe();
       const previousWidth = this.layoutWidth, pane = this.dataset.pane;
       this.layoutWidth = window.innerWidth;
       const widening = previousWidth > 650 && previousWidth <= 950 && this.layoutWidth > 950;
       const reveal = widening && (pane === 'chat' || pane === 'files') && this.panelCollapsed(pane);
       if (reveal) this.setPanelCollapsed(pane,false);
-      if (previousWidth > 950 && this.mediumLayout()) {
+      if (pane === 'tasks' && this.mediumLayout()) this.selectPane(pane);
+      else if (previousWidth > 950 && this.mediumLayout()) {
         if (this.panelCollapsed('chat')) this.selectPane('files');
         else if (pane !== 'chat' && (this.taskId || this.sessions?.newDraft)) this.selectPane('chat');
       }
       this.applyLayout();
       if (reveal || pane !== this.dataset.pane) this.queuePersist();
     };
-    applyTaskSidebarWidth(requested = this.taskSidebarWidth) {
+    applyTaskSidebarWidth(requested) {
       const width = this.querySelector('.workspace-layout').clientWidth || window.innerWidth;
-      const min = 180, max = Math.max(min,Math.min(400,width-321));
-      const preferred = Number.isFinite(requested) ? requested : Math.max(220,Math.min(280,width*.3));
+      const medium = this.mediumLayout(), min = medium ? 180 : 140;
+      const max = Math.max(min,Math.min(400,width-(medium ? 321 : 600)));
+      const saved = requested ?? (medium ? this.taskSidebarWidth : this.layout.sidebar);
+      const preferred = Number.isFinite(saved) ? saved : medium ? Math.max(220,Math.min(280,width*.3)) : width*.16;
       const size = Math.round(Math.max(min,Math.min(preferred,max)));
       this.taskSidebar.style.setProperty('--task-sidebar-width',size+'px');
       this.taskSplitter.style.setProperty('--task-sidebar-width',size+'px');
@@ -6018,7 +7317,8 @@
     setTaskPreview(open) {
       clearTimeout(this.taskPreviewTimer);
       const state = this.dataset.taskSidebar;
-      if (state === 'pinned' || open === (state === 'preview')) return;
+      if ((open && !this.canPreviewTaskSidebar()) || open === (state === 'preview')) return;
+      if (open) this.cancelPaneSwipe();
       this.dataset.taskSidebar = open ? 'preview' : 'closed';
       if (!open) {
         if (this.taskSplitter.classList.contains('is-dragging')) this.endDrag?.();
@@ -6043,60 +7343,69 @@
         event.preventDefault(); this.setTaskPreview(false);
       }
     };
+    setTaskSidebarPinned(pinned) {
+      this.taskSidebarPinned = pinned;
+      put(taskSidebarKey,pinned);
+    }
     toggleTaskSidebar() {
       if (!this.mediumLayout()) { this.togglePanel('sidebar'); return; }
-      if (this.dataset.pane === 'tasks') { this.navigate(() => this.selectPane('chat')); return; }
-      const pin = this.dataset.taskSidebar !== 'pinned';
       clearTimeout(this.taskPreviewTimer);
-      this.changeLayout(() => {
-        this.dataset.taskSidebar = pin ? 'pinned' : 'closed';
-        put(taskSidebarKey,pin);
-      });
+      this.changeLayout(() => this.setTaskSidebarPinned(!this.taskSidebarPinned));
     }
     updateTaskSidebarButton() {
-      const medium = this.mediumLayout(), taskView = this.dataset.pane === 'tasks';
-      const pinned = this.dataset.taskSidebar === 'pinned', preview = this.dataset.taskSidebar === 'preview';
-      const expanded = medium ? taskView || pinned || preview : !this.layout.sidebarCollapsed;
-      const taskLabel = medium ? (taskView || pinned ? '收起任务侧栏' : '固定任务侧栏')
-        : (expanded ? '折叠任务侧栏' : '展开任务侧栏');
+      const medium = this.mediumLayout();
+      const overlay = this.canPreviewTaskSidebar(), preview = overlay && this.dataset.taskSidebar === 'preview';
+      const pinned = medium ? this.taskSidebarPinned : !this.layout.sidebarCollapsed;
+      this.toggleAttribute('data-task-overlay',overlay);
+      const state = preview ? 'preview' : medium && this.taskSidebarPinned ? 'pinned' : 'closed';
+      if (this.dataset.taskSidebar !== state) this.dataset.taskSidebar = state;
+      const taskLabel = medium ? (pinned ? '收起任务侧栏' : '固定任务侧栏')
+        : pinned ? '折叠任务侧栏' : preview ? '固定任务侧栏' : '展开任务侧栏';
       const glyph = medium ? 'tasks' : 'sidebar';
       if (this.taskToggle.dataset.glyph !== glyph) {
         this.taskToggle.dataset.glyph = glyph; this.taskToggle.replaceChildren(icon(glyph));
       }
       this.taskToggle.dataset.tooltip = taskLabel; this.taskToggle.setAttribute('aria-label',taskLabel);
-      this.taskToggle.setAttribute('aria-expanded',String(expanded));
-      this.taskToggle.setAttribute('aria-pressed',String(medium ? taskView || pinned : expanded));
+      this.taskToggle.setAttribute('aria-expanded',String(pinned || preview));
+      this.taskToggle.setAttribute('aria-pressed',String(pinned));
     }
     route() {
       const files = this.filesPanel, tab = files.tabs.get(files.activeKey);
-      return {task:files.taskId,pane:this.dataset.pane,listMode:files.listMode,view:files.dataset.view,tab:tab?{id:tab.key,path:tab.path,kind:tab.kind,original:tab.original,mode:tab.mode,patch:tab.patch,commit:tab.commit,hash:tab.hash,source:tab.source,sourceView:tab.sourceView}:null};
+      return {task:files.taskId,pane:this.dataset.pane,listMode:files.listMode,view:files.dataset.view,tab:tab?{id:tab.key,path:tab.path,kind:tab.kind,original:tab.original,mode:tab.mode,patch:tab.patch,commit:tab.commit,hash:tab.hash,source:tab.source,sourceView:tab.sourceView,before:tab.before}:null};
     }
     separator(panel, label) {
       const node = element('div',undefined,'workspace-separator'); node.dataset.panel = panel; node.tabIndex = 0;
       node.setAttribute('role','separator'); node.setAttribute('aria-orientation','vertical'); node.setAttribute('aria-label',label);
       node.dataset.tooltipShortcut = '← / →'; node.setAttribute('aria-keyshortcuts','ArrowLeft ArrowRight');
-      const mediumTasks = () => panel === 'sidebar' && this.mediumLayout();
+      const taskResizeMode = () => panel === 'sidebar' && (this.mediumLayout() ? 'medium' : this.canPreviewTaskSidebar() ? 'wide' : undefined);
       const width = () => (panel === 'explorer' ? this.filesPanel.querySelector('.file-explorer')
         : this.querySelector(panel === 'sidebar'?'workspace-task-list':'workspace-chat')).getBoundingClientRect().width;
       const change = delta => {
         this.layout[panel] = width() + (panel === 'explorer'?-delta:delta); this.applyLayout(); this.queuePersist();
       };
-      const storeTaskWidth = () => {
-        if (Number.isFinite(this.taskSidebarWidth)) put(taskSidebarWidthKey,this.taskSidebarWidth);
+      const resizeTaskSidebar = (size,mode) => {
+        const resized = this.applyTaskSidebarWidth(size);
+        if (mode === 'medium') this.taskSidebarWidth = resized;
+        else this.layout.sidebar = resized;
+      };
+      const storeTaskWidth = mode => {
+        if (mode === 'medium') put(taskSidebarWidthKey,this.taskSidebarWidth);
+        else this.persistHistory();
       };
       node.onkeydown = event => {
         if (!['ArrowLeft','ArrowRight'].includes(event.key)) return;
         event.preventDefault();
         const delta = event.key === 'ArrowRight' ? 16 : -16;
-        if (mediumTasks()) {
-          this.taskSidebarWidth = this.applyTaskSidebarWidth(width()+delta);
-          storeTaskWidth();
+        const mode = taskResizeMode();
+        if (mode) {
+          resizeTaskSidebar(width()+delta,mode);
+          storeTaskWidth(mode);
         } else change(delta);
       };
       node.onpointerdown = event => {
         if (event.button !== 0) return;
         event.preventDefault(); this.endDrag?.(); node.setPointerCapture(event.pointerId);
-        const resizeTasks = mediumTasks(), startWidth = width(), startX = event.clientX, pointerId = event.pointerId;
+        const resizeTasks = taskResizeMode(), startWidth = width(), startX = event.clientX, pointerId = event.pointerId;
         const resizeChat = panel === 'chat', minWidth = Number(node.getAttribute('aria-valuemin')), maxWidth = Number(node.getAttribute('aria-valuemax'));
         const shield = resizeChat ? element('div',undefined,'workspace-resize-shield') : undefined;
         const fileWidth = resizeChat ? this.filesPanel.clientWidth : 0;
@@ -6118,7 +7427,7 @@
             if (position && sessions.body === chatBody) sessions.pendingPosition ||= position;
             position = undefined;
             this.applyLayout({sizingOnly:true,layoutWidth,fileWidth:fileWidth > 0 ? fileWidth+startWidth-chatWidth : undefined});
-          } else if (resizeTasks) this.taskSidebarWidth = this.applyTaskSidebarWidth(startWidth+delta);
+          } else if (resizeTasks) resizeTaskSidebar(startWidth+delta,resizeTasks);
           else {
             this.layout[panel] = startWidth+(panel === 'explorer'?-delta:delta);
             this.applyLayout({sizingOnly:true});
@@ -6126,11 +7435,11 @@
         };
         const move = next => {
           if (next.pointerId !== pointerId) return;
-          if (resizeTasks !== mediumTasks()) { end(next); return; }
+          if (resizeTasks !== taskResizeMode()) { end(next); return; }
           pendingX = next.clientX;
           if (frame === undefined) frame = window.requestAnimationFrame(() => {
             frame = undefined;
-            if (resizeTasks === mediumTasks()) resize();
+            if (resizeTasks === taskResizeMode()) resize();
             else end();
           });
         };
@@ -6141,7 +7450,7 @@
           if (next && next.pointerId !== pointerId) return;
           if (frame !== undefined) window.cancelAnimationFrame(frame);
           if (released && resizeChat && Number.isFinite(next.clientX)) pendingX = next.clientX;
-          if (released && pendingX !== undefined && resizeTasks === mediumTasks()) resize();
+          if (released && pendingX !== undefined && resizeTasks === taskResizeMode()) resize();
           if (shield) shield.remove();
           else this.classList.remove('is-resizing');
           node.classList.remove('is-dragging');
@@ -6152,7 +7461,7 @@
           this.endDrag = undefined;
           if (!this.isConnected) return;
           this.filesPanel?.queueSourceWindow();
-          if (resizeTasks) { storeTaskWidth(); this.deferTaskPreviewClose(); }
+          if (resizeTasks) { storeTaskWidth(resizeTasks); this.deferTaskPreviewClose(); }
           else this.persistHistory();
         };
         this.endDrag = end; window.addEventListener('pointermove',move); window.addEventListener('pointerup',end); window.addEventListener('pointercancel',end);
@@ -6175,6 +7484,7 @@
       });
     }
     changeLayout(change) {
+      this.cancelPaneSwipe();
       const files = this.filesPanel, scrollers = this.paneScrollers();
       files.saveScroll();
       for (const node of scrollers) if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
@@ -6216,8 +7526,9 @@
       fileToggle.dataset.tooltip = (filesCollapsed?'展开':'折叠')+'文件工作区';
       fileToggle.setAttribute('aria-label',fileToggle.dataset.tooltip);
       fileToggle.setAttribute('aria-pressed',String(!filesCollapsed));
-      if (this.mediumLayout()) this.applyTaskSidebarWidth();
-      else this.setTaskPreview(false);
+      const taskOverlay = this.canPreviewTaskSidebar();
+      if (this.mediumLayout() || taskOverlay) this.applyTaskSidebarWidth();
+      if (!taskOverlay) this.setTaskPreview(false);
       this.updateTaskSidebarButton();
       files.syncFrames();
       files.resizeTabs();
@@ -6227,14 +7538,18 @@
       const position = {listScrollTop:files.listScrollTop,treeDirectory:files.explorerDirectory || undefined,chat:this.taskId ? this.sessions?.position() : undefined};
       this.positions.set(this.historyIndex,position); return position;
     }
-    historyState() { return {workspace:historyScope,index:this.historyIndex,maximum:this.historyMaximumKnown?this.historyMaximum:undefined,guarded:this.historyGuard,route:this.route(),position:this.rememberPosition(),url:this.stateUrl()}; }
+    historyState() {
+      const route = this.route();
+      if (appBase && window.innerWidth <= 950 && !document.hidden) put(lastPaneKey,route.pane);
+      return {workspace:historyScope,index:this.historyIndex,maximum:this.historyMaximumKnown?this.historyMaximum:undefined,guarded:this.historyGuard,route,position:this.rememberPosition(),url:this.stateUrl()};
+    }
     persistTrees() {
       const files = this.filesPanel;
       for (const [mode,view] of files.navigationViews) {
         if (!view.ready && !view.expanded.size) continue;
         const pages = new Map(view.pages);
         for (const [entry,count] of view.restorePages) pages.set(entry,Math.max(count,pages.get(entry) || 0));
-        this.treeStates[mode] = {expanded:[...view.expanded].sort(),pages:[...pages].filter(([,count]) => count > 1),scrollTop:view.scrollTop || 0,query:view.query || '',filterScrollTop:view.filterScrollTop || 0,filterCollapsed:[...(view.filterCollapsed || [])]};
+        this.treeStates[mode] = {searchOptions:view.searchOptions,expanded:[...view.expanded].sort(),pages:[...pages].filter(([,count]) => count > 1),scrollTop:view.scrollTop || 0,query:view.query || '',filterScrollTop:view.filterScrollTop || 0,filterCollapsed:[...(view.filterCollapsed || [])]};
       }
       if (Object.keys(this.treeStates).length) try { window.localStorage?.setItem(this.treeStorageKey,JSON.stringify({v:1,trees:this.treeStates})); } catch {}
     }
@@ -6310,7 +7625,8 @@
       if (event && window.history.state?.workspace !== historyScope) return;
       clearTimeout(this.persistTimer); const state = this.historyState(), url = state.url;
       this.persistTrees();
-      if (this.taskId) put('agentbot-workspace-task:'+this.taskId,{root:this.filesPanel.projectRoot,href:url,chat:state.position.chat});
+      if (this.taskId && !this.sessions?.task?.ephemeral)
+        put('agentbot-workspace-task:'+this.taskId,{root:this.filesPanel.projectRoot,href:url,chat:state.position.chat});
       const current = window.history.state;
       if (current?.workspace !== historyScope || current.url !== url || current.index !== this.historyIndex || current.route?.pane !== state.route.pane) {
         window.history.replaceState(state,'',url);
@@ -6318,6 +7634,7 @@
       this.syncedUrl = url; this.historyRoutes.set(this.historyIndex,state.route); this.updateNavigation();
     };
     navigate(action, replace = false) {
+      this.cancelPaneSwipe();
       if (this.navigating || this.restoring) { action(); return; }
       this.finishHistoryTraversal();
       const before = JSON.stringify(this.route()); this.persistHistory();
@@ -6373,7 +7690,7 @@
       try {
         const files = this.filesPanel;
         const resolveId = (kind,path,source,commit) => {
-          const view = previewKey(kind,path,source,commit);
+          const view = documentKey(kind,path,source,commit);
           if (files.views.get(files.activeKey)?.has(view)) return files.activeKey;
           for (const [key,views] of files.views) if (files.tabs.has(key) && views.has(view)) return key;
         };
@@ -6405,20 +7722,22 @@
           if (tab) {
             const {scrollTop,scrollLeft,requestedHash: _request,...target} = tab;
             const view = files.tabView(activeKey,tab.path,tab.kind,tab.original,tab.source,tab.patch,tab.commit);
-            const scopeChanged = tab.kind === 'diff' && diffScrollKey(view) !== diffScrollKey(tab);
-            const sourceChanged = tab.kind === 'file' && view.sourceView !== tab.sourceView;
+            const scopeChanged = fileKind(tab.kind) && diffScrollKey(view) !== diffScrollKey(tab);
+            const sourceChanged = fileKind(tab.kind) && view.sourceView !== tab.sourceView;
             const sameFile = files.activeKey === activeKey && previous === view && ['file','diff'].includes(tab.kind);
             const jump = sameFile && (scopeChanged || sourceChanged || previous.hash !== tab.hash) || !scopeChanged && !sourceChanged && view.requestedHash === tab.hash;
             if (scopeChanged) [view.scrollTop,view.scrollLeft] = view.diffScroll?.get(diffScrollKey(tab)) ?? [scrollTop,scrollLeft];
             if (sourceChanged) [view.scrollTop,view.scrollLeft] = view.fileScroll?.get(Boolean(tab.sourceView)) ?? [scrollTop,scrollLeft];
             if (jump && !tab.hash && view.preview?.sourceRange) [view.scrollTop,view.scrollLeft] = [scrollTop,scrollLeft];
             if (files.activeKey === activeKey && (previous !== view || previous.mode !== tab.mode || sourceChanged
+              || previous.kind !== tab.kind
               || previous.original !== tab.original || previous.patch !== tab.patch)) files.renderedKey = undefined;
-            files.tabs.set(activeKey,Object.assign(view,target,{requestedHash:jump ? tab.hash : undefined}));
+            files.tabs.set(activeKey,Object.assign(view,target,{sourceView:tab.sourceView,requestedHash:jump ? tab.hash : undefined}));
           }
           if (local) saved.route.listMode = files.listMode;
         } else {
           this.layout = {...(appBase ? this.globalLayout() : {}),...saved.layout};
+          if (this.sessions?.homePaneOnLogin) this.layout.filesCollapsed = true;
           if (files.taskId && this.layout.filesCollapsed === undefined) {
             const previous = stored('agentbot-workspace-task:'+files.taskId);
             let wasOpen = false;
@@ -6456,6 +7775,7 @@
       finally { this.restoring = false; }
     }
     historyChanged = event => {
+      this.cancelPaneSwipe();
       if (event.state?.workspace !== historyScope) { this.finishHistoryTraversal(); return; }
       const traversal = this.historyTraversal, direction = traversal?.direction || Math.sign(event.state.index-this.historyIndex) || -1, local = Boolean(traversal?.local);
       if (event.state.boundary) { this.stepHistory(local?-direction:direction,local,true); return; }
@@ -6481,11 +7801,8 @@
     urlChanged = () => { if (window.location.href !== this.syncedUrl && window.history.state?.workspace === historyScope) this.historyChanged({state:window.history.state}); };
     statusChanged = event => {
       event.target.lastStatus = event.detail;
-      if (event.target !== this.filesPanel) return;
-      const status = this.querySelector('.workspace-status'), label = this.sessionConnection || event.detail.label;
-      status.replaceChildren(icon(event.detail.repository?'branch':'lock'),element('span',label));
-      if (this.sessionConnection && event.detail.repository && label !== event.detail.label) status.dataset.tooltip = event.detail.label;
-      else delete status.dataset.tooltip;
+      if (event.target !== this.filesPanel || appBase) return;
+      this.querySelector('.workspace-status').replaceChildren(icon(event.detail.repository?'branch':'lock'),element('span',event.detail.label));
     };
   }
   customElements.define('workspace-task-list',WorkspaceTaskList);

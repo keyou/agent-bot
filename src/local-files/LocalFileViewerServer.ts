@@ -11,17 +11,21 @@ import MarkdownIt from "markdown-it";
 import { detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
 import { CSV_PREVIEW_CSS, renderCsvPreview, csvSourcePreview } from "./CsvPreview.js";
 import { GIT_DIFF_PREVIEW_CSS, readGitFileDiff, renderGitFileDiff } from "./GitDiffPreview.js";
-import { renderWorkspacePage, WORKSPACE_ICON, WORKSPACE_ICON_NAME, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
+import { renderWorkspacePage, WORKSPACE_ICON, WORKSPACE_ICON_NAME, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_LOGO, WORKSPACE_LOGO_NAME, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
 import { PREVIEW_CODE_FONT, PREVIEW_CODE_FONT_NAME, previewCodeFontCss } from "./PreviewCodeFont.js";
 import { highlightLines, highlightTextLines, MAX_SYNTAX_HIGHLIGHT_BYTES, syntaxLanguageFor } from "./PreviewSyntaxHighlight.js";
 import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
 import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
 import { WorkspaceSourcePreview, type WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
+import { MAX_PAGED_DIFF_BYTES } from "./WorkspaceFiles.js";
+import { WorkspaceDiffPreview, needsDiffWindow } from "./WorkspaceDiffPreview.js";
 import { searchWorkspaceText } from "./WorkspaceTextSearch.js";
+import { projectSearchSchema, WorkspaceProjectSearch, type PathResults } from "./WorkspaceProjectSearch.js";
+import { WORKSPACE_FIND_WORKER_SCRIPT } from "./WorkspaceFindPattern.js";
 import { readWebPageTitle } from "./WebPageTitle.js";
-import { WORKSPACE_COMMIT_ID, WORKSPACE_INDEX_BASELINE, WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceGitStatus, readWorkspaceChanges,
+import { WORKSPACE_COMMIT_ID, WORKSPACE_INDEX_BASELINE, WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceChanges,
   readWorkspaceFileVersions, readWorkspaceGitGraph, readWorkspaceCommitFiles, readWorkspaceCommitVersions,
-  createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceChange } from "./WorkspaceFiles.js";
+  createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, within, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
 import {
@@ -56,9 +60,17 @@ const WORKSPACE_QUERY = z.object({
   commit: z.string().regex(WORKSPACE_COMMIT_ID).optional(),
   baseline: z.union([z.literal(["HEAD", WORKSPACE_INDEX_BASELINE]), z.string().regex(WORKSPACE_COMMIT_ID)]).optional(),
   branch: z.string().max(1024).regex(/^(?:HEAD|all|refs\/(?:heads|remotes)\/[^\x00-\x20\x7f]+)$/u).optional(),
-  source: z.literal("1").optional(),
+  source: z.literal("1").optional(), compare: z.literal("1").optional(),
+  diffStyle: z.enum(["file","diff"]).optional(),
+  diffOpen: z.enum(["0","1"]).optional(),
+  diffRevision: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  diffRow: z.coerce.number().int().positive().safe().optional(),
+  diffTarget: z.string().regex(/^[LD][1-9]\d{0,9}$/u).optional(),
+  diffFolds: z.string().max(8192).regex(/^\d+(?:,\d+)*$/u).optional(),
   prefetch: z.enum(["0", "1"]).optional(), query: z.string().trim().max(160).optional(),
   find: z.string().min(1).max(1024).regex(/^[^\r\n\x00]+$/u).optional(),
+  findColumn: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  findCase: z.literal("1").optional(), findWord: z.literal("1").optional(), findRegex: z.literal("1").optional(),
   refresh: z.enum(["1"]).optional(),
   instance: z.string().regex(/^[a-f0-9]{16}$/u).optional(),
 });
@@ -367,6 +379,7 @@ export interface LocalFileViewerAddress {
 }
 
 export interface LocalFileViewerService {
+  workspaceImageSigner?(request: IncomingMessage, origin: string): ((file: string) => URL | undefined) | undefined;
   handleRequest(request: IncomingMessage, response: ServerResponse): void;
   handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void;
   close(): Promise<void>;
@@ -378,8 +391,10 @@ export class LocalFileViewerServer {
   private address?: LocalFileViewerAddress;
   private basePath = "";
   private readonly services = new Map<string, LocalFileViewerService>();
-  private readonly workspaceFileEvents = new WorkspaceFileEvents();
+  private readonly projectSearch = new WorkspaceProjectSearch();
+  private readonly workspaceFileEvents = new WorkspaceFileEvents(root => this.projectSearch.invalidate(root));
   private readonly workspaceSourcePreview = new WorkspaceSourcePreview();
+  private recentDiff?: { key: string; preview: WorkspaceDiffPreview; canViewFile: boolean };
   private workspaceAppBase?: string;
 
   enableWorkspaceApp(base: string): void { this.workspaceAppBase = base; }
@@ -468,6 +483,7 @@ export class LocalFileViewerServer {
     await Promise.all([...this.services.values()].map((service) => service.close()));
     this.services.clear();
     this.workspaceFileEvents.close();
+    this.projectSearch.close();
     const server = this.server;
     this.server = undefined;
     this.address = undefined;
@@ -546,7 +562,7 @@ export class LocalFileViewerServer {
   serveWorkspaceChatImage(request: IncomingMessage, response: ServerResponse, root: string, entry: string): void {
     const file = resolveWorkspacePath(root, entry);
     const stat = fs.statSync(file);
-    if (!stat.isFile() || !contentTypeFor(path.extname(file).toLowerCase()).startsWith("image/")) {
+    if (!stat.isFile() || !isWorkspaceChatImagePath(file)) {
       throw new WorkspaceError("图片格式不可预览。", 404);
     }
     this.serveRawFile(request, response, file, stat, false);
@@ -575,12 +591,12 @@ export class LocalFileViewerServer {
 
     const requestUrl = new URL(request.url ?? "/", "http://127.0.0.1");
     const route = routeWithinBasePath(requestUrl.pathname, this.basePath);
-    const workspaceIcon = route === "/assets/" + WORKSPACE_ICON_NAME;
-    if (workspaceIcon || route === "/assets/" + PREVIEW_CODE_FONT_NAME) {
-      const asset = workspaceIcon ? WORKSPACE_ICON : PREVIEW_CODE_FONT;
+    const resource = workspaceAssets.get(route);
+    if (resource) {
+      const [asset, contentType] = resource;
       setSecurityHeaders(response);
       response.statusCode = 200;
-      response.setHeader("Content-Type", workspaceIcon ? "image/x-icon" : "font/woff2");
+      response.setHeader("Content-Type", contentType);
       response.setHeader("Cache-Control", "public, max-age=86400");
       response.setHeader("Content-Length", asset.length);
       response.end(request.method === "HEAD" ? undefined : asset);
@@ -590,6 +606,10 @@ export class LocalFileViewerServer {
       response.setHeader(WORKSPACE_REVISION_HEADER, WORKSPACE_REVISION);
       response.setHeader(WORKSPACE_INSTANCE_HEADER, WORKSPACE_INSTANCE);
       this.sendJavascript(response, request.method === "HEAD", WORKSPACE_SCRIPT);
+      return;
+    }
+    if (route === "/assets/workspace-find-worker.js") {
+      this.sendJavascript(response, request.method === "HEAD", WORKSPACE_FIND_WORKER_SCRIPT);
       return;
     }
     const workspaceMatch = new RegExp("^/workspace/([A-Za-z0-9_-]{" + SHORT_TOKEN_LENGTH + "})$", "u").exec(route);
@@ -893,7 +913,7 @@ export class LocalFileViewerServer {
         const renderUrl = this.createPreviewUrl(filePath);
         appendUrlQueryParameter(renderUrl, "render", "html");
         appendUrlQueryParameter(renderUrl, "version", `${stat.mtimeMs}-${stat.ctimeMs}-${stat.size}`);
-        content = `<iframe class="html-preview" data-view-panel="rendered" title="HTML 预览" sandbox="allow-scripts" referrerpolicy="no-referrer" src="${escapeAttribute(renderUrl.toString())}"></iframe><section data-view-panel="code">${notice}${renderText(preview.text, filePath)}</section>`;
+        content = `${renderHtmlPreviewFrame(renderUrl.href)}<section data-view-panel="code">${notice}${renderText(preview.text, filePath)}</section>`;
       } else if (extension === ".csv") {
         viewMode = "csv";
         const source = csvSourcePreview(preview.text);
@@ -1177,12 +1197,44 @@ export class LocalFileViewerServer {
       else this.workspaceFileEvents.subscribe(root, response);
       return;
     }
+    if (api === "search" || (api === "address" && !entry && query)) {
+      if (request.headers["sec-fetch-site"] === "cross-site" || (request.headers.origin && request.headers.origin !== origin))
+        throw new WorkspaceError("项目搜索来源不受信任。", 403);
+      const parsedSearch = projectSearchSchema.safeParse(api === "address" ? { query }
+        : { ...Object.fromEntries(url.searchParams), baseline: selectedBase });
+      if (!parsedSearch.success) throw new WorkspaceError("请检查搜索关键词和范围。");
+      if (headOnly) { this.sendWorkspaceJson(response, 200, {}, true); return; }
+      const controller = new AbortController();
+      response.once("close", () => controller.abort());
+      if (refresh) this.projectSearch.invalidate(root);
+      if (api === "address") {
+        let paths: PathResults | undefined, error: string | undefined;
+        await this.projectSearch.run(root, parsedSearch.data, controller.signal, event => {
+          if (event.type === "paths") paths = event;
+          if (event.type === "done") error = event.error ?? event.partial;
+        });
+        if (controller.signal.aborted) return;
+        if (error && !paths) throw new WorkspaceError(error, 502);
+        this.sendWorkspaceJson(response, 200, { entries: paths?.entries.slice(0, 20) ?? [],
+          truncated: !!error || paths?.truncated || (paths?.entries.length ?? 0) > 20 }, false);
+        return;
+      }
+      setSecurityHeaders(response);
+      response.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      response.setHeader("Cache-Control", "no-store, no-transform");
+      response.setHeader("X-Accel-Buffering", "no");
+      await this.projectSearch.run(root, parsedSearch.data, controller.signal, event => {
+        if (!response.destroyed) response.write(JSON.stringify(event) + "\n");
+      });
+      response.end();
+      return;
+    }
     if (api === "tree" || api === "changes") {
       if (refresh) this.workspaceFileEvents.invalidateGit(root);
       const read = api === "tree" ? readWorkspaceEntries : readWorkspaceChanges;
       const data = await read(root, entry, page, {
         prefetch: prefetch === "1" && request.headers["save-data"] !== "on", query,
-        readGitStatus: () => this.workspaceFileEvents.gitStatus(root, api === "changes" ? selectedBase : undefined),
+        readGitStatus: () => this.workspaceFileEvents.gitStatus(root, selectedBase),
       });
       if (!headOnly && !query && page === 0) {
         this.workspaceFileEvents.watchDirectory(root, entry);
@@ -1217,40 +1269,85 @@ export class LocalFileViewerServer {
       this.sendWorkspaceJson(response, 200, data, headOnly, request);
       return;
     }
-    if (api === "diff") {
-      if (baseline && (commit || mode !== "all")) throw new WorkspaceError("基线仅支持与当前工作区比较。");
-      let previousPath = original;
-      if (baseline) {
-        resolveWorkspacePath(root, entry, true);
-        const { changes } = await this.workspaceFileEvents.gitStatus(root, selectedBase, false);
-        const normalize = (value: string) => process.platform === "win32" ? value.replaceAll("\\", "/").toLowerCase() : value;
-        previousPath = changes.find(change => normalize(change.path) === normalize(entry))?.originalPath;
-      }
-      const versions = commit ? await readWorkspaceCommitVersions(root, entry, commit, original)
-        : await readWorkspaceFileVersions(root, entry, mode, previousPath, selectedBase);
-      const file = commit ? entry : resolveWorkspacePath(root, entry, true);
-      const before = classifyContentSample(versions.before, true), after = classifyContentSample(versions.after, true);
-      let html: string;
-      if (before.kind === "binary" || after.kind === "binary") html = '<div class="workspace-notice">这个文件是二进制格式，无法显示文本 Diff。</div>';
-      else {
-        const previous = decodeText(versions.before, before.encoding, true), current = decodeText(versions.after, after.encoding, true);
+    let change: WorkspaceChange | undefined, gitError: string | undefined;
+    if (api === "file") {
+      const relative = path.relative(root, resolveWorkspacePath(root, entry, true)).split(path.sep).join("/");
+      const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+      try {
+        const status = await this.workspaceFileEvents.gitStatus(root, selectedBase, false);
+        change = status.changes.find(item => normalize(item.path) === normalize(relative));
+      } catch (error) { gitError = error instanceof Error ? error.message : String(error); }
+    }
+    const compareFile = api === "file" && parsed.data.compare && change &&
+      (source || !(HTML_EXTENSIONS.has(path.extname(entry).toLowerCase()) || isMarkdownFile(entry)));
+    if (api === "diff" || compareFile) {
+      try {
+        if (baseline && (commit || mode !== "all")) throw new WorkspaceError("基线仅支持与当前工作区比较。");
+        let previousPath = api === "file" ? change?.originalPath : original;
+        if (baseline && api === "diff") {
+          resolveWorkspacePath(root, entry, true);
+          const { changes } = await this.workspaceFileEvents.gitStatus(root, selectedBase, false);
+          const normalize = (value: string) => process.platform === "win32" ? value.replaceAll("\\", "/").toLowerCase() : value;
+          previousPath = changes.find(change => normalize(change.path) === normalize(entry))?.originalPath;
+        }
+        const file = commit ? entry : resolveWorkspacePath(root, entry, true);
         const emptyNotice = commit || baseline ? (previousPath ? `路径变更 ${escapeHtml(previousPath)} → ${escapeHtml(entry)}，文件内容相同。`
           : commit ? "这个提交中的该文件没有文本差异。" : "此文件与所选基线没有文本差异。") : undefined;
-        html = renderWorkspaceDiff(await createWorkspaceDiff(root, previous, current), current, (value) => highlightTextLines(value, file), emptyNotice);
+        const key = JSON.stringify([root,entry,previousPath,mode,commit,selectedBase]);
+        const {diffRevision,diffTarget,diffRow,findColumn,findCase,findWord,findRegex} = parsed.data;
+        const cached = this.recentDiff?.key === key && this.recentDiff.preview.revision === diffRevision ? this.recentDiff : undefined;
+        let preview = cached?.preview, canViewFile = cached?.canViewFile, binary = false, html = "";
+        if (!cached) {
+          const versions = commit ? await readWorkspaceCommitVersions(root, entry, commit, original, MAX_PAGED_DIFF_BYTES)
+            : await readWorkspaceFileVersions(root, entry, mode, previousPath, selectedBase, MAX_PAGED_DIFF_BYTES);
+          canViewFile = versions.canViewFile;
+          const before = classifyContentSample(versions.before, true), after = classifyContentSample(versions.after, true);
+          binary = before.kind === "binary" || after.kind === "binary";
+          if (before.kind === "binary" || after.kind === "binary") html = '<div class="workspace-notice">这个文件是二进制格式，无法显示文本 Diff。</div>';
+          else {
+            const previous = decodeText(versions.before, before.encoding, true), current = decodeText(versions.after, after.encoding, true);
+            if (needsDiffWindow(previous,current)) {
+              preview = await WorkspaceDiffPreview.create(root,previous,current);
+              this.recentDiff = {key,preview,canViewFile};
+            } else html = renderWorkspaceDiff(await createWorkspaceDiff(root, previous, current), current, (value) => highlightTextLines(value, file), emptyNotice);
+          }
+        }
+        if (preview && find) {
+          const controller = new AbortController(), cancel = () => controller.abort();
+          response.once("close",cancel);
+          try {
+            const results = await preview.find(find,page,controller.signal,{matchCase:findCase === "1",wholeWord:findWord === "1",regex:findRegex === "1"},diffTarget,findColumn);
+            this.sendWorkspaceJson(response,200,results,headOnly,request);
+          } finally { response.off("close",cancel); }
+          return;
+        }
+        if (!compareFile || !binary) {
+          const canTogglePreview = !commit && mode === "all" && canViewFile &&
+            (HTML_EXTENSIONS.has(path.extname(file).toLowerCase()) || isMarkdownFile(file));
+          const window = preview?.render(file,{...parsed.data,diffStyle:parsed.data.diffStyle ?? api,
+            diffTarget:diffTarget ?? (url.searchParams.has("line") ? "L"+line : undefined),
+            diffRow:diffRow ?? (api === "file" ? 1 : undefined)},emptyNotice);
+          this.sendWorkspaceJson(response, 200, { html, ...window, change, canViewFile, canTogglePreview,
+            ...((baseline || compareFile) ? { original: previousPath } : {}) }, headOnly, request);
+          return;
+        }
+      } catch (error) {
+        if (!compareFile) throw error;
+        // A failed comparison must not prevent reading the paged source.
+        gitError = error instanceof Error ? error.message : String(error);
       }
-      this.sendWorkspaceJson(response, 200, { html, canViewFile: versions.canViewFile, ...(baseline ? { original: previousPath } : {}) }, headOnly, request);
-      return;
     }
-    if (api !== "file" && api !== "raw" && api !== "find") throw new WorkspaceError("工作台接口不存在。", 404);
+    if (api !== "file" && api !== "raw" && api !== "render-html" && api !== "find") throw new WorkspaceError("工作台接口不存在。", 404);
     const file = resolveWorkspacePath(root, entry);
     const stat = fs.statSync(file);
     if (!stat.isFile()) throw new WorkspaceError("这不是普通文件，未读取内容。");
-    if (api === "raw") {
-      this.serveRawFile(request, response, file, stat, url.searchParams.get("download") === "1");
+    if (api === "raw" || api === "render-html") {
+      this.serveRawFile(request, response, file, stat, api === "raw" && url.searchParams.get("download") === "1", api === "render-html");
       return;
     }
     const classification = classifyFileContent(file, stat.size);
-    const fileRevision = classification.kind === "text" ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` : undefined;
+    const revision = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    const fileRevision = classification.kind === "text" ? revision : undefined;
     if (api === "find") {
       if (!find) throw new WorkspaceError("请输入要查找的文字。");
       if (classification.kind !== "text") throw new WorkspaceError("当前文件没有可搜索的文本内容。", 415);
@@ -1258,7 +1355,10 @@ export class LocalFileViewerServer {
       const controller = new AbortController(), cancel = () => controller.abort();
       response.once("close", cancel);
       try {
-        const results = await searchWorkspaceText(file, classification.encoding, find, page, controller.signal);
+        const { findColumn, findCase, findWord, findRegex } = parsed.data;
+        const origin = page === 0 && findColumn !== undefined ? { line, column: findColumn } : undefined;
+        const options = { matchCase: findCase === "1", wholeWord: findWord === "1", regex: findRegex === "1" };
+        const results = await searchWorkspaceText(file, classification.encoding, find, page, controller.signal, origin, options);
         this.sendWorkspaceJson(response, 200, { ...results, fileRevision }, false);
       } catch (error) {
         if (!controller.signal.aborted) throw error;
@@ -1269,16 +1369,26 @@ export class LocalFileViewerServer {
     }
     const raw = new URL(workspaceUrl);
     raw.searchParams.set("api", "raw"); raw.searchParams.set("entry", entry);
-    const type = binaryContentTypeFor(path.extname(file).toLowerCase());
-    const canTogglePreview = classification.kind === "text" && isMarkdownFile(file);
+    const extension = path.extname(file).toLowerCase();
+    const type = binaryContentTypeFor(extension);
+    const isHtml = HTML_EXTENSIONS.has(extension), isMarkdown = isMarkdownFile(file);
+    const canTogglePreview = classification.kind === "text" && (isHtml || isMarkdown);
     let html: string;
     let sourceRange: WorkspaceSourceRange | undefined;
-    if (classification.kind === "text" && canTogglePreview && source !== "1") {
+    if (fileRevision && isHtml && source !== "1") {
+      const renderUrl = new URL(raw);
+      renderUrl.searchParams.set("api", "render-html");
+      renderUrl.searchParams.set("version", fileRevision);
+      html = renderHtmlPreviewFrame(workspaceResourcePath(renderUrl));
+    } else if (classification.kind === "text" && isMarkdown && source !== "1") {
+      // A shared project URL alone does not grant access to other directories.
+      const signImage = this.workspaceAppBase && origin
+        ? this.services.get(this.workspaceAppBase)?.workspaceImageSigner?.(request, origin) : undefined;
       const preview = readTextPreview(file, stat.size, classification.encoding);
       const lines = preview.text.split(/\r\n?|\n/u);
       const text = lines.slice(0, 10_000).join("\n");
       html = (preview.truncated || lines.length > 10_000 ? '<div class="workspace-notice">渲染预览最多处理前 2 MiB 或 10,000 行，可切换到源码继续查看。</div>' : "")
-        + this.renderWorkspaceMarkdown(root, file, text, workspaceUrl);
+        + this.renderWorkspaceMarkdown(root, file, text, workspaceUrl, signImage);
     } else if (classification.kind === "text") {
       const preview = await this.workspaceSourcePreview.read(file, stat, classification.encoding, line);
       sourceRange = preview.range;
@@ -1286,22 +1396,19 @@ export class LocalFileViewerServer {
       html = notices.map(notice => '<div class="workspace-notice">' + notice + '</div>').join("")
         + renderText(preview.text, file, preview.firstLine, sourceRange?.total);
     } else if (type.startsWith("image/")) {
-      html = '<div class="workspace-media"><img src="' + escapeAttribute(raw.toString()) + '" alt="' + escapeAttribute(path.basename(file)) + '"></div>';
+      const previewUrl = new URL(raw);
+      previewUrl.searchParams.set("version", revision);
+      html = '<div class="workspace-media"><img src="' + escapeAttribute(workspaceResourcePath(previewUrl)) + '" alt="' + escapeAttribute(path.basename(file)) + '"></div>';
     } else if (type === "application/pdf") {
-      html = '<object class="workspace-pdf" type="application/pdf" data="' + escapeAttribute(raw.toString()) + '">当前浏览器无法显示 PDF 预览。</object>';
+      html = '<object class="workspace-pdf" type="application/pdf" data="' + escapeAttribute(workspaceResourcePath(raw)) + '">当前浏览器无法显示 PDF 预览。</object>';
     } else {
       html = '<div class="workspace-notice">这个文件是二进制格式，当前没有可用的预览。</div>';
     }
-    let change: WorkspaceChange | undefined, gitError: string | undefined;
-    try {
-      const relative = path.relative(root, file).split(path.sep).join("/");
-      const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
-      change = (await readWorkspaceGitStatus(root)).changes.find(item => normalize(item.path) === normalize(relative));
-    } catch (error) { gitError = error instanceof Error ? error.message : String(error); }
     this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), canTogglePreview, sourceRange, change, gitError, fileRevision }, headOnly, request);
   }
 
-  private renderWorkspaceMarkdown(root: string, file: string, value: string, workspaceUrl: string): string {
+  private renderWorkspaceMarkdown(root: string, file: string, value: string, workspaceUrl: string,
+    signImage?: (file: string) => URL | undefined): string {
     const environment = {}, tokens = MARKDOWN_RENDERER.parse(value, environment), targets = new Map<string, string>();
     for (const token of tokens) {
       if (token.map && !token.hidden && token.tag && token.nesting >= 0) {
@@ -1309,14 +1416,27 @@ export class LocalFileViewerServer {
         token.attrSet("data-source-end", String(token.map[1]));
       }
     }
-    rewriteMarkdownFileLinks(tokens, file, (target) => {
-      const entry = path.relative(root, target).split(path.sep).join("/");
-      try {
-        const resolved = resolveWorkspacePath(root, entry);
-        if (!fs.statSync(resolved).isFile()) return undefined;
-      } catch { return undefined; }
+    const localUrl = (target: string, image = false) => {
+      const external = !within(root, target);
+      if (external && !signImage) return;
+      if (external && image) return signImage!(target);
+      const entry = external ? target : path.relative(root, target).split(path.sep).join("/");
+      if (!external) {
+        try {
+          const resolved = resolveWorkspacePath(root, entry);
+          if (!fs.statSync(resolved).isFile()) return;
+        } catch { return; }
+      }
       const url = new URL(workspaceUrl); url.searchParams.set("api", "raw"); url.searchParams.set("entry", entry);
-      targets.set(url.toString(), entry); return url;
+      if (image) url.searchParams.set("raw", "1");
+      else targets.set(url.href, entry);
+      return url;
+    };
+    const images = new Set<string>();
+    rewriteMarkdownFileLinks(tokens, file, localUrl, target => {
+      const url = localUrl(target, true);
+      if (url) images.add(url.origin + url.pathname + url.search);
+      return url;
     });
     const rewriteLinks = (items: typeof tokens): void => {
       for (const token of items) {
@@ -1325,9 +1445,12 @@ export class LocalFileViewerServer {
           const entry = targets.get(href.split("#")[0]!);
           if (entry !== undefined) {
             const url = new URL(href); url.searchParams.delete("api");
-            token.attrSet("href", url.toString()); token.attrSet("data-workspace-entry", entry);
+            token.attrSet("href", path.isAbsolute(entry) ? url.hash || "#" : workspaceResourcePath(url));
+            token.attrSet("data-workspace-entry", entry);
           }
         }
+        const src = token.type === "image" ? token.attrGet("src") : null;
+        if (typeof src === "string" && images.has(src.split("#", 1)[0]!)) token.attrSet("src", workspaceResourcePath(new URL(src)));
         if (token.children) rewriteLinks(token.children);
       }
     };
@@ -1518,9 +1641,10 @@ function renderViewerPage(input: {
     .view-switch button.is-active { background: #fff; color: #1456f0; box-shadow: 0 1px 3px rgba(31,35,41,.16); }
     main { padding: 0; }
     .notice, .unsupported { margin: 8px; padding: 10px 12px; border: 1px solid #f3cf8f; background: #fff7e6; border-radius: 5px; }
-    .code { margin: 0; padding: 6px 0; overflow: auto; border: 0; border-radius: 0; background: #fff; color: #1f2329; font-size: 13px; line-height: 1.5; tab-size: 2; }
+    .code { margin: 0; padding: 6px 0; overflow: auto; border: 0; border-radius: 0; background: #fff; color: #1f2329; font-size: var(--preview-code-size); line-height: var(--preview-code-row); tab-size: 2; }
     .code, .code code, .code .line, .code .line * { font-family: var(--preview-code-font); font-variant-ligatures: none; }
-    .line { display: block; min-height: 1.55em; padding-right: 16px; scroll-margin-top: var(--viewer-header-offset); }
+    .line { display: block; min-height: 1lh; padding-right: 16px; scroll-margin-top: var(--viewer-header-offset); }
+    .code :is(.line-number, .diff-number) { font-size: calc(1em - 1px); font-variant-numeric: tabular-nums; }
     .line:target, .line.is-target-line { background: #fff1b8; box-shadow: inset 4px 0 #e6a700; }
     .line-number { display: inline-block; box-sizing: content-box; width: var(--line-number-width, 2ch); margin-right: 8px; padding: 0 6px; text-align: right; color: #8f959e; border-right: 1px solid #eceff3; text-decoration: none; user-select: none; }
     .hljs-comment, .hljs-quote { color: #6a737d; font-style: italic; }
@@ -1548,9 +1672,9 @@ function renderViewerPage(input: {
     .markdown-body a:hover { text-decoration: underline; }
     .markdown-body code { padding: .14em .35em; border-radius: 4px; background: #f2f3f5; font-family: var(--preview-code-font); font-size: .9em; }
     .markdown-body .markdown-code-block { margin: 0 0 1em; padding: 14px 16px; overflow: auto; border-radius: 6px; background: #f6f8fa; line-height: 1.55; }
-    .markdown-body .markdown-code-block code { padding: 0; background: transparent; font-size: 13px; }
+    .markdown-body .markdown-code-block code { padding: 0; background: transparent; font-size: var(--preview-code-size); line-height: var(--preview-code-row); }
     .markdown-body .diagram-source { padding: 14px 16px; }
-    .markdown-body .diagram-source code { padding: 0; background: transparent; font-size: 13px; }
+    .markdown-body .diagram-source code { padding: 0; background: transparent; font-size: var(--preview-code-size); line-height: var(--preview-code-row); }
     .markdown-table-scroll { max-width: 100%; margin: 0 0 1em; overflow-x: auto; }
     .markdown-table-scroll:focus-visible { outline: 2px solid #1456f0; outline-offset: 2px; }
     .markdown-body table { width: max-content; margin: 0; border-collapse: collapse; white-space: nowrap; overflow-wrap: normal; word-break: normal; }
@@ -1918,6 +2042,10 @@ function isMarkdownFile(filePath: string): boolean {
   return MARKDOWN_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
+export function isWorkspaceChatImagePath(file: string): boolean {
+  return contentTypeFor(path.extname(file).toLowerCase()).startsWith("image/");
+}
+
 function contentTypeFor(extension: string): string {
   const known: Record<string, string> = {
     ".aac": "audio/aac", ".avi": "video/x-msvideo", ".bmp": "image/bmp", ".css": "text/css; charset=utf-8",
@@ -1993,6 +2121,12 @@ function writeServerSentEvent(response: ServerResponse, event: string, data: str
   response.write("\n");
 }
 
+const workspaceAssets = new Map<string, [Buffer, string]>([
+  ["/assets/" + WORKSPACE_ICON_NAME, [WORKSPACE_ICON, "image/x-icon"]],
+  ["/assets/" + WORKSPACE_LOGO_NAME, [WORKSPACE_LOGO, "image/png"]],
+  ["/assets/" + PREVIEW_CODE_FONT_NAME, [PREVIEW_CODE_FONT, "font/woff2"]],
+]);
+
 function setSecurityHeaders(response: ServerResponse): void {
   response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; object-src 'self'; frame-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
   response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
@@ -2007,6 +2141,15 @@ function escapeHtml(value: string): string {
 
 function escapeAttribute(value: string): string {
   return escapeHtml(value);
+}
+
+// Embedded resources must use the same browser-facing origin as the Workspace shell.
+function workspaceResourcePath(url: URL): string {
+  return url.pathname.replace(/^\/{2,}/u, "/") + url.search + url.hash;
+}
+
+function renderHtmlPreviewFrame(src: string): string {
+  return `<iframe class="html-preview" data-view-panel="rendered" title="HTML 预览" sandbox="allow-scripts" referrerpolicy="no-referrer" src="${escapeAttribute(src)}"></iframe>`;
 }
 
 function normalizeTurnId(value: string): string | undefined {

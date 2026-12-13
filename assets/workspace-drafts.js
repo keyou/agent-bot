@@ -4,6 +4,7 @@
 
   class WorkspaceDraftFiles {
     constructor(base,uuid) {
+      this.clipboardKey = JSON.stringify([base,'clipboard']);
       try {
         const key = 'agentbot-workspace-tab';
         const storage = window.sessionStorage;
@@ -29,13 +30,23 @@
       }).catch(() => undefined);
     }
     key(task) { return this.prefix+JSON.stringify(task)+']'; }
-    async read(task) {
+    read(task) { return this.readKey(this.key(task)); }
+    async readKey(key) {
       const database = this.database ?? await this.open();
       if (!database) return;
       return new Promise((resolve,reject) => {
-        const request = database.transaction(storeName).objectStore(storeName).get(this.key(task));
+        const request = database.transaction(storeName).objectStore(storeName).get(key);
         request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
       });
+    }
+    writeClipboard(id,items) {
+      const record = this.clipboard = {id,items};
+      void this.transaction(store => store.put(record,this.clipboardKey));
+    }
+    async readClipboard(id) {
+      if (this.clipboard?.id === id) return this.clipboard.items;
+      const record = await this.readKey(this.clipboardKey).catch(() => undefined);
+      if (record?.id === id) return record.items;
     }
     write(records) {
       const token = {};
@@ -66,11 +77,12 @@
       }).catch(() => false);
     }
     clear() {
+      this.clipboard = undefined;
       if (!this.prefix) return;
       // All keys in this tab's range start with its prefix and a JSON string.
       const range = window.IDBKeyRange?.bound(this.prefix,this.prefix+'\uffff');
       if (!range) return;
-      void this.transaction(store => store.delete(range));
+      void this.transaction(store => { store.delete(range); store.delete(this.clipboardKey); });
       this.writes.clear(); this.failed.clear();
       this.protectPending();
     }

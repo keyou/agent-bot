@@ -304,7 +304,9 @@ describe("LocalFileViewerServer", () => {
     expect(page).toContain(`<h1 id="viewer-title" data-file-path="${filePath}">${filePath}</h1>`);
     expect(page).toContain("main { padding: 0; }");
     expect(page).toContain("scroll-margin-top: var(--viewer-header-offset)");
-    expect(page).toContain('--preview-code-font: "Roboto Mono", "Cascadia Mono", Consolas');
+    expect(page).toContain('--preview-code-font: Consolas, "Cascadia Mono", "Roboto Mono"');
+    expect(page).toContain("--preview-code-size: 14px");
+    expect(page).toContain("font-variant-numeric: tabular-nums");
     expect(page).toContain(".code, .code code, .code .line, .code .line * { font-family: var(--preview-code-font);");
     expect(pageResponse.headers.get("content-security-policy")).toContain("font-src 'self'");
     const fontPath = /src: url\("([^"]+\.woff2)"\)/u.exec(page)?.[1];

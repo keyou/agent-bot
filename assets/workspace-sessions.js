@@ -10,6 +10,8 @@
   };
   const plainLinkClick = event => event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
   const headerNumbers = new Intl.NumberFormat('zh-CN');
+  const temporaryTask = id => id?.startsWith('sess_tmp_');
+  const temporaryHelp = '仅在本次 Agent Bot 运行期间保留对话，服务重启后清除。项目中的文件改动会保留。';
   const headerTokens = new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1});
   const localDateTime = (date,timeZone) => new Intl.DateTimeFormat('sv-SE',{
     timeZone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
@@ -24,7 +26,7 @@
     }
     throw new Error('该时区中没有这个日期或时间。');
   };
-  const scheduleStatuses = {draft:'草稿',enabled:'已启用',paused:'已暂停',completed:'已完成',deleted:'已删除'};
+  const scheduleStatuses = {draft:'未启用',enabled:'已启用',paused:'已暂停',completed:'已完成',deleted:'已删除'};
   const scheduleFrequency = cron => {
     if (!cron) return '仅一次';
     const [minute,hour,day,month,week] = cron.split(/\s+/u);
@@ -54,10 +56,69 @@
     const icon = make('img','workspace-icon'); icon.src = workspaceFeishuLogo; icon.alt = ''; icon.draggable = false;
     return icon;
   };
+  const localDay = date => Date.UTC(date.getFullYear(),date.getMonth(),date.getDate()) / 86400000;
+  const welcomeGreeting = now => {
+    const hour = now.getHours();
+    const greetings = hour < 5 ? ['夜深了，记得歇一歇','这么晚了，慢慢来就好','夜深了，我陪您理理思路']
+      : hour < 11 ? ['早上好，新的一天开始啦','早上好，今天想试试什么？','早安，很高兴见到您']
+      : hour < 14 ? ['中午好，记得好好吃饭','午安，休息一会儿也好','中午好，今天过得怎么样？']
+      : hour < 18 ? ['下午好，我们一起想想办法','下午好，今天有什么新想法？','下午好，很高兴见到您']
+      : ['晚上好，今天辛苦了','晚上好，今天过得怎么样？','晚上好，今晚我们慢慢来'];
+    return greetings[localDay(now) % greetings.length];
+  };
+  const createWelcome = () => {
+    const welcome = make('section','session-welcome'), group = make('div','session-welcome-content');
+    const art = make('div','session-welcome-art'), logo = make('img');
+    art.setAttribute('aria-hidden','true');
+    logo.alt = ''; logo.draggable = false; logo.decoding = 'async';
+    logo.onerror = () => { if (!art.hasAttribute('data-alive')) art.hidden = true; };
+    const fallback = () => {
+      if (logo.src) return;
+      logo.src = document.body.dataset.workspaceLogo;
+      // The logo's transparent margin still has 3/255 alpha, visible on dark backgrounds.
+      logo.style.maskImage = 'url('+JSON.stringify(logo.src)+')';
+    };
+    art.append(logo,make('i'),make('i'),make('i'));
+    const title = make('h3',null,welcomeGreeting(new Date())), note = make('p'), facts = make('ul');
+    group.append(art,title,note,facts);
+    welcome.append(group);
+    return {welcome,title,note,facts,art,fallback};
+  };
+  const updateWelcome = (app,{title,note,facts},stats) => {
+    facts.replaceChildren(); note.replaceChildren(); delete note.dataset.tooltip;
+    const fact = (icon,...parts) => {
+      const item = make('li'), label = make('span');
+      label.append(...parts.map(part => typeof part === 'number'
+        ? make('strong',null,headerNumbers.format(part)) : part));
+      item.append(app.createIcon(icon),label);
+      facts.append(item);
+    };
+    const now = new Date(), first = new Date(stats?.firstTaskAt);
+    title.textContent = welcomeGreeting(now);
+    if (!Number.isSafeInteger(stats?.taskCount)) {
+      note.textContent = '我是 AgentBot，一个小想法也值得聊聊。';
+    } else if (!stats.taskCount) {
+      note.textContent = '我是 AgentBot，很高兴认识您。想一起做点什么？';
+    } else {
+      const days = localDay(now) - localDay(first) + 1;
+      if (days > 0) {
+        note.append('今天是 AgentBot 陪伴您的',make('strong',null,'第 '+headerNumbers.format(days)+' 天'));
+        note.dataset.tooltip = '第一次创建任务 · '+first.toLocaleDateString('zh-CN');
+      } else note.textContent = '很高兴今天也能和您一起工作。';
+      if (stats.turnCount) {
+        const companions = stats.agentCount > 1 ? ['和',stats.agentCount,'位 Agent '] : ['我们'];
+        fact('chat',...companions,'聊了',stats.turnCount,'轮');
+      }
+      if (stats.projectCount) fact('folder','探索了',stats.projectCount,'个项目');
+      fact('tasks','即将开启第',stats.taskCount + 1,'个任务');
+    }
+  };
   const noImages = [];
   const imageTypes = ['image/png','image/jpeg','image/gif','image/webp'];
   const imageTypesByExtension = {png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp'};
   const imageLimit = 5 * 1024 * 1024, draftLimit = 12 * 1024 * 1024;
+  const draftClipboardType = 'application/x-agentbot-workspace-draft';
+  const draftClipboardId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
   const quoteLimitMessage = '文字附件合计不能超过 20,000 字符。';
   const chatImageSizeLimit = 256;
   const chatAnchorParts = '.session-message-text,.session-prompt-quote,.session-message-images > *,.session-message-files,.markdown-body > *';
@@ -112,6 +173,10 @@
     reader.readAsDataURL(file);
   });
   const effortLabel = value => ({none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'})[value] ?? value;
+  const cloneReasoningEffort = (model,thinking) => {
+    const levels = model?.supportedReasoningEfforts ?? [];
+    return [thinking,model?.defaultReasoningEffort].find(value => levels.some(item=>item.value === value)) ?? levels[0]?.value;
+  };
   const revokeAttachment = attachment => { if (attachment.src) URL.revokeObjectURL(attachment.src); };
   const draftAttachment = (file,metadata) => {
     const type = file.size && previewImageType(file);
@@ -123,6 +188,13 @@
   const declaredChatImageSize = src => {
     const size = /#size=([1-9]\d{0,5})x([1-9]\d{0,5})$/u.exec(src);
     if (size) return [Number(size[1]),Number(size[2])];
+    const data = /^data:image\/png;base64,/iu.exec(src);
+    if (data) {
+      try {
+        const prefix = atob(src.slice(data[0].length,data[0].length+Math.ceil(workspacePngHeaderBytes/3)*4));
+        return workspacePngDisplaySize(new DataView(Uint8Array.from(prefix,char => char.charCodeAt(0)).buffer));
+      } catch { return; }
+    }
   };
   const annotationLocation = item => [item.line && `第 ${item.line} 行`,item.originalLine && `变更前第 ${item.originalLine} 行`].filter(Boolean).join(' · ');
   const fileLineSource = item => Boolean(item.path && (item.line || item.originalLine));
@@ -134,7 +206,7 @@
     return item.line ? fileLocationTitle(item.path,item.line)+' · '+original : original;
   };
   const attachmentPrompt = (text,attachments) => text.trim() || (attachments.some(item => item.annotation)
-    ? '请阅读所附批注，并处理其中提出的要求。' : attachments.some(item => item.reference) ? '请查看所附引用。' : '');
+    ? workspacePromptAnnotationInstruction : attachments.some(item => item.reference) ? '请查看所附引用。' : '');
   const queueCommandText = text => {
     const command = /^\s*\/([a-z]+)(?=\s|$)/iu.exec(text);
     if (command && 'queue'.startsWith(command[1].toLowerCase())) return text.slice(command[0].length).trimStart();
@@ -158,6 +230,14 @@
   const draftQuote = ({kind,source,quote,note}) => ({id:uuid(),...(kind === 'annotation'
     ? {annotation:{...source,quote,note}} : {reference:{...source,quote}})});
   const attachmentName = item => item.file?.name || sourceTitle(item.annotation || item.reference || {});
+  const packDraftAttachment = ({id,file,src,annotation,reference}) => ({id,file,preview:Boolean(src),annotation,reference});
+  const draftPreview = text => {
+    if (typeof text !== 'string') return '';
+    const compact = text.replace(/\s+/gu,' ').trim();
+    const prefix = /^.{1,48}/u.exec(compact)?.[0] ?? '';
+    return prefix === compact ? compact : prefix.trimEnd()+'…';
+  };
+  const attachmentDraftPreview = items => draftPreview(items.map(item => attachmentName(item) || '附件').join('、'));
   const attachmentBytes = item => item.file?.size ?? 0;
   const validFileSource = item => typeof item.path === 'string' && Boolean(item.path) && item.path.length <= 4096
     && [item.line,item.originalLine].every(line => line === undefined || typeof line === 'string' && /^\d{1,10}(?:–\d{1,10})?$/u.test(line))
@@ -191,6 +271,13 @@
   const labels = {ready:'空闲',starting:'启动中',running:'执行中',tool_running:'执行中',waiting_for_approval:'等待确认',completed:'已完成',failed:'失败',cancelled:'已停止',unknown:'待核实',closed:'已归档'};
   const status = value => labels[value] || '空闲';
   const taskProgress = {starting:'启动中',running:'正在执行',tool_running:'正在执行',waiting_for_approval:'等待确认'};
+  const taskStatusIcons = {starting:'hourglass',running:'hourglass',tool_running:'hourglass',waiting_for_approval:'lock',
+    completed:'check',failed:'warning',cancelled:'stop',unknown:'help',closed:'archive'};
+  const taskPulseStart = row => row.querySelector('.session-dot')?.getAnimations?.()[0]?.startTime;
+  const restoreTaskPulse = (row,start) => {
+    if (start == null) return;
+    for (const pulse of row.querySelector('.session-dot').getAnimations({subtree:true})) pulse.startTime = start;
+  };
   const taskClock = new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
   const taskDate = new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric'});
   const taskFullDate = new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'long',day:'numeric'});
@@ -217,6 +304,77 @@
       next = node.nextSibling;
     }
   };
+  const outputBody = message => message?.querySelector('.markdown-body,.session-message-text');
+  class WorkspaceOutputReveal {
+    jobs = new Map();
+    motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    get enabled() {
+      return Boolean(window.CSS?.highlights && typeof Highlight === 'function' && !this.motion?.matches && !document.hidden);
+    }
+    update(message,before) {
+      const root = outputBody(message), text = root?.textContent ?? '';
+      const previous = this.jobs.get(message);
+      const offset = previous && text.startsWith(before) ? previous.offset : before.length;
+      const suffix = text.slice(offset);
+      if (!suffix.trim()) { this.finish(message); return; }
+      const offsets = [offset];
+      let position = offset;
+      for (const symbol of suffix) { position += symbol.length; offsets.push(position); }
+      const parts = [], nodes = document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+      position = 0;
+      for (let node; (node = nodes.nextNode());) {
+        const end = position+node.length;
+        if (end > offset) parts.push({node,start:position,end});
+        position = end;
+      }
+      this.jobs.set(message,{root,parts,offsets,offset,start:performance.now(),step:Math.min(10,460/(offsets.length-1))});
+      this.frame ??= window.requestAnimationFrame(this.paint);
+    }
+    range({root,parts},start,end) {
+      if (start >= end) return;
+      const partAt = offset => {
+        let low = 0, high = parts.length-1;
+        while (low < high) {
+          const middle = (low+high) >>> 1;
+          if (parts[middle].end < offset) low = middle+1;
+          else high = middle;
+        }
+        return parts[low];
+      };
+      const first = partAt(start), last = partAt(end);
+      if (!first || !last || !root.contains(first.node) || !root.contains(last.node)
+        || start-first.start > first.node.length || end-last.start > last.node.length) return;
+      const range = document.createRange();
+      range.setStart(first.node,start-first.start); range.setEnd(last.node,end-last.start);
+      return range;
+    }
+    paint = time => {
+      this.frame = undefined;
+      if (!this.enabled) { this.clear(); return; }
+      const hidden = new Highlight(), fading = new Highlight();
+      for (const [message,job] of this.jobs) {
+        const {offsets,start,step} = job, last = offsets.length-1;
+        const offsetAt = time => offsets[Math.max(0,Math.min(last,Math.floor((time-start)/step)+1))];
+        const solid = offsetAt(time-65);
+        if (!message.isConnected || solid === offsets[last]) { this.jobs.delete(message); continue; }
+        job.offset = offsetAt(time);
+        const tail = this.range(job,job.offset,offsets[last]), edge = this.range(job,solid,job.offset);
+        if (tail) hidden.add(tail);
+        if (edge) fading.add(edge);
+      }
+      for (const [name,ranges] of [['workspace-output-hidden',hidden],['workspace-output-fading',fading]]) {
+        if (ranges.size) CSS.highlights.set(name,ranges); else CSS.highlights.delete(name);
+      }
+      if (this.jobs.size) this.frame = window.requestAnimationFrame(this.paint);
+    };
+    finish(message) { if (this.jobs.delete(message) && !this.jobs.size) this.clear(); }
+    clear() {
+      if (this.frame !== undefined) window.cancelAnimationFrame(this.frame);
+      this.frame = undefined; this.jobs.clear();
+      window.CSS?.highlights?.delete('workspace-output-hidden');
+      window.CSS?.highlights?.delete('workspace-output-fading');
+    }
+  }
   const keepOpenGroups = (previous, rows, visibleTools) => {
     if (!visibleTools) return rows;
     const current = new Map([...rows].map(([key,row]) => [row,key])), held = new Map();
@@ -254,20 +412,25 @@
       this.page = uuid(); this.generation = this.connectionEpoch = 0;
       const groups = read('agentbot-workspace-groups',[]);
       this.openGroups = new Set(Array.isArray(groups) ? groups.filter(item => typeof item === 'string') : []); this.projects = new Map();
-      this.pendingTaskPins = new Set();
+      this.recentTasksOpenKey = 'agentbot-workspace-recent-tasks-open:'+base;
       this.creatingChatGroups = new Set();
+      this.archivingTasks = new Set();
       this.drafts = new Map(); this.imageDrafts = new Map(); this.operations = new Map(); this.pendingSettings = new Set(); this.heading = make('h2','pane-heading','任务');
       this.draftFiles = new window.AgentBotWorkspaceDraftFiles(base,uuid);
+      this.clipboardPastes = new Map();
       this.fileRecords = new Set(); this.fileLoads = new Map(); this.loadingDraftFiles = new Set();
+      this.taskPages = new Map();
       this.chatImageSizeKey = 'agentbot-workspace-chat-image-sizes:'+base;
       const imageSizes = read(this.chatImageSizeKey,[],'sessionStorage');
       this.chatImageSizes = new Map(Array.isArray(imageSizes) ? imageSizes.slice(-chatImageSizeLimit).filter(Array.isArray) : []);
       this.chatImageHandoffs = new Map();
+      this.outputReveal = new WorkspaceOutputReveal();
       this.syncChatImageDpr();
       window.addEventListener('resize',this.syncChatImageDpr);
       this.newDraftKey = 'agentbot-workspace-new-draft:'+base;
       const savedDraft = read(this.newDraftKey,null,'sessionStorage');
       this.parkedDrafts = new Map();
+      this.draftAttachmentPreviews = new Map();
       for (const draft of Array.isArray(savedDraft?.drafts) ? savedDraft.drafts : [savedDraft?.draft]) {
         if (typeof draft?.id !== 'string') continue;
         this.parkedDrafts.set(draft.sourceTask,draft);
@@ -281,8 +444,8 @@
       this.outboxes = new Map((Array.isArray(outbox) ? outbox : []).map(([task,items]) => [task,
         new Map(items.map(([id,payload,error,startedAt]) => [id,{payload,error,startedAt,images:noImages,restored:true}]))]));
       this.left.classList.add('session-task-pane'); this.chat.classList.add('session-chat-pane');
-      this.locked('正在检查工作台会话…'); void this.session();
-      this.offline = () => { if (this.csrf) { this.connected = false; this.app.updateSessionStatus(false,'网络已断开'); } };
+      this.locked('正在检查工作台会话…','checking'); void this.session();
+      this.offline = () => { if (this.csrf) this.disconnected('网络已断开'); };
       this.online = () => { if (this.csrf) this.connect(); };
       window.addEventListener('offline',this.offline); window.addEventListener('online',this.online);
     }
@@ -330,18 +493,30 @@
       this.left.querySelector('.session-login input,.session-primary')?.focus({preventScroll:true});
     }
     locked(message, mode, hint) {
+      if (mode === 'checking') this.app.updateSessionStatus('pending','正在连接工作台');
+      else if (mode === 'retry') this.app.updateSessionStatus('offline','工作台连接失败');
+      else this.app.updateSessionStatus('idle','未登录工作台');
+      this.quota?.dispose(); this.quota = undefined;
+      this.pet?.dispose(); this.pet = undefined;
+      this.hideWelcome();
+      if (mode === 'checking') this.homePaneOnLogin = this.app.homePane();
+      clearTimeout(this.safeRestartHoverTimer);
+      this.clearChatMotion();
       this.timelineObserver?.disconnect(); this.closeSettingsMenu();
       this.scheduleDialog?.close();
       if (this.loggingOut) {
         this.resetImageDrafts(); this.resetOutboxes(); this.saveOutboxes();
         this.draftFiles.clear(); this.fileRecords.clear(); this.fileLoads.clear(); this.loadingDraftFiles.clear();
+        this.clipboardPastes.clear();
       }
       this.clearImageInteractions();
       const box = make('div','session-empty'); box.append(make('strong',null,message));
       if (hint) box.append(make('p',null,hint));
       this.left.replaceChildren(this.heading,box);
       this.chat.replaceChildren(make('h2','pane-heading','聊天'));
-      const view = make('div','chat-body session-chat-body session-empty'); view.append(make('strong',null,'在工作台继续任务'),make('p',null,'登录后查看 App Server 任务、执行过程与对话。文件链接保留原有只读权限。'));
+      const view = make('div','chat-body session-chat-body session-empty');
+      if (mode === 'checking') view.append(make('span',null,message));
+      else view.append(make('strong',null,'在工作台继续任务'),make('p',null,'登录后查看 App Server 任务、执行过程与对话。文件链接保留原有只读权限。'));
       this.chat.append(view);
       if (mode === 'automatic' || mode === 'retry') {
         const action = button(mode === 'automatic' ? '继续使用' : '重试',() => this.session(),'session-primary');
@@ -365,23 +540,36 @@
       view.append(button('前往任务栏登录',() => this.app.navigate(() => { this.app.selectPane('tasks'); input.focus({preventScroll:true}); }), 'session-mobile-login'));
     }
     unlock(csrf) {
-      this.csrf = csrf; this.renderSidebar(); this.renderChat(); this.connect();
+      this.csrf = csrf;
+      this.quota ??= new window.AgentBotWorkspaceQuota(this);
+      this.renderSidebar(); this.renderChat(Boolean(this.app.taskFromUrl(window.location.href))); this.connect();
+      this.pet?.dispose();
+      this.pet = new window.AgentBotWorkspacePet(this,read,save);
+      this.app.statusBar.refresh();
       const afterLogin = this.afterLogin; this.afterLogin = undefined; afterLogin?.();
       void this.loadGroups();
       const href = window.location.href, task = this.app.taskFromUrl(href);
       const selection = task ? this.choose(task,{initial:true,href}) : undefined;
       const resume = this.resumeNewDraft;
-      if (resume) {
-        this.resumeNewDraft = undefined;
+      this.resumeNewDraft = undefined;
+      const homePane = this.homePaneOnLogin;
+      this.homePaneOnLogin = undefined;
+      if (homePane && !task && !afterLogin) {
+        this.openNewTask(resume,{showChat:homePane === 'chat' && this.app.dataset.pane === 'tasks'});
+      } else if (resume && resume.sourceTask === task) {
         void Promise.resolve(selection).then(() => {
-          if (!this.disposed && this.csrf === csrf && !this.newDraft && this.parkedDrafts.get(resume.sourceTask) === resume) this.openNewTask(resume);
+          if (!this.disposed && this.csrf === csrf && !this.newDraft && this.parkedDrafts.get(resume.sourceTask) === resume) {
+            this.openNewTask(resume,{showChat:false});
+          }
         });
       }
     }
     expire() {
       if (!this.csrf) return;
+      this.closeSentPromptEdit();
+      this.agentClone = undefined;
       this.app.annotations?.cancel();
-      this.csrf = undefined; this.stream?.close(); clearTimeout(this.watchdog); this.connected = false;
+      this.csrf = undefined; this.stream?.close(); clearTimeout(this.watchdog); clearTimeout(this.slowHeartbeat); this.connected = false;
       this.safeRestartStatus = undefined;
       clearTimeout(this.executionTimer); this.executionTimer = undefined; this.updateHead();
       if (!this.loggingOut) {
@@ -394,20 +582,22 @@
       }
       this.saveNewTaskDraft();
       this.selection?.abort(); this.groupRequest?.abort(); this.resetNewer(); this.generation++;
+      this.taskPages.clear();
       this.setRemovedHistory();
       this.app.releaseSessionPanels(); this.task = undefined; this.headPlan = []; this.projects.clear();
       this.selecting = false; this.refreshing = undefined; this.app.dataset.taskPending = 'false';
-      this.locked('正在检查工作台会话…');
-      this.app.updateSessionStatus(false,'未登录');
+      this.locked('正在检查工作台会话…','checking');
       void this.session(!this.loggingOut,this.loggingOut ? '已退出工作台。' : '登录已过期，请重新进入。');
     }
     cancelSelection() {
       this.selection?.abort(); this.generation++; this.selecting = false; this.target = this.task?.id;
-      this.app.dataset.taskPending = 'false'; this.setChatError(''); this.updateComposer();
+      this.app.dataset.taskPending = 'false'; this.taskLoading.hidden = true; this.setChatError(''); this.updateComposer();
       if (this.connected && this.task) void this.refreshConversation(true);
       else void this.loadNewer();
     }
     clearTask() {
+      this.closeSentPromptEdit();
+      this.agentClone = undefined;
       this.app.annotations?.cancel();
       this.leaveDraft();
       this.selection?.abort(); this.resetNewer(); this.generation++; this.target = undefined; this.selecting = false; this.refreshing = undefined;
@@ -417,6 +607,10 @@
       if (this.connected) void this.fetch('/focus',{body:{page:this.page,generation:this.generation}}).catch(() => {});
     }
     dispose() {
+      this.quota?.dispose(); this.quota = undefined;
+      this.pet?.dispose(); this.pet = undefined;
+      this.hideWelcome();
+      this.clearChatMotion();
       this.setRemovedHistory();
       this.timelineObserver?.disconnect(); this.turnVisibility?.disconnect(); this.turnVisibilityEvents?.abort();
       this.closeSettingsMenu(); this.resetImageDrafts(); this.resetOutboxes(); this.clearImageInteractions();
@@ -425,17 +619,28 @@
       this.scheduleDialog?.close();
       this.draftFiles.dispose();
       this.disposed = true; this.stream?.close(); this.selection?.abort(); this.groupRequest?.abort(); this.resetNewer(); clearTimeout(this.searchTimer); clearTimeout(this.watchdog);
-      clearTimeout(this.executionTimer);
+      clearTimeout(this.executionTimer); clearTimeout(this.safeRestartHoverTimer); clearTimeout(this.slowHeartbeat);
       window.removeEventListener('offline',this.offline); window.removeEventListener('online',this.online);
     }
+    disconnected(label) {
+      clearTimeout(this.slowHeartbeat);
+      this.connected = false;
+      this.app.updateSessionStatus('offline',label);
+    }
     connect() {
-      this.stream?.close(); clearTimeout(this.watchdog); this.connected = false;
+      this.stream?.close(); clearTimeout(this.watchdog); clearTimeout(this.slowHeartbeat); this.connected = false;
       const url = new URL(this.base+'/events',window.location.href); url.searchParams.set('page',this.page);
       const stream = this.stream = new EventSource(url);
       const watch = () => {
         if (this.stream !== stream || !this.csrf) return;
         clearTimeout(this.watchdog);
-        this.watchdog = setTimeout(() => { this.app.updateSessionStatus(false,'正在重连'); this.connect(); },36_000);
+        this.watchdog = setTimeout(() => { this.disconnected('连接已断开，正在重连'); this.connect(); },36_000);
+        if (this.connected) {
+          this.app.updateSessionStatus('good','已连接，连接质量良好');
+          // Heartbeats normally arrive every 15s. Allow jitter before warning, then let the watchdog reconnect.
+          clearTimeout(this.slowHeartbeat);
+          this.slowHeartbeat = setTimeout(() => this.app.updateSessionStatus('weak','连接质量较低，心跳延迟'),22_500);
+        }
         const today = new Date(), day = today.toDateString();
         if (day !== this.taskDatesDay) {
           this.taskDatesDay = day;
@@ -450,13 +655,19 @@
           if (this.app.reloadWorkspaceIfUpdated(version?.revision,version?.instance)) return;
           this.setSafeRestartStatus(version?.safeRestart);
         } catch { /* Older servers may omit restart metadata. */ }
-        watch();
         const wasConnected = this.everConnected; this.connected = this.everConnected = true; this.connectionEpoch++;
-        this.app.updateSessionStatus(true,'实时连接');
+        watch();
+        if (wasConnected) this.pet?.reconnect();
         if (!this.selecting && this.task) void this.refreshConversation(true);
         if (wasConnected) void this.loadGroups(true);
       });
       stream.addEventListener('tasks',() => { if (this.stream === stream) void this.loadGroups(true); });
+      stream.addEventListener('task-activity',event => {
+        if (this.stream !== stream || !this.csrf) return;
+        let activity;
+        try { activity = JSON.parse(event.data); } catch { return; }
+        this.pet?.activity(activity);
+      });
       stream.addEventListener('safe-restart',event => {
         if (this.stream !== stream) return;
         try { this.setSafeRestartStatus(JSON.parse(event.data).status); }
@@ -479,7 +690,7 @@
       });
       stream.onerror = () => {
         if (this.stream !== stream || !this.csrf) return;
-        this.connected = false; this.app.updateSessionStatus(false,'正在重连');
+        this.disconnected('连接已断开，正在重连');
         this.app.scheduleWorkspaceVersionCheck(2000);
         if (!this.probing) {
           this.probing = true;
@@ -489,6 +700,7 @@
       };
     }
     renderSidebar() {
+      this.taskOrders = new Map();
       const bar = make('div','session-task-header'), heading = make('h2',null,'任务');
       const logout = button('退出',async () => {
         logout.disabled = true; this.loggingOut = true;
@@ -504,17 +716,95 @@
       const filter = this.filter = make('select'); filter.setAttribute('aria-label','任务筛选');
       for (const [value,title] of [['open','未归档'],['archived','已归档']]) { const o = make('option',null,title); o.value = value; filter.append(o); }
       this.listNote = make('div','session-list-note'); this.listNote.setAttribute('role','status');
+      this.archiveError = make('div','session-list-note session-error session-archive-error'); this.archiveError.setAttribute('role','alert');
       this.groupList = make('div','session-groups');
-      const pins = make('section','session-pinned-tasks'), rows = make('div','session-task-rows');
-      pins.setAttribute('aria-label','置顶任务'); pins.hidden = true;
-      pins.append(make('h3','session-pinned-heading','置顶'),rows);
-      this.pinnedView = {node:pins,rows,items:[]};
       this.projectList = make('div','session-projects');
-      this.groupList.append(pins,this.projectList);
+      const recent = make('section','session-recent-tasks'), recentRows = make('div','session-task-rows');
+      const showAllRecent = () => {
+        this.recentView.showAll = true;
+        void this.loadGroups(true);
+      };
+      const recentMore = button('查看更多',showAllRecent,'session-more session-recent-more');
+      const setRecentOpen = open => {
+        recentToggle.setAttribute('aria-expanded',String(open));
+        recentRows.hidden = !open;
+        divider.hidden = !open;
+        recentMore.hidden = !open || !this.recentView.hasMore;
+      };
+      const recentToggle = button('最近使用',() => {
+        const open = recentRows.hidden;
+        setRecentOpen(open); save(this.recentTasksOpenKey,open);
+      },'session-recent-toggle');
+      recentRows.id = 'workspace-recent-tasks';
+      recentToggle.setAttribute('aria-controls',recentRows.id);
+      recentMore.setAttribute('aria-controls',recentRows.id);
+      recent.setAttribute('aria-label','最近使用'); recent.hidden = true;
+      this.recentView = {node:recent,rows:recentRows,more:recentMore,toggle:recentToggle,items:[]};
+      const divider = this.recentTaskDivider(this.recentView,showAllRecent);
+      recentRows.append(recentMore); recent.append(recentToggle,recentRows,divider);
+      setRecentOpen(read(this.recentTasksOpenKey,true) !== false);
+      this.groupList.append(recent,this.projectList);
       field.oninput = event => { if (event.isComposing) return; clearTimeout(this.searchTimer); this.searchTimer = setTimeout(() => this.loadGroups(),220); };
       field.oncompositionend = () => { clearTimeout(this.searchTimer); void this.loadGroups(); };
       filter.onchange = () => { clearTimeout(this.searchTimer); void this.loadGroups(); };
-      controls.append(field,filter); this.left.replaceChildren(bar,controls,this.listNote,this.groupList);
+      controls.append(field,filter); this.left.replaceChildren(bar,controls,this.archiveError,this.listNote,this.groupList);
+    }
+    recentTaskDivider(view,showAllRecent) {
+      const {rows} = view, key = 'agentbot-workspace-recent-size:'+this.base;
+      const divider = make('div','session-recent-divider');
+      divider.tabIndex = 0;
+      divider.setAttribute('role','separator');
+      divider.setAttribute('aria-orientation','horizontal');
+      divider.setAttribute('aria-label','调整最近使用列表高度');
+      divider.setAttribute('aria-controls',rows.id);
+      const saved = read(key);
+      if (Number.isSafeInteger(saved?.height) && saved.height > 0) {
+        rows.style.height = saved.height+'px';
+        view.showAll = saved.showAll === true;
+      }
+      const updateValue = () => {
+        const height = rows.offsetHeight;
+        divider.setAttribute('aria-valuenow',String(Math.round(100*height/Math.max(1,height+this.projectList.offsetHeight))));
+      };
+      // Flex layout reserves space for the projects below, including in short windows.
+      const resize = height => { rows.style.height = Math.max(50,Math.round(height))+'px'; };
+      const commit = () => {
+        const height = rows.offsetHeight;
+        if (!height) return;
+        rows.style.height = height+'px';
+        const expand = view.hasMore && !view.showAll && rows.scrollHeight <= height;
+        save(key,{height,showAll:expand || view.showAll === true});
+        updateValue();
+        if (expand) showAllRecent();
+      };
+      divider.onfocus = updateValue;
+      divider.onkeydown = event => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        event.preventDefault();
+        resize(rows.offsetHeight+(event.key === 'ArrowUp' ? -24 : 24));
+        commit();
+      };
+      let drag;
+      divider.onpointerdown = event => {
+        if (event.button !== 0 || drag) return;
+        event.preventDefault();
+        divider.setPointerCapture(event.pointerId);
+        drag = {id:event.pointerId,y:event.clientY,height:rows.offsetHeight,previous:rows.style.height};
+        divider.classList.add('is-dragging');
+      };
+      divider.onpointermove = event => {
+        if (!drag || event.pointerId !== drag.id) return;
+        resize(drag.height+event.clientY-drag.y);
+      };
+      divider.onpointerup = divider.onpointercancel = divider.onlostpointercapture = event => {
+        if (!drag || event.pointerId !== drag.id) return;
+        const {height,previous} = drag;
+        drag = undefined;
+        divider.classList.remove('is-dragging');
+        if (event.type === 'pointerup' && rows.offsetHeight !== height) commit();
+        else rows.style.height = previous;
+      };
+      return divider;
     }
     createDialog(caption,parent) {
       const dialog = make('dialog','session-form-dialog'), header = make('header');
@@ -527,10 +817,11 @@
     dialogField(form,name,field) {
       const label = make('label','session-dialog-field'); label.append(make('span',null,name),field); form.append(label);
     }
-    annotationTask() { return this.csrf && !this.input?.disabled ? this.newDraft?.id ?? this.task?.id : undefined; }
+    annotationTask() { return this.csrf && !this.attach?.disabled ? this.newDraft?.id ?? this.task?.id : undefined; }
     addAnnotation(item,task) {
       if (!task || task !== this.annotationTask()) return '当前任务已切换或无法输入消息。';
-      if (!validAnnotationNote(item?.note) || typeof item.quote !== 'string' || !item.quote.trim()) return '批注内容无效。';
+      if (!validAnnotationNote(item?.note) || typeof item.quote !== 'string'
+        || (!item.quote.trim() && !(item.wholeLines === true && fileLineSource(item)))) return '批注内容无效。';
       if (item.quote.length > 100_000) return '选中的文字过长，请缩小选区后再添加批注。';
       if (item.path !== undefined ? !validFileSource(item) || ![item.line,item.originalLine].some(Boolean) : !validChatSource(item)) return '批注来源无效。';
       return this.addDraftQuote(task,{annotation:item});
@@ -550,7 +841,8 @@
         if (!validFileSource(item) || !/^[\\/]|^[a-z]:[\\/]/iu.test(item.path)) return '引用文件路径无效。';
         const {path,line,originalLine,originalPath,quote} = item;
         reference = {path,line,originalLine,originalPath,quote,...(item.directory === true ? {directory:true} : {}),
-          ...(item.wholeLines === true ? {wholeLines:true} : {})};
+          ...(item.wholeLines === true ? {wholeLines:true} : {}),
+          ...(['file','diff'].includes(item.anchor?.kind) ? {anchor:item.anchor} : {})};
       } else if (item.sessionId !== undefined) {
         const {sessionId,title} = item;
         if (typeof sessionId !== 'string' || !/^[^\x00-\x1f\x7f]{1,200}$/u.test(sessionId)
@@ -565,7 +857,7 @@
       } else {
         if (!item.quote || !validChatSource(item)) return '引用来源无效。';
         const {label,turn,quote} = item;
-        reference = {label,turn,quote};
+        reference = {label,turn,quote,...(['turn','outbox','chat'].includes(item.anchor?.kind) ? {anchor:item.anchor} : {})};
       }
       return this.addDraftQuote(task,{reference});
     }
@@ -615,6 +907,7 @@
         try {
           const data = await this.fetch('/schedules',{params:{task,offset}});
           if (!current() || version !== loading) return;
+          this.applyScheduleSummary(task,data.summary);
           if (!more) history.replaceChildren();
           for (const job of data.jobs) history.append(this.scheduleRow(job,current,edit,async (action,revision) => {
             await this.fetch('/schedules/action',{body:{task,job:job.id,revision,action},timeout:60_000});
@@ -652,11 +945,13 @@
       dialog.showModal(); void load();
     }
     scheduleRow(job,current,onEdit,onAction) {
+      const task = this.task.id, grant = this.csrf;
       const row = make('details','session-schedule-row'), summary = make('summary');
       const time = job.nextRunAt ?? (job.at ? Date.parse(job.at) : undefined);
       const dateLabel = value => new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'short',timeZone:job.timeZone}).format(value);
       const details = [scheduleStatuses[job.status] || job.status,scheduleFrequency(job.cron),time === undefined ? '' : dateLabel(time)].filter(Boolean);
-      summary.append(make('span','session-schedule-prompt',job.name || job.prompt),make('small','session-muted',details.join(' · ')));
+      const unread = make('span','session-schedule-unread','未查看的失败'); unread.hidden = !job.unreadFailure;
+      summary.append(make('span','session-schedule-prompt',job.name || job.prompt),make('small','session-muted',details.join(' · ')),unread);
       row.append(summary);
       if (job.prompt) row.append(make('p','session-schedule-preview',job.prompt));
       const names = [...(job.images ? [`${job.images} 张图片`] : []),...(job.files || []),...(job.quotes ? [`${job.quotes} 条引用或批注`] : [])];
@@ -670,26 +965,59 @@
         finally { controls.forEach(control => { control.disabled = false; }); }
       },'session-quiet');
       actions.append(button('编辑',() => onEdit(job),'session-quiet'));
-      if (job.status === 'draft') actions.append(runAction('启用','confirm'));
       if (job.status === 'enabled') actions.append(runAction('暂停','pause'));
       if (job.status === 'paused') actions.append(runAction('恢复','resume'));
       if (job.status !== 'draft') actions.append(runAction('立即执行','run'));
       const remove = runAction('确认删除','delete'); remove.hidden = true;
       const ask = button('删除',() => { remove.hidden = !remove.hidden; },'session-quiet');
       actions.append(ask,remove);
-      const runs = make('details','session-schedule-runs'); runs.append(make('summary',null,'最近运行'));
+      const runs = make('details','session-schedule-runs'), runsTitle = make('summary',null,'最近运行');
+      runs.append(runsTitle);
       const log = make('ul'); runs.append(log);
-      runs.ontoggle = async () => {
-        if (!runs.open) return;
+      const viewing = () => current() && row.isConnected && row.open && runs.open;
+      let runRequest = 0;
+      const loadRuns = async () => {
+        if (!viewing()) return;
+        const request = ++runRequest;
+        let rendered = false;
         log.replaceChildren(make('li','session-muted','正在读取…'));
         try {
-          const data = await this.fetch('/schedules/runs',{params:{task:this.task.id,job:job.id}});
-          if (!current() || !runs.open) return;
-          log.replaceChildren(...data.runs.map(run => make('li',null,[dateLabel(run.scheduledFor),scheduleRunStatuses[run.status],run.detail].filter(Boolean).join(' · '))));
+          const data = await this.fetch('/schedules/runs',{params:{task,job:job.id}});
+          if (!viewing() || request !== runRequest) return;
+          log.replaceChildren(...data.runs.map(run => make('li',run.status === 'failed' ? 'session-error' : null,
+            [dateLabel(run.scheduledFor),scheduleRunStatuses[run.status],run.detail].filter(Boolean).join(' · '))));
           if (!data.runs.length) log.append(make('li','session-muted','暂无运行记录。'));
-        } catch (error) { if (current()) log.replaceChildren(make('li','session-muted',error.message)); }
+          rendered = true;
+          if (!data.unread?.length || document.hidden) return;
+          const result = await this.fetch('/schedules/runs/viewed',{body:{task,job:job.id,runs:data.unread}});
+          if (this.csrf !== grant) return;
+          this.applyScheduleSummary(task,result.summary);
+          unread.hidden = !result.remaining;
+          if (viewing() && request === runRequest && result.remaining) {
+            const item = make('li');
+            item.append(button('查看更多失败记录',() => void loadRuns(),'session-more'));
+            log.append(item);
+          }
+        } catch (error) {
+          if (!viewing() || request !== runRequest) return;
+          if (rendered) feedback.textContent = error.message;
+          else log.replaceChildren(make('li','session-error',error.message));
+        }
       };
+      runs.ontoggle = () => { if (runs.open) void loadRuns(); };
       row.append(actions,feedback,runs); return row;
+    }
+    applyScheduleSummary(task,summary) {
+      if (!summary || this.task?.id !== task) return;
+      this.task.scheduleSummary = summary;
+      this.renderScheduleState();
+    }
+    renderScheduleState() {
+      const summary = !this.newDraft && !this.selecting && this.task?.scheduleSummary;
+      const count = summary?.count || 0, failed = Boolean(summary?.unreadFailure);
+      const state = failed ? 'failed' : count ? 'scheduled' : '';
+      if (this.schedule.dataset.state !== state) this.schedule.dataset.state = state;
+      labelButton(this.schedule,count ? `定时任务 · ${count} 个${failed ? ' · 有未查看的失败' : ''}` : '定时任务');
     }
     scheduleForm(job,prompt,attachments,current,saveSchedule,cancel) {
       const form = make('form','session-schedule-form'), fields = make('div','session-schedule-fields');
@@ -732,7 +1060,7 @@
       };
       frequency.onchange = timeZone.oninput = syncFields; syncFields();
       const actions = make('div','session-schedule-actions'), feedback = make('div','session-muted'); feedback.setAttribute('role','status');
-      const submit = button(job ? '保存设置' : '创建定时任务',undefined,'session-primary'); submit.type = 'submit';
+      const submit = button(job?.status === 'draft' ? '保存并启用' : job ? '保存设置' : '创建定时任务',undefined,'session-primary'); submit.type = 'submit';
       if (job) actions.append(button('取消编辑',cancel,'session-quiet'));
       actions.append(submit); form.append(actions,feedback);
       let sent, request;
@@ -768,8 +1096,10 @@
       };
       return form;
     }
-    openNewTask(restored) {
+    openNewTask(restored,{showChat = true} = {}) {
       if (!this.csrf) return;
+      this.agentClone = undefined;
+      this.clearChatMotion();
       this.app.annotations?.cancel();
       if (this.selecting) this.cancelSelection();
       const task = this.task, resume = this.newDraft || restored || this.parkedDrafts.get(task?.id);
@@ -782,8 +1112,10 @@
       if (resume) void this.restoreDraftFiles(draft.id);
       this.setChatError('');
       this.input.value = draft.text; this.noticeImages(''); this.updateDraftView();
-      this.app.navigate(() => { this.app.selectPane('chat'); this.app.applyLayout(); });
-      this.input.focus();
+      if (showChat) {
+        this.app.navigate(() => { this.app.selectPane('chat'); this.app.applyLayout(); });
+        this.input.focus();
+      } else this.app.applyLayout();
       if (draft.agents) return;
       const grant = this.csrf;
       void this.fetch('/task-agents').then(data => {
@@ -800,7 +1132,7 @@
       if (!draft) return;
       this.app.annotations?.cancel();
       draft.text = this.input.value; this.newDraft = undefined;
-      if (discard) this.replaceImages(draft.id,[]);
+      if (discard) { this.clipboardPastes.delete(draft.id); this.replaceImages(draft.id,[]); }
       else this.parkedDrafts.set(draft.sourceTask,draft);
       this.closeSettingsMenu();
       this.input.value = this.task ? this.draft(this.task.id) : '';
@@ -808,22 +1140,48 @@
       this.app.applyLayout();
     }
     saveNewTaskDraft() {
-      const drafts = [...this.parkedDrafts.values()];
-      if (this.newDraft) drafts.push(this.newDraft);
+      const drafts = [...this.parkedDrafts.values()].filter(draft => !draft.ephemeral);
+      if (this.newDraft && !this.newDraft.ephemeral) drafts.push(this.newDraft);
       if (drafts.length) {
         this.newDraftSaved = save(this.newDraftKey,{active:(this.newDraft ?? this.resumeNewDraft)?.id,
-          drafts:drafts.map(({id,request,text,sourceTask,directory,agent,provider,model,thinking,creationTitle,filesCollapsed}) =>
-            ({id,request,text,sourceTask,directory,agent,provider,model,thinking,creationTitle,filesCollapsed}))},'sessionStorage');
+          drafts:drafts.map(({id,request,text,sourceTask,directory,agent,provider,model,thinking,creationTitle,directoryPrompt,filesCollapsed}) =>
+            ({id,request,text,sourceTask,directory,agent,provider,model,thinking,creationTitle,directoryPrompt,filesCollapsed}))},'sessionStorage');
       } else if (this.newDraftSaved) {
         this.newDraftSaved = false;
         save(this.newDraftKey,null,'sessionStorage');
       }
+    }
+    hideWelcome() {
+      if (this.welcome) this.pet?.setHome(null,Boolean(this.newDraft?.sending));
+      clearTimeout(this.welcomeTimer);
+      this.welcomeRequest?.abort(); this.welcomeRequest = undefined;
+      this.welcome?.remove(); this.welcome = undefined;
+    }
+    showWelcome() {
+      if (this.welcome) return;
+      const content = createWelcome();
+      this.welcome = content.welcome;
+      this.body.after(this.welcome);
+      if (this.pet?.node) this.pet.setHome(content.art,false,content.fallback);
+      else content.fallback();
+      const controller = this.welcomeRequest = new AbortController();
+      const refresh = async () => {
+        // Greetings are optional and must never block the composer.
+        const stats = await this.fetch('/home-stats',{signal:controller.signal,timeout:3500}).catch(() => undefined);
+        if (controller.signal.aborted) return;
+        updateWelcome(this.app,content,stats);
+        const now = new Date(), next = new Date(now);
+        next.setHours(now.getHours()+1,0,0,0);
+        this.welcomeTimer = setTimeout(refresh,next-now);
+      };
+      void refresh();
     }
     updateDraftView() {
       const draft = this.newDraft, submission = draft?.sending;
       this.saveNewTaskDraft();
       this.chat.toggleAttribute('data-draft',Boolean(draft));
       this.body.hidden = Boolean(draft && !submission);
+      if (draft && !submission) this.showWelcome(); else this.hideWelcome();
       this.composer.hidden = Boolean(submission);
       this.draftPreview.hidden = !submission;
       if (!submission) this.draftPreview.replaceChildren();
@@ -845,8 +1203,20 @@
           });
           clear.disabled = project.disabled; this.draftTools.append(clear);
         }
+        const temporary = iconButton('临时任务','M5 12l4 4L19 6','session-draft-temporary',() => {
+          draft.ephemeral = !draft.ephemeral;
+          draft.request = uuid();
+          temporary.setAttribute('aria-pressed',String(draft.ephemeral));
+          this.saveNewTaskDraft();
+          void this.persistDraftFiles(draft.id);
+          this.renderChatHeader();
+        });
+        temporary.append('临时任务');
+        temporary.dataset.tooltip = temporaryHelp;
+        temporary.setAttribute('aria-pressed',String(Boolean(draft.ephemeral)));
+        temporary.disabled = project.disabled;
         const cancel = button('取消草稿',() => this.leaveDraft(true),'session-quiet'); cancel.disabled = project.disabled;
-        this.draftTools.append(cancel);
+        this.draftTools.append(temporary,cancel);
       }
       this.renderChatHeader(); this.updateComposer();
     }
@@ -879,10 +1249,10 @@
       const params = this.listParams(), last = more ? [...this.projects.keys()].at(-1) : undefined;
       if (!refresh) this.listNote.replaceChildren(make('span',null,'正在加载项目…'));
       try {
-        const data = await this.fetch('/tasks',{params:{...params,after:last},signal:controller.signal});
+        const data = await this.fetch('/tasks',{params:{...params,after:last,recent:this.recentView.showAll ? 'all' : undefined},signal:controller.signal});
         if (controller.signal.aborted || !this.csrf) return;
         this.listNote.replaceChildren();
-        this.renderPinnedTasks(data.pinned ?? []);
+        this.renderRecentTaskRows(data.recent ?? [],Boolean(data.recentMore),params);
         if (refresh && this.projects.size > 30) {
           for (const view of this.projects.values()) if (view.node.open) void this.loadGroup(view,false,true);
           return;
@@ -909,19 +1279,46 @@
         }
       }
     }
-    renderPinnedTasks(items) {
-      const view = this.pinnedView;
+    stableTaskOrder(view,items,params) {
+      // Retain the order of surviving rows, leaving new arrivals in their server-ranked slots.
+      const key = JSON.stringify([params.archived,view.group?.id]);
+      const previous = params.q ? view.items.map(item => item.id) : this.taskOrders.get(key);
+      if (previous?.length) {
+        const incoming = new Map(items.map(item => [item.id,item]));
+        const retained = previous.filter(id => incoming.has(id));
+        const known = new Set(retained);
+        let index = 0;
+        items = items.map(item => known.has(item.id) ? incoming.get(retained[index++]) : item);
+      }
+      if (!params.q) this.taskOrders.set(key,items.map(item => item.id));
+      return items;
+    }
+    renderRecentTaskRows(items,hasMore,params) {
+      const view = this.recentView;
       if (this.taskRename?.view === view && this.taskRename.row.isConnected) return;
-      const signature = JSON.stringify(items);
+      items = this.stableTaskOrder(view,items,params);
+      const signature = JSON.stringify([items,hasMore]);
       if (view.signature === signature) return;
       const active = document.activeElement;
       const focused = active && view.rows.contains(active) ? active.dataset.sessionTask : undefined;
-      view.items = items; view.signature = signature;
-      view.rows.replaceChildren(...items.map(item => this.taskButton(item,view)));
+      const previousCount = view.items.length, scroll = view.rows.scrollTop;
+      view.items = items; view.signature = signature; view.hasMore = hasMore;
+      const rows = this.renderTaskRows(view,items);
+      if (scroll) view.rows.scrollTop = scroll;
       view.node.hidden = !items.length;
+      view.more.hidden = view.rows.hidden || !hasMore;
+      if (active === view.more) {
+        if (view.node.hidden) this.search.focus({preventScroll:true});
+        else if (!view.more.hidden) view.more.focus({preventScroll:true});
+        else {
+          const next = rows[previousCount];
+          (next ?? view.toggle).focus({preventScroll:true});
+          if (next) view.rows.scrollTop = next.getBoundingClientRect().bottom - view.rows.firstElementChild.getBoundingClientRect().top - view.rows.clientHeight;
+        }
+      }
       if (focused) {
-        const replacement = [...this.groupList.querySelectorAll('button[data-session-task]')]
-          .find(node => node.dataset.sessionTask === focused && !node.closest('details:not([open])'));
+        const replacement = [...view.rows.querySelectorAll('button[data-session-task]'), ...this.groupList.querySelectorAll('button[data-session-task]')]
+          .find(node => node.dataset.sessionTask === focused && !node.closest('[hidden],details:not([open])'));
         (replacement ?? this.search).focus({preventScroll:true});
       }
     }
@@ -946,7 +1343,7 @@
       if (!refresh && !more) view.rows.replaceChildren(make('div','session-list-note','加载任务…'));
       try {
         const readPage = after => this.fetch('/tasks',{params:{...params,project:view.group.id,after}});
-        let {items,more:hasMore} = await readPage(more ? view.items.at(-1)?.id : undefined);
+        let {items,more:hasMore} = await readPage(more ? view.after : undefined);
         const current = () => view.node.isConnected && sequence === view.sequence && Boolean(this.csrf);
         const pages = refresh ? view.pages : 1;
         for (let page = 1; page < pages && current() && hasMore && items.length; page++) {
@@ -956,16 +1353,19 @@
           items = merged; hasMore = next.more;
         }
         if (!current() || this.taskRename?.view === view && this.taskRename.row.isConnected) return;
+        // Pagination follows the server's order even when the visible last task differs.
+        view.after = items.at(-1)?.id;
         if (more) {
           items = [...new Map([...view.items,...items].map(item => [item.id,item])).values()];
           if (items.length > view.items.length) view.pages++;
         } else if (!refresh) view.pages = 1;
+        items = this.stableTaskOrder(view,items,params);
         const signature = JSON.stringify([items,hasMore]);
         if (signature !== view.signature) {
           const active = document.activeElement;
           const focused = active && view.rows.contains(active) ? active.dataset.sessionTask : undefined;
           view.items = items; view.signature = signature;
-          view.rows.replaceChildren(...items.map(item => this.taskButton(item,view)));
+          this.renderTaskRows(view,items);
           if (hasMore) view.rows.append(button('更多任务',() => this.loadGroup(view,true),'session-more'));
           if (focused) [...view.rows.querySelectorAll('[data-session-task]')].find(node => node.dataset.sessionTask === focused)?.focus({preventScroll:true});
         }
@@ -976,46 +1376,147 @@
         if (view.refresh && view.node.isConnected && view.node.open) { view.refresh = false; void this.loadGroup(view,false,true); }
       }
     }
-    taskButton(item,view) {
-      const label = item.title || '未命名任务';
-      const node = button('',() => this.choose(item.id),'session-task'), title = make('span','session-task-title',label);
-      const dot = make('span','session-dot'); dot.dataset.status = item.status; dot.setAttribute('aria-hidden','true');
-      const details = make('span','session-task-details'), line = make('span','session-task-line');
-      const progress = taskProgress[item.status], subtitle = progress
-        ? (item.promptPreview ? progress+'：'+item.promptPreview : progress) : item.promptPreview || status(item.status);
-      line.append(title);
-      const updated = new Date(item.updatedAt);
-      let updatedLabel;
-      if (item.updatedAt && Number.isFinite(updated.getTime())) {
-        const time = make('time','session-task-time',taskDateLabel(updated));
-        time.setAttribute('datetime',updated.toISOString()); line.append(time);
-        updatedLabel = '更新于 '+taskFullDate.format(updated)+' '+taskClock.format(updated);
+    renderTaskRows(view,items) {
+      // Keep running dots connected so live updates and reordering preserve their animation.
+      const ids = new Set(items.map(item => item.id)), existing = new Map();
+      for (const row of [...view.rows.children]) {
+        if (row === view.more) continue;
+        if (ids.has(row.dataset.sessionTask)) existing.set(row.dataset.sessionTask,row);
+        else row.remove();
       }
-      details.append(line,make('span','session-task-subtitle',subtitle));
+      let next = view.rows.firstElementChild;
+      return items.map(item => {
+        let row = existing.get(item.id);
+        if (row) row.updateTask(item);
+        else row = this.taskButton(item,view);
+        if (row !== next) {
+          if (!row.isConnected) view.rows.insertBefore(row,next);
+          else if (typeof view.rows.moveBefore === 'function') view.rows.moveBefore(row,next);
+          else {
+            const start = taskPulseStart(row);
+            view.rows.insertBefore(row,next);
+            restoreTaskPulse(row,start);
+          }
+        }
+        next = row.nextElementSibling;
+        return row;
+      });
+    }
+    taskButton(item,view) {
+      const node = button('',() => this.choose(item.id),'session-task'), title = make('span','session-task-title');
+      const dot = make('span','session-dot'); dot.setAttribute('aria-hidden','true');
+      const details = make('span','session-task-details'), line = make('span','session-task-line');
+      const subtitle = make('span','session-task-subtitle'), subtitleText = make('span','session-task-subtitle-text');
+      subtitle.append(subtitleText);
+      let subtitleIconName, label, time, updatedLabel;
+      line.append(title);
+      details.append(line,subtitle);
       node.append(dot,details); node.dataset.sessionTask = item.id;
       node.dataset.tooltipOverflow = '.session-task-title';
-      labelButton(node,[label,subtitle,!progress && item.promptPreview ? status(item.status) : null,item.agent,updatedLabel].filter(Boolean).join(' · '));
+      node.updateTask = next => {
+        item = next;
+        label = item.title || '未命名任务';
+        setText(title,label);
+        title.toggleAttribute('data-temporary',Boolean(item.ephemeral));
+        if (dot.dataset.status !== item.status) dot.dataset.status = item.status;
+        const updated = new Date(item.updatedAt);
+        if (item.updatedAt && Number.isFinite(updated.getTime())) {
+          if (!time) { time = make('time','session-task-time'); line.append(time); }
+          setText(time,taskDateLabel(updated));
+          const iso = updated.toISOString();
+          if (time.getAttribute('datetime') !== iso) time.setAttribute('datetime',iso);
+          updatedLabel = '更新于 '+taskFullDate.format(updated)+' '+taskClock.format(updated);
+        } else {
+          time?.remove(); time = undefined;
+          updatedLabel = undefined;
+        }
+        node.updateTaskSubtitle();
+      };
+      node.updateTaskSubtitle = () => {
+        const current = this.task?.id === item.id ? this.task : undefined;
+        const state = current?.status ?? item.status;
+        const progressState = taskProgress[state] ? state : current && state !== 'closed' ? this.headStatus : undefined;
+        const prompt = current?.promptPreview === undefined ? item.promptPreview : current.promptPreview;
+        const progress = (current ?? item).taskNotification && prompt ? undefined : taskProgress[progressState];
+        const queued = this.taskHasQueuedPrompts(item.id,current) ?? item.hasQueuedPrompts;
+        const draft = !current && !progress && !queued ? this.taskDraftPreview(item.id) : '';
+        const text = progress ? (prompt ? progress+'：'+prompt : progress) : draft ? '草稿：'+draft : prompt || status(state);
+        const iconName = progress ? taskStatusIcons[progressState] : draft ? 'draft' : prompt ? undefined : taskStatusIcons[state] ?? 'circle';
+        if (subtitleIconName !== iconName) {
+          if (subtitleIconName) subtitle.firstElementChild.remove();
+          if (iconName) {
+            const icon = this.app.createIcon(iconName);
+            if (iconName === 'hourglass') icon.classList.add('session-task-hourglass');
+            subtitle.prepend(icon);
+          }
+          subtitleIconName = iconName;
+        }
+        setText(subtitleText,text);
+        labelButton(node,[label,text,!progress && (draft || prompt) ? status(state) : null,item.agent,updatedLabel].filter(Boolean).join(' · '));
+      };
+      node.updateTask(item);
       node.oncontextmenu = event => {
         const task = this.annotationTask(), annotations = this.app.annotations;
-        const pinned = this.pinnedView.items.some(entry => entry.id === item.id);
-        annotations.showReferenceMenu(event,node,[
+        const actions = [
           ['quote','引用该会话',() => annotations.addReference({sessionId:item.id,title:label},task)],
           ['pencil','重命名',() => this.beginTaskRename(item,view,node)],
-          [pinned?'unpin':'pin',pinned?'Unpin':'Pin',() => void this.setTaskPinned(item.id,!pinned)],
-        ]);
+        ];
+        if (item.status !== 'closed') actions.push(['archive','归档',() => void this.archiveTask(item.id)]);
+        annotations.showReferenceMenu(event,node,actions);
       };
       if (item.id === this.task?.id) node.setAttribute('aria-current','true'); return node;
     }
-    async setTaskPinned(task,pinned) {
-      if (!this.csrf || this.pendingTaskPins.has(task)) return;
-      const csrf = this.csrf;
-      this.pendingTaskPins.add(task);
+    updateTaskSubtitle(id) {
+      for (const row of this.groupList?.querySelectorAll('[data-session-task]') || []) {
+        if (row.dataset.sessionTask === id) row.updateTaskSubtitle?.();
+      }
+    }
+    taskHasQueuedPrompts(id,task) {
+      if ([...this.messages(id).values()].some(message => queuedMessage(message) && !message.error)) return true;
+      if (task?.queued !== undefined || task?.queuedPrompts !== undefined) return Boolean(task.queued || task.queuedPrompts?.length);
+    }
+    taskDraftPreview(id) {
+      const text = draftPreview(this.draft(id));
+      if (text) return text;
+      const cached = this.draftAttachmentPreviews.get(id);
+      if (!temporaryTask(id) && !this.draftAttachmentPreviews.has(id)) {
+        const loading = this.draftFiles.read(id).catch(() => undefined).then(record => {
+          if (this.disposed || this.draftAttachmentPreviews.get(id) !== loading) return;
+          this.updateDraftAttachmentPreview(id,record?.draft ?? noImages);
+        });
+        this.draftAttachmentPreviews.set(id,loading);
+      }
+      return typeof cached === 'string' ? cached : '';
+    }
+    updateDraftAttachmentPreview(id,items) {
+      const previous = this.draftAttachmentPreviews.get(id), preview = attachmentDraftPreview(items);
+      this.draftAttachmentPreviews.set(id,preview);
+      if ((typeof previous === 'string' ? previous : '') !== preview) this.updateTaskSubtitle(id);
+    }
+    async archiveTask(task) {
+      const grant = this.csrf;
+      if (!grant || this.archivingTasks.has(task)) return;
+      this.archivingTasks.add(task);
+      this.archiveError.textContent = '';
       try {
-        await this.fetch('/task-pin',{body:{task,pinned}});
-        if (this.csrf === csrf) await this.loadGroups(true);
+        await this.fetch('/task-archive',{body:{task},timeout:60_000});
+        if (this.disposed || this.csrf !== grant) return;
+        this.taskPages.delete(task);
+        if (this.task?.id === task) {
+          this.task.status = 'closed';
+          if (!this.newDraft) {
+            this.pendingPosition = this.position();
+            this.renderConversation();
+            void this.refreshConversation(true);
+          }
+        }
+        void this.loadGroups(true);
       } catch (error) {
-        if (this.csrf === csrf) this.listNote.textContent = error.message;
-      } finally { this.pendingTaskPins.delete(task); }
+        if (!this.disposed && this.csrf === grant) {
+          const message = error.status ? error.message : '无法确认归档结果，请重试。';
+          this.archiveError.textContent = message;
+        }
+      } finally { this.archivingTasks.delete(task); }
     }
     beginTaskRename(item,view,node) {
       if (!node.isConnected || this.taskRename?.saving) return;
@@ -1023,7 +1524,9 @@
       const row = make('div','session-task session-task-editing');
       row.dataset.sessionTask = item.id;
       if (item.id === this.task?.id) row.setAttribute('aria-current','true');
+      const start = taskPulseStart(node);
       row.append(...node.childNodes); node.replaceWith(row);
+      restoreTaskPulse(row,start);
       const input = make('input','session-task-rename');
       input.type = 'text'; input.maxLength = 120; input.value = item.title || '';
       input.setAttribute('aria-label','会话标题'); input.setAttribute('enterkeyhint','done');
@@ -1064,16 +1567,21 @@
       this.taskRename = undefined;
       if (!edit.row.isConnected) return;
       const focused = document.activeElement === edit.input;
+      const start = taskPulseStart(edit.row);
       const node = this.taskButton(edit.item,edit.view);
       edit.row.replaceWith(node);
+      restoreTaskPulse(node,start);
       if (focused) node.focus({preventScroll:true});
       if (edit.view.loading) edit.view.sequence++;
-      if (edit.view === this.pinnedView || this.pinnedView.items.some(item => item.id === edit.item.id)) void this.loadGroups(true);
+      if (edit.view === this.recentView || this.recentView.items.some(item => item.id === edit.item.id)) void this.loadGroups(true);
       else void this.loadGroup(edit.view,false,true);
     }
     updateSelected() {
       for (const node of this.groupList?.querySelectorAll('[data-session-task]') || []) {
-        if (node.dataset.sessionTask === this.task?.id) node.setAttribute('aria-current','true'); else node.removeAttribute('aria-current');
+        const selected = node.dataset.sessionTask === this.task?.id;
+        if (selected === node.hasAttribute('aria-current')) continue;
+        if (selected) node.setAttribute('aria-current','true'); else node.removeAttribute('aria-current');
+        node.updateTaskSubtitle?.();
       }
     }
     async choose(taskId, nav = {}) {
@@ -1082,7 +1590,7 @@
         if (this.task?.id === taskId) this.app.navigate(() => this.app.selectPane('chat'),true);
         return;
       }
-      if (this.task?.id !== taskId) this.app.annotations?.cancel();
+      if (this.task?.id !== taskId) { this.closeSentPromptEdit(); this.agentClone = undefined; this.app.annotations?.cancel(); }
       this.selection?.abort(); this.resetNewer(); const controller = this.selection = new AbortController();
       this.closeSettingsMenu();
       if (this.scheduleDialog?.open) this.scheduleDialog.close();
@@ -1090,35 +1598,76 @@
       this.app.dataset.taskPending = 'true';
       const position = nav.position?.chat || (nav.href ? this.app.chatPositionFromUrl(nav.href) : this.app.savedSessionChat(taskId));
       const anchor = position?.turn;
-      let snapshot;
-      if (!nav.sentDraft) this.setChatError('正在打开任务…');
+      const cached = this.taskPages.get(taskId);
+      const warm = !nav.sentDraft && cached?.anchor === anchor && cached?.expires > Date.now() ? cached.data : undefined;
+      const current = () => !controller.signal.aborted && this.csrf && generation === this.generation;
+      let snapshot, opened = false;
+      this.taskLoading.hidden = true;
+      const loading = !warm && !nav.sentDraft && setTimeout(() => {
+        if (current() && this.selecting) this.taskLoading.hidden = false;
+      },300);
+      const draftFiles = this.restoreDraftFiles(taskId);
       this.updateComposer();
-      try {
-        const [data] = await Promise.all([this.loadTask(taskId,generation,anchor,controller.signal),this.restoreDraftFiles(taskId)]);
-        snapshot = data;
-        if (controller.signal.aborted || !this.csrf || generation !== this.generation) return;
+      const show = data => {
         this.app.activateTaskPanel(data.task,nav,() => {
+          this.clearChatMotion();
           if (nav.sentDraft && this.newDraft === nav.sentDraft) this.leaveDraft(true);
-          this.imageDialog?.open && this.imageDialog.close();
+          if (this.task?.id !== data.task.id) this.app.scrollbars.resetChatScroll(this.body);
+          this.imageViewer?.close();
           this.imageNotice.hidden = true;
-          this.task = data.task; this.updateHead(data.head,data.headStatus,data.execution);
+          this.task = {...data.task}; this.updateHead(data.head,data.headStatus,data.execution);
+          this.pet?.life?.locationChanged();
           this.setPlanOpen(false); this.updatePlan(data.plan);
           this.setRemovedHistory();
-          this.turns = data.turns; this.more = data.more; this.turnVisibility?.disconnect(); this.turnNodes.clear(); this.timeline.replaceChildren();
+          this.turns = [...data.turns]; this.more = data.more; this.turnVisibility?.disconnect(); this.turnNodes.clear(); this.timeline.replaceChildren();
           this.setRemovedHistory(data.removedHistory);
           this.clearChatImageHandoffs();
+          this.older.disabled = false; this.older.textContent = '加载更早的对话';
           this.restoredPosition = undefined; this.pendingPosition = position || {bottom:true};
           this.input.value = this.draft(taskId); this.checkOperation(taskId,false);
           this.outboxRows = new Map(); this.outbox.replaceChildren();
+          this.setChatError('');
           this.renderConversation(); this.updateSelected(); this.checkRestoredMessages(taskId);
           const project = this.projects.get(this.task.project.id);
           if (project && !project.node.open) project.node.open = true;
         });
-        this.setChatError('');
         if (!nav.history && !nav.initial && !this.left.clientHeight) this.chatTitle.focus({preventScroll:true});
+        opened = true;
+      };
+      void draftFiles.then(() => {
+        if (!current() || !opened || this.task?.id !== taskId || ![...this.messages(taskId).values()].some(message => message.restored)) return;
+        this.redraw(); this.checkRestoredMessages(taskId);
+      });
+      try {
+        if (warm) show(warm);
+        const data = await this.loadTask(taskId,generation,anchor,controller.signal,true);
+        if (!current()) return;
+        snapshot = data;
+        this.rememberTaskPage(taskId,anchor,data);
+        if (!opened) show(data);
+        else {
+          const position = this.position();
+          this.task = {...data.task};
+          this.updateHead(data.head,data.headStatus,data.execution); this.updatePlan(data.plan);
+          this.turns = [...data.turns]; this.more = data.more; this.setRemovedHistory(data.removedHistory);
+          const files = this.app.filesPanel;
+          files.setTaskDirectories(this.task.directories);
+          if (JSON.stringify(files.directoryPanel) !== JSON.stringify(this.task.directoryPanel)) files.setDirectoryPanel(this.task.directoryPanel);
+          this.pendingPosition = position; this.renderConversation();
+        }
       } catch (error) {
         if (!controller.signal.aborted && this.csrf) {
           if (nav.sentDraft && this.newDraft === nav.sentDraft) this.leaveDraft(true);
+          if (temporaryTask(taskId) && error.status === 404 && (nav.initial || nav.history)) {
+            const home = new URL(this.base,window.location.href).href;
+            this.clearTask();
+            window.history.replaceState(null,'',home);
+            this.app.releaseSessionPanels(home);
+            if (nav.history) this.app.finishHistoryTraversal();
+            this.app.persistHistory();
+            this.setChatError('临时任务已结束，对话记录已清除。');
+            return;
+          }
           const message = `无法打开任务：${error.status ? error.message : '连接失败，请重试。'}`;
           const retry = () => this.choose(taskId,nav);
           this.setChatError(message,false,retry);
@@ -1126,21 +1675,31 @@
           if (nav.history) this.app.finishHistoryTraversal();
         }
       } finally {
+        clearTimeout(loading);
         if (generation === this.generation) {
-          this.selecting = false; this.app.dataset.taskPending = 'false'; this.updateComposer(); this.restorePosition();
+          this.selecting = false; this.app.dataset.taskPending = 'false'; this.taskLoading.hidden = true;
+          this.updateComposer(); this.restorePosition();
           if (!snapshot) this.target = this.task?.id;
           if (this.connected && this.task && (!snapshot || snapshot.epoch !== this.connectionEpoch)) void this.refreshConversation(true);
           else { this.drainTail(snapshot); void this.loadNewer(); }
+          if (snapshot?.more) setTimeout(() => {
+            if (current() && this.task?.id === taskId) void this.loadOlder(true);
+          },400);
         }
       }
     }
-    async loadTask(task,generation,anchor,signal) {
+    rememberTaskPage(task,anchor,data) {
+      this.taskPages.delete(task);
+      this.taskPages.set(task,{anchor,data,expires:Date.now()+60_000});
+      if (this.taskPages.size > 6) this.taskPages.delete(this.taskPages.keys().next().value);
+    }
+    async loadTask(task,generation,anchor,signal,initial) {
       if (this.connected) {
         const epoch = this.connectionEpoch;
-        try { return {...await this.fetch('/focus',{body:{page:this.page,task,generation,anchor},signal}),epoch}; }
+        try { return {...await this.fetch('/focus',{body:{page:this.page,task,generation,anchor,initial},signal}),epoch}; }
         catch (error) { if (error.status !== 409) throw error; }
       }
-      return this.fetch('/task',{params:{task,anchor},signal});
+      return this.fetch('/task',{params:{task,anchor,initial:initial ? 1 : undefined},signal});
     }
     drainTail(snapshot) {
       const tail = this.bufferedTail; this.bufferedTail = undefined;
@@ -1158,6 +1717,7 @@
     applyTail(data) {
       if (!this.task) return;
       if (!data) { this.resetNewer(); this.updateHead(); this.updatePlan(); this.setChatError('此任务已不可用。'); this.task.status = 'closed'; this.updateComposer(); return; }
+      const wasClosed = this.task.status === 'closed';
       Object.assign(this.task,data.task);
       if (data.queued !== undefined) this.task.queued = data.queued;
       if (data.queuedPrompts !== undefined) this.task.queuedPrompts = data.queuedPrompts;
@@ -1169,10 +1729,17 @@
         && last.id.startsWith('pending_') && !next.id.startsWith('pending_');
       if (next && (next.id === last?.id || promoted)) {
         this.turns[this.turns.length-1] = next;
-        this.redraw();
+        if (previousHead === next.id && wasClosed === (this.task.status === 'closed')
+          && this.turnNodes.get(next.id)?.node.parentElement === this.timeline && !this.outboxes.get(this.task.id)?.size
+          && !this.outboxRows.size && !this.chatImageHandoffs.size) {
+          this.pendingPosition ||= this.position();
+          this.renderTurn(next,undefined,undefined,true);
+          this.renderExecutionStatus();
+          this.restorePosition();
+        } else this.redraw({liveTurn:next.id});
         if (!promoted && previousHead && previousHead !== next.id) void this.refreshConversation(false);
       } else if (next && (data.parent === last?.id || !last && !data.parent)) {
-        this.turns.push(next); this.redraw();
+        this.turns.push(next); this.redraw({liveTurn:next.id});
       } else if (!last || !next) {
         if (last || next) void this.refreshConversation(false);
       } else void this.loadNewer();
@@ -1196,7 +1763,7 @@
         this.updateHead(data.head,data.headStatus,data.execution); this.task = data.task; this.updatePlan(data.plan);
         this.setRemovedHistory(data.removedHistory);
         this.app.filesPanel.setTaskDirectories(this.task.directories);
-        this.renderConversation(); this.setChatError('');
+        this.setChatError(''); this.renderConversation();
       } catch (error) {
         if (this.newerRequest !== controller) return;
         if (error.status === 409) resetBranch = true;
@@ -1220,7 +1787,7 @@
       let snapshot, updated = false;
       const startPosition = requestedPosition || this.position();
       try {
-        const data = snapshot = await this.loadTask(task,generation,anchor);
+        const data = snapshot = await this.loadTask(task,generation,anchor ?? undefined);
         if (generation !== this.generation || refresh !== this.refreshing || this.selecting) return;
         const position = requestedPosition || this.position() || startPosition;
         const first = data.turns[0]?.id, overlap = this.turns.findIndex(turn => turn.id === first);
@@ -1229,7 +1796,7 @@
         this.updateHead(data.head,data.headStatus,data.execution); this.task = data.task; this.updatePlan(data.plan);
         this.setRemovedHistory(data.removedHistory);
         this.app.filesPanel.setTaskDirectories(this.task.directories);
-        this.pendingPosition = position; this.renderConversation(); this.setChatError(''); updated = true;
+        this.pendingPosition = position; this.setChatError(''); this.renderConversation(); updated = true;
       } catch (error) {
         if (refresh === this.refreshing && generation === this.generation && this.csrf) {
           this.setChatError('对话更新失败：'+error.message,false,() => this.refreshConversation(true,{anchor,position:requestedPosition}));
@@ -1243,7 +1810,8 @@
         }
       }
     }
-    renderChat() {
+    renderChat(openingTask = false) {
+      this.clearChatMotion();
       this.clearChatImageHandoffs();
       this.composing = false;
       this.chatHeader = make('header','session-chat-header');
@@ -1256,23 +1824,71 @@
       const plus = make('span','session-chat-group-plus','+'); plus.setAttribute('aria-hidden','true');
       createGroup.append(feishuGroupIcon(),plus);
       this.chatMeta = make('div','session-chat-meta'); this.chatMeta.hidden = true;
-      this.chatHeader.append(this.chatTitle,group,createGroup,this.chatMeta);
+      this.taskLoading = make('span','session-task-loading','正在打开任务…');
+      this.taskLoading.hidden = true; this.taskLoading.setAttribute('role','status');
+      this.chatHeader.append(this.chatTitle,group,createGroup,this.chatMeta,this.taskLoading);
       this.chatMeta.tabIndex = 0; this.chatMeta.setAttribute('role','group'); this.chatMeta.setAttribute('aria-label','任务信息');
       this.chatState = make('span','session-state'); this.chatAgent = make('span','session-agent');
       this.chatTurns = make('span','session-turn-count'); this.chatTokens = make('span','session-token-usage');
       this.chatStorage = make('span','session-storage-size'); this.chatStorage.hidden = true;
       this.chatMeta.append(this.chatState,this.chatAgent,this.chatTurns,this.chatTokens,this.chatStorage);
-      const restart = this.safeRestartBar = make('div','session-safe-restart');
-      restart.setAttribute('role','status');
-      const details = make('span','session-safe-restart-details');
-      details.tabIndex = 0;
-      this.safeRestartLead = make('span'); this.safeRestartTaskList = make('span'); this.safeRestartTail = make('span');
+      const restart = this.safeRestartBar = make('section','session-safe-restart');
+      restart.id = 'workspace-restart-'+this.page; restart.tabIndex = -1; restart.setAttribute('role','status');
+      const restartHeading = make('header','session-safe-restart-heading');
+      restartHeading.append(this.app.createIcon('hourglass'),make('strong',null,'安全重启'));
+      const restartToggle = this.safeRestartToggle = button('',() => {
+        const open = !this.safeRestartPinned;
+        this.setSafeRestartOpen(open,open);
+        if (open) restart.focus({preventScroll:true});
+      },'session-safe-restart-trigger');
+      const restartValue = this.safeRestartValue = make('span','session-safe-restart-value');
+      restartValue.setAttribute('aria-hidden','true');
+      restartToggle.append(this.app.createIcon('hourglass'),make('span',null,'安全重启'),restartValue);
+      restartToggle.setAttribute('aria-controls',restart.id);
+      this.setSafeRestartOpen(false);
+      const deferRestartClose = () => {
+        if (this.safeRestartPinned || restartToggle.getAttribute('aria-expanded') !== 'true') return;
+        clearTimeout(this.safeRestartHoverTimer);
+        this.safeRestartHoverTimer = setTimeout(() => {
+          if (!restart.isConnected || this.disposed || restart.contains(document.activeElement)
+            || restart.matches(':hover') || restartToggle.matches(':hover')) return;
+          const tooltips = this.app.tooltips;
+          if (tooltips?.visible && restart.contains(tooltips.visible) && tooltips.tip.matches(':hover')) {
+            tooltips.tip.addEventListener('pointerleave',deferRestartClose,{once:true});
+            return;
+          }
+          this.setSafeRestartOpen(false);
+        },250);
+      };
+      restartToggle.onpointerenter = event => {
+        if (event.pointerType !== 'touch' && !this.safeRestartPinned) this.setSafeRestartOpen(true);
+      };
+      restart.onpointerenter = () => clearTimeout(this.safeRestartHoverTimer);
+      restart.onpointerleave = restartToggle.onpointerleave = deferRestartClose;
+      restart.onfocusout = deferRestartClose;
+      restart.onkeydown = restartToggle.onkeydown = event => {
+        if (event.key !== 'Escape' || restartToggle.getAttribute('aria-expanded') !== 'true') return;
+        event.preventDefault(); event.stopPropagation();
+        this.setSafeRestartOpen(false); restartToggle.focus({preventScroll:true});
+      };
+      this.chat.onpointerdown = event => {
+        if (this.chat.hasAttribute('data-restart-open') && !restart.contains(event.target) && !restartToggle.contains(event.target)) this.setSafeRestartOpen(false);
+      };
+      this.safeRestartLead = make('p','session-safe-restart-summary');
+      this.safeRestartTaskList = make('ul','session-safe-restart-details');
+      this.safeRestartTail = make('p','session-safe-restart-tail');
       this.safeRestartTaskSignature = undefined;
-      details.append(this.safeRestartLead,this.safeRestartTaskList,this.safeRestartTail);
-      restart.append(make('strong',null,'安全重启'),details);
-      this.chatHeader.append(restart); this.renderSafeRestartStatus();
+      restart.append(restartHeading,this.safeRestartLead,this.safeRestartTaskList,this.safeRestartTail);
+      this.chatHeader.append(restartToggle); this.renderSafeRestartStatus();
       this.chatError = make('div','session-chat-error'); this.chatError.setAttribute('role','status'); this.chatError.hidden = true;
-      const body = this.body = make('div','chat-body session-chat-body'); body.tabIndex = 0; body.setAttribute('role','region'); body.setAttribute('aria-label','对话记录');
+      const body = this.body = make('div','chat-body session-chat-body');
+      body.setAttribute('role','region'); body.setAttribute('aria-label','对话记录');
+      // Browsers can put scroll containers in the Tab order even without a tabindex.
+      body.tabIndex = -1;
+      body.onfocus = () => requestAnimationFrame(() => {
+        // Let the pointer start a text selection before releasing the scroller's focus.
+        if (document.activeElement === body) body.blur();
+      });
       this.readingScrollTop = undefined;
       const reading = make('div','session-chat-reading');
       this.planPanel = make('aside','session-plan-sidebar'); this.planPanel.id = 'workspace-plan-'+this.page;
@@ -1287,13 +1903,15 @@
         if (open) this.planPanel.focus({preventScroll:true});
       },'session-plan-trigger');
       this.planButton.setAttribute('aria-controls',this.planPanel.id);
+      this.planButton.dataset.tooltip = '';
       this.planPanel.onkeydown = this.planButton.onkeydown = event => {
         if (event.key !== 'Escape' || this.planButton.getAttribute('aria-expanded') !== 'true') return;
         event.preventDefault(); event.stopPropagation();
         this.setPlanOpen(false); this.planButton.focus({preventScroll:true});
       };
       this.setPlanOpen(false); this.planSignature = undefined; this.updatePlan(this.headPlan);
-      reading.append(body,this.planPanel);
+      const rail = make('div','session-chat-rail');
+      rail.append(restart,this.planPanel); reading.append(body,rail);
       this.older = button('加载更早的对话',() => this.loadOlder(),'session-more session-older'); this.older.hidden = true;
       this.setRemovedHistory();
       this.timeline = make('div','session-timeline'); this.turnNodes = new Map();
@@ -1362,8 +1980,10 @@
           stabilizeReadingPosition();
         }
       }, true);
-      this.timeline.append(make('div','session-empty','从左侧选择一个任务，查看对话并继续工作。'));
-      this.body.append(this.older,this.timeline,this.outbox,this.draftPreview);
+      if (!openingTask) this.timeline.append(make('div','session-empty','从左侧选择一个任务，查看对话并继续工作。'));
+      const history = make('div','session-chat-history');
+      history.append(this.older,this.timeline,this.outbox);
+      this.body.append(history,this.draftPreview);
       body.addEventListener('click', event => {
         if (this.previewChatImage(event)) return;
         const link = event.target.closest?.('[data-chat-file]');
@@ -1376,6 +1996,7 @@
         if (event.key === 'Enter' || event.key === ' ') this.previewChatImage(event);
       });
       this.jump = iconButton('回到最新','M12 4v16m-6-6 6 6 6-6','session-jump',() => this.jumpToBottom());
+      this.jump.dataset.tooltip = '';
       this.jump.hidden = true;
       body.onscroll = () => {
         if (this.body !== body || !this.task || this.newDraft || !body.clientHeight) return;
@@ -1386,10 +2007,17 @@
       const form = this.composer = make('form','session-composer'), field = make('div','session-composer-field');
       this.composerMirror = window.CSS?.supports('field-sizing','content') ? undefined : field;
       this.input = make('textarea'); this.input.rows = 2; this.input.maxLength = 24_000; this.input.setAttribute('aria-label','发送给 Agent 的消息');
-      field.append(this.input);
+      const input = this.input;
+      field.append(input);
+      const clearAttachmentSelection = () => form.removeAttribute('data-attachments-selected');
+      const allTextSelected = () => input.selectionStart === 0 && input.selectionEnd === input.value.length;
+      input.addEventListener('blur',clearAttachmentSelection);
+      input.addEventListener('pointerdown',clearAttachmentSelection);
+      input.addEventListener('selectionchange',() => { if (!allTextSelected()) clearAttachmentSelection(); });
       let beforeEdit;
       this.input.onbeforeinput = () => { beforeEdit = this.position(true); };
       this.input.oninput = () => {
+        clearAttachmentSelection();
         const position = beforeEdit; beforeEdit = undefined;
         if (this.newDraft) { this.newDraft.text = this.input.value; this.saveNewTaskDraft(); }
         else if (this.task) this.setDraft(this.task.id,this.input.value);
@@ -1397,11 +2025,16 @@
         this.keepComposerPosition(position);
       };
       this.input.onkeydown = event => {
-        if (event.key !== 'Enter' || event.shiftKey || event.isComposing || this.composing || event.keyCode === 229) return;
+        if (event.isComposing || this.composing || event.keyCode === 229) return;
+        if (event.key?.toLowerCase() === 'a' && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+          && this.images(this.annotationTask()).length) {
+          event.preventDefault(); input.select(); form.setAttribute('data-attachments-selected',''); return;
+        }
+        if (event.key !== 'Enter' || event.shiftKey) return;
         event.preventDefault();
         this.submit(event.ctrlKey || event.metaKey || event.altKey ? 'queue' : 'send');
       };
-      this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter '+queueShortcuts);
+      this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter '+queueShortcuts+' Control+A Meta+A');
       this.input.oncompositionstart = () => { this.composing = true; }; this.input.oncompositionend = () => { this.composing = false; };
       this.opNote = make('div','session-operation'); this.opNote.setAttribute('role','status'); this.opNote.hidden = true;
       const actions = make('div','session-composer-actions');
@@ -1409,17 +2042,36 @@
       picker.onchange = () => { this.addAttachments(picker.files); picker.value = ''; };
       this.attach = iconButton('添加附件','M12 5v14M5 12h14','session-attach',() => picker.click());
       form.append(picker);
-      form.addEventListener('paste',event => {
-        if (event.defaultPrevented || this.input.disabled) return;
-        const files = clipboardFiles(event.clipboardData);
-        if (!files.length) return;
+      input.addEventListener('copy',event => {
+        if (event.defaultPrevented || !event.clipboardData || !form.hasAttribute('data-attachments-selected') || !allTextSelected()) return;
+        if ((this.newDraft ?? this.task)?.ephemeral) return;
+        const items = this.images(this.annotationTask());
+        if (!items.length) return;
+        const id = uuid();
+        // Native clipboard events also work over HTTP. Only the token crosses the clipboard;
+        // IndexedDB keeps the original File objects available to other Workspace tabs.
+        event.clipboardData.setData('text/plain',input.value);
+        event.clipboardData.setData(draftClipboardType,id);
         event.preventDefault();
-        this.addAttachments(files);
+        this.draftFiles.writeClipboard(id,items.map(packDraftAttachment));
+      });
+      form.addEventListener('paste',event => {
+        if (event.defaultPrevented || this.attach.disabled) return;
+        const files = clipboardFiles(event.clipboardData);
+        if (files.length) {
+          event.preventDefault(); this.addAttachments(files); return;
+        }
+        const id = event.clipboardData?.getData?.(draftClipboardType);
+        if (event.target === input && id && draftClipboardId.test(id)) {
+          clearAttachmentSelection();
+          // The browser inserts plain text at the caret using its normal paste behavior.
+          this.pasteDraftAttachments(this.annotationTask(),id);
+        }
       });
       this.chat.ondragover = event => {
         if (!event.dataTransfer?.types.includes('Files')) return;
-        event.preventDefault(); event.dataTransfer.dropEffect = this.input.disabled ? 'none' : 'copy';
-        form.toggleAttribute('data-drop',!this.input.disabled);
+        event.preventDefault(); event.dataTransfer.dropEffect = this.attach.disabled ? 'none' : 'copy';
+        form.toggleAttribute('data-drop',!this.attach.disabled);
       };
       this.chat.ondragleave = event => { if (!this.chat.contains(event.relatedTarget)) form.removeAttribute('data-drop'); };
       this.chat.ondragend = () => form.removeAttribute('data-drop');
@@ -1447,15 +2099,20 @@
       this.draftStorageNote = make('div','session-image-notice session-error','草稿附件暂未保存，刷新可能会丢失。');
       this.draftStorageNote.setAttribute('role','status'); this.draftStorageNote.hidden = true;
       const dialog = this.imageDialog = make('dialog','session-image-dialog'); dialog.setAttribute('aria-label','图片预览');
-      const dismiss = iconButton('关闭图片预览','M6 6l12 12M18 6 6 18','session-image-dismiss',() => dialog.close());
+      const dismiss = iconButton('关闭图片预览','M6 6l12 12M18 6 6 18','session-image-dismiss',null);
       dismiss.autofocus = true; dismiss.setAttribute('aria-keyshortcuts','Escape');
-      const preview = this.imagePreview = make('img'); preview.alt = '';
-      preview.onload = () => this.applyChatImagePixels(preview,[preview.naturalWidth,preview.naturalHeight]);
-      dialog.append(preview,dismiss);
-      dialog.onclick = event => { if (event.target === dialog || event.target === preview) dialog.close(); };
-      dialog.onclose = () => {
-        if (!dialog.open) { this.imagePreviewLoad?.abort(); preview.removeAttribute('src'); }
-      };
+      dialog.append(dismiss);
+      this.imageViewer = new WorkspaceImagePreview(dialog);
+      dialog.addEventListener('load',({target}) => {
+        if (target !== this.imageViewer.image) return;
+        this.applyChatImagePixels(target,[target.naturalWidth,target.naturalHeight]);
+        this.imageViewer.ready();
+      },true);
+      dialog.addEventListener('error',({target}) => {
+        if (target !== this.imageViewer.image) return;
+        this.imageViewer.close();
+        if (target.hasAttribute('data-chat-image')) this.showChatImageError(target);
+      },true);
       const settings = make('div','session-compose-settings');
       this.modelButton = button('',() => this.openTaskSettings('model'),'session-compose-model');
       this.thinkingButton = button('',() => this.openTaskSettings('thinking'),'session-compose-thinking');
@@ -1480,8 +2137,10 @@
       this.executionBar.append(duration,this.executionModel,this.executionThinking,this.executionTokens);
       this.queueList = make('ol','session-prompt-queue'); this.queueList.setAttribute('aria-label','已排队的消息');
       this.queueRows = new Map(); this.queueEdit = undefined;
-      const footer = make('div','session-chat-footer'); footer.append(this.jump,this.planButton,this.opNote,this.imageNotice,this.draftStorageNote,this.draftTools,this.executionBar,this.queueList,form);
+      this.agentClonePanel = make('div','session-composer session-agent-clone-confirm'); this.agentClonePanel.hidden = true;
+      const footer = make('div','session-chat-footer'); footer.append(this.jump,this.planButton,this.opNote,this.imageNotice,this.draftStorageNote,this.draftTools,this.executionBar,this.queueList,form,this.agentClonePanel);
       this.chat.replaceChildren(this.chatHeader,this.chatError,reading,footer,dialog);
+      this.pet?.observe();
       this.updateComposer();
     }
     bindSendLongPress(send,narrow) {
@@ -1528,7 +2187,6 @@
       if (!this.planPanel) return;
       const hidden = !this.task || !plan.length || Boolean(this.newDraft);
       this.planPanel.hidden = this.planButton.hidden = hidden;
-      this.body.parentElement?.toggleAttribute('hidden',Boolean(this.newDraft && !this.newDraft.sending));
       if (hidden) this.setPlanOpen(false);
       const signature = JSON.stringify(plan);
       if (this.planSignature === signature) return;
@@ -1548,7 +2206,7 @@
     openSettingsMenu(preferred,task,draft) {
       const grant = this.csrf;
       const anchor = preferred === 'thinking' ? this.thinkingButton : this.modelButton;
-      if (this.settingsMenuState?.anchor === anchor) { this.closeSettingsMenu(true); return; }
+      if (this.settingsMenuState?.anchor === anchor) { this.closeSettingsMenu(true,true); return; }
       this.closeSettingsMenu();
       const menu = this.settingsMenu, choices = make('div','session-settings-options');
       const note = make('div','session-dialog-status','正在读取…'); note.setAttribute('role','status');
@@ -1559,17 +2217,18 @@
       menu.setAttribute('aria-label',preferred === 'thinking' ? '选择思考强度' : draft ? '模型设置' : '选择模型');
       menu.hidden = false; anchor.setAttribute('aria-expanded','true'); menu.focus({preventScroll:true});
       const outside = event => {
-        if (!menu.contains(event.target) && !this.modelButton.contains(event.target) && !this.thinkingButton.contains(event.target)) this.closeSettingsMenu();
+        if (!menu.contains(event.target) && !this.modelButton.contains(event.target) && !this.thinkingButton.contains(event.target)) this.closeSettingsMenu(false,true);
       };
       const {signal} = view.events;
       document.addEventListener('pointerdown',outside,{signal}); document.addEventListener('focusin',outside,{signal});
       document.addEventListener('keydown',event => {
-        if (event.key === 'Escape') { event.preventDefault(); this.closeSettingsMenu(true); return; }
+        if (event.key === 'Escape') { event.preventDefault(); this.closeSettingsMenu(true,true); return; }
         if (!menu.contains(event.target)) return;
         const option = event.target.closest('.session-settings-option');
         if (event.key === 'Enter' && option) { event.preventDefault(); option.click(); return; }
         if (!['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return;
-        const options = [...menu.querySelectorAll('button:not(:disabled)')]; if (!options.length) return;
+        const options = [...menu.querySelectorAll('button:not(:disabled)')].filter(choice => !choice.closest('[hidden]'));
+        if (!options.length) return;
         event.preventDefault();
         const index = options.indexOf(document.activeElement), last = options.length-1;
         const next = event.key === 'Home' ? 0 : event.key === 'End' ? last : event.key === 'ArrowDown'
@@ -1579,7 +2238,7 @@
       const showNote = (text,error = false) => {
         note.textContent = text; note.hidden = !text; note.classList.toggle('session-error',error);
       };
-      return {menu,choices,showNote,current,signal};
+      return Object.assign(view,{menu,choices,showNote,current,signal});
     }
     settingsOptions(container,items,selected,pick) {
       container.replaceChildren(...items.map(([value,label]) => {
@@ -1595,49 +2254,214 @@
       if (this.newDraft) { this.openDraftSettings(this.newDraft,preferred); return; }
       const task = this.task?.id, grant = this.csrf;
       if (!task || !grant || this.selecting || this.task.status === 'closed' || this.pendingSettings.has(task)) return;
+      if (preferred === 'thinking' && this.settingsMenuState?.hasClone?.()) { this.closeSettingsMenu(true,true); return; }
       const view = this.openSettingsMenu(preferred,task);
       if (!view) return;
       const {menu,choices,current,showNote,signal} = view;
-      let state;
-      const render = (data,error) => {
-        state = data;
-        const models = preferred === 'model', selected = models ? data.model : data.thinking;
-        const items = models ? data.models.map(item=>[item.id,item.displayName || item.id]) : data.reasoningOptions.map(item=>[item.value,effortLabel(item.value)]);
-        const selectedOption = this.settingsOptions(choices,items,selected,saveSetting);
-        showNote(error || (data.pending ? '当前轮次完成后生效。' : items.length ? '' : models ? '没有可选模型。' : '当前模型不支持切换思考强度。'),Boolean(error));
-        (selectedOption || menu).focus({preventScroll:true});
-        selectedOption?.scrollIntoView({block:'nearest'});
+      const navigation = make('div','session-settings-navigation'); navigation.hidden = true; menu.prepend(navigation);
+      let state, submenu, target, targetRequest;
+      view.hasClone = () => Boolean(target);
+      view.onClose = dismissed => {
+        if (dismissed && target && this.task?.id === task && this.task.status !== 'closed' && !this.newDraft && this.csrf === grant) {
+          this.beginAgentClone(target);
+          return true;
+        }
+        targetRequest?.abort();
+        return false;
       };
-      const saveSetting = async value => {
+      const render = (error,focusSetting) => {
+        const data = target ?? state;
+        const agents = (state.agents || []).map(item => [item.name,item.title || item.name]);
+        const providers = (data.providers || []).map(item => [item.id,item.displayName || item.id]);
+        const models = preferred === 'model';
+        const cloneModel = target?.models.find(item=>item.id === target.model);
+        const effort = target ? cloneReasoningEffort(cloneModel,target.thinking) : data.thinking;
+        const levels = target ? cloneModel?.supportedReasoningEfforts : data.reasoningOptions;
+        const efforts = (levels ?? []).map(item=>[item.value,effortLabel(item.value)]);
+        const sections = models ? [
+          {key:'agent',label:'Agent',items:agents,selected:data.agent},
+          {key:'provider',label:'Provider',items:providers,selected:data.provider},
+        ].filter(section => !this.task?.ephemeral && section.items.length > 1) : [];
+        if (models && efforts.length) sections.push({key:'thinking',label:'思考强度',items:efforts,selected:effort});
+        const section = sections.find(section => section.key === submenu);
+        submenu = section?.key;
+        navigation.replaceChildren();
+        menu.setAttribute('aria-label',section ? '选择 '+section.label : models ? '模型设置' : '选择思考强度');
+        const items = section?.items ?? (models ? data.models.map(item=>[item.id,item.displayName || item.id])
+          : efforts);
+        const group = make('div'); group.dataset.setting = section?.key ?? preferred;
+        choices.replaceChildren(group);
+        const selectedOption = this.settingsOptions(group,items,section ? section.selected : models ? data.model : effort,value => {
+          if (!current()) return;
+          if (!section) {
+            if (!target) { void saveSetting(preferred,value); return; }
+            target.model = value; render(); return;
+          }
+          if (section.key === 'thinking') {
+            if (!target) { void saveSetting('thinking',value); return; }
+            target.thinking = value; back(); return;
+          }
+          if (value === section.selected) { back(); return; }
+          if (section.key === 'provider') {
+            if (target) void loadTarget(target,value);
+            else void saveSetting('provider',value);
+            return;
+          }
+          targetRequest?.abort();
+          if (value === state.agent) { target = undefined; back(); return; }
+          target = {task,request:uuid(),agent:value,title:items.find(([id]) => id === value)?.[1] || value,models:[],providers:[]};
+          void loadTarget(target);
+        });
+        let focused;
+        if (section) navigation.append(this.settingsBack(section.label,back));
+        else for (const {key,label,items,selected} of sections) {
+          const row = this.settingsSubmenu(key,label,items.find(([id]) => id === selected)?.[1] || selected || '默认',
+            () => { submenu = key; render(); });
+          navigation.append(row);
+          if (key === focusSetting) focused = row;
+        }
+        navigation.hidden = !navigation.firstElementChild;
+        showNote(error || (data.loading ? '正在读取…' : data.warning || (data.pending ? '当前轮次完成后生效。'
+          : items.length ? '' : models ? '没有可选模型。' : '当前模型不支持切换思考强度。')),Boolean(error));
+        focused ??= selectedOption;
+        (focused || navigation.firstElementChild || menu).focus({preventScroll:true});
+        focused?.scrollIntoView({block:'nearest'});
+      };
+      const back = () => {
+        const setting = submenu; submenu = undefined; render(undefined,setting);
+      };
+      const loadTarget = async (selection,provider) => {
+        targetRequest?.abort();
+        const controller = targetRequest = new AbortController();
+        const previous = {provider:selection.provider,model:selection.model,models:selection.models};
+        const active = () => !controller.signal.aborted && (current() && target === selection || this.agentClone === selection);
+        Object.assign(selection,{loading:true,provider,model:undefined,models:[],warning:undefined});
+        back();
+        try {
+          const data = await this.fetch('/draft-settings',{params:{agent:selection.agent,provider},signal:controller.signal,timeout:60_000});
+          if (!active()) return;
+          const model = data.models.find(item=>item.id === data.model) ?? data.models.find(item=>item.isDefault) ?? data.models[0];
+          Object.assign(selection,{provider:data.provider,providers:data.providers,models:data.models,model:model?.id,thinking:data.thinking,warning:data.warning,loading:false});
+        } catch (error) {
+          if (!active()) return;
+          Object.assign(selection,previous,{loading:false,warning:error.message});
+        }
+        if (current()) render();
+        else this.updateAgentCloneOptions(selection);
+      };
+      menu.addEventListener('keydown',event => {
+        if (this.pendingSettings.has(task)) return;
+        const entry = event.target.closest('[data-settings-submenu]');
+        if (submenu ? event.key === 'ArrowLeft' || event.key === 'Escape' : entry && event.key === 'ArrowRight') {
+          event.preventDefault(); event.stopPropagation();
+          if (submenu) back(); else entry.click();
+        }
+      },{signal});
+      const saveSetting = async (setting,value) => {
         if (!current() || !value || this.pendingSettings.has(task)) return;
-        if (value === state[preferred]) { this.closeSettingsMenu(true); return; }
+        if (value === state[setting]) { this.closeSettingsMenu(true); return; }
         this.pendingSettings.add(task); this.updateComposer();
         menu.focus({preventScroll:true});
-        for (const choice of choices.children) choice.disabled = true;
+        for (const choice of menu.querySelectorAll('button')) choice.disabled = true;
         showNote('正在保存…');
         let saved = false;
         try {
-          const data = await this.fetch('/task-settings',{body:{task,setting:preferred,value},timeout:60_000});
+          const data = await this.fetch('/task-settings',{body:{task,setting,value},timeout:60_000});
           if (!data.pending && this.task?.id === task && this.csrf === grant) {
             Object.assign(this.task,{model:data.model,provider:data.provider,thinking:data.thinking}); this.renderChatHeader();
           }
-          if (current() && data.pending) render(data);
-          saved = !data.pending;
-        } catch (error) { if (current()) render(state,error.message); }
+          if (current() && (data.pending || setting === 'provider')) { state = data; back(); }
+          saved = !data.pending && setting !== 'provider';
+        } catch (error) { if (current()) render(error.message); }
         finally {
           this.pendingSettings.delete(task); if (this.task?.id === task) this.updateComposer();
           if (saved && current()) this.closeSettingsMenu(true);
         }
       };
       void this.fetch('/task-settings',{params:{task},signal,timeout:60_000}).then(data => {
-        if (current()) render(data);
+        if (current()) { state = data; render(); }
       }).catch(error => { if (current()) showNote(error.message,true); });
     }
-    closeSettingsMenu(focus = false) {
+    settingsBack(label,back) {
+      const control = button(label,back,'session-settings-option session-settings-back');
+      control.setAttribute('aria-label','返回 · '+label);
+      return control;
+    }
+    settingsSubmenu(setting,label,value,open) {
+      const row = button('',open,'session-settings-option session-settings-submenu');
+      row.dataset.settingsSubmenu = setting;
+      row.append(make('span',null,label),make('span','session-settings-submenu-value',value));
+      return row;
+    }
+    beginAgentClone(clone) {
+      const position = this.position(true);
+      this.app.annotations?.cancel(); this.agentClone = clone;
+      const panel = this.agentClonePanel;
+      panel.setAttribute('role','group');
+      const content = make('div','session-agent-clone-description');
+      const title = make('strong',null,'使用 '+clone.title+' 创建新任务');
+      title.id = 'session-agent-clone-'+this.page;
+      panel.setAttribute('aria-labelledby',title.id);
+      content.append(title,make('span',null,'新任务会继承当前任务的对话上下文，包含截至最近已完成轮次的提问和最终回复。'));
+      const controls = make('div','session-agent-clone-options');
+      const actions = make('div','session-agent-clone-actions');
+      const cancel = button('取消',() => {
+        if (this.agentClone !== clone || clone.sending) return;
+        const position = this.position(true);
+        this.agentClone = undefined; this.updateComposer(); this.keepComposerPosition(position); this.modelButton.focus({preventScroll:true});
+      },'session-quiet');
+      const confirm = button('创建任务',() => void this.confirmAgentClone(clone),'session-confirm-submit');
+      const note = make('div','session-dialog-status'); note.setAttribute('role','status');
+      Object.assign(clone,{cancel,confirm,note,controls});
+      actions.append(cancel,confirm); panel.replaceChildren(content,controls,actions,note);
+      this.updateAgentCloneOptions(clone);
+      this.updateComposer(); this.keepComposerPosition(position);
+      cancel.focus({preventScroll:true});
+    }
+    updateAgentCloneOptions(clone) {
+      const position = this.position(true);
+      const {controls,note,confirm} = clone;
+      controls.replaceChildren(); controls.hidden = !clone.model;
+      const model = clone.models.find(item => item.id === clone.model);
+      const provider = clone.providers.find(item => item.id === clone.provider);
+      clone.thinking = cloneReasoningEffort(model,clone.thinking);
+      if (model) controls.append(
+        make('span','session-agent-clone-model',[provider?.displayName || clone.provider,model.displayName || model.id].filter(Boolean).join(' · ')),
+        make('span','session-agent-clone-thinking','思考强度 · '+(effortLabel(clone.thinking) ?? '默认')),
+      );
+      confirm.disabled = !model || clone.loading;
+      note.textContent = clone.loading ? '正在读取模型…' : clone.warning || (model ? '' : '没有可选模型。');
+      note.classList.toggle('session-error',!clone.loading && !model);
+      note.hidden = !note.textContent;
+      this.keepComposerPosition(position);
+    }
+    async confirmAgentClone(clone) {
+      const grant = this.csrf;
+      const {task,request,agent,provider,model,thinking,cancel,confirm,note} = clone;
+      const current = () => this.csrf === grant && this.task?.id === task && this.agentClone === clone && !this.newDraft && !this.disposed;
+      if (!grant || !current() || this.selecting || clone.sending || confirm.disabled || this.task.status === 'closed') return;
+      clone.sending = cancel.disabled = confirm.disabled = true;
+      note.classList.remove('session-error'); note.textContent = '正在创建任务…'; note.hidden = false;
+      try {
+        const {id,warning} = await this.fetch('/task-clone',{body:{task,request,agent,provider,model,thinking},timeout:300_000});
+        if (this.csrf === grant && !this.disposed) void this.loadGroups(true);
+        if (current()) {
+          await this.choose(id);
+          if (warning && this.task?.id === id) this.setChatError(warning);
+        }
+      } catch (error) {
+        if (current()) {
+          note.textContent = error.status ? error.message : '暂未确认创建结果，可以重试。';
+          note.classList.add('session-error');
+        }
+      } finally { clone.sending = cancel.disabled = confirm.disabled = false; }
+    }
+    closeSettingsMenu(focus = false,dismissed = false) {
       const view = this.settingsMenuState; if (!view) return;
       this.settingsMenuState = undefined; view.events.abort();
       this.settingsMenu.hidden = true; view.anchor.setAttribute('aria-expanded','false');
-      if (focus && !view.anchor.disabled) view.anchor.focus({preventScroll:true});
+      const replaced = view.onClose?.(dismissed);
+      if (focus && !replaced && !view.anchor.disabled) view.anchor.focus({preventScroll:true});
     }
     openDraftSettings(draft,preferred) {
       if (!draft.agents?.length || !draft.agent || draft.sending) return;
@@ -1649,6 +2473,12 @@
       let catalog, submenu, controller;
       signal.addEventListener('abort',() => controller?.abort(),{once:true});
       const save = () => { draft.request = uuid(); this.saveNewTaskDraft(); this.updateComposer(); };
+      const pickEffort = value => {
+        if (!current()) return;
+        const thinking = value || undefined;
+        if (draft.thinking !== thinking) { draft.thinking = thinking; save(); }
+        this.closeSettingsMenu(true);
+      };
       const selectedModel = data => {
         if (draft.provider && draft.provider !== data.provider) return;
         return data.models.find(item=>item.id === (draft.model || data.model)) ?? (!draft.model ? data.models.find(item=>item.isDefault) : undefined);
@@ -1663,23 +2493,23 @@
           {setting:'agent',label:'Agent',items:agents,selected:draft.agent},
           {setting:'provider',label:'Provider',items:providers.map(item=>[item.id,item.displayName || item.id]),selected:catalog?.provider},
         ].filter(section=>section.items.length > 1);
+        const selected = catalog && selectedModel(catalog);
+        const levels = selected?.supportedReasoningEfforts ?? [];
+        const defaultEffort = levels.some(item=>item.value === catalog?.thinking) ? catalog.thinking : selected?.defaultReasoningEffort;
+        const efforts = levels.length ? [
+          ['',defaultEffort ? `默认 · ${effortLabel(defaultEffort)}` : '使用模型默认值'],
+          ...levels.map(item=>[item.value,effortLabel(item.value)]),
+        ] : [];
+        if (!thinkingOnly && efforts.length) sections.push({setting:'thinking',label:'思考强度',items:efforts,selected:draft.thinking || ''});
         const section = sections.find(item=>item.setting === submenu);
         submenu = section?.setting;
-        const selected = catalog && selectedModel(catalog);
         const setting = submenu || (thinkingOnly ? 'thinking' : 'model');
         const label = section?.label ?? (thinkingOnly ? '思考强度' : '模型');
-        let items = section?.items ?? (catalog?.models ?? []).map(item=>[item.id,item.displayName || item.id]);
-        if (thinkingOnly) {
-          const levels = selected?.supportedReasoningEfforts ?? [];
-          const defaultEffort = levels.some(item=>item.value === catalog?.thinking) ? catalog.thinking : selected?.defaultReasoningEffort;
-          items = levels.length ? [
-            ['',defaultEffort ? `默认 · ${effortLabel(defaultEffort)}` : '使用模型默认值'],
-            ...levels.map(item=>[item.value,effortLabel(item.value)]),
-          ] : [];
-        }
+        const items = section?.items ?? (thinkingOnly ? efforts : (catalog?.models ?? []).map(item=>[item.id,item.displayName || item.id]));
         const chosen = section ? section.selected : thinkingOnly ? draft.thinking || '' : selected?.id;
         const pick = value => {
           if (!current()) return;
+          if (setting === 'thinking') { pickEffort(value); return; }
           if (section) {
             if (value === chosen) { back(); return; }
             Object.assign(draft,{provider:undefined,model:undefined,thinking:undefined,defaultModel:undefined,[setting]:value});
@@ -1688,38 +2518,32 @@
             return;
           }
           if (value !== chosen) {
-            if (thinkingOnly) draft.thinking = value || undefined;
-            else {
-              if (draft.provider && draft.provider !== catalog.provider) draft.provider = catalog.provider;
-              draft.model = value;
-              if (!selectedModel(catalog)?.supportedReasoningEfforts.some(item=>item.value === draft.thinking)) draft.thinking = undefined;
-            }
+            if (draft.provider && draft.provider !== catalog.provider) draft.provider = catalog.provider;
+            draft.model = value;
+            if (!selectedModel(catalog)?.supportedReasoningEfforts.some(item=>item.value === draft.thinking)) draft.thinking = undefined;
             save();
           }
           this.closeSettingsMenu(true);
         };
         menu.setAttribute('aria-label',section ? '选择 '+label : thinkingOnly ? '选择思考强度' : '模型设置');
-        navigation.replaceChildren(); navigation.hidden = !sections.length;
-        let focused;
-        if (section) {
-          const previous = button(label,back,'session-settings-option session-settings-back');
-          previous.setAttribute('aria-label','返回模型列表 · '+label);
-          navigation.append(previous);
-        } else for (const entry of sections) {
-          const row = button('',() => { submenu = entry.setting; render(); },'session-settings-option session-settings-submenu');
-          row.dataset.settingsSubmenu = entry.setting;
-          row.append(make('span',null,entry.label),make('span','session-settings-submenu-value',
-            entry.items.find(([value]) => value === entry.selected)?.[1] || '默认'));
-          navigation.append(row);
-          if (entry.setting === focusSetting) focused = row;
-        }
         const group = make('div'); group.dataset.setting = setting;
         group.setAttribute('role','group'); group.setAttribute('aria-label',label);
         choices.replaceChildren(group);
         const option = this.settingsOptions(group,items,chosen,pick);
-        const target = focused || option || navigation.firstElementChild || menu;
-        target.focus({preventScroll:true});
-        if (target === option) option.scrollIntoView({block:'nearest'});
+        navigation.replaceChildren();
+        let focused;
+        if (section) {
+          navigation.append(this.settingsBack(label,back));
+        } else for (const entry of sections) {
+          const row = this.settingsSubmenu(entry.setting,entry.label,entry.items.find(([value]) => value === entry.selected)?.[1] || '默认',
+            () => { submenu = entry.setting; render(); });
+          navigation.append(row);
+          if (entry.setting === focusSetting) focused = row;
+        }
+        navigation.hidden = !navigation.firstElementChild;
+        focused ??= option;
+        (focused || navigation.firstElementChild || menu).focus({preventScroll:true});
+        focused?.scrollIntoView({block:'nearest'});
       };
       menu.addEventListener('keydown',event => {
         const entry = event.target.closest('[data-settings-submenu]');
@@ -1768,7 +2592,7 @@
     }
     renderChatHeader() {
       const task = this.task, draft = Boolean(this.newDraft);
-      setText(this.chatTitle,draft ? '新建任务' : task ? task.title || '未命名任务' : '聊天');
+      setText(this.chatTitle,draft ? this.newDraft.ephemeral ? '临时任务 · 重启后清除' : '新建任务' : task ? task.title || '未命名任务' : '聊天');
       this.chatMeta.hidden = draft || !task;
       this.renderChatGroup(draft ? undefined : task);
       if (draft) return;
@@ -1776,7 +2600,7 @@
       if (!task) return;
       const {turnCount,totalTokens,storageSize} = task.metrics ?? {};
       const items = [
-        [this.chatState,status(task.status)],
+        [this.chatState,task.ephemeralEnded ? '临时任务已结束' : (task.ephemeral ? '临时任务 · ' : '')+status(task.status)],
         [this.chatAgent,task.agent],
         [this.chatTurns,Number.isSafeInteger(turnCount) ? headerNumbers.format(turnCount)+' 轮' : ''],
         [this.chatTokens,Number.isSafeInteger(totalTokens) ? headerTokens.format(totalTokens)+' tokens' : ''],
@@ -1790,20 +2614,23 @@
     renderChatGroup(task) {
       const group = task?.feishuGroup, link = this.chatGroup, create = this.chatGroupCreate, before = link.dataset.groupId;
       const creating = this.creatingChatGroups.has(task?.id);
-      create.hidden = !task || Boolean(group) || task.status === 'closed';
+      create.hidden = !task || task.ephemeral || Boolean(group) || task.status === 'closed';
       create.disabled = creating;
-      const createLabel = creating ? '正在创建飞书群' : '创建飞书群并绑定此任务';
+      const createLabel = creating ? '正在创建飞书群' : '创建并打开飞书群';
       labelButton(create,createLabel);
       if (create.dataset.tooltip !== createLabel) create.dataset.tooltip = createLabel;
       if (link.hidden !== !group) link.hidden = !group;
       if (!group) { delete link.dataset.groupId; link.removeAttribute('href'); return; }
       if (before !== group.id) link.dataset.groupId = group.id;
       if (link.getAttribute('href') !== group.url) link.href = group.url;
-      const label = group.name ? '打开飞书群 · '+group.name : '打开飞书群';
+      const privateChat = group.chatType === 'p2p';
+      const openLabel = privateChat ? '打开机器人私聊' : '打开飞书群';
+      const label = group.name ? openLabel+' · '+group.name : openLabel;
       labelButton(link,label);
-      if (link.dataset.tooltip !== (group.name || '打开飞书群')) link.dataset.tooltip = group.name || '打开飞书群';
-      if (link.dataset.tooltipDetail !== '群 ID '+group.id) link.dataset.tooltipDetail = '群 ID '+group.id;
-      if (!group.name && before !== group.id) {
+      if (link.dataset.tooltip !== (group.name || openLabel)) link.dataset.tooltip = group.name || openLabel;
+      const detail = (privateChat ? '会话 ID ' : '群 ID ')+group.id;
+      if (link.dataset.tooltipDetail !== detail) link.dataset.tooltipDetail = detail;
+      if (!privateChat && !group.name && before !== group.id) {
         const grant = this.csrf;
         void this.fetch('/task-feishu-group',{params:{task:task.id}}).then(({group:resolved}) => {
           if (!resolved?.name || resolved.id !== group.id || this.csrf !== grant || this.newDraft || this.task?.id !== task.id
@@ -1814,14 +2641,15 @@
       }
     }
     async createChatGroup() {
-      const task = this.task, grant = this.csrf;
+      const task = this.task, grant = this.csrf, generation = this.generation;
       if (!grant || !task || this.newDraft || this.selecting || task.feishuGroup || task.status === 'closed' || this.creatingChatGroups.has(task.id)) return;
       const current = () => !this.disposed && this.csrf === grant && !this.newDraft && this.task?.id === task.id;
       const focused = document.activeElement === this.chatGroupCreate;
       this.creatingChatGroups.add(task.id); this.renderChatGroup(task); this.setChatError('');
+      let created;
       try {
         const {group} = await this.fetch('/task-feishu-group',{body:{task:task.id},timeout:60_000});
-        if (current()) this.task.feishuGroup = group;
+        if (current()) created = this.task.feishuGroup = group;
       } catch (error) {
         if (current()) this.setChatError(error.message);
       } finally {
@@ -1830,13 +2658,14 @@
           this.renderChatGroup(this.task);
           if (focused && !this.chatGroup.hidden && (document.activeElement === this.chatGroupCreate || document.activeElement === document.body))
             this.chatGroup.focus({preventScroll:true});
+          if (created?.url && generation === this.generation) this.chatGroup.click();
         }
       }
     }
     renderConversation() {
-      this.renderChatHeader(); this.redraw(); this.updateComposer();
+      this.renderChatHeader(); this.redraw({restoreScroll:false}); this.updateComposer();
       this.older.hidden = !this.more;
-      this.jump.hidden = this.atBottom();
+      this.restorePosition();
     }
     setRemovedHistory(info) {
       const previous = this.removedHistory, task = this.task?.id;
@@ -1878,7 +2707,7 @@
         group.request = undefined; group.more.disabled = false;
       }
     }
-    redraw() {
+    redraw({restoreScroll = true,liveTurn} = {}) {
       let position = this.pendingPosition || this.position();
       const messages = this.messages(this.task.id), matched = new Set();
       const removed = [];
@@ -1906,9 +2735,10 @@
         list.push([id,message]); steers.set(message.payload.turn,list);
       }
       if (!this.turns.length) {
-        this.timeline.replaceChildren(...(messages.size ? [] : [make('div','session-empty','还没有对话。发送一条消息，开始新的轮次。')]));
+        this.timeline.replaceChildren(...(this.removedHistory ? [this.removedHistory.node]
+          : messages.size ? [] : [make('div','session-empty','还没有对话。发送一条消息，开始新的轮次。')]));
         this.turnVisibility?.disconnect();
-        this.turnNodes.clear();
+        for (const [id,entry] of this.turnNodes) if (!entry.turn?.removed) this.turnNodes.delete(id);
       }
       else {
         this.timeline.querySelector('.session-empty')?.remove();
@@ -1929,7 +2759,7 @@
         for (const turn of this.turns) {
           const pendingSteers = steers.get(turn.id);
           for (const [id] of pendingSteers || []) matched.add(id);
-          const node = this.renderTurn(turn,messages.get(turn.promptRequestId),pendingSteers);
+          const node = this.renderTurn(turn,messages.get(turn.promptRequestId),pendingSteers,turn.id === liveTurn);
           let next = previous ? previous.nextSibling : this.timeline.firstChild;
           if (next && next === this.removedHistory?.node) next = next.nextSibling;
           if (node !== next) {
@@ -1953,7 +2783,8 @@
         }
       }
       this.renderExecutionStatus();
-      this.pendingPosition = position; this.restorePosition();
+      this.pendingPosition = position;
+      if (restoreScroll) this.restorePosition();
     }
     createTurnEntry(separateTurn) {
       const content = make('div','session-turn-content');
@@ -1962,7 +2793,7 @@
       meta.hidden = true; node.append(content);
       return {node,content,meta,rows:new Map()};
     }
-    renderTurn(turn,op,steers) {
+    renderTurn(turn,op,steers,live = false) {
       let entry = this.turnNodes.get(turn.id);
       if (!entry) {
         const outgoing = turn.removed ? undefined : this.outboxRows.get(turn.promptRequestId);
@@ -1971,16 +2802,19 @@
         if (!turn.removed) this.turnVisibility?.observe(entry.node);
       }
       const error = op?.error, closed = this.task.status === 'closed';
+      const editable = !this.task.ephemeral && !closed && !turn.removed && Boolean(this.head);
       const active = !closed && turn.id === this.head && !turn.final && (turn.status === 'starting' || turn.status === 'running' || turn.status === 'tool_running');
       const steerState = steers && JSON.stringify(steers.map(([id,message]) => [id,message.error,message.stale,message.accepted,message.restored]));
-      if (entry.turn === turn && entry.error === error && entry.closed === closed && entry.active === active && entry.steerState === steerState) return entry.node;
-      const signature = JSON.stringify([turn,error,closed,active,steerState]);
-      Object.assign(entry,{turn,error,closed,active,steerState});
+      if (entry.turn === turn && entry.error === error && entry.closed === closed && entry.active === active && entry.steerState === steerState && entry.editable === editable) return entry.node;
+      const signature = JSON.stringify([turn,error,closed,active,steerState,editable]);
+      Object.assign(entry,{turn,error,closed,active,steerState,editable});
       if (entry.signature === signature) return entry.node;
       entry.signature = signature;
       setText(entry.meta,[['completed','starting','running','tool_running'].includes(turn.status) ? null : status(turn.status),turn.summary?'仅有摘要':null,turn.delivered === false?'飞书待投递':null].filter(Boolean).join(' · '));
       entry.meta.hidden = !entry.meta.textContent;
       const rows = new Map(), usedGroups = new Set();
+      const lastItem = live && !turn.answer ? turn.timeline.findLast(item => item.kind !== 'system') : undefined;
+      const revealing = live && (turn.answer ? 'answer' : lastItem?.kind === 'assistant' ? 'activity:'+lastItem.id : undefined);
       const visibleTools = turn.compact ? new Set(turn.timeline.flatMap(item => item.kind === 'execution' ? item.tools.map(tool => tool.id) : [])) : undefined;
       const groupsByTool = new Map();
       for (const existing of entry.rows.values()) {
@@ -1990,12 +2824,18 @@
         const old = entry.rows.get(key), signature = JSON.stringify(value);
         rows.set(key,old?.signature === signature ? old : {signature,node:build()});
       };
-      const message = (key, role, text, images, answer, note, outgoing, files, request, startedAt, quotes) => {
+      const message = (key, role, text, images, answer, note, outgoing, files, request, startedAt, quotes, editText, messageId) => {
         const previous = entry.rows.get(key) ?? this.outboxRows.get(request)?.rows.get('prompt');
         startedAt ??= previous?.startedAt;
-        const signature = JSON.stringify([role,text,images,answer,note,outgoing?.error,outgoing?.error && this.task.status,files,startedAt,quotes]);
+        const edit = editable && !outgoing?.error && editText !== undefined
+          ? {turn:turn.id,message:messageId,text:editText,attachments:Boolean(images?.length || files?.length || quotes?.length)} : undefined;
+        const signature = JSON.stringify([role,text,images,answer,note,outgoing?.error,outgoing?.error && this.task.status,files,startedAt,quotes,edit]);
         if (previous?.signature === signature) { rows.set(key,previous); return; }
-        const node = this.messageNode(role,text,images,answer,note,outgoing,files,startedAt,quotes);
+        if (this.sentPromptEdit && previous?.node.contains(this.sentPromptEdit.form)) { rows.set(key,previous); return; }
+        const animate = key === revealing && this.outputReveal.enabled && !this.newDraft && this.body.clientHeight;
+        const before = animate ? outputBody(previous?.node)?.textContent ?? '' : undefined;
+        if (before === undefined) this.outputReveal.finish(previous?.node);
+        const node = this.messageNode(role,text,images,answer,note,outgoing,files,startedAt,quotes,edit);
         if (previous?.node.localName === node.localName && !outgoing?.error && !previous.node.querySelector('.session-send-retry')) {
           if (role === 'user' && request) {
             const oldImages = previous.node.querySelectorAll('.session-message-images > *');
@@ -2013,11 +2853,15 @@
           }
           window.agentBotLiveMarkup.patchNode(previous.node,node);
           Object.assign(previous,{signature,startedAt}); rows.set(key,previous);
-        } else rows.set(key,{signature,node,startedAt});
+        } else {
+          rows.set(key,{signature,node,startedAt});
+          if (!previous && role === 'user' && turn.id === this.head) this.animateQueuedSend(node,request,text);
+        }
+        if (before !== undefined) this.outputReveal.update(rows.get(key).node,before);
       };
       let awaitingOutput = !turn.answer;
       if (turn.prompt || turn.promptImages?.length || turn.promptFiles?.length || turn.promptQuotes?.length)
-        message('prompt','user',turn.prompt,turn.promptImages,undefined,undefined,op,turn.promptFiles,turn.promptRequestId,turn.startedAt,turn.promptQuotes);
+        message('prompt','user',turn.prompt,turn.promptImages,undefined,undefined,op,turn.promptFiles,turn.promptRequestId,turn.startedAt,turn.promptQuotes,turn.editText);
       for (const item of turn.timeline) {
         const key = item.kind === 'user' && item.requestId ? 'steer:'+item.requestId : 'activity:'+item.id;
         if (item.kind === 'execution') {
@@ -2028,7 +2872,7 @@
           usedGroups.add(group); rows.set(key,group);
         }
         else if (item.kind === 'reasoning') rows.set(key,this.thinkingSummary(item,entry.rows.get(key)));
-        else if (item.kind === 'user') message(key,'user',item.text,item.images,undefined,undefined,undefined,item.files,item.requestId,item.startedAt,item.quotes);
+        else if (item.kind === 'user') message(key,'user',item.text,item.images,undefined,undefined,undefined,item.files,item.requestId,item.startedAt,item.quotes,item.editText,item.id);
         else message(key,'assistant',item.text,undefined,item.rich,item.kind === 'system' ? 'session-system' : 'session-commentary');
         if (item.kind !== 'system') awaitingOutput = item.kind === 'user';
       }
@@ -2086,7 +2930,7 @@
       ] : [];
       const task = this.task.id;
       for (const [action,label,path] of actions) {
-        if (turn.removed && (action === 'reset' || action === 'fork')) continue;
+        if ((turn.removed || this.task.ephemeral) && (action === 'reset' || action === 'fork')) continue;
         const control = iconButton(label,path,'session-answer-action',() => void this.runAnswerAction(task,turn,action,control,feedback));
         control.dataset.answerAction = action;
         control.dataset.tooltip = label;
@@ -2153,6 +2997,7 @@
           const data = await this.fetch('/turn-action',{body:{task,turn:turn.id,action},timeout:300_000});
           if (this.generation !== generation || this.task?.id !== task) return;
           if (action === 'reset') {
+            this.taskPages.delete(task);
             await this.refreshConversation(true,{anchor:turn.id,position:{bottom:true}});
             feedback.textContent = '已重置到这一轮';
           } else {
@@ -2169,7 +3014,14 @@
         control.disabled = false;
       }
     }
-    messageNode(role,text,images,answer,note,outgoing,files,startedAt,quotes) {
+    quoteJump(source,quote) {
+      if (source.path) return () => this.app.openQuoteFile(source);
+      if (source.turn) return () => void this.jumpToQuoteTurn(source.turn.split(' → ')[0],quote);
+      if (source.sessionId) return () => void this.choose(source.sessionId);
+      if (source.url) return () => this.app.openQuoteWeb(source.url);
+      if (source.commitId) return () => void this.app.openQuoteCommit(source);
+    }
+    messageNode(role,text,images,answer,note,outgoing,files,startedAt,quotes,edit) {
       const node = make('section','session-message '+role+(note?' '+note:''));
       node.setAttribute('aria-label',role === 'user' ? '你的消息' : note === 'session-commentary' ? '进展说明'
         : note ? '运行提示' : 'Agent 回答');
@@ -2180,21 +3032,17 @@
           if (!src) { attachments.append(make('span','session-image-unavailable','图片不可用')); continue; }
           const image = make('img'); image.alt = `附件 ${index+1}`; image.loading = 'lazy'; image.decoding = 'async'; image.src = src;
           this.prepareChatImage(image); attachments.append(image);
-          if (item.displaySize) {
-            image.previewDisplaySize = item.displaySize;
-            void item.displaySize.then(size => this.applyChatImageSize(image,size));
-          }
+          if (item.displaySize) void item.displaySize.then(size => this.applyChatImageSize(image,size));
         }
         node.append(attachments);
       }
-      if (text) node.append(make('div','session-message-text',text));
+      const promptText = text || (role === 'user' && quotes?.some(item => item.kind === 'annotation')
+        ? workspacePromptAnnotationInstruction : '');
+      if (promptText) node.append(make('div','session-message-text',promptText));
       for (const {source,quote,note} of quotes || []) {
         const block = make('blockquote','session-prompt-quote');
         const label = source.directory ? source.path : sourceTitle(source);
-        const jump = source.path ? () => this.app.openQuoteFile(source)
-          : source.turn ? () => void this.jumpToQuoteTurn(source.turn.split(' → ')[0],quote)
-            : source.sessionId ? () => void this.choose(source.sessionId)
-              : source.url ? () => this.app.openQuoteWeb(source.url) : undefined;
+        const jump = this.quoteJump(source,quote);
         const title = jump ? button(label,jump,'session-quote-title session-quote-jump') : make('span','session-quote-title',label);
         title.dataset.tooltip = note ? '批注来源' : '引用来源';
         title.dataset.tooltipDetail = quoteDetails(source);
@@ -2228,8 +3076,91 @@
         row.append(retry);
       }
       row.append(node);
-      if (Number.isFinite(startedAt) && startedAt > 0) row.append(chatTime(startedAt,'session-prompt-time'));
+      const meta = make('div','session-prompt-meta');
+      if (Number.isFinite(startedAt) && startedAt > 0) meta.append(chatTime(startedAt,'session-prompt-time'));
+      if (edit) {
+        const control = iconButton('编辑消息','M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L9 17l-4 1 1-4Z','session-answer-action session-edit-sent-message',
+          () => this.openSentPromptEdit(row,node,control,{...edit,head:this.head}));
+        control.dataset.tooltip = ''; meta.append(control);
+      }
+      if (meta.childElementCount) row.append(meta);
       return row;
+    }
+    openSentPromptEdit(row,bubble,control,prompt) {
+      if (!this.task || this.task.status === 'closed' || !prompt.head || this.selecting || this.pendingTurnActions.has(this.task.id)
+        || !this.turns.some(turn => turn.id === prompt.turn) || this.sentPromptEdit?.saving) return;
+      this.closeSentPromptEdit();
+      const form = make('form','session-queue-edit-form session-sent-prompt-edit'), input = make('textarea');
+      input.rows = 3; input.maxLength = 24_000; input.value = prompt.text; input.setAttribute('aria-label','编辑已发送的消息');
+      const guide = make('p','session-muted session-edit-reset-note','重发会将对话重置到本轮之前。本轮及之后的消息可在重置历史中查看。'+(prompt.attachments ? '原附件会随消息一起重发。' : ''));
+      const actions = make('div','session-queue-edit-actions'), note = make('small','session-queue-edit-note'); note.setAttribute('role','status');
+      const cancel = button('取消',() => this.closeSentPromptEdit(true),'session-queue-edit-close');
+      const send = make('button','session-queue-save','重置并重发'); send.type = 'submit';
+      const edit = this.sentPromptEdit = {row,bubble,control,form,input,note,cancel,send,prompt,task:this.task.id};
+      const update = () => { send.disabled = Boolean(edit.unknown) || !input.value.trim() && !prompt.attachments; };
+      edit.update = update;
+      input.oninput = update; update();
+      input.onkeydown = event => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Escape') { event.stopPropagation(); this.closeSentPromptEdit(true); }
+        else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void this.saveSentPromptEdit(edit); }
+      };
+      form.onsubmit = event => { event.preventDefault(); void this.saveSentPromptEdit(edit); };
+      actions.append(note,cancel,send); form.append(input,guide,actions); bubble.hidden = control.hidden = true;
+      row.prepend(form); input.focus();
+    }
+    closeSentPromptEdit(restoreFocus = false) {
+      const edit = this.sentPromptEdit;
+      if (!edit || edit.saving) return;
+      this.sentPromptEdit = undefined;
+      edit.form.remove(); edit.bubble.hidden = edit.control.hidden = false;
+      if (restoreFocus) edit.control.focus({preventScroll:true});
+    }
+    async saveSentPromptEdit(edit) {
+      if (edit.saving || edit.send.disabled || this.selecting || this.task?.id !== edit.task || this.pendingTurnActions.has(edit.task)) return;
+      if (!edit.retryUncertain && (activeTurn(this.headStatus) || ['running','starting'].includes(this.task.status))) {
+        setText(edit.note,'任务仍在执行，请等本轮结束后重发。'); return;
+      }
+      const {task,prompt,input,note,cancel,send} = edit, generation = this.generation;
+      const current = () => !this.disposed && this.csrf && generation === this.generation && this.task?.id === task;
+      if (!edit.payload || edit.payload.text !== input.value.trim()) edit.payload = {task,turn:prompt.turn,message:prompt.message,head:prompt.head,request:uuid(),text:input.value.trim()};
+      this.pendingTurnActions.add(task);
+      edit.saving = input.readOnly = cancel.disabled = send.disabled = true;
+      setText(note,'正在重置并重发…'); this.setChatError('');
+      try {
+        const result = await this.fetch('/prompt-edit',{body:edit.payload,timeout:300_000});
+        if (!current()) return;
+        if (result.status === 'accepted') {
+          edit.saving = false; this.closeSentPromptEdit(); this.taskPages.delete(task);
+          await this.refreshConversation(true,{anchor:null,position:{bottom:true}});
+        } else if (result.status === 'failed') {
+          edit.retryUncertain = Boolean(result.reset);
+          const message = result.message || '未能重发消息。';
+          setText(note,message);
+          if (!edit.form.isConnected) this.setChatError(message,false,() => this.saveSentPromptEdit(edit));
+        } else if (result.status === 'pending') {
+          edit.retryUncertain = true;
+          setText(note,'重发仍在处理，再次点击可核实同一请求。');
+        } else {
+          edit.unknown = true;
+          const message = result.message || '重发结果待核实，请刷新对话。';
+          setText(note,message);
+          if (!edit.form.isConnected) this.setChatError(message);
+        }
+      } catch (error) {
+        if (current()) {
+          const message = error.status ? error.message : '未能确认重发结果。重试会核查同一条请求。';
+          setText(note,message);
+          if (!error.status) edit.retryUncertain = true;
+          if (!edit.form.isConnected) this.setChatError(message,false,() => this.saveSentPromptEdit(edit));
+        }
+      } finally {
+        this.pendingTurnActions.delete(task);
+        edit.saving = cancel.disabled = false;
+        input.readOnly = Boolean(edit.unknown || edit.retryUncertain);
+        edit.update();
+        if ((!current() || !edit.form.isConnected) && this.sentPromptEdit === edit) this.closeSentPromptEdit();
+      }
     }
     pendingOutput(label) {
       const node = make('p',label ? 'session-pending-output' : 'session-thinking-progress',label);
@@ -2258,6 +3189,8 @@
         const entry = this.outboxRows.get(id) ?? this.createTurnEntry(message.payload.action !== 'steer');
         const rows = new Map();
         rows.set('prompt',this.outgoingRow(message,entry.rows.get('prompt')));
+        if (!entry.rows.has('prompt') && message.payload.action === 'queue' && message.accepted)
+          this.animateQueuedSend(rows.get('prompt').node,id);
         if (!message.error && !message.restored && this.task.status !== 'closed') {
           const label = message.accepted ? '等待 Agent 输出' : '正在发送';
           const old = entry.rows.get('pending-output');
@@ -2296,7 +3229,8 @@
         if (this.chatImageHandoffs.get(src) !== handoff) return;
         if (current.isConnected && current.getAttribute('src') === src) {
           const focused = document.activeElement === current;
-          current.replaceWith(replacement);
+          const slot = this.imageViewer.image === current ? this.imageViewer.origin : current;
+          slot.replaceWith(replacement);
           this.rememberChatImageSize(replacement);
           if (focused) replacement.focus({preventScroll:true});
         }
@@ -2362,47 +3296,12 @@
       const image = event.target.closest?.('[data-chat-image][src]');
       if (!image || event.defaultPrevented) return false;
       event.preventDefault();
-      this.openImage(image.currentSrc || image.src,image.alt,declaredChatImageSize(image.getAttribute('src')) ?? image.previewDisplaySize,
-        [image.naturalWidth,image.naturalHeight]);
+      this.openImage(image);
       return true;
     }
-    previewImageSize(src,signal) {
-      const data = /^data:image\/png;base64,/iu.exec(src);
-      if (data) {
-        try {
-          const prefix = atob(src.slice(data[0].length,data[0].length+Math.ceil(workspacePngHeaderBytes/3)*4));
-          return workspacePngDisplaySize(new DataView(Uint8Array.from(prefix,char => char.charCodeAt(0)).buffer));
-        } catch { return; }
-      }
-      let url;
-      try { url = new URL(src,window.location.href); } catch { return; }
-      if (url.origin !== window.location.origin || url.pathname !== this.base+'/image'
-        || !/\.png$/iu.test(url.searchParams.get('entry') || '')) return;
-      return fetch(url,{headers:{Range:`bytes=0-${workspacePngHeaderBytes-1}`},redirect:'error',signal})
-        .then(async response => {
-          if (response.status !== 206) { await response.body?.cancel(); return; }
-          return workspacePngDisplaySize(new DataView(await response.arrayBuffer()));
-        }).catch(() => undefined);
-    }
-    openImage(src,label,size,pixels) {
-      if (this.imageDialog.open) return;
-      this.imagePreviewLoad?.abort();
-      const controller = this.imagePreviewLoad = new AbortController(), preview = this.imagePreview;
-      preview.removeAttribute('width'); preview.removeAttribute('height'); preview.removeAttribute('data-chat-image-sized');
-      preview.style.removeProperty('visibility');
-      preview.style.removeProperty('--chat-image-pixel-width'); preview.style.removeProperty('--chat-image-pixel-ratio');
-      this.applyChatImagePixels(preview,pixels);
-      const displaySize = size === undefined ? this.previewImageSize(src,controller.signal) : size;
-      if (displaySize?.then) {
-        preview.style.visibility = 'hidden';
-        const timeout = setTimeout(() => controller.abort(),1500);
-        void displaySize.then(dimensions => {
-          if (this.imagePreviewLoad !== controller || !this.imageDialog.open) return;
-          this.applyChatImageSize(preview,dimensions); preview.style.removeProperty('visibility');
-        }).finally(() => clearTimeout(timeout));
-      } else this.applyChatImageSize(preview,displaySize);
-      preview.alt = label || ''; preview.src = src;
-      this.imageDialog.showModal();
+    openImage(image) {
+      this.applyChatImagePixels(image,[image.naturalWidth,image.naturalHeight]);
+      this.imageViewer.show(image);
     }
     keepExecutionTitle(summary, change) {
       const body = this.body, title = summary?.getBoundingClientRect();
@@ -2412,7 +3311,7 @@
       }
       change();
       const shift = summary.getBoundingClientRect().top-title.top;
-      if (shift) body.scrollTop += shift;
+      if (shift) this.setChatScrollTop(body.scrollTop+shift);
       // The resize observer also uses this position when newly expanded content grows the timeline.
       this.pendingPosition = this.restoredPosition = undefined;
       this.lastPosition = this.position(true);
@@ -2687,20 +3586,20 @@
       const opened = new Set([...body.querySelectorAll('.session-tool-file-patch[open]')].map(node => node.dataset.patch));
       const files = this.renderToolFiles(first.files,first.filesTruncated,request.params,opened);
       const empty = !files && !blocks.size && !first.next ? make('p','session-muted','该工具暂无输出。') : undefined;
-      let preview;
-      if (image) {
-        preview = make('div','session-tool-image');
+      const previews = (image ? [image] : first.images || []).map(image => {
+        const preview = make('div','session-tool-image');
         if (image.src) {
           const picture = make('img'); picture.alt = image.path.split(/[\\/]/u).at(-1) || '工具图片'; picture.decoding = 'async'; picture.src = image.src;
           this.prepareChatImage(picture); preview.append(picture);
         } else preview.append(make('span','session-image-unavailable','图片不可用'));
-      }
+        return preview;
+      });
       const timing = timeTool(request.tool);
       const footer = timing ? make('div','session-tool-footer',timing) : undefined;
       const offsets = this.turnNodes.get(request.params.turn)?.scrollOffsets;
       const [left,top] = (!body.isConnected && offsets?.get(previous)) || [previous?.scrollLeft || 0,previous?.scrollTop || 0];
       const hadFocus = document.activeElement === previous;
-      body.replaceChildren(...(files?[files]:[]),texts,...(preview?[preview]:[]),...(empty?[empty]:[]),more,issue,...(footer?[footer]:[]));
+      body.replaceChildren(...(files?[files]:[]),texts,...previews,...(empty?[empty]:[]),more,issue,...(footer?[footer]:[]));
       if (offsets?.delete(previous) && (left || top)) offsets.set(texts,[left,top]);
       texts.scrollLeft = left; texts.scrollTop = top;
       if (hadFocus && blocks.size) texts.focus({preventScroll:true});
@@ -2714,18 +3613,22 @@
         if (clientWidth > 0 && clientHeight > 0 && nearEnd) void loadMore(false);
       },{passive:true});
     }
-    async loadOlder() {
+    async loadOlder(background = false) {
       if (!this.task || this.selecting || this.refreshing || !this.more || !this.turns.length || this.older.disabled) return;
       const generation = this.generation, task = this.task.id, before = this.turns[0].id, older = this.older;
       const current = () => !this.disposed && generation === this.generation && !this.refreshing && this.turns[0]?.id === before;
-      older.disabled = true; older.textContent = '正在加载…';
+      older.disabled = true;
+      if (!background) older.textContent = '正在加载…';
       try {
-        const data = await this.fetch('/task',{params:{task,before}});
+        const signal = this.selection?.signal;
+        const data = await this.fetch('/task',{params:{task,before},signal:signal?.aborted ? undefined : signal});
         if (!current()) return;
         this.pendingPosition = this.position(); this.turns = [...new Map([...data.turns,...this.turns].map(turn => [turn.id,turn])).values()]; this.more = data.more;
         this.renderConversation();
-      } catch (error) { if (current()) this.setChatError('历史读取失败：'+error.message,false,() => error.status === 409 ? this.refreshConversation(false) : this.loadOlder()); }
-      finally { older.disabled = false; older.textContent = '加载更早的对话'; }
+      } catch (error) { if (current() && !background) this.setChatError('历史读取失败：'+error.message,false,() => error.status === 409 ? this.refreshConversation(false) : this.loadOlder()); }
+      finally {
+        if (generation === this.generation) { older.disabled = false; older.textContent = '加载更早的对话'; }
+      }
     }
     restoreHistoryPosition(position) {
       if (position.turn && !this.turnNodes.has(position.turn)) void this.refreshConversation(true,{anchor:position.turn,position});
@@ -2786,11 +3689,13 @@
     async jumpToQuoteTurn(turn,quote) {
       const task = this.task?.id;
       if (!task || this.selecting) return;
+      if (this.newDraft) this.leaveDraft();
+      this.app.navigate(() => this.app.selectPane('chat'));
       const jump = this.quoteTurnJump = {};
       if (!this.turnNodes.has(turn)) await this.refreshConversation(true,{anchor:turn,position:{turn,offset:0}});
       if (this.quoteTurnJump !== jump || this.task?.id !== task || this.selecting || this.newDraft) return;
       const target = this.turnNodes.get(turn);
-      if (!target) { this.setChatError('找不到批注对应的轮次。'); return; }
+      if (!target) { this.setChatError('找不到原文所在的轮次。'); return; }
       if (target.turn.removed && this.removedHistory) this.removedHistory.node.open = true;
       const position = {turn,offset:0};
       for (const [row,{node}] of target.rows) {
@@ -2804,6 +3709,10 @@
       this.jump.hidden = true;
       this.app.queuePersist();
     }
+    setChatScrollTop(top) {
+      this.app.scrollbars.clearChatScrollIntent(this.body);
+      this.body.scrollTop = top;
+    }
     atBottom() { return this.body.scrollHeight-this.body.scrollTop-this.body.clientHeight <= 2; }
     captureReadingScroll() {
       if (this.pendingPosition || this.readingScrollTop === undefined) return false;
@@ -2811,6 +3720,9 @@
       // A resize can clamp the previous offset before the scroll event is delivered.
       const previous = Math.min(this.readingScrollTop,Math.max(0,scrollHeight-clientHeight));
       if (Math.abs(scrollTop-previous) < .5) return false;
+      // At 2x, layout can move scrollTop by half a CSS pixel while still pinned.
+      if (this.lastPosition?.bottom && this.atBottom()) return false;
+      this.finishSendMotion?.();
       this.restoredPosition = undefined;
       this.lastPosition = this.position(true);
       this.readingScrollTop = this.body.scrollTop;
@@ -2879,7 +3791,7 @@
         top = this.body.scrollTop + bounds.top - this.body.getBoundingClientRect().top + offset;
       }
       top = Math.min(max,Math.max(0,top));
-      if (Math.abs(top-this.body.scrollTop) >= .5) this.body.scrollTop = top;
+      if (Math.abs(top-this.body.scrollTop) >= .5) this.setChatScrollTop(top);
       // A short history page or unloaded image can temporarily clamp scrollTop.
       this.readingScrollTop = this.body.scrollTop;
       this.lastPosition = node || position.top !== undefined ? position : {bottom:true};
@@ -2888,6 +3800,7 @@
     }
     images(id) { return this.imageDrafts.get(id) || noImages; }
     restoreDraftFiles(task) {
+      if (temporaryTask(task)) return Promise.resolve();
       const loading = this.fileLoads.get(task);
       if (loading) return loading;
       const unpack = attachments => (attachments || []).map(({id,file,preview,annotation,reference}) => annotation || reference
@@ -2897,6 +3810,7 @@
         if (!record || this.disposed || this.fileLoads.get(task) !== load) return;
         this.fileRecords.add(task);
         if (record.draft?.length && !this.imageDrafts.has(task)) this.imageDrafts.set(task,unpack(record.draft));
+        this.updateDraftAttachmentPreview(task,this.images(task));
         const messages = this.messages(task);
         for (const [payload,error,attachments,startedAt] of record.outbox || []) {
           if (!messages.has(payload.request)) messages.set(payload.request,{payload,error,startedAt,images:unpack(attachments),restored:true});
@@ -2911,12 +3825,16 @@
       return load;
     }
     persistDraftFiles(...tasks) {
-      const pack = items => items.map(({id,file,src,annotation,reference}) => ({id,file,preview:Boolean(src),annotation,reference}));
       const records = [];
       for (const task of new Set(tasks)) {
-        const draft = pack(this.images(task));
+        this.updateDraftAttachmentPreview(task,this.images(task));
+        if (temporaryTask(task) || (this.newDraft?.id === task && this.newDraft.ephemeral)) {
+          if (this.fileRecords.delete(task)) records.push([task,null]);
+          continue;
+        }
+        const draft = this.images(task).map(packDraftAttachment);
         const outbox = [...this.messages(task).values()].filter(message => !message.accepted && message.images.length)
-          .map(message => [message.payload,message.error,pack(message.images),message.startedAt]);
+          .map(message => [message.payload,message.error,message.images.map(packDraftAttachment),message.startedAt]);
         if (draft.length || outbox.length) {
           this.fileRecords.add(task); records.push([task,{draft,outbox}]);
         } else if (this.fileRecords.delete(task)) records.push([task,null]);
@@ -2933,9 +3851,10 @@
     resetImageDrafts() {
       for (const images of this.imageDrafts.values()) for (const image of images) revokeAttachment(image);
       this.imageDrafts.clear();
+      this.draftAttachmentPreviews.clear();
     }
     clearImageInteractions() {
-      if (this.imageDialog?.open) this.imageDialog.close();
+      this.imageViewer?.close();
       this.chat.ondragover = this.chat.ondragleave = this.chat.ondragend = this.chat.ondrop = null;
     }
     noticeImages(text) {
@@ -2947,21 +3866,49 @@
       }
     }
     addAttachments(files) {
-      const task = this.newDraft?.id ?? this.task?.id;
-      if (!task || this.input.disabled || !files?.length) return;
-      const position = this.position(true), images = this.images(task), added = [...images];
+      const task = this.annotationTask();
+      if (task && files?.length) return this.addDraftAttachments(task,Array.from(files,file => ({file,preview:true})));
+    }
+    pasteDraftAttachments(task,id) {
+      if (!task) return;
+      const grant = this.csrf, previous = this.clipboardPastes.get(task), read = this.draftFiles.readClipboard(id);
+      const paste = Promise.resolve(previous).then(async () => {
+        const items = await read;
+        if (this.disposed || this.csrf !== grant || !this.clipboardPastes.has(task)) return;
+        if (items?.length) this.addDraftAttachments(task,items);
+        else if (this.annotationTask() === task) this.noticeImages('剪贴板附件不可用，请重新复制。');
+      }).finally(() => {
+        if (this.clipboardPastes.get(task) !== paste) return;
+        this.clipboardPastes.delete(task);
+        if (!this.disposed && this.annotationTask() === task) this.updateComposer();
+      });
+      this.clipboardPastes.set(task,paste);
+      this.updateComposer();
+    }
+    addDraftAttachments(task,items) {
+      const active = (this.newDraft?.id ?? this.task?.id) === task;
+      const position = active && this.position(true), images = this.images(task), added = [...images];
       let total = images.reduce((size,image) => size+attachmentBytes(image),0);
+      let quoteLength = draftQuoteTextLength(images);
       const issues = new Set();
-      for (const file of files) {
-        if (file.size > imageLimit || total+file.size > draftLimit) {
-          issues.add('图片和文件单个不超过 5 MiB，合计不超过 12 MiB。'); continue;
+      for (const {file,preview,annotation,reference} of items) {
+        if (file) {
+          if (file.size > imageLimit || total+file.size > draftLimit) {
+            issues.add('图片和文件单个不超过 5 MiB，合计不超过 12 MiB。'); continue;
+          }
+          total += file.size;
+          added.push(preview ? draftAttachment(file) : {id:uuid(),file});
+        } else {
+          const quote = {annotation,reference}, length = draftQuoteTextLength([quote]);
+          if (quoteLength+length > workspacePromptQuoteTextLimit) { issues.add(quoteLimitMessage); continue; }
+          quoteLength += length; added.push({id:uuid(),...quote});
         }
-        total += file.size;
-        added.push(draftAttachment(file));
       }
       if (added.length !== images.length) this.replaceImages(task,added);
-      this.noticeImages([...issues].join(' ')); this.updateComposer(); this.keepComposerPosition(position);
-      if (added.length > images.length) this.attachments.scrollLeft = this.attachments.scrollWidth;
+      if (active) {
+        this.noticeImages([...issues].join(' ')); this.updateComposer(); this.keepComposerPosition(position);
+        if (added.length > images.length) this.attachments.scrollLeft = this.attachments.scrollWidth;
+      }
       return added.length > images.length;
     }
     removeImage(task,id,{focus = true} = {}) {
@@ -3074,6 +4021,8 @@
       if (!task || !grant || !queued?.revision || queued.dispatching || this.selecting || this.newDraft || this.disposed
         || this.queueEdit || this.restoringFromQueue.has(task) || this.sendingFromQueue.has(task)) return;
       const request = uuid(), action = 'sendQueued';
+      const row = this.queueRows.get(prompt);
+      if (row) row.immediateRequest = request;
       const current = () => this.task?.id === task && this.csrf === grant && !this.newDraft && !this.disposed;
       this.sendingFromQueue.set(task,prompt); this.setChatError(''); this.renderPromptQueue();
       try {
@@ -3166,7 +4115,7 @@
     async restoreQueuedPrompt(prompt) {
       const task = this.task?.id, grant = this.csrf;
       const cached = this.task?.queuedPrompts?.find(row => row.id === prompt);
-      if (!task || !grant || !cached || cached.dispatching || this.newDraft || this.input.disabled || this.restoringFromQueue.has(task)) return;
+      if (!task || !grant || !cached || cached.dispatching || this.newDraft || this.attach.disabled || this.restoringFromQueue.has(task)) return;
       const original = this.draft(task), source = cached.editText ?? cached.text;
       const merge = text => [text,original].filter(Boolean).join('\n\n');
       const tooLong = '请先处理已有草稿，合并后的消息超出输入框限制。';
@@ -3258,6 +4207,7 @@
     }
     renderDraftImages(task) {
       const all = this.images(task);
+      if (this.renderedDraftTask !== task || !all.length) this.composer.removeAttribute('data-attachments-selected');
       if (this.renderedDraftImages === all && this.renderedDraftTask === task && this.attachments.childElementCount === all.length) return;
       this.renderedDraftImages = all; this.renderedDraftTask = task;
       this.app.annotations?.updateDrafts(task,all);
@@ -3270,7 +4220,9 @@
         if (!image.src) {
           tile.classList.add('session-file-tile');
           const {annotation,reference} = image;
-          const label = button('',() => label.focus({preventScroll:true}),'session-file-label');
+          const source = annotation || reference, jump = source && this.quoteJump(source,source.quote);
+          const label = button('',jump ?? (() => label.focus({preventScroll:true})),'session-file-label');
+          if (jump) label.dataset.tooltipHoverOnly = '';
           if (annotation || reference) {
             labelButton(label,(annotation ? '批注' : '引用')+' · '+name);
             label.append(this.app.createIcon(annotation ? 'annotation' : 'quote'),make('span',null,name));
@@ -3290,7 +4242,8 @@
             const details = fileLineSource(reference) ? [quoteDetails(reference)] : [reference.path || reference.url || ((reference.sessionId || reference.commitId) && quoteDetails(reference)),
               reference.quote?.trim().replace(/\s+/gu,' ').slice(0,160)].filter(Boolean);
             if (details.length) {
-              label.dataset.tooltip = name; label.dataset.tooltipOnClick = '';
+              label.dataset.tooltip = name;
+              if (!jump) label.dataset.tooltipOnClick = '';
               label.tooltipDetail = () => details.join('\n');
             }
           }
@@ -3301,11 +4254,12 @@
         const open = button('',event => {
           open.focus({preventScroll:true});
           if (window.innerWidth <= 650 && event.detail > 0 && !focusedOnPress) return;
-          this.openImage(image.src,name,image.displaySize ?? null,[thumbnail.naturalWidth,thumbnail.naturalHeight]);
+          this.openImage(thumbnail);
         },'session-image-open');
         open.onpointerdown = () => { focusedOnPress = tile.contains(document.activeElement); };
         labelButton(open,'预览 '+name);
-        const thumbnail = make('img'); thumbnail.alt = ''; thumbnail.src = image.src;
+        const thumbnail = make('img'); thumbnail.alt = name; thumbnail.src = image.src;
+        if (image.displaySize) void image.displaySize.then(size => this.applyChatImageSize(thumbnail,size));
         thumbnail.onerror = () => {
           if (!this.images(task).includes(image)) return;
           this.replaceImages(task,this.images(task).map(entry=>entry === image ? {id:uuid(),file:image.file} : entry));
@@ -3322,17 +4276,21 @@
       this.attachments.hidden = !nodes.length;
     }
     draft(id) { return this.drafts.get(id) ?? read('agentbot-workspace-draft:'+id,'','sessionStorage'); }
-    setDraft(id,text) { this.drafts.set(id,text); save('agentbot-workspace-draft:'+id,text,'sessionStorage'); }
+    setDraft(id,text) {
+      this.drafts.set(id,text);
+      if (!temporaryTask(id)) save('agentbot-workspace-draft:'+id,text,'sessionStorage');
+      this.updateTaskSubtitle(id);
+    }
     hasUnstoredDraft() {
       const drafts = [...this.parkedDrafts.values(),this.newDraft].filter(Boolean);
       const queueEdit = this.queueEdit;
-      return Boolean(drafts.length && (!this.newDraftSaved || drafts.some(draft => draft.sending)) || this.composing || this.restoringFromQueue.size
+      return Boolean(drafts.some(draft => draft.sending || (!draft.ephemeral && !this.newDraftSaved)) || this.agentClone?.sending || this.composing || this.restoringFromQueue.size
         || queueEdit?.revision && queueEdit.input.value !== queueEdit.original
         || this.app.annotations?.hasDraft() || this.draftFiles.hasUnstored());
     }
     messages(task) { return this.outboxes.get(task) || new Map(); }
     saveOutboxes() {
-      const entries = [...this.outboxes].map(([task,messages]) => [task,[...messages].flatMap(([id,message]) =>
+      const entries = [...this.outboxes].filter(([task]) => !temporaryTask(task)).map(([task,messages]) => [task,[...messages].flatMap(([id,message]) =>
         !message.images.length && !message.accepted ? [[id,message.payload,message.error,message.startedAt]] : [])]);
       save('agentbot-workspace-outbox',entries.filter(([,items])=>items.length),'sessionStorage');
     }
@@ -3356,21 +4314,32 @@
       return ['stop','sendQueued'].includes(op?.action) ? op : null;
     }
     setOperation(id,op) {
-      this.operations.set(id,op); save('agentbot-workspace-operation:'+id,op,'sessionStorage');
+      this.operations.set(id,op);
+      if (!temporaryTask(id)) save('agentbot-workspace-operation:'+id,op,'sessionStorage');
       if (this.task?.id === id) this.updateComposer();
     }
     setSafeRestartStatus(status) {
       this.safeRestartStatus = status;
+      this.pet?.restart(status);
       this.renderSafeRestartStatus();
+    }
+    setSafeRestartOpen(open,pinned = false) {
+      clearTimeout(this.safeRestartHoverTimer);
+      this.safeRestartPinned = pinned;
+      this.chat.toggleAttribute('data-restart-open',open);
+      this.safeRestartToggle.setAttribute('aria-expanded',String(open));
     }
     renderSafeRestartStatus() {
       const status = this.safeRestartStatus;
-      this.safeRestartBar.hidden = !status;
+      this.safeRestartBar.hidden = this.safeRestartToggle.hidden = !status;
       if (!status) {
+        this.setSafeRestartOpen(false);
         this.safeRestartTaskList.replaceChildren(); this.safeRestartTaskSignature = undefined;
         return;
       }
       const {phase,tasks,activeTerminals,pendingInboundMessages,remainingSeconds} = status;
+      const countdown = phase === 'countdown' && Number.isFinite(remainingSeconds) ? remainingSeconds+' 秒' : '';
+      setText(this.safeRestartValue,'· '+(countdown || tasks.length));
       const lead = [
         phase === 'restarting' && '正在重启',
         tasks.length && (phase === 'waiting_delivery' ? tasks.length+' 个任务待投递回复' : '等待 '+tasks.length+' 个任务'),
@@ -3378,23 +4347,21 @@
       const tail = [
         activeTerminals && '等待 '+activeTerminals+' 个终端',
         pendingInboundMessages && '正在处理 '+pendingInboundMessages+' 条消息',
-        phase === 'countdown' && '空闲确认中 '+remainingSeconds+' 秒',
+        phase === 'countdown' && (countdown ? '空闲确认中 '+countdown : '空闲确认中'),
       ].filter(Boolean).join(' · ');
-      setText(this.safeRestartLead,lead + (tasks.length ? ' · ' : ''));
-      setText(this.safeRestartTail,tail ? (lead ? ' · ' : '')+tail : lead ? '' : '正在检查阻塞项');
+      const summary = lead || tail || '正在检查阻塞项';
+      setText(this.safeRestartLead,summary);
+      setText(this.safeRestartTail,lead ? tail : '');
+      labelButton(this.safeRestartToggle,'安全重启 · '+[summary,lead && tail].filter(Boolean).join(' · '));
       const signature = JSON.stringify(tasks);
       if (this.safeRestartTaskSignature === signature) return;
       this.safeRestartTaskSignature = signature;
-      const list = document.createDocumentFragment();
-      for (const [index,task] of tasks.entries()) {
-        if (index) list.append('、');
-        list.append(this.safeRestartTask(task));
-      }
-      this.safeRestartTaskList.replaceChildren(list);
+      this.safeRestartTaskList.replaceChildren(...tasks.map(task => this.safeRestartTask(task)));
     }
     safeRestartTask(task) {
       const title = task.title?.replace(/\s+/gu,' ').trim() || '未命名任务 '+task.id.slice(-8);
-      const node = make('span','session-safe-restart-task',title);
+      const node = make('li','session-safe-restart-task',title);
+      node.dataset.tooltipOverflow = '';
       if (!task.running) return node;
       node.tabIndex = 0; node.dataset.tooltip = title; node.dataset.restartPromptTooltip = '';
       let loading = false;
@@ -3450,13 +4417,24 @@
     }
     updateComposer() {
       const draft = this.newDraft, task = draft ?? this.task, running = !draft && activeTurn(this.headStatus), archived = task?.status === 'closed';
+      const cloning = Boolean(!draft && !archived && this.agentClone && this.agentClone.task === task?.id);
+      this.composer.hidden = cloning || Boolean(draft?.sending);
+      this.agentClonePanel.hidden = !cloning;
+      const active = this.task;
+      const rowSignature = active && JSON.stringify([active.id,active.status,this.headStatus,active.promptPreview,active.taskNotification,
+        this.taskHasQueuedPrompts(active.id,active)]);
+      if (rowSignature !== this.taskRowSignature) {
+        this.taskRowSignature = rowSignature;
+        if (active) this.updateTaskSubtitle(active.id);
+      }
       const restoring = this.restoringFromQueue.get(task?.id);
-      const op = !draft && task && this.operation(task.id), blocked = !task || archived || this.selecting || Boolean(draft?.sending)
-        || this.loadingDraftFiles.has(task?.id);
+      const op = !draft && task && this.operation(task.id), unavailable = !task || task.ephemeralEnded || archived || cloning || Boolean(draft?.sending);
+      const blocked = unavailable || this.selecting;
+      const loadingAttachments = this.loadingDraftFiles.has(task?.id);
       this.renderExecutionStatus();
-      this.input.disabled = blocked;
-      this.input.placeholder = archived ? '任务已归档' : !task ? '选择任务后继续' : '输入消息…';
-      this.attach.disabled = this.input.disabled;
+      this.input.disabled = unavailable || this.selecting && this.target !== active?.id;
+      this.input.placeholder = task?.ephemeralEnded ? '临时对话已结束，请新建任务' : archived ? '任务已归档' : !task ? '选择任务后继续' : '输入消息…';
+      this.attach.disabled = blocked || loadingAttachments;
       const savingSettings = this.pendingSettings.has(task?.id);
       const settings = this.settingsMenuState;
       if (settings && (blocked || settings.draft !== draft || settings.task !== task?.id)) this.closeSettingsMenu();
@@ -3464,10 +4442,12 @@
       this.modelButton.firstElementChild.textContent = task?.model || draft?.defaultModel || '模型';
       this.thinkingButton.firstElementChild.textContent = effortLabel(task?.thinking) || '思考强度';
       const queuedText = queueCommandText(this.input.value);
-      this.send.disabled = blocked || Boolean(restoring) || savingSettings || Boolean(draft && !draft.agent)
+      const pastingAttachments = this.clipboardPastes.has(task?.id);
+      this.send.disabled = this.attach.disabled || pastingAttachments || Boolean(restoring) || savingSettings || Boolean(draft && !draft.agent)
         || !((queuedText ?? this.input.value).trim() || this.images(task?.id).length);
-      this.schedule.hidden = Boolean(draft);
-      this.schedule.disabled = blocked || Boolean(restoring);
+      this.schedule.hidden = Boolean(draft || task?.ephemeral);
+      this.schedule.disabled = this.attach.disabled || pastingAttachments || Boolean(restoring);
+      this.renderScheduleState();
       labelButton(this.send,!draft && queuedText !== undefined ? '排队发送' : running && this.head ? '追加到当前轮次' : '发送');
       this.stop.hidden = !running || archived;
       this.stop.disabled = blocked || op?.action === 'stop' && ['pending','unknown'].includes(op.status);
@@ -3487,6 +4467,113 @@
         if (op.status === 'unknown') this.opNote.append(button('我已核实',() => this.setOperation(task.id,null),'session-quiet'));
       }
     }
+    clearChatMotion() {
+      this.finishSendMotion?.();
+      this.outputReveal.clear();
+    }
+    canMoveMessages() {
+      return this.timeline.animate && !document.hidden && this.body.clientHeight
+        && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    }
+    trackSendMotion(animations,cleanup) {
+      this.finishSendMotion = animations[0].onfinish = animations[0].oncancel = () => {
+        animations[0].onfinish = animations[0].oncancel = null;
+        this.finishSendMotion = undefined;
+        cleanup?.();
+        for (const animation of animations) animation.cancel();
+      };
+    }
+    animateEnqueue(origin,request) {
+      const row = this.queueRows.get('workspace:'+request);
+      if (!row) return;
+      const list = this.queueList;
+      list.scrollTop = list.scrollHeight;
+      if (!origin) return;
+      const label = row.label.getBoundingClientRect(), bounds = list.getBoundingClientRect();
+      const rise = Math.max(0,origin.y-label.top);
+      const shift = origin.queue ? Math.max(0,origin.queue.top-bounds.top) : rise;
+      const timing = {duration:270,easing:'cubic-bezier(.22,.7,.25,1)'};
+      const animations = [
+        row.node.animate([{opacity:.6,backgroundColor:'var(--session-selection)'},{opacity:1,offset:.65},{backgroundColor:'transparent'}],timing),
+        row.label.animate([{transform:'translate('+(origin.x-label.left)+'px,'+Math.max(0,rise-shift)+'px)'},{transform:'none'}],timing),
+      ];
+      // Keep the moving row above the composer until it reaches the queue.
+      if (shift) animations.push(list.animate([{transform:'translateY('+shift+'px)',zIndex:1},{transform:'none',zIndex:1}],timing));
+      this.trackSendMotion(animations);
+    }
+    animateQueuedSend(node,request,text) {
+      if (!this.queueRows.size || this.selecting || this.newDraft || this.displayedQueue?.task !== this.task.id
+        || !this.canMoveMessages() || !(this.pendingPosition ?? this.position())?.bottom) return;
+      // Workspace and scheduled prompts retain the original request even when sent manually.
+      let source;
+      if (request) {
+        source = this.queueRows.get('workspace:'+request) ?? this.queueRows.get('schedule_run_'+request)
+          ?? [...this.queueRows.values()].find(row => row.immediateRequest === request);
+      } else if (text) {
+        const local = this.displayedQueue.prompts.find(prompt => prompt.text === text.slice(0,180)
+          && !prompt.id.startsWith('workspace:') && (prompt.dispatching || !this.task.queuedPrompts?.some(item => item.id === prompt.id)));
+        if (local) source = this.queueRows.get(local.id);
+      }
+      if (!source?.label?.isConnected) return;
+      const label = source.label.getBoundingClientRect(), list = this.queueList.getBoundingClientRect();
+      this.finishSendMotion?.();
+      const origin = {top:this.timeline.getBoundingClientRect().top,idle:this.executionBar.hidden,
+        x:label.left,y:Math.max(list.top,Math.min(label.top,list.bottom-label.height))};
+      // Wait for the same render to remove the queue row and settle the footer before measuring the bubble.
+      Promise.resolve().then(() => {
+        if (this.disposed || !node.isConnected || this.finishSendMotion || !this.canMoveMessages() || !this.lastPosition?.bottom) return;
+        this.pendingPosition ??= this.lastPosition;
+        this.restorePosition();
+        this.animateSend(origin,node);
+      });
+    }
+    sendOrigin(queued) {
+      if (!this.canMoveMessages()) return;
+      if (queued) {
+        const input = this.input.getBoundingClientRect();
+        return {x:input.left+12,y:input.top+9,queue:!this.queueList.hidden && this.queueList.getBoundingClientRect()};
+      }
+      // Content may have grown since the last bottom restore, before ResizeObserver runs.
+      if (!this.atBottom() && !(this.lastPosition?.bottom && this.readingScrollTop === this.body.scrollTop)) return;
+      const composer = this.composer.getBoundingClientRect();
+      return {x:composer.left+13,y:composer.top+10,top:this.timeline.getBoundingClientRect().top,idle:this.executionBar.hidden};
+    }
+    animateSend(origin,row) {
+      if (!row?.isConnected) return;
+      // Keep the real scroll position pinned while the previous layout slides into place.
+      const shift = Math.max(0,origin.top-this.timeline.getBoundingClientRect().top);
+      const bubble = row.querySelector('.session-message.user');
+      if (!bubble) return;
+      const target = bubble.getBoundingClientRect();
+      // Match the original text position to the bubble's 10px horizontal and 8px vertical inset.
+      const x = origin.x-target.left-10, rise = origin.y-target.top-8;
+      if (rise <= 0 || shift > this.body.clientHeight || target.height > this.body.clientHeight) {
+        this.trackSendMotion([bubble.animate([{opacity:.35,transform:'translateY(16px)'},{opacity:1,transform:'none'}],
+          {duration:240,easing:'ease-out'})]);
+        return;
+      }
+      const timing = {duration:Math.min(380,245+Math.hypot(x,rise)*.24),easing:'cubic-bezier(.27,.15,.27,1)'};
+      const animations = [];
+      const history = this.timeline.parentElement;
+      // Let the bubble cross the composer edge without changing the scroll range.
+      const overlap = this.chat.getBoundingClientRect().bottom-this.body.getBoundingClientRect().bottom;
+      this.body.style.setProperty('--send-overlap',overlap+'px');
+      this.body.setAttribute('data-sending','');
+      if (shift) for (const node of history.children) {
+        if (!node.hidden) animations.push(node.animate([{transform:'translateY('+shift+'px)'},{transform:'none'}],timing));
+      }
+      animations.push(bubble.animate([
+        {transform:'translate('+x+'px,'+(rise-shift)+'px)'},
+        {transform:'none'},
+      ],timing));
+      for (const node of [row.querySelector('.session-prompt-time'),origin.idle && this.executionBar]) {
+        if (node) animations.push(node.animate([{opacity:0},{opacity:0,offset:.45},{opacity:1}],{...timing,easing:'linear'}));
+      }
+      this.trackSendMotion(animations,() => {
+        this.body.removeAttribute('data-sending');
+        this.body.style.removeProperty('--send-overlap');
+      });
+    }
     submit(action,forceQueue = false) {
       if (!this.csrf || this.selecting || this.disposed) return;
       const task = this.task?.id;
@@ -3502,6 +4589,8 @@
       if (!task) return;
       if (queuedText !== undefined) action = 'queue';
       else if (action === 'queue' && !forceQueue && !this.shouldQueuePrompt()) action = 'send';
+      this.finishSendMotion?.();
+      const origin = this.sendOrigin(action === 'queue');
       const request = uuid();
       const position = action === 'queue' ? this.position() : {bottom:true};
       const turn = action === 'send' && activeTurn(this.headStatus) ? this.head : undefined;
@@ -3510,11 +4599,15 @@
       messages.set(request,message); this.outboxes.set(task,messages);
       this.input.value = ''; this.setDraft(task,''); this.imageDrafts.delete(task); this.noticeImages('');
       this.updateComposer(); this.pendingPosition = position;
-      void this.sendMessage(message); this.app.queuePersist();
+      void this.sendMessage(message);
+      if (action === 'queue') this.animateEnqueue(origin,request);
+      else if (origin) this.animateSend(origin,this.turnNodes.get(turn)?.rows.get('steer:'+request)?.node
+        ?? this.outboxRows.get(request)?.rows.get('prompt')?.node);
+      this.app.queuePersist();
     }
     restoreUnsentMessage(message) {
       const {task,request,text} = message.payload, messages = this.outboxes.get(task);
-      if (this.task?.id !== task || this.input.disabled || this.newDraft || messages?.get(request) !== message) return;
+      if (this.task?.id !== task || this.attach.disabled || this.newDraft || messages?.get(request) !== message) return;
       if (this.input.value || this.images(task).length) { this.setChatError('请先处理输入框中已有的草稿。'); return; }
       messages.delete(request);
       if (!messages.size) this.outboxes.delete(task);
@@ -3526,11 +4619,15 @@
       const grant = this.csrf, images = this.images(draft.id), text = prompt.trim();
       const message = {payload:{request:draft.request,action:'send',text},images,startedAt:Date.now()};
       const submission = draft.sending = {message,label:'正在创建任务'};
-      this.setChatError(''); this.updateDraftView(); this.body.scrollTop = this.body.scrollHeight;
+      this.setChatError(''); this.updateDraftView(); this.setChatScrollTop(this.body.scrollHeight);
       try {
         const encoded = await encodeAttachments(images);
         if (this.csrf !== grant) return;
-        const result = await this.fetch('/tasks',{body:{request:draft.request,title:(draft.creationTitle ??= attachmentPrompt(text,images).slice(0,200)),
+        // Reuse the original request when retrying a draft created by an older page.
+        const directoryPrompt = draft.ephemeral || draft.directory || draft.creationTitle !== undefined
+          ? undefined : (draft.directoryPrompt ??= attachmentPrompt(text,images).slice(0,200));
+        const result = await this.fetch('/tasks',{body:{request:draft.request,title:draft.creationTitle,directoryPrompt,
+          ...(draft.ephemeral ? {ephemeral:true} : {}),
           sourceTask:draft.sourceTask,agent:draft.agent,directory:draft.directory,provider:draft.provider,model:draft.model,thinking:draft.thinking},timeout:60_000});
         await this.restoreDraftFiles(result.id);
         if (this.csrf !== grant) return;
@@ -3584,6 +4681,7 @@
     updateOutbox(task) {
       this.saveOutboxes();
       if (this.task?.id === task) { this.redraw(); this.renderPromptQueue(); }
+      this.updateTaskSubtitle(task);
       return this.persistDraftFiles(task);
     }
     failMessage(message,error) {

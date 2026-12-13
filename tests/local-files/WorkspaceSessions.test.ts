@@ -9,10 +9,11 @@ import { parseHTML } from "linkedom";
 import pino from "pino";
 import { WebSocket } from "ws";
 import { afterEach, expect, test, vi } from "vitest";
-import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
+import { createTurnViewState, reduceTurnEvent } from "../../src/presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
 import { appendPromptQuotes, type PromptQuote } from "../../src/utils/promptQuotes.js";
 import { TurnNotSubmittedError } from "../../src/runtime/submissionErrors.js";
+import { TASK_NOTIFICATION_ACTIVITY_PREFIX } from "../../src/runtime/types.js";
 import { StateStore, type SessionRecord } from "../../src/state/StateStore.js";
 import { baseChatContextKey, threadContextKey } from "../../src/feishu/contextKey.js";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
@@ -46,7 +47,7 @@ function requestWithHost(url: string, method: string, headers: Record<string, st
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { await Promise.all(cleanup.splice(0).map((close) => close())); });
-async function fixture(options: { publicBaseUrl?: string; storageBytes?: number; safeRestartStatus?: () => SafeRestartStatus | undefined } = {}) {
+async function fixture(options: { temporary?: StateStore; pet?: ConstructorParameters<typeof WorkspaceSessions>[1]["pet"]; publicBaseUrl?: string; storageBytes?: number; safeRestartStatus?: () => SafeRestartStatus | undefined } = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-workspace-sessions-")));
   const cwd = path.join(root, "project");
   fs.mkdirSync(cwd);
@@ -65,30 +66,46 @@ async function fixture(options: { publicBaseUrl?: string; storageBytes?: number;
   const providers = [{ id: "local", isDefault: true }, { id: "cloud" }];
   const getFeishuGroupName = vi.fn(async (_chatId: string) => "项目讨论群");
   const controller = {
+    controlWorkspaceQuota: vi.fn(async (_agent: string, _task?: string, _provider?: string) => ({
+      plan: "plus", buckets: [{ windows: [{ remaining: 42 }] }],
+    })),
     controlWorkspaceAgents: vi.fn(() => ({ agents: [{ name: "test-agent", title: "Test Agent" }], defaultAgent: "test-agent" })),
     controlWorkspaceDraftSettings: vi.fn(async (_agent: string, provider?: string) => provider === "cloud"
       ? { model: "cloud-model", provider, providers, thinking: undefined, models: [{ ...models[0]!, id: "cloud-model" }] }
       : { model: "model-a", provider: "local", providers, thinking: undefined, models }),
-    controlWorkspaceGroupContext: (task: SessionRecord) => store.listSessionContextKeys(task.localSessionId)
-      .find(key => store.getChatContext(baseChatContextKey(key))?.chatType === "group"),
+    controlWorkspaceFeishuContext: (task: SessionRecord) => store.listSessionContextKeys(task.localSessionId)
+      .find(key => store.getChatContext(baseChatContextKey(key))),
     controlCreateWorkspaceTaskGroup: vi.fn(async (task: string, _owner: string) => {
       const context = "chat_id:oc_created";
       store.recordChatContext(context, "group", "已创建的群"); store.attachSessionToContext(context, task);
     }),
-    controlCreateWorkspaceTask: vi.fn((localSessionId: string, owner: string, title: string, agentName: string, directory?: string, model?: string,
-      thinking?: string, provider?: string, permissionMode?: SessionRecord["permissionMode"]) => {
+    controlCreateWorkspaceTask: vi.fn((localSessionId: string, owner: string, title: string | undefined, agentName: string, directory?: string, model?: string,
+      thinking?: string, provider?: string, permissionMode?: SessionRecord["permissionMode"], _directoryPrompt?: string) => {
       store.createSession({ localSessionId, contextKey: `open_id:${owner}`, agentName, cwd: directory ?? cwd, status: "ready" });
       store.updateRuntimeSession(localSessionId, { runtimeKind: "codex", title, modelProvider: provider, model, reasoningEffort: thinking, permissionMode });
       return store.getSession(localSessionId)!;
     }),
+    controlCloneWorkspaceTask: vi.fn(async (sourceId: string, localSessionId: string, _owner: string, agentName: string,
+      settings: { modelProvider?: string; model?: string; reasoningEffort?: string }) => {
+      const source = store.getSession(sourceId)!;
+      store.createSession({localSessionId,contextKey:`workspace:${localSessionId}`,agentName,cwd:source.cwd,status:"ready"});
+      store.updateRuntimeSession(localSessionId,{runtimeKind:"codex",...settings});
+      return store.getSession(localSessionId)!;
+    }),
     controlTaskSettings: vi.fn(async (task: string, setting?: string, value?: string, _options?: { quiet?: boolean }) => {
+      if (setting === "provider") store.updateRuntimeSession(task, { modelProvider: value });
       if (setting === "model") store.updateRuntimeSession(task, { model: value });
       if (setting === "thinking") store.updateRuntimeSession(task, { reasoningEffort: value });
-      return { session: store.getSession(task)!, models, reasoningOptions, providers: [], permissionModes: [] };
+      return { session: store.getSession(task)!, models, reasoningOptions, providers, permissionModes: [] };
     }),
     controlSetTaskTitle: vi.fn(async (task: string, title: string) => {
       store.updateRuntimeSession(task, { title });
       return title;
+    }),
+    controlArchiveTask: vi.fn(async (task: string) => {
+      const target = store.getSession(task)!;
+      store.archiveSession(task);
+      return { localSessionId: task, remoteSessionId: target.remoteSessionId ?? "", title: target.title ?? task };
     }),
     controlStopTask: vi.fn(async (_task: string, _turn?: string) => "stale"),
     controlResetTaskToTurn: vi.fn(async (task: string, turn: string) => {
@@ -114,8 +131,8 @@ async function fixture(options: { publicBaseUrl?: string; storageBytes?: number;
       upload?: Parameters<typeof store.schedules.create>[4]) =>
       store.schedules.create(input, {localSessionId:task, contextKey:"chat_id:private", ownerId:"owner"}, undefined, request, upload)),
     controlEditWorkspaceSchedule: vi.fn((job: import("../../src/scheduling/types.js").ScheduledJob, input: import("../../src/scheduling/types.js").ScheduleInput) =>
-      store.schedules.edit(job.id, job.revision, input, undefined, job.status === "enabled" ? "enabled" : "paused")),
-    controlWorkspaceScheduleAction: vi.fn(async (job: import("../../src/scheduling/types.js").ScheduledJob, action: "confirm" | "pause" | "resume" | "delete" | "run") =>
+      store.schedules.edit(job.id, job.revision, input)),
+    controlWorkspaceScheduleAction: vi.fn(async (job: import("../../src/scheduling/types.js").ScheduledJob, action: "pause" | "resume" | "delete" | "run") =>
       action === "run" ? store.schedules.dispatch(job, Date.now(), Date.now(), { manual:true }) : store.schedules.change(job.id,job.revision,action)),
     controlSendTaskPrompt: vi.fn(async (_task: string, _text: string, hooks?: {
       localImagePaths?: string[]; files?: Array<{ fileName: string; filePath: string }>; quotes?: PromptQuote[]; onSubmitting(): void; onPosted(): void;
@@ -127,14 +144,23 @@ async function fixture(options: { publicBaseUrl?: string; storageBytes?: number;
   let password: string | undefined = "isolated-workspace-password";
   const browserPassword = () => password ?? DEFAULT_TERMINAL_PASSWORD;
   let acceptingInbound = true;
-  const service = new WorkspaceSessions(viewer, { store, controller, inboundImageDirectory: images, owner: () => owner, password: browserPassword,
+  const service = new WorkspaceSessions(viewer, { store, controller, pet: options.pet, inboundImageDirectory: images, owner: () => owner, password: browserPassword,
+    temporary: options.temporary && { store: options.temporary, controller: {
+      ...controller, controlTemporaryTaskEnded: () => false,
+      controlCreateWorkspaceTask(localSessionId, _owner, title, agentName, directory) {
+        const memory = options.temporary!;
+        memory.createSession({ localSessionId, contextKey: "workspace:" + localSessionId, agentName, cwd: directory!, status: "ready" });
+        memory.updateRuntimeSession(localSessionId, { runtimeKind: "codex", title });
+        return memory.getSession(localSessionId)!;
+      },
+    } },
     logger: pino({ level: "silent" }), getFeishuGroupName, canSubmit: () => acceptingInbound, sessionStorageBytes: () => options.storageBytes,
     safeRestartStatus: options.safeRestartStatus });
   const basePath = service.start(); viewer.enableWorkspaceApp(basePath);
   const origin = new URL(app.publicBaseUrl).origin;
   const base = `http://127.0.0.1:${app.port}${basePath}`;
   const host = options.publicBaseUrl ? { Host: new URL(origin).host, "X-Forwarded-Proto": new URL(origin).protocol.slice(0, -1) } : undefined;
-  cleanup.push(async () => { await viewer.close(); store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  cleanup.push(async () => { await viewer.close(); options.temporary?.close(); store.close(); fs.rmSync(root, { recursive: true, force: true }); });
   for (const [id, kind] of [["task-a", "codex"], ["task-b", "codex"], ["hidden-acp", "acp"]] as const) {
     store.createSession({ localSessionId: id, contextKey: "chat_id:private", agentName: "test-agent", cwd, status: "ready" });
     store.updateRuntimeSession(id, { runtimeKind: kind, remoteSessionId: `${id}-remote`, title: id });
@@ -237,6 +263,25 @@ test("Workspace entries preserve the published prefix and open the project or ho
   expect(response.status).toBe(200);
 });
 
+test("home stats count visible and archived tasks with shared turns counted only once", async () => {
+  const f = await fixture();
+  expect((await f.get("/home-stats",false)).status).toBe(401);
+  const firstTaskAt = f.store.getSession("task-a")!.createdAt;
+  f.turn("task-a","first");
+  f.turn("task-b","branch","first");
+  f.turn("hidden-acp","hidden");
+  f.store.archiveSession("task-a");
+  f.store.createSession({localSessionId:"other",agentName:"another-agent",contextKey:"chat_id:private",
+    cwd:path.join(f.cwd,"Documents","Codex","2026-07-01","projectless"),status:"ready"});
+  f.store.updateRuntimeSession("other",{runtimeKind:"codex"});
+  await f.login();
+  expect(await (await f.get("/home-stats")).json()).toEqual({
+    firstTaskAt,taskCount:3,turnCount:2,projectCount:1,agentCount:1,
+  });
+  f.turn("other","another");
+  expect(await (await f.get("/home-stats")).json()).toMatchObject({turnCount:3,agentCount:2});
+});
+
 test("signed file authority does not expose task metadata or allow mutations", async () => {
   const f = await fixture();
   const signed = new URL(f.viewer.createWorkspaceUrl(f.cwd)!); signed.searchParams.set("api", "tree");
@@ -274,6 +319,18 @@ test("exposes only the bound Feishu group and caches its name separately from th
   expect(f.getFeishuGroupName).toHaveBeenCalledExactlyOnceWith(chatId);
 });
 
+test("exposes an existing private chat link without looking up its group name", async () => {
+  const f = await fixture();
+  const id = "oc_private", context = `chat_id:${id}`;
+  f.store.recordChatContext(context, "p2p");
+  f.store.attachSessionToContext(context, "task-a");
+  await f.login();
+  const chat = { id, chatType: "p2p", url: `lark://applink.feishu.cn/client/chat/open?openChatId=${id}` };
+  expect((await (await f.get("/task?task=task-a")).json()).task.feishuGroup).toEqual(chat);
+  expect(await (await f.get("/task-feishu-group?task=task-a")).json()).toEqual({ group: chat });
+  expect(f.getFeishuGroupName).not.toHaveBeenCalled();
+});
+
 test("creates a bound Feishu group using the authenticated Workspace owner", async () => {
   const f = await fixture();
   await f.login();
@@ -308,6 +365,10 @@ test("opens typed local paths at their Git root or ordinary directory within the
   const ordinary = await (await open(pathToFileURL(file).href)).json();
   expect(ordinary).toMatchObject({ name: "notes", path: plain, entry: "note #1.txt" });
   expect(await (await open(plain)).json()).toEqual({ id: ordinary.id, name: ordinary.name, path: plain });
+  const locate = (address: string) => f.post("/directory", { address, locateDirectory: true });
+  expect(await (await locate(nested)).json()).toMatchObject({ id: project.id, path: repo, entry: "src" });
+  expect(await (await locate(pathToFileURL(plain).href)).json()).toMatchObject({ path: path.dirname(plain), entry: "notes" });
+  expect((await locate(file)).status).toBe(400);
   expect((await open(path.join(repo, ".git", "config"))).status).toBe(403);
   expect((await open(path.join(plain, "missing.txt"))).status).toBe(404);
   const route = "/directory?local=" + ordinary.id;
@@ -355,6 +416,57 @@ test("recorded directories use the file and Git preview APIs within the authenti
   expect((await f.get(route + "&api=tree")).status).toBe(404);
 }, 20_000);
 
+test("subscription quota requires a grant, follows the stored task or draft and tolerates unavailable Agents", async () => {
+  const f = await fixture();
+  const get = "/agent-quota?task=task-a&agent=other&provider=other";
+  expect((await f.get(get)).status).toBe(401);
+  await f.login();
+  expect((await f.get("/agent-quota?task=hidden-acp")).status).toBe(404);
+  expect(f.controller.controlWorkspaceQuota).not.toHaveBeenCalled();
+  f.store.updateRuntimeSession("task-a", { modelProvider: "cloud" });
+  expect(await (await f.get(get)).json()).toMatchObject({ quota: { plan: "plus" } });
+  expect(f.controller.controlWorkspaceQuota).toHaveBeenLastCalledWith("test-agent", "task-a", "cloud");
+  f.controller.controlWorkspaceQuota.mockRejectedValueOnce(new Error("private details"));
+  expect(await (await f.get("/agent-quota?agent=test-agent&provider=local")).json()).toEqual({ quota: null });
+  expect(f.controller.controlWorkspaceQuota).toHaveBeenLastCalledWith("test-agent", undefined, "local");
+});
+
+test("temporary Workspace tasks and history are visible across requests but never reach the persistent store", async () => {
+  const temporary = new StateStore(":memory:");
+  const f = await fixture({ temporary });
+  await f.login();
+  const input = { request: randomUUID(), agent: "test-agent", title: "Temporary", directory: f.cwd, ephemeral: true };
+  expect((await f.post("/tasks", { ...input, ephemeral: "true" })).status).toBe(400);
+  const { id } = await (await f.post("/tasks", input)).json();
+  expect(id).toMatch(/^sess_tmp_/);
+  expect(await (await f.post("/tasks", input)).json()).toEqual({ id });
+  expect((await f.post("/tasks", { ...input, ephemeral: false })).status).toBe(409);
+  const request = randomUUID();
+  const submitted = await f.post("/operation", { task: id, action: "send", request, text: "In memory",
+    files: [{ name: "private.txt", data: "YWJj" }] });
+  expect(await submitted.json()).toMatchObject({ status: "accepted" });
+  expect(f.store.getSession(id)).toBeUndefined();
+  expect(f.store.workspaceRequest(request)).toBeUndefined();
+  expect(temporary.workspaceRequest(request)?.status).toBe("accepted");
+  const turn = createTurnViewState(id, "tmp-turn", Date.now(), undefined, undefined, f.cwd, "In memory");
+  turn.status = "completed";
+  turn.finalResponse = "Temporary answer";
+  temporary.saveTurnSnapshot(turn.turnId, id, turn);
+  temporary.updateRuntimeSession(id, { lastTurnId: turn.turnId, lastTurnStatus: "completed" });
+  const page = await (await f.get("/task?task=" + id)).json();
+  expect(page).toMatchObject({ task: { id, ephemeral: true }, turns: [{ prompt: "In memory" }] });
+  expect(page.turns[0].previewUrl).toBeUndefined();
+  const listing = await (await f.get("/tasks?project=" + encodeURIComponent(page.task.project.id))).json();
+  expect(listing.items).toEqual(expect.arrayContaining([expect.objectContaining({ id, ephemeral: true }), expect.objectContaining({ id: "task-a" })]));
+  expect((await f.post("/turn-action", { task: id, action: "fork", turn: turn.turnId })).status).toBe(409);
+  const attachment = f.controller.controlSendTaskPrompt.mock.calls[0]![2]!.files![0]!.filePath;
+  expect(attachment).not.toContain(f.images);
+  expect(fs.readFileSync(attachment, "utf8")).toBe("abc");
+  expect(await (await f.get(`/attachment?task=${id}&request=${request}&index=0`)).text()).toBe("abc");
+  await f.service.close();
+  expect(fs.existsSync(attachment)).toBe(false);
+});
+
 test("reads draft Provider models and reserves the first Prompt's task once with the selected settings", async () => {
   const f = await fixture();
   await f.login();
@@ -370,7 +482,7 @@ test("reads draft Provider models and reserves the first Prompt's task once with
   expect(created.status).toBe(201);
   const { id } = await created.json();
   expect((await (await f.post("/tasks", input)).json()).id).toBe(id);
-  expect(f.controller.controlCreateWorkspaceTask).toHaveBeenCalledExactlyOnceWith(id, "owner", "New task", "test-agent", f.cwd, "cloud-model", "high", "cloud", undefined);
+  expect(f.controller.controlCreateWorkspaceTask).toHaveBeenCalledExactlyOnceWith(id, "owner", "New task", "test-agent", f.cwd, "cloud-model", "high", "cloud", undefined, undefined);
   expect(f.store.getSession(id)?.modelProvider).toBe("cloud");
   expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
   expect(await (await f.get("/task-settings?task=" + id)).json()).toMatchObject({ model: "cloud-model", thinking: "high", provider: "cloud" });
@@ -378,11 +490,37 @@ test("reads draft Provider models and reserves the first Prompt's task once with
   expect(f.controller.controlTaskSettings).toHaveBeenLastCalledWith(id, "thinking", "high", { quiet: true });
 });
 
+test("switches a task's Provider in place and clones to a different Agent once with the requested settings", async () => {
+  const f = await fixture();
+  await f.login();
+  const agents = [{ name: "test-agent", title: "Test Agent" }, { name: "other-agent", title: "Other Agent" }];
+  f.controller.controlWorkspaceAgents.mockReturnValue({ agents, defaultAgent: "test-agent" });
+  expect(await (await f.get("/task-settings?task=task-a")).json()).toMatchObject({
+    agent: "test-agent", agents, providers: [{ id: "local" }, { id: "cloud" }],
+  });
+  expect((await f.post("/task-settings", { task: "task-a", setting: "provider", value: "cloud" })).status).toBe(200);
+  expect(f.controller.controlTaskSettings).toHaveBeenLastCalledWith("task-a", "provider", "cloud", { quiet: true });
+  const input = { task: "task-a", request: randomUUID(), agent: "other-agent", provider: "cloud", model: "cloud-model", thinking: "high" };
+  expect((await f.post("/task-clone", { ...input, agent: "test-agent" })).status).toBe(409);
+  expect((await f.post("/task-clone", { ...input, request: randomUUID(), provider: "unknown" })).status).toBe(400);
+  expect((await f.post("/task-clone", { ...input, request: randomUUID(), model: "model-a" })).status).toBe(400);
+  expect((await f.post("/task-clone", { ...input, request: randomUUID(), thinking: "unknown" })).status).toBe(400);
+  expect(f.controller.controlCloneWorkspaceTask).not.toHaveBeenCalled();
+  const response = await f.post("/task-clone", input);
+  expect(response.status).toBe(201);
+  const { id } = await response.json();
+  expect(await (await f.post("/task-clone", input)).json()).toEqual({ id });
+  expect((await f.post("/task-clone", { ...input, model: "model-a" })).status).toBe(409);
+  expect(f.controller.controlCloneWorkspaceTask).toHaveBeenCalledExactlyOnceWith("task-a", id, "owner", "other-agent",
+    { modelProvider: "cloud", model: "cloud-model", reasoningEffort: "high" });
+  expect(f.store.getSession("task-a")?.agentName).toBe("test-agent");
+});
+
 test("creates a draft with recorded source settings without requiring a fresh catalog and retains its permission mode on overrides", async () => {
   const f = await fixture();
   await f.login();
   f.store.updateRuntimeSession("task-a", { modelProvider:"source-provider", model:"source-model", reasoningEffort:"high", permissionMode:"confirm" });
-  const input = { sourceTask:"task-a", request:randomUUID(), title:"Follow-up", agent:"test-agent", directory:f.cwd,
+  const input = { sourceTask:"task-a", request:randomUUID(), agent:"test-agent", directory:f.cwd,
     provider:"source-provider", model:"source-model", thinking:"high" };
   const created = await f.post("/tasks", input);
   expect(created.status).toBe(201);
@@ -390,6 +528,7 @@ test("creates a draft with recorded source settings without requiring a fresh ca
   expect(f.controller.controlWorkspaceDraftSettings).not.toHaveBeenCalled();
   expect(f.store.getSession(id)).toMatchObject({ cwd:f.cwd, agentName:"test-agent", modelProvider:"source-provider", model:"source-model",
     reasoningEffort:"high", permissionMode:"confirm" });
+  expect(f.store.getSession(id)?.title).toBeUndefined();
   const changed = { ...input, request:randomUUID(), provider:"cloud", model:"cloud-model" };
   expect((await f.post("/tasks", { ...changed, model:"invalid" })).status).toBe(400);
   const override = await f.post("/tasks", changed);
@@ -468,6 +607,31 @@ test("persists directory panel tabs per task across logins and keeps closed-tab 
   expect(closed.active).toBe(registered.active);
   expect(await panel("task-a")).toEqual(closed);
   expect((await preview("task-a")).status).toBe(200);
+});
+
+test("keeps rendered HTML inside the authenticated task directory", async () => {
+  const f = await fixture();
+  const directory = "b".repeat(32), source = "<h1>Task directory preview</h1>";
+  const root = path.join(f.cwd, "docs");
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(root, "page.html"), source);
+  fs.writeFileSync(path.join(f.cwd, "outside.html"), "<h1>Outside the directory</h1>");
+  f.store.setTaskMetadata("task-a", "directory", directory, root);
+  await f.login();
+  const response = await f.get(`/directory?task=task-a&directory=${directory}&api=file&entry=page.html`);
+  expect(response.status).toBe(200);
+  const { html } = await response.json();
+  const frame = parseHTML(html).document.querySelector("iframe")!;
+  const target = new URL(frame.getAttribute("src")!, f.base);
+  expect(target.pathname).toBe(new URL(f.base + "/directory").pathname);
+  expect(target.searchParams.get("directory")).toBe(directory);
+  expect(target.searchParams.get("task")).toBe("task-a");
+  expect((await f.get("/directory" + target.search, false)).status).toBe(401);
+  const rendered = await f.get("/directory" + target.search);
+  expect(rendered.status).toBe(200);
+  expect(await rendered.text()).toBe(source);
+  target.searchParams.set("entry", "../outside.html");
+  expect((await f.get("/directory" + target.search)).status).toBe(403);
 });
 
 test("ends a task directory live stream when its registration is removed", async () => {
@@ -778,6 +942,28 @@ test("pages the removed turns from repeated resets separately from the current b
   expect((await f.post("/turn-action", { task: "task-a", turn: "old-0", action: "reset" })).status).toBe(404);
 });
 
+test("loads a short initial task page through both focus and HTTP and retains older history", async () => {
+  const f = await fixture(), now = Date.now();
+  const ids = Array.from({length: 12}, (_, index) => "entry-"+index);
+  for (const [index, id] of ids.entries()) f.turn("task-a", id, ids[index-1], "completed", now+index);
+  await f.login();
+  const readTurn = vi.spyOn(f.store, "workspaceTurnText");
+  const initial = await (await f.get("/task?task=task-a&initial=1")).json();
+  expect(initial).toMatchObject({head: "entry-11", more: true});
+  expect(initial.turns.map(({ id }: { id: string }) => id)).toEqual(ids.slice(-4));
+  expect(readTurn).toHaveBeenCalledTimes(4);
+  const older = await (await f.get("/task?task=task-a&before=entry-8")).json();
+  expect(older.turns.map(({ id }: { id: string }) => id)).toEqual(ids.slice(0, -4));
+  expect(older.more).toBe(false);
+  const page = randomUUID(), reader = (await f.get(`/events?page=${page}`)).body!.getReader();
+  try {
+    await reader.read();
+    const focused = await (await f.post("/focus", { page, task: "task-a", generation: 1, anchor: "entry-6", initial: true })).json();
+    expect(focused).toMatchObject({head: "entry-11", anchored: true, more: true, generation: 1});
+    expect(focused.turns.map(({ id }: { id: string }) => id)).toEqual(ids.slice(3, 7));
+  } finally { await reader.cancel(); }
+});
+
 test("pages newer turns from the anchor in order through count and byte limits", async () => {
   const f = await fixture(), time = Date.now();
   const ids = Array.from({ length: 48 }, (_, index) => `turn-${index}`);
@@ -834,7 +1020,7 @@ test("renders each conversation table inside its own keyboard-accessible scroll 
   expect(regions[1]!.querySelector('td a[data-chat-file="file.txt"]')?.textContent).toBe("打开文件");
 });
 
-test("renders image-only prompts, steering attachments, and Agent Markdown images from bounded local sources", async () => {
+test("renders local images across task directories in prompts, steering, commentary and answers", async () => {
   const f = await fixture();
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jC9sAAAAASUVORK5CYII=";
   const bytes = Buffer.from(png, "base64");
@@ -844,18 +1030,20 @@ test("renders image-only prompts, steering attachments, and Agent Markdown image
   fs.mkdirSync(f.images);
   fs.mkdirSync(path.join(f.cwd, ".git"));
   fs.writeFileSync(cached, screenshot);
+  fs.writeFileSync(path.join(f.cwd, "retina.png"), screenshot);
   for (const file of [project, outside, path.join(f.cwd, ".git", "private.png")]) fs.writeFileSync(file, bytes);
   fs.symlinkSync(f.root, linked, process.platform === "win32" ? "junction" : "dir");
   const turn = f.turn("task-a", "images");
   turn.prompt = "";
-  turn.promptImagePaths = [cached, cached];
+  turn.promptImagePaths = [cached, cached, outside];
   turn.activities = [
     { kind: "user", id: "steer-image", text: "", localImagePaths: [project, outside] },
-    { kind: "assistant", id: "comment-image", text: "![进度](<示例 图.png>)" },
+    { kind: "assistant", id: "comment-image", text: `![进度](${pathToFileURL(outside).href})` },
   ];
   turn.finalResponse = [
-    "![相对路径](<示例 图.png>)", "![已删除](deleted.png)", "![跳转目录](linked/private.png)",
+    "![相对路径](<示例 图.png>)", "![高清图](retina.png)", "![已删除](deleted.png)", "![跳转目录](linked/private.png)",
     "![Git 内部](.git/private.png)", "![非图片](file.txt)", "![项目外](../private.png)",
+    `![生成图片 1](<${outside.split(path.sep).join("/")}>)`,
     "![远程](https://example.test/tracker.png)", `![内嵌](data:image/png;base64,${png})`, '<img src="https://example.test/raw">',
   ].join("\n\n");
   f.store.saveTurnSnapshot(turn.turnId, "task-a", turn);
@@ -864,18 +1052,23 @@ test("renders image-only prompts, steering attachments, and Agent Markdown image
   const route = (src: string) => src.slice(new URL(f.base).pathname.length);
   const { document } = parseHTML(data.answer.html);
   const image = (alt: string) => route(document.querySelector(`img[alt="${alt}"]`)!.getAttribute("src")!);
-  expect(data.promptImages).toHaveLength(1);
-  expect(data.timeline[0]).toMatchObject({ id: "steer-image", kind: "user", text: "", images: [expect.any(String), null] });
-  expect(data.timeline[1].rich.html).toContain('alt="进度"');
+  expect(data.promptImages).toHaveLength(2);
+  expect(data.timeline[0]).toMatchObject({ id: "steer-image", kind: "user", text: "", images: [expect.any(String), data.promptImages[1]] });
+  expect(parseHTML(data.timeline[1].rich.html).document.querySelector('img[alt="进度"]')?.getAttribute("src")).toBe(data.promptImages[1]);
   expect(data.answer.html).not.toContain('src="https://example.test/');
   expect(document.querySelector('img[alt="内嵌"]')?.getAttribute("src")).toBe(`data:image/png;base64,${png}`);
-  expect(document.body.textContent || document.toString()).toContain("图片不可用：项目外");
+  expect(image("项目外")).toBe(route(data.promptImages[1]));
+  expect(image("生成图片 1")).toBe(image("项目外"));
+  expect((await f.get(image("项目外"), false)).status).toBe(401);
+  expect((await f.get(image("项目外").replace("private.png", "other.png"))).status).toBe(403);
+  expect((await f.get(image("项目外").replace("task-a", "task-b"))).status).toBe(403);
   const attachment = route(data.promptImages[0]);
   expect(attachment).toMatch(/#size=160x80$/u);
+  expect(image("高清图")).toMatch(/#size=160x80$/u);
   expect(data.timeline[0].images[0]).not.toContain("#size=");
   expect((await f.get(attachment, false)).status).toBe(401);
   expect((await f.get(attachment, true, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
-  for (const resource of [attachment, route(data.timeline[0].images[0]), image("相对路径")]) {
+  for (const resource of [attachment, route(data.timeline[0].images[0]), image("相对路径"), image("生成图片 1")]) {
     const response = await f.get(resource);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("image/png");
@@ -890,11 +1083,38 @@ test("renders image-only prompts, steering attachments, and Agent Markdown image
   expect((await f.get(image("相对路径").replace("task-a", "task-b"))).status).toBe(403);
   await f.post("/logout", {});
   expect((await f.get(attachment)).status).toBe(401);
+  expect((await f.get(image("项目外"))).status).toBe(401);
+});
+
+test("only an authenticated Workspace follows external local links in Markdown files", async () => {
+  const f = await fixture();
+  const png = path.join(f.root, "生成 图片.png"), text = path.join(f.root, "notes.txt");
+  const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jC9sAAAAASUVORK5CYII=", "base64");
+  fs.writeFileSync(png, bytes);
+  fs.writeFileSync(text, "one\ntwo");
+  fs.writeFileSync(path.join(f.cwd, "doc.md"), `![生成图片](<../生成 图片.png>) [打开](${pathToFileURL(text).href}#L2)`);
+  const doc = new URL(f.viewer.createWorkspaceUrl(f.cwd)!);
+  doc.searchParams.set("api", "file");
+  doc.searchParams.set("entry", "doc.md");
+  const render = async (headers?: Record<string, string>) => parseHTML((await (await fetch(doc, { headers })).json()).html).document;
+  expect((await render()).querySelector("img[src],a[data-workspace-entry]")).toBeNull();
+  const { sessionCookie } = await f.login();
+  const Cookie = sessionCookie.split(";")[0]!;
+  const document = await render({ Cookie });
+  expect(document.querySelector("a")?.getAttribute("data-workspace-entry")).toBe(text);
+  expect(document.querySelector("a")?.getAttribute("href")).toBe("#L2");
+  const src = new URL(document.querySelector("img")!.getAttribute("src")!, doc);
+  expect(src.searchParams.get("entry")).toBe(png);
+  expect((await fetch(src)).status).toBe(401);
+  expect(Buffer.from(await (await fetch(src, { headers: { Cookie } })).arrayBuffer())).toEqual(bytes);
+  src.searchParams.set("entry", text);
+  expect((await fetch(src, { headers: { Cookie } })).status).toBe(403);
+  expect((await render({ Cookie, "Sec-Fetch-Site": "cross-site" })).querySelector("img[src],a[data-workspace-entry]")).toBeNull();
 });
 
 test.each([false, true])("serves only the recorded view_image file through an authenticated link (journal: %s)", async (journaled) => {
   const f = await fixture(), turn = f.turn("task-a", "tool-image");
-  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4AQAAAADkzUKM1+", "base64");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4AQAAAADkzUKKAAAACXBIWXMAABYlAAAWJQFJUiTwAAAAGklEQVR4nO3BMQEAAADCoPVPbQsvoAAAAOBnDogAARwZszIAAAAASUVORK5CYII=", "base64");
   const file = path.join(f.root, "old screenshot #1.png");
   const relative = path.relative(f.cwd, file);
   fs.writeFileSync(file, png);
@@ -914,6 +1134,7 @@ test.each([false, true])("serves only the recorded view_image file through an au
   const { image } = await (await f.get(route + "image")).json();
   expect(image.path).toBe(file);
   const src = new URL(image.src, f.base);
+  expect(src.hash).toBe("#size=160x80");
   const request = () => f.get(src.href.slice(f.base.length));
   expect((await f.get(src.href.slice(f.base.length), false)).status).toBe(401);
   const response = await request();
@@ -930,6 +1151,42 @@ test.each([false, true])("serves only the recorded view_image file through an au
   fs.unlinkSync(file);
   expect((await request()).status).toBe(404);
   expect((await (await f.get(route + "image")).json()).image.path).toBe(file);
+});
+
+test.each([false, true])("previews images from completed TraeX Read tools (journal: %s)", async (journaled) => {
+  const f = await fixture(), turn = f.turn("task-a", "traex-read");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4AQAAAADkzUKM1+", "base64");
+  const image = path.join(f.root, "read screenshot #1.PNG");
+  const secondImage = path.join(f.root, "another screenshot.png");
+  fs.writeFileSync(image, png);
+  fs.writeFileSync(secondImage, png);
+  const command = [`Read ${image}`, "Read src/file.ts", `Read ${path.relative(f.cwd, secondImage)}`].join("\n");
+  const tool = { id: "read", kind: "command", title: command, command, status: "completed" as const };
+  turn.activities = [
+    { kind: "tool", id: tool.id, tool },
+    { kind: "tool", id: "failed", tool: { ...tool, id: "failed", status: "failed" } },
+    { kind: "tool", id: "shell", tool: { ...tool, id: "shell", command: `Write-Output "Read ${image}"` } },
+  ];
+  if (journaled) {
+    f.store.previews.seed({ ...turn, activities: turn.activities.slice(1) });
+    f.store.previews.event({ sessionId: "task-a", turnId: turn.turnId, type: "tool_started", tool: { ...tool, status: "running" } });
+    f.store.previews.event({ sessionId: "task-a", turnId: turn.turnId, type: "tool_updated", tool });
+    f.store.previews.flush(turn.turnId);
+  }
+  f.store.saveTurnSnapshot(turn.turnId, "task-a", { ...turn,
+    activities: journaled ? turn.activities.slice(1) : turn.activities, previewJournal: journaled });
+  await f.login();
+  const route = "/tool?task=task-a&turn=traex-read&tool=";
+  const detail = await (await f.get(route + "read")).json();
+  expect(detail.command).toBe(command);
+  expect(detail.images.map((entry: { path: string }) => entry.path)).toEqual([image, secondImage]);
+  const src = new URL(detail.images[0].src, f.base);
+  const response = await f.get(src.href.slice(f.base.length));
+  expect(response.headers.get("content-type")).toBe("image/png");
+  expect(Buffer.from(await response.arrayBuffer())).toEqual(png);
+  for (const tool of ["read&offset=1", "failed", "shell"]) {
+    expect(await (await f.get(route + tool)).json()).not.toHaveProperty("images");
+  }
 });
 
 test("preserves message and execution order without sending reasoning bodies or tool output until requested", async () => {
@@ -1181,6 +1438,30 @@ test("serves live plans, normalized file stats, full Markdown and actions for th
   expect(await (await action("reset")).json()).toEqual({ id: "task-a" });
   expect(f.controller.controlResetTaskToTurn).toHaveBeenCalledExactlyOnceWith("task-a", "earlier", { quiet: true });
   expect((await action("fork", "task-a", "latest")).status).toBe(404);
+});
+
+test("edits a saved prompt with its original attachments, deduplicates requests, and rejects stale history", async () => {
+  const f = await fixture(); await f.login();
+  const originalRequest = randomUUID();
+  const quote = {kind:"reference",source:{label:"Conversation"},quote:"Original reference"};
+  expect(await (await f.post("/operation",{action:"send",task:"task-a",request:originalRequest,text:"Original",
+    files:[{name:"notes.txt",data:Buffer.from("notes").toString("base64")}],quotes:[quote]})).json()).toMatchObject({status:"accepted"});
+  const original = f.turn("task-a","original");
+  original.promptRequestId = originalRequest;
+  f.store.saveTurnSnapshot(original.turnId,"task-a",original);
+  f.turn("task-a","later",original.turnId);
+  const history = await (await f.get("/task?task=task-a")).json();
+  expect(history.turns[0]).toMatchObject({id:"original",editText:"Original"});
+  const payload = {task:"task-a",turn:"original",head:"later",request:randomUUID(),text:"Edited"};
+  expect((await f.post("/prompt-edit",{...payload,head:"original"})).status).toBe(409);
+  expect((await f.post("/prompt-edit",{...payload,message:"missing"})).status).toBe(404);
+  expect(await (await f.post("/prompt-edit",payload)).json()).toMatchObject({status:"accepted"});
+  expect(await (await f.post("/prompt-edit",payload)).json()).toMatchObject({status:"accepted"});
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledTimes(2);
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenLastCalledWith("task-a","Edited",expect.objectContaining({
+    edit:{turn:"original",head:"later"},files:[{fileName:"notes.txt",filePath:expect.any(String)}],quotes:[quote],
+  }));
+  expect(await (await f.get("/attachment?task=task-a&request="+payload.request+"&index=0")).text()).toBe("notes");
 });
 
 test.each([false, true])("returns a tool's own file paths and highlights available patches with journal=%s", async (journal) => {
@@ -1448,6 +1729,91 @@ test("edits queued messages in place while retaining files, images and the origi
   expect(f.store.listQueuedPrompts("task-a").map(item => item.promptId)).toEqual(["following"]);
 });
 
+test("Workspace pet access requires a valid origin, login and CSRF token", async () => {
+  const pet = { request: vi.fn(async () => ({ status: "ready" })), chatStarted: vi.fn(), close: vi.fn() };
+  const f = await fixture({ pet });
+  const open = { op: "open" };
+  expect((await f.post("/pet", open)).status).toBe(401);
+  await f.login();
+  expect((await f.post("/pet", open, { "x-workspace-csrf": "wrong" })).status).toBe(403);
+  expect((await f.post("/pet", open, { Origin: "https://elsewhere.invalid" })).status).toBe(403);
+  expect(pet.request).not.toHaveBeenCalled();
+  expect(await (await f.post("/pet", open)).json()).toEqual({ status: "ready" });
+  expect(pet.request).toHaveBeenCalledWith(open, {
+    towns: expect.arrayContaining([expect.objectContaining({ id: "task-b", title: "task-b" })]),
+  });
+  expect(JSON.stringify(pet.request.mock.calls)).not.toContain("hidden-acp");
+  const tick = { op: "tick", city: "hidden-acp", active: true };
+  await f.post("/pet", tick);
+  expect(pet.request).toHaveBeenLastCalledWith(tick, {});
+});
+
+test("Workspace pet receives only task activity summaries for accessible tasks without changing focus", async () => {
+  const f = await fixture();
+  await f.login();
+  const response = await f.get("/events?page=" + randomUUID());
+  const reader = response.body!.getReader(), decoder = new TextDecoder();
+  try {
+    expect(decoder.decode((await reader.read()).value)).toContain("event: sync");
+    for (const sessionId of ["hidden-acp", "task-b"]) {
+      const turnId = sessionId + "-test";
+      f.store.previews.event({ type:"turn_started", sessionId, turnId, startedAt:Date.now() });
+      f.store.previews.event({ type:"turn_completed", sessionId, turnId, finalResponse:"private answer" });
+    }
+    let buffer = "";
+    while (!buffer.includes("turn_completed")) {
+      const packet = await reader.read();
+      if (packet.done) throw new Error("Stream closed before the task finished");
+      buffer += decoder.decode(packet.value, { stream: true });
+    }
+    const activity = buffer.split("\n\n").filter(packet => packet.includes("event: task-activity\n"))
+      .map(packet => JSON.parse(packet.split("\ndata: ")[1]!));
+    expect(activity).toEqual([
+      { type:"turn_started", id:"task-b", title:"task-b" },
+      { type:"turn_completed", id:"task-b", title:"task-b" },
+    ]);
+  } finally { await reader.cancel(); }
+});
+
+test("streams journal text in batches without waiting for the periodic Workspace poll", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    const f = await fixture();
+    const running = f.turn("task-a", "live-text", undefined, "running");
+    f.store.previews.seed(running);
+    await f.login();
+    const page = randomUUID(), response = await f.get(`/events?page=${page}`);
+    reader = response.body!.getReader();
+    expect((await f.post("/focus", { page, task: "task-a", generation: 1 })).status).toBe(200);
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const nextTail = async () => {
+      for (;;) {
+        const boundary = buffer.indexOf("\n\n");
+        if (boundary < 0) {
+          const packet = await reader!.read();
+          if (packet.done) throw new Error("The Workspace stream closed before its text update.");
+          buffer += decoder.decode(packet.value, { stream: true });
+          continue;
+        }
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        if (frame.includes("\nevent: tail\n")) return JSON.parse(frame.split("\ndata: ")[1]!);
+      }
+    };
+    const append = (text: string) => f.store.previews.event({ type: "agent_text_delta", sessionId: "task-a", turnId: running.turnId, text });
+    append("First part");
+    append(" of the reply");
+    expect(await nextTail()).toMatchObject({ generation: 1, value: { turn: { answer: { html: "<p>First part of the reply</p>\n" } } } });
+    append(" is ready.");
+    expect(await nextTail()).toMatchObject({ generation: 1, value: { turn: { answer: { html: "<p>First part of the reply is ready.</p>\n" } } } });
+  } finally {
+    await reader?.cancel();
+    vi.useRealTimers();
+  }
+});
+
 test("streams the shared task queue after local and Workspace enqueues and cancellation", async () => {
   const f = await fixture();
   await f.login();
@@ -1509,9 +1875,53 @@ test("enables and lists schedules scoped to the selected Workspace task", async 
   const job = await response.json();
   expect(job).toMatchObject({name:"Build check",prompt:"Check build",status:"enabled",nextRunAt:Date.parse(at)});
   expect(await (await f.post("/schedules",input)).json()).toEqual(job);
-  expect(await (await f.get("/schedules?task=task-a")).json()).toEqual({jobs:[job],more:false});
-  expect(await (await f.get("/schedules?task=task-b")).json()).toEqual({jobs:[],more:false});
+  expect(await (await f.get("/schedules?task=task-a")).json()).toEqual({jobs:[job],more:false,summary:{count:1,unreadFailure:false}});
+  expect(await (await f.get("/schedules?task=task-b")).json()).toEqual({jobs:[],more:false,summary:{count:0,unreadFailure:false}});
   expect(f.store.schedules.get(job.id)).toMatchObject({localSessionId:"task-a",contextKey:"chat_id:private",ownerId:"owner"});
+});
+
+test("streams schedule counts and preserves unread failures until their own runs are viewed", async () => {
+  const f = await fixture(); await f.login();
+  const schedules = f.store.schedules, task = "task-a";
+  const spec = {name:"Build check",prompt:"Check build",cron:"0 9 * * *",timeZone:"UTC"};
+  const target = {localSessionId:task,contextKey:"chat_id:private",ownerId:"owner"};
+  const first = schedules.create(spec,target), second = schedules.create(spec,target);
+  schedules.create(spec,{...target,ownerId:"another-owner"});
+  const dispatch = (job: typeof first) => schedules.dispatch(job,Date.now(),Date.now(),{manual:true})!;
+  const older = dispatch(first);
+  for (let index = 0; index < 10; index++) schedules.finish(dispatch(first).id,"completed");
+  const newer = dispatch(second);
+  const page = randomUUID(), reader = (await f.get(`/events?page=${page}`)).body!.getReader(), decoder = new TextDecoder();
+  const next = async (text: string) => {
+    let buffer = "";
+    while (!buffer.includes(text)) {
+      const packet = await reader.read();
+      if (packet.done) throw new Error("Workspace stopped streaming schedule updates");
+      buffer += decoder.decode(packet.value,{stream:true});
+    }
+  };
+  const getRuns = async (job: string) => (await f.get(`/schedules/runs?task=${task}&job=${job}`)).json();
+  const view = (job: string, runs: string[], targetTask = task) => f.post("/schedules/runs/viewed",{task:targetTask,job,runs});
+  try {
+    await next("event: sync");
+    const focused = await (await f.post("/focus",{page,task,generation:1})).json();
+    expect(focused.task.scheduleSummary).toEqual({count:2,unreadFailure:false});
+    schedules.finish(older.id,"failed","An older failure");
+    schedules.finish(newer.id,"failed","A second failed plan");
+    await next('"scheduleSummary":{"count":2,"unreadFailure":true}');
+    const runs = await getRuns(first.id);
+    expect(runs.runs[0]).toMatchObject({id:older.id,status:"failed"});
+    expect(runs.unread).toEqual([older.id]);
+    expect((await getRuns(first.id)).unread).toEqual([older.id]);
+    expect((await view(first.id,[older.id],"task-b")).status).toBe(404);
+    expect(await (await view(first.id,[newer.id])).json()).toEqual({remaining:1,summary:{count:2,unreadFailure:true}});
+    expect(await (await view(first.id,[older.id])).json()).toEqual({remaining:0,summary:{count:2,unreadFailure:true}});
+    expect(await (await view(second.id,[newer.id])).json()).toEqual({remaining:0,summary:{count:2,unreadFailure:false}});
+    await next('"scheduleSummary":{"count":2,"unreadFailure":false}');
+    const another = dispatch(first);
+    schedules.finish(another.id,"failed");
+    expect((await getRuns(first.id)).unread).toEqual([another.id]);
+  } finally { await reader.cancel(); }
 });
 
 test("immediately sends the chosen queued message once using the server's saved prompt", async () => {
@@ -1545,39 +1955,148 @@ test("renames Workspace tasks through the authenticated session controller", asy
   expect(f.store.getSession("task-a")?.title).toBe("Renamed task");
 });
 
-test("persists authenticated Workspace pins alongside the regular project list", async () => {
+test("archives only the designated task through the authenticated Workspace action", async () => {
   const f = await fixture();
-  const pin = { task: "task-a", pinned: true };
-  expect((await f.post("/task-pin", pin)).status).toBe(401);
+  const input = { task: "task-a" };
+  expect((await f.post("/task-archive", input)).status).toBe(401);
   await f.login();
-  expect((await f.post("/task-pin", pin, { "x-workspace-csrf": "wrong" })).status).toBe(403);
-  expect((await f.post("/task-pin", { ...pin, task: "hidden-acp" })).status).toBe(404);
-  const project = (await (await f.get("/tasks")).json()).groups[0];
+  expect((await f.post("/task-archive", input, { "x-workspace-csrf": "wrong" })).status).toBe(403);
+  expect((await f.post("/task-archive", { task: "hidden-acp" })).status).toBe(404);
+  expect(f.controller.controlArchiveTask).not.toHaveBeenCalled();
+  f.controller.controlArchiveTask.mockRejectedValueOnce(new Error("任务正在执行，无法归档。"));
+  expect((await f.post("/task-archive", input)).status).toBe(409);
+  expect(f.store.getSession("task-a")?.status).toBe("ready");
+  const response = await f.post("/task-archive", input);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ status: "closed" });
+  expect(f.controller.controlArchiveTask).toHaveBeenLastCalledWith("task-a", "workspace");
+  expect(f.store.getSession("task-a")?.status).toBe("closed");
+  expect(f.store.getSession("task-b")?.status).toBe("ready");
+  const { groups: [project] } = await (await f.get("/tasks?archived=1")).json();
+  expect((await (await f.get("/tasks?archived=1&project=" + project.id)).json()).items)
+    .toMatchObject([{ id: "task-a", status: "closed" }]);
+});
+
+test("ignores legacy Workspace pins without removing tasks from projects or Recently used", async () => {
+  const f = await fixture();
+  await f.login();
+  const savedPin = new Date().toISOString();
+  f.store.setTaskMetadata("task-a", "workspace-task-pin", "pinned", savedPin);
+  f.store.audit("chat_id:private", "task_prompt_sent", { localSessionId: "task-a", source: "cli" });
   const groups = async (query = "") => (await f.get(`/tasks${query}`)).json();
-  const projectTasks = async () => (await f.get(`/tasks?project=${encodeURIComponent(project.id)}`)).json();
-  const before = await projectTasks();
+  const before = await groups();
+  expect(before).not.toHaveProperty("pinned");
+  expect(before.recent).toMatchObject([{ id: "task-a", title: "task-a" }]);
+  const project = encodeURIComponent(before.groups[0].id);
+  const projectTasks = async (extra = "") => (await groups(`?project=${project}${extra}`)).items as { id: string }[];
+  expect(await projectTasks()).toEqual(expect.arrayContaining([expect.objectContaining({ id: "task-a" })]));
+  expect((await f.post("/task-pin", { task: "task-a", pinned: false })).status).toBe(404);
+  expect(f.store.getTaskMetadata("task-a", "workspace-task-pin", "pinned")).toBe(savedPin);
 
-  expect(await (await f.post("/task-pin", pin)).json()).toEqual({ pinned: true });
-  expect(await (await f.post("/task-pin", pin)).json()).toEqual({ pinned: true });
-  expect((await groups()).pinned).toMatchObject([{ id: "task-a", title: "task-a" }]);
-  expect(await projectTasks()).toEqual(before);
-  expect((await groups("?q=task-b")).pinned).toEqual([]);
-  expect((await groups("?q=task-a")).pinned).toHaveLength(1);
+  const assertHasQueuedPrompts = async (hasQueuedPrompts: boolean) => {
+    expect((await groups()).recent).toMatchObject([{ id: "task-a", hasQueuedPrompts }]);
+    expect((await projectTasks()).find(task => task.id === "task-a")).toMatchObject({ hasQueuedPrompts });
+  };
+  f.store.enqueuePrompt({promptId:"list-queue",localSessionId:"task-a",contextKey:"chat_id:private",text:"Queued prompt"});
+  await assertHasQueuedPrompts(true);
+  const finish = f.store.trackQueuedPromptDispatch(f.store.takeNextQueuedPrompt("task-a")!);
+  await assertHasQueuedPrompts(true);
+  finish();
+  await assertHasQueuedPrompts(false);
 
-  await f.post("/logout", {});
-  await f.login();
-  expect((await groups()).pinned).toHaveLength(1);
   f.store.archiveSession("task-a");
-  expect((await groups()).pinned).toEqual([]);
-  expect((await groups("?archived=1")).pinned).toMatchObject([{ id: "task-a", status: "closed" }]);
-  expect(await (await f.post("/task-pin", { ...pin, pinned: false })).json()).toEqual({ pinned: false });
-  expect((await groups("?archived=1")).pinned).toEqual([]);
+  expect((await groups()).recent).toEqual([]);
+  expect((await groups("?archived=1"))).not.toHaveProperty("pinned");
+  expect((await projectTasks("&archived=1")).find(task => task.id === "task-a")).toMatchObject({ status: "closed" });
+});
+
+test("ranks recently used tasks by actual messages and returns more on request within the seven-day window", async () => {
+  const f = await fixture();
+  await f.login();
+  const catalog = async (query = "") => (await (await f.get(`/tasks${query}`)).json()) as {
+    recent: { id: string; lastUsedAt: string }[]; recentMore: boolean;
+  };
+  const rows = async (query = "") => (await catalog(query)).recent;
+  const recent = async (query = "") => (await rows(query)).map(item => item.id);
+  expect(await recent()).toEqual([]);
+
+  const now = Date.now(), day = 24 * 60 * 60_000, hour = day / 24;
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    for (const id of ["heavy", "frequent", "fresh", "one", "extra", "sixth", "expired", "archived"]) {
+      f.store.createSession({ localSessionId: id, contextKey: "chat_id:private", agentName: "test-agent", cwd: path.join(f.root, "another"), status: "ready" });
+      f.store.updateRuntimeSession(id, { runtimeKind: "codex", title: id });
+    }
+    const record = (task: string, times: number, at: number) => {
+      vi.setSystemTime(at);
+      for (let i = 0; i < times; i++) f.store.audit("chat_id:private", "task_prompt_sent", { localSessionId: task, source: "cli" });
+    };
+    record("expired", 8, now - 7 * day - 1);
+    record("heavy", 40, now - 2 * day);
+    record("archived", 4, now);
+    record("frequent", 3, now - 2 * hour);
+    record("extra", 1, now - 5 * day);
+    record("sixth", 1, now - 6 * day);
+    record("one", 1, now - 6 * hour);
+    record("fresh", 1, now - hour);
+    record("hidden-acp", 10, now);
+    vi.setSystemTime(now);
+    f.store.archiveSession("archived");
+    f.store.setTaskMetadata("task-a", "workspace-task-usage", "owner", JSON.stringify(Array(20).fill(now)));
+    expect((await f.get("/task?task=task-a&initial=1")).ok).toBe(true);
+    const ranked = ["frequent", "fresh", "one", "heavy", "extra"];
+    expect(await recent()).toEqual(ranked);
+    expect((await catalog()).recentMore).toBe(true);
+    expect(await recent("?recent=all")).toEqual([...ranked,"sixth"]);
+    expect((await catalog("?recent=all")).recentMore).toBe(false);
+    expect((await rows())[0]).toMatchObject({ id: "frequent", lastUsedAt: new Date(now - 2 * hour).toISOString() });
+    expect(await catalog("?recent=all&q=task-a")).toMatchObject({recent:[],recentMore:false});
+    expect(await catalog("?recent=all&archived=1")).toMatchObject({recent:[],recentMore:false});
+    await f.post("/logout", {});
+    await f.login();
+    expect(await recent()).toEqual(ranked);
+    vi.setSystemTime(now + 2 * day + 1);
+    await f.login();
+    expect(await recent()).toEqual(ranked.slice(0, -1));
+    expect((await catalog()).recentMore).toBe(false);
+  } finally { vi.useRealTimers(); }
+});
+
+test("refreshes Recently used in an open Workspace after a message without a task metadata change", async () => {
+  const f = await fixture(); await f.login();
+  const response = await f.get(`/events?page=${randomUUID()}`);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const nextCatalogue = async () => {
+    for (;;) {
+      const end = buffer.indexOf("\n\n");
+      if (end >= 0) {
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        if (frame.includes("\nevent: tasks\n")) return;
+      } else {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error("Workspace stream ended before its catalogue update");
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
+    }
+  };
+  try {
+    await nextCatalogue();
+    const updatedAt = f.store.getSession("task-b")?.updatedAt;
+    f.store.audit("chat_id:private", "task_prompt_sent", { localSessionId: "task-b", source: "cli" });
+    await nextCatalogue();
+    expect((await (await f.get("/tasks")).json()).recent).toMatchObject([{ id: "task-b", updatedAt, lastUsedAt: expect.any(String) }]);
+  } finally { await reader.cancel(); }
 });
 
 test("stores inline quotes for chat history, queue edits, and scheduled prompts without writing attachment files", async () => {
   const f = await fixture(); await f.login();
   const task = "task-a", quotes: PromptQuote[] = [
     {kind:"annotation",source:{path:"/project/file.txt",line:"1",wholeLines:true},quote:"old line",note:"Explain this line"},
+    {kind:"annotation",source:{path:"/project/file.txt",line:"2",wholeLines:true},quote:"",note:"Keep this separator"},
+    {kind:"reference",source:{path:"/project/file.txt",line:"2",wholeLines:true}},
     {kind:"reference",source:{label:"Documentation",url:"https://example.test/docs"}},
     {kind:"reference",source:{path:"/project/src",directory:true}},
     {kind:"reference",source:{sessionId:"task-b",title:"Related task"}},
@@ -1598,12 +2117,22 @@ test("stores inline quotes for chat history, queue edits, and scheduled prompts 
   expect(history.turns.at(-1)).toMatchObject({prompt:"Review this",promptQuotes:quotes});
   expect(history.turns.at(-1)).not.toHaveProperty("promptFiles");
 
+  const noteRequest = randomUUID(), annotations = quotes.filter(quote => quote.kind === "annotation");
+  expect((await f.post("/operation",{task,request:noteRequest,action:"send",text:"",quotes:annotations})).status).toBe(200);
+  const note = f.turn(task,"annotations-only",row.turnId);
+  note.prompt = "请阅读所附批注，并处理其中提出的要求。";
+  note.promptRequestId = noteRequest;
+  f.store.saveTurnSnapshot(note.turnId,task,note);
+  const withNote = await (await f.get(`/task?task=${task}`)).json();
+  expect(withNote.turns.at(-1)).toMatchObject({prompt:note.prompt,promptQuotes:annotations});
+
   const queueRequest = randomUUID(), queuedId = `workspace:${queueRequest}`;
   expect((await f.post("/operation",{task,request:queueRequest,action:"queue",text:"Review later",quotes})).status).toBe(200);
   const queued = await (await f.get(`/queue?task=${task}&prompt=${queuedId}`)).json();
   expect(queued).toMatchObject({text:"Review later",quotes});
   expect((await f.post("/queue/edit",{task,prompt:queuedId,revision:queued.revision,text:"Read later"})).status).toBe(200);
   expect(f.store.getQueuedPrompt(task,queuedId)?.text).toBe(appendPromptQuotes("Read later",quotes));
+  expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("/project/file.txt · 第 2 行\n用户批注：\n    Keep this separator");
   expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("目录路径：/project/src");
   expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("会话标题：Related task\n    会话 ID：task-b");
   expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("Git 提交：Baseline commit\n    提交 ID："+"e".repeat(40)+"\n    仓库路径：/project");
@@ -1884,24 +2413,82 @@ test("uses a short latest Prompt for the Workspace title even when opening older
   expect(missing.task.project).not.toHaveProperty("root");
 });
 
-test("limits each project's initial task list to the last 15 days with a five-task fallback", async () => {
+test("keeps the task Prompt preview across standalone TraeX notifications", async () => {
+  const f = await fixture(); await f.login();
+  const task = "task-a", page = randomUUID(), now = Date.now();
+  f.turn(task, "original", undefined, "completed", now - 4000);
+  f.turn(task, "other-branch", "original", "completed", now - 3000);
+  const saveNotification = (turnId: string, parent: string, startedAt: number, completed: boolean) => {
+    const identity = { sessionId: task, turnId };
+    let snapshot = reduceTurnEvent(createTurnViewState(task, turnId, startedAt), { ...identity, type: "turn_started", startedAt });
+    snapshot = reduceTurnEvent(snapshot, { ...identity, type: "progress",
+      activityId: TASK_NOTIFICATION_ACTIVITY_PREFIX + turnId, text: "后台任务已完成" });
+    if (completed) snapshot = reduceTurnEvent(snapshot, { ...identity, type: "turn_completed", finalResponse: "通知回复" });
+    f.store.saveTurnSnapshot(turnId, task, snapshot);
+    f.store.saveTurnParent(turnId, task, parent);
+    f.store.updateRuntimeSession(task, { lastTurnId: turnId, lastTurnStatus: completed ? "completed" : "running" });
+    f.store.updateSession(task, { status: completed ? "ready" : "running" });
+  };
+  saveNotification("first-notice", "original", now - 2000, true);
+  saveNotification("second-notice", "first-notice", now - 1000, false);
+  f.store.audit("chat_id:private", "task_prompt_sent", { localSessionId: task, source: "cli" });
+  const reader = (await f.get(`/events?page=${page}`)).body!.getReader();
+  try {
+    const expected = { promptPreview: "prompt-original", taskNotification: true };
+    const focused = await (await f.post("/focus", { page, task, generation: 1 })).json();
+    expect(focused).toMatchObject({ head: "second-notice", headStatus: "running", task: expected });
+    expect(focused.turns.map((turn: { id: string }) => turn.id)).toEqual(["original", "first-notice", "second-notice"]);
+    expect(focused.turns[1]).toMatchObject({ answer: { html: "<p>通知回复</p>\n" } });
+    expect(focused.turns[2].prompt).toBeUndefined();
+    const firstList = await (await f.get("/tasks")).json();
+    expect(firstList.recent).toMatchObject([{ id: task, status: "running", ...expected }]);
+    const project = encodeURIComponent(focused.task.project.id);
+    const readRow = async () => (await (await f.get(`/tasks?project=${project}`)).json()).items.find((row: { id: string }) => row.id === task);
+    expect(await readRow()).toMatchObject({ status: "running", ...expected });
+
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const nextTail = async () => {
+      for (;;) {
+        const boundary = buffer.indexOf("\n\n");
+        if (boundary < 0) {
+          const packet = await reader.read();
+          if (packet.done) throw new Error("Workspace stopped streaming task updates");
+          buffer += decoder.decode(packet.value, { stream: true });
+          continue;
+        }
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        if (frame.includes("\nevent: tail\n")) return JSON.parse(frame.split("\ndata: ")[1]!);
+      }
+    };
+    expect(await nextTail()).toMatchObject({ value: { task: expected, turn: { id: "second-notice", status: "running" } } });
+    saveNotification("second-notice", "first-notice", now - 1000, true);
+    expect(await nextTail()).toMatchObject({ value: { task: expected, turn: { id: "second-notice", status: "completed" } } });
+    expect(await readRow()).toMatchObject({ status: "completed", ...expected });
+
+    f.turn(task, "next-user-turn", "second-notice", "running", now);
+    f.store.updateSession(task, { status: "running" });
+    expect(await nextTail()).toMatchObject({ value: { task: { promptPreview: "prompt-next-user-turn", taskNotification: false },
+      turn: { id: "next-user-turn", status: "running" } } });
+  } finally { await reader.cancel(); }
+}, 10_000);
+
+test("shows the five latest tasks per project by default without limiting pagination or search", async () => {
   const f = await fixture();
   await f.login();
   const template = f.store.getSession("task-a")!;
   const now = Date.now();
   const day = 24 * 60 * 60_000;
   const cases = [
-    { name: "no-recent", recent: 0, total: 8, initial: 5 },
-    { name: "few-recent", recent: 3, total: 8, initial: 5 },
-    { name: "five-recent", recent: 5, total: 8, initial: 5 },
-    { name: "several-recent", recent: 7, total: 8, initial: 7 },
-    { name: "many-recent", recent: 13, total: 32, initial: 10 },
-    { name: "small-project", recent: 1, total: 2, initial: 2 },
+    { name: "recent", age: 0, total: 32, initial: 5 },
+    { name: "older", age: 30, total: 8, initial: 5 },
+    { name: "exactly-five", age: 0, total: 5, initial: 5 },
+    { name: "small-project", age: 0, total: 2, initial: 2 },
   ];
-  const tasks = cases.flatMap(({ name, recent, total }) => Array.from({ length: total }, (_, index) => {
-    const localSessionId = `${name}-${index}`;
-    const daysAgo = index < recent ? 15 - (recent - index) / 10 : 15.1 + index - recent;
-    return { ...template, localSessionId, title: localSessionId, cwd: path.join(f.root, name), updatedAt: new Date(now - daysAgo * day).toISOString() };
+  const taskIds = (name: string, start: number, count: number) => Array.from({ length: count }, (_, index) => `${name}-${start + index}`);
+  const tasks = cases.flatMap(({ name, age, total }) => taskIds(name, 0, total).map((localSessionId, index) => {
+    return { ...template, localSessionId, title: localSessionId, cwd: path.join(f.root, name), updatedAt: new Date(now - (age + index / 24) * day).toISOString() };
   })).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   vi.spyOn(f.store, "listAllSessions").mockReturnValue(tasks);
   const listing = await (await f.get("/tasks")).json();
@@ -1912,15 +2499,14 @@ test("limits each project's initial task list to the last 15 days with a five-ta
     return { ids: page.items.map((item: { id: string }) => item.id), more: page.more };
   };
   for (const { name, initial, total } of cases) {
-    const expected = Array.from({ length: initial }, (_, index) => `${name}-${index}`);
-    expect(await read(name)).toEqual({ ids: expected, more: initial < total });
+    expect(await read(name)).toEqual({ ids: taskIds(name, 0, initial), more: initial < total });
   }
-  const name = "many-recent";
-  expect(await read(name, { after: `${name}-9` })).toEqual({
-    ids: Array.from({ length: 20 }, (_, index) => `${name}-${index + 10}`), more: true,
-  });
-  expect(await read(name, { after: `${name}-29` })).toEqual({ ids: [`${name}-30`, `${name}-31`], more: false });
-  expect(await read(name, { q: `${name}-31` })).toEqual({ ids: [`${name}-31`], more: false });
+  const first = await read("recent");
+  const next = await read("recent", { after: first.ids.at(-1)! });
+  expect(next).toEqual({ ids: taskIds("recent", 5, 20), more: true });
+  expect(await read("recent", { after: next.ids.at(-1)! })).toEqual({ ids: taskIds("recent", 25, 7), more: false });
+  expect(await read("recent", { q: "recent" })).toEqual({ ids: taskIds("recent", 0, 20), more: true });
+  expect(await read("recent", { q: "recent-31" })).toEqual({ ids: ["recent-31"], more: false });
 });
 
 test("task rows use the active turn's prompt and reflect approval state", async () => {
