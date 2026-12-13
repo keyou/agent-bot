@@ -1,0 +1,268 @@
+.workspace-pet[data-elsewhere] {
+  display: none;
+}
+.workspace-status .pet-effect-button {
+  position: relative;
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  border-radius: 7px;
+}
+.workspace-status .pet-effect-button svg {
+  width: 21px;
+  height: 21px;
+  display: block;
+}
+.workspace-status .pet-effect-button:hover {
+  background: var(--hover);
+}
+.pet-effect-button[aria-pressed='false'] svg {
+  filter: grayscale(1) contrast(.28);
+}
+.pet-effect-button[aria-pressed='false']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 22px;
+  height: 1.5px;
+  border-radius: 2px;
+  background: var(--text);
+  box-shadow: 0 0 0 1px var(--panel);
+  transform: rotate(-45deg);
+}
+.workspace-status .pet-effect-button[hidden] {
+  display: none;
+}
+.pet-sill,.pet-piece {
+  --hover: transparent;
+  -webkit-tap-highlight-color: transparent;
+}
+.pet-sill {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  margin-left: auto;
+  white-space: nowrap;
+  height: 38px;
+  border: 0;
+  padding: 0 6px 0 40px;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font:
+    12px/1.4 system-ui,
+    sans-serif;
+}
+.pet-sill[hidden] {
+  display: none;
+}
+.pet-sill:hover,
+.pet-sill[aria-expanded='true'] {
+  background: transparent;
+  color: var(--text);
+}
+.pet-sill[data-letter] {
+  color: light-dark(#995220, #ffce82);
+}
+.pet-sill span {
+  overflow: visible;
+}
+.pet-sill span:last-child {
+  width: min(13vw, 154px);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pet-sill svg {
+  width: 93px;
+  height: 36px;
+  display: block;
+}
+.sill-glow {
+  filter: drop-shadow(0 0 4px #ffba3b);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sill-glow {
+    animation: pet-lamp 3s ease-in-out infinite alternate;
+  }
+}
+@keyframes pet-lamp {
+  to {
+    filter: drop-shadow(0 0 6px #ffb44b);
+    fill: #fffcc7;
+  }
+}
+@media (max-width: 1060px) {
+  .pet-sill span:last-child {
+    display: none;
+  }
+}
+@media (max-width: 740px) {
+  .pet-sill {
+    width: 42px; height: 34px; padding: 0;
+    overflow: hidden;
+  }
+  .pet-sill svg { width: 90px; height:34px; }
+}
+.pet-room {
+  flex: 0 0 min(48dvh, 372px);
+  border-top: 1px solid var(--line);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 0;
+}
+.pet-room .pet-room-close {
+  margin: 0;
+  font-size: 21px;
+  line-height: 1;
+  padding: 5px 6px;
+}
+.pet-inside {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pet-inside > .pet-settings {
+  max-width: 750px;
+  margin: auto;
+}
+.pet-room .pet-note {
+  max-height: 12dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 540px) {
+  .pet-inside { padding: 12px; }
+  .pet-room header { padding: 5px 10px; }
+  .pet-climate form { flex-wrap: wrap; }
+}
+
+/* Scenery behind the text. Weather, construction and finished pieces stay in front. */
+body:has(> .pet-habitat) { isolation:isolate; }
+body > .pet-habitat { z-index:-1; }
+body > .pet-world:not(.pet-habitat) { z-index:8; }
+
+/* Leave floating menus and dialogs on their own opaque surfaces. */
+body:has(> .pet-habitat[data-view=pet]) :is(.workspace-header,.workspace-status-bar) {
+  background-color:transparent;
+}
+body:has(> .pet-habitat[data-view=pet]) .workspace-layout {
+  --pet-panel:color-mix(in srgb,var(--panel) 32%,transparent);
+  --pet-field:color-mix(in srgb,var(--bg) 42%,transparent);
+  --pet-selected:color-mix(in srgb,var(--session-selection) 73%,transparent);
+
+  & :is(workspace-task-list,.file-tab-strip,.file-list-switch,.git-graph-header,.workspace-terminal-header,
+    .session-tool-texts,.session-turn-error,.session-waiting,.session-plan-sidebar,.session-prompt-queue,
+    .workspace-preview-notice,.session-tool-patch-preview > pre,.project-search-chips,.search-results-bar) {
+    background-color:var(--pet-panel);
+  }
+  & :is(.file-tabs,.workspace-git-graph,.content-empty) { background-color:transparent; }
+  & .workspace-code-layout pre.workspace-code-gutter .line > :is(.line-number,.diff-number) {
+    background-color:var(--pet-field);
+  }
+  & :is(.file-tab.is-active,.workspace-address-field,.project-search-field,.diff-baseline-toggle,
+    .session-new-task,.session-task-controls input,.session-task-controls select,
+    .workspace-panel-tab:has([aria-selected=true]),.explorer-directory-tab.is-active) {
+    background-color:var(--pet-field);
+  }
+  & :is(.session-chat-pane,.content-body) .markdown-body :is(pre,code,.markdown-code-block,.diagram-source,th) {
+    background-color:color-mix(in srgb,var(--panel) 48%,transparent);
+  }
+  & :is(.session-task[aria-current=true],.git-graph-file.is-current-file,.tree-file.is-current-file,
+    .change-file.is-current-file) { background-color:var(--pet-selected); }
+  & .session-composer:not([data-drop]) {
+    background-color:color-mix(in srgb,var(--composer-surface) 26%,transparent);
+  }
+  & .session-message.user { background-color:color-mix(in srgb,var(--session-user) 65%,transparent); }
+}
+body:has(> .pet-habitat[data-view=pet]) agentbot-workspace[data-task-overlay] workspace-task-list {
+  background-color:color-mix(in srgb,var(--panel) 95%,transparent);
+}
+.workspace-header .pet-sill:not([hidden]) + .workspace-status {
+  margin-left: 0;
+  flex-shrink: 1;
+}
+.pet-sill { position:relative; }
+.pet-sill svg { transition:filter .15s; }
+.pet-sill:is(:hover,[aria-expanded='true'],.is-receiving) svg {
+  filter:brightness(1.12) drop-shadow(0 0 4px #ffbb42);
+}
+.pet-sill.is-drop svg {filter:brightness(1.25) drop-shadow(0 0 2px #ffdf88) drop-shadow(0 0 6px #ffaf32);}
+.pet-sill.is-receiving .sill-window {fill:#fff;filter:drop-shadow(0 0 6px gold);}
+.pet-piece {
+  position:fixed; z-index:6; width:36px; height:34px; margin:0; padding:0; border:0;
+  background:none; box-sizing:border-box; border-radius:7px; transform:translate(-50%,-50%);
+  user-select:none; touch-action:none; cursor:grab;
+}
+.pet-piece canvas,.pet-storage canvas {display:block;width:36px;height:100%;margin:auto;pointer-events:none;}
+.pet-piece canvas {transition:filter .12s;}
+.pet-piece:hover:not(.is-carrying) canvas {
+  transition-delay:1s;
+  filter:brightness(1.2) drop-shadow(0 0 2px #ffdf88) drop-shadow(0 0 5px #ffb534);
+}
+.pet-piece:focus-visible,.pet-storage button:focus-visible { outline:1px solid var(--workspace-focus-border); }
+.pet-piece.is-carrying {z-index:26;cursor:grabbing;pointer-events:none;}
+.pet-piece.is-carrying:not(.is-blocked) canvas {filter:brightness(1.15) drop-shadow(0 0 4px #ffbf4e);}
+.pet-piece.is-blocked {opacity:.54;}
+.pet-storage {
+  position:fixed; z-index:24; box-sizing:border-box; width:min(300px,calc(100vw - 12px)); max-height:min(440px,75dvh); padding:12px;
+  background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:12px;
+  box-shadow:0 6px 20px #0002; overflow:hidden; display:flex; flex-direction:column;
+}
+.pet-storage header {display:flex;align-items:center;gap:8px;font-size:14px;}
+.pet-storage header span {font-size:12px; color:var(--muted); margin-right:auto;}
+.pet-storage p {margin:6px 0;font-size:12px;color:var(--muted);line-height:1.6;}
+.pet-storage div {
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;
+  overflow:auto; overscroll-behavior:contain; scrollbar-width:thin;
+}
+.pet-storage button {border:0;background:transparent;cursor:pointer;color:inherit;border-radius:8px;padding:5px 3px;font-size:12px;}
+.pet-storage div button {background:color-mix(in srgb,var(--text) 4%,transparent);}
+.pet-storage div button :is(small,span) {display:block;line-height:1.5;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+.pet-storage small {color:var(--muted);font-size:11px;}
+.pet-storage [data-stored="true"] small {color:var(--accent);}
+.pet-storage button:hover {background:var(--hover);}
+.pet-storage button:disabled {cursor:default;}
+.pet-storage header button {font-size:18px;line-height:1;padding:1px 6px;}
+.pet-storage canvas {height:36px;}
+.pet-stock {
+  display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-top:10px;
+  padding:9px 0; border-block:1px solid var(--line); font-size:12px;
+}
+.pet-stock strong {margin-right:4px;}
+.pet-stock span {padding:3px 6px;border-radius:5px;background:color-mix(in srgb,var(--accent) 10%,transparent);}
+
+.pet-piece.is-passing:not(.is-carrying) {
+  z-index:7;
+  pointer-events:none;
+  filter:drop-shadow(0 1px 1px #38251faa);
+}
+.pet-storage div button {touch-action:pan-y; cursor:grab; user-select:none;}
+.pet-storage div canvas {touch-action:none; pointer-events:auto;}
+.pet-sill.is-receiving .sill-window { fill: #ffffdb; }
+.pet-studio-info:not(:empty) {display:block;margin-top:5px;color:var(--pet-teal)}
+.pet-atelier {display:grid;gap:3px;padding:8px 0;border-bottom:1px solid var(--line);font-size:12px;}
+.pet-atelier strong {color:light-dark(#097466,#82e2cd);font-weight:600;}
+.pet-atelier progress {
+  --fill:light-dark(#097466,#82e2cd);
+  appearance:none;display:block;margin-top:4px;height:4px;width:100%;border:0;
+  background:var(--line);border-radius:4px;overflow:hidden;accent-color:var(--fill);
+}
+.pet-atelier progress::-webkit-progress-bar {background:var(--line);}
+.pet-atelier progress::-webkit-progress-value {background:var(--fill);border-radius:4px;}
+.pet-atelier progress::-moz-progress-bar {background:var(--fill);border-radius:4px;}
+.workspace-pet[data-creating]::after {
+  content:attr(data-creating);
+  position:absolute;pointer-events:none;left:50%;transform:translateX(-50%);bottom:105%;
+  font:11px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;white-space:nowrap;
+  color:light-dark(#096557,#99e3d5);background:var(--panel);border:1px solid var(--line);
+  border-radius:12px;padding:2px 7px;box-shadow:0 2px 8px #12233315;
+}
+.workspace-pet[data-creating][data-below]::after {bottom:auto;top:102%}
+.workspace-pet[data-creating][data-side=left]::after {transform:none;left:0}
+.workspace-pet[data-creating][data-side=right]::after {transform:none;left:auto;right:0}
+@media (max-width:740px) {
+  .workspace-header .pet-sill svg { transform: translate(-1px,0); }
+}

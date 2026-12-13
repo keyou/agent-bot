@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "type": "object",
+  "name": "蜜风塔",
+  "use": "harvest",
+  "layers": {
+    "tower": [
+      ["box", "#905641", 18, 22, 15, 18, 0],
+      ["box", "#FFC477", 18, 22, 13, 16, 0],
+      ["triangle", "#E0604C", 18, 10, 22, 14, 0],
+      ["box", "#6A4050", 18, 27, 6, 8, 0]
+    ],
+    "rotor": [
+      ["oval", "#975046", 18, 16, 5, 5, 0],
+      ["leaf", "#FFF8D2", 18, 16, 5, 26, 45],
+      ["leaf", "#FCE595", 18, 16, 5, 26, -45],
+      ["oval", "#D56A46", 18, 16, 4, 4, 0]
+    ],
+    "sack": [
+      ["oval", "#DE9742", 11, 27, 9, 9, 0],
+      ["diamond", "#FECA5B", 11, 23, 8, 6, 0]
+    ],
+    "moss": [
+      ["oval", "#78AB77", 23, 29, 10, 4, 0],
+      ["leaf", "#87C589", 25, 24, 5, 11, 24]
+    ]
+  },
+  "stages": {
+    "new": ["tower","rotor"],
+    "used": ["tower","rotor","sack"],
+    "worn": ["tower","rotor","sack","moss"]
+  },
+  "actions": {
+    "idle": ["rotor",0,0,12,3500],
+    "use": ["rotor",0,0,58,860]
+  },
+  "weather": {
+    "sun": ["tower",0,"shine"],
+    "rain": ["rotor",12,"drip"],
+    "snow": ["rotor",5,"frost"],
+    "wind": ["rotor",60,"flutter"],
+    "night": ["tower",0,"shade"]
+  }
+}

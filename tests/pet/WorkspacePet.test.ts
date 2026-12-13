@@ -1,0 +1,1554 @@
+import fs from "node:fs";
+import { runInNewContext } from "node:vm";
+import { parseHTML } from "linkedom";
+import { expect, test, vi } from "vitest";
+import { survey } from "../../src/pet/City.js";
+import { scene } from "../../src/pet/Scene.js";
+
+const script = ["workspace-pet-rig", "workspace-pet-stage", "workspace-pet-behavior", "workspace-pet-wardrobe", "workspace-pet-shows",
+  "workspace-pet-effects", "workspace-pet-letters", "workspace-pet-games", "workspace-pet-world",
+  "workspace-pet-weather", "workspace-pet-garden", "workspace-pet-winter", "physics", "windowsill", "blueprint", "program", "piece", "shelf", "landscape", "city", "habitat", "terrain", "workshop", "panel", "life", "workspace-pet"]
+  .map(name => fs.readFileSync(new URL(`../../assets/pet/${name}.js`, import.meta.url), "utf8")).join("\n");
+
+type Position = {x:number;y:number;size:number};
+type Season = {
+  kind:string;start:number;duration:number;
+  point?:{root:number;base:number};ref:{el?:Element};
+  surfaces:{el:Element|null;y:number;bins:number[]}[];depth:number;
+};
+type Step = {id:string;start:number;duration:number;drive?:string;descent?:string;style?:string;food?:string;
+  from:{read():Position};to:{read():Position}};
+function fixture(reduce = false, companion = false) {
+  const { document } = parseHTML('<html><body><main><small class="workspace-status"></small><section></section><figure></figure></main></body></html>');
+  const rect = { x:100, y:100, left:100, top:100, right:250, bottom:250, width:150, height:150 };
+  const app = document.querySelector("main")!;
+  Object.assign(app,{createIcon: () => document.createElement("svg")});
+  const chat = app.querySelector("section")!;
+  const home = app.querySelector("figure")!;
+  home.getBoundingClientRect = chat.getBoundingClientRect = () => ({ ...rect, toJSON: () => rect });
+  const session = { app, chat, task:{id:"here"}, choose:vi.fn(),
+    fetch:companion?vi.fn(async()=>({})):undefined };
+  const store = new Map<string, unknown>();
+  const paint = vi.fn();
+  const window = Object.assign(new EventTarget(), {
+    CanvasRenderingContext2D: true, innerWidth: 800, innerHeight: 600,
+    matchMedia: () => Object.assign(new EventTarget(), { matches:reduce }),
+    requestAnimationFrame: vi.fn(() => 1), cancelAnimationFrame: vi.fn(),
+    getSelection: () => null, getComputedStyle:()=>({color:"#777"}),
+  });
+  const create = document.createElement.bind(document);
+  const noop = () => {};
+  const gradient = () => ({ addColorStop:noop });
+  Object.defineProperty(document, "createElement", { value:(tag:string) => {
+    const el = create(tag);
+    if (tag==="canvas") {
+      const ctx = new Proxy({createLinearGradient:gradient,createRadialGradient:gradient,measureText:(text:string)=>({width:text.length*12})}, {
+        get: (target, prop) => Reflect.get(target,prop) ?? noop,
+      });
+      Object.defineProperty(el,"getContext",{ value:() => ctx });
+    }
+    return el;
+  } });
+  const pet = runInNewContext(script + `
+    window.AgentBotPetRig.prototype.draw = paint;
+    new window.AgentBotWorkspacePet(session,(k,f)=>store.get(k) ?? f,(k,v)=>store.set(k,v))
+  `, { window, document, session, store, paint, setTimeout, clearTimeout, AbortController, Date,
+    ResizeObserver: class { observe() {} disconnect() {} },
+  }) as {
+    life:{receive(data:unknown):void;next:number;habitat:{enabled:boolean;key():void;climb():{steps:{read():Position}[]}|undefined}};
+    prefs:{mode:string};explore():void;
+    tick(t:number):void; dispose():void; setHome(el:Element|null,sending?:boolean):void;
+    activity(data:{type:string;id:string;title:string}):void; settings():void; closeMenu():void;
+    route?:{sending:boolean}; action?:{name:string};
+    perch?:{kind:string;el?:Element;read():{x:number;y:number;size:number}};
+    clock:number; nextPlay:number; typingUntil?:number; position:{x:number;y:number;size:number};
+    world:{active:boolean;sky?:Season;visibleSky?:string;plant?:Season;visit?:Season;next:number;
+      due():boolean;choose(date:Date):string;clear():void;dirty:boolean;dim:boolean};
+    behavior:{random:()=>number;hunger:number;energy:number;history:string[];select(stage:unknown):string};
+    show?:{name:string;start:number;duration:number;port:{x:number;y:number};step:Step;
+      plan:{steps:{read():Position}[];target?:{key:string;owner:Element;region:string};tool?:Element};
+      script:{steps:Step[];suit:{hat:string;body:string}}};
+    startShow(name:string):void; restart(status:{phase:string;remainingSeconds:number}):void;
+  };
+  let seed=12345;
+  pet.behavior.random=()=>((seed=(1664525*seed+1013904223)>>>0)/4294967296);
+  function click(label:string) {
+    [...document.querySelectorAll<HTMLButtonElement>(".pet-menu button")].find(b=>b.textContent===label)!.click();
+  }
+  const { AgentBotPetBehavior:catalog,AgentBotPetStage:stage } = window as unknown as {
+    AgentBotPetBehavior:{keys(group:string):string[];register(group:string,key:string,entry:unknown):void};
+    AgentBotPetStage:{
+      new(pet:unknown):{preview:{el:Element}[];files:{el:Element}[];choose():{kind:string}};
+      registerSurface(kind:string,selector:string):void
+    };
+  };
+  return { pet, home, document, session, paint, click, store, catalog, stage, window };
+}
+
+test("实时场景跟随布局，按文件区分台阶，离屏和开始输入时放弃原来的道具",()=>{
+  const {pet,session,document}=fixture(false,true);
+  try {
+    const files=document.createElement("workspace-files");
+    files.innerHTML='<div class="file-tab is-active" data-key="secret.ts"></div><div class="content-body"><div id="L19"><span class="line-text">PRIVATE</span></div></div>';
+    session.app.append(files);
+    const line=files.querySelector<HTMLElement>(".line-text")!;
+    const input=document.createElement("div");
+    input.className="session-composer";
+    session.app.append(input);
+    const draft={value:""};
+    Object.assign(session,{composer:input,input:draft});
+    let top=125;
+    const rect=(y:number)=>({x:30,y,left:30,top:y,width:180,height:18,right:210,bottom:y+18,toJSON:()=>({})});
+    line.getBoundingClientRect=()=>rect(top);
+    for(const node of [files,files.querySelector(".content-body")!,files.querySelector("#L19")!])
+      node.getBoundingClientRect=()=>rect(top);
+    input.getBoundingClientRect=()=>rect(485);
+    const gardener=document.createElement("button");
+    gardener.className="workspace-pet";
+    Object.assign(document,{
+      elementFromPoint:(_x:number,y:number)=>y>450?input:y>=top?line:gardener,
+      elementsFromPoint:()=>[gardener,files],
+    });
+    const terrain=(pet.life as unknown as {terrain:{
+      measure(force:boolean):boolean; encode():unknown;
+      find(id:number):{read():unknown;row:{ref(x:number):{read():Position}}};
+    }}).terrain;
+    const scan=()=>{
+      terrain.measure(true);
+      const view=scene.parse(terrain.encode());
+      expect(JSON.stringify(view)).not.toMatch(/secret|PRIVATE|draft/);
+      return view;
+    };
+    const first=scan(), row=first.objects.find(o=>o[1]==="preview"&&o[2]==="edge")!;
+    const marker=first.anchors!.find(([id])=>id===row[0])![1];
+    const landing=terrain.find(row[0]).row.ref(70);
+    const foot=()=>landing.read().y+landing.read().size*.455;
+    expect(foot()).toBeLessThan(top);
+    expect(row[5]).toBe(Math.round(1000*foot()/600));
+    expect(first.shelves).toEqual([]);
+    const target=terrain.find(first.objects.find(o=>o[2]==="input")![0]);
+    expect(target.read()).toBeTruthy();
+    draft.value="draft";
+    expect(target.read()).toBeNull();
+    top+=70;
+    expect(foot()).toBe(top-4);
+    const moved=scan();
+    expect(moved.objects.find(o=>o[0]===row[0])![5]).toBeGreaterThan(row[5]);
+    expect(moved.anchors!.some(([,a])=>a===marker)).toBe(true);
+    files.querySelector<HTMLElement>(".file-tab")!.dataset.key="different.ts";
+    expect(scan().anchors!.some(([,a])=>a===marker)).toBe(false);
+    expect(scan().shelves).toEqual([]);
+    files.querySelector<HTMLElement>(".file-tab")!.dataset.key="secret.ts";
+    scan();
+    expect(scan().shelves).toEqual([]);
+    top=-100;
+    expect(terrain.find(row[0]).read()).toBeNull();
+  }finally{pet.dispose()}
+});
+
+test("天气强度即时缩放粒子，关闭再打开可恢复当前的真实天气，只向桌宠服务保存强度",()=>{
+  const {pet,document,session,store}=fixture(false,true);
+  try {
+    pet.world.next=Infinity;
+    pet.life.receive({life:{action:"shelter",sky:"rain",weather:{snow:0},food:60,energy:65,until:1234,label:"听雨"}});
+    pet.tick(10);
+    pet.settings();
+    const slider=document.querySelector<HTMLInputElement>(".pet-strength input")!;
+    const weather=document.querySelector<HTMLButtonElement>(".pet-sky-button")!;
+    const drops=()=>(pet.world.sky as Season & {drops:unknown[]}).drops.length;
+    const initial=drops();
+    const change=(n:number)=>{
+      slider.value=String(n);
+      slider.dispatchEvent(new document.defaultView!.Event("input"));
+      slider.dispatchEvent(new document.defaultView!.Event("change"));
+      pet.clock+=2;
+      pet.tick(pet.clock*1000);
+    };
+    expect(slider.value).toBe("40");
+    expect(initial).toBeGreaterThan(0);
+    change(25);
+    expect(drops()).toBeLessThan(initial);
+    expect(session.fetch).toHaveBeenCalledWith("/pet",expect.objectContaining({
+      body:expect.objectContaining({op:"save",prefs:{weatherStrength:25}}),
+    }));
+    weather.click();
+    pet.tick(240);
+    expect(weather.getAttribute("aria-pressed")).toBe("false");
+    expect(slider.value).toBe("0");
+    expect(pet.world.sky).toBeFalsy();
+    expect(store.has("agentbot-workspace-pet")).toBe(false);
+    weather.click();
+    pet.tick(360);
+    expect(slider.value).toBe("25");
+    expect(pet.world.sky?.kind).toBe("rain");
+    expect(pet.life.habitat.enabled).toBe(true);
+    change(0);
+    expect(weather.getAttribute("aria-pressed")).toBe("false");
+    expect(document.querySelector(".pet-world:not(.pet-habitat)")).toBeNull();
+    expect(slider.getAttribute("aria-valuetext")).toBe("关闭");
+    change(150);
+    expect(weather.getAttribute("aria-pressed")).toBe("true");
+    expect(pet.world.sky?.kind).toBe("rain");
+    expect(drops()).toBeGreaterThan(initial);
+  }finally{pet.dispose()}
+});
+
+test("天气按钮悬浮、键盘或长按可调强度，移入滑块保持展开，轻点仍可开关",()=>{
+  vi.useFakeTimers();
+  const {pet,document,session}=fixture(false,true);
+  try {
+    pet.life.receive({life:{action:"home",sky:"rain",food:60,energy:65,until:1234,label:"听雨"}});
+    const weather=document.querySelector<HTMLButtonElement>(".pet-sky-button")!;
+    const card=()=>document.querySelector<HTMLElement>(".pet-weather-menu");
+    const event=(name:string,extra={})=>Object.assign(new document.defaultView!.Event(name,{bubbles:true}),extra);
+    weather.dispatchEvent(event("pointerenter",{pointerType:"mouse"}));
+    vi.advanceTimersByTime(300);
+    expect(card()?.querySelector("header")?.textContent).toContain("下雨");
+    weather.dispatchEvent(event("pointerleave"));
+    card()!.dispatchEvent(event("pointerenter"));
+    vi.advanceTimersByTime(300);
+    const slider=card()!.querySelector<HTMLInputElement>("input")!;
+    slider.dispatchEvent(event("keydown",{key:"ArrowRight"}));
+    slider.value="125";
+    slider.dispatchEvent(event("input"));
+    slider.dispatchEvent(event("change"));
+    expect(pet.typingUntil).toBeUndefined();
+    expect(session.fetch).toHaveBeenCalledWith("/pet",expect.objectContaining({
+      body:expect.objectContaining({op:"save",prefs:{weatherStrength:125}}),
+    }));
+    expect(card()?.querySelector(".pet-strength-value")?.textContent).toBe("125%");
+    card()!.dispatchEvent(event("pointerleave"));
+    vi.advanceTimersByTime(300);
+    expect(card()).toBeNull();
+    weather.dispatchEvent(event("pointerdown",{pointerType:"touch"}));
+    vi.advanceTimersByTime(500);
+    weather.dispatchEvent(event("pointerup",{pointerType:"touch"}));
+    weather.dispatchEvent(event("click",{detail:1}));
+    expect(weather.getAttribute("aria-expanded")).toBe("true");
+    expect(weather.getAttribute("aria-pressed")).toBe("true");
+    pet.closeMenu();
+    weather.dispatchEvent(event("keydown",{key:"ArrowDown"}));
+    expect(card()?.querySelector<HTMLInputElement>("input")?.value).toBe("125");
+    weather.click();
+    expect(card()?.querySelector<HTMLInputElement>("input")?.value).toBe("0");
+    expect(pet.life.habitat.enabled).toBe(true);
+  } finally {pet.dispose();vi.useRealTimers()}
+});
+
+test("顶栏背景按钮独立调节山林强度，与宠物视角同步，切换天气不改变背景",()=>{
+  vi.useFakeTimers();
+  const {pet,document,session,click}=fixture(false,true);
+  try {
+    pet.life.receive({life:{action:"home",sky:"rain",food:60,energy:65,until:1234,label:"听雨"}});
+    const button=document.querySelector<HTMLButtonElement>(".pet-background-button")!;
+    const weather=document.querySelector<HTMLButtonElement>(".pet-sky-button")!;
+    const event=(name:string,extra={})=>Object.assign(new document.defaultView!.Event(name,{bubbles:true}),extra);
+    const layer=()=>document.querySelector<HTMLElement>(".pet-habitat");
+    expect(button.getAttribute("aria-pressed")).toBe("true");
+    pet.tick(120);
+    expect(Number(layer()?.style.opacity)).toBeCloseTo(0.304);
+    button.dispatchEvent(event("pointerenter",{pointerType:"mouse"}));
+    vi.advanceTimersByTime(260);
+    const slider=document.querySelector<HTMLInputElement>(".pet-background-menu input")!;
+    expect(slider.getAttribute("aria-label")).toBe("背景强度");
+    expect(slider.value).toBe("40");
+    for (const [value,opacity] of [[150,1],[50,0.38]] as const) {
+      slider.value=String(value);
+      slider.dispatchEvent(event("input"));
+      expect(Number(layer()?.style.opacity)).toBeCloseTo(opacity);
+    }
+    slider.dispatchEvent(event("change"));
+    expect(session.fetch).toHaveBeenCalledWith("/pet",expect.objectContaining({
+      body:expect.objectContaining({op:"save",prefs:{backgroundStrength:50}}),
+    }));
+    button.click();
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+    pet.tick(300);
+    expect(layer()).toBeNull();
+    expect(pet.world.sky?.kind).toBe("rain");
+    button.click();pet.tick(480);
+    expect(slider.value).toBe("50");
+    expect(layer()?.style.opacity).toBe("0.38");
+    button.dispatchEvent(event("pointerleave"));
+    weather.dispatchEvent(event("pointerenter",{pointerType:"mouse"}));
+    vi.advanceTimersByTime(260);
+    expect(document.querySelector(".pet-background-menu")).toBeNull();
+    expect(document.querySelector<HTMLInputElement>(".pet-weather-menu input")?.value).toBe("40");
+    weather.click();
+    expect(layer()?.style.opacity).toBe("0.38");
+    pet.settings();click("宠物视角");
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+    button.dispatchEvent(event("keydown",{key:"ArrowDown"}));
+    expect(document.querySelector<HTMLInputElement>(".pet-background-menu input")?.value).toBe("0");
+    expect(weather.getAttribute("aria-pressed")).toBe("false");
+  } finally {pet.dispose();vi.useRealTimers()}
+  expect(document.querySelector(".pet-background-button")).toBeNull();
+});
+
+test("跨页配置不会打断拖动，连续调整按顺序保存，失败时恢复服务端最新值",async()=>{
+  const {pet,document,session}=fixture(false,true);
+  const life={action:"home",sky:"rain",food:60,energy:65,until:1234,label:"听雨"};
+  const prefs=(revision:number,backgroundStrength:number)=>({
+    revision,backgroundStrength,previousBackgroundStrength:backgroundStrength||65,
+    weatherStrength:0,previousWeatherStrength:35,
+  });
+  const event=(name:string)=>new document.defaultView!.Event(name,{bubbles:true});
+  const writes:{resolve:(response:object)=>void;reject:(error:Error)=>void}[]=[];
+  try {
+    await Promise.resolve();
+    pet.life.receive({life,prefs:prefs(3,0)});
+    const background=document.querySelector<HTMLButtonElement>(".pet-background-button")!;
+    background.dispatchEvent(Object.assign(event("keydown"),{key:"ArrowDown"}));
+    const slider=document.querySelector<HTMLInputElement>(".pet-background-menu input")!;
+    expect(slider.value).toBe("0");
+    session.fetch!.mockImplementation((...args:unknown[])=>{
+      const options=args[1] as {body:{op:string}};
+      if (options.body.op!=="save") return Promise.resolve({});
+      return new Promise<object>((resolve,reject)=>writes.push({resolve,reject}));
+    });
+    const preview=(value:number)=>{
+      slider.value=String(value);
+      slider.dispatchEvent(event("input"));
+    };
+    preview(75);
+    pet.life.receive({life,prefs:prefs(4,30)});
+    expect(slider.value).toBe("75");
+    expect(writes).toHaveLength(0);
+    slider.dispatchEvent(event("change"));
+    preview(90);
+    slider.dispatchEvent(event("change"));
+    expect(writes).toHaveLength(1);
+    writes[0]!.resolve({prefs:prefs(5,75)});
+    await vi.waitFor(()=>expect(writes).toHaveLength(2));
+    expect(slider.value).toBe("90");
+    writes[1]!.resolve({prefs:prefs(6,90)});
+    await new Promise(resolve=>setTimeout(resolve,0));
+    pet.life.receive({life,prefs:prefs(4,30)});
+    expect(slider.value).toBe("90");
+    pet.life.receive({life,prefs:prefs(7,60)});
+    expect(slider.value).toBe("60");
+    background.click();
+    expect(slider.value).toBe("0");
+    writes[2]!.reject(new Error("offline"));
+    await vi.waitFor(()=>expect(slider.value).toBe("60"));
+    expect(document.querySelector(".pet-notice")?.textContent).toContain("保存失败");
+    expect(document.querySelector(".pet-sky-button")?.getAttribute("aria-pressed")).toBe("false");
+  } finally {pet.dispose()}
+});
+
+test("背景按当地日出日落推进，跨午夜连续，云雾雨雪改变日月可见度",()=>{
+  const {pet,window}=fixture(false,true);
+  try {
+    const {lighting}=(window as unknown as {AgentBotLandscape:{
+      lighting(state:object):{progress:number;night:boolean;warm:number;disc:number;dusk:boolean;storm:boolean};
+    }}).AgentBotLandscape;
+    const local=(time:string,night:boolean,sky="sun",extra={})=>lighting({
+      night,sky,weather:{clock:{time},source:"cache",sunrise:"07:15",sunset:"17:35",...extra},
+    });
+    expect(local("07:15",false)).toMatchObject({progress:0,dusk:false,warm:1,disc:0});
+    expect(local("12:25",false)).toMatchObject({progress:0.5,disc:1,warm:0});
+    expect(local("17:25",false).progress).toBeGreaterThan(0.95);
+    expect(local("17:35",true)).toMatchObject({night:true,dusk:true,warm:1,disc:0});
+    expect(local("00:00",true).progress-local("23:59",true).progress).toBeCloseTo(1/820,5);
+    expect(local("00:25",true)).toMatchObject({night:true,progress:0.5,disc:1});
+    expect(local("00:25",true,"cloud").disc).toBeGreaterThan(0);
+    expect(local("00:25",true,"cloud",{clouds:"overcast"}).disc).toBe(0);
+    expect(local("12:25",false,"fog").disc).toBeLessThan(local("12:25",false,"cloud").disc);
+    expect(local("12:25",false,"rain",{storm:true})).toMatchObject({disc:0,storm:true});
+    expect(local("00:25",true,"snow").disc).toBe(0);
+    expect(lighting({weather:{source:"simulated",clock:{time:"12:30"}}}).progress).toBe(0.5);
+    expect(lighting({night:true,weather:{source:"live",clock:{time:"11:30"}}})).toMatchObject({night:true,disc:1});
+  } finally {pet.dispose()}
+});
+
+test("生活天气会持续到预报变化，雨转雪后仍有粒子，晴天融雪",()=>{
+  const {pet,document}=fixture(false,true);
+  try {
+    pet.world.next=Infinity;
+    const sky=(sky:string,snow=0)=>pet.life.receive({life:{
+      action:sky==="rain"?"shelter":"home",sky,weather:{snow},food:60,energy:65,until:1234,label:sky,
+    }});
+    sky("rain");
+    pet.tick(10);
+    expect(pet.world.sky?.kind).toBe("rain");
+    pet.clock+=250;
+    pet.tick(120);
+    expect(pet.world.sky?.kind).toBe("rain");
+    sky("snow",25);
+    pet.tick(240);
+    expect(pet.world.sky?.kind).toBe("snow");
+    expect((pet.world.sky as Season & {drops:unknown[]}).drops.length).toBeGreaterThan(0);
+    sky("sun",10);
+    pet.tick(460);
+    expect(pet.world.sky?.kind).toBe("thaw");
+    sky("sun");
+    pet.tick(560);
+    expect(document.querySelector(".pet-world:not(.pet-habitat)")).toBeNull();
+  } finally {pet.dispose()}
+});
+
+test("当地的雷雨、低温和炎热午后会改变 kaka 的场景、衣着和动作",()=>{
+  const {pet}=fixture(false,true);
+  try {
+    const life=pet.life as typeof pet.life & {pose():string;outfit(pose:unknown):void};
+    const state={sky:"rain",action:"shelter",food:60,energy:65,until:1234,label:"听雨",weather:{storm:true,feels:3,wind:23}};
+    life.receive({life:state});
+    const coat={act:"coffee",body:""};
+    life.outfit(coat);
+    expect(coat.body).toBe("padded");
+    pet.tick(10);
+    expect(pet.world.sky?.kind).toBe("storm");
+    life.receive({life:{...state,sky:"sun",action:"tea",weather:{feels:32}}});
+    const snack={act:"eat",food:""};
+    life.outfit(snack);
+    expect(snack.food).toBe("melon");
+    life.receive({life:{...state,sky:"sun",action:"music",weather:{feels:20}}});
+    expect(life.pose()).toBe("music");
+  } finally {pet.dispose()}
+});
+
+test("城市的山路和工地不随内容滚动，换任务后旧工地失效，返回原地可以继续", async()=>{
+  const {pet,document,session}=fixture(false,true);
+  const habitat=pet.life.habitat as typeof pet.life.habitat & {site(kind:string):{landing:{read():Position|null}}};
+  const enter=(id:string)=>{
+    session.task.id=id;
+    pet.life.receive({life:{world:{here:id,home:"here"},action:"home",sky:"sun",food:63,energy:64,until:1234,label:"小屋"},
+      local:{id,map:survey(id),works:[{kind:"grass"}],tree:2,next:{kind:"flowers"}}});
+  };
+  try {
+    await Promise.resolve();
+    enter("here");
+    pet.tick(10);pet.tick(170);
+    const summit=()=>habitat.climb()!.steps.at(-1)!.read();
+    const peak=summit(), site=habitat.site("flowers").landing;
+    const position=site.read();
+    session.chat.getBoundingClientRect=()=>({top:110,bottom:570,left:190,right:530,width:340,height:460} as DOMRect);
+    habitat.key();pet.tick(320);
+    expect(summit()).toEqual(peak);
+    expect(site.read()).toEqual(position);
+    enter("other");pet.tick(480);
+    expect(site.read()).toBeNull();
+    expect(summit()).not.toEqual(peak);
+    expect(document.querySelector(".workspace-pet")?.hasAttribute("data-elsewhere")).toBe(false);
+    enter("here");pet.tick(650);
+    expect(summit()).toEqual(peak);
+    expect(habitat.site("flowers").landing.read()).toEqual(position);
+  } finally {pet.dispose()}
+});
+
+test("无地图时宠物视角原地开关，山路随栏宽重新定位，销毁时移除绘制层",()=>{
+  const {pet,document,session,click}=fixture(false,true);
+  const {habitat}=pet.life;
+  let right=456;
+  session.chat.getBoundingClientRect=()=>({top:80,bottom:540,left:100,right,width:right-100,height:460} as DOMRect);
+  try {
+    pet.life.receive({life:{action:"home",sky:"sun",food:63,energy:64,until:1234,label:"小屋"}});
+    pet.tick(10);pet.tick(170);
+    expect(document.querySelector(".pet-habitat")?.getAttribute("aria-hidden")).toBe("true");
+    const route=habitat.climb()!;
+    const peak=route.steps.at(-1)!;
+    const before=peak.read();
+    expect(before.y).toBeLessThan(route.steps[0].read().y);
+    right+=67;habitat.key();pet.tick(310);
+    expect(peak.read().x).toBeCloseTo(before.x+67);
+    document.querySelector<HTMLButtonElement>(".workspace-pet-toggle")!.click();
+    click("宠物视角");
+    pet.tick(420);
+    expect(habitat.enabled).toBe(false);
+    expect(document.querySelector(".pet-habitat")).toBeNull();
+  } finally {pet.dispose()}
+  expect(document.querySelector(".workspace-pet-toggle")).toBeNull();
+  expect(document.querySelector(".pet-sky-button")).toBeNull();
+});
+
+test("爪印提示合并地图、天气和视角状态，天气开关不切换宠物视角", async () => {
+  const {pet,document,click}=fixture(false,true);
+  const paw=document.querySelector<HTMLButtonElement & {tooltipNote():string}>(".workspace-pet-toggle")!;
+  try {
+    await Promise.resolve();
+    const map=survey("here");
+    const life={action:"camp",food:55,energy:60,until:1234,label:"露营中",sky:"snow"};
+    pet.life.receive({life:{...life,weather:{clock:{time:"08:14"},label:"小雪",degrees:0,source:"cache"}},
+      local:{id:"here",map,works:[]}});
+    const weather=document.querySelector<HTMLButtonElement>(".pet-sky-button")!;
+    expect(weather.getAttribute("aria-description")).toContain("08:14 · 小雪 · 0°C · 缓存");
+    expect(weather.getAttribute("aria-label")).toBe("天气效果");
+    const sky=()=>weather.querySelector("svg")?.innerHTML;
+    const snow=sky();
+    expect(snow).toBeTruthy();
+    expect(paw.dataset.tooltip).toContain("露营中");
+    expect(paw.dataset.tooltipDetail).toBe("饱腹 55 · 精力 60 · 体力 90");
+    expect(paw.tooltipNote()).toContain(map.name+" · 08:14 · 小雪 · 0°C · 缓存");
+    expect(paw.tooltipNote()).toContain("按 Esc 回到工作台");
+    paw.click();
+    click("宠物视角");
+    expect(paw.tooltipNote()).toContain("选择「宠物视角」");
+    paw.click();
+    click("宠物视角");
+    weather.click();
+    expect(pet.life.habitat.enabled).toBe(true);
+    expect(weather.getAttribute("aria-pressed")).toBe("false");
+    expect(paw.tooltipNote()).toContain("按 Esc 回到工作台");
+    pet.life.receive({life:{...life,sky:"rain"}});
+    expect(sky()).not.toBe(snow);
+    const rain=sky();
+    pet.life.receive({life:{...life,sky:"rain",night:true}});
+    expect(sky()).not.toBe(rain);
+    expect(paw.tooltipNote()).toContain("下雨 · 模拟天气");
+    expect(paw.tooltipNote()).not.toContain("小雪");
+    expect(weather.getAttribute("aria-pressed")).toBe("false");
+    weather.click();
+    expect(pet.life.habitat.enabled).toBe(true);
+    paw.click();
+    click("隐藏宠物");
+    expect(paw.tooltipNote()).toBe("");
+    expect(weather.hidden).toBe(true);
+  } finally {pet.dispose()}
+});
+
+test("生活计划独占自动调度，空档、点击、目标缺失和请求断连不会触发随机表演",()=>{
+  const {pet,document,session,paint}=fixture(false,true);
+  try {
+    const randomShow=vi.spyOn(pet.behavior,"select");
+    const state=(action:string)=>pet.life.receive({life:{action,food:55,energy:60,until:1234,label:action}});
+    pet.prefs.mode="super";
+    pet.world.next=Infinity;
+    pet.tick(100);
+    pet.explore();
+    const target=document.createElement("button");
+    session.app.append(target);
+    for(const action of ["home","digits","garden","camp","tend","meal","shelter"]) {
+      state(action);
+      target.click();
+      pet.explore();
+      pet.explore();
+      expect(pet.show).toBeFalsy();
+      pet.tick(200);
+      if(action==="camp") expect(paint.mock.calls.at(-1)?.[0]).toMatchObject({act:"sleep",tent:true});
+      if(action==="tend") expect(pet.action?.name).toBe("watering");
+    }
+    expect(randomShow).not.toHaveBeenCalled();
+    pet.startShow("balloon");
+    expect(pet.show?.name).toBe("balloon");
+  } finally {pet.dispose()}
+});
+
+test("the header reports the pet routine and keeps its menu available while the pet is hidden", () => {
+  const {pet,document,click}=fixture(false,true);
+  const toggle=document.querySelector<HTMLButtonElement>(".workspace-pet-toggle")!;
+  try {
+    pet.life.receive({life:{action:"camp",food:55,energy:60,until:1234,label:"露营中"}});
+    expect(toggle.dataset.tooltip).toContain("露营中");
+    toggle.click();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector(".pet-header-menu header")?.textContent).toContain("饱腹 55 · 精力 60");
+    const entries = [...document.querySelectorAll(".pet-header-menu button")].map(b => b.textContent);
+    expect(entries).toEqual(expect.arrayContaining(["宠物视角", "设置", "抛接道具"]));
+    for (const retired of ["小屋", "后花园", "秘密日记", "聊天", "后台任务"]) {
+      expect(entries).not.toContain(retired);
+    }
+    click("隐藏宠物");
+    expect(toggle.dataset.state).toBe("hidden");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    toggle.click();
+    expect(document.querySelector<HTMLElement>(".workspace-pet")?.hidden).toBe(true);
+    click("显示宠物");
+    expect(toggle.dataset.state).toBe("active");
+    toggle.click();
+    toggle.click();
+    expect(document.querySelector(".pet-menu")).toBeNull();
+  } finally { pet.dispose(); }
+  expect(toggle.isConnected).toBe(false);
+});
+
+test("the pet changes its entrance, keeps one puppet across a send and cleans up on logout", () => {
+  const { pet, home, document } = fixture();
+  try {
+    pet.setHome(home); pet.tick(100);
+    const entrance = pet.action!.name;
+    pet.setHome(null,true); pet.tick(200);
+    expect(pet.route?.sending).toBe(true);
+    pet.setHome(home); pet.tick(300);
+    expect(pet.action!.name).not.toBe(entrance);
+    expect(document.querySelectorAll(".workspace-pet")).toHaveLength(1);
+  } finally { pet.dispose(); }
+  expect(document.querySelector(".workspace-pet")).toBeNull();
+});
+
+test("current turns react silently, other notices merge by task and open the requested task", () => {
+  const { pet, document, session } = fixture();
+  try {
+    pet.tick(100);
+    pet.activity({type:"turn_completed",id:"here",title:"Current"});
+    expect(pet.action?.name).toBe("joy");
+    expect(document.querySelector(".pet-bubble")).toBeNull();
+    pet.activity({type:"turn_started",id:"other",title:"Other"});
+    pet.activity({type:"turn_completed",id:"other",title:"Other"});
+    pet.activity({type:"turn_failed",id:"third",title:"Third"});
+    const rows = document.querySelectorAll<HTMLButtonElement>(".pet-notice");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.textContent).toContain("完成啦");
+    rows[1]!.click();
+    expect(session.choose).toHaveBeenCalledWith("third");
+    expect(document.querySelector(".pet-bubble")).toBeNull();
+  } finally { pet.dispose(); }
+});
+
+test("reduced motion skips entrances and travel, and a hidden pet can be restored", () => {
+  const { pet, home, document, paint } = fixture(true);
+  try {
+    pet.setHome(home); pet.tick(100);
+    expect(paint).toHaveBeenCalledWith(expect.objectContaining({act:"idle",eye:1,tilt:0}));
+    pet.setHome(null,true); pet.tick(200);
+    expect(pet.route).toBeFalsy();
+    pet.settings();
+    expect(document.querySelector(".pet-menu")?.textContent).not.toContain("点播表演");
+    pet.startShow("chute");
+    expect(pet.show).toBeFalsy();
+    const hide = [...document.querySelectorAll<HTMLButtonElement>(".pet-menu button")].find(b=>b.textContent==="隐藏宠物")!;
+    hide.click();
+    expect(document.querySelector<HTMLElement>(".workspace-pet")?.hidden).toBe(true);
+    pet.settings();
+    expect(document.querySelector<HTMLElement>(".workspace-pet")?.hidden).toBe(false);
+  } finally { pet.dispose(); }
+});
+
+test("super mode persists and rotates through available shows, starting from the previous landing", () => {
+  const { pet, home, document, click, store } = fixture();
+  try {
+    pet.setHome(home); pet.tick(100); pet.settings(); click("超级活跃");
+    expect(store.get("agentbot-workspace-pet")).toMatchObject({mode:"super"});
+    const played = new Set<string>();
+    let previous = pet.position.x;
+    for (let n=0; n<25; n++) {
+      pet.clock=pet.nextPlay; pet.tick(200);
+      const {name,start,duration} = pet.show!;
+      expect(pet.behavior.history).not.toContain(name);
+      expect(pet.show!.script.steps[0]!.from.read().x).toBe(previous);
+      played.add(name);
+      expect(document.querySelectorAll(".pet-effects")).toHaveLength(1);
+      expect(document.querySelector(".workspace-pet")?.hasAttribute("data-travel")).toBe(true);
+      for (let i=1; i<60; i++) {
+        pet.clock=start+duration*i/60; pet.tick(200);
+        expect(Object.values(pet.position).every(Number.isFinite)).toBe(true);
+      }
+      pet.clock=start+duration+.01; pet.tick(200);
+      expect(pet.show).toBeFalsy();
+      expect(document.querySelector(".pet-effects")).toBeNull();
+      expect(pet.position).toEqual(pet.perch!.read());
+      expect(pet.position.x).not.toBe(previous);
+      previous=pet.position.x;
+      pet.tick(300);
+      expect(pet.position.x).toBe(previous);
+    }
+    expect(played.size).toBeGreaterThanOrEqual(8);
+  } finally { pet.dispose(); }
+});
+
+test("task and wrapped message ledges follow the top of the first line, including inline runs", () => {
+  const {pet,document,session}=fixture(false,true);
+  try {
+    const card=document.createElement("button");
+    card.className="session-task";
+    card.innerHTML='<span class="session-task-title">任务标题</span><span>任务副标题</span>';
+    const message=document.createElement("p");
+    message.className="session-message-text";
+    message.textContent="聊天正文";
+    session.app.append(card,message);
+    const title=card.querySelector<HTMLElement>(".session-task-title")!;
+    const rect=(top:number,left:number,width:number,height=16)=>
+      ({top,left,width,height,x:left,y:top,right:left+width,bottom:top+height,toJSON:()=>({})});
+    card.getBoundingClientRect=()=>rect(120,18,300,60);
+    title.getBoundingClientRect=()=>rect(128,40,100);
+    message.getBoundingClientRect=()=>rect(218,40,200,64);
+    Object.assign(document,{
+      elementFromPoint:(_x:number,y:number)=>y<180?title:message,
+      createRange:()=>({
+        el:title,
+        selectNodeContents(el:HTMLElement){this.el=el;},
+        getClientRects(){
+          return this.el===message?[rect(220,40,42),rect(219,82,68),rect(244,40,37)]:[this.el.getBoundingClientRect()];
+        },
+      }),
+    });
+    const terrain=(pet.life as unknown as {terrain:{
+      measure(force:boolean):boolean;rows:{el:Element;y:number;b:number}[]
+    }}).terrain;
+    terrain.measure(true);
+    expect(terrain.rows.find(r=>r.el===card)).toMatchObject({y:124,b:136});
+    expect(terrain.rows.find(r=>r.el===message)).toMatchObject({y:215,b:146});
+  } finally {pet.dispose()}
+});
+
+test("task names are live steps that move with the list, even after landing", () => {
+  const { pet, session, document, home, paint } = fixture();
+  try {
+    let shift=0;
+    const rows=[150,202,254,306].map(top=>{
+      const title=document.createElement("span");
+      title.className="session-task-title";
+      title.textContent="Workspace 优化";
+      title.getBoundingClientRect=()=>({...home.getBoundingClientRect(),top:top+shift,bottom:top+shift+18,height:18});
+      session.app.append(title);
+      return title;
+    });
+    pet.tick(100);pet.startShow("stairs");pet.tick(200);
+    const {start,duration,plan}=pet.show!;
+    const steps=plan.steps.map(step=>step.read());
+    expect(paint).toHaveBeenLastCalledWith(expect.objectContaining({outfit:"climber"}));
+    expect(steps!.length).toBeGreaterThanOrEqual(3);
+    shift=14;pet.tick(300);
+    expect(pet.show!.plan.steps[1]!.read().y).toBeCloseTo(steps![1]!.y+14);
+    pet.clock=start+duration+.01;pet.tick(400);
+    expect(rows).toContain(pet.perch?.el);
+    const landed=pet.position.y;
+    shift=22;pet.tick(500);
+    expect(pet.position.y).toBeCloseTo(landed+8);
+    const vanished=pet.perch!.el!;
+    vanished.remove(); pet.tick(600);
+    expect(pet.perch?.el?.isConnected).toBe(true);
+    expect(pet.perch?.el).not.toBe(vanished);
+    expect(pet.route).toBeTruthy();
+  } finally { pet.dispose(); }
+});
+
+function fileFixture() {
+  const f=fixture(),{home,session,document}=f;
+  const rect=(left:number,top:number,width:number,height:number)=>({
+    ...home.getBoundingClientRect(),left,top,width,height,bottom:top+height,right:left+width,
+  });
+  const content=document.createElement("div"),navigation=document.createElement("nav");
+  content.className="content-body";navigation.className="file-navigation";
+  content.getBoundingClientRect=()=>rect(300,110,280,300);
+  navigation.getBoundingClientRect=()=>rect(580,110,210,300);
+  session.app.append(content,navigation);
+  Object.assign(session.app,{filesPanel:{content,navigation}});
+  Object.assign(session,{composer:home});
+  for(let i=0;i<9;i++) {
+    const row=document.createElement("span"),item=document.createElement(i===0?"summary":"button");
+    row.className="line";row.id="L"+(10000+i);
+    row.innerHTML='<a class="line-number">1</a><span class="'+(i%2?"diff-text":"line-text")+'">return result</span>';
+    if(i) item.className=i%2?"tree-file":"change-file";
+    item.innerHTML='<span class="'+(i?"tree-file-name":"tree-directory-name")+'">index.ts</span>';
+    content.append(row);navigation.append(item);
+    row.lastElementChild!.getBoundingClientRect=()=>rect(330,120+32*i-content.scrollTop,245,18);
+    item.firstElementChild!.getBoundingClientRect=()=>rect(620,120+32*i-navigation.scrollTop,140,18);
+  }
+  content.scrollTop=navigation.scrollTop=0;
+  const hit=vi.fn((x:number,y:number)=>{
+    if (x<300) return home;
+    const pane=x>=580?navigation:content;
+    return pane.children[Math.floor((y-110+pane.scrollTop)/32)]?.lastElementChild ?? pane;
+  });
+  Object.assign(document,{
+    elementFromPoint:hit,
+    createRange:()=>({
+      startContainer:null as Element|null,
+      selectNodeContents(el:Element){this.startContainer=el;},
+      getBoundingClientRect(){
+        const r=this.startContainer!.getBoundingClientRect();
+        return rect(r.left,r.top,70,18);
+      },
+    }),
+  });
+  f.pet.tick(1);
+  return {...f,content,navigation,hit};
+}
+
+test("file trips sample visible code, Diff and clickable tree labels and follow their rows", () => {
+  const {pet,stage:Stage,content,navigation,hit}=fileFixture();
+  try {
+    const stage=new Stage(pet);
+    expect(hit.mock.calls.length).toBeLessThan(110);
+    expect(new Set(stage.preview.map(ref=>ref.el.className))).toEqual(new Set(["line-text","diff-text"]));
+    expect(new Set(stage.files.map(ref=>ref.el.parentElement?.className))).toEqual(new Set(["","tree-file","change-file"]));
+    for (const [kind,pane] of [["preview",content],["files",navigation]] as const) {
+      pet.startShow(kind);
+      const {start,duration,plan,script}=pet.show!;
+      expect(plan.steps.length).toBeGreaterThanOrEqual(3);
+      expect(script.steps.some(step=>step.id==="hand")).toBe(true);
+      for(const ref of plan.steps) {
+        const {x}=ref.read();
+        expect(x).toBeGreaterThan(pane.getBoundingClientRect().left+100);
+        expect(x).toBeLessThan(pane.getBoundingClientRect().right);
+      }
+      pet.clock=start+duration+.01;pet.tick(1);
+      expect(pet.perch?.kind).toBe(kind);
+      const y=pet.position.y;
+      pane.scrollTop+=4;pet.tick(1);
+      expect(pet.position.y).toBeCloseTo(y-4);
+    }
+    navigation.replaceChildren();
+    pet.tick(1);
+    expect(pet.perch?.kind).toBe("preview");
+    content.remove();pet.tick(1);
+    expect(pet.perch?.kind).toBe("input");
+  } finally {pet.dispose();}
+});
+
+test("rapid file scrolling defers replacing a missing perch and a click ends the file show", () => {
+  const {pet,document,content,hit}=fileFixture();
+  const now=vi.spyOn(Date,"now").mockReturnValue(1000);
+  try {
+    pet.startShow("preview");
+    content.dispatchEvent(new document.defaultView!.Event("pointerdown",{bubbles:true}));
+    expect(pet.show).toBeFalsy();
+    pet.startShow("preview");
+    pet.clock=pet.show!.start+pet.show!.duration+.01;pet.tick(1);
+    const original=pet.perch;
+    content.scrollTop=500;
+    content.dispatchEvent(new document.defaultView!.Event("scroll",{bubbles:true}));
+    hit.mockClear();
+    for (let t=10;t<100;t+=10) pet.tick(t);
+    expect(pet.perch).toBe(original);
+    expect(hit).not.toHaveBeenCalled();
+    expect(document.querySelector(".workspace-pet")?.hasAttribute("data-travel")).toBe(true);
+    now.mockReturnValue(1200);pet.tick(200);
+    expect(pet.perch).not.toBe(original);
+    expect(pet.perch?.kind).toBe("files");
+  } finally {now.mockRestore();pet.dispose();}
+});
+
+test("both file regions get turns despite a long chat and a file click cues the preview in super mode", () => {
+  const {pet,stage:Stage,document,session,home,click,navigation}=fileFixture();
+  try {
+    for (let i=0;i<50;i++) {
+      const row=document.createElement("div");
+      row.className="session-search";row.getBoundingClientRect=home.getBoundingClientRect;
+      session.app.append(row);
+    }
+    const stage=new Stage(pet);
+    const choices=Array.from({length:180},()=>stage.choose().kind);
+    for(const kind of ["preview","files"]) expect(choices.filter(k=>k===kind).length).toBeGreaterThan(30);
+    for(const mode of ["自然","超级活跃"]) {
+      pet.settings();click(mode);
+      const names=Array.from({length:120},()=>pet.behavior.select(stage));
+      expect(names).toContain("preview");expect(names).toContain("files");
+    }
+    navigation.querySelector<HTMLElement>(".tree-file")!.click();
+    pet.clock+=1;pet.tick(1);
+    expect(pet.show?.name).toBe("preview");
+  } finally {pet.dispose();}
+});
+
+test("a long crossing deploys equipment and a dive uses the composer rim as a clipping plane", () => {
+  const { pet, session, home, paint } = fixture();
+  try {
+    Object.assign(session,{composer:home});
+    pet.setHome(home);pet.tick(50);
+    pet.startShow("chute");pet.clock+=.74;pet.tick(100);
+    const flight=pet.show!.script.steps.filter(step=>step.drive);
+    expect(flight.map(step=>step.id)).toEqual(["lift","cruise","descend"]);
+    expect(flight.at(-1)!.descent).toBe("chute");
+    expect(new Set(flight.map(step=>step.drive)).size).toBe(1);
+    pet.startShow("tunnel");
+    const dive=pet.show!.script.steps.find(step=>step.id==="dive")!;
+    pet.clock=pet.show!.start+dive.start+dive.duration*.5;pet.tick(150);
+    expect(paint).toHaveBeenLastCalledWith(expect.objectContaining({outfit:"diver",opacity:0}));
+    pet.clock=pet.show!.start+pet.show!.duration+.01;pet.tick(200);
+    expect(pet.perch?.kind).toBe("input");
+    expect(pet.position.y+pet.position.size*.455).toBeCloseTo(100);
+  } finally { pet.dispose(); }
+});
+
+test("manual shows respect Escape, notifications, safe restart and disposal", () => {
+  const { pet, document, click } = fixture();
+  try {
+    pet.tick(100); pet.settings(); click("云端跳伞");
+    expect(pet.show?.name).toBe("chute");
+    const esc=Object.assign(new document.defaultView!.Event("keydown",{bubbles:true}),{key:"Escape"});
+    document.body.dispatchEvent(esc);
+    expect(pet.show).toBeFalsy();
+    pet.startShow("bugs");
+    pet.activity({type:"turn_completed",id:"another",title:"完成"});
+    expect(pet.show).toBeFalsy();
+    expect(document.querySelector(".pet-bubble")).toBeTruthy();
+    pet.settings(); click("飞钩攀岩");
+    pet.restart({phase:"countdown",remainingSeconds:4});
+    expect(pet.show).toBeFalsy();
+    pet.restart({phase:"idle",remainingSeconds:0});
+    pet.startShow("spy");
+    expect(document.querySelector(".pet-effects")).toBeTruthy();
+  } finally { pet.dispose(); }
+  expect(document.querySelector(".pet-effects")).toBeNull();
+});
+
+function seasons() {
+  const api=fixture();
+  const {pet,session,home,document}=api;
+  const composer=document.createElement("section");
+  let top=470;
+  composer.className="session-composer";
+  composer.getBoundingClientRect=()=>({...home.getBoundingClientRect(),left:60,right:740,width:680,top,bottom:top+58,height:58});
+  session.app.append(composer);
+  Object.assign(session,{composer});
+  pet.tick(100);
+  const sample=(clock:number)=>{
+    pet.clock=clock;
+    pet.nextPlay=clock+3600;
+    pet.tick(100);
+  };
+  const launch=(id:string)=>{
+    pet.startShow(id);
+    const show=pet.show!;
+    const spell=show.script.steps.find(step=>step.id==="summon")!;
+    sample(show.start+spell.start+spell.duration*.77);
+    const layer=document.querySelector<HTMLCanvasElement>(".pet-world")!;
+    expect(layer.getAttribute("aria-hidden")).toBe("true");
+    expect(layer.width).toBe(800);
+    expect(layer.height).toBe(600);
+    sample(show.start+show.duration+.1);
+    expect(pet.show).toBeFalsy();
+    expect(document.querySelector(".pet-effects")).toBeNull();
+    expect(pet.world.active).toBe(true);
+    return layer;
+  };
+  return {...api,composer,sample,launch,move:(y:number)=>{top=y;}};
+}
+
+test("snow lands on visible UI edges, follows the composer, melts and releases the sky",()=>{
+  const {pet,launch,composer,move,sample,window,document,session}=seasons();
+  try {
+    const header=document.createElement("header");
+    header.className="workspace-header";
+    header.getBoundingClientRect=()=>({top:0,bottom:42,height:42,width:800} as DOMRect);
+    session.app.prepend(header);
+    const layer=launch("snow");
+    const {world}=pet,sky=world.sky!;
+    expect(world.visibleSky).toBe("snow");
+    expect(layer.style.clipPath || "").toBe("");
+    const edge=()=>sky.surfaces.find(s=>s.el===composer)!;
+    expect(edge().y).toBe(471);
+    for(let i=0;i<140;i++) sample(pet.clock+.14);
+    expect(edge().bins.some(height=>height>0)).toBe(true);
+    move(385);window.innerWidth=412;
+    sample(pet.clock+2);
+    expect(edge().y).toBe(386);
+    expect(layer.width).toBe(412);
+    expect(sky.depth).toBe(1);
+    sample(sky.start+sky.duration*.92);
+    expect(sky.depth).toBeLessThan(.5);
+    sample(sky.start+sky.duration+1);
+    expect(document.querySelector(".pet-world")).toBeNull();
+    expect(world.next).toBeGreaterThan(pet.clock);
+    expect(world.active).toBe(false);
+    expect(world.visibleSky).toBeUndefined();
+  } finally {pet.dispose();}
+});
+
+test("the garden and visitors follow a live plot and survive the casting animation and a change of weather",()=>{
+  const {pet,launch,composer,move,sample,document}=seasons();
+  try {
+    const layer=launch("christmas");
+    const {world}=pet,plant=world.plant!,visit=world.visit!;
+    expect(plant.kind).toBe("fir");
+    expect(visit.kind).toBe("christmas");
+    expect(plant.ref.el).toBe(composer);
+    expect(plant.point?.base).toBe(468);
+    move(400);sample(pet.clock+2);
+    expect(plant.point?.base).toBe(398);
+    expect(launch("rain")).toBe(layer);
+    expect(world.sky?.kind).toBe("rain");
+    expect(world.plant).toBe(plant);
+    expect(world.visit).toBe(visit);
+    composer.remove();sample(pet.clock+4);
+    expect(plant.ref.el).not.toBe(composer);
+    expect(plant.point?.base).toBe(598);
+    document.body.dispatchEvent(new document.defaultView!.Event("input",{bubbles:true}));
+    sample(pet.clock+1);
+    expect(world.dim).toBe(true);
+    document.body.dispatchEvent(Object.assign(new document.defaultView!.Event("keydown",{bubbles:true}),{key:"Escape"}));
+    expect(world.active).toBe(false);
+    expect(layer.isConnected).toBe(false);
+  } finally {pet.dispose();}
+});
+
+test("environment programs have a separate cooldown, menu and drawing lifetime, and respect motion settings",()=>{
+  const {pet,document,click,catalog,launch,sample}=seasons();
+  const reduced=fixture(true);
+  try {
+    const {world}=pet;
+    reduced.pet.tick(100);reduced.pet.settings();
+    expect(reduced.document.querySelector(".pet-menu")?.textContent).not.toContain("四季与圣诞");
+    reduced.pet.startShow("snow");
+    expect(reduced.pet.show).toBeFalsy();
+    expect(world.due()).toBe(false);
+    sample(world.next+1);expect(world.due()).toBe(true);
+    pet.settings();click("自动出现");
+    sample(world.next+1);expect(world.due()).toBe(false);
+    const holiday=Array.from({length:100},()=>world.choose(new Date(2026,11,24)));
+    expect(holiday.filter(id=>id==="christmas").length).toBeGreaterThan(8);
+    for(const kind of catalog.keys("environment")) {
+      expect(catalog.keys("goal")).not.toContain(kind);
+      launch(kind);
+      const main=world.plant || world.sky || world.visit!;
+      for (const f of [.17,.41,.52,.69,.82,.97]) sample(main.start+main.duration*f);
+      expect(document.querySelectorAll(".pet-world")).toHaveLength(1);
+      world.clear();
+    }
+    launch("storm");pet.restart({phase:"countdown",remainingSeconds:3});
+    expect(world.active).toBe(false);
+    pet.restart({phase:"idle",remainingSeconds:0});
+    launch("cloud");pet.settings();click("隐藏宠物");
+    expect(world.active).toBe(false);
+  } finally {pet.dispose();reduced.pet.dispose();}
+  expect(document.querySelector(".pet-world")).toBeNull();
+});
+
+test("only super mode connects the hook to the selected file tab after layout settles", () => {
+  const { pet, document, session, click, home } = fixture();
+  const tab=document.createElement("div");
+  tab.className="file-tab";
+  const button=document.createElement("button");
+  button.setAttribute("role","tab");tab.append(button);session.app.append(tab);
+  try {
+    pet.tick(100);button.click();pet.clock+=1;pet.tick(200);
+    expect(pet.show).toBeFalsy();
+    pet.settings();click("超级活跃");button.click();
+    button.getBoundingClientRect=home.getBoundingClientRect;
+    pet.clock+=1;pet.tick(300);
+    expect(pet.show).toMatchObject({name:"hook",port:{x:132,y:175}});
+  } finally { pet.dispose(); }
+});
+
+test("pet compositions vary while every flight has support and every step connects", () => {
+  const { pet, home, session, catalog } = fixture();
+  try {
+    Object.assign(session,{composer:home});
+    pet.tick(1);
+    const styles=new Set<string>(), foods=new Set<string>(), drives=new Set<string>(), outfits=new Set<string>();
+    const routes=new Set<string>();
+    const goals=["chute","balloon","snack","pocket","rest","plane","jet","run"];
+    for (let i=0;i<160;i++) {
+      const name=goals[i%goals.length]!;
+      pet.startShow(name);
+      const {start,duration,script:{steps,suit}}=pet.show!;
+      if (name==="pocket") routes.add(steps.map(s=>s.id).join(" "));
+      outfits.add(suit.body);
+      expect(catalog.keys("hat")).toContain(suit.hat);
+      for (const [j,step] of steps.entries()) {
+        if (j) expect(steps[j-1]!.to).toBe(step.from);
+        if (step.food) foods.add(step.food);
+        if (step.style) styles.add(step.style);
+        if (step.id==="lift") {
+          drives.add(step.drive!);
+          expect(steps[j+1]).toMatchObject({id:"cruise",drive:step.drive});
+          expect(steps[j+2]).toMatchObject({id:"descend",drive:step.drive});
+          expect(catalog.keys("air")).toContain(steps[j+2]!.descent);
+          expect(steps[j+3]!.id).toBe("land");
+        }
+        pet.clock=start+step.start+step.duration*.5;pet.tick(1);
+        expect(Object.values(pet.position).every(Number.isFinite)).toBe(true);
+      }
+      const {energy,hunger}=pet.behavior;
+      pet.clock=start+duration+.01;pet.tick(1);
+      if (name==="rest") expect(pet.behavior.energy).toBeGreaterThanOrEqual(energy);
+      if (name==="snack") expect(pet.behavior.hunger).toBeLessThanOrEqual(hunger);
+      expect(pet.position).toEqual(pet.perch!.read());
+    }
+    pet.startShow("snow");
+    expect(pet.show!.script.suit.body).toBe("padded");
+    outfits.add(pet.show!.script.suit.body);
+    expect(foods).toEqual(new Set(catalog.keys("food")));
+    expect(outfits).toEqual(new Set(catalog.keys("body")));
+    expect(styles).toEqual(new Set(catalog.keys("impact")));
+    expect(drives).toEqual(new Set(["jet","rotor","plane","balloon"]));
+    expect(routes.size).toBeGreaterThan(4);
+  } finally { pet.dispose(); }
+});
+
+test("pet extensions register a live surface, action and goal independently and reject impossible chains", () => {
+  const {pet,home,stage,catalog,document}=fixture();
+  try {
+    stage.registerSurface("desk",".demo-desk");
+    type Ref={kind:string;read():Position};
+    type Script={plan:{landing:Ref};move(to:Ref):void;add(id:string,duration:number):void};
+    const render=vi.fn((_:unknown,{a}:{a:Position})=>a);
+    catalog.register("atom","checkDesk",{render});
+    catalog.register("goal","inspect",{
+      label:"巡查",when:({shelves}:{shelves:Ref[]})=>shelves.some(ref=>ref.kind==="desk"),
+      compose:(s:Script)=>{s.move(s.plan.landing);s.add("checkDesk",1);},
+    });
+    pet.tick(1);pet.startShow("inspect");
+    expect(pet.show).toBeFalsy();
+    home.className="demo-desk";
+    pet.startShow("inspect");
+    const {start,duration,script:{steps}}=pet.show!;
+    pet.clock=start+steps.find(s=>s.id==="checkDesk")!.start+.3;pet.tick(1);
+    expect(render).toHaveBeenCalledOnce();
+    pet.clock=start+duration+.01;pet.tick(1);
+    expect(pet.perch?.kind).toBe("desk");
+    expect(()=>catalog.register("atom","checkDesk",{render})).toThrow(/Duplicate/);
+    for (const id of ["lift","cruise","returnIcon","shove"]) {
+      catalog.register("goal",id,{label:id,compose:(s:Script)=>s.add(id,1)});
+      expect(()=>pet.startShow(id)).toThrow(/Cannot|Missing support/);
+    }
+    expect(document.querySelector(".pet-effects")).toBeNull();
+  } finally { pet.dispose(); }
+});
+
+test("icon games share recent controls and artwork across the reply and composer", () => {
+  const {pet,session,document,home}=fixture();
+  const composer=document.createElement("section");
+  composer.className="session-composer session-composer-actions";
+  session.app.append(composer);
+  const seen:string[]=[],regions=new Set<string>();
+  try {
+    for (let i=0;i<10;i++) {
+      const button=document.createElement("button"),icon=document.createElement("svg");
+      if (i<5) button.className="session-answer-action";
+      icon.dataset.type="glyph"+(i%8);
+      (i<5?session.chat:composer).append(button);
+      button.append(icon);
+      for (const el of [button,icon]) Object.assign(el,{matches:()=>false});
+      Object.assign(icon,{animate:vi.fn(),getBoundingClientRect:()=>({
+        ...home.getBoundingClientRect(),left:100+30*i,right:118+30*i,top:200,bottom:218,width:18,height:18,
+      })});
+    }
+    pet.tick(1);
+    for (let i=0;i<32;i++) {
+      pet.startShow(["kick","yoYo","trampoline","melt"][i%4]!);
+      const {key,region}=pet.show!.plan.target!;
+      expect(seen.slice(-5)).not.toContain(key);
+      seen.push(key);regions.add(region);
+    }
+    expect(regions).toEqual(new Set(["chat","composer"]));
+    expect(new Set(seen).size).toBe(8);
+  } finally {pet.dispose();}
+});
+
+test("an unregistered icon gains and loses interactions as it moves and is occluded", () => {
+  const {pet,session,document,home}=fixture();
+  const zone=document.createElement("aside"),icon=document.createElement("svg");
+  const button=document.createElement("button");
+  let top=9,covered=false;
+  Object.assign(button,{matches:()=>false});
+  Object.assign(icon,{matches:()=>false,animate:()=>({cancel:vi.fn()}),getBoundingClientRect:()=>({
+    ...home.getBoundingClientRect(),left:320,right:338,top,bottom:top+18,width:18,height:18,
+  })});
+  Object.assign(document,{elementFromPoint:()=>covered?home:button});
+  try {
+    pet.tick(1);pet.startShow("swing");expect(pet.show).toBeFalsy();
+    session.app.append(zone);zone.append(button);button.append(icon);
+    pet.startShow("swing");expect(pet.show?.plan.tool).toBe(icon);
+    pet.startShow("fishing");expect(pet.show).toBeFalsy();
+    top=221;
+    for (const id of ["fishing","trampoline","swing","yoYo","melt","kick"]) {
+      pet.startShow(id);
+      expect(pet.show?.plan.tool).toBe(icon);
+    }
+    top=518;
+    pet.startShow("swing");expect(pet.show).toBeFalsy();
+    pet.startShow("fishing");
+    const {start,script:{steps}}=pet.show!;
+    const step=steps.find(s=>s.id==="fishing")!;
+    pet.clock=start+step.start+.48*step.duration;pet.tick(1);
+    const y=pet.position.y;top-=32;pet.tick(2);
+    expect(pet.position.y).toBeCloseTo(y-32);
+    covered=true;pet.tick(3);
+    expect(pet.show).toBeFalsy();
+    expect(document.querySelector("[data-pet-prop]")).toBeNull();
+    pet.startShow("fishing");expect(pet.show).toBeFalsy();
+  } finally {pet.dispose();}
+});
+
+test("the swing uses high controls and returns the icon on hover", () => {
+  const {pet,document,home}=fixture();
+  home.className="workspace-header";
+  const button=document.createElement("button"),icon=document.createElement("svg");
+  icon.className="workspace-icon";button.append(icon);home.append(button);
+  let hovered=false;
+  const cancel=vi.fn();
+  Object.assign(button,{matches:()=>hovered});
+  Object.assign(icon,{matches:()=>false,animate:()=>({cancel}),getBoundingClientRect:()=>({
+    ...home.getBoundingClientRect(),left:20,right:38,top:10,bottom:28,width:18,height:18,
+  })});
+  try {
+    pet.tick(1);pet.startShow("kick");expect(pet.show).toBeFalsy();
+    pet.startShow("swing");
+    const {start,script:{steps}}=pet.show!;
+    const step=steps.find(s=>s.id==="swing")!;
+    pet.clock=start+step.start+.4*step.duration;pet.tick(1);
+    expect(document.querySelector("[data-pet-prop][inert]")).toBeTruthy();
+    expect(pet.position.x).toBeGreaterThanOrEqual(27);
+    hovered=true;pet.tick(2);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(document.querySelector("[data-pet-prop]")).toBeNull();
+    pet.startShow("swing");expect(pet.show).toBeFalsy();
+  } finally {pet.dispose();}
+});
+
+test("pet icon borrowing is inert and cancelled on interruption or removal", () => {
+  const {pet,session,document,home}=fixture();
+  const row=document.createElement("div"),icon=document.createElement("svg");
+  row.className="session-answer-action";row.append(icon);session.app.append(row);
+  const cancel=vi.fn(),click=vi.fn();
+  icon.addEventListener("click",click);
+  for (const el of [row,icon]) Object.assign(el,{matches:()=>false});
+  Object.assign(icon,{animate:()=>({cancel}),getBoundingClientRect:()=>({...home.getBoundingClientRect(),width:18,height:18})});
+  try {
+    pet.tick(10);
+    for (const event of ["interrupt","remove"]) {
+      pet.startShow("kick");
+      const {start,script:{steps}}=pet.show!;
+      pet.clock=start+steps.find(s=>s.id==="twirl")!.start+.2;pet.tick(10);
+      expect(document.querySelector("[data-pet-prop]")?.hasAttribute("inert")).toBe(true);
+      if (event==="interrupt") pet.restart({phase:"countdown",remainingSeconds:4});
+      else {icon.remove();pet.tick(20);}
+      expect(document.querySelector("[data-pet-prop],.pet-effects")).toBeNull();
+      pet.restart({phase:"idle",remainingSeconds:0});
+    }
+    expect(cancel).toHaveBeenCalledTimes(2);
+    expect(click).not.toHaveBeenCalled();
+  } finally { pet.dispose(); }
+});
+
+function textFixture() {
+  const f=fixture(),{session,document,home,window}=f;
+  const line=document.createElement("p");
+  line.className="session-message-text";
+  line.textContent="今天我们来玩跳高";
+  session.app.append(line);
+  let top=200;
+  line.getBoundingClientRect=()=>({...home.getBoundingClientRect(),top,bottom:top+18,height:18,left:260,right:372,width:112});
+  const highlights=new Map([["selection",{}]]);
+  Object.assign(window,{CSS:{highlights},Highlight:class {},getComputedStyle:()=>({fontSize:"14px",fontFamily:"sans-serif",fontWeight:"400"})});
+  Object.assign(document,{
+    elementFromPoint:()=>line.firstElementChild ?? line,
+    createRange:()=>({
+      startContainer:null as Node|null,startOffset:0,endOffset:0,
+      selectNodeContents(){},
+      setStart(node:Node,offset:number){this.startContainer=node;this.startOffset=offset;},
+      setEnd(_:Node,offset:number){this.endOffset=offset;},
+      getBoundingClientRect(){
+        const r=line.getBoundingClientRect();
+        const left=r.left+14*(this.startOffset%16),right=left+14*(this.endOffset-this.startOffset);
+        return {...r,left,right,width:right-left};
+      },
+    }),
+  });
+  return {...f,line,highlights,move:(y:number)=>{top=y;}};
+}
+
+test("text games rotate nested glyphs in the visible turn even far back in chat history", () => {
+  const {session,pet,line,document}=textFixture();
+  line.removeAttribute("class");
+  Object.assign(session,{body:session.chat});
+  const turn=document.createElement("article");
+  turn.className="session-turn";session.chat.append(turn);turn.append(line);
+  line.innerHTML="<strong>甲乙丙丁戊己庚辛"+" ".repeat(256)+"新的目标。</strong>";
+  for (let i=0;i<80;i++) {
+    const offscreen=document.createElement("p");
+    offscreen.className="session-message-text";offscreen.textContent="后面的聊天";
+    session.chat.append(offscreen);
+  }
+  try {
+    pet.tick(1);pet.startShow("mine");
+    expect(pet.show?.plan.target?.key).toMatch(/^[甲乙丙丁戊己庚辛]{3,6}$/);
+    pet.startShow("bump");
+    expect(pet.show?.plan.target?.key).toMatch(/新的目|的目标/);
+    expect(pet.show?.plan.target?.owner).toBe(line);
+    line.firstElementChild!.textContent="山川湖海星辰日月草木飞鸟云雾风雨河流沙漠";
+    const excerpts=new Set<string>();
+    for (let i=0;i<6;i++) {
+      pet.startShow("mine");
+      excerpts.add(pet.show!.plan.target!.key);
+    }
+    expect(excerpts.size).toBe(6);
+    line.firstElementChild!.setAttribute("contenteditable","true");
+    pet.startShow("ram");
+    expect(pet.show).toBeFalsy();
+  } finally {pet.dispose();}
+});
+
+test("helmet contact tracks live glyphs and releases its own mask on interruption or text replacement", () => {
+  const {pet,document,line,highlights,move}=textFixture();
+  const original=line.firstChild;
+  let top=200;
+  try {
+    pet.tick(1);
+    for (const [game,action] of [["bump","bump"],["ram","scatter"],["mine","hammer"],["magic","reels"]] as const) {
+      if (game==="magic") {line.className="session-project-count";line.textContent="125";}
+      pet.startShow(game);
+      const {start,script:{steps}}=pet.show!;
+      const step=steps.find(s=>s.id===action)!;
+      pet.clock=start+step.start+.42*step.duration;pet.tick(1);
+      expect(highlights.has("workspace-pet-letters")).toBe(true);
+      if (game==="bump") {
+        expect(pet.position.y).toBeCloseTo(top+18+44*.435);
+        top+=34;move(top);pet.tick(1);
+        expect(pet.position.y).toBeCloseTo(top+18+44*.435);
+      }
+      if (game==="magic") {
+        expect(document.querySelector(".pet-filter-layer")).toBeTruthy();
+        expect(line.textContent).toBe("125");
+        line.textContent="126";pet.tick(1);
+        expect(pet.show).toBeFalsy();
+        expect(line.textContent).toBe("126");
+      } else {
+        expect(line.firstChild).toBe(original);
+        pet.restart({phase:"countdown",remainingSeconds:3});
+        pet.restart({phase:"idle",remainingSeconds:0});
+      }
+      expect([...highlights.keys()]).toEqual(["selection"]);
+      expect(document.querySelector(".pet-filter-layer,filter")).toBeNull();
+    }
+  } finally {pet.dispose();}
+});
+
+test("liquid and color filters compose on a bounded sheet and clean up at the end of surfing", () => {
+  const {pet,session,home,document,catalog}=fixture();
+  Object.assign(session,{composer:home});
+  try {
+    pet.tick(1);pet.startShow("surf");
+    const {start,duration,script:{steps}}=pet.show!;
+    const step=steps.find(s=>s.id==="surf")!;
+    expect(catalog.keys("filter")).toEqual(expect.arrayContaining(["merge","ripple","lagoon","aurora","ember"]));
+    for (const u of [.24,.47,.88]) {
+      pet.clock=start+step.start+step.duration*u;pet.tick(1);
+      const layer=document.querySelector<HTMLCanvasElement>(".pet-filter-layer")!;
+      expect(layer.style.filter).toMatch(/url\(.*pet-effect-.*drop-shadow/);
+      expect(layer.width).toBeLessThan(300);
+      expect(document.querySelectorAll("feGaussianBlur")).toHaveLength(1);
+      expect(home.style.filter).toBeFalsy();
+    }
+    pet.clock=start+duration+.1;pet.tick(1);
+    expect(document.querySelector(".pet-filter-layer,filter")).toBeNull();
+  } finally {pet.dispose();}
+});
+
+test("composer games use inert artwork, skip a busy attachment picker and stop when typing", () => {
+  const {pet,session,home,document}=fixture();
+  const input=document.createElement("textarea"),button=document.createElement("button");
+  const icon=document.createElement("svg"),cancel=vi.fn(),click=vi.fn();
+  button.className="session-attach";
+  button.append(icon);home.append(input,button);
+  button.addEventListener("click",click);
+  Object.assign(session,{input,composer:home});
+  Object.assign(button,{matches:()=>false});
+  Object.assign(icon,{matches:()=>false,animate:()=>({cancel}),getBoundingClientRect:()=>({
+    ...home.getBoundingClientRect(),top:190,bottom:208,left:112,right:130,width:18,height:18,
+  })});
+  try {
+    pet.tick(1);
+    input.value="keep this draft";
+    pet.startShow("fishing");
+    expect(pet.show).toBeFalsy();
+    input.value="";
+    for (const id of ["fishing","melt","yoYo","trampoline"]) {
+      pet.startShow(id);
+      const {start,script:{steps}}=pet.show!;
+      const step=steps.find(s=>s.id===id)!;
+      pet.clock=start+step.start+step.duration*.5;pet.tick(1);
+      expect(document.querySelector("[data-pet-prop][inert]")).toBeTruthy();
+      expect(button.firstElementChild).toBe(icon);
+      input.dispatchEvent(new document.defaultView!.Event("input",{bubbles:true}));
+      expect(document.querySelector("[data-pet-prop],.pet-effects,.pet-filter-layer,filter")).toBeNull();
+      expect(pet.show).toBeFalsy();
+    }
+    expect(click).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(4);
+  } finally {pet.dispose();}
+});
+
+test("顶栏窗台跨任务保留礼物，城市里的小树不替换作品，作品名只显示为文本",async()=>{
+  const {pet,session,document}=fixture(false,true);
+  try {
+    await Promise.resolve();
+    const sill=document.querySelector<HTMLButtonElement>(".pet-sill")!;
+    const life={world:{home:"here",here:"here"},action:"home",food:60,energy:77,label:"收拾",until:42,
+      gifts:[{at:42,title:"<em>纸月亮</em>",gift:"letter",note:"风景"}]};
+    session.task.id="";
+    pet.life.receive({life});
+    expect(sill.hidden).toBe(false);
+    session.task.id="here";
+    pet.life.receive({life});
+    expect(sill.hidden).toBe(false);
+    expect(sill.textContent).toContain("<em>纸月亮</em>");
+    expect(sill.querySelector("em")).toBeNull();
+    session.task.id="away";
+    pet.life.receive({life,local:{id:"away",tree:3}});
+    expect(sill.textContent).toContain("纸月亮");
+    pet.life.receive({life,local:{id:"away",tree:0}});
+    expect(sill.hidden).toBe(false);
+  } finally {pet.dispose()}
+  expect(document.querySelector(".pet-sill")).toBeNull();
+});
+
+test("手动摆放不吸附到工具栏格子，保留相对坐标并避开控件和其他作品",()=>{
+  const {document,session,pet}=fixture(false,true);
+  try {
+    const bar=document.createElement("header");
+    bar.className="workspace-header";
+    session.app.append(bar.cloneNode(),bar);
+    let width=800,blocked=false;
+    Object.defineProperties(bar,{clientWidth:{get:()=>width},clientHeight:{value:42}});
+    bar.getBoundingClientRect=()=>({left:0,right:width,width,height:42,top:0,bottom:42} as DOMRect);
+    const control=document.createElement("button");
+    bar.append(control);
+    Object.defineProperty(document,"elementFromPoint",{value:()=>blocked?control:bar});
+    const {shelf}=pet.life as unknown as {shelf:{
+      dropAt(x:number,y:number,id?:string):{mount:unknown}|undefined;
+      refresh():void;
+      placed:Map<string,Position>;
+    }};
+    const mount=shelf.dropAt(273,23)!.mount;
+    expect(mount).toEqual(["top",341250,547619]);
+    expect(shelf.dropAt(275,20)?.mount).toEqual(["top",343750,476190]);
+    const item={id:"house",kind:"build",mount,remaining:6000,moved:true,at:1};
+    pet.life.receive({life:{action:"home",sky:"sun",food:63,energy:64,until:1234,label:"小屋"},
+      local:{id:"here",revision:1,exhibits:[item]}});
+    expect(shelf.placed.get("house")).toMatchObject({x:273,y:23});
+    expect(shelf.dropAt(275,20)).toBeUndefined();
+    expect(shelf.dropAt(275,20,"house")).toBeDefined();
+    width=600;shelf.refresh();
+    expect(shelf.placed.get("house")).toMatchObject({x:205,y:23});
+    blocked=true;shelf.refresh();
+    expect(shelf.placed.has("house")).toBe(false);
+    expect(shelf.dropAt(205,23)).toBeUndefined();
+    blocked=false;shelf.refresh();
+    expect(shelf.placed.get("house")).toMatchObject({x:205,y:23});
+  } finally {pet.dispose()}
+});
+
+test("折叠栏目时固定和自动选址的作品跟着隐藏，重新展开回到同一栏",()=>{
+  const {document,session,pet}=fixture(false,true);
+  try {
+    const bars = ["workspace-header", "session-task-header"].map((cls,i)=>{
+      const el=document.createElement("header");
+      el.className=cls;
+      session.app.append(el);
+      Object.defineProperties(el,{clientWidth:{value:800},clientHeight:{value:42}});
+      el.getBoundingClientRect=()=>({left:0,right:800,width:800,height:42,top:i*42,bottom:(i+1)*42} as DOMRect);
+      return el;
+    });
+    const shelf=(pet.life as unknown as {shelf:{refresh():void;placed:Map<string,Position>}}).shelf;
+    const exhibits=[["top",300],["tasks",700],["tasks",200]].map((mount,i)=>({
+      id:String(i),kind:"grass",remaining:80000,at:1,mount,moved:i===1,
+    }));
+    pet.life.receive({life:{action:"home",sky:"sun",food:63,energy:64,until:1234,label:"小屋"},
+      local:{id:"here",revision:1,exhibits}});
+    const first=[...shelf.placed.values()].map(p=>[p.x,p.y]);
+    expect(first).toHaveLength(3);
+    bars[1].hidden=true;shelf.refresh();
+    expect([...shelf.placed.keys()]).toEqual(["0"]);
+    bars[1].hidden=false;shelf.refresh();
+    expect([...shelf.placed.values()].map(p=>[p.x,p.y])).toEqual(first);
+  } finally {pet.dispose()}
+});
+test("探险到站才回报，打断后重走，缺失地形会换路，跨城暂停",async()=>{
+  const {pet,session}=fixture(false,true);
+  try {
+    await Promise.resolve();
+    pet.tick(100);
+    const status=(index:number,here="here")=>pet.life.receive({life:{
+      action:"play",food:65,energy:65,label:"短途旅行",until:1000,
+      world:{here},outing:{calls:["pack","files","sketch","return"],index,until:1000,label:"上路"},
+    }});
+    status(0);
+    pet.explore();
+    expect(pet.show?.name).toBe("pack");
+    pet.settings();
+    expect(pet.show).toBeFalsy();
+    expect(session.fetch).not.toHaveBeenCalledWith("/pet",expect.objectContaining({body:expect.objectContaining({op:"step"})}));
+    pet.closeMenu();
+    status(0);
+    pet.explore();
+    expect(pet.show?.name).toBe("pack");
+    pet.clock=pet.show!.start+pet.show!.duration;
+    pet.tick(300);
+    await new Promise(resolve=>setTimeout(resolve,0));
+    expect(session.fetch).toHaveBeenCalledWith("/pet",expect.objectContaining({body:expect.objectContaining({op:"step",index:0,actual:"pack"})}));
+    status(1,"elsewhere");
+    pet.explore();
+    expect(pet.show).toBeFalsy();
+    status(1);
+    pet.explore();
+    expect(pet.show?.name).toBe("scout");
+    expect(pet.show?.script.steps.some(s=>["grapple","hop","spring","walk","run","skate"].includes(s.id))).toBe(true);
+  } finally {pet.dispose()}
+});
+
+test("咔咔到成熟菜盆采摘后把食物送到动物旁边，目标丢失则取消", async () => {
+  const { pet, document, session } = fixture(false, true);
+  try {
+    await Promise.resolve();
+    const bar = document.createElement("header");
+    bar.className = "workspace-header";
+    session.app.append(bar);
+    Object.defineProperties(bar, { clientWidth: { value: 800 }, clientHeight: { value: 42 } });
+    bar.getBoundingClientRect = () => ({left:0,right:800,width:800,height:42,top:0,bottom:42} as DOMRect);
+    const animal = "a".repeat(24), plant = "b".repeat(24);
+    const life = { action: "garden", sky: "sun", food: 64, energy: 71, until: 4000, label: "照料植物" };
+    const exhibits = [
+      { id:plant, type:"plant", kind:"bed", ready:true, progress:1, mount:["top",200] },
+      { id:animal, type:"animal", kind:"rabbit", progress:1, mount:["top",800] },
+    ].map(item => ({...item, at:1, wear:0, remaining:3600000}));
+    const local = { id:"here", revision:2, exhibits };
+    const job = {op:"feed", kind:"bed", crop:"radish", animal, plant, revision:2, city:"here"};
+    const cue = {id:"meal", index:0, label:"采收蔬菜喂白兔", job};
+    pet.tick(100);
+    pet.life.receive({life, local, cue});
+    for (const button of document.querySelectorAll(".pet-piece")) Object.assign(button, { matches: () => false });
+    pet.explore();
+    const steps = pet.show!.script.steps;
+    expect(steps.map(s => s.id)).toContain("pickFood");
+    expect(steps.at(-1)?.id).toBe("offerFood");
+    expect(steps.findIndex(s=>s.id==="pickFood")).toBeLessThan(steps.length-2);
+    for (const step of steps) {
+      pet.clock = pet.show!.start + step.start + step.duration * 0.55;
+      pet.tick(110);
+    }
+    pet.life.receive({life,local:{...local,exhibits:exhibits.slice(0,1)}});
+    pet.tick(140);
+    expect(pet.show).toBeFalsy();
+    expect(session.fetch).toHaveBeenCalledWith("/pet", expect.objectContaining({
+      body:expect.objectContaining({op:"played",id:"meal",ok:false}),
+    }));
+  } finally {pet.dispose()}
+});
+
+test("动物能穿过作品，避开真实控件和其他动物，在空位休息", () => {
+  const { window, pet, document } = fixture();
+  try {
+    type Motion = { dx: number; dir: number; walking: boolean };
+    type Slot = { x: number; y: number; el: HTMLElement; mount: [string, number] };
+    type Walk = {
+      placed: Map<string, Slot>;
+      slots: Slot[];
+      buttons: Map<string, { motion?: Motion }>;
+      canWalk(slot: Slot, dx: number, id: string): boolean;
+      walk(item: object, button: HTMLElement, weather: object, t: number, dt: number): void;
+    };
+    const api = window as unknown as { KakaShelf: { prototype: Walk } };
+    const shelf: Walk = Object.create(api.KakaShelf.prototype);
+    const el = document.createElement("header");
+    const at = (x: number): Slot => ({ el, x, y: 20, mount: ["top", x] });
+    const origin = at(100);
+    shelf.slots = [origin, at(138), at(176), at(214)];
+    shelf.placed = new Map([["deer", origin], ["build", at(138)]]);
+    const deer = Object.assign(document.createElement("button"), {
+      motion: { dx: 0, dir: 1, walking: false },
+    });
+    vi.spyOn(deer, "matches").mockReturnValue(false);
+    shelf.buttons = new Map<string, { motion?: Motion }>([["deer",deer],["build",{}]]);
+    const item = { type: "animal", id: "deer", remaining: 50000, at: 0, wear: 0 };
+    expect(shelf.canWalk(origin, 38, "deer")).toBe(true);
+    expect(shelf.canWalk(origin, -30, "deer")).toBe(false);
+    for (let i=0;i<17;i++) shelf.walk(item,deer,{},1,.1);
+    expect(deer.classList.contains("is-passing")).toBe(true);
+    expect(deer.motion.dx).toBeGreaterThan(38);
+    for (let i=0;i<17;i++) shelf.walk(item,deer,{},1,.1);
+    expect(deer.motion.dx).toBeGreaterThan(75);
+    expect(deer.classList.contains("is-passing")).toBe(false);
+    deer.motion.dx=40;
+    for (let i=0;i<19;i++) shelf.walk(item,deer,{rain:true},1,.1);
+    expect(deer.motion.walking).toBe(false);
+    expect(deer.motion.dx).toBeLessThanOrEqual(1);
+    shelf.placed.set("rabbit",at(176));
+    shelf.buttons.set("rabbit",{motion:{dx:0,dir:-1,walking:false}});
+    expect(shelf.canWalk(origin,76,"deer")).toBe(false);
+  } finally {
+    pet.dispose();
+  }
+});

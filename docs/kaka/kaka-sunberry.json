@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "type": "plant",
+  "name": "铃灯莓",
+  "use": "plant",
+  "layers": {
+    "soil": [
+      ["oval", "#7A5246", 18, 29, 23, 5, 0],
+      ["oval", "#C98B62", 18, 28, 22, 4, 0]
+    ],
+    "seed": [
+      ["oval", "#FFE39C", 18, 26, 6, 4, -20],
+      ["leaf", "#FFE39C", 16, 29, 2, 5, 40]
+    ],
+    "bud": [
+      ["box", "#83BD64", 18, 24, 2, 7, 0],
+      ["leaf", "#9CDA79", 15, 21, 6, 10, -60],
+      ["leaf", "#57B396", 21, 21, 5, 9, 54]
+    ],
+    "stem": [
+      ["box", "#377D6C", 18, 18, 3, 20, 0],
+      ["leaf", "#63B76B", 12, 20, 9, 16, -55],
+      ["leaf", "#75D6AB", 24, 18, 9, 17, 45],
+      ["leaf", "#DDF09D", 24, 18, 1, 12, 45]
+    ],
+    "petals": [
+      ["oval", "#FDE1A5", 18, 6, 7, 9, 0],
+      ["oval", "#FFF3CC", 13, 9, 9, 7, 26],
+      ["oval", "#FFF3CC", 23, 9, 9, 7, -26],
+      ["oval", "#FFCC85", 18, 12, 9, 7, 0],
+      ["oval", "#E88652", 18, 9, 7, 7, 0]
+    ],
+    "berry": [
+      ["oval", "#BE5361", 18, 11, 13, 13, 0],
+      ["oval", "#FF8062", 18, 10, 12, 11, 0],
+      ["oval", "#FFE4B7", 15, 9, 4, 3, -45],
+      ["leaf", "#7AB36B", 21, 5, 5, 9, 56]
+    ],
+    "dry": [
+      ["box", "#BE8551", 17, 20, 2, 14, -8],
+      ["leaf", "#EEAD55", 11, 20, 6, 15, 35],
+      ["leaf", "#F1C777", 22, 18, 6, 14, -40]
+    ],
+    "loose": [["leaf", "#E39944", 25, 22, 6, 12, 42]]
+  },
+  "stages": {
+    "root": ["soil","seed"],
+    "sprout": ["soil","bud"],
+    "flower": ["soil","stem","petals"],
+    "fruit": ["soil","stem","berry"],
+    "wilt": ["soil","dry"],
+    "fall": ["soil","loose"]
+  },
+  "actions": {
+    "idle": ["berry",0,0.6,6,2400],
+    "bloom": ["petals",0,0.7,8,2200],
+    "drop": ["loose",1,6,52,2900]
+  },
+  "weather": {
+    "sun": ["stem",2,"shine"],
+    "rain": ["stem",8,"drip"],
+    "snow": ["stem",6,"frost"],
+    "wind": ["stem",-12,"flutter"],
+    "night": ["berry",-3,"spark"]
+  }
+}

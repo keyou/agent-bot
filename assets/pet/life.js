@@ -1,0 +1,625 @@
+(() => {
+  const activities = {
+    icons: ['stamp'],
+    digits: ['trace'],
+  };
+  const resting = ['camp', 'nap'];
+  class PetLife {
+    constructor(pet) {
+      this.pet = pet;
+      this.panel = new window.AgentBotPetPanel(this);
+      this.sill = new window.AgentBotPetWindowsill(this);
+      this.shelf = new window.KakaShelf(this);
+      this.habitat = new window.AgentBotHabitat(this);
+      this.terrain = new window.KakaTerrain(this);
+      this.page = window.crypto?.getRandomValues?.(new Uint32Array(4)).join('-');
+      this.claim = true;
+      this.activeAt = Date.now();
+      this.serial = 0;
+      this.visitor = !!this.page;
+      this.retry = 5500;
+      if (this.page) pet.node.toggleAttribute('data-elsewhere', true);
+      this.next = 0;
+      const signal = pet.abort.signal;
+      this.revision = 0;
+      this.currentCity = this.city;
+      window.addEventListener(
+        'focus',
+        () => {
+          if (document.hidden || this.pet.hidden) return;
+          clearTimeout(this.focusTimer);
+          this.focusTimer = setTimeout(() => this.summon(), 450);
+        },
+        { signal },
+      );
+      const mark = () => {
+        if (this.visitor && Date.now() - this.activeAt > 8000) this.summon();
+        this.activeAt = Date.now();
+      };
+      if (this.page && window.BroadcastChannel) {
+        this.channel = new window.BroadcastChannel('agentbot-pet-presence-v1');
+        this.channel.onmessage = (event) => {
+          if (event.data === 'moved' && !this.visitor) this.resume();
+          if (event.data === 'vacant' && this.visitor && !document.hidden && document.hasFocus())
+            this.summon();
+        };
+      }
+      window.addEventListener('pagehide', () => this.vacate(), { signal });
+      for (const event of ['pointerdown', 'keydown', 'wheel'])
+        document.addEventListener(event, mark, { signal, passive: true, capture: true });
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(this.timer);
+          clearTimeout(this.focusTimer);
+          clearTimeout(this.expiry);
+          this.channel?.close();
+          this.panel.close();
+        },
+        { once: true },
+      );
+    }
+    get city() {
+      return this.pet.session.newDraft ? undefined : this.pet.session.task?.id;
+    }
+    get pace() {
+      return this.pet.quiet
+        ? 0
+        : this.pet.prefs.mode === 'super'
+          ? 3
+          : this.pet.prefs.mode === 'lively'
+            ? 2
+            : 1;
+    }
+    summon() {
+      if (this.pet.abort.signal.aborted || document.hidden || this.pet.hidden) return;
+      this.activeAt = Date.now();
+      this.claim = true;
+      this.reported = undefined;
+      this.resume();
+    }
+    vacate() {
+      clearTimeout(this.timer);
+      if (!this.page || this.visitor) return;
+      this.setResident(false);
+      this.request({ op: 'release' })
+        .then(() => this.channel?.postMessage('vacant'))
+        .catch(() => {
+          /* lease expires */
+        });
+    }
+    setResident(yes, ttl) {
+      clearTimeout(this.expiry);
+      if (yes) {
+        this.expiry = setTimeout(() => this.setResident(false), Math.max(1, ttl || 12000));
+        if (this.visitor) this.channel?.postMessage('moved');
+      } else {
+        this.cue = null;
+        this.pet.endShow();
+        this.pet.clearNotices();
+        this.reported = undefined;
+      }
+      this.visitor = !yes;
+      this.pet.node.toggleAttribute('data-elsewhere', !yes || !!this.elsewhere);
+      this.pet.syncArt();
+    }
+    locationChanged() {
+      if (this.currentCity !== this.city) {
+        this.currentCity = this.city;
+        this.revision++;
+        this.reported = undefined;
+        this.terrain.reset();
+        this.shelf.clear();
+        this.cue = null;
+        this.shop = null;
+        if (this.local?.id !== this.city) this.local = undefined;
+        const pet = this.pet;
+        pet.endShow();
+        pet.action = pet.perch = pet.dock = pet.route = null;
+        pet.world.clear();
+        this.habitat.clear();
+        this.habitat.scene = null;
+        this.next = 0;
+        pet.invalidate();
+      }
+      const elsewhere = !!(this.city && this.state?.world?.here && this.city !== this.state.world.here);
+      if (elsewhere && !this.elsewhere) this.pet.endShow();
+      if (!elsewhere && this.elsewhere) this.pet.nextPlay = this.pet.clock + 1;
+      this.elsewhere = elsewhere;
+      this.pet.node.toggleAttribute('data-elsewhere', elsewhere || this.visitor);
+      this.sill.render();
+      this.habitat.key();
+      if (this.city !== this.reported && !this.visitor) this.resume();
+    }
+    request(body) {
+      body = { ...body, city: this.city, page: this.page };
+      return this.pet.session.fetch('/pet', { body, signal: this.pet.abort.signal, timeout: 65000 });
+    }
+    resume() {
+      clearTimeout(this.timer);
+      if (document.hidden || this.pet.hidden) {
+        this.vacate();
+        return;
+      }
+      if (!document.hidden && !this.pet.hidden && !this.pending) this.poll();
+    }
+    async poll() {
+      const pet = this.pet;
+      this.pending = true;
+      const city = this.city,
+        revision = this.revision;
+      const enter = !!city && city !== this.reported && !document.hidden;
+      const focus = document.hasFocus?.() !== false;
+      const claim = this.claim;
+      this.claim = false;
+      const serial = ++this.serial;
+      const sent = Date.now();
+      try {
+        const data = await this.request({
+          op: 'tick',
+          zone: window.Intl?.DateTimeFormat().resolvedOptions().timeZone,
+          focus,
+          claim,
+          pace: this.pace,
+          scene:
+            this.page &&
+            this.pace &&
+            (!this.visitor || focus) &&
+            !pet.resizing &&
+            !this.atelier?.busy && !this.cue && !this.shelf.drag && !this.shelf.drawer &&
+            !this.submitting &&
+            !this.panel.visible &&
+            !pet.show &&
+            !pet.menu &&
+            !(pet.typingUntil > Date.now())
+              ? this.terrain.encode()
+              : undefined,
+          enter,
+          refresh: !this.refreshed || Date.now() - this.refreshed > 900000,
+          active: document.hasFocus?.() !== false && Date.now() - this.activeAt < 60000,
+        });
+        if (pet.abort.signal.aborted) return;
+        if (!this.refreshed || Date.now() - this.refreshed > 900000) this.refreshed = Date.now();
+        if (city !== this.city || revision !== this.revision || this.serial !== serial) return;
+        if (document.hidden || pet.hidden) {
+          if (data.presence?.resident) this.request({ op: 'release' }).catch(() => {});
+          return;
+        }
+        if (data.presence) {
+          this.retry = data.presence.retry;
+          this.setResident(data.presence.resident, data.presence.ttl - (Date.now() - sent));
+        }
+        if (enter && data.local?.id === city && !this.visitor) this.reported = city;
+        if (data.life) {
+          this.receive(data);
+          if (this.visitor) return;
+        }
+        if (
+          data.greeting &&
+          !pet.quiet &&
+          !pet.notices.size &&
+          !this.panel.visible &&
+          !pet.busy() &&
+          pet.prefs.alerts
+        ) {
+          pet.notices.set(null, { title: data.greeting, label: '', lamp: '#f5bb64' });
+          pet.showNotices();
+        }
+      } catch {
+        /* Keep the last pose during a brief disconnect. Never invent replacement errands. */
+      } finally {
+        this.pending = false;
+        if (!pet.abort.signal.aborted && !document.hidden && !pet.hidden)
+          this.timer = setTimeout(
+            () => this.poll(),
+            city !== this.city || revision !== this.revision || this.claim
+              ? 80
+              : this.page
+                ? this.retry
+                : 30000,
+          );
+      }
+    }
+    receive(data) {
+      const s = data.life;
+      if (!s || (data.local && data.local.id !== this.city)) return;
+      if (data.local && data.local.revision < this.local?.revision) return;
+      if (data.atelier) {
+        const { pet } = this;
+        if (data.atelier.busy && !this.atelier?.busy && !this.visitor) {
+          if (pet.show && !pet.show.manual) pet.endShow();
+          pet.action = null;
+          pet.nextPlay = pet.clock + 1;
+        }
+        this.atelier = data.atelier;
+        if (this.atelier.busy) pet.node.dataset.creating = this.creationLabel;
+        else delete pet.node.dataset.creating;
+      }
+      if (data.workshop) {
+        if (data.workshop.count !== this.shop?.count) this.habitat.changed = true;
+        this.shop = data.workshop;
+      }
+      if (!this.visitor && ('cue' in data || data.presence)) {
+        const old = this.cue;
+        this.cue = data.cue;
+        if (this.pet.show?.directive && (old?.id !== data.cue?.id || old?.index !== data.cue?.index))
+          this.pet.endShow();
+        if (this.cue && !this.pet.show) this.pet.nextPlay = this.pet.clock + 0.35;
+      }
+      if (
+        s.until !== this.state?.until ||
+        this.state?.action !== s.action ||
+        this.state?.outing?.index !== s.outing?.index
+      ) {
+        const pet = this.pet;
+        if (pet.show?.script.stage.intent && !pet.show.manual) {
+          pet.endShow();
+          pet.perch = null;
+          pet.invalidate();
+        }
+        if (pet.action?.routine) pet.action = null;
+        this.next = 0;
+        pet.nextPlay = pet.clock + 1;
+      }
+      if (this.state?.world?.home !== s.world?.home) this.pet.nextPlay = this.pet.clock + 1;
+      if (this.pet.perch?.kind === 'bank' && s.action !== this.state?.action) {
+        this.pet.perch = null;
+        this.pet.invalidate();
+      }
+      this.state = s;
+      this.pet.syncEffects(data.prefs);
+      this.panel.updateWeather(data);
+      if (data.local) this.local = data.local;
+      this.locationChanged();
+      this.shelf.receive(data.local || data.shelf);
+      this.pet.updateHeader();
+      if (this.habitat.enabled || this.pet.quiet) this.pet.invalidate();
+      this.pet.node.setAttribute('aria-label', 'kaka · ' + s.label + '，右键打开设置');
+      this.pet.node.title = 'kaka · ' + this.activityLabel + ' · ' + (this.atelier?.busy ? this.creationDetail : s.reason);
+      this.pet.node.dataset.routine = s.action;
+      this.pet.behavior.hunger = 1 - s.food / 100;
+      this.pet.behavior.energy = s.energy / 100;
+    }
+    async pat() {
+      if (!this.state || Date.now() - (this.lastPat || 0) < 60000) return;
+      this.lastPat = Date.now();
+      try {
+        this.receive(await this.request({ op: 'care', action: 'pat' }));
+      } catch {
+        /* Local gesture still plays. */
+      }
+    }
+    get walking() {
+      const route = this.state?.outing;
+      return !!route?.calls[route.index];
+    }
+    get creationLabel() {
+      const work = this.atelier;
+      return work.detail + ' · ' + work.elapsed + 's';
+    }
+    get creationDetail() {
+      const w = this.atelier;
+      return (w.busy ? '步骤 ' + w.step + ' / ' + w.steps : '完成 ' + w.made + ' 件') +
+        ' · 今日已用 ' + w.used + ' / ' + w.limit;
+    }
+    get activityLabel() {
+      if (this.visitor) return '正在别的窗口玩耍';
+      if (this.atelier?.busy) return this.creationLabel;
+      if (this.pet.show?.directive) return this.pet.show.directive.label;
+      if (this.elsewhere) return '在另一座城市 · ' + this.state.label;
+      const step = this.pet.show?.journeyStep;
+      if (step) {
+        const title = window.AgentBotPetBehavior.get('goal', step.actual)?.label;
+        if (title && this.state.outing?.calls[step.index] !== step.actual) return title;
+      }
+      return this.state?.outing?.label || this.state?.label;
+    }
+    async playWith(verb) {
+      const revision = this.revision;
+      try {
+        this.pet.endShow();
+        if (this.submitting) await this.receipt;
+        if (revision !== this.revision || this.visitor) return;
+        this.terrain.measure(true);
+        const scene = this.terrain.encode();
+        if (!scene) throw new Error('等页面停稳，再试一次吧。');
+        ++this.serial;
+        const data = await this.request({ op: 'play', scene, verb });
+        if (revision !== this.revision || this.pet.abort.signal.aborted) return;
+        this.receive(data);
+        this.next = 0;
+        this.pet.nextPlay = this.pet.clock;
+        this.pet.invalidate();
+      } catch (e) {
+        if (this.pet.abort.signal.aborted) return;
+        this.pet.notices.set(null, { title: e.message, label: '', lamp: '#f5bb64' });
+        this.pet.showNotices();
+      }
+    }
+    async report(cue, ok) {
+      if (
+        this.visitor ||
+        this.pet.abort.signal.aborted ||
+        this.cue?.id !== cue.id ||
+        this.cue.index !== cue.index
+      )
+        return;
+      if (ok && cue.job) {
+        this.shelf.refresh();
+        const { plant, animal, gap } = cue.job;
+        if ((plant && !this.shelf.placed.has(plant)) || (animal && !this.shelf.placed.has(animal)) ||
+            (gap && !this.shelf.farmTarget(cue.job))) ok = false;
+      }
+      this.cue = null;
+      const serial = ++this.serial,
+        revision = this.revision;
+      this.submitting = true;
+      try {
+        const result = await (this.receipt = this.request({
+          op: 'played',
+          id: cue.id,
+          index: cue.index,
+          ok,
+          pace: this.pace,
+        }));
+        if (this.serial === serial && revision === this.revision && !this.pet.abort.signal.aborted) {
+          this.receive(result);
+          if (result.applied && cue.op === 'take' && cue.partName) this.habitat.gain(cue.partName);
+          this.pet.updateHeader();
+          this.pet.invalidate();
+        }
+      } catch {
+        /* Next heartbeat reconciles the receipt. */
+      } finally {
+        this.submitting = false;
+      }
+    }
+    enact() {
+      const pet = this.pet,
+        cue = this.cue;
+      if (cue.job) {
+        const { job } = cue;
+        this.shelf.refresh();
+        const source = job.op === 'forage' ? 'trail' : job.op === 'build' ||
+          (job.op === 'feed' && !job.plant) ? 'home' : job.plant;
+        const plot = this.shelf.farmTarget(job, source);
+        const dest = job.op === 'feed' ? job.animal : job.op === 'build' ? undefined : 'home';
+        const destination = job.op !== 'sow' && this.shelf.farmTarget(job, dest);
+        if (!plot || (job.op !== 'sow' && !destination)) return this.report(cue, false);
+        const stage = new window.AgentBotPetStage(pet);
+        Object.assign(stage, { call: 'pasture', intent: 'pasture', plot, destination, cue });
+        return this.perform(stage);
+      }
+      const object = this.terrain.find(cue.target);
+      if (
+        !object ||
+        object.type !== cue.kind ||
+        object.area !== cue.area ||
+        object.shape !== cue.shape ||
+        !object.read() ||
+        (['icon', 'button'].includes(object.type) && !window.AgentBotPetStage.prototype.canBorrow(object.el))
+      ) {
+        this.report(cue, false);
+        return;
+      }
+      const stage = new window.AgentBotPetStage(pet);
+      Object.assign(stage, { call: 'workshop', intent: 'workshop', object, cue });
+      this.perform(stage);
+    }
+    perform(stage) {
+      const { pet, cue } = stage;
+      pet.startShow(stage.call, false, stage);
+      if (!pet.show) {
+        this.report(cue, false);
+        return;
+      }
+      pet.show.directive = cue;
+      pet.node.title = 'kaka · ' + cue.label;
+      pet.updateHeader();
+    }
+    async invite(destination) {
+      try {
+        this.receive(await this.request({ op: 'explore', destination }));
+        this.pet.nextPlay = this.pet.clock;
+        this.pet.invalidate();
+      } catch (e) {
+        if (this.pet.abort.signal.aborted) return;
+        this.pet.notices.set(null, { title: e.message, label: '', lamp: '#f5bb64' });
+        this.pet.showNotices();
+      }
+    }
+    walk() {
+      if (this.checking || (this.state.world?.here && this.state.world.here !== this.city)) return;
+      const pet = this.pet,
+        { index, until, calls } = this.state.outing;
+      const stage = new window.AgentBotPetStage(pet);
+      stage.intent = this.state.action;
+      const registry = window.AgentBotPetBehavior;
+      const feasible = (id) => {
+        const g = registry.get('skill', id) || registry.get('goal', id);
+        return g && (!g.when || g.when(stage));
+      };
+      const paths = ['stairs', 'files', 'preview', 'rail'].filter((id) => id !== this.last && feasible(id));
+      const actual = feasible(calls[index]) ? calls[index] : pet.behavior.pick(paths) || 'scout';
+      stage.call = actual;
+      pet.startShow(actual, false, stage);
+      if (pet.show) {
+        pet.show.journeyStep = { op: 'step', index, until, actual };
+        pet.updateHeader();
+        pet.node.title = this.activityLabel + ' · ' + this.state.reason;
+      }
+    }
+    async completed(show) {
+      if (show.directive) return this.report(show.directive, true);
+      if (show.journeyStep) {
+        this.checking = true;
+        this.last = show.journeyStep.actual;
+        try {
+          const data = await this.request(show.journeyStep);
+          if (!this.pet.abort.signal.aborted && this.state.outing?.until === show.journeyStep.until) {
+            this.receive(data);
+          }
+        } catch {
+          this.next = this.pet.clock + 5;
+        } finally {
+          this.checking = false;
+        }
+        return;
+      }
+      if (show.episode) {
+        this.outing = show.episode;
+        this.pet.save('agentbot-pet-outing', show.episode, 'sessionStorage');
+      }
+      const { action, until } = show.errand || {};
+      if (!action) return;
+      try {
+        const revision = this.revision;
+        const result = await this.request({ op: 'collect', action, until });
+        if (revision !== this.revision || this.pet.abort.signal.aborted) return;
+        this.receive(result);
+        if (result.applied) this.habitat.gain(action === 'digits' ? '数字拓印' : '图标印章');
+      } catch {
+        /* The ordinary simulation will finish the errand. */
+      }
+    }
+    outfit(p) {
+      const pet = this.pet,
+        s = this.state;
+      if (!s || pet.drag || pet.quiet || pet.seconds !== undefined) return;
+      if (s.sky === 'snow' || s.weather?.feels <= 7 || ['christmas', 'snow'].includes(pet.world.sky?.kind))
+        p.body = 'padded';
+      else if (p.body === 'padded' && pet.show?.name !== 'snow') p.body = undefined;
+      if (
+        !pet.show &&
+        !pet.route &&
+        !p.outfit &&
+        !resting.includes(s.action) &&
+        !s.night &&
+        s.sky === 'sun' &&
+        s.weather?.feels >= 30
+      )
+        p.outfit = 'explorer';
+      if (!pet.action && !pet.show && !pet.route) p.beat = (pet.clock / 5) % 1;
+      if (p.act === 'eat') {
+        p.food = s.yard?.crops.some((c) => c.count) && !s.away ? 'rice' : 'cookie';
+        if (s.action === 'tea') p.food = 'melon';
+        p.beat = (p.beat * 3) % 1;
+        p.bite = p.beat;
+      }
+      if (s.action === 'camp' && p.act === 'sleep') p.tent = true;
+      if (s.action === 'snowman' && p.act === 'push') {
+        p.hands = 1;
+        p.lookX = 0.95;
+        p.lookY = 0.56;
+        p.lean = 0.14 + 0.08 * Math.sin(pet.clock * 4);
+      }
+    }
+    pose() {
+      if (!this.state || this.pet.quiet || this.pet.route || this.pet.drag) return;
+      if (this.atelier?.busy) return this.atelier.step > 2 ? 'work' : 'sketch';
+      if (resting.includes(this.state.action)) return 'sleep';
+      if (this.walking) return 'look';
+      return (
+        {
+          make: 'work',
+          draw: 'sketch',
+          craft: 'work',
+          shelter: 'coffee',
+          tea: this.state.weather?.feels >= 30 ? 'eat' : 'coffee',
+          music: 'music',
+          snowman:
+            this.habitat.job === this.state.until && this.pet.clock - this.habitat.start >= 17
+              ? 'look'
+              : 'push',
+          meal: 'eat',
+          tend: 'watering',
+          garden: 'watering',
+          pack: 'box',
+          travel: 'sketch',
+          icons: 'lens',
+          digits: 'lens',
+        }[this.state.action] || 'idle'
+      );
+    }
+    explore() {
+      const pet = this.pet,
+        s = this.state;
+      if (!s || this.elsewhere || this.visitor || this.submitting || this.atelier?.busy) return;
+      if (
+        this.cue &&
+        !this.panel.visible &&
+        (this.cue.job || ['home', 'visit'].includes(s.action)) &&
+        Date.now() >= this.terrain.stale
+      )
+        return this.enact();
+      if (pet.clock < this.next) return;
+      if (this.habitat.settle() || this.sill.settle() || resting.includes(s.action)) return;
+      if (
+        ['shelter', 'snowman'].includes(s.action) &&
+        pet.perch?.kind !== 'bank' &&
+        !pet.large &&
+        !this.panel.visible
+      ) {
+        pet.nextPlay = pet.clock + 2;
+        return;
+      }
+      if (this.walking) return this.walk();
+      // A chapter may span hundreds of animation frames and several page visits.
+      // Play one excursion per chapter; a page click only changes where the eyes look.
+      const key = 'agentbot-pet-outing';
+      const episode = s.action + '-' + s.until;
+      const brain = pet.behavior;
+      this.next =
+        pet.clock +
+        brain.range(
+          ...(pet.prefs.mode === 'super' ? [22, 46] : pet.prefs.mode === 'lively' ? [48, 100] : [95, 180]),
+        );
+      const done = this.outing === episode || pet.read(key, '', 'sessionStorage') === episode;
+      let pool = activities[s.action];
+      if (s.action === 'garden' && pet.world.due()) pool = ['flower'];
+      if (!done && pool) {
+        const stage = new window.AgentBotPetStage(pet);
+        stage.intent = s.action;
+        const feasible = pool.filter((id) => {
+          const goal =
+            window.AgentBotPetBehavior.get('goal', id) || window.AgentBotPetBehavior.get('environment', id);
+          return goal && (!goal.when || goal.when(stage));
+        });
+        if (feasible.length) {
+          const options = feasible.filter((id) => id !== this.last);
+          this.last = brain.pick(options.length ? options : feasible);
+          pet.startShow(this.last, false, stage);
+          if (pet.show) {
+            pet.show.episode = episode;
+            if (['digits', 'icons'].includes(s.action))
+              pet.show.errand = { action: s.action, until: s.until };
+            return;
+          }
+        }
+      }
+      const tasks = {
+        pack: ['box'],
+        shelter: ['coffee'],
+        tea: [s.weather?.feels >= 30 ? 'eat' : 'coffee'],
+        music: ['music'],
+        visit: ['wave', 'coffee'],
+        make: ['work', 'box'],
+        draw: ['sketch'],
+        craft: ['laptop', 'work'],
+        home: ['box', 'broom'],
+        meal: ['eat'],
+        garden: ['watering'],
+        tend: ['watering'],
+        travel: ['sketch', 'look'],
+        icons: ['lens'],
+        digits: ['lens'],
+      };
+      const poses = tasks[s.action];
+      if (poses) {
+        pet.play(brain.pick(poses), brain.range(4, 8));
+        pet.action.routine = true;
+      }
+    }
+  }
+  window.AgentBotPetLife = PetLife;
+})();
