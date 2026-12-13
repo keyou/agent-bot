@@ -4,6 +4,7 @@ import { isSettledTurnStatus, modelQueueLabel } from "../presentation/turnStatus
 import path from "node:path";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
 import MarkdownIt from "markdown-it";
+import { previewCodeFontCss } from "./PreviewCodeFont.js";
 import { highlightPreviewCode, PREVIEW_SYNTAX_CSS } from "./PreviewSyntaxHighlight.js";
 import type { ApprovalRequest, ToolState } from "../runtime/types.js";
 import type { FileSummary, TurnActivity, TurnReasoningItem, TurnViewState, TurnViewStatus } from "../presentation/turnViewTypes.js";
@@ -543,7 +544,7 @@ export function renderTurnPreviewPage(input: {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(title)} · Agent Bot</title>
-  <style>${TURN_PREVIEW_CSS}${DIAGRAM_PREVIEW_CSS}${PREVIEW_SYNTAX_CSS}</style>
+  <style>${previewCodeFontCss(input.scriptPath)}${TURN_PREVIEW_CSS}${DIAGRAM_PREVIEW_CSS}${PREVIEW_SYNTAX_CSS}</style>
 </head>
 <body data-turn-id="${escapeAttribute(input.state.turnId)}" data-terminal="${snapshot.terminal}" data-events-url="${escapeAttribute(input.eventsUrl)}" data-diagram-script="${escapeAttribute(input.diagramScriptPath ?? "")}">
   <header class="page-header">
@@ -1249,9 +1250,9 @@ main { max-width: 1320px; margin: 0 auto; padding: 0 20px 40px; }
 .markdown table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
 .markdown th, .markdown td { padding: 5px 8px; border: 1px solid var(--line); }
 .markdown img, .tool-image img { width: auto; max-width: 100%; height: auto; max-height: min(720px, 60svh); }
-code { padding: 1px 3px; border-radius: 3px; background: var(--surface); font: 12px/1.55 "Cascadia Mono", "SFMono-Regular", Consolas, monospace; overflow-wrap: anywhere; }
-pre { max-width: 100%; max-height: 480px; margin: 0; padding: 9px 12px; overflow: auto; background: var(--code); color: var(--text); font: 12px/1.55 "Cascadia Mono", "SFMono-Regular", Consolas, monospace; tab-size: 2; white-space: pre; }
-.markdown pre code { padding: 0; background: transparent; color: inherit; }
+code { padding: 1px 3px; border-radius: 3px; background: var(--surface); font: 12px/1.55 var(--preview-code-font); overflow-wrap: anywhere; }
+pre { max-width: 100%; max-height: 480px; margin: 0; padding: 9px 12px; overflow: auto; background: var(--code); color: var(--text); font: var(--preview-code-size)/var(--preview-code-row) var(--preview-code-font); tab-size: 2; white-space: pre; }
+.markdown pre code { padding: 0; background: transparent; color: inherit; font: inherit; }
 details { min-width: 0; }
 summary { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; list-style: none; }
 summary::-webkit-details-marker { display: none; }
@@ -1267,7 +1268,7 @@ summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; 
 .tool-content > * + * { margin-top: 8px; }
 .tool-content pre { max-width: none; max-height: none; padding: 0; overflow: visible; background: transparent; }
 .tool-command { display: flex; align-items: flex-start; gap: 8px; width: max-content; min-width: 100%; }
-.tool-command-prefix { flex: none; color: var(--muted); font: 12px/1.55 "Cascadia Mono", "SFMono-Regular", Consolas, monospace; }
+.tool-command-prefix { flex: none; color: var(--muted); font: var(--preview-code-size)/var(--preview-code-row) var(--preview-code-font); }
 .tool-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 12px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .tool-footer > * { white-space: nowrap; }
 .tool-footer > * + *::before { content: "·"; margin-right: 8px; }

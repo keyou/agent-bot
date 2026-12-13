@@ -12,12 +12,13 @@ const PRELOAD_LIMIT = 300;
 const SEARCH_SCAN_LIMIT = 20_000;
 const MAX_GIT_BYTES = 4 * 1024 * 1024;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_PAGED_DIFF_BYTES = 16 * 1024 * 1024;
 export type WorkspaceDiffMode = "all" | "staged" | "unstaged";
 export class WorkspaceError extends Error {
   constructor(message: string, readonly status = 400) { super(message); }
 }
 
-function within(root: string, target: string): boolean {
+export function within(root: string, target: string): boolean {
   const relative = path.relative(root, target);
   return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep));
 }
@@ -132,11 +133,11 @@ async function readOnlyGit(cwd: string, mode: "worktree" | "metadata" | "history
   if (mode === "history" || mode === "baseline") Object.assign(env, { GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" });
   const args = ["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false"];
   const signal = AbortSignal.timeout(10_000);
-  const git = async (command: string[], input?: string): Promise<{ stdout: Buffer; stderr: string; code: number }> => {
+  const git = async (command: string[], input?: string, maxBuffer = MAX_GIT_BYTES): Promise<{ stdout: Buffer; stderr: string; code: number }> => {
     resolveWorkspacePath(cwd);
     try {
       const pending = runFile("git", [...args, ...command], { cwd, env, signal, windowsHide: true,
-        maxBuffer: MAX_GIT_BYTES, encoding: "buffer" });
+        maxBuffer, encoding: "buffer" });
       // execFile reports child failures, including a closed input pipe.
       pending.child.stdin?.on("error", () => {});
       pending.child.stdin?.end(input);
@@ -147,6 +148,8 @@ async function readOnlyGit(cwd: string, mode: "worktree" | "metadata" | "history
       if (typeof failure.code === "number") return { stdout: failure.stdout ?? Buffer.alloc(0),
         stderr: failure.stderr?.toString("utf8") ?? "", code: failure.code };
       if (failure.code === "ENOENT") throw new WorkspaceError("未找到 Git，请在主机安装 Git 后重试。", 503);
+      if (failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && command[0] === "cat-file" && command[1] === "blob")
+        throw new WorkspaceError(`文件版本超过 ${maxBuffer / 1024 / 1024} MiB，无法生成完整 Diff。`, 413);
       throw new WorkspaceError("Git 读取失败：" + (error instanceof Error ? error.message : String(error)), 502);
     }
   };
@@ -274,17 +277,21 @@ function parseWorkspaceNameStatus(output: Buffer, scopedPath: (value: string) =>
   return files;
 }
 
-async function readWorkspaceBlob(git: Awaited<ReturnType<typeof readOnlyGit>>, id: string | undefined): Promise<Buffer> {
+async function readWorkspaceBlob(git: Awaited<ReturnType<typeof readOnlyGit>>, id: string | undefined, limit: number): Promise<Buffer> {
   if (!id) return Buffer.alloc(0);
   const size = await git(["cat-file", "-s", id]);
   if (size.code !== 0) throw new WorkspaceError("读取文件版本失败：" + size.stderr.trim(), 502);
-  if (Number(gitText(size.stdout)) > MAX_FILE_BYTES) throw new WorkspaceError("文件版本超过 2 MiB，暂不生成完整 Diff。", 413);
-  const result = await git(["cat-file", "blob", id]);
+  checkDiffSize(Number(gitText(size.stdout)), limit);
+  const result = await git(["cat-file", "blob", id], undefined, limit);
   if (result.code !== 0) throw new WorkspaceError("读取文件版本失败：" + result.stderr.trim(), 502);
   return result.stdout;
 }
 
-export async function readWorkspaceCommitVersions(root: string, entry: string, commit: string, original?: string) {
+function checkDiffSize(size: number, limit: number) {
+  if (size > limit) throw new WorkspaceError(`文件版本超过 ${limit / 1024 / 1024} MiB，无法生成完整 Diff。`, 413);
+}
+
+export async function readWorkspaceCommitVersions(root: string, entry: string, commit: string, original?: string, limit = MAX_FILE_BYTES) {
   const { git, repoRoot, scope, parent } = await workspaceCommit(root, commit);
   const treePath = (value: string) => {
     const file = path.resolve(scope, value);
@@ -303,11 +310,11 @@ export async function readWorkspaceCommitVersions(root: string, entry: string, c
   const current = treePath(entry), previous = treePath(original ?? entry);
   const [beforeId, afterId] = await Promise.all([read(parent, previous), read(commit, current)]);
   if (!beforeId && !afterId) throw new WorkspaceError("此提交中没有该文件。", 404);
-  const [before, after] = await Promise.all([readWorkspaceBlob(git, beforeId), readWorkspaceBlob(git, afterId)]);
+  const [before, after] = await Promise.all([readWorkspaceBlob(git, beforeId, limit), readWorkspaceBlob(git, afterId, limit)]);
   return { before, after, canViewFile: false };
 }
 
-export async function resolveWorkspaceDirectoryAddress(input: string, { directoryOnly = false } = {}): Promise<{ root: string; entry?: string }> {
+export async function resolveWorkspaceDirectoryAddress(input: string, { directoryOnly = false, locateDirectory = false } = {}): Promise<{ root: string; entry?: string }> {
   let requested = input;
   if (/^file:/iu.test(requested)) {
     try { requested = fileURLToPath(requested); }
@@ -330,7 +337,7 @@ export async function resolveWorkspaceDirectoryAddress(input: string, { director
     check(physical);
     const stat = await fs.promises.stat(physical);
     if (!stat.isFile() && !stat.isDirectory()) throw new WorkspaceError("该路径不是普通文件或目录。");
-    if (directoryOnly && !stat.isDirectory()) throw new WorkspaceError("请输入目录路径。");
+    if ((directoryOnly || locateDirectory) && !stat.isDirectory()) throw new WorkspaceError("请输入目录路径。");
     directory = stat.isDirectory() ? physical : path.dirname(physical);
     if (stat.isFile()) file = physical;
   } catch (error) {
@@ -340,6 +347,8 @@ export async function resolveWorkspaceDirectoryAddress(input: string, { director
     throw error;
   }
   if (directoryOnly) return { root: directory };
+  const target = locateDirectory ? directory : file;
+  if (locateDirectory) directory = path.dirname(directory);
   let root = directory;
   // An ordinary folder can still be opened on a host without Git installed.
   for (let ancestor = directory;; ancestor = path.dirname(ancestor)) {
@@ -356,7 +365,8 @@ export async function resolveWorkspaceDirectoryAddress(input: string, { director
     }
     if (path.dirname(ancestor) === ancestor) break;
   }
-  return { root, ...(file ? { entry: path.relative(root, file).split(path.sep).join("/") } : {}) };
+  const entry = target && path.relative(root, target).split(path.sep).join("/");
+  return { root, ...(entry ? { entry } : {}) };
 }
 
 export async function readWorkspaceGitDirectories(root: string): Promise<string[]> {
@@ -646,14 +656,14 @@ export async function readWorkspaceChanges(root: string, entry: string, page: nu
   return { ...result, entries: visible, ...metadata, ...(options.prefetch && flat.size <= PRELOAD_LIMIT ? { preloaded: [...flat.values()].map(checked) } : {}) };
 }
 
-export async function readWorkspaceFileVersions(root: string, entry: string, mode: WorkspaceDiffMode, originalEntry?: string, baseline?: string): Promise<{ before: Buffer; after: Buffer; beforeExists: boolean; canViewFile: boolean }> {
+export async function readWorkspaceFileVersions(root: string, entry: string, mode: WorkspaceDiffMode, originalEntry?: string, baseline?: string, limit = MAX_FILE_BYTES): Promise<{ before: Buffer; after: Buffer; beforeExists: boolean; canViewFile: boolean }> {
   const indexBaseline = baseline === WORKSPACE_INDEX_BASELINE;
   const compareIndex = indexBaseline || mode === "unstaged";
   const file = resolveWorkspacePath(root, entry, true);
   const original = originalEntry ? resolveWorkspacePath(root, originalEntry, true) : file;
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat && !stat.isFile() && !stat.isSymbolicLink()) throw new WorkspaceError("目录或子模块不支持文本 Diff。", 400);
-  if (mode !== "staged" && stat && stat.size > MAX_FILE_BYTES) throw new WorkspaceError("文件超过 2 MiB，暂不生成 Diff；可以查看文件内容或下载。", 413);
+  if (mode !== "staged" && stat) checkDiffSize(stat.size, limit);
   const git = await readOnlyGit(root, baseline ? "baseline" : "worktree");
   const [repository, head] = await Promise.all([git(["rev-parse", "--show-toplevel"]), compareIndex ? undefined
     : baseline ? readWorkspaceCommitParent(git, baseline).then(() => undefined) : git(["rev-parse", "--verify", "--quiet", "HEAD"])]);
@@ -681,9 +691,8 @@ export async function readWorkspaceFileVersions(root: string, entry: string, mod
   const beforeId = compareIndex ? (staged ?? stages.find((item) => item.stage === "2"))?.id : headBlob;
   const readBlob = async (id: string | undefined): Promise<Buffer> => {
     if (!id) return Buffer.alloc(0);
-    const result = await git(["cat-file", "blob", id]);
+    const result = await git(["cat-file", "blob", id], undefined, limit);
     if (result.code !== 0) throw new WorkspaceError("读取文件版本失败：" + result.stderr.trim(), 502);
-    if (result.stdout.length > MAX_FILE_BYTES) throw new WorkspaceError("文件版本超过 2 MiB，暂不生成完整 Diff。", 413);
     return result.stdout;
   };
   const [before, indexed] = await Promise.all([readBlob(beforeId), mode === "staged" ? readBlob(staged?.id) : Promise.resolve(Buffer.alloc(0))]);
@@ -696,22 +705,22 @@ export async function readWorkspaceFileVersions(root: string, entry: string, mod
       const descriptor = fs.openSync(file, "r");
       try {
         const snapshot = fs.fstatSync(descriptor);
-        if (snapshot.size > MAX_FILE_BYTES) throw new WorkspaceError("文件超过 2 MiB，暂不生成完整 Diff。", 413);
+        checkDiffSize(snapshot.size,limit);
         const buffer = Buffer.alloc(snapshot.size + 1), bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, 0), completed = fs.fstatSync(descriptor);
-        if (bytesRead > MAX_FILE_BYTES || completed.size > MAX_FILE_BYTES) throw new WorkspaceError("文件超过 2 MiB，暂不生成完整 Diff。", 413);
+        checkDiffSize(Math.max(bytesRead,completed.size),limit);
         if (bytesRead !== snapshot.size || snapshot.size !== completed.size || snapshot.mtimeMs !== completed.mtimeMs || snapshot.ctimeMs !== completed.ctimeMs)
           throw new WorkspaceError("文件在读取期间发生变化，未生成不完整 Diff；请刷新后重试。", 409);
         after = buffer.subarray(0, bytesRead);
       } finally { fs.closeSync(descriptor); }
     }
   }
-  if (after.length > MAX_FILE_BYTES) throw new WorkspaceError("文件超过 2 MiB，暂不生成完整 Diff。", 413);
+  checkDiffSize(after.length,limit);
   return { before, after, beforeExists: beforeId !== undefined, canViewFile: fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false };
 }
 
-export async function createWorkspaceDiff(root: string, before: string, after: string): Promise<string> {
+export async function createWorkspaceDiff(root: string, before: string, after: string, indexOnly = false): Promise<string> {
   const sources = [before, after].map((text) => text.replace(/\r\n?/gu, "\n"));
-  if (sources.some((text) => Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES || (text ? text.replace(/\n$/u, "").split("\n").length : 0) > 10_000))
+  if (!indexOnly && sources.some((text) => Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES || (text ? text.replace(/\n$/u, "").split("\n").length : 0) > 10_000))
     throw new WorkspaceError("完整文件超过 Diff 预览上限（2 MiB 或 10000 行），请在本地 Git 工具中查看。", 413);
   if (sources[0] === sources[1]) return "";
   const git = await readOnlyGit(root);
@@ -719,10 +728,12 @@ export async function createWorkspaceDiff(root: string, before: string, after: s
   try {
     const files = [path.join(temporary, "before.txt"), path.join(temporary, "after.txt")];
     files.forEach((file, index) => fs.writeFileSync(file, sources[index]!));
-    const result = await git(["-c", "core.autocrlf=false", "diff", "--no-index", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3", "--", ...files]);
+    const context = indexOnly ? ["--unified=0", "--inter-hunk-context=0"] : ["--unified=3"];
+    const result = await git(["-c", "core.autocrlf=false", "diff", "--no-index", "--text", "--no-ext-diff", "--no-textconv", "--no-color", ...context, "--", ...files],
+      undefined, indexOnly ? 4 * MAX_PAGED_DIFF_BYTES : MAX_GIT_BYTES);
     if (result.code > 1) throw new WorkspaceError("读取 Diff 失败：" + result.stderr.trim(), 502);
     const diff = gitText(result.stdout);
-    if (Buffer.byteLength(diff, "utf8") > 1024 * 1024 || diff.split("\n").length > 10_000)
+    if (!indexOnly && (Buffer.byteLength(diff, "utf8") > 1024 * 1024 || diff.split("\n").length > 10_000))
       throw new WorkspaceError("改动超过 Diff 预览上限（1 MiB 或 10000 行），请在本地 Git 工具中查看。", 413);
     return diff;
   } finally { fs.rmSync(temporary, { recursive: true, force: true }); }

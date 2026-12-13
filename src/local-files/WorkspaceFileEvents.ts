@@ -33,6 +33,8 @@ function gitMetadata(entry: string): boolean {
 
 /** Shares one project watcher and one Git read across that project's browser views. */
 export class WorkspaceFileEvents {
+  constructor(private readonly invalidateSearch?: (root: string) => void) {}
+
   private readonly projects = new Map<string, Project>();
   private streams = 0;
 
@@ -155,6 +157,7 @@ export class WorkspaceFileEvents {
 
   private changed(project: Project, entry?: string, git = false, reset = false): void {
     if (this.projects.get(project.root) !== project) return;
+    this.invalidateSearch?.(project.root);
     project.git ||= git;
     if (entry && !project.reset) project.paths.add(entry);
     project.reset ||= reset || project.paths.size > MAX_PATHS;

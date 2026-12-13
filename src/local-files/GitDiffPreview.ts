@@ -56,7 +56,7 @@ export async function readGitFileDiff(filePath: string): Promise<string | undefi
   }
 }
 
-type DiffLine = { kind: "context" | "addition" | "deletion"; text: string; oldNumber?: number; newNumber?: number; hunk?: string };
+export type DiffLine = { kind: "context" | "addition" | "deletion"; text: string; oldNumber?: number; newNumber?: number; hunk?: string; replacement?: boolean };
 
 const PATCH_HUNK_START = /(?=^@@(?:[ \t]|$))/mu;
 export const PATCH_HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)$/u;
@@ -197,7 +197,7 @@ export function renderRecordedDiff(
   return renderDiffRows(rows, oldWidth, newWidth, label, (_row, index) => rows[index]?.highlighted);
 }
 
-function renderDiffRows(
+export function renderDiffRows(
   rows: DiffLine[], oldNumberWidth: number, newNumberWidth: number, label: string,
   highlight: (row: DiffLine, index: number) => string | undefined,
 ): string {
@@ -218,7 +218,7 @@ function renderDiffRows(
       ? `<a class="diff-number" href="#${id}" aria-label="Line ${row.newNumber}">${row.newNumber}</a>`
       : '<span class="diff-number" aria-hidden="true"></span>';
     const marker = row.kind === "addition" ? "+" : row.kind === "deletion" ? "-" : " ";
-    const replacement = row.kind === "addition" && hasDeletion ? " diff-replacement" : "";
+    const replacement = row.kind === "addition" && (row.replacement ?? hasDeletion) ? " diff-replacement" : "";
     const text = highlight(row, index);
     const header = row.hunk ? `<span class="line diff-hunk">${escapeHtml(row.hunk)}</span>` : "";
     const oldLine = row.oldNumber === undefined ? "" : ` data-old-line="${row.oldNumber}"`;
@@ -241,11 +241,10 @@ export const GIT_DIFF_PREVIEW_CSS = `
 .git-diff .diff-number:first-child { width:var(--old-line-number-width, 2ch); }
 .git-diff .diff-marker { flex:0 0 1.4em; text-align:center; user-select:none; }
 .git-diff .diff-text { flex:1 0 auto; padding-inline-end:16px; white-space:pre; background-color:var(--diff-code-background, transparent); }
-.git-diff .preview-caret-line > .diff-text { background-image:inherit; background-position:inherit; background-size:inherit; background-repeat:inherit; }
 .git-diff .diff-hunk { padding-inline-start:6px; color:var(--git-diff-gutter-text, light-dark(#6e7781, #8b949e)); }
-.git-diff .diff-addition { --diff-code-background:light-dark(#e0f4e8, #104f3c); }
-.git-diff .diff-replacement { --diff-code-background:light-dark(#eef7f0, #134134); }
-.git-diff .diff-deletion { --diff-code-background:light-dark(#fbe7e7, #4d1f1f); }
+.git-diff .diff-addition { --diff-code-background:light-dark(#ebf7ee, #2b473c); }
+.git-diff .diff-replacement { --diff-code-background:light-dark(#f1f8f3, #293b34); }
+.git-diff .diff-deletion { --diff-code-background:light-dark(#fdf0f0, #432d30); }
 .git-diff .diff-addition > .diff-marker { color:light-dark(#1d7649, #82d99f); }
 .git-diff .diff-deletion > .diff-marker { color:light-dark(#a63b42, #ef9b99); }
 .git-diff .diff-text :is(.hljs-keyword, .hljs-literal, .hljs-selector-tag, .hljs-section) { color:light-dark(#7040ad, #c6a6ff); }
@@ -254,7 +253,8 @@ export const GIT_DIFF_PREVIEW_CSS = `
 .git-diff .diff-text :is(.hljs-string, .hljs-regexp) { color:light-dark(#176638, #8edfa4); }
 .git-diff .diff-text .hljs-number { color:light-dark(#8e2e5b, #ffa7ce); }
 .git-diff .diff-text :is(.hljs-attr, .hljs-attribute, .hljs-variable, .hljs-template-variable) { color:light-dark(#775703, #ead484); }
-.git-diff .diff-text :is(.hljs-comment, .hljs-quote, .hljs-meta) { color:light-dark(#586778, #acbec8); }
+.git-diff .diff-text :is(.hljs-comment, .hljs-quote) { color:light-dark(#5c5c5c, #b8b8b8); }
+.git-diff .diff-text .hljs-meta { color:light-dark(#586778, #acbec8); }
 .git-diff .diff-text .hljs-params { color:inherit; }
 @media (max-width:640px) { .git-diff .diff-number { padding:0 4px; } }
 `;
