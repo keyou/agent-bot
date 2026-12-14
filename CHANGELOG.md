@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.28-alpha.6] - 2026-12-14
+
 - Search local tasks and App Server sessions together in Workspace, including archived sessions. Read external history on demand without resuming the session or linking a Feishu chat.
 - Compare staged and unstaged changes separately, select a commit range in Graph and jump between changes in a Diff.
 - Reveal Workspace files in Finder or File Explorer on the host computer.
