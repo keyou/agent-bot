@@ -6,6 +6,10 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Run ten core tests per platform in CI and attach the same smoke-tested npm tarball and SHA-512 checksums to GitHub Releases.
+- Let kaka create Canvas artwork in an isolated renderer, try it out before spending materials and load saved artwork on demand.
+- Add illustrated workshop pieces and give placed equipment effects on irrigation, harvests, feed and rest.
+
 ## [0.1.28-alpha.6] - 2026-12-14
 
 - Search local tasks and App Server sessions together in Workspace, including archived sessions. Read external history on demand without resuming the session or linking a Feishu chat.
