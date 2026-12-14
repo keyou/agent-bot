@@ -6,6 +6,19 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Search local tasks and App Server sessions together in Workspace, including archived sessions. Read external history on demand without resuming the session or linking a Feishu chat.
+- Compare staged and unstaged changes separately, select a commit range in Graph and jump between changes in a Diff.
+- Reveal Workspace files in Finder or File Explorer on the host computer.
+- Browse kaka's collection by date and check daily activity counts, time spent and workshop supplies.
+- Limit simulated mist to early mornings in kaka’s local time. Dry and wet spells persist across sessions, with cloud cover before and after rain or snow.
+- Let snow settle on Workspace edges where flakes land. Thin patches melt first, and rain clears drifts faster than sunshine.
+- Keep the empty space after kaka’s status outside the home button and its drop target.
+- Keep kaka’s feet on the tops of letters when walking or running, and stop at the end of the text.
+- Limit kaka to two animal hatchings and one new nonliving object per day across all tasks. Animals now incubate for four hours and grow for eight more within a 48-hour lifecycle. In bad weather, animals nap more and kaka postpones outdoor chores while continuing to feed them from storage.
+- Reduce Workspace traffic with incremental chat updates, compressed text responses, script revalidation and on-demand mobile history and file previews.
+- Choose kaka’s App Server Agent and model independently of Workspace chats. Changes apply to the next creation.
+- Make kaka’s grappling hook catch the current ledge and let the rope sag under gravity before the climb.
+
 ## [0.1.28-alpha.5] - 2026-12-13
 
 - Create temporary Workspace tasks backed by in-memory conversation and queue storage. Clone a conversation to a different Agent or archive a task from the sidebar.

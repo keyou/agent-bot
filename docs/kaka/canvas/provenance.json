@@ -1,0 +1,64 @@
+[
+  {
+    "file": "animal.js",
+    "agent": "traex",
+    "model": "gpt-6.2-sol",
+    "ephemeral": true,
+    "task": "sess_tmp_5a49f62423824d6ead41123e14d67032",
+    "requests": [
+      {
+        "turn": "01a2751c-a848-76c2-8ef9-0ec611a8b095",
+        "started": "2026-12-14T15:12:22.000Z",
+        "inputSha256": "20ccf2c884a44f517fa32a568b3ed37ebff5940cbf199eb767ae403a12bb7208",
+        "answerSha256": "6a976281a26ae970cee03de512712fe3f8c7941f983e518884181f6aad496fbe",
+        "accepted": true
+      }
+    ]
+  },
+  {
+    "file": "plant.js",
+    "agent": "traex",
+    "model": "gpt-6.2-sol",
+    "ephemeral": true,
+    "task": "sess_tmp_d56d194b0bc240b1904e92236b1ad44e",
+    "requests": [
+      {
+        "turn": "01a2751d-1459-7e03-a6a1-3f1a0628d400",
+        "started": "2026-12-14T15:12:49.000Z",
+        "inputSha256": "9cec941ef67785463958c080a311967c670aa4aa461a4a0d883d189756989a45",
+        "answerSha256": "02fb62edc0c9f26a9f5fdee810f507ae45039dd546ca86f00be019de621f796b",
+        "accepted": false
+      },
+      {
+        "turn": "01a27520-bb40-7f80-98e1-737cbd53f4e9",
+        "started": "2026-12-14T15:16:49.000Z",
+        "inputSha256": "762e7260a17a85980c66749fcdc91e686a80293eec763d3bdf3aa750b60ec630",
+        "answerSha256": "c3cc1edf1871be4a15d56c3c0ac517d39e11e9936f142d2bf51283e024f6b977",
+        "accepted": true
+      }
+    ]
+  },
+  {
+    "file": "object.js",
+    "agent": "traex",
+    "model": "gpt-6.2-sol",
+    "ephemeral": true,
+    "task": "sess_tmp_01a8af493b514ac8b5b3399882340ad4",
+    "requests": [
+      {
+        "turn": "01a2751d-16da-7732-bdf0-c12ac232de71",
+        "started": "2026-12-14T15:12:50.000Z",
+        "inputSha256": "7a4dddf3b5727c774d8e7f33f27104e1c96429f63bf44a3633f56e3a78962333",
+        "answerSha256": "c8de8f48842f127e3edc33cbcb8f56ac35852e09acbbcbb7754fbebf82a9432e",
+        "accepted": false
+      },
+      {
+        "turn": "01a27520-bc42-7690-837f-44f27f2b4a8b",
+        "started": "2026-12-14T15:16:49.000Z",
+        "inputSha256": "e789ffdc29051c36b44293e80a14e62394a2984898a99f0f00dbfd4097cc1868",
+        "answerSha256": "ca1f625419a489a9284c7a8170790cb2500ef0c8d8396ac0a2dc463dea4607c4",
+        "accepted": true
+      }
+    ]
+  }
+]
