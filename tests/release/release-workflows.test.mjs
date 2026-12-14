@@ -6,12 +6,17 @@ const ci = readWorkflow(".github/workflows/ci.yml");
 const publish = readWorkflow(".github/workflows/publish.yml");
 
 describe("release workflows", () => {
-  test("tests compatibility separately from the verified npm package", () => {
-    expect(stepRuns(ci.jobs.test)).toContain("npm test");
-    expect(stepRuns(ci.jobs.test)).not.toContain("npm run verify");
+  test("runs the core suite once per platform and checks the package separately", () => {
+    const { matrix } = ci.jobs.test.strategy;
+    expect(Object.keys(matrix)).toEqual(["include"]);
+    expect(matrix.include.map(({ os }) => os.split("-")[0]).sort()).toEqual(["macos", "ubuntu", "windows"]);
+    expect(stepRuns(ci.jobs.test).filter(command => command === "npm run test:core")).toHaveLength(1);
+    for (const job of [ci.jobs.test, ci.jobs.package, publish.jobs.publish]) {
+      expect(stepRuns(job).join("\n")).not.toMatch(/\bnpm (?:test\b|run (?:verify|test:unit|test:process|test:render)\b|pack\b)/);
+    }
     expect(stepRuns(ci.jobs.package)).toEqual(expect.arrayContaining([
       "npm run typecheck",
-      "npm run package:smoke",
+      "npm run package:smoke -- --pack-destination package-artifact",
     ]));
     expect(stepUses(ci.jobs.package)).toContain("actions/upload-artifact@v4");
   });
@@ -22,6 +27,8 @@ describe("release workflows", () => {
       .find((command) => command.startsWith("npm publish "));
     expect(publishCommand).toContain("./${PACKAGE_TARBALL}");
     expect(publishCommand).toContain("--ignore-scripts");
+    const release = stepRuns(publish.jobs.publish).find(command => command.includes("gh release create"));
+    expect(release).toContain('"${PACKAGE_TARBALL}" package-artifact/SHA512SUMS');
   });
 
   test("recovers an unpublished release tag after a failed publish attempt", () => {

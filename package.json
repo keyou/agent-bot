@@ -57,6 +57,7 @@
     "pet:typecheck": "tsc -p src/pet/tsconfig.json",
     "pet:test": "vitest run tests/pet --maxWorkers=1",
     "test": "npm run test:unit && npm run test:process && npm run test:render",
+    "test:core": "node scripts/test-core.mjs",
     "test:unit": "vitest run --exclude tests/shell/ShellCommandJobManager.test.ts --exclude tests/scripts/prepare-release.test.ts --exclude tests/feishu/GroupAvatarGenerator.test.ts --exclude tests/terminal/TerminalPty.process.test.ts",
     "test:process": "vitest run tests/shell/ShellCommandJobManager.test.ts tests/scripts/prepare-release.test.ts tests/terminal/TerminalPty.process.test.ts --maxWorkers=1",
     "test:render": "vitest run tests/feishu/GroupAvatarGenerator.test.ts --maxWorkers=1",

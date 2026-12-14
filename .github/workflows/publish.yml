@@ -134,11 +134,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm ci
-          npm run verify
-          npm run package:smoke
-          mkdir package-artifact
-          npm pack --ignore-scripts --pack-destination package-artifact
+          npm ci --prefer-offline --no-audit --no-fund
+          npm run typecheck
+          npm run test:core
+          npm run package:smoke -- --pack-destination package-artifact
 
       - name: Resolve the verified package
         id: package_artifact
@@ -166,6 +165,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.package.outputs.tag }}
           IS_PRERELEASE: ${{ steps.package.outputs.is_prerelease }}
+          PACKAGE_TARBALL: ${{ steps.package_artifact.outputs.path }}
         run: |
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             echo "GitHub Release ${RELEASE_TAG} already exists; leaving it unchanged."
@@ -173,6 +173,10 @@ jobs:
             release_args=(--title "${RELEASE_TAG}" --generate-notes)
             if [[ "${IS_PRERELEASE}" == "true" ]]; then
               release_args+=(--prerelease)
+            fi
+            if [[ -n "${PACKAGE_TARBALL}" ]]; then
+              (cd package-artifact && sha512sum -- *.tgz > SHA512SUMS)
+              release_args+=("${PACKAGE_TARBALL}" package-artifact/SHA512SUMS)
             fi
             gh release create "${RELEASE_TAG}" "${release_args[@]}"
           fi

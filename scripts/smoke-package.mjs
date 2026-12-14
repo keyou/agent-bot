@@ -3,7 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
+const { values: { "pack-destination": destination } } = parseArgs({
+  options: { "pack-destination": { type: "string" } },
+});
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
 const packageJson = JSON.parse(
   fs.readFileSync(path.join(repositoryRoot, "package.json"), "utf8"),
@@ -258,6 +262,14 @@ try {
     }
   }
 
+  if (destination) {
+    fs.mkdirSync(destination, { recursive: true });
+    fs.copyFileSync(
+      path.join(temporaryRoot, tarballName),
+      path.join(destination, tarballName),
+      fs.constants.COPYFILE_EXCL,
+    );
+  }
   process.stdout.write(
     `Installed and initialized ${packageJson.name}@${packageJson.version} successfully.\n`,
   );

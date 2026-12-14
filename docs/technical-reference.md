@@ -498,6 +498,7 @@ Package lifecycle:
 - `prepublishOnly` runs type checking and the full test suite.
 - `prepack` builds a clean `dist/` and validates the tarball manifest.
 - `npm run package:smoke` packs the project, installs the tarball into a temporary directory, runs the CLI, and performs Console-only initialization.
+- `npm run test:core` runs ten selected tests from the local suite. Missing or skipped cases fail the check. Keep the full `npm test` suite local and reuse results for unchanged code.
 
 Prepare the next Alpha release from a clean worktree:
 
@@ -510,7 +511,9 @@ git push origin master
 
 `npm run release` now defaults to the Alpha channel. A stable `0.1.12` becomes `0.1.13-alpha.0`; a current `0.1.13-alpha.0` becomes `0.1.13-alpha.1`. `npm run release:alpha` is the explicit equivalent. Use `npm run release:stable` to promote the current Alpha to its stable core version, or to increment the patch when the current version is already stable. `patch`, `minor`, `major`, and exact stable or `-alpha.N` versions remain available through `npm run release -- <version>`. Every release moves the current `Unreleased` entries into a dated version section. The command refuses to modify a dirty worktree or publish an empty changelog.
 
-No local publish command is required after the push. When CI succeeds for a first-party push to `master`, `publish.yml` checks the package version against npm. An existing version is skipped successfully. An unpublished stable or Alpha version requires a matching `CHANGELOG.md` section, then runs verification and the package smoke test before publishing. Alpha versions use npm's `alpha` dist-tag and create a GitHub prerelease; stable versions use `latest` and create a regular GitHub Release.
+CI runs the ten core tests once per platform in parallel on Linux (Node 22), Windows and Intel macOS (Node 24). A separate Linux job type-checks and retains the exact tarball installed by the smoke test. All four jobs must pass for automatic publication from `master`.
+
+No local publish command is required. For a new version with a matching `CHANGELOG.md` section, `publish.yml` uploads the verified tarball to npm and attaches it and `SHA512SUMS` to the GitHub Release. Alpha versions use npm's `alpha` dist-tag and a GitHub prerelease; stable versions use `latest` and a regular release. The target is five minutes from push to release. Runner queues may extend this time, and npm registry visibility can lag behind a successful upload.
 
 The workflow can also be retried manually from **GitHub Actions → Publish to npm → Run workflow** on `master`. Pull requests, forked repositories, failed CI runs, and pushes to other branches cannot enter the publish job.
 

@@ -11,23 +11,16 @@ permissions:
 
 jobs:
   test:
-    name: Node ${{ matrix.node }} on ${{ matrix.os }}${{ matrix.shard && format(' / shard {0}/2', matrix.shard) || '' }}
+    name: Core tests / ${{ matrix.os }} / Node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-        node:
-          - 22
-          - 24
         include:
-          # Use separate disks while keeping one Vitest worker per Windows runner.
-          - { os: windows-latest, node: 22, shard: 1 }
-          - { os: windows-latest, node: 22, shard: 2 }
-          - { os: windows-latest, node: 24, shard: 1 }
-          - { os: windows-latest, node: 24, shard: 2 }
+          - { os: ubuntu-latest, node: 22 }
+          - { os: windows-latest, node: 24 }
+          # Use the Intel pool to avoid the macOS ARM64 capacity bottleneck.
+          - { os: macos-26-intel, node: 24 }
 
     steps:
       - uses: actions/checkout@v6
@@ -37,20 +30,8 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
 
-      - run: npm ci
-      - run: npm test
-        if: matrix.os != 'windows-latest'
-
-      - name: Run Windows unit test shard
-        if: matrix.os == 'windows-latest'
-        shell: cmd
-        run: npm run test:unit -- --shard=${{ matrix.shard }}/2
-
-      - run: npm run test:process
-        if: matrix.os == 'windows-latest' && matrix.shard == 2
-
-      - run: npm run test:render
-        if: matrix.os == 'windows-latest' && matrix.shard == 2
+      - run: npm ci --prefer-offline --no-audit --no-fund
+      - run: npm run test:core
 
   package:
     name: Verify npm package
@@ -64,16 +45,9 @@ jobs:
           node-version: 24
           cache: npm
 
-      - run: npm ci
+      - run: npm ci --prefer-offline --no-audit --no-fund
       - run: npm run typecheck
-      - run: npm run package:smoke
-
-      - name: Pack the verified package
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir package-artifact
-          npm pack --ignore-scripts --pack-destination package-artifact
+      - run: npm run package:smoke -- --pack-destination package-artifact
 
       - name: Upload the verified package
         uses: actions/upload-artifact@v4

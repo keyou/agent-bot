@@ -498,6 +498,7 @@ CLI 随包发布 `npm-shrinkwrap.json`，以固定传递运行依赖；直接运
 - `prepublishOnly` 执行类型检查和完整测试
 - `prepack` 清理并构建 `dist/`，然后检查 tarball 清单
 - `npm run package:smoke` 打包项目、在临时目录安装 tarball、运行 CLI，并执行仅 Console 的初始化
+- `npm run test:core` 从现有测试中选取 10 条核心用例，漏选或跳过任意一条都会失败。全量 `npm test` 留在本地，代码未变化时复用已有结果。
 
 在干净工作树中准备下一个 Alpha 版本：
 
@@ -510,7 +511,9 @@ git push origin master
 
 `npm run release` 现在默认使用 Alpha 通道：稳定版 `0.1.12` 会变为 `0.1.13-alpha.0`，当前版本 `0.1.13-alpha.0` 会变为 `0.1.13-alpha.1`。`npm run release:alpha` 是对应的显式命令。`npm run release:stable` 会把当前 Alpha 提升为相同核心版本的稳定版；当前已经是稳定版时则递增 patch。仍可通过 `npm run release -- <version>` 使用 `patch`、`minor`、`major`，或指定完整的稳定版及 `-alpha.N` 版本。每次发布都会把当前 `Unreleased` 条目归档到带日期的版本小节。工作树不干净或 `Unreleased` 没有内容时，命令会拒绝修改文件。
 
-推送完成后无需再执行本地发布命令。本仓库自身对 `master` 的 push 通过 CI 后，`publish.yml` 会查询 npm 中的包版本：版本已存在时正常跳过；发现尚未发布的稳定版或 Alpha 版时，要求 `CHANGELOG.md` 存在匹配小节，并在发布前再次执行完整验证和包安装 smoke test。Alpha 版发布到 npm 的 `alpha` dist-tag，并创建 GitHub prerelease；稳定版发布到 `latest`，并创建普通 GitHub Release。
+CI 在 Linux（Node 22）、Windows 和 Intel macOS（Node 24）并行运行，每个平台只跑一次 10 条核心用例。独立的 Linux 任务并行执行类型检查和安装验证，保留实际验证过的安装包。四项都通过后，推送到本仓库 `master` 的提交才会触发自动发布。
+
+推送后无需再执行本地发布命令。对于 `CHANGELOG.md` 中有对应记录的新版本，`publish.yml` 将验证过的包上传至 npm，并在 GitHub Release 附上同一安装包和 `SHA512SUMS`。Alpha 版使用 npm 的 `alpha` 标签和 GitHub 预发布，正式版使用 `latest` 和普通发布。目标是推送后 5 分钟内完成发布；运行器排队可能延长这一时间，npm 公共源可见时间也可能晚于上传时间。
 
 需要补跑时，可以在 **GitHub Actions → Publish to npm → Run workflow** 中选择 `master` 手动执行。Pull Request、外部 fork、CI 失败以及其他分支的 push 都不能进入发布 job。
 
