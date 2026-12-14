@@ -26,6 +26,8 @@ function fixture() {
 
 describe("self-update observation", () => {
   test("keeps waiting after scheduling and shows preparation and installation progress", async () => {
+    // Drive the polling fallback even when the OS batches file notifications.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const { directory, operation, result } = fixture();
     const entry = path.join(directory, "cli.mjs");
     fs.writeFileSync(entry, `process.stderr.write(${JSON.stringify("downloading\n")}); process.stdout.write(${JSON.stringify(JSON.stringify({ status: "scheduled", ...operation }))});`);
@@ -35,9 +37,11 @@ describe("self-update observation", () => {
     await vi.waitFor(() => expect(write.mock.calls.flat().join("")).toContain("Update log"));
     expect(completed).toBe(false);
     fs.appendFileSync(operation.logPath, JSON.stringify({ event: "update_progress", message: "installing" }) + "\n");
-    await vi.waitFor(() => expect(write).toHaveBeenCalledWith("installing\n"));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(write).toHaveBeenCalledWith("installing\n");
     expect(completed).toBe(false);
     writeSelfUpdateJson(operation.resultPath, result);
+    await vi.advanceTimersByTimeAsync(1000);
     await expect(pending).resolves.toMatchObject({ ...result, logPath: operation.logPath });
   });
 
