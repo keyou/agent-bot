@@ -4,6 +4,58 @@
     digits: ['trace'],
   };
   const resting = ['camp', 'nap'];
+  // The source stays in the layout. Only this window knows which glyphs or
+  // icon were lifted. The shared save contains material IDs and counts.
+  class Imprints {
+    constructor(signal) {
+      this.sources = new Map();
+      this.pictures = new Map();
+      const restore = () => { if (this.sources.size) this.clear(); };
+      for (const event of ['pointermove', 'mousemove', 'pointerdown', 'touchstart', 'wheel', 'keydown', 'click', 'beforeinput', 'focusin'])
+        document.addEventListener(event, restore, { signal, passive: true, capture: true });
+      signal.addEventListener('abort', restore, { once: true });
+    }
+    clear() {
+      for (const undo of this.sources.values()) undo();
+    }
+    marked(o) {
+      return this.sources.has(o.word?.node || o.el) || !!o.el?.closest?.('[data-kaka-imprint]');
+    }
+    take(show) {
+      const { word, tool } = show.plan;
+      const source = word?.node || tool;
+      if (!source?.isConnected || this.sources.has(source)) return;
+      let image, restore;
+      if (word?.span && window.CSS?.highlights && window.Highlight) {
+        const registry = window.CSS.highlights;
+        const mask = registry.get('kaka-imprint') || new window.Highlight();
+        mask.add(word.span);
+        registry.set('kaka-imprint',mask);
+        image = { text: word.parts.map(p => p.segment).join('') };
+        restore = () => {
+          mask.delete(word.span);
+          if (!mask.size && registry.get('kaka-imprint') === mask) registry.delete('kaka-imprint');
+        };
+      } else if (tool && !tool.matches(':hover,:focus-within') && !window.AgentBotPetStage.busy(tool)) {
+        const svg = tool.localName === 'svg' ? tool : tool.querySelector('svg');
+        if (svg) image = { svg: svg.cloneNode(true), color: window.getComputedStyle(svg).color };
+        else if (tool.textContent) image = { text: tool.textContent.trim().slice(0,6) };
+        tool.setAttribute('data-kaka-imprint','');
+        restore = () => tool.removeAttribute('data-kaka-imprint');
+      } else return;
+      const undo = () => {
+        if (this.sources.get(source) !== undo) return;
+        restore();
+        this.sources.delete(source);
+      };
+      this.sources.set(source, undo);
+      return { undo, image };
+    }
+    reconcile(pack) {
+      for (const [source, undo] of this.sources) if (!source.isConnected) undo();
+      for (const key of this.pictures.keys()) if (!pack?.items.some(item => item.at === key)) this.pictures.delete(key);
+    }
+  }
   class PetLife {
     constructor(pet) {
       this.pet = pet;
@@ -21,6 +73,7 @@
       if (this.page) pet.node.toggleAttribute('data-elsewhere', true);
       this.next = 0;
       const signal = pet.abort.signal;
+      this.imprints = new Imprints(signal);
       this.revision = 0;
       this.currentCity = this.city;
       window.addEventListener(
@@ -94,6 +147,7 @@
         this.expiry = setTimeout(() => this.setResident(false), Math.max(1, ttl || 12000));
         if (this.visitor) this.channel?.postMessage('moved');
       } else {
+        this.imprints.clear();
         this.cue = null;
         this.pet.endShow();
         this.pet.clearNotices();
@@ -105,6 +159,7 @@
     }
     locationChanged() {
       if (this.currentCity !== this.city) {
+        this.imprints.clear();
         this.currentCity = this.city;
         this.revision++;
         this.reported = undefined;
@@ -164,6 +219,7 @@
           scene:
             this.page &&
             this.pace &&
+            (!city || this.shelf.city === city) &&
             (!this.visitor || focus) &&
             !pet.resizing &&
             !this.atelier?.busy && !this.cue && !this.shelf.drag && !this.shelf.drawer &&
@@ -212,7 +268,8 @@
         if (!pet.abort.signal.aborted && !document.hidden && !pet.hidden)
           this.timer = setTimeout(
             () => this.poll(),
-            city !== this.city || revision !== this.revision || this.claim
+            city !== this.city || revision !== this.revision || this.claim ||
+              (enter && this.reported === city && this.shelf.city === city && !this.visitor)
               ? 80
               : this.page
                 ? this.retry
@@ -239,7 +296,10 @@
         if (data.workshop.count !== this.shop?.count) this.habitat.changed = true;
         this.shop = data.workshop;
       }
-      if (!this.visitor && ('cue' in data || data.presence)) {
+      if (s.action === 'work') {
+        this.cue = null;
+        if (this.pet.show) this.pet.endShow();
+      } else if (!this.visitor && ('cue' in data || data.presence)) {
         const old = this.cue;
         this.cue = data.cue;
         if (this.pet.show?.directive && (old?.id !== data.cue?.id || old?.index !== data.cue?.index))
@@ -252,7 +312,7 @@
         this.state?.outing?.index !== s.outing?.index
       ) {
         const pet = this.pet;
-        if (pet.show?.script.stage.intent && !pet.show.manual) {
+        if (pet.show?.script.stage.intent && !pet.show.manual && !pet.show.directive) {
           pet.endShow();
           pet.perch = null;
           pet.invalidate();
@@ -267,6 +327,7 @@
         this.pet.invalidate();
       }
       this.state = s;
+      this.imprints.reconcile(s.pack);
       this.pet.syncEffects(data.prefs);
       this.panel.updateWeather(data);
       if (data.local) this.local = data.local;
@@ -336,7 +397,7 @@
         this.pet.showNotices();
       }
     }
-    async report(cue, ok) {
+    async report(cue, ok, imprint, struck, durationMs) {
       if (
         this.visitor ||
         this.pet.abort.signal.aborted ||
@@ -346,8 +407,11 @@
         return;
       if (ok && cue.job) {
         this.shelf.refresh();
-        const { plant, animal, gap } = cue.job;
-        if ((plant && !this.shelf.placed.has(plant)) || (animal && !this.shelf.placed.has(animal)) ||
+        const { plant, animal, gap, station } = cue.job;
+        if ((cue.job.prospect && struck !== cue.job.trail) ||
+            (cue.job.kind === 'wood' && !this.shelf.farmTarget(cue.job, plant)) ||
+            (plant && !this.shelf.placed.has(plant)) || (animal && !this.shelf.placed.has(animal)) ||
+            (station && !this.shelf.placed.has(station)) ||
             (gap && !this.shelf.farmTarget(cue.job))) ok = false;
       }
       this.cue = null;
@@ -360,13 +424,24 @@
           id: cue.id,
           index: cue.index,
           ok,
+          struck: ok ? struck : undefined,
+          durationMs: ok ? durationMs : undefined,
           pace: this.pace,
         }));
         if (this.serial === serial && revision === this.revision && !this.pet.abort.signal.aborted) {
           this.receive(result);
-          if (result.applied && cue.op === 'take' && cue.partName) this.habitat.gain(cue.partName);
+          if (result.applied && cue.job?.kind === 'stone') {
+            if (cue.job.prospect?.found) this.terrain.vein = struck;
+            if (cue.job.step === cue.job.total) this.terrain.vein = undefined;
+          }
+          if (result.applied && cue.op === 'take' && cue.partName) {
+            this.habitat.gain(cue.partName);
+            const item = result.life?.pack?.items.at(-1);
+            if (item && imprint?.image) this.imprints.pictures.set(item.at,imprint.image);
+          }
           this.pet.updateHeader();
           this.pet.invalidate();
+          return result.applied;
         }
       } catch {
         /* Next heartbeat reconciles the receipt. */
@@ -377,15 +452,25 @@
     enact() {
       const pet = this.pet,
         cue = this.cue;
-      if (cue.job) {
-        const { job } = cue;
+      if (cue.job || cue.op === 'water' || cue.op === 'plant') {
         this.shelf.refresh();
-        const source = job.op === 'forage' ? 'trail' : job.op === 'build' ||
+        const job = cue.job ?? {
+          op: cue.op === 'plant' ? 'sow' : 'water', plant: cue.plant, gap: cue.gap,
+          revision: this.shelf.version, city: this.city,
+        };
+        if ((job.op === 'water' && !job.plant) || (job.op === 'sow' && !job.gap) ||
+            (job.kind === 'wood' && !job.plant)) return this.report(cue, false);
+        const source = job.op === 'unload' ? 'door' :
+          job.op === 'shift' ? (job.plant || (job.trail !== undefined ? 'trail' : job.station || 'home')) :
+          job.op === 'forage' ? 'trail' : job.op === 'build' ||
           (job.op === 'feed' && !job.plant) ? 'home' : job.plant;
         const plot = this.shelf.farmTarget(job, source);
         const dest = job.op === 'feed' ? job.animal : job.op === 'build' ? undefined : 'home';
-        const destination = job.op !== 'sow' && this.shelf.farmTarget(job, dest);
-        if (!plot || (job.op !== 'sow' && !destination)) return this.report(cue, false);
+        const stationary = ['sow','water','forage','harvest','unload'].includes(job.op) ||
+          (job.op === 'shift' && (job.plant || job.trail !== undefined)) ||
+          (job.op === 'shift' && (source === 'home' || job.step !== job.total));
+        const destination = !stationary && this.shelf.farmTarget(job, dest);
+        if (!plot || (!stationary && !destination)) return this.report(cue, false);
         const stage = new window.AgentBotPetStage(pet);
         Object.assign(stage, { call: 'pasture', intent: 'pasture', plot, destination, cue });
         return this.perform(stage);
@@ -450,12 +535,17 @@
       }
     }
     async completed(show) {
-      if (show.directive) return this.report(show.directive, true);
+      const durationMs = Math.min(240000, Math.round(show.duration * 1000));
+      if (show.directive) {
+        const imprint = show.directive.op === 'take' ? this.imprints.take(show) : undefined;
+        if (!(await this.report(show.directive, true, imprint, show.struck, durationMs))) imprint?.undo();
+        return;
+      }
       if (show.journeyStep) {
         this.checking = true;
         this.last = show.journeyStep.actual;
         try {
-          const data = await this.request(show.journeyStep);
+          const data = await this.request({ ...show.journeyStep, durationMs });
           if (!this.pet.abort.signal.aborted && this.state.outing?.until === show.journeyStep.until) {
             this.receive(data);
           }
@@ -471,15 +561,31 @@
         this.pet.save('agentbot-pet-outing', show.episode, 'sessionStorage');
       }
       const { action, until } = show.errand || {};
-      if (!action) return;
+      if (!action) {
+        if (!this.visitor && this.page && durationMs > 0 && !['tree', 'flower', 'deer', 'fir'].includes(show.name)) {
+          this.showSequence = (this.showSequence || 0) + 1;
+          await this.request({ op: 'show', name: show.name, durationMs, sequence: this.showSequence })
+            .catch(() => {}); // A missed performance must not replay after a page change.
+        }
+        return;
+      }
+      const imprint = this.imprints.take(show);
+      let credited = false;
       try {
         const revision = this.revision;
         const result = await this.request({ op: 'collect', action, until });
         if (revision !== this.revision || this.pet.abort.signal.aborted) return;
         this.receive(result);
-        if (result.applied) this.habitat.gain(action === 'digits' ? '数字拓印' : '图标印章');
+        if (result.applied) {
+          credited = true;
+          const item = result.life?.pack?.items.at(-1);
+          if (item && imprint?.image) this.imprints.pictures.set(item.at,imprint.image);
+          this.habitat.gain(action === 'digits' ? '数字拓印' : '图标印章');
+        }
       } catch {
-        /* The ordinary simulation will finish the errand. */
+        /* Reconcile with the next heartbeat. */
+      } finally {
+        if (!credited) imprint?.undo();
       }
     }
     outfit(p) {
@@ -502,7 +608,7 @@
       if (!pet.action && !pet.show && !pet.route) p.beat = (pet.clock / 5) % 1;
       if (p.act === 'eat') {
         p.food = s.yard?.crops.some((c) => c.count) && !s.away ? 'rice' : 'cookie';
-        if (s.action === 'tea') p.food = 'melon';
+        if (s.action === 'tea' || s.weather?.shelter === 'heat') p.food = 'melon';
         p.beat = (p.beat * 3) % 1;
         p.bite = p.beat;
       }
@@ -522,9 +628,11 @@
       return (
         {
           make: 'work',
+          work: 'box',
+          duty: 'look',
           draw: 'sketch',
           craft: 'work',
-          shelter: 'coffee',
+          shelter: this.state.weather?.shelter === 'heat' ? 'eat' : 'coffee',
           tea: this.state.weather?.feels >= 30 ? 'eat' : 'coffee',
           music: 'music',
           snowman:
@@ -532,8 +640,8 @@
               ? 'look'
               : 'push',
           meal: 'eat',
-          tend: 'watering',
-          garden: 'watering',
+          tend: 'look',
+          garden: 'look',
           pack: 'box',
           travel: 'sketch',
           icons: 'lens',
@@ -544,11 +652,18 @@
     explore() {
       const pet = this.pet,
         s = this.state;
-      if (!s || this.elsewhere || this.visitor || this.submitting || this.atelier?.busy) return;
+      if (!s || s.action === 'work' || this.elsewhere || this.visitor || this.submitting || this.atelier?.busy) return;
+      // A temporary weather effect can arrive between server updates. Keep
+      // feeding appointments, but let optional trips wait until it clears.
+      const sheltered = window.KakaPiece.air(this).shelter;
+      if (sheltered && !['feed','unload'].includes(this.cue?.job?.op) && !['shelter', 'snowman'].includes(s.action)) {
+        this.sill.settle();
+        return;
+      }
       if (
         this.cue &&
         !this.panel.visible &&
-        (this.cue.job || ['home', 'visit'].includes(s.action)) &&
+        (this.cue.job || ['duty', 'home', 'visit'].includes(s.action)) &&
         Date.now() >= this.terrain.stale
       )
         return this.enact();
@@ -575,7 +690,7 @@
           ...(pet.prefs.mode === 'super' ? [22, 46] : pet.prefs.mode === 'lively' ? [48, 100] : [95, 180]),
         );
       const done = this.outing === episode || pet.read(key, '', 'sessionStorage') === episode;
-      let pool = activities[s.action];
+      let pool = s.pack?.used ? null : activities[s.action];
       if (s.action === 'garden' && pet.world.due()) pool = ['flower'];
       if (!done && pool) {
         const stage = new window.AgentBotPetStage(pet);
@@ -599,7 +714,7 @@
       }
       const tasks = {
         pack: ['box'],
-        shelter: ['coffee'],
+        shelter: [s.weather?.shelter === 'heat' ? 'eat' : 'coffee'],
         tea: [s.weather?.feels >= 30 ? 'eat' : 'coffee'],
         music: ['music'],
         visit: ['wave', 'coffee'],
@@ -608,8 +723,6 @@
         craft: ['laptop', 'work'],
         home: ['box', 'broom'],
         meal: ['eat'],
-        garden: ['watering'],
-        tend: ['watering'],
         travel: ['sketch', 'look'],
         icons: ['lens'],
         digits: ['lens'],

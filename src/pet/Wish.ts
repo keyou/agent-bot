@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { dayNumber, localTime } from "./LocalTime.js";
 import type { Life, Fact } from "./Life.js";
+import { canProduce } from "./Decor.js";
 
 const hour = 3600000;
 const task = z.enum(["digits", "icons", "garden", "draw", "listen", "dawn"]);
@@ -220,6 +221,7 @@ export function complete(s: Life, step: Task | "make", at: number): Fact | undef
     wish = w.wish;
   if (!wish || (wish.steps.at(0) ?? "make") !== step || at < wish.ready || s.away) return;
   if (step === "make") {
+    if (wish.gift !== "bouquet" && !canProduce(s, "object", at)) return;
     const { title, note, gift } = wish;
     w.gifts = [
       {
@@ -262,6 +264,7 @@ export function nextWork(s: Life, at: number) {
   const wish = s.world.wish;
   if (!wish || s.away || at < wish.ready) return;
   const next = wish.steps.at(0);
+  if (!next && wish.gift !== "bouquet" && !canProduce(s, "object", at)) return;
   if (next === "listen" || next === "dawn") return;
   return next ?? "make";
 }

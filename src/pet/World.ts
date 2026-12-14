@@ -1,5 +1,6 @@
 import { survey, type Place } from "./City.js";
 import { day } from "./LocalTime.js";
+import { shelterFor } from "./Weather.js";
 import type { Wish, Keepsake } from "./Wish.js";
 import type { Expedition } from "./Expedition.js";
 import type { Life, Fact } from "./Life.js";
@@ -15,6 +16,7 @@ export interface PetContext {
   towns?: Town[];
 }
 interface Journey {
+  following?: boolean;
   destination: string;
   phase: "pack" | "out" | "stay" | "back" | "moving";
   until: number;
@@ -23,6 +25,8 @@ export interface World {
   atelier?: import("./Atelier.js").Ledger;
   cabinet?: import("./Decor.js").Cabinet;
   supplies?: import("./Supplies.js").Lot[];
+  pack?: import("./Supplies.js").Parcel[];
+  retrySearch?: number;
   shop?: import("./Scene.js").Workshop;
   wish?: Wish;
   gifts?: Keepsake[];
@@ -89,15 +93,15 @@ export function enterCity(s: Life, id: string, at: number) {
   delete s.paused;
   w.here = id;
   s.away = w.home !== id;
-  if (s.away) w.journey = { destination: id, phase: "stay", until: at + 8 * hour };
+  if (s.away) w.journey = { destination: id, phase: "stay", until: at + 8 * hour, following: true };
   else delete w.journey;
   w.nextTrip = at + hour;
   target.visits++;
   target.last = at;
   if (!target.marks.length) mark(w, id, at, "和你一起发现了" + target.map!.name);
   if (s.action === "nap" || s.action === "camp") s.action = s.away ? "camp" : "nap";
-  else if (!["meal", "music", "tea"].includes(s.action)) {
-    if (s.sky === "rain") s.action = "shelter";
+  else if (!["meal", "music", "tea", "work"].includes(s.action)) {
+    if (shelterFor(s, at)) s.action = "shelter";
     else if (s.energy < 25) s.action = s.away ? "camp" : "nap";
     else if (s.food < 32) s.action = "meal";
     else if (target.pausedTrip) s.action = s.away ? "explore" : "play";
@@ -204,7 +208,7 @@ export function leave(s: Life, id: string, at: number, moving = false) {
     !w.roads.includes(id) ||
     s.energy < 20 ||
     s.food < 25 ||
-    s.sky === "rain"
+    shelterFor(s, at)
   )
     return false;
   if (moving && w.proposal !== id) return false;

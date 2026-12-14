@@ -77,27 +77,34 @@
     }
     choose(date=new Date()) {
       const season=date.getMonth()===11;
-      const pool=season?['christmas','christmas','snow','fir','deer','snow','rain','cloud','mist','tree','flower','storm']
-        :['snow','cloud','mist','rain','storm','deer','tree','flower','tree','flower'];
+      const hour=this.pet.life?.state?.weather?.clock?.hour ?? date.getHours();
+      const winter=season || date.getMonth()<2;
+      const pool=season?['christmas','christmas','fir','deer','rain','cloud','tree','flower']
+        :['cloud','rain','deer','tree','flower','tree','flower'];
+      if (winter) pool.push('snow','snow');
+      else if (hour>=12 && hour<20) pool.push('storm');
       if (season && date.getDate()>=20 && date.getDate()<=26) pool.push('christmas','fir','christmas','deer');
-      if (date.getHours()<10) pool.push('mist','flower');
-      if (date.getHours()>=18) pool.push(season?'christmas':'cloud');
+      if (hour>=5 && hour<9) pool.push('mist','mist');
+      if (hour<10) pool.push('flower');
+      if (hour>=18) pool.push(season?'christmas':'cloud');
       return this.pet.behavior.pick(pool.filter(k=>k!==this.last));
     }
     syncSky() {
       const {pet,sky}=this, state=pet.life?.state;
-      if (sky && !sky.ambient) return;
       const visible=this.strength>0 && state && (this.dismissed===undefined || state.forecastAt!==this.dismissed) && !pet.quiet && pet.prefs.seasons!==false;
-      const kind=visible && (state.weather?.storm ? 'storm' : {rain:'rain',snow:'snow',cloud:'cloud',fog:'mist'}[state.sky] || (state.weather?.snow?'thaw':null));
+      if (sky && !sky.ambient) {
+        // If it is still snowing outside, let the same flakes and drifts carry on after the spell.
+        if (!visible || sky.kind!=='snow' || state.sky!=='snow' || !sky.windingDown) return;
+        sky.ambient=true;
+        sky.duration=Infinity;
+      }
+      const residual=state?.weather?.snow || sky?.hasSnow || sky?.snow || sky?.flurry;
+      const kind=visible && (state.weather?.storm ? 'storm' : {rain:'rain',snow:'snow',cloud:'cloud',fog:'mist'}[state.sky] || (residual?'thaw':null));
       if(!kind) {if(sky){this.sky=null;if(!this.active)this.clear();} return;}
       if(sky?.kind===kind) return;
       this.mount();
       const next=new window.AgentBotPetWeather(this,kind,null,Infinity);
       next.ambient=true;
-      if(sky && state.weather?.snow) {
-        next.surfaces=sky.surfaces;
-        next.depth=sky.depth;
-      }
       this.sky=next;
       this.dirty=true;
       this.canvas.dataset.scene=kind;
@@ -156,7 +163,7 @@
       const hidden=!this.strength && !this.plant && !this.visit;
       if (this.canvas.hidden!==hidden) this.canvas.hidden=hidden;
       if (hidden) return;
-      const interval=quiet ? .12 : this.moving ? 1/32 : this.strength && (this.sky?.rain || this.sky?.snow) ? 1/25 : 1/12;
+      const interval=quiet ? .12 : this.moving ? 1/32 : this.strength && (this.sky?.rain || this.sky?.snow || this.sky?.flurry) ? 1/25 : 1/12;
       if (t-this.lastDraw<interval && this.w===window.innerWidth && this.h===window.innerHeight) return;
       const dt=min(.2,t-(this.lastDraw??t));
       this.lastDraw=t;
@@ -186,13 +193,18 @@
         if (layer===this.sky && !this.strength) continue;
         const time=t-layer.start;
         c.save();
-        c.globalAlpha*=ease(time,0,1.25)*(layer.ambient ? .76 : ease(time,layer.duration,layer.duration-6));
+        const incoming=ease(time,0,1.25);
+        const outgoing=layer.ambient ? 1 : ease(time,layer.duration,layer.duration-6);
         if (layer===this.sky) {
-          const alpha=c.globalAlpha*this.strength;
+          const strength=c.globalAlpha*this.strength*outgoing;
+          // The new sky fades in, but settled snow keeps its brightness across a change of weather.
+          layer.snowAlpha=min(1,strength);
+          const density=layer.ambient && layer.kind==='mist' ? pet.life.state.weather?.fogDensity ?? 1 : 1;
+          const alpha=strength*incoming*(layer.ambient && !layer.snow ? .76 : 1)*density;
           layer.boost=max(1,alpha);
           c.globalAlpha=min(1,alpha);
-        }
-        if (layer!==this.sky) {
+        } else {
+          c.globalAlpha*=incoming*outgoing;
           let point=layer.ref.read();
           if (!point && inspect) {
             const previous=layer.ref;
@@ -215,7 +227,7 @@
     react(p) {
       const pet=this.pet;
       if (pet.drag || pet.show || pet.route || pet.quiet) return;
-      const shelter=pet.life?.state?.action==='shelter';
+      const shelter=pet.life?.state?.action==='shelter' && this.visibleSky==='rain';
       if ((shelter || (this.sky?.rain && this.sky.drizzle && p.act==='idle')) && pet.position.y>pet.position.size) p.accessory=umbrella;
       if (pet.action || pet.typingUntil>Date.now()) return;
       const target=this.visit?.watch || this.plant?.point;

@@ -305,7 +305,7 @@
       const overcast = sky === 'cloud' && weather.clouds === 'overcast';
       storm = sky === 'rain' && !!storm;
       const cover = sky === 'sun' ? (weather.clouds === 'few' ? 0.2 : 0)
-        : sky === 'cloud' && !overcast ? 0.54 : sky === 'fog' ? 0.8 : 1;
+        : sky === 'cloud' && !overcast ? 0.54 : sky === 'fog' ? 0.8 * (weather.fogDensity ?? 1) : 1;
       const warm = max(0, 1 - edge / 75) * (1 - cover);
       const disc = min(1, edge / (night ? 40 : 12)) * (1 - cover);
       const tint = storm ? '#696aaf' : sky === 'snow' ? '#91ccef' : sky === 'fog' ? '#a6bbca'
@@ -362,12 +362,12 @@
         const fog = sky === 'fog';
         const shade = fog ? '#b0c8db' : storm ? '#62628c' : night ? '#9291c9'
           : sky === 'snow' ? '#b7d9ef' : '#8fb1ce';
-        const count = Math.ceil(cover * min(9, width / 165 + 1));
+        const count = Math.ceil((fog ? 0.8 : cover) * min(9, width / 165 + 1));
         for (let i = 0; i < count; i++) {
           const dx = 8 * sin(i * 6.1 + this.t * 0.045);
           const cx = width * ((i + 0.5 + 0.22 * sin(i * 83)) / count) + dx;
           const cy = horizon * (fog ? 0.88 + i * 0.14 : 0.43 + 0.2 * cos(i * 15));
-          this.at(cx, cy, scale * (1.2 + 0.45 * cos(i * 34)), 0.33 + 0.27 * cover, () => {
+          this.at(cx, cy, scale * (1.2 + 0.45 * cos(i * 34)), fog ? cover * 0.68 : 0.33 + 0.27 * cover, () => {
             if (fog) c.scale(2.8, 0.5);
             this.cloud(shade);
           });

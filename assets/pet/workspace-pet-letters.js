@@ -54,7 +54,7 @@
         release(){if (registry.get(name)===mask) registry.delete(name);},
       };
     }
-    return {el,node,read,borrow,parts};
+    return {el,node,read,borrow,parts,span};
   }
   function runs(node,turn) {
     const found=[];
@@ -66,7 +66,7 @@
       if (kind!==last) {chunk=[];last=kind;}
       if (!kind) continue;
       chunk.push({segment,index:index+offset});
-      if (chunk.length===(kind==='words'?2:1)) found.push({kind,chunk});
+      if (chunk.length===1) found.push({kind,chunk});
     }
     return found;
   }

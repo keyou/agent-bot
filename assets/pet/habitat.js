@@ -264,13 +264,13 @@
       const id = this.life.city;
       const el = this.life.pet.app;
       const read = () => {
-        if (this.life.city !== id || !el.isConnected) return null;
+        if (this.life.city !== id || this.life.local?.id !== id || !el.isConnected) return null;
         const city = this.layout().city;
         const plot = city?.plots.find((p) => p.kind === kind);
         if (!plot) return null;
         const size = min(46, city.unit * 49);
         const direction = plot.x < window.innerWidth / 2 ? -1 : 1;
-        return { x: plot.x - direction * size * 0.76, y: plot.y - size * 0.46, size, direction };
+        return { x: plot.x - direction * size * 0.76, y: plot.y - size * 0.46, size, direction, plot };
       };
       if (read()) return { landing: { el, kind: 'plot', read } };
     }
@@ -293,6 +293,7 @@
     settle() {
       const { pet, state: s } = this.life;
       if (!['snowman', 'shelter'].includes(s.action) || pet.large || this.life.panel.visible) return false;
+      if (s.action === 'shelter' && s.sky !== 'rain') return false;
       const el = this.layout().shore?.el;
       if (!el || pet.perch?.kind === 'bank') return false;
       const read = () => {

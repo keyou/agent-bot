@@ -12,6 +12,41 @@
     const hit=document.elementFromPoint?.(x,y);
     return Boolean(hit?.closest('input,textarea,select,[contenteditable=true],a,button:not(.session-task,.workspace-pet),.session-task-controls,.session-task-header,.workspace-header,.session-chat-header,dialog'));
   }
+  // Range rectangles include the font's space above the ink. Approximate the
+  // cap line from the live run height without measuring glyphs on every frame.
+  function textFloor(r) {
+    return r.top+min(6,Math.round(r.height/6));
+  }
+  // The controls and the timing label share a flex row, but the space
+  // between them is not a platform. Measure each group on its own line.
+  const chatRows='.session-answer-actions,.session-answer-timing,.session-execution>summary,.session-tool>summary,.session-thinking-heading';
+  function chatLine(el) {
+    const box=el.getBoundingClientRect();
+    if (!box.width || !box.height || box.bottom<0 || box.top>window.innerHeight) return null;
+    const parts=el.matches('.session-answer-actions') ? el.querySelectorAll('.session-answer-action svg') :
+      el.matches('.session-answer-timing') ? el.children :
+      el.querySelectorAll('svg,.session-execution-title,.session-execution-badge');
+    const range=document.createRange();
+    let line;
+    for (const part of parts) {
+      const icon=part.localName==='svg';
+      if (!icon && !part.textContent.trim()) continue;
+      const bounds=part.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) continue;
+      range.selectNodeContents(part);
+      const r=range.getBoundingClientRect?.() ?? bounds;
+      const left=max(box.left,bounds.left,r.left),right=min(box.right,bounds.right,r.right);
+      const top=icon?r.top:textFloor(r)+.5,bottom=min(bounds.bottom,r.bottom);
+      if (right<=left || top>=bottom) continue;
+      if (!line) line={left,right,top,bottom};
+      else if (top<line.bottom && bottom>line.top) {
+        line.left=min(line.left,left);line.right=max(line.right,right);
+        // Touch even the shorter icons. A taller neighbour must not lift the whole row.
+        line.top=max(line.top,top);line.bottom=max(line.bottom,bottom);
+      }
+    }
+    return line && {...line,width:line.right-line.left,height:line.bottom-line.top};
+  }
   function lineRects(el) {
     const box=el.getBoundingClientRect();
     if (!box.width || box.bottom<0 || box.top>window.innerHeight) return [];
@@ -27,17 +62,18 @@
       const prev=lines.at(-1);
       if (prev && abs(part.top-prev.top)<5) {
         prev.left=min(prev.left,left);prev.right=max(prev.right,right);
+        if (part.top<prev.top) {prev.top=part.top;prev.height=part.height;}
       } else lines.push({left,right,top:part.top,height:part.height});
     }
     return lines;
   }
   function ledge(el,kind,fraction,size,index=0) {
-    return {el,kind,index,read(lines){
+    return {el,kind,index,hookEdge:kind==='text'||kind==='chatLine'?'text':'top',read(lines){
       if (!el.isConnected) return null;
-      const r=kind==='text'?(lines || lineRects(el))[index]:el.getBoundingClientRect();
+      const r=kind==='text'?(lines || lineRects(el))[index]:kind==='chatLine'?chatLine(el):el.getBoundingClientRect();
       if (!r || r.right-r.left<12) return null;
       const x=r.left+(r.right-r.left)*fraction;
-      const y=(kind==='text'?Math.floor(r.top)-4:r.top)-size*.455;
+      const y=(kind==='text'?textFloor(r):r.top)-size*.455;
       if (x<size*.46 || x>window.innerWidth-size*.46 || y<size*.48 || y>window.innerHeight-size*.45) return null;
       if (blocked(x,y) || blocked(x,y-size*.3)) return null;
       return visible(el,x,r.top+min(6,r.height*.5)) ? {x,y,size}:null;
@@ -65,7 +101,7 @@
       if (!text.width || !text.height || !cell.width || text.height>42) return null;
       const left=max(bounds.left,0),right=min(bounds.right,window.innerWidth);
       const x=text.right+size*.64,mid=text.top+text.height*.5;
-      const y=listing?mid:Math.floor(text.top)-4-size*.455;
+      const y=listing?mid:textFloor(text)-size*.455;
       if (x-size*.5<left || x+size*.5>right-6 || (listing && x+size*.5>cell.right) ||
           y-size*.5<max(bounds.top,0) || y+size*.5>min(bounds.bottom,window.innerHeight)) return null;
       return visible(row,max(left+1,text.right-2),mid) && visible(row,x,mid)?{x,y,size}:null;
@@ -111,7 +147,7 @@
     if (!p) return false;
     const glyph=document.elementFromPoint?.(p.x,p.y)?.closest('.session-project-title,.session-task-title,.session-task-subtitle-text,.markdown-body p,.session-message-text');
     return !glyph || !lineRects(glyph).some(r=>r.right>p.x-p.size*.4 && r.left<p.x+p.size*.4 &&
-      r.top<p.y+p.size*.42 && r.top+r.height>p.y-p.size*.48);
+      textFloor(r)<p.y+p.size*.42 && r.top+r.height>p.y-p.size*.48);
   }
   // Exclusions protect private or busy UI. New panels do not have to register
   // their controls or text. The inventory lives for one planning pass only.
@@ -170,6 +206,49 @@
   }
   const surfaces=new Map();
   class PetStage {
+    static textFloor = textFloor;
+    static chatLine = chatLine;
+    static chatRows = chatRows;
+    // Walkable space includes clearings and margins. Only a visible lip or
+    // a character directly under the hook can take its weight.
+    static supportsHook(ref,point) {
+      const {el,hookEdge}=ref;
+      if (!hookEdge || !point || !el?.isConnected) return false;
+      const {x,size}=point, y=point.y+size*.455;
+      const r=el.getBoundingClientRect();
+      if (!r.height || x<r.left || x>=r.right || x<1 || x>=window.innerWidth ||
+          y<1 || y>=window.innerHeight) return false;
+      const probe=y+(hookEdge==='bottom'?-1:1);
+      if (document.elementFromPoint) {
+        let hit=document.elementFromPoint(x,probe);
+        if (hit?.closest('.workspace-pet')) hit=document.elementsFromPoint?.(x,probe)
+          .find(node=>!node.closest('.workspace-pet'));
+        if (!hit || !el.contains(hit)) return false;
+      }
+      if (hookEdge!=='text') {
+        if (abs(y-r[hookEdge])>1) return false;
+        const style=window.getComputedStyle(el);
+        const border=hookEdge==='top'?style.borderTopWidth:style.borderBottomWidth;
+        return parseFloat(border)>0 || !style.backgroundColor ||
+          !['transparent','rgba(0, 0, 0, 0)'].includes(style.backgroundColor) ||
+          el.matches('svg,img,input,textarea');
+      }
+      const caret=document.caretPositionFromPoint?.(x,probe) ?? document.caretRangeFromPoint?.(x,probe);
+      const node=caret?.offsetNode ?? caret?.startContainer;
+      if (node?.nodeType!==3 || !el.contains(node)) return false;
+      const offset=caret.offset ?? caret.startOffset, range=document.createRange();
+      for (const i of [offset,offset-1]) {
+        if (!node.data[i]?.trim()) continue;
+        range.setStart(node,i);range.setEnd(node,i+1);
+        const glyph=range.getBoundingClientRect();
+        if (glyph.width && x>=glyph.left && x<=glyph.right && abs(textFloor(glyph)-y)<=3) return true;
+      }
+      return false;
+    }
+    static hookPlan(from,ref,to=ref.read()) {
+      const plan=window.KakaPhysics.grapplePlan(from,to);
+      return plan && PetStage.supportsHook(ref,to) ? plan : null;
+    }
     static discover(pet) {return discover(pet);}
     static region(el) {return area({el});}
     static registerSurface(kind,selector,{size=39,limit=36}={}) {
@@ -190,7 +269,7 @@
         const elements=new Set(nodes.map(node=>node.parentElement));
         const rows=[];
         for (const el of elements) {
-          if (el.closest('button:not(.session-task),a,summary') || el.childNodes.length>24) continue;
+          if (el.closest('button:not(.session-task),a,summary,.session-answer-actions,.session-thinking-heading') || el.childNodes.length>24) continue;
           const lines=lineRects(el);
           for (let i=0;i<lines.length && rows.length<28;i++) {
             const line=lines[i];
@@ -284,7 +363,7 @@
       if (!ref.el || !ref.kind || ref.kind==='rail' || ref.pane) return [];
       const a=ref.read();
       if (!a) return [];
-      return [.11,.86].map(f=>ledge(ref.el,ref.kind,f,a.size,ref.index))
+      return [.11,.86].map(f=>ref.along?.(f) ?? ledge(ref.el,ref.kind,f,a.size,ref.index))
         .filter(edge=>{
           const b=edge.read();
           return b && abs(a.x-b.x)>65 && abs(a.y-b.y)<4 && clearAbove(edge);
@@ -374,6 +453,15 @@
       }};
       return {tool,room,contact};
     }
+    hookLanding(from,preferred) {
+      const reachable=ref=>PetStage.hookPlan(from,ref);
+      if (this.focus && preferred) {
+        const lip=ledge(preferred,'edge',.5,36);
+        if (reachable(lip)) return lip;
+      }
+      const options=this.shelves.filter(reachable);
+      return options.length ? this.choose(options) : null;
+    }
     plan(site,target) {
       const pin=target && center(target);
       const port=pin?.read()?pin:this.pet.behavior.pick(this.ports);
@@ -385,7 +473,8 @@
       return plan;
     }
   }
-  PetStage.registerSurface('edge','.session-message.user,.session-answer-actions,.session-project>summary,.session-search',{limit:70});
+  PetStage.registerSurface('chatLine',chatRows,{size:34,limit:70});
+  PetStage.registerSurface('edge','.session-message.user,.session-project>summary,.session-search',{limit:70});
   PetStage.registerSurface('terminal','.workspace-terminal-header');
   PetStage.registerSurface('tabs','.file-tab-strip');
   window.AgentBotPetStage=PetStage;

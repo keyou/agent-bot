@@ -96,7 +96,7 @@
         c.scale(0.82, 0.82);
         c.translate(-18, -31);
       }
-      window.KakaProgram.paint(c, life, item, t, motion, frame, action, weather, preview);
+      window.KakaProgram.paint(c, life, item, t, motion, frame, action, weather, preview || !!motion?.previewWeather);
       c.restore();
       return;
     }

@@ -61,7 +61,7 @@
         this.content.replaceChildren();
         const group = el('div', 'pet-settings');
         this.weatherSettings(group);
-        if (data.atelier) this.studio(group, data.atelier);
+        if (data.atelier) this.studio(group, data);
         const row = el('label', 'pet-line');
         const input = el('input');
         input.type = 'checkbox';
@@ -91,7 +91,7 @@
         if (d.isConnected) this.content.textContent = e.message;
       }
     }
-    studio(group, atelier) {
+    studio(group, { atelier, artists = [], prefs }) {
       const row = el('label', 'pet-line');
       const input = el('input');
       input.type = 'checkbox';
@@ -101,6 +101,7 @@
       const status = this.studioStatus = el('small','pet-studio-info');
       input.onchange = async () => {
         input.disabled = true;
+        input.dataset.saving = '';
         this.note.textContent = '';
         try {
           const saved = await this.life.request({ op:'save', prefs:{ creations: input.checked } });
@@ -109,21 +110,128 @@
           input.checked = !input.checked;
           this.note.textContent = e.message;
         } finally {
+          delete input.dataset.saving;
           input.disabled = false;
         }
       };
       row.append('用 App Server 创作新制品',input);
-      group.append(row,el('small','',atelier.agent
-        ? '使用 ' + atelier.agent + ' 的临时任务，每天最多 5 次，会消耗模型额度。只发送制品要求、天气和近期作品名。'
+      group.append(row);
+      this.syncArtist = null;
+      if (artists.length) this.artistPicker(group, artists, prefs);
+      group.append(el('small','',artists.length
+        ? '每天最多 5 次临时任务，会消耗模型额度。只发送制品要求、天气和近期作品名。'
         : '配置支持临时任务的 App Server 后即可开启。'),status);
+    }
+    artistPicker(group, artists, prefs) {
+      const box = el('div', 'pet-artist');
+      const field = (name, text) => {
+        const label = el('label', '', text);
+        const select = el('select');
+        select.name = name;
+        label.append(select);
+        box.append(label);
+        return select;
+      };
+      const option = (select, value, text) => {
+        const node = el('option', '', text);
+        node.value = value;
+        select.append(node);
+        return node;
+      };
+      const agent = field('creationAgent', 'Agent');
+      const model = field('creationModel', '创作模型');
+      const error = el('small', 'pet-catalog-error');
+      group.append(box, error);
+      const fallback = artists[0];
+      option(agent, '', '跟随默认 · ' + fallback.label);
+      for (const a of artists) option(agent, a.id, a.label);
+      let current, revision = -1, request = 0, saving = false, listedAgent;
+      const load = async () => {
+        const serial = ++request;
+        listedAgent = undefined;
+        const selected = current?.agent ? artists.find(a => a.id === current.agent) : fallback;
+        agent.parentElement.hidden = artists.length === 1 && !!selected;
+        agent.querySelector('[data-missing]')?.remove();
+        if (!selected) option(agent, current.agent, current.agent + '（不可用）').dataset.missing = '';
+        agent.value = current?.agent || '';
+        error.replaceChildren();
+        model.replaceChildren();
+        model.disabled = true;
+        if (!selected) {
+          option(model, '', '请重新选择 Agent');
+          return;
+        }
+        const placeholder = '跟随默认' + (selected.defaultModel ? ' · ' + selected.defaultModel : '');
+        option(model, '', current?.model || '正在读取模型…');
+        let models = [];
+        try {
+          const data = await this.life.request({ op: 'models', agent: selected.id });
+          models = data.models || [];
+        } catch {
+          // Keep the saved selection and allow resetting it even when discovery fails.
+        }
+        if (serial !== request || !box.isConnected) return;
+        model.replaceChildren();
+        option(model, '', placeholder);
+        for (const m of models) option(model, m.id, m.label);
+        if (current?.model && !models.some(m => m.id === current.model))
+          option(model, current.model, current.model + '（未列出）');
+        model.value = current?.model || '';
+        model.disabled = saving || (!models.length && !current?.model);
+        if (models.length) listedAgent = selected.id;
+        if (!models.length) {
+          error.append('暂时没有可选模型。', button('重新读取', load, 'pet-link'));
+        }
+      };
+      this.syncArtist = (next) => {
+        if (!next || saving || next.revision < revision) return;
+        revision = next.revision;
+        const choice = next.creation ?? null;
+        if (current !== undefined && choice?.agent === current?.agent && choice?.model === current?.model) return;
+        current = choice;
+        if (listedAgent === (choice?.agent || fallback.id) &&
+            Array.from(model.options).some(o => o.value === (choice?.model || ''))) {
+          agent.value = choice?.agent || '';
+          model.value = choice?.model || '';
+          model.disabled = false;
+        } else load();
+      };
+      const save = async (choice) => {
+        saving = true;
+        agent.disabled = model.disabled = true;
+        this.note.textContent = '';
+        try {
+          const data = await this.life.request({ op: 'save', prefs: { creation: choice } });
+          saving = false;
+          if (box.isConnected) this.syncArtist(data.prefs);
+          this.life.receive(data);
+        } catch (e) {
+          if (box.isConnected) {
+            this.note.textContent = e.message;
+            load();
+          }
+        } finally {
+          saving = false;
+          agent.disabled = false;
+        }
+      };
+      agent.onchange = () => save(agent.value ? { agent: agent.value } : null);
+      model.onchange = () => save(model.value
+        ? { agent: agent.value || fallback.id, model: model.value }
+        : agent.value ? { agent: agent.value } : null);
+      this.syncArtist(prefs);
     }
     updateWeather(data) {
       const wip = data.atelier;
       if (wip && this.studioStatus?.isConnected) {
         const toggle = this.content.querySelector('[name="creations"]');
-        if (toggle && !toggle.disabled) toggle.checked = wip.enabled;
+        this.syncArtist?.(data.prefs);
+        if (toggle && !toggle.hasAttribute('data-saving')) {
+          toggle.disabled = !wip.agent;
+          toggle.checked = wip.enabled;
+        }
         this.studioStatus.textContent = wip.enabled ?
-          wip.detail + (wip.busy ? ' · ' + wip.elapsed + 's' : '') + ' · 今日已用 ' + wip.used + ' / ' + wip.limit : '';
+          wip.detail + (wip.busy ? ' · ' + wip.elapsed + 's · ' + wip.workingWith + '（更改下次生效）' : '') + ' · 今日已用 ' + wip.used + ' / ' + wip.limit : '';
       }
       const s = data.life,
         w = s.weather,

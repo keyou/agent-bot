@@ -3,6 +3,10 @@
   const tau = Math.PI*2, navy = '#0b203c', ink = '#102945', ice = '#69fcff', teal = '#00bad0';
   const {sin,cos,abs,max} = Math;
   class PetRig {
+    static wateringCan(beat) {
+      const tilt=sin(Math.PI*beat);
+      return {x:112,y:161-12*tilt,angle:.56*tilt};
+    }
     constructor(canvas) {
       this.canvas = canvas;
       this.ctx = canvas.getContext('2d');
@@ -144,6 +148,15 @@
     body(p) {
       const {clock,act,beat,stride,step,air} = p;
       const c = this.ctx;
+      if (p.load) {
+        c.save();
+        c.translate(0, -Math.abs(step)*5);
+        this.box(25,128,56,48,10,this.gradient(128,48,'#eb9b44','#ae552d'),navy,4);
+        this.box(22,126,58,22,7,'#ffce73',navy,3);
+        this.box(44,140,12,15,3,'#ffeaaf','#834328',2);
+        for (let i=0;i<4;i++) this.dot(33+12*i,164,4,4,i<p.load?'#fff8ac':'#804125');
+        c.restore();
+      }
       for (const d of [-1,1]) {
         const kick=max(0,d*(p.kick || 0));
         const x = 100+d*(13+stride*13+kick*54), y = 184-max(0,d*step)*10-air*(d<0?7:3)-kick*22;
@@ -171,6 +184,7 @@
         if (act==='coffee' && d>0) {x=133;y=168-24*sin(Math.PI*beat);}
         if (act==='lens' && d>0) {x=132;y=145;}
         if (act==='climb') y+=d*step*15;
+        if (p.grip?.side===d) { x=100+p.grip.x*200; y=100+p.grip.y*200; }
         if (act==='chute') {x=100+d*62;y=144;}
         if (act==='push') { x=100+(p.hands || 1)*72; y=147+d*12; }
         if (p.finger===d) {x=100+d*109;y=146;}
@@ -203,8 +217,8 @@
         this.path([[x+4,y-4],[x+29,y-32]],gold,6);
         this.ball(x+20,y-17,9);c.restore();
       } else if (act==='watering') {
-        const tilt=sin(Math.PI*b);
-        c.save();c.translate(112,161-12*tilt);c.rotate(.56*tilt);
+        const can=PetRig.wateringCan(b);
+        c.save();c.translate(can.x,can.y);c.rotate(can.angle);
         this.dot(-18,0,15,14,null,'#f4c450',6);
         this.path([[12,6],[44,-18]],navy,14);
         this.path([[12,6],[44,-18]],gold,9);
@@ -212,10 +226,6 @@
         this.box(-19,-17,44,35,8,'#ffb538',navy,3);
         this.path([[-13,-10],[18,-10]],'#ffe4a4',4);
         c.restore();
-        if (tilt>.65) for(let i=0;i<5;i++) {
-          const u=(i*.2+b*6)%1;
-          this.dot(163+24*u,151+38*u*u,3,5,ice,'#247ab7',1);
-        }
       } else if (act==='laptop' || act==='work') {
         this.box(60,181,81,8,4,'#b0ccea',navy,2);
         this.box(65,146,70,39,6,this.gradient(146,39,'#72abd4','#254474'),navy,2.5);
@@ -281,7 +291,8 @@
       if (p.faceLeft) { c.translate(200,0); c.scale(-1,1); }
       c.lineCap = c.lineJoin = 'round';
       c.save();
-      c.translate(100,191); c.rotate(p.lean); c.scale(1-p.squash*.5,1+p.squash); c.translate(-100,-191);
+      const pivotX=p.grip?100+p.grip.x*200:100,pivotY=p.grip?100+p.grip.y*200:191;
+      c.translate(pivotX,pivotY); c.rotate(p.lean); c.scale(1-p.squash*.5,1+p.squash); c.translate(-pivotX,-pivotY);
       if (p.act==='box') {
         c.beginPath(); c.rect(-60,-60,320,199); c.clip();
         c.translate(0,32+37*sin(p.clock*3));

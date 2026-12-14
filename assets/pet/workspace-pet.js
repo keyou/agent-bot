@@ -22,8 +22,8 @@
   };
   const settingsKey = 'agentbot-workspace-pet';
   const effects = {
-    weather: {name:'天气效果',key:'weatherStrength',last:'previousWeatherStrength'},
-    background: {name:'背景',key:'backgroundStrength',last:'previousBackgroundStrength'},
+    weather: {name:'天气效果',key:'weatherStrength',last:'previousWeatherStrength',initial:40},
+    background: {name:'背景',key:'backgroundStrength',last:'previousBackgroundStrength',initial:20},
   };
   const make = (tag,cls,label) => {
     const node = document.createElement(tag);
@@ -41,11 +41,11 @@
       this.effectValues={};
       this.effectWrites=new Map();
       this.effectInputs=new Map();
-      for (const {key,last} of Object.values(effects)) {
+      for (const {key,last,initial} of Object.values(effects)) {
         // Old browser records also included implicit defaults. Never upload those as user choices.
         delete this.prefs[key];
         delete this.prefs[last];
-        this.effectValues[key]=this.effectValues[last]=40;
+        this.effectValues[key]=this.effectValues[last]=initial;
       }
       this.savedEffects={...this.effectValues,revision:-1};
       this.running=new Set();
@@ -267,6 +267,7 @@
       this.nextPlay=this.clock+(mode==='super' ? random(2.5,5) : mode==='lively' ? random(9,24) : random(30,90));
     }
     startShow(name,manual=true,liveStage) {
+      if (this.life?.state?.action==='work') return;
       if (!this.position || this.drag || this.paused || this.hidden || this.life?.visitor || this.reduced.matches || this.seconds!==undefined) return;
       const Show=window.AgentBotPetShow;
       const cue=!manual && this.cue?.until>this.clock ? this.cue : null;
@@ -469,6 +470,7 @@
     }
     explore(forced=false) {
       this.schedulePlay();
+      if (this.life?.state?.action==='work') return;
       if (this.drag || this.route || this.show || this.reduced.matches || this.seconds!==undefined || !this.position) return;
       if (!forced && (this.quiet || this.menu || this.notices.size || this.typingUntil>Date.now()
         || (window.getSelection()?.isCollapsed===false && this.life?.cue?.kind!=='selection') || document.querySelector('dialog[open]'))) return;
@@ -578,7 +580,10 @@
           }
           this.anchor=point;
           this.large=false;
+          const leaveDoor=this.show.directive?.op==='unload' && window.innerWidth<=740;
           this.endShow();
+          // The narrow header has no resting spot next to the door.
+          if (leaveDoor) this.travel(null,1.1);
           if (cue?.until>clock+.75) {this.cue=cue;this.nextPlay=clock+.75;}
         }
       } else if (!still && !this.route && !this.drag) {
@@ -628,6 +633,7 @@
       this.clock+=this.dt;
       if (this.dirty) this.layout();
       const p=this.pose(), node=this.node, {x,y,size}=this.position;
+      p.load ??= this.life?.state?.pack?.used;
       this.currentPose=p.act;
       this.life?.habitat.tick();
       this.life?.shelf.tick(this.clock);
@@ -661,12 +667,15 @@
         if (this.prefs.until>Date.now()) this.timer=setTimeout(this.resume,Math.min(3600000,this.prefs.until-Date.now()));
         return;
       }
-      if (this.show) {this.frame=window.requestAnimationFrame(this.tick);return;}
+      // Long stationary jobs can run for hours. Keep full frame rate for travel.
+      const atBench=this.show?.directive?.op==='shift' &&
+        (this.show.step?.id==='production' || this.show.step?.id==='pose');
+      if (this.show && !atBench) {this.frame=window.requestAnimationFrame(this.tick);return;}
       const fast=this.drag || this.route || this.action || Math.abs(this.blinkAt-this.clock)<.28
         || this.mouse?.until>Date.now();
       this.timer=setTimeout(()=>{
         this.timer=undefined; this.frame=window.requestAnimationFrame(this.tick);
-      },fast || this.world.moving?16:55);
+      },atBench?24:fast || this.world.moving?16:55);
     };
     restart(status) {
       this.seconds=status?.phase==='countdown'?status.remainingSeconds:undefined;
@@ -916,14 +925,14 @@
       row.querySelector('.pet-strength-value').textContent=text;
     }
     effectControl(kind) {
-      const name=effects[kind].name;
+      const {name,initial}=effects[kind];
       const row=make('label','pet-strength');
       row.dataset.effect=kind;
       const title=make('span','',name+'强度'), input=make('input',''), value=make('span','pet-strength-value');
       input.type='range';input.min='0';input.max='150';input.step='5';
       input.setAttribute('aria-label',name+'强度');
       row.append(title,input,value);
-      row.title='默认 40%，调到 0 可关闭'+name+'。设置保存在咔咔的服务端存档中。';
+      row.title='默认 '+initial+'%，调到 0 可关闭'+name+'。设置保存在咔咔的服务端存档中。';
       this.paintEffectControl(row);
       input.oninput=()=>{
         this.effectInputs.set(kind,input);

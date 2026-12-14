@@ -4,10 +4,15 @@ import type { Fact, Life } from "./Life.js";
 
 const minute = 60_000;
 const step = 5 * minute;
+const mistStart = 5;
+const mistEnd = 9;
+const mistHours = (hour: number) => hour >= mistStart && hour < mistEnd;
 export interface Winter {
   depth: number;
   figure?: { city?: string; built: number; size: number };
   rainbowUntil?: number;
+  clearing?: "rain" | "snow";
+  spell?: { wet: boolean; until: number };
 }
 
 function daylight(s: Life, at: number, r = fresh(s.climate, at)) {
@@ -35,6 +40,10 @@ export function syncWeather(s: Life, at: number, reading?: Reading) {
   c.zone = reading.zone;
   s.forecastAt = reading.observed + freshness;
   s.sky = classify(reading.code).sky;
+  if (s.winter) {
+    delete s.winter.clearing;
+    delete s.winter.spell;
+  }
   if (s.sky !== "sun" && s.winter) delete s.winter.rainbowUntil;
   if (wasRain && s.sky === "sun" && daylight(s, at))
     (s.winter ??= { depth: 0 }).rainbowUntil = at + 12 * minute;
@@ -46,6 +55,62 @@ export function expireWeather(s: Life, at: number) {
     s.sky = "cloud";
     s.forecastAt = at + 6 * step;
   }
+  // Also runs between simulation steps, on restore and after a time zone change.
+  if (!s.climate?.reading && s.sky === "fog" && !mistHours(localTime(at, s.zone).hour)) {
+    s.sky = "sun";
+    s.forecastAt = at + 6 * step;
+  }
+}
+
+function simulate(s: Life, ground: Winter, t: number, light: boolean, random: () => number) {
+  const { hour, date, time } = localTime(t, s.zone);
+  const month = Number(date.slice(5, 7));
+  const summerShower = month >= 6 && month <= 8 && hour >= 14 && hour < 18;
+  const winter = month === 12 || month <= 2;
+  // Keep the broader weather pattern across many forecasts and workspace reloads.
+  if (!ground.spell || t >= ground.spell.until) {
+    const wet = random() < 0.36;
+    const hours = (wet ? 15 : 24) + Math.floor(random() * 18);
+    ground.spell = { wet, until: t + hours * 60 * minute };
+  }
+  const { wet } = ground.spell;
+  const roll = random();
+  const change = (sky: Life["sky"], minSteps: number, maxSteps: number) => {
+    s.sky = sky;
+    s.forecastAt = t + step * (minSteps + Math.floor(random() * (maxSteps - minSteps + 1)));
+  };
+
+  // A shower needs cloud cover both before and after it. Remember which
+  // precipitation just ended across saves so only rain can leave a rainbow.
+  if (s.sky === "snow" || s.sky === "rain") {
+    ground.clearing = s.sky;
+    return change("cloud", s.sky === "snow" ? 4 : 3, 6);
+  }
+  if (s.sky === "cloud") {
+    if (ground.clearing) {
+      if (ground.clearing === "rain" && light) ground.rainbowUntil = t + 12 * minute;
+      delete ground.clearing;
+      return change("sun", 12, 30);
+    }
+    if (wet) {
+      if (winter && roll < (hour >= 11 && hour < 16 ? 0.14 : 0.32)) return change("snow", 7, 17);
+      if (summerShower && roll < 0.55) return change("rain", 3, 7);
+      if (roll < 0.38) return change("rain", 5, 13);
+    }
+    if (roll < (wet ? 0.65 : 0.25)) return change("cloud", 6, 13);
+    return change("sun", 12, 30);
+  }
+  if (s.sky === "fog") return change("sun", 12, 30);
+  if (mistHours(hour)) {
+    const dawnEnd = t - (t % minute) + ((mistEnd - hour) * 60 - Number(time.slice(3))) * minute;
+    if (roll >= 0.6 && roll < 0.75 && dawnEnd - t >= 15 * minute) {
+      change("fog", 5, 14);
+      s.forecastAt = Math.min(s.forecastAt, dawnEnd);
+      return;
+    }
+  }
+  if (roll < (wet && summerShower ? 0.7 : 0.5)) return change("cloud", 6, 15);
+  change("sun", 12, 30);
 }
 
 // Settle the previous five minutes before changing the sky. Snow and packed snow
@@ -76,28 +141,18 @@ export function weatherStep(s: Life, t: number, random: () => number): Fact | un
           : "雪人化成了一小汪水，像把天空留在了地上。",
     };
   }
-  if (!reading && t >= s.forecastAt) {
-    const month = Number(localTime(t, s.zone).date.slice(5, 7)) - 1,
-      r = random();
-    if (s.sky === "snow") s.sky = "cloud";
-    else if (s.sky === "rain") {
-      s.sky = r < 0.5 ? "sun" : "cloud";
-      if (light && s.sky === "sun") ground.rainbowUntil = t + 12 * minute;
-    } else if (s.sky === "cloud" || s.sky === "fog") s.sky = "sun";
-    else
-      s.sky =
-        r < 0.22
-          ? "rain"
-          : r < 0.51 && (month === 11 || month < 2)
-            ? "snow"
-            : r < 0.68
-              ? "cloud"
-              : r < 0.75
-                ? "fog"
-                : "sun";
-    s.forecastAt = t + step * (6 + Math.floor(random() * 13));
-  }
+  if (!reading && t >= s.forecastAt) simulate(s, ground, t, light, random);
   return fact;
+}
+
+// Snow on the ground can outlast the snowfall. Only current conditions affect outings.
+export function shelterFor(s: Life, at: number): "rain" | "wind" | "snow" | "fog" | "heat" | "cold" | undefined {
+  const r = fresh(s.climate, at);
+  if (s.sky === "rain") return "rain";
+  if (r && r.wind >= 40) return "wind";
+  if (s.sky === "snow" || s.sky === "fog") return s.sky;
+  if (r && r.feels >= 31) return "heat";
+  if (r && Math.min(r.degrees, r.feels) <= 0) return "cold";
 }
 
 export function conditions(s: Life, at: number) {
@@ -111,7 +166,11 @@ export function conditions(s: Life, at: number) {
   };
   return {
     clock,
+    shelter: shelterFor(s, at),
     source: r && s.climate ? (s.climate.failed || at >= s.climate.next ? "cache" : "live") : "simulated",
+    ...(!r && s.sky === "fog"
+      ? { fogDensity: Math.max(0, Math.min(1, Math.ceil((s.forecastAt - at) / minute) / 15)) }
+      : {}),
     ...(r
       ? {
           ...classify(r.code),

@@ -8,6 +8,8 @@
 .pet-world{position:fixed;inset:0;z-index:8;width:100%;height:100%;pointer-events:none;user-select:none}
 .pet-filter-layer{position:fixed;inset:0 auto auto 0;z-index:9;pointer-events:none;contain:layout style;isolation:isolate}
 ::highlight(workspace-pet-letters){color:transparent;text-shadow:none;text-decoration-color:transparent}
+::highlight(kaka-imprint){color:light-dark(#34496661,#cfdef655);text-shadow:none;text-decoration-color:transparent}
+[data-kaka-imprint]{opacity:.28!important;filter:grayscale(.85);transition:none!important}
 .pet-puppet{position:absolute;left:-30%;top:-30%;width:160%;height:160%;pointer-events:none}
 .pet-shadow{position:absolute;inset:90% 22% -1%;background:radial-gradient(ellipse,#0922337a,transparent 70%);pointer-events:none}
 [data-workspace-theme=dark] .pet-shadow{background:radial-gradient(ellipse,#000,transparent 70%)}
@@ -40,6 +42,7 @@
 
 .pet-room{background:var(--bg);color:var(--text);font:14px/1.55 system-ui,sans-serif;overflow:hidden;--pet-teal:light-dark(#147569,#7bd6c2);--wash:color-mix(in srgb,var(--pet-teal) 8%,var(--bg))}
 .pet-room header,.pet-room .pet-line{display:flex;align-items:center;gap:8px}
+.pet-room{position:relative;z-index:11}
 .pet-room header,.pet-room .pet-line{justify-content:space-between}
 .pet-room header{padding:7px 16px;border-bottom:1px solid var(--line)}
 .pet-room .pet-room-close,.pet-room .pet-link{padding:10px 0;background:none;border:0;color:var(--muted);white-space:nowrap}
@@ -52,6 +55,13 @@
 .pet-settings label{margin:10px 0 5px;min-height:32px}
 .pet-settings label:first-child{margin-top:0}
 .pet-settings input[type=checkbox]{accent-color:var(--pet-teal);width:17px;height:17px;cursor:pointer}
+.pet-artist{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:6px 12px;margin:6px 0}
+.pet-settings .pet-artist label{display:grid;grid-template-columns:4em minmax(0,1fr);align-items:center;gap:9px;min-width:0;margin:0;color:var(--muted);font-size:13px;white-space:nowrap}
+.pet-settings .pet-artist label[hidden]{display:none}
+.pet-artist select{min-width:0;width:100%;padding:5px 7px;height:31px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:7px;font:inherit;text-overflow:ellipsis}
+.pet-artist select:focus{outline:none;border-color:var(--pet-teal)}
+.pet-catalog-error:not(:empty){display:block}
+.pet-catalog-error .pet-link{color:var(--pet-teal);padding:4px 0}
 .pet-climate {
   border-bottom: 1px solid var(--line);
   padding-bottom: 14px;

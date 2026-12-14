@@ -15,6 +15,7 @@ type Season = {
   kind:string;start:number;duration:number;
   point?:{root:number;base:number};ref:{el?:Element};
   surfaces:{el:Element|null;y:number;bins:number[]}[];depth:number;
+  flurry?:unknown[]|null;
 };
 type Step = {id:string;start:number;duration:number;drive?:string;descent?:string;style?:string;food?:string;
   from:{read():Position};to:{read():Position}};
@@ -52,7 +53,7 @@ function fixture(reduce = false, companion = false) {
   const pet = runInNewContext(script + `
     window.AgentBotPetRig.prototype.draw = paint;
     new window.AgentBotWorkspacePet(session,(k,f)=>store.get(k) ?? f,(k,v)=>store.set(k,v))
-  `, { window, document, session, store, paint, setTimeout, clearTimeout, AbortController, Date,
+  `, { window, document, session, store, paint, setTimeout, clearTimeout, setInterval, clearInterval, performance, AbortController, Date,
     ResizeObserver: class { observe() {} disconnect() {} },
   }) as {
     life:{receive(data:unknown):void;next:number;habitat:{enabled:boolean;key():void;climb():{steps:{read():Position}[]}|undefined}};
@@ -66,6 +67,7 @@ function fixture(reduce = false, companion = false) {
       due():boolean;choose(date:Date):string;clear():void;dirty:boolean;dim:boolean};
     behavior:{random:()=>number;hunger:number;energy:number;history:string[];select(stage:unknown):string};
     show?:{name:string;start:number;duration:number;port:{x:number;y:number};step:Step;
+      sample(pose:{clock:number}):Position|null;
       plan:{steps:{read():Position}[];target?:{key:string;owner:Element;region:string};tool?:Element};
       script:{steps:Step[];suit:{hat:string;body:string}}};
     startShow(name:string):void; restart(status:{phase:string;remainingSeconds:number}):void;
@@ -78,7 +80,8 @@ function fixture(reduce = false, companion = false) {
   const { AgentBotPetBehavior:catalog,AgentBotPetStage:stage } = window as unknown as {
     AgentBotPetBehavior:{keys(group:string):string[];register(group:string,key:string,entry:unknown):void};
     AgentBotPetStage:{
-      new(pet:unknown):{preview:{el:Element}[];files:{el:Element}[];choose():{kind:string}};
+      new(pet:unknown):{preview:{el:Element}[];files:{el:Element}[];shelves:{el?:Element;read():Position|null}[];choose():{kind:string};along(ref:unknown):{read():Position}[]};
+      supportsHook(ref:unknown,point:Position):boolean;
       registerSurface(kind:string,selector:string):void
     };
   };
@@ -123,7 +126,7 @@ test("实时场景跟随布局，按文件区分台阶，离屏和开始输入�
     const marker=first.anchors!.find(([id])=>id===row[0])![1];
     const landing=terrain.find(row[0]).row.ref(70);
     const foot=()=>landing.read().y+landing.read().size*.455;
-    expect(foot()).toBeLessThan(top);
+    expect(foot()).toBeCloseTo(top+3);
     expect(row[5]).toBe(Math.round(1000*foot()/600));
     expect(first.shelves).toEqual([]);
     const target=terrain.find(first.objects.find(o=>o[2]==="input")![0]);
@@ -131,7 +134,7 @@ test("实时场景跟随布局，按文件区分台阶，离屏和开始输入�
     draft.value="draft";
     expect(target.read()).toBeNull();
     top+=70;
-    expect(foot()).toBe(top-4);
+    expect(foot()).toBeCloseTo(top+3);
     const moved=scan();
     expect(moved.objects.find(o=>o[0]===row[0])![5]).toBeGreaterThan(row[5]);
     expect(moved.anchors!.some(([,a])=>a===marker)).toBe(true);
@@ -246,12 +249,13 @@ test("顶栏背景按钮独立调节山林强度，与宠物视角同步，切�
     const layer=()=>document.querySelector<HTMLElement>(".pet-habitat");
     expect(button.getAttribute("aria-pressed")).toBe("true");
     pet.tick(120);
-    expect(Number(layer()?.style.opacity)).toBeCloseTo(0.304);
+    expect(Number(layer()?.style.opacity)).toBeCloseTo(0.152);
     button.dispatchEvent(event("pointerenter",{pointerType:"mouse"}));
     vi.advanceTimersByTime(260);
     const slider=document.querySelector<HTMLInputElement>(".pet-background-menu input")!;
     expect(slider.getAttribute("aria-label")).toBe("背景强度");
-    expect(slider.value).toBe("40");
+    expect(slider.value).toBe("20");
+    expect(slider.closest("label")?.title).toContain("默认 20%");
     for (const [value,opacity] of [[150,1],[50,0.38]] as const) {
       slider.value=String(value);
       slider.dispatchEvent(event("input"));
@@ -354,6 +358,7 @@ test("背景按当地日出日落推进，跨午夜连续，云雾雨雪改变�
     expect(local("00:25",true,"cloud").disc).toBeGreaterThan(0);
     expect(local("00:25",true,"cloud",{clouds:"overcast"}).disc).toBe(0);
     expect(local("12:25",false,"fog").disc).toBeLessThan(local("12:25",false,"cloud").disc);
+    expect(local("08:57",false,"fog",{source:"simulated",fogDensity:0.2}).disc).toBeCloseTo(0.84);
     expect(local("12:25",false,"rain",{storm:true})).toMatchObject({disc:0,storm:true});
     expect(local("00:25",true,"snow").disc).toBe(0);
     expect(lighting({weather:{source:"simulated",clock:{time:"12:30"}}}).progress).toBe(0.5);
@@ -382,7 +387,7 @@ test("生活天气会持续到预报变化，雨转雪后仍有粒子，晴天�
     pet.tick(460);
     expect(pet.world.sky?.kind).toBe("thaw");
     sky("sun");
-    pet.tick(560);
+    for(let t=560;t<36560 && pet.world.sky;t+=160) pet.tick(t);
     expect(document.querySelector(".pet-world:not(.pet-habitat)")).toBeNull();
   } finally {pet.dispose()}
 });
@@ -398,6 +403,13 @@ test("当地的雷雨、低温和炎热午后会改变 kaka 的场景、衣着�
     expect(coat.body).toBe("padded");
     pet.tick(10);
     expect(pet.world.sky?.kind).toBe("storm");
+    life.receive({life:{...state,sky:"snow",weather:{shelter:"snow"}}});
+    expect(life.pose()).toBe("coffee");
+    life.receive({life:{...state,sky:"sun",weather:{feels:32,shelter:"heat"}}});
+    expect(life.pose()).toBe("eat");
+    const cooling={act:"eat",food:""};
+    life.outfit(cooling);
+    expect(cooling.food).toBe("melon");
     life.receive({life:{...state,sky:"sun",action:"tea",weather:{feels:32}}});
     const snack={act:"eat",food:""};
     life.outfit(snack);
@@ -525,7 +537,10 @@ test("生活计划独占自动调度，空档、点击、目标缺失和请求�
       expect(pet.show).toBeFalsy();
       pet.tick(200);
       if(action==="camp") expect(paint.mock.calls.at(-1)?.[0]).toMatchObject({act:"sleep",tent:true});
-      if(action==="tend") expect(pet.action?.name).toBe("watering");
+      if(action==="tend" || action==="garden") {
+        expect(pet.action?.name).not.toBe("watering");
+        expect(paint.mock.calls.at(-1)?.[0].act).not.toBe("watering");
+      }
     }
     expect(randomShow).not.toHaveBeenCalled();
     pet.startShow("balloon");
@@ -646,7 +661,7 @@ test("super mode persists and rotates through available shows, starting from the
 });
 
 test("task and wrapped message ledges follow the top of the first line, including inline runs", () => {
-  const {pet,document,session}=fixture(false,true);
+  const {pet,document,session,stage:Stage}=fixture(false,true);
   try {
     const card=document.createElement("button");
     card.className="session-task";
@@ -672,12 +687,100 @@ test("task and wrapped message ledges follow the top of the first line, includin
       }),
     });
     const terrain=(pet.life as unknown as {terrain:{
-      measure(force:boolean):boolean;rows:{el:Element;y:number;b:number}[]
+      measure(force:boolean):boolean;rows:{el:Element;y:number;b:number;ref(x:number):unknown}[]
     }}).terrain;
     terrain.measure(true);
-    expect(terrain.rows.find(r=>r.el===card)).toMatchObject({y:124,b:136});
-    expect(terrain.rows.find(r=>r.el===message)).toMatchObject({y:215,b:146});
+    expect(terrain.rows.find(r=>r.el===card)).toMatchObject({y:131,b:136});
+    const row=terrain.rows.find(r=>r.el===message)!;
+    expect(row).toMatchObject({y:222,b:146});
+    const [across]=new Stage(pet).along(row.ref(48));
+    const stop=across!.read();
+    expect(stop.x).toBeLessThan(row.b);
+    expect(stop.y+stop.size*.455).toBeCloseTo(row.y);
   } finally {pet.dispose()}
+});
+
+test("工具标题、操作图标和结束时间各自贴着内容落脚，滚动和换行时跟随原元素", () => {
+  const {pet,document,session,stage:Stage}=fixture(false,true);
+  try {
+    const panel=document.createElement("div");
+    panel.innerHTML='<details class="session-execution"><summary><span class="session-execution-title-viewport">'+
+      '<span class="session-execution-title">工具执行</span></span><span class="session-execution-badge">· 1 项工具</span></summary></details>'+
+      '<div class="session-answer-actions"><button class="session-answer-action"><svg></svg></button>'+
+      '<button class="session-answer-action"><svg></svg></button>'+
+      '<span class="session-answer-timing"><span>结束 12:32</span><span>耗时 01:59</span></span></div>';
+    session.app.append(panel);
+    const summary=panel.querySelector("summary")!;
+    const actions=panel.querySelector(".session-answer-actions")!;
+    const timing=panel.querySelector(".session-answer-timing")!;
+    for(const el of panel.querySelectorAll("summary,button")) {
+      const matches=el.matches.bind(el);
+      Object.assign(el,{matches:(selector:string)=>!selector.includes(":focus-within") && matches(selector)});
+    }
+    let scroll=0,wrap=0;
+    const box=(left:number,y:number,width:number,height:number)=>{
+      const top=y-scroll;
+      return {left,top,width,height,right:left+width,bottom:top+height,x:left,y:top,toJSON:()=>({})};
+    };
+    summary.getBoundingClientRect=()=>box(40,120,160,36);
+    summary.querySelector(".session-execution-title")!.getBoundingClientRect=()=>box(60,130,60,15);
+    summary.querySelector(".session-execution-badge")!.getBoundingClientRect=()=>box(127,130,50,15);
+    actions.getBoundingClientRect=()=>box(40,250,670,36+wrap);
+    actions.querySelectorAll("svg").forEach((icon,i)=>{icon.getBoundingClientRect=()=>box(50+i*40,260+i*2,16,16-i*4)});
+    timing.getBoundingClientRect=()=>box(600,261+wrap,110,14);
+    Array.from(timing.children).forEach((label,i)=>{label.getBoundingClientRect=()=>box(600+i*55,261+wrap,55,14)});
+    Object.assign(document,{
+      elementFromPoint:(x:number,y:number)=>y<185?summary:x<500?actions:timing,
+      createRange:()=>({
+        el:summary as Element, selectNodeContents(el:Element){this.el=el;},
+        getBoundingClientRect(){return this.el.getBoundingClientRect()},
+      }),
+    });
+    const {terrain}=pet.life as unknown as {terrain:{
+      measure(force:boolean):boolean;rows:{el:Element;a:number;b:number;ref(x:number):{read():Position}}[]
+    }};
+    terrain.measure(true);
+    const stage=new Stage(pet);
+    const check=(el:Element,top:number)=>{
+      const row=terrain.rows.find(row=>row.el===el)!;
+      const target=row.ref(row.a);
+      const ledge=stage.shelves.find(s=>s.el===el)!;
+      return (dy=0)=>{
+        for(const point of [target.read(),ledge.read()!])
+          expect(point.y+point.size*.455).toBeCloseTo(top+dy);
+      };
+    };
+    const title=check(summary,133.5),icons=check(actions,262),time=check(timing,263.5);
+    title();icons();time();
+    expect(terrain.rows.find(r=>r.el===actions)!.b).toBeLessThan(110);
+    expect(terrain.rows.find(r=>r.el===timing)!.a).toBeGreaterThanOrEqual(600);
+    scroll=21;wrap=28;
+    title(-21);icons(-21);time(7);
+  } finally {pet.dispose()}
+});
+
+test("走路、跑步和短距离移动时，支撑脚一直贴着字顶", () => {
+  const { pet, window } = fixture();
+  try {
+    type Pose = { step: number; stride: number; squash: number };
+    const { AgentBotPetShow: show } = window as unknown as {
+      AgentBotPetShow: {
+        transfer(a:Position,b:Position,t:number,p:Pose):Position;
+        prototype: { walk(frame:{a:Position;b:Position;p:Pose;u:number;dir:number;step:{id:string}}):Position };
+      };
+    };
+    const a={x:80,y:160,size:34}, b={...a,x:150};
+    for (const id of ["walk","run","transfer"]) {
+      let lifted=false;
+      for (let i=0;i<=24;i++) {
+        const u=i/24,p={step:0,stride:0,squash:0};
+        const pos=id==="transfer" ? show.transfer(a,b,u,p) : show.prototype.walk({a,b,p,u,dir:1,step:{id}});
+        expect(pos.y).toBeCloseTo(a.y);
+        if (Math.abs(p.step)>.5) lifted=true;
+      }
+      expect(lifted).toBe(true);
+    }
+  } finally {pet.dispose();}
 });
 
 test("task names are live steps that move with the list, even after landing", () => {
@@ -695,6 +798,8 @@ test("task names are live steps that move with the list, even after landing", ()
     pet.tick(100);pet.startShow("stairs");pet.tick(200);
     const {start,duration,plan}=pet.show!;
     const steps=plan.steps.map(step=>step.read());
+    for (const step of steps)
+      expect(rows.some(row=>Math.abs(row.getBoundingClientRect().top+3-(step.y+step.size*.455))<.01)).toBe(true);
     expect(paint).toHaveBeenLastCalledWith(expect.objectContaining({outfit:"climber"}));
     expect(steps!.length).toBeGreaterThanOrEqual(3);
     shift=14;pet.tick(300);
@@ -873,8 +978,8 @@ test("manual shows respect Escape, notifications, safe restart and disposal", ()
   expect(document.querySelector(".pet-effects")).toBeNull();
 });
 
-function seasons() {
-  const api=fixture();
+function seasons(companion=false) {
+  const api=fixture(false,companion);
   const {pet,session,home,document}=api;
   const composer=document.createElement("section");
   let top=470;
@@ -905,6 +1010,74 @@ function seasons() {
   };
   return {...api,composer,sample,launch,move:(y:number)=>{top=y;}};
 }
+
+test("普通降雪从落点铺开，长时间下雪也保留起伏，积雪在转晴后逐渐融化",()=>{
+  const {pet,composer,sample,document}=seasons(true);
+  const change=(sky:string,snow=0,thaw=false)=>pet.life.receive({life:{
+    action:"home",sky,weather:{snow,thaw},food:60,energy:65,until:1234,label:sky,
+  }});
+  const advance=(seconds:number)=>{
+    for(let i=0;i<seconds*10;i++) sample(pet.clock+.1);
+  };
+  const pile=()=>pet.world.sky!.surfaces.find(s=>s.el===composer)!.bins;
+  const total=()=>pile().reduce((sum,d)=>sum+d,0);
+  try {
+    change("snow");
+    advance(2);
+    expect(pile()).toContain(0);
+    advance(36);
+    const fresh=total();
+    expect(fresh/pile().length).toBeGreaterThan(2);
+    advance(120);
+    expect(total()).toBeGreaterThan(fresh);
+    expect(Math.max(...pile())-Math.min(...pile())).toBeGreaterThan(2);
+    expect(Math.max(...pile())).toBeLessThan(12);
+    const packed=pile().slice();
+    change("cloud",60);
+    advance(2);
+    expect(pet.world.sky?.flurry?.length).toBeGreaterThan(0);
+    expect(pile()).toEqual(packed);
+    change("sun",0,true);
+    advance(1);
+    expect(pet.world.sky?.kind).toBe("thaw");
+    expect(total()).toBeLessThan(packed.reduce((sum,d)=>sum+d,0));
+    advance(17);
+    expect(pile()).toContain(0);
+    expect(total()).toBeGreaterThan(0);
+    advance(16);
+    expect(pet.world.active).toBe(false);
+    expect(document.querySelector(".pet-world:not(.pet-habitat)")).toBeNull();
+    change("snow");
+    advance(36);
+    change("rain",0,true);
+    advance(1);
+    expect(pet.world.sky?.flurry?.length).toBeGreaterThan(0);
+    expect(total()).toBeGreaterThan(0);
+    advance(13);
+    expect(pet.world.sky?.flurry).toBeFalsy();
+    expect(total()).toBe(0);
+    expect(pet.world.sky?.kind).toBe("rain");
+  } finally {pet.dispose()}
+});
+
+test("漫天飞雪结束时当地仍在下雪，保留落雪和积雪",()=>{
+  const {pet,sample,launch}=seasons(true);
+  try {
+    pet.life.receive({life:{action:"shelter",sky:"snow",weather:{snow:20},food:60,energy:65,until:1234,label:"看雪"}});
+    launch("snow");
+    const sky=pet.world.sky!;
+    const end=sky.start+sky.duration;
+    expect(Number.isFinite(end)).toBe(true);
+    for(let i=0;i<80;i++) sample(pet.clock+.1);
+    const ground=()=>sky.surfaces.find(s=>!s.el)!.bins;
+    const before=ground().slice();
+    expect(before.some(d=>d>0)).toBe(true);
+    sample(end+1);
+    expect(pet.world.sky).toBe(sky);
+    expect(sky.duration).toBe(Infinity);
+    expect(ground().every((h,i)=>h>=before[i])).toBe(true);
+  } finally {pet.dispose()}
+});
 
 test("snow lands on visible UI edges, follows the composer, melts and releases the sky",()=>{
   const {pet,launch,composer,move,sample,window,document,session}=seasons();
@@ -976,7 +1149,12 @@ test("environment programs have a separate cooldown, menu and drawing lifetime, 
     sample(world.next+1);expect(world.due()).toBe(true);
     pet.settings();click("自动出现");
     sample(world.next+1);expect(world.due()).toBe(false);
-    const holiday=Array.from({length:100},()=>world.choose(new Date(2026,11,24)));
+    const choices=(month:number,hour:number)=>Array.from({length:100},()=>world.choose(new Date(2026,month,24,hour)));
+    expect(choices(6,7)).toContain("mist");
+    expect(choices(6,14)).not.toContain("mist");
+    expect(choices(6,14)).not.toContain("snow");
+    const holiday=choices(11,0);
+    expect(holiday).not.toContain("mist");
     expect(holiday.filter(id=>id==="christmas").length).toBeGreaterThan(8);
     for(const kind of catalog.keys("environment")) {
       expect(catalog.keys("goal")).not.toContain(kind);
@@ -1009,6 +1187,85 @@ test("only super mode connects the hook to the selected file tab after layout se
     pet.clock+=1;pet.tick(300);
     expect(pet.show).toMatchObject({name:"hook",port:{x:132,y:175}});
   } finally { pet.dispose(); }
+});
+
+test("飞钩只挂当前一段的台沿，挂牢后跟随落点，不随起点滚动", () => {
+  const { pet, home, session } = fixture();
+  try {
+    Object.assign(session,{composer:home});
+    pet.tick(1);
+    pet.position={x:245,y:520,size:48};
+    pet.startShow("hook");
+    const show=pet.show!;
+    const step=show.script.steps.find(s=>s.id==="grapple")!;
+    const ledge=step.to.read();
+    const sample=(u:number)=>show.sample({clock:show.start+step.start+u*step.duration});
+    const line=vi.fn();
+    Object.assign(show,{path:line});
+    const airborne=sample(.6)!;
+    expect(line.mock.calls[0]![0].at(-1)).toEqual([ledge.x,ledge.y+ledge.size*.455]);
+    step.from={read:()=>{throw new Error("left the source ledge")}};
+    const rect=home.getBoundingClientRect();
+    home.getBoundingClientRect=()=>({...rect,top:rect.top+19,bottom:rect.bottom+19});
+    expect(sample(.6)!.y).toBeCloseTo(airborne.y+19);
+    expect(sample(.9999)!.y).toBeCloseTo(ledge.y+19);
+    home.remove();
+    expect(sample(.7)).toBeNull();
+  } finally { pet.dispose(); }
+});
+
+test("飞钩只扣住文字本身，跳过同一行的空格和尾部空白", () => {
+  const {stage,home,document,pet}=fixture();
+  try {
+    home.textContent="a b";
+    const ref={el:home,hookEdge:"text"};
+    let offset=0;
+    Object.assign(document,{
+      elementFromPoint:()=>home,
+      caretPositionFromPoint:()=>({offsetNode:home.firstChild,offset}),
+      createRange:()=>{
+        let left=0;
+        return {
+          setStart:(_:Node,i:number)=>{left=100+i*10},
+          setEnd:()=>{},
+          getBoundingClientRect:()=>({left,right:left+10,top:110,height:18,width:10}),
+        };
+      },
+    });
+    const at=(x:number)=>stage.supportsHook(ref,{x,y:113-36*.455,size:36});
+    expect(at(105)).toBe(true);
+    offset=1;
+    expect(at(115)).toBe(false);
+    offset=3;
+    expect(at(125)).toBe(true);
+    expect(at(175)).toBe(false);
+  } finally {pet.dispose()}
+});
+
+test("空地不能挂钩，飞钩到达前台沿移走或被遮挡则取消", () => {
+  const {pet,session,document,home}=fixture();
+  try {
+    pet.tick(1);
+    pet.position={x:245,y:520,size:48};
+    pet.startShow("hook");
+    expect(pet.show?.script.steps.some(s=>s.id==="grapple")).toBe(false);
+    Object.assign(session,{composer:home});
+    for (const change of ["empty","scroll","cover"]) {
+      pet.startShow("hook");
+      const show=pet.show!;
+      const step=show.script.steps.find(s=>s.id==="grapple")!;
+      const sample=(u:number)=>show.sample({clock:show.start+step.start+u*step.duration});
+      expect(sample(.05)).toBeTruthy();
+      const point=step.to.read();
+      if (change==="empty") step.to={read:()=>point};
+      if (change==="scroll") {
+        const r=home.getBoundingClientRect();
+        home.getBoundingClientRect=()=>({...r,top:r.top+30,bottom:r.bottom+30});
+      }
+      if (change==="cover") Object.assign(document,{elementFromPoint:()=>session.chat});
+      expect(sample(.5)).toBeNull();
+    }
+  } finally {pet.dispose()}
 });
 
 test("pet compositions vary while every flight has support and every step connects", () => {
@@ -1203,8 +1460,8 @@ test("pet icon borrowing is inert and cancelled on interruption or removal", () 
   } finally { pet.dispose(); }
 });
 
-function textFixture() {
-  const f=fixture(),{session,document,home,window}=f;
+function textFixture(companion = false) {
+  const f=fixture(false, companion),{session,document,home,window}=f;
   const line=document.createElement("p");
   line.className="session-message-text";
   line.textContent="今天我们来玩跳高";
@@ -1365,6 +1622,11 @@ test("顶栏窗台跨任务保留礼物，城市里的小树不替换作品，�
     pet.life.receive({life});
     expect(sill.hidden).toBe(false);
     expect(sill.textContent).toContain("<em>纸月亮</em>");
+    const slot=sill.closest<HTMLElement>(".pet-sill-slot")!;
+    const requests=session.fetch!.mock.calls.length;
+    slot.click();
+    expect(sill.getAttribute("aria-expanded")).toBe("false");
+    expect(session.fetch).toHaveBeenCalledTimes(requests);
     expect(sill.querySelector("em")).toBeNull();
     session.task.id="away";
     pet.life.receive({life,local:{id:"away",tree:3}});
@@ -1373,6 +1635,247 @@ test("顶栏窗台跨任务保留礼物，城市里的小树不替换作品，�
     expect(sill.hidden).toBe(false);
   } finally {pet.dispose()}
   expect(document.querySelector(".pet-sill")).toBeNull();
+  expect(document.querySelector(".pet-sill-slot")).toBeNull();
+});
+
+test("家中同日同款合并，优先取已收纳的作品，每日活动按需读取并保留作品面板", async () => {
+  const { document, pet, session } = fixture(false, true);
+  try {
+    const today = "2026-12-14", yesterday = "2026-12-13";
+    const flower = { type: "plant", kind: "flowers", at: 1, remaining: 0, createdDay: today };
+    const exhibits = [
+      { ...flower, id: "old", createdDay: yesterday, at: 100 },
+      { ...flower, id: "placed", remaining: 5000 },
+      { ...flower, id: "stored" },
+      { ...flower, id: "tomato", kind: "bed", crop: "tomato" },
+      { ...flower, id: "radish", kind: "bed", crop: "radish" },
+    ];
+    const receive = (activityRevision: number) => pet.life.receive({
+      life: { action: "home", sky: "sun", food: 63, energy: 64, until: 1234, label: "小屋", daily: { date: today } },
+      local: { id: "here", revision: 1, exhibits, activityRevision },
+    });
+    receive(2);
+    const { shelf } = pet.life as unknown as { shelf: { toggle(): void } };
+    const data = (count: number) => ({
+      revision: count, current: { date: today, activity: count === 2 ? "清点物资" : "巡视工作台", count: 1, durationMs: 12000 },
+      rows: [{ date: today, activity: "浇水", count, durationMs: 65000 }],
+    });
+    session.fetch!.mockResolvedValueOnce({ items: exhibits, version: 1 }).mockResolvedValueOnce(data(2));
+    shelf.toggle();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const panel = document.querySelector<HTMLElement>(".pet-storage")!;
+    const works = panel.querySelector<HTMLElement>("#pet-works")!;
+    const history = panel.querySelector<HTMLElement>("#pet-achievements")!;
+    expect([...works.querySelectorAll(".pet-day")].map(el => el.getAttribute("data-date"))).toEqual([today, yesterday]);
+    expect(works.querySelectorAll("[data-id]")).toHaveLength(4);
+    const b = works.querySelector<HTMLButtonElement>("[data-id=stored]")!;
+    expect(b.querySelector(".pet-piece-count")?.textContent).toBe("×2");
+    b.onpointerenter!({ pointerType: "mouse" } as PointerEvent);
+    const [gallery, daily] = panel.querySelectorAll<HTMLButtonElement>("[role=tab]");
+    daily.click();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(daily.getAttribute("aria-selected")).toBe("true");
+    expect(works.hidden).toBe(true);
+    expect(b.hasAttribute("data-preview")).toBe(false);
+    expect(history.textContent).toContain("浇水2 次");
+    expect(daily.textContent).toBe("每日活动");
+    expect(history.textContent).toContain("总时长 1 分 5 秒");
+    expect(history.textContent).toContain("清点物资1 次进行中 · 12 秒");
+    const requests = () => (session.fetch!.mock.calls as unknown as [string, { body: { op: string } }][])
+      .filter(([, opts]) => opts.body.op === "achievements").length;
+    expect(requests()).toBe(1);
+    receive(2);
+    expect(requests()).toBe(1);
+    session.fetch!.mockResolvedValueOnce(data(3));
+    receive(3);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(history.textContent).toContain("浇水3 次");
+    const busy = { start: pet.clock - 2, directive: { activity: "播种", id: "sow", index: 0 } };
+    Object.assign(pet, { show: busy });
+    (shelf as unknown as { contents(): void }).contents();
+    expect(history.querySelectorAll("[data-active]")).toHaveLength(1);
+    expect(history.querySelector("[data-active]")?.textContent).toContain("播种1 次进行中 · 2 秒");
+    pet.show = undefined;
+    expect(requests()).toBe(2);
+    gallery.click();
+    expect(history.hidden).toBe(true);
+    expect(works.querySelector("[data-id=stored]")).toBe(b);
+  } finally { pet.dispose(); }
+});
+
+test("家中已收纳和摆放中的 AI 作品保留来源标识，普通作品不标记", () => {
+  const { document, pet } = fixture(false, true);
+  try {
+    const flower = { type: "plant", title: "星星花", at: 1, remaining: 0 };
+    pet.life.receive({
+      life: { action: "home", sky: "sun", food: 63, energy: 64, until: 1234, label: "小屋" },
+      atelier: { enabled: false },
+      local: { id: "here", revision: 1, exhibits: [
+        { ...flower, id: "stored", kind: "creation" },
+        { ...flower, id: "placed", kind: "creation", remaining: 30000 },
+        { ...flower, id: "builtin", kind: "flowers" },
+      ] },
+    });
+    (pet.life as unknown as { shelf: { toggle(): void } }).shelf.toggle();
+    const card = (id: string) => document.querySelector<HTMLButtonElement>(`.pet-storage [data-id="${id}"]`)!;
+    for (const id of ["stored", "placed"]) {
+      expect(card(id).querySelector(".pet-creation-badge")?.textContent).toBe("AI");
+      expect(card(id).getAttribute("aria-description")).toBe("AI 创作");
+      expect(card(id).title).toContain("星星花 · AI 创作");
+    }
+    expect(card("builtin").querySelector(".pet-creation-badge")).toBeNull();
+    expect(card("builtin").title).toBe("星星花 · 从家里取出");
+  } finally { pet.dispose(); }
+});
+
+test("家中悬停只快进一件作品，库存刷新、移开和拖动都保留真实状态", () => {
+  const { document, pet, session } = fixture(false, true);
+  try {
+    const animal = Object.freeze({ kind: "rabbit", type: "animal", id: "bunny", at: 1, remaining: 0 });
+    const plant = Object.freeze({ kind: "bed", type: "plant", id: "crop", at: 2, remaining: 3600000,
+      progress: 1, wear: 0.9, ready: false });
+    const receive = (stamina: number) => pet.life.receive({
+      life: { action: "home", sky: "snow", stamina, food: 63, energy: 64, until: 1234, label: "小屋" },
+      local: { id: "here", revision: 1, exhibits: [animal, plant] },
+    });
+    receive(90);
+    const { shelf } = pet.life as unknown as { shelf: { toggle(): void; tick(t: number): void } };
+    shelf.toggle();
+    const card = (id: string) => document.querySelector<HTMLButtonElement>(`.pet-storage [data-id="${id}"]`)!;
+    const bunny = card("bunny"), crop = card("crop");
+    const enter = (button: HTMLButtonElement, pointerType = "mouse") =>
+      button.onpointerenter!({ pointerType } as PointerEvent);
+    const label = (button: HTMLButtonElement, t: number) => {
+      shelf.tick(pet.clock + t);
+      return button.querySelector("small")!.textContent;
+    };
+    enter(bunny, "touch");
+    expect(label(bunny, 0)).toBe("已收纳");
+    enter(bunny);
+    expect(label(bunny, 0)).toBe("孵化中");
+    expect(label(bunny, 1.5)).toBe("学步");
+    receive(87);
+    expect(card("bunny")).toBe(bunny);
+    const requests = session.fetch!.mock.calls.length;
+    expect(label(bunny, 2.6)).toBe("跳跃");
+    expect(label(bunny, 3.4)).toBe("进食");
+    expect(label(bunny, 5.4)).toBe("熟睡");
+    expect(label(bunny, 6.1)).toBe("孵化中");
+    enter(crop);
+    expect(bunny.querySelector("small")!.textContent).toBe("已收纳");
+    expect(label(crop, 3.3)).toBe("可采收");
+    crop.onpointerleave!({} as PointerEvent);
+    expect(label(crop, 4)).toBe("枯萎中");
+    expect(document.querySelector("[data-preview]")).toBeNull();
+    expect(session.fetch).toHaveBeenCalledTimes(requests);
+    enter(bunny);
+    bunny.onpointerdown!({ button: 0, currentTarget: bunny, pointerType: "mouse", pointerId: 1,
+      preventDefault: vi.fn(), stopPropagation: vi.fn() } as unknown as PointerEvent);
+    expect(label(bunny, 2)).toBe("已收纳");
+    expect(bunny.title).toContain("白兔");
+  } finally { pet.dispose(); }
+});
+
+test("减少动态效果时，咔咔的家保留静态缩略图和真实状态", () => {
+  const { pet, document } = fixture(true, true);
+  try {
+    pet.life.receive({
+      life: { action: "home", sky: "sun", food: 63, energy: 64, until: 1234, label: "小屋" },
+      local: { id: "here", revision: 1, exhibits: [{ id: "tree", kind: "fir", type: "plant", at: 1, remaining: 0 }] },
+    });
+    const { shelf } = pet.life as unknown as { shelf: { toggle(): void } };
+    shelf.toggle();
+    const card = document.querySelector<HTMLButtonElement>(".pet-storage [data-id=tree]")!;
+    card.onpointerenter!({ pointerType: "mouse" } as PointerEvent);
+    expect(card.hasAttribute("data-preview")).toBe(false);
+    expect(card.querySelector("small")?.textContent).toBe("已收纳");
+  } finally { pet.dispose(); }
+});
+
+test("AI 作品预演覆盖各阶段和使用动作，与工作台实例隔离", () => {
+  const { document, pet, window } = fixture(false, true);
+  try {
+    const { KakaProgram } = window as unknown as { KakaProgram: { paint(...args: unknown[]): void } };
+    const draw = vi.spyOn(KakaProgram, "paint").mockImplementation(() => {});
+    const exhibits = ["plant", "animal", "object"].map(type => ({
+      id: type, type, kind: "creation", title: type, at: 1, remaining: 0,
+      art: { version: 2, type, use: type === "object" ? "shelter" : type },
+    }));
+    pet.life.receive({
+      life: { action: "home", sky: "sun", food: 63, energy: 64, until: 1234, label: "小屋" },
+      local: { id: "here", revision: 1, exhibits },
+    });
+    const { shelf } = pet.life as unknown as { shelf: { toggle(): void; tick(t: number): void } };
+    shelf.toggle();
+    const play = (type: string) => {
+      const button = document.querySelector<HTMLButtonElement>(`.pet-storage [data-id="${type}"]`)!;
+      button.onpointerenter!({ pointerType: "mouse" } as PointerEvent);
+      draw.mockClear();
+      for (let step = 1; step < 60; step++) shelf.tick(pet.clock + step / 10);
+      expect(draw.mock.calls.every(args => args[8] === true)).toBe(true);
+      const values = (i: number) => [...new Set(draw.mock.calls.map(args => args[i]))];
+      return { stages: values(5), actions: values(6) };
+    };
+    expect(play("plant")).toEqual({ stages: ["root", "sprout", "flower", "fruit", "wilt", "fall"],
+      actions: ["idle", "bloom", "drop"] });
+    expect(play("animal")).toEqual({ stages: ["young", "adult", "old", "rest"],
+      actions: expect.arrayContaining(["walk", "jump", "eat", "sleep"]) });
+    expect(play("object")).toEqual({ stages: ["new", "used", "worn"], actions: ["idle", "use"] });
+    shelf.toggle();
+    draw.mockClear();
+    shelf.tick(pet.clock + 7);
+    expect(draw).not.toHaveBeenCalled();
+  } finally { pet.dispose(); }
+});
+
+test("咔咔的家允许直接滑动，长按才能拖走作品，取消手势后保留菜单", () => {
+  vi.useFakeTimers();
+  const {document,pet}=fixture(false,true);
+  try {
+    pet.life.receive({life:{action:"home",sky:"sun",food:63,energy:64,until:1234,label:"小屋"},
+      local:{id:"here",revision:1,exhibits:[{id:"flower",kind:"flowers",type:"plant",at:1,remaining:0}]}});
+    const shelf = (pet.life as unknown as {shelf:{toggle():void;save():void;drag?:unknown}}).shelf;
+    const save = vi.spyOn(shelf,"save");
+    shelf.toggle();
+    const panel = document.querySelector<HTMLElement>(".pet-storage")!;
+    const button = panel.querySelector<HTMLButtonElement>("button[data-id=flower]")!;
+    const down = (pointerType="touch") => {
+      const preventDefault = vi.fn();
+      button.onpointerdown!({button:0,currentTarget:button,pointerType,pointerId:7,
+        clientX:100,clientY:160,preventDefault,stopPropagation:vi.fn()} as unknown as PointerEvent);
+      return preventDefault;
+    };
+    const fire = (name:string,clientY=110) => {
+      const event=Object.assign(new document.defaultView!.Event(name,{bubbles:true,cancelable:true}),
+        {pointerId:7,clientX:100,clientY,touches:[{}]});
+      button.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(down()).not.toHaveBeenCalled();
+    fire("pointermove");
+    expect(fire("touchmove")).toBe(false);
+    fire("pointercancel");
+    vi.advanceTimersByTime(500);
+    expect(shelf.drag).toBeFalsy();
+    expect(panel.isConnected).toBe(true);
+    expect(document.querySelector(".pet-piece.is-carrying")).toBeNull();
+    down();
+    fire("pointermove",157);
+    vi.advanceTimersByTime(400);
+    fire("pointermove");
+    expect(fire("touchmove")).toBe(true);
+    expect(document.querySelector(".pet-piece.is-carrying")).toBeTruthy();
+    fire("pointercancel");
+    expect(panel.isConnected).toBe(true);
+    expect(panel.style.opacity).toBe("");
+    expect(button.onclick).toBeTruthy();
+    expect(down("mouse")).toHaveBeenCalled();
+    fire("pointermove");
+    expect(document.querySelector(".pet-piece.is-carrying")).toBeTruthy();
+    fire("lostpointercapture");
+    expect(panel.isConnected).toBe(true);
+    expect(save).not.toHaveBeenCalled();
+  } finally { pet.dispose();vi.useRealTimers(); }
 });
 
 test("手动摆放不吸附到工具栏格子，保留相对坐标并避开控件和其他作品",()=>{
@@ -1436,6 +1939,64 @@ test("折叠栏目时固定和自动选址的作品跟着隐藏，重新展开�
     expect([...shelf.placed.values()].map(p=>[p.x,p.y])).toEqual(first);
   } finally {pet.dispose()}
 });
+test("自动选址分散到正文、文件预览和文件树，整片菜地保留空位并随内容隐藏和恢复", () => {
+  const { document, session, pet } = fixture(false, true);
+  try {
+    const panes = ["session-chat-body", "content-body", "file-navigation"].map((cls, i) => {
+      const el = document.createElement("div");
+      el.className = cls;
+      session.app.append(el);
+      Object.defineProperties(el, { clientWidth: { value: 240 }, clientHeight: { value: 400 } });
+      el.getBoundingClientRect = () => ({
+        left: i * 250, right: i * 250 + 240, width: 240, top: 100, bottom: 500, height: 400,
+      } as DOMRect);
+      return el;
+    });
+    const obstacle = document.createElement("button");
+    panes[1].append(obstacle);
+    let blocked = false;
+    const hit = (x: number) => blocked && x > 455 ? obstacle : panes[Math.floor(x / 250)];
+    Object.assign(document, { elementFromPoint: hit, elementsFromPoint: (x: number) => [hit(x)] });
+    const { shelf } = pet.life as unknown as { shelf: {
+      placed: Map<string, { mount: unknown[]; x: number; y: number; width: number }>;
+      buttons: Map<string, HTMLElement>;
+      refresh(survey?: boolean): void;
+      pasture(mounts: unknown[]): { field: unknown[] | null };
+      dropAt(x: number, y: number, id?: string): unknown;
+    }};
+    const exhibits = ["grass", "bed", "flowers"].map((kind, i) => ({
+      id: kind, kind, type: "plant", remaining: 8000000, at: 5 - i, progress: 1, wear: 0,
+    }));
+    pet.life.receive({life:{action:"home", sky:"sun", food:63, energy:64, until:1234, label:"小屋"},
+      local:{id:"here", revision:1, exhibits}});
+    expect([...shelf.placed.values()].map(p => p.mount[0])).toEqual(["messages", "code", "navigation"]);
+    const bed = shelf.placed.get("bed")!;
+    expect(bed.width).toBeGreaterThan(90);
+    expect(shelf.buttons.get("bed")!.querySelector("canvas")!.width).toBe(bed.width);
+    expect(shelf.placed.get("flowers")!.width).toBe(36);
+    expect(shelf.dropAt(bed.x - 50, bed.y)).toBeUndefined();
+    expect(shelf.dropAt(bed.x, bed.y, "bed")).toBeDefined();
+    blocked = true;
+    shelf.refresh();
+    expect(shelf.placed.has("bed")).toBe(false);
+    expect(shelf.dropAt(bed.x, bed.y, "bed")).toBeUndefined();
+    blocked = false;
+    shelf.refresh();
+    expect(shelf.placed.get("bed")?.mount).toEqual(bed.mount);
+    panes[1].scrollTop = 400;
+    shelf.refresh();
+    expect(shelf.placed.has("bed")).toBe(false);
+    panes[1].scrollTop = 0;
+    panes[1].hidden = true;
+    shelf.refresh();
+    expect(shelf.placed.has("bed")).toBe(false);
+    panes[1].hidden = false;
+    shelf.refresh(true);
+    expect(shelf.placed.get("bed")?.mount).toEqual(bed.mount);
+    expect(shelf.pasture([]).field).toBeTruthy();
+  } finally { pet.dispose(); }
+});
+
 test("探险到站才回报，打断后重走，缺失地形会换路，跨城暂停",async()=>{
   const {pet,session}=fixture(false,true);
   try {
@@ -1465,7 +2026,246 @@ test("探险到站才回报，打断后重走，缺失地形会换路，跨城�
     status(1);
     pet.explore();
     expect(pet.show?.name).toBe("scout");
-    expect(pet.show?.script.steps.some(s=>["grapple","hop","spring","walk","run","skate"].includes(s.id))).toBe(true);
+    expect(pet.show?.script.steps.some(s=>["grapple","hop","spring","walk","run","skate","ferry"].includes(s.id))).toBe(true);
+  } finally {pet.dispose()}
+});
+
+test.each(["pointermove","pointerdown","keydown","touchstart","wheel"])("采集后保留原节点和淡影，%s 恢复所有图标和文字", async event => {
+  const { pet, document, session, window } = fixture(false, true);
+  try {
+    await Promise.resolve();
+    const imprints = (pet.life as unknown as { imprints: { take(show: unknown): { undo(): void } } }).imprints;
+    const tool = document.createElement("button");
+    tool.innerHTML = "<svg></svg>";
+    Object.assign(tool, { matches: () => false });
+    const paragraph = document.createElement("p");
+    paragraph.textContent = "123";
+    session.chat.append(tool, paragraph);
+    const highlights = new Map<string, Set<unknown>>();
+    Object.assign(window, { CSS: { highlights }, Highlight: Set });
+    const word = { node:paragraph.firstChild, span:{}, parts:[{segment:"123"}] };
+    imprints.take({plan:{tool}});
+    imprints.take({plan:{word}});
+    expect(tool.hasAttribute("data-kaka-imprint")).toBe(true);
+    expect(highlights.get("kaka-imprint")?.size).toBe(1);
+    expect(tool.disabled).toBe(false);
+    tool.dispatchEvent(new document.defaultView!.Event(event, { bubbles: true }));
+    expect(tool.hasAttribute("data-kaka-imprint")).toBe(false);
+    expect(highlights.size).toBe(0);
+    expect(paragraph.firstChild).toBe(word.node);
+    expect(paragraph.textContent).toBe("123");
+  } finally {
+    pet.dispose();
+  }
+});
+
+test.each(["中文", "A", "icon", "changed", "skipped"])("探矿挥锤只临时敲开实际目标，未命中不提交 · %s", async kind => {
+  const { pet, line, session, document, highlights } = textFixture(true);
+  const icon = kind === "icon", cancel = vi.fn();
+  const type = icon ? "icon" : "text";
+  try {
+    await Promise.resolve();
+    if (icon) {
+      const svg = document.createElement("svg");
+      line.replaceChildren(svg);
+      Object.assign(svg, {
+        matches: () => false, animate: () => ({ cancel }),
+        getBoundingClientRect: () => ({ ...line.getBoundingClientRect(), right:278, width:18 }),
+      });
+    } else line.textContent = kind;
+    const original = line.firstChild;
+    pet.tick(100);
+    const life = { action: "duty", sky: "sun", food: 72, energy: 81, until: 4000 };
+    const local = { id: "here", revision: 4, exhibits: [] };
+    pet.life.receive({ life, local });
+    const terrain = (pet.life as unknown as {terrain:{ measure(force:boolean):boolean; encode():unknown }}).terrain;
+    terrain.measure(true);
+    const trail = scene.parse(terrain.encode()).objects.find(o => o[2] === type)![0];
+    const job = { op:"shift", kind:"stone", step:1, phase:0, total:18, trail, city:"here", revision:4,
+      prospect: { type, found:true } };
+    pet.life.receive({ life, local, cue: {id:"probe",index:0,op:"shift",job,label:"寻找矿脉"} });
+    pet.explore();
+    const show = pet.show!;
+    const swing = show.script.steps.find(step => step.id === (icon ? "strikeIcon" : "strikeText"))!;
+    expect(show.script.steps.some(step => step.id === "production")).toBe(false);
+    const frame = (t:number) => show.sample({ clock:show.start + swing.start + t * swing.duration });
+    if (kind !== "skipped") {
+      expect(frame(.2)).toBeTruthy();
+      expect(icon ? !!document.querySelector("[data-pet-prop]") : highlights.has("workspace-pet-letters")).toBe(true);
+      expect(frame(.46)).toBeTruthy();
+      expect(frame(.73)).toBeTruthy();
+      expect(line.firstChild).toBe(original);
+    }
+    if (kind === "changed") line.textContent = "替换";
+    pet.clock = show.start + show.duration + .01;
+    pet.tick(150);
+    const ok = !["skipped", "changed"].includes(kind);
+    expect(session.fetch).toHaveBeenCalledWith("/pet", expect.objectContaining({
+      body: expect.objectContaining({ op:"played", id:"probe", ok, struck: ok ? trail : undefined }),
+    }));
+    expect(highlights.has("workspace-pet-letters")).toBe(false);
+    expect(document.querySelector("[data-pet-prop]")).toBeNull();
+    if (icon) expect(cancel).toHaveBeenCalledOnce();
+  } finally {
+    pet.dispose();
+  }
+});
+
+test("进入清点时收起旧动画，待执行的指令和手动点播都不能抢占清点", async () => {
+  const { pet } = fixture(false, true);
+  try {
+    await Promise.resolve();
+    pet.tick(100);
+    const life = { action: "duty", sky: "sun", food: 72, energy: 81, until: 4000 };
+    pet.life.receive({ life });
+    pet.startShow("balloon");
+    expect(pet.show).toBeTruthy();
+    const cue = { id: "old", index: 0, op: "sow", job: { op: "sow" }, label: "播种" };
+    pet.life.receive({ life: { ...life, action: "work" }, cue });
+    expect(pet.show).toBeFalsy();
+    pet.explore();
+    pet.startShow("tree");
+    expect(pet.show).toBeFalsy();
+    pet.life.receive({ life });
+    pet.startShow("balloon");
+    expect(pet.show).toBeTruthy();
+  } finally {
+    pet.dispose();
+  }
+});
+
+test("采石要在真实落脚点连续工作，地形消失就停止且不结算", async () => {
+  const { pet, session } = fixture(false, true);
+  try {
+    await Promise.resolve();
+    pet.tick(100);
+    let visible = true;
+    const row = { a: 80, b: 220, ref: () => ({ read: () => visible ? { x: 150, y: 180, size: 34 } : null }) };
+    const terrain = (pet.life as unknown as { terrain: object }).terrain;
+    Object.assign(terrain, { find: () => ({ read: () => ({ left: 80, top: 196, width: 140 }), row }) });
+    const job = { op: "shift", kind: "stone", step: 7, phase: 1, total: 18, trail: 1, city: "here", revision: 4 };
+    const cue = { id: "mine", index: 0, op: "shift", job, label: "林间木屋 · 开凿矿石 7/18" };
+    pet.life.receive({
+      life: { action: "duty", sky: "sun", food: 72, energy: 81, until: 4000 },
+      local: { id: "here", revision: 4, exhibits: [] },
+      cue,
+    });
+    pet.explore();
+    const show = pet.show!;
+    const rounds = show.script.steps.filter((step) => step.id === "production");
+    expect(rounds).toHaveLength(3);
+    expect(show.duration).toBeGreaterThan(31);
+    const pose = { clock: show.start + rounds[1].start + 3 };
+    expect(show.sample(pose)).toBeTruthy();
+    expect(pose).toMatchObject({ act: "push" });
+    visible = false;
+    pet.clock = pose.clock;
+    pet.tick(140);
+    expect(pet.show).toBeFalsy();
+    expect(session.fetch).toHaveBeenCalledWith("/pet", expect.objectContaining({
+      body: expect.objectContaining({ op: "played", id: "mine", ok: false }),
+    }));
+  } finally {
+    pet.dispose();
+  }
+});
+
+test.each(["trail", "fruit", "young", "removed", "covered", "stored", "receipt"])(
+  "伐木必须持续对准一棵成熟可见的松树，失去目标不结算 · %s", async change => {
+    const { pet, document, session } = fixture(false, true);
+    try {
+      await Promise.resolve();
+      const bar = document.createElement("header");
+      bar.className = "workspace-header";
+      session.app.append(bar);
+      Object.defineProperties(bar, { clientWidth: { value: 800 }, clientHeight: { value: 42 } });
+      bar.getBoundingClientRect = () => ({ left: 0, right: 800, width: 800, height: 42, top: 0, bottom: 42 } as DOMRect);
+      const life = { action: "duty", sky: "sun", food: 72, energy: 81, until: 4000 };
+      const plant = "c".repeat(24);
+      const tree = { id: plant, kind: change === "fruit" ? "plant" : "pine", type: "plant", ready: change !== "young",
+        progress: change === "young" ? 0.6 : 1, wear: 0, at: 1, remaining: 7200000, mount: ["top", 650] };
+      const local = { id: "here", revision: 4, exhibits: [tree] };
+      const job = { op: "shift", kind: "wood", step: 15, phase: 2, total: 15, city: "here", revision: 4,
+        ...(change === "trail" ? { trail: 1 } : { plant }) };
+      const cue = { id: "timber", index: 0, op: "shift", job, label: "伐木" };
+      pet.tick(100);
+      pet.life.receive({ life, local, cue });
+      const button = document.querySelector(".pet-piece")!;
+      Object.assign(button, { matches: () => false });
+      let covered = false;
+      Object.assign(document, { elementFromPoint: () => covered ? session.chat : button });
+      pet.explore();
+      if (!["trail", "young", "fruit"].includes(change)) {
+        const show = pet.show!;
+        expect(show.script.steps.at(-1)?.id).toBe("packGoods");
+        const step = show.script.steps.find(s => s.id === "production")!;
+        const pose = { clock: show.start + step.start + 3 };
+        const position = show.sample(pose)!;
+        expect(position.x + 32).toBeCloseTo(parseFloat((button as HTMLElement).style.left));
+        expect(pose).toMatchObject({ act: "push", faceLeft: false });
+        if (change === "removed") button.remove();
+        if (change === "stored") pet.life.receive({ life, local: { ...local, revision: 5, exhibits: [] } });
+        if (change === "covered" || change === "receipt") covered = true;
+        if (change === "receipt") {
+          await (pet.life as unknown as { report(cue: unknown, ok: boolean): Promise<void> }).report(cue, true);
+        } else {
+          pet.clock = pose.clock;
+          pet.tick(140);
+        }
+      }
+      if (change !== "receipt") expect(pet.show).toBeFalsy();
+      expect(session.fetch).toHaveBeenCalledWith("/pet", expect.objectContaining({
+        body: expect.objectContaining({ op: "played", id: "timber", ok: false }),
+      }));
+    } finally { pet.dispose(); }
+  },
+);
+
+test.each(["removed","covered","moved","missing","faded"])("咔咔只朝任务指定的可见花盆浇水，失去目标时不结算 · %s", async (change) => {
+  const {pet,document,session}=fixture(false,true);
+  try {
+    await Promise.resolve();
+    const bar=document.createElement("header");
+    bar.className="workspace-header";
+    session.app.append(bar);
+    Object.defineProperties(bar,{clientWidth:{value:800},clientHeight:{value:42}});
+    bar.getBoundingClientRect=()=>({left:0,right:800,width:800,height:42,top:0,bottom:42} as DOMRect);
+    const life={action:"home",sky:"sun",food:72,energy:81,until:4000};
+    const plant="c".repeat(24);
+    const bloom={id:plant,type:"plant",kind:"bloom",progress:.6,wear:0,at:1,remaining:7200000,mount:["top",650]};
+    const local={id:"here",revision:4,exhibits:[bloom]};
+    const cue={id:"water",index:0,op:"water",label:"给花浇水",plant:change==="missing"?"lost":plant};
+    pet.tick(100);
+    pet.life.receive({life,local,cue});
+    const button=document.querySelector(".pet-piece")!;
+    Object.assign(button,{matches:()=>false});
+    pet.explore();
+    if (change!=="missing") {
+      const show=pet.show!;
+      const step=show.script.steps.at(-1)!;
+      expect(step.id).toBe("waterPlot");
+      const dots=vi.fn();
+      Object.assign(show,{dot:dots});
+      const pose={clock:show.start+step.start+step.duration*.5};
+      const position=show.sample(pose)!;
+      expect(pose).toMatchObject({act:"watering",faceLeft:false});
+      expect(dots.mock.calls.length).toBeGreaterThan(2);
+      for(const [x,y] of dots.mock.calls) {
+        expect(x).toBeGreaterThan(position.x+8);
+        expect(x).toBeLessThanOrEqual(position.x+35);
+        expect(y).toBeGreaterThan(position.y);
+      }
+      if(change==="covered") Object.assign(document,{elementFromPoint:()=>session.chat});
+      if(change==="removed") button.remove();
+      if(change==="faded") pet.life.receive({life,local:{...local,exhibits:[{...bloom,remaining:400000}]}});
+      if(change==="moved") pet.life.receive({life,local:{...local,revision:5,exhibits:[{...bloom,mount:["top",400]}]}});
+      pet.clock=pose.clock;
+      pet.tick(140);
+    }
+    expect(pet.show).toBeFalsy();
+    expect(session.fetch).toHaveBeenCalledWith("/pet", expect.objectContaining({
+      body:expect.objectContaining({op:"played",id:"water",ok:false}),
+    }));
   } finally {pet.dispose()}
 });
 
@@ -1505,6 +2305,49 @@ test("咔咔到成熟菜盆采摘后把食物送到动物旁边，目标丢失�
     expect(session.fetch).toHaveBeenCalledWith("/pet", expect.objectContaining({
       body:expect.objectContaining({op:"played",id:"meal",ok:false}),
     }));
+  } finally {pet.dispose()}
+});
+
+test("雪天的动物错开时间打盹，短暂慢走，接到投喂时醒来，放晴后恢复活动", () => {
+  const {window, pet, document} = fixture();
+  try {
+    const {KakaPiece:piece, KakaShelf} = window as unknown as {
+      KakaPiece: {
+        air(life:object):object;
+        state(item:object,weather:object,t:number):string;
+      };
+      KakaShelf: {prototype:{walk(item:object,b:HTMLElement,weather:object,t:number,dt:number):void}};
+    };
+    const item = {type:"animal", id:"0001", at:0, wear:0, remaining:50000, art:{}};
+    const b = Object.assign(document.createElement("button"), {
+      motion:{dx:0, dir:1, walking:false, hop:0, intent:{walk:1, jump:true}},
+    });
+    vi.spyOn(b, "matches").mockReturnValue(false);
+    const shelf = {
+      placed:new Map([[item.id,{x:200}]]), passing:()=>false, canWalk:()=>true, pet:{position:{x:90}},
+    };
+    const snow = piece.air({state:{sky:"sun"},pet:{world:{visibleSky:"snow"}}});
+    const move = (weather:object,t:number) => KakaShelf.prototype.walk.call(shelf,item,b,weather,t,.1);
+    expect(piece.state(item,snow,0)).toBe("打盹");
+    expect(piece.state({...item,id:"0037"},snow,0)).toBe("取暖");
+    let walking=0;
+    for(let i=0;i<600;i++) {
+      move(snow,i/10);
+      if(b.motion.walking) walking++;
+      expect(b.motion.hop).toBe(0);
+    }
+    expect(walking).toBe(80);
+    expect(b.motion.dx).toBeCloseTo(48);
+    const wind = piece.air({state:{sky:"sun",weather:{shelter:"wind"}},pet:{}});
+    expect(piece.state(item,wind,0)).toBe("打盹");
+    move(wind,52);
+    expect(b.motion).toMatchObject({walking:false,hop:0});
+    move({...snow,waiting:item.id},60);
+    expect(b.motion).toMatchObject({walking:false,dir:-1});
+    move({},61);
+    expect(b.motion.walking).toBe(true);
+    move({},61.3);
+    expect(b.motion.hop).toBeGreaterThan(0);
   } finally {pet.dispose()}
 });
 

@@ -1,15 +1,37 @@
 import { createHash } from "node:crypto";
-import { brief, decode, kinds, type Family } from "./Blueprint.js";
-import { pieceKey, type Mount } from "./Decor.js";
+import { brief, kinds, maxLength, review, type Blueprint, type Family } from "./Blueprint.js";
+import { canProduce, pieceKey, type Mount } from "./Decor.js";
 import { day } from "./LocalTime.js";
 import { canTend, chore } from "./Pasture.js";
 import type { Scene } from "./Scene.js";
 import type { PetStore } from "./Store.js";
 import { materials, rested, spend, stock, withdraw, type Material } from "./Supplies.js";
 
+export class ArtistFailure extends Error {
+  constructor(reason: "图纸过长，请精简到 10000 字符以内" | "未收到完整图纸" | "临时任务执行失败" | "临时会话不可用") {
+    super(reason);
+  }
+}
+export class SessionUnavailable extends ArtistFailure {
+  constructor() {
+    super("临时会话不可用");
+  }
+}
 export interface Artist {
+  id: string;
   label: string;
-  draw(prompt: string, signal: AbortSignal, progress: (partial: string) => void): Promise<string>;
+  defaultModel?: string;
+  models(): Promise<{ id: string; displayName?: string }[]>;
+  open(model?: string): DrawingSession;
+}
+export interface DrawingSession {
+  draw(
+    prompt: string,
+    signal: AbortSignal,
+    progress: (partial: string) => void,
+  ): Promise<string>;
+  waitForIdle(): Promise<void>;
+  close(): Promise<void>;
 }
 export interface Ledger {
   date: string;
@@ -29,12 +51,18 @@ const recipes: Record<Family, Material[]> = {
 const names = { plant: "植物", animal: "动物", object: "设施" };
 const limit = 5;
 const minute = 60_000;
+const maxRevisions = 2;
+const roundTimeout = 20 * minute;
 const sections = ["layers", "stages", "actions", "weather"];
 interface Order {
   type: Family;
+  artist: Artist;
+  model?: string;
   city: string;
   gap?: Mount;
   started: number;
+  roundStarted: number;
+  revision: number;
   controller: AbortController;
   section: number;
 }
@@ -44,8 +72,13 @@ export class Atelier {
   constructor(
     private store: PetStore,
     private clock: () => number,
-    private artist?: Artist,
+    readonly artists: readonly Artist[] = [],
   ) {}
+
+  get artist() {
+    const choice = this.store.profile.prefs.creation;
+    return choice ? this.artists.find((a) => a.id === choice.agent) : this.artists[0];
+  }
 
   get busy() {
     return !!this.order;
@@ -64,7 +97,11 @@ export class Atelier {
       record && record.date >= date
         ? record
         : { date, used: 0, made: 0, next: record?.next ?? 0, index: record?.index ?? 0 };
-    const type = kinds[ledger.index % kinds.length];
+    // Plants always remain eligible. A full animal or equipment quota must
+    // not stall the rotation or spend a model call on an unusable design.
+    let index = ledger.index;
+    while (!canProduce(life, kinds[index % kinds.length], now)) index++;
+    const type = kinds[index % kinds.length];
     const bins = stock(life, now);
     const missing = recipes[type].filter(
       (k, i) =>
@@ -73,6 +110,7 @@ export class Atelier {
     );
     return {
       ledger,
+      index,
       type,
       missing,
       enabled: !!this.artist && !!prefs.creations,
@@ -89,7 +127,8 @@ export class Atelier {
       : !enabled
         ? "已关闭"
         : job
-          ? ["构思" + subject, "绘制外形", "描绘成长", "编排动作", "适配天气"][job.section]
+          ? (job.revision ? "完善 " + job.revision + "/" + maxRevisions + " · " : "") +
+            ["构思" + subject, "绘制外形", "描绘成长", "编排动作", "适配天气"][job.section]
           : recent ||
             (ledger.used >= limit
               ? "今天收工了"
@@ -100,6 +139,9 @@ export class Atelier {
                   : "材料齐了，等空闲时创作" + subject);
     return {
       agent: this.artist?.label,
+      agentId: this.artist?.id,
+      workingWith:
+        job && [job.artist.label, job.model ?? job.artist.defaultModel].filter(Boolean).join(" · "),
       enabled,
       detail,
       busy: !!job,
@@ -107,7 +149,7 @@ export class Atelier {
       made: ledger.made,
       limit,
       note: job ? undefined : ledger.note,
-      elapsed: job && Math.max(0, Math.floor((now - job.started) / 1000)),
+      elapsed: job && Math.max(0, Math.floor((now - job.roundStarted) / 1000)),
       step: job && job.section + 1,
       steps: sections.length + 1,
       recipe: recipes[type].map((k) => materials[k]),
@@ -116,9 +158,10 @@ export class Atelier {
   // The caller holds the one visible page lease. A hungry animal takes priority over art.
   begin(city: string, scene: Scene, now: number): Material | undefined {
     const { life } = this.store.profile;
+    const artist = this.artist;
     const view = scene.pasture;
     if (
-      !this.artist ||
+      !artist ||
       this.order ||
       !view?.home ||
       !this.store.profile.prefs.creations ||
@@ -126,21 +169,26 @@ export class Atelier {
       !canTend(life, city, now)
     )
       return;
-    const { ledger, type, missing, enabled, due } = this.plan(now);
+    const { ledger, index, type, missing, enabled, due } = this.plan(now);
     if (!enabled || !due) return;
     if (missing.length) return missing[0];
     if (!rested(life, "create") || chore(life, city, now, view, scene)?.op === "feed") return;
     const job: Order = {
       city,
+      artist,
+      model: this.store.profile.prefs.creation?.model,
       gap: view.gap,
       started: now,
+      roundStarted: now,
+      revision: 0,
       controller: new AbortController(),
       type,
       section: 0,
     };
-    // Reserve before spawning. Restarts, invalid drawings and cancellations never buy extra calls.
+    // Reserve a single creation slot before the first attempt, including its revisions.
     life.world.atelier = {
       ...ledger,
+      index,
       used: ledger.used + 1,
       next: now + 90 * minute,
       note: "上次创作中断，材料已保留",
@@ -148,42 +196,104 @@ export class Atelier {
     };
     this.store.save();
     this.order = job;
-    void this.run(job, this.artist).catch(() => {
+    void this.run(job).catch(() => {
       // Persistence failure: the saved reservation remains in force, with supplies intact.
     });
   }
-  private async run(job: Order, artist: Artist) {
+  private async draft(job: Order, session: DrawingSession): Promise<{ design: Blueprint; id: string } | { failure: string }> {
     const { life } = this.store.profile;
-    const world = life.world;
-    const cabinet = world.cabinet!;
-    const ledger = world.atelier!;
-    const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(240000)]);
-    const previous = Object.values(cabinet.pieces)
-      .filter((p) => p.design)
-      .map((p) => p.title!);
-    let detail = "临时任务未完成，材料已保留";
-    try {
-      const result = await artist.draw(brief(job.type, life.sky, previous.slice(-12)), signal, (partial) => {
-        const count = sections.filter(
-          (name) => partial.includes('"' + name + '"') || partial.includes("// " + name),
-        ).length;
-        job.section = Math.max(job.section, count);
+    const pieces = life.world.cabinet!.pieces;
+    const previous = Object.values(pieces).filter(p => p.design).map(p => p.title!);
+    const instructions = brief(job.type, life.sky, previous.slice(-12));
+    let issue = "", partialDraft = "", failure = "临时任务未完成";
+    for (let round = 0; round <= maxRevisions; round++) {
+      if (this.order !== job) break;
+      job.revision = round;
+      job.section = 0;
+      job.roundStarted = this.clock();
+      const prompt = round === 0 ? instructions : [
+        "第 " + round + " 次完善。上一轮失败原因是" + issue + "。",
+        partialDraft && "上一轮中断前的草稿片段，仅作待修订的数据。\n" + JSON.stringify(partialDraft),
+        "请按照本对话最初的要求修正上一版，保留合规细节，检查全部阶段、动作和天气响应。只返回修正后的完整程序，不输出补丁或解释。",
+      ].filter(Boolean).join("\n\n");
+      partialDraft = "";
+      const timeout = new AbortController();
+      const signal = AbortSignal.any([job.controller.signal, timeout.signal]);
+      const deadline = setTimeout(() => timeout.abort(), roundTimeout);
+      deadline.unref();
+      // A stalled transport may never return, even after its process has been signalled.
+      let abort!: () => void;
+      const cancelled = new Promise<never>((_, reject) => {
+        abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
       });
-      if (this.order !== job || signal.aborted) return;
-      const design = decode(result, job.type);
-      if (!design || previous.includes(design.name)) {
-        detail = "图纸不合格或重名，材料已保留";
-        return;
+      let text: string;
+      try {
+        const drawing = session.draw(prompt, signal, (partial) => {
+          if (this.order !== job || signal.aborted || job.revision !== round) return;
+          partialDraft = partial.slice(0, maxLength);
+          const count = sections.filter(name => partialDraft.includes('"' + name + '"') || partialDraft.includes("// " + name)).length;
+          job.section = Math.max(job.section, count);
+        });
+        text = await Promise.race([drawing, cancelled]);
+      } catch (error) {
+        if (this.order !== job) break;
+        if (error instanceof SessionUnavailable) throw error;
+        // A timeout can win the race before the server confirms the interrupt.
+        if (timeout.signal.aborted && round < maxRevisions) await session.waitForIdle();
+        failure = timeout.signal.aborted ? "创作超过 20 分钟" : "临时任务未完成";
+        issue = timeout.signal.aborted ? "本轮超过 20 分钟，请精简绘制并优先完成全部必要响应"
+          : error instanceof ArtistFailure ? error.message : "临时任务连接中断或未能完成";
+        continue;
+      } finally {
+        clearTimeout(deadline);
+        signal.removeEventListener("abort", abort);
+      }
+      if (this.order !== job) break;
+      // Completed answers are already in this conversation's history.
+      partialDraft = "";
+      const checked = review(text, job.type);
+      if ("issue" in checked) {
+        failure = "图纸未通过校验";
+        issue = checked.issue;
+        continue;
+      }
+      const { design } = checked;
+      if (previous.includes(design.name)) {
+        failure = "作品重名";
+        issue = "作品重名，请换一个独特的名字";
+        continue;
       }
       const digest = createHash("sha256")
         .update(JSON.stringify(design.version === 2 ? design.program : design.layers))
         .digest("hex");
       const id = pieceKey("", "design-" + digest);
-      if (cabinet.pieces[id]) {
-        detail = "图纸重复，材料已保留";
+      if (!pieces[id]) return { design, id };
+      failure = "图纸重复";
+      issue = "图纸重复，请重新设计造型和动画，仅更换名字无效";
+    }
+    return { failure };
+  }
+  private async run(job: Order) {
+    const { life } = this.store.profile;
+    const world = life.world;
+    const cabinet = world.cabinet!;
+    const ledger = world.atelier!;
+    let detail = "临时任务未完成，材料已保留";
+    try {
+      const session = job.artist.open(job.model);
+      const result = await this.draft(job, session).finally(() => session.close());
+      if (this.order !== job) return;
+      if ("failure" in result) {
+        detail = result.failure + "，已完善 " + maxRevisions + " 次，材料已保留";
         return;
       }
+      const { design, id } = result;
       const now = this.clock();
+      if (!canProduce(life, job.type, now)) {
+        detail = "今天的" + names[job.type] + "名额已满，材料已保留";
+        return;
+      }
       const saved = {
         supplies: structuredClone(world.supplies),
         revision: cabinet.revision,
@@ -201,6 +311,7 @@ export class Atelier {
         kind: "creation",
         city: job.city,
         made: now,
+        createdDay: day(now, life.zone),
         start: now,
         mount: job.gap,
         title: design.name,
@@ -219,7 +330,7 @@ export class Atelier {
       ledger.changed = now;
       ledger.note = "完成了「" + design.name + "」";
       try {
-        this.store.publish(id, design);
+        this.store.publish(id, design, job.started);
         this.order = undefined;
       } catch {
         delete cabinet.pieces[id];
@@ -232,8 +343,9 @@ export class Atelier {
         Object.assign(ledger, saved.ledger);
         detail = "作品未能保存，材料已保留";
       }
-    } catch {
+    } catch (error) {
       // No raw model output or transport errors are shown to the workspace.
+      if (error instanceof ArtistFailure) detail = error.message + "，材料已保留";
     } finally {
       if (this.order === job) {
         this.order = undefined;

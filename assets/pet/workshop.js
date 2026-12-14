@@ -63,6 +63,46 @@
         disk(dx, -4, 3, '#9cbad5');
         disk(dx + 1.6 * cos(t * 11), -4 + 1.6 * sin(t * 11), 1.2, dark);
       }
+    } else if (item === 'farm') {
+      rect(-11,-18,22,15,'#b7493e');
+      for (let j=-9;j<=9;j+=3) rect(j,-16,1,13,'#e7794d');
+      stroke([[-14,-16],[-9,-24],[0,-28],[9,-24],[14,-16]],dark,1.3,'#d95746');
+      stroke([[-12,-15],[-8,-22],[0,-26],[8,-22],[12,-15]],cream,1.5);
+      rect(-3,-21,6,5,cream);
+      rect(-2,-20,4,3,'#583542');
+      rect(-5,-13,10,10,cream);
+      rect(-4,-12,8,9,'#864032');
+      for (const d of [-1,1]) {
+        stroke([[d*4,-12],[-d*4,-3]],cream,1.2);
+        rect(d*11-4,-6,8,5,'#f7bb4d');
+        rect(d*11,-6,1,5,wood);
+      }
+      stroke([[-13,-1],[14,-1]],'#8db849',2.2);
+    } else if (item === 'factory') {
+      rect(7,-25,5,16,'#587a93');
+      rect(6,-26,7,3,'#f48353');
+      for (let i=0;i<2;i++) {
+        const x=-14+i*12;
+        stroke([[x,-10],[x+10,-19],[x+12,-19],[x+12,-10]],dark,1.3,'#60adbc');
+      }
+      rect(-14,-12,28,12,'#437183');
+      for (let i=0;i<3;i++) rect(-12+i*4,-10,3,5,'#ffcf78');
+      cog(c,6,-8,t,7);
+    } else if (item === 'pump') {
+      stroke([[-7,-1],[0,-15],[7,-1]],wood,3);
+      stroke([[-16,-1],[16,-1]],'#54bbe1',3);
+      stroke([[14,-3],[14,-23],[4,-23],[4,-21]],'#7e979c',3);
+      disk(4,-20+(t*13)%10,1.5,'#a7efff');
+      c.translate(-2,-12);
+      c.rotate(t*.82);
+      disk(0,0,11,wood);
+      disk(0,0,9,'#64c9dc');
+      for (let i=0;i<8;i++) {
+        c.rotate(PI/4);
+        rect(-1,-11,2,11,wood);
+        rect(-3,-12,6,3,'#ffb760');
+      }
+      disk(0,0,3,cream);
     } else if (item === 'mill') {
       stroke(
         [
@@ -327,6 +367,14 @@
       case 'bounce':
         scale = 1 - 0.26 * abs(sin(u * PI * 3)) * t;
         break;
+      case 'take': {
+        const lift = ramp(u, .15, .9);
+        x = mix(cx, a.x - dir*a.size*.25, lift);
+        y = mix(cy, a.y + a.size*.25, lift) - 16*arc(lift);
+        scale = 1 - lift;
+        p.act = 'carry';
+        break;
+      }
       default:
         x = mix(cx, a.x + dir * 9, k);
         y = mix(cy, a.y, k);
@@ -334,11 +382,25 @@
         p.act = 'box';
     }
     paintProp(scene, o, x, y, angle, scale);
+    if (cue.op === 'take') return a;
     return { ...a, x: cue.op === 'roll' ? a.x + room * t * 76 : a.x + (x - cx) * 0.42 };
   }
   const atom = (key, fn, props = {}) => Catalog.register('atom', key, { cost: 0.008, render: fn, ...props });
-  function produce(scene, x, y, scale) {
-    const { kind, crop } = scene.plan.cue.job;
+  function cog(c,x,y,t,r) {
+    c.save();
+    c.translate(x,y);
+    c.rotate(t);
+    c.fillStyle=gold;
+    for (let i=0;i<8;i++) {
+      c.rotate(PI/4);
+      c.fillRect(-r*.21,-r,r*.42,r*.5);
+    }
+    c.beginPath();c.arc(0,0,r*.76,0,tau);c.fill();
+    c.fillStyle=dark;c.beginPath();c.arc(0,0,r*.35,0,tau);c.fill();
+    c.restore();
+  }
+  function produce(scene, x, y, scale, item = scene.plan.cue.job) {
+    const { kind, crop } = item;
     const c = scene.ctx;
     c.save();
     c.translate(x, y);
@@ -347,7 +409,12 @@
       scene.path([[-4,-6],[4,-6],[3,-3],[9,6,-9,6,-3,-3],[-4,-6]], '#975b2c', 1, '#ffca71');
       scene.path([[-3,-3],[3,-3]], '#bc632c', 1.6);
       scene.dot(0,1,1.7,2.2,'#599648');
-    } else if (kind === 'wood' || scene.plan.cue.job.op === 'build') {
+    } else if (kind === 'gear' || kind === 'service') {
+      cog(c,0,0,0,7);
+    } else if (kind === 'fodder') {
+      scene.path([[-5,-4],[5,-4],[6,5],[-6,5],[-5,-4]],wood,1,'#f4bd64');
+      scene.dot(0,0,2.7,2.7,'#699249');
+    } else if (kind === 'wood' || kind === 'board' || item.op === 'build') {
       for (const y of [-3, 2]) {
         scene.path([[-5,y],[5,y]], '#a2643e', 5);
         scene.dot(5,y,2,2,'#ffcc87','#84462a',.6);
@@ -373,24 +440,89 @@
   atom('sowPlot', (scene, { a, p, u }) => {
     const { plot } = scene.plan, soil = plot.target();
     if (!soil) return null;
-    p.act = u < 0.48 ? 'carry' : 'watering';
+    p.act = 'carry';
     p.faceLeft = plot.dir < 0;
     p.lookX = plot.dir;
     p.lookY = 0.6;
     p.lean = plot.dir * 0.13 * arc(u);
     const x = soil.x, y = soil.y + 10;
-    scene.dot(x, y, 10 * ramp(u, 0, 0.24), 3, '#a26b43');
-    for (let i = -1; i <= 1; i++) {
+    const field = soil.width > 36;
+    const step = field ? soil.width / 5 : 5;
+    const edge = field ? 2 : 1;
+    scene.dot(x, y, (field ? soil.width / 2 - 2 : 10) * ramp(u, 0, 0.24), 3, '#a26b43');
+    for (let i = -edge; i <= edge; i++) {
+      const dx = x + i * step;
       const k = ramp(u, 0.17 + i * 0.05, 0.42 + i * 0.05);
-      if (k < 1) scene.dot(mix(a.x + plot.dir * 13, x + 5 * i, k), a.y + k * 11 - 8 * arc(k), 1.7, 1.2, cream);
-      const drop = ramp(u, 0.48 + i * 0.05, 0.75 + i * 0.05);
-      if (drop > 0 && drop < 1) scene.dot(x + i * 3, y - (1 - drop) * 10, 1.2, 2, '#55ceff');
+      if (k < 1) scene.dot(mix(a.x + plot.dir * 13, dx, k), a.y + k * 11 - 8 * arc(k), 1.7, 1.2, cream);
+      const h = ramp(u, 0.72 + i * 0.04, 1);
+      if (h && (field || !i)) for (const d of [-1, 1])
+        scene.path([[dx, y], [dx, y - 6 * h, dx + d * 5 * h, y - 6 * h]], '#9ee470', 2.5);
     }
-    const h = ramp(u, 0.72, 1);
-    for (const d of [-1, 1])
-      scene.path([[x, y], [x, y - 6 * h, x + d * 5 * h, y - 6 * h]], '#9ee470', 2.5);
+    return u<0.48 ? a : scene.water(a,p,x,y,(u-0.48)/0.52);
+  });
+  atom('waterPlot', (scene, { a, p, u }) => {
+    const plant = scene.plan.plot.target();
+    return plant && scene.water(a, p, plant.x, plant.y + 10, u);
+  });
+  atom('packGoods', (scene, { a, p, u }) => {
+    const { plot, cue } = scene.plan, source = plot.target();
+    if (!source) return null;
+    const t = ramp(u,.12,.88);
+    p.act = 'carry';
+    p.faceLeft = plot.dir < 0;
+    p.lean = plot.dir*.16*arc(t);
+    const raw = cue.job.trail !== undefined || cue.job.kind === 'wood';
+    produce(scene, mix(source.x,a.x-plot.dir*9,t),
+      mix(source.y+(raw ? 9 : 0),a.y+9,t)-18*arc(t),ramp(u,0,.25)*ramp(u,.94,.68));
     return a;
   });
+  // The exact icon or word never leaves this browser. On another page the
+  // same parcel has a material illustration instead.
+  atom('unload', (scene, { a, p, step, u }) => {
+    const { plot } = scene.plan, door = plot.target();
+    if (!door) return null;
+    const { item, remaining } = step;
+    const image = scene.script.stage.pet.life.imprints.pictures.get(item.at);
+    const t = ramp(u,.1,.84), d = plot.dir;
+    p.load = remaining - Number(u > .7);
+    p.faceLeft = d < 0;
+    p.act = 'push';
+    p.hands = 1;
+    p.lookX = d;
+    p.lean = d*.19*arc(t);
+    const x = mix(a.x+d*10,door.x,t), y = mix(a.y+6,door.y,t)-13*arc(t);
+    const scale = ramp(u,0,.22)*ramp(u,.86,.65);
+    if (scene.parcel !== step) {
+      scene.giveBack();
+      scene.parcel = step;
+      if (image?.svg) {
+        const icon = scene.copy = image.svg.cloneNode(true);
+        icon.removeAttribute('id');
+        icon.setAttribute('aria-hidden','true');
+        icon.setAttribute('data-pet-prop','');
+        icon.setAttribute('inert','');
+        Object.assign(icon.style,{position:'fixed',top:'0',left:'0',pointerEvents:'none',zIndex:'10',
+          color:image.color,width:'15px',height:'15px',margin:'0'});
+        scene.canvas.after(icon);
+      }
+    }
+    if (scene.copy) scene.copy.style.transform = 'translate3d('+(x-7.5)+'px,'+(y-7.5)+'px,0) scale('+scale+')';
+    else if (image?.text || item.type === 'mark') {
+      const c = scene.ctx;
+      c.save();c.translate(x,y);c.scale(scale,scale);
+      scene.box(-11,-7,22,14,4,cream,wood,1);
+      c.font='bold 10px system-ui';c.textBaseline='middle';c.textAlign='center';c.fillStyle=dark;
+      c.fillText(image?.text || (item.kind==='digits' ? '123' : '★'),0,0,19);
+      c.restore();
+    } else if (item.type === 'part') part(scene.ctx,item.kind,x,y,.72*scale,t*.35);
+    else produce(scene,x,y,scale,item);
+    if (u>.7) {
+      const glint = ramp(u,.7,1);
+      scene.glow(door.x,door.y,12,gold,.6*arc(glint));
+      scene.sparkle(door.x-4,door.y-11*glint,4*arc(glint),cream);
+    }
+    return a;
+  }, {borrow:true});
   atom('pickFood', (scene, { a, p, u }) => {
     const { plot, cue } = scene.plan, source = plot.target();
     if (!source) return null;
@@ -435,11 +567,19 @@
     if (cue.op === 'build' && u > .35) {
       const t = ramp(u,.35,1);
       const x = slot.x, y = slot.y + 10;
-      for (let i=0; i<4; i++) {
-        const half = 10*ramp(t,i*.16,i*.16+.16);
-        if (half) scene.path([[x-half,y-i*4],[x+half,y-i*4]], i%2 ? '#b6693e' : '#e3a867',3.8);
+      if (cue.job.kind !== 'build') {
+        const c = scene.ctx;
+        c.save();
+        c.beginPath();c.rect(x-17,y-31*t,34,31*t);c.clip();
+        draw(c,cue.job.kind,x,y,u*4,null,.9);
+        c.restore();
+      } else {
+        for (let i=0; i<4; i++) {
+          const half = 10*ramp(t,i*.16,i*.16+.16);
+          if (half) scene.path([[x-half,y-i*4],[x+half,y-i*4]], i%2 ? '#b6693e' : '#e3a867',3.8);
+        }
+        if (t > .7) scene.path([[x-12,y-11],[x,y-11-ramp(t,.7,1)*9],[x+12,y-11]],'#af5238',3);
       }
-      if (t > .7) scene.path([[x-12,y-11],[x,y-11-ramp(t,.7,1)*9],[x+12,y-11]],'#af5238',3);
     }
     if (u>.55) for (const dx of [-9,0,9]) {
       const t = ramp(u,.55,1);
@@ -447,15 +587,177 @@
     }
     return a;
   });
+  // The borrowed fragment stays in layout. Swing about the hand, with the
+  // hammer's striking face meeting the centre of the live glyph or icon.
+  function prospect(scene, { a, p, u }) {
+    const { plot, cue } = scene.plan, d = plot.dir;
+    const box = plot.target()?.box;
+    if (!box) return null;
+    const x = box.left + box.width / 2, y = box.top + box.height / 2;
+    const hx = a.x + 10 * d, hy = a.y + 5;
+    const reach = Math.hypot(x - hx, y - hy);
+    if (reach > 52 || (x - hx) * d < 8) return null;
+    const c = scene.ctx, hit = .43;
+    const swing = ramp(u, .26, hit) ** 2;
+    const lift = ramp(u, .54, .72);
+    const fall = ramp(u, hit, .7);
+    const restore = ramp(u, .88, 1);
+    p.faceLeft = d < 0;
+    p.act = 'push'; p.hands = 1; p.lookX = d; p.lookY = .7;
+    p.lean = d * (.19 * swing * (1 - lift) - .1 * arc(ramp(u, 0, .3)));
+    p.squash = -.1 * arc(ramp(u, .39, .56));
+    // A suspended frame that skips the swing cannot earn a discovery.
+    if (u < hit) scene.armed = true;
+    if (scene.armed && u >= hit && u < .68) scene.struck = cue.job.trail;
+    const showing = scene.struck !== undefined;
+    const intact = !showing || restore > 0;
+    const size = !showing ? 1 : restore + .25 * arc(restore);
+    if (scene.letters) {
+      const { glyphs, color, font, x: left } = scene.letters;
+      c.save();
+      c.fillStyle = color; c.font = font; c.textAlign = 'center'; c.textBaseline = 'middle';
+      glyphs.forEach((g, i) => {
+        const t = intact ? 0 : fall;
+        if (t >= 1) return;
+        c.save();
+        c.translate(left + g.x + (i - (glyphs.length - 1) / 2) * 8 * t,
+          y + 38 * t * t - (28 + i % 3 * 8) * t);
+        c.rotate(t * (i % 2 ? -3 : 3));
+        c.scale(intact ? size : 1 - t, intact ? size : 1 - t);
+        c.fillText(g.char, 0, 0);
+        c.restore();
+      });
+      c.restore();
+    } else {
+      const t = intact ? 0 : fall;
+      scene.borrow(x + d * 12 * t, y - 38 * t + 52 * t * t, d * 4 * t, intact ? size : 1 - t);
+    }
+    if (showing && fall < 1) {
+      for (let i = 0; i < 10; i++) {
+        const angle = i * 2.4, r = 20 + i % 4 * 5;
+        scene.dot(x + cos(angle) * fall * r, y + sin(angle) * fall * r - 14 * arc(fall) + 12 * fall * fall,
+          2.2 * (1 - fall), 1.7 * (1 - fall), i % 2 ? cream : '#93b5d2');
+      }
+      scene.sparkle(x, y, 10 * arc(ramp(fall, 0, .48)), gold);
+    }
+    if (showing && cue.job.prospect.found && u > .48 && u < .96) {
+      const t = ramp(u, .48, .68), scale = (t + .25 * arc(t)) * (1 - ramp(u, .86, .96));
+      c.save(); c.translate(x, y - 4 * t); c.scale(scale, scale);
+      scene.glow(0, 0, 19, aqua, .48);
+      scene.path([[-10,6],[-8,-2],[-2,-5],[6,-4],[11,6],[-10,6]],dark,1,'#637896');
+      scene.path([[-8,2],[-3,-1],[0,2],[6,-2]],gold,2);
+      scene.path([[-4,-2],[-3,-8],[1,-12],[5,-7],[3,-1],[0,2],[-4,-2]],dark,1,aqua);
+      scene.path([[-3,-7],[1,-10],[0,-2]],'#edffff',1.5);
+      scene.sparkle(6,-9,2 + 2 * arc(t),cream);
+      c.restore();
+    }
+    if (u < .77) {
+      const angle = Math.atan2(y - hy, (x - hx) * d) - (1 - swing) * (1.38 + .8 * arc(ramp(u, 0, .31))) - lift * 1.45;
+      c.save(); c.translate(hx,hy); c.scale(d,1); c.rotate(angle);
+      c.globalAlpha = 1 - ramp(u, .66, .77);
+      scene.path([[-3,0],[reach-5,0]],dark,4);
+      scene.path([[-3,0],[reach-5,0]],'#e69d54',2.4);
+      scene.box(reach-10,-7,10,14,2,'#55cad0',dark,1.3);
+      for (const dy of [-8,5]) scene.box(reach-11,dy,12,3,1,'#baf5fa',dark,1);
+      scene.dot(0,0,3,3,cream,dark,1);
+      c.restore();
+    }
+    return a;
+  }
+  atom('strikeText', prospect, { letters: true });
+  atom('strikeIcon', prospect, { borrow: true });
+  // Keep tools in the gap between the hands and the live surface. Each work
+  // period has a wind-up, contact, recoil and a pause to inspect the result.
+  atom('production', (scene, { a, p, step, u }) => {
+    const { plot, cue } = scene.plan, spot = plot.target();
+    if (!spot) return null;
+    const { kind, phase } = cue.job, d = plot.dir;
+    const cycle = (u * step.strokes) % 1;
+    const strike = ramp(cycle,.12,.36) ** 2 * ramp(cycle,.75,.41);
+    const chip = ramp(cycle,.34,.68);
+    const c=scene.ctx;
+    p.faceLeft=d<0;
+    p.hands=1;p.act='push';p.lookX=d;p.lookY=.5;
+    p.lean=d*(.03+.15*strike);p.squash=-.04*strike;
+    c.translate(a.x, a.y);
+    c.scale(d,1);
+    const mine=kind==='stone', tree=kind==='wood', cutting=tree||kind==='board';
+    const x=tree ? (spot.x-a.x)*d : mine ? 32 : 21;
+    const y=tree ? spot.y-a.y+14 : mine ? 15 : 10;
+    if (!tree) scene.dot(x,y,9,1.7,'#183a475c');
+    if (tree) {
+      scene.path([[x-1.5,y-2],[x+1.5,y-2]],cream,1);
+    } else if (mine) {
+      scene.path([[x-8,y],[x-6,y-7],[x-1,y-12],[x+5,y-10],[x+9,y],[x-8,y]],dark,1,'#8a9eb9');
+      scene.path([[x-6,y-6],[x,y-8],[x+2,y-3],[x+6,y-7]],'#d5f6fe',1.3);
+      for(let i=0;i<=phase;i++) scene.dot(x-4+i*4,y-3-i%2*3,1.5,1.5,gold);
+    } else if (cutting) {
+      scene.path([[x-6,y-4],[x+6,y-4]],wood,7);
+      scene.dot(x+6,y-4,3.1,3.5,cream,'#9e582d',.8);
+      scene.dot(x+6,y-4,1.4,1.6,wood);
+    } else if (kind==='gear'||kind==='service') {
+      cog(c,x,y-6,step.strokes*u*PI/4,7);
+    } else {
+      for (let i=-3;i<=3;i++) scene.path([[x,y-2],[x+i*2,y-10-abs(i)]],i%2?'#62b647':'#cce672',2);
+      scene.path([[x-8,y-7],[x+8,y-7],[x+5,y],[x-5,y]],wood,1,'#de965a');
+    }
+    if (cutting) {
+      const dx=sin(u*step.strokes*tau)*4;
+      const edge=y-(tree?2:9);
+      scene.path([[11+dx,2],[x+7+dx,edge-2],[x+6+dx,edge+1],[13+dx,6]],dark,.9,'#dce6ed');
+      scene.path([[10+dx,3],[14+dx,4]],'#df843d',4);
+    } else {
+      const headX=mix(10,x-3,strike),headY=mix(-12,y-(mine?11:10),strike);
+      scene.path([[10,6],[headX,headY]],wood,3);
+      scene.path([[10,5],[headX,headY]],cream,1);
+      if (mine) scene.path([[headX-2,headY-6],[headX+4,headY-1,headX,headY+5]],'#c2d9e8',3);
+      else scene.path([[headX,headY-3],[headX,headY+3]],'#a5bbc8',5);
+    }
+    if (chip>0 && chip<1) for(let i=0;i<4;i++){
+      scene.dot(x-3+(i-1.5)*chip*6,y-(tree?2:8)-(6+i*2)*arc(chip)+chip*6,
+        1.3*arc(chip),1.7*arc(chip),cutting?cream:i%2?gold:'#beefff');
+    }
+    return a;
+  });
   Catalog.register('skill', 'pasture', {
-    site: ({ cue, plot, destination }) => ({ cue, plot, destination, landing: destination || plot }),
+    site: ({ cue, plot, destination }) => ({
+      cue, plot, destination, landing: destination || plot,
+      object: plot.rock, word: plot.rock?.word, tool: plot.rock?.type === 'icon' ? plot.rock.el : undefined,
+    }),
     compose(s) {
       const { plot, destination, cue } = s.plan;
-      s.suit.hat = 'explorer';
+      s.suit.hat = ['shift','build'].includes(cue.op) ? 'builder' : 'explorer';
       s.move(plot);
       if (s.cancelled) return;
-      if (!destination) return s.add('sowPlot', 3.2);
-      if (cue.op === 'forage') s.add('pose',1.2,{act:'lens'});
+      if (cue.op === 'unload') {
+        const parcels = cue.job.items.flatMap(item => Array(item.count).fill(item));
+        parcels.forEach((item,i) => s.add('unload',1.05,{item,remaining:parcels.length-i}));
+        return;
+      }
+      if (cue.op === 'shift') {
+        if (cue.job.prospect) {
+          s.add('pose', 1.35, { act: 'lens' });
+          s.add(plot.rock.word ? 'strikeText' : 'strikeIcon', 2.8);
+          return;
+        }
+        const {phase,step} = cue.job;
+        const check = ['lens','sketch','box'][phase];
+        s.add('pose',2.5,{act:check});
+        for (let i=0;i<3;i++) {
+          s.add('production',s.range(8,10),{strokes:5+((step+i+phase)%4)});
+          s.add('pose',s.range(1.6,2.6),{act:i===2?'box':check});
+        }
+        if (!destination) {
+          if ((cue.job.trail !== undefined || cue.job.plant) && step === cue.job.total) s.add('packGoods',1.6);
+          return;
+        }
+      } else if (cue.op === 'forage' || cue.op === 'harvest') {
+        if (cue.op === 'forage') s.add('pose',1.2,{act:'lens'});
+        return s.add('packGoods',1.6);
+      } else if (!destination) {
+        s.add('pose',2.4,{act:'lens'});
+        return s.add(cue.op === 'water' ? 'waterPlot' : 'sowPlot', cue.op === 'water' ? 5 : 8);
+      }
       s.add('pickFood', 1.6);
       const first = s.steps.length;
       s.move(destination);
@@ -464,7 +766,7 @@
         step.cargo = (scene, pos, { dir }) => produce(scene, pos.x + dir * 15, pos.y + 6, 1);
       }
       if (cue.job.op === 'feed') s.add('offerFood', 2.6);
-      else s.add('putAway', cue.op === 'build' ? 3 : 1.5);
+      else s.add('putAway', cue.op === 'build' ? 16 : 1.5);
     },
   });
   // Each interaction owns one visual copy from grip through release. Registration
@@ -735,15 +1037,6 @@
       p.lean = 0.14 * f;
       p.act = 'carry';
       draw(c, 'cart', pos.x, foot, t, null, min(1, 5 * f));
-    } else if (op === 'plant' || op === 'water') {
-      p.act = 'watering';
-      p.faceLeft = false;
-      if (op === 'water')
-        for (let i = 0; i < 6; i++) {
-          const q = (u * 4 + i / 6) % 1;
-          scene.dot(a.x + 10 + q * 12, a.y - 6 + q * q * 19, 1.2 * f, 2 * f, '#65dcff');
-        }
-      draw(c, 'bloom', a.x + 20, foot, t, { at: Date.now() - u * 3000000 }, ramp(u, 0.05, 0.52));
     } else if (op === 'help') {
       p.act = 'wave';
       const k = min(1, 4 * f);
@@ -755,7 +1048,7 @@
       }
       scene.helper.draw({
         ...p,
-        act: u < 0.6 ? 'watering' : 'carry',
+        act: u < 0.6 ? 'wave' : 'carry',
         faceLeft: !p.faceLeft,
         opacity: 0.72,
         beat: (u * 2) % 1,
@@ -841,6 +1134,8 @@
       const fishX = lineX - 46 + u * 88;
       scene.dot(fishX, water - abs(sin(PI * u * 2)) * f * 12, 6, 3, gold);
       scene.dot(fishX + 3, water - abs(sin(PI * u * 2)) * f * 12, 1, 1, dark);
+    } else if (op === 'take' && (scene.object || scene.letters)) {
+      if (u > .8) scene.burst(a.x-dir*9,a.y+8,ramp(u,.8,1));
     } else if (op === 'take') {
       const v = ramp(u, 0.15, 0.92);
       p.act = 'box';
@@ -978,7 +1273,7 @@
         );
         s.plan.landing = to;
       }
-      if (['build', 'plant', 'take', 'help'].includes(op)) s.add('pose', 0.88, { act: 'joy' });
+      if (['build', 'help'].includes(op)) s.add('pose', 0.88, { act: 'joy' });
     },
   });
 })();

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLife } from "../../src/pet/Life.js";
 import { cultivate } from "../../src/pet/Cultivation.js";
+import { pieceKey, siteId } from "../../src/pet/Decor.js";
 import { discover } from "../../src/pet/World.js";
 import { Companion } from "../../src/pet/Companion.js";
 import { checkCode, scene, StageManager, routine, workshop, inventory } from "../../src/pet/Scene.js";
@@ -137,6 +138,12 @@ test("flowers reattach by anchor after a reorder and water can only be given at 
   expect(inventory(s, city).sites[0].anchor).toBe(47000);
   expect(inventory(s, city).sites).toMatchObject([{ item: "bloom", watered: now + 100 }]);
   expect(inventory(s, "town-2").sites).toHaveLength(0);
+  stage.assign(s, reordered, [["water", 5]], now + 200, "local");
+  const cue = stage.current(s, city, now + 200)!;
+  const count = workshop(s).count;
+  inventory(s, city).sites.length = 0;
+  expect(stage.finish(s, city, now + 300, cue.id, 0, true, 2)).toEqual([]);
+  expect(workshop(s).count).toBe(count);
 });
 test("local foraging visits distinct sources for the missing parts and only credits finished pickups", () => {
   const { s, stage } = setup();
@@ -185,13 +192,15 @@ test("all six designs consume real materials, enable play and preserve the colle
     ["bridge", [3, 8, 9], "bounce"],
     ["tent", [8, 9, 3], "camp"],
   ] as const;
-  for (const [design, parts, verb] of designs) {
+  for (const [day, [design, parts, verb]] of designs.entries()) {
+    const at = now + day * 86400000;
     const calls = routine.parse([...parts.map((id) => ["take", id]), ["build", 4, design], [verb, 4]]);
-    stage.assign(s, world, calls, now, "local");
+    if (day) expect(() => stage.assign(s, world, calls, at - 86400000, "local")).toThrow(/limit/);
+    stage.assign(s, world, calls, at, "local");
     for (const [index, step] of calls.entries()) {
-      const cue = stage.current(s, city, now)!;
+      const cue = stage.current(s, city, at)!;
       expect(cue.op).toBe(step[0]);
-      stage.finish(s, city, now, cue.id, index, true, 1);
+      stage.finish(s, city, at, cue.id, index, true, 1);
     }
     expect(inventory(s, city).sites[0].item).toBe(design);
   }
@@ -300,6 +309,10 @@ test("展示一天后自动收起，手动摆放保留时钟，位置跨重启�
     };
     const item = await get({ op:"played", page, id:result.cue!.id, index:0, ok:true, pace:0 });
     expect(item).toMatchObject({remaining:day,mount:["top",321]});
+    await get({ op:"played", page, id:result.cue!.id, index:0, ok:true, pace:0 });
+    expect(await c.request({ op: "achievements" })).toMatchObject({
+      revision: 1, rows: [{ activity: "播种", count: 1 }],
+    });
     const store = {op:"arrange",id:item.id,version:0,target:null};
     await c.request(store,{city:"town-2"});
     expect(await get({op:"open"})).toMatchObject({remaining:0});
@@ -314,6 +327,7 @@ test("展示一天后自动收起，手动摆放保留时钟，位置跨重启�
     t++;
     expect(await get({op:"open"})).toMatchObject({remaining:0});
     expect(await get({...store,version:2,target:["chat",440]})).toMatchObject({remaining:day,mount:["chat",440]});
+    expect(await get({op:"open"})).toMatchObject({createdDay: "2026-12-12"});
     const free = ["top",393421,523810];
     expect(await get({...store,version:3,target:free})).toMatchObject({mount:free});
     c.close();
@@ -334,11 +348,13 @@ test("施工只使用有空位的台面，移动后按作品标识去浇水", ()
   const first = scene.parse({...view,shelves:[[4,["messages",200,130,57,68,0],null]]});
   expect(stage.planLocal(s,first,now,"plant")).toBe(true);
   const plant = stage.current(s,city,now)!;
+  expect(plant).toMatchObject({gap:["messages",200,130,57,68,0]});
   stage.finish(s,city,now,plant.id,0,true,2);
   const moved = scene.parse({...view,shelves:[[5,["composer",452],"bloom-"+now+"-123456789"]]});
   expect(stage.planLocal(s,moved,now+100,"water")).toBe(true);
   const water = stage.current(s,city,now+100)!;
   expect(water.target).toBe(5);
+  expect(water).toMatchObject({plant:pieceKey(city,siteId(inventory(s,city).sites[0]))});
   stage.finish(s,city,now+100,water.id,0,true,2);
   expect(inventory(s,city).sites[0].watered).toBe(now+100);
 });

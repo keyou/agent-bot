@@ -156,6 +156,39 @@ test("a delayed reply cannot revive a location after disconnect", async () => {
   finish(reading(73));
   expect(await stale).toMatchObject({ climate: null, life: { weather: { source: "simulated" } } });
 });
+test.each([
+  [45, {}, "fog"],
+  [95, {}, "rain"],
+  [0, { wind: 40 }, "wind"],
+  [0, { feels: 31 }, "heat"],
+  [0, { feels: -2 }, "cold"],
+] as const)("恶劣天气时暂停外出，天气恢复时继续 (%i, %j)", (code, data, shelter) => {
+  const s = createLife(at, 3);
+  s.climate = { location: place, next: 0 };
+  s.zone = "Asia/Shanghai";
+  s.action = "digits";
+  s.until = at + 20 * minute;
+  syncWeather(s, at, { ...reading(code), ...data });
+  advance(s, at);
+  expect(describe(s, at)).toMatchObject({action:"shelter", weather:{shelter}});
+  syncWeather(s, at, reading(0));
+  advance(s, at);
+  expect(s.action).toBe("digits");
+});
+test("午后实况和未过期缓存的雾不受模拟时段限制", () => {
+  const afternoon = Date.parse("2026-12-14T06:30:00Z");
+  const s = createLife(afternoon, 2);
+  s.climate = { location: place, next: 0 };
+  s.zone = "Asia/Shanghai";
+  syncWeather(s, afternoon, reading(45, afternoon));
+  advance(s, afternoon);
+  expect(describe(s, afternoon)).toMatchObject({ sky: "fog", weather: { source: "live", shelter: "fog" } });
+  const later = afternoon + 21 * minute;
+  advance(s, later);
+  expect(describe(s, later)).toMatchObject({ sky: "fog", weather: { source: "cache", shelter: "fog" } });
+  advance(s, afternoon + 91 * minute);
+  expect(s.sky).toBe("cloud");
+});
 test("sunset follows real timestamps between refreshes, and freezing sunshine preserves snow", () => {
   const s = createLife(at, 2);
   s.climate = { location: place, next: 0 };

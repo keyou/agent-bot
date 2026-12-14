@@ -64,9 +64,12 @@
       this.scene = document.createElement('span');
       this.words = document.createElement('span');
       button.append(this.scene, this.words);
-      if (header.closest('.workspace-header')) header.before(button);
-      else header.prepend(button);
-      pet.abort.signal.addEventListener('abort', () => button.remove(), { once: true });
+      const slot = document.createElement('span');
+      slot.className = 'pet-sill-slot';
+      slot.append(button);
+      if (header.closest('.workspace-header')) header.before(slot);
+      else header.prepend(slot);
+      pet.abort.signal.addEventListener('abort', () => slot.remove(), { once: true });
     }
     render() {
       const { pet, state: s } = this.life;
@@ -77,7 +80,7 @@
       if (this.node.hidden) return;
       const surprise = newest && newest.at > pet.read('agentbot-pet-read', 0);
       const idea = s.wish;
-      const label = this.life.atelier?.busy ? this.life.creationLabel : surprise
+      const label = this.life.atelier?.busy ? this.life.creationLabel : pet.show?.directive ? this.life.activityLabel : surprise
         ? '给你留了「' + newest.title + '」'
         : s.action === 'make' && idea
           ? '在做「' + idea.title + '」'
@@ -94,8 +97,12 @@
       this.node.dataset.tooltipDetail = [
         this.life.atelier?.enabled && this.life.creationDetail,
         surprise ? detail : '拖到这里收起作品，点击查看收纳',
+        kit?.facility && '下一项工程 · ' + kit.facility +
+          (kit.suppliesNeeded.length ? ' · 还缺' + kit.suppliesNeeded.join('、') : ' · 材料已备齐'),
         !surprise && kit?.projectName && kit.projectName + ' · ' + next,
-        !surprise && kit?.parts?.length && '背包 · ' + kit.parts.join('、'),
+        s.pack && '随身背包 ' + s.pack.used + '/' + s.pack.capacity +
+          (s.pack.used ? ' · ' + s.pack.items.map(i => i.name + ' × ' + i.count).join('、') : ''),
+        !surprise && kit?.parts?.length && '零件箱 · ' + kit.parts.join('、'),
       ].filter(Boolean).join('\n');
       this.node.setAttribute('aria-label', '咔咔的家，' + label + (surprise ? '，收下礼物' : '，查看收纳'));
       this.node.setAttribute('aria-expanded', String(!!this.life.shelf?.drawer));
@@ -121,8 +128,8 @@
       )
         return;
       if (
-        !this.node ||
-        !['nap', 'make', 'garden', 'tend', 'draw', 'home', 'camp', 'meal', 'music', 'tea'].includes(
+        !this.node || (state.action === 'shelter' && state.sky === 'rain') ||
+        !['nap', 'make', 'garden', 'tend', 'draw', 'home', 'camp', 'meal', 'music', 'tea', 'shelter'].includes(
           state.action,
         )
       )

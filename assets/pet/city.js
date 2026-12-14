@@ -128,14 +128,20 @@
                 art.oval(xx, yy, 3.4, 3.4, '#ffdfc1');
           } else {
             for (let i = -3; i <= 3; i++) {
-              const u = i * 6,
-                v = kind === 'grass' ? 5 + 5 * cos(i * 3) : 16 + 5 * cos(i * 2);
+              const u = i * 6, tall = plot.tall && kind === 'flowers';
+              const v = kind === 'grass' ? 5 + 5 * cos(i * 3) :
+                (tall ? (i % 2 ? 10 : 33) : 16) + 5 * cos(i * 2);
               art.line('#579363', 2, u, -1, u + i, -v);
               art.poly('#a3d970', u, -3, u - 6, -10, u + 1, -8);
               if (kind === 'grass' || i % 2) continue;
+              if (tall) {
+                art.poly('#6dbb66', u, -12, u + 7, -20, u + 6, -14);
+                art.poly('#a2d957', u, -16, u - 7, -23, u - 6, -17);
+              }
+              const radius = tall ? 4 : 3, petal = tall ? 3.3 : 2.3;
               for (let n = 0; n < 5; n++) {
                 const angle = n * PI * 0.4;
-                art.oval(u + i + cos(angle) * 3, -v + sin(angle) * 3, 2.3, 2.3, i === 0 ? '#ffe09d' : '#ff92a3');
+                art.oval(u + i + cos(angle) * radius, -v + sin(angle) * radius, petal, petal, i === 0 ? '#ffe09d' : '#ff92a3');
               }
               art.oval(u + i, -v, 2, 2, '#fff4ce');
             }

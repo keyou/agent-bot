@@ -169,7 +169,7 @@
       if (!a || !b) {this.cancelled=true;return;}
       const dx=b.x-a.x,dy=b.y-a.y,distance=hypot(dx,dy),unit=min(a.size,b.size);
       const line=abs(dy)<4 && this.here.el && this.here.el===to.el && this.here.index===to.index;
-      const ctx={dx,dy,distance,unit,line,from:a,to:b};
+      const ctx={dx,dy,distance,unit,line,from:a,to:b,target:to};
       let method=forced || this.choose(this.brain.options('motion',ctx));
       if (this.stage.intent && method==='air') method='rope';
       get('motion',method).compose(this,to,ctx);
@@ -227,8 +227,16 @@
     compose:(s,to,ctx)=>s.fly(to,ctx),
   });
   register('motion','rope',{
-    when:({dy,distance})=>dy< -65 && distance<815,
-    compose:(s,to,{distance})=>{s.add('grapple',clamp(1.8+distance/164,2.2,5.5),{to});s.settle();},
+    when:({from,to,target})=>!!window.AgentBotPetStage.hookPlan(from,target,to),
+    compose:(s,to,ctx)=>{
+      const plan=window.AgentBotPetStage.hookPlan(ctx.from,to,ctx.to);
+      if (!plan) {
+        s.add('ferry',clamp(ctx.distance/205,.8,4.5),{to});
+        return;
+      }
+      s.add('grapple',plan.duration,{to});
+      s.settle();
+    },
   });
   for (const id of ['jet','plane','balloon','rotor']) {
     register('air',id,{render:(scene,...args)=>scene[id](...args)});
@@ -266,19 +274,19 @@
     compose:s=>{
       s.plan.landing=s.here;
       if(!s.here.kind)s.here.kind='shelf';
-      for(const act of acts)s.add('pose',act==='sketch'||act==='watering'?4:act==='joy'||act==='salute'?1.3:2.4,{act});
+      for(const act of acts)s.add('pose',act==='sketch'?4:act==='joy'||act==='salute'?1.3:2.4,{act});
     }
   });
   for(const id of ['grass','flowers','plant','build','magic']) register('skill',id,{
     hat:'explorer',
+    when:stage=>!!stage.pet.life.habitat.site(id),
     site:stage=>stage.pet.life.habitat.site(id),
     compose:s=>{
-      const plot=s.plan.landing.kind==='plot';
-      if (plot) s.move(s.plan.landing);
-      else s.plan.landing=s.here;
+      if (s.plan.landing.kind!=='plot') {s.cancelled=true;return;}
+      s.move(s.plan.landing);
       s.add('pose',1.6,{act:'box'});
-      s.add('pose',4,{act:id==='build'?'push':id==='magic'?'salute':'watering',tree:!plot && id==='plant'});
-      s.add('pose',1.5,{act:'joy',tree:!plot && id==='plant'});
+      s.add('pose',4,{act:id==='build'?'push':id==='magic'?'salute':'watering'});
+      s.add('pose',1.5,{act:'joy'});
     }
   });
   register('skill','summit',{
@@ -390,7 +398,10 @@
     }
   },{when:stage=>stage.holes.length>1,site:stage=>stage.passage()});
   goal('chute','云端跳伞',s=>s.move(s.plan.landing,'chute'),{site:stage=>stage.low()});
-  goal('hook','飞钩攀岩',s=>s.move(s.plan.landing,'rope'),{hat:'climber'});
+  goal('hook','飞钩攀岩',s=>{
+    s.plan.landing=s.stage.hookLanding(s.here.read(),s.plan.port?.el) || s.plan.landing;
+    s.move(s.plan.landing,'rope');
+  },{hat:'climber'});
   goal('jet','火箭背包',s=>{
     if (s.plan.pad && s.plan.pad!==s.plan.landing) s.move(s.plan.pad);
     s.move(s.plan.landing,'jet');

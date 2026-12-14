@@ -1,4 +1,4 @@
-import { conditions, expireWeather, weatherStep, type Winter } from "./Weather.js";
+import { conditions, expireWeather, shelterFor, weatherStep, type Winter } from "./Weather.js";
 import { fresh, type Climate } from "./Climate.js";
 import { cultivate } from "./Cultivation.js";
 import { day, dayNumber, localTime } from "./LocalTime.js";
@@ -6,8 +6,9 @@ import { complete, currentWish, daydream, nextWork, passTime } from "./Wish.js";
 import { expeditionStatus, exploreNearby } from "./Expedition.js";
 import { arrive, evening, feelings, leave, newWorld, returnTrip, trace, type World } from "./World.js";
 import { careForBed, cook, createYard, describeYard, settleYard, yardWork, type Yard } from "./Backyard.js";
-import { expire, snack, stock, withdraw } from "./Supplies.js";
+import { backpack, expire, snack, stock, stow, withdraw } from "./Supplies.js";
 import { readyFor, paid } from "./Pasture.js";
+import { canProduce } from "./Decor.js";
 
 export const minute = 60_000;
 const step = 5 * minute;
@@ -15,6 +16,8 @@ const dayMs = 24 * 60 * minute;
 const cap = (n: number) => Math.max(0, Math.min(100, n));
 export { day };
 export const activities = {
+  work: "在清点物资",
+  duty: "在巡视工作台",
   tea: "在窗边喝下午茶",
   music: "听睡前的小曲",
   snowman: "在雪地里堆雪人",
@@ -50,11 +53,16 @@ export interface Fact {
   at: number;
   kind: string;
   text: string;
+  activity?: string | string[];
+  phase?: string;
+  startedAt?: number;
+  progress?: string;
 }
 export interface Life {
   zone?: string;
   climate?: Climate;
   lastRoutine?: string;
+  inventoryAt?: number;
   overnight?: boolean;
   world: World;
   yard: Yard;
@@ -140,6 +148,8 @@ export function describe(s: Life, now: number) {
   const house = s.level >= 4 ? "观星阁楼" : s.level >= 2 ? "木头小屋" : "纸箱小屋";
   const needed = (["digits", "icons", "flowers"] as const).filter((k) => s[k] < goal[k]);
   const reason: Record<Action, string> = {
+    work: "核对背包和仓库里的存货，数完再出门。",
+    duty: "看看菜畦和食槽，再为下一项工程备料。",
     tea: "忙了一下午，捧着杯子歇一会儿。",
     music: "把声音调小一点，给今天收个尾。",
     snowman: "先滚一个圆肚子，再围上我的红围巾。",
@@ -184,7 +194,7 @@ export function describe(s: Life, now: number) {
   const hour = weather.clock.hour;
   const hot = (weather.feels ?? 0) >= 30;
   const timedMeal = s.action === "meal" && [7, 12, 18].includes(hour);
-  const label = timedMeal
+  let label = timedMeal
     ? hour === 7
       ? "在吃早餐"
       : hour === 12
@@ -195,12 +205,23 @@ export function describe(s: Life, now: number) {
       : s.action === "tea" && hot
         ? "切了一块西瓜消暑"
         : activities[s.action];
-  if (s.action === "shelter" && weather.storm) reason.shelter = "听见雷声了，先到屋檐下躲一躲。";
+  if (s.action === "shelter" && weather.shelter) {
+    const shelter = {
+      rain: [activities.shelter, weather.storm ? "听见雷声了，先到屋檐下躲一躲。" : reason.shelter],
+      snow: ["裹着棉衣看雪", "捧杯热饮，等雪小一点再出门。"],
+      fog: ["在窗边等雾散", "看不清远处的路，等雾散了再去逛逛。"],
+      wind: ["在屋里避风", "风吹得树梢直晃，今天就在屋里歇一歇。"],
+      heat: ["在阴凉处乘凉", "先吃块凉西瓜，太阳没那么晒了再出门。"],
+      cold: ["在屋里取暖", "外面有点冻脚，暖和了再出门。"],
+    } as const;
+    [label, reason.shelter] = shelter[weather.shelter];
+  }
   if (s.action === "tea" && hot) reason.tea = "外面热，坐在阴凉处吃块瓜吧。";
   return {
     ...profile,
     stamina: s.stamina ?? 90,
     stock: stock(s, now),
+    pack: backpack(s),
     wish: currentWish(s, now),
     gifts: world.gifts ?? [],
     kept: world.kept,
@@ -243,8 +264,14 @@ function begin(s: Life, action: Action, at: number, minutes: number) {
 function routine(s: Life, at: number) {
   const { date, time, hour } = localTime(at, s.zone);
   const slot = date + "-" + hour;
-  if (s.lastRoutine === slot) return false;
   const minutes = Number(time.slice(-2));
+  if (s.world.here && hour === 12 && minutes >= 30 && minutes < 50) {
+    if (s.lastRoutine === slot + "-nap") return false;
+    s.lastRoutine = slot + "-nap";
+    begin(s, s.away ? "camp" : "nap", at, 50 - minutes);
+    return true;
+  }
+  if (s.lastRoutine === slot) return false;
   const action =
     minutes < 30 && [7, 12, 18].includes(hour) && s.food < 90
       ? "meal"
@@ -263,7 +290,18 @@ function gardenJob(s: Life, at: number) {
   if (job && job.action !== "clear" && !readyFor(s, job.action, at)) return;
   return job;
 }
-function decide(s: Life, at: number) {
+function canMakeSnowman(s: Life, at: number) {
+  return s.sky === "snow" && s.winter && s.winter.depth >= 28 && !s.winter.figure && s.energy >= 30 &&
+    canProduce(s, "object", at);
+}
+function beginDuty(s: Life, at: number, busy: boolean) {
+  if (!busy && !s.world.pack?.length && at - (s.inventoryAt ?? -Infinity) >= 120 * minute) {
+    s.inventoryAt = at;
+    return begin(s, "work", at, 0.5);
+  }
+  begin(s, "duty", at, 25);
+}
+function decide(s: Life, at: number, busy = false) {
   const { hour } = localTime(at, s.zone);
   const inBed = s.action === "camp" || s.action === "nap";
   s.overnight = hour < 7 || hour >= 23;
@@ -273,7 +311,9 @@ function decide(s: Life, at: number) {
     return snack(s, at) ? begin(s, "meal", at, 5) : begin(s, s.away ? "camp" : "nap", at, 30);
   if (routine(s, at)) return;
   if (s.food < 32) return begin(s, "meal", at, 5);
-  if (s.sky === "rain") return begin(s, "shelter", at, 10);
+  const weather = shelterFor(s, at);
+  if (weather === "snow" && canMakeSnowman(s, at)) return begin(s, "snowman", at, 5);
+  if (weather) return begin(s, "shelter", at, 30);
   if (s.paused) {
     const { action, remaining } = s.paused;
     delete s.paused;
@@ -284,27 +324,38 @@ function decide(s: Life, at: number) {
   if (j?.phase === "moving" || j?.phase === "back" || j?.phase === "out")
     return begin(s, "travel", at, Math.max(5, Math.ceil((j.until - at) / minute)));
   if (j?.phase === "pack") return begin(s, "pack", at, Math.max(5, Math.ceil((j.until - at) / minute)));
-  if (s.sky === "snow" && s.winter && s.winter.depth >= 28 && !s.winter.figure && s.energy >= 30)
-    return begin(s, "snowman", at, 5);
   if (j?.phase === "stay") {
     if (at >= j.until) {
       returnTrip(s, at);
       return;
     }
-    return begin(s, s.action === "explore" ? (s.seed % 2 ? "digits" : "icons") : "explore", at, 30);
+    if (hour < 21) return beginDuty(s, at, busy);
+    return begin(s, "visit", at, 15);
   }
   if (s.away) return begin(s, "home", at, 10);
   const goal = project(s);
   const readyToCraft = s.digits >= goal.digits && s.icons >= goal.icons && s.flowers >= goal.flowers;
 
   if (gardenJob(s, at)) return begin(s, "tend", at, 5);
-  const work = nextWork(s, at);
+  const pending = nextWork(s, at);
+  const searching = at >= (w.retrySearch ?? 0) && !w.pack?.length;
+  const work = !searching && (pending === "digits" || pending === "icons") ? undefined : pending;
   if (work === "draw" && w.wish && !w.wish.drawing && exploreNearby(s, at)) {
     w.wish.drawing = s.until;
     return;
   }
-  if (work) return begin(s, work, at, work === "make" ? 25 : 15);
+  if (work) return begin(s, work, at, work === "make" ? 25 : w.pack && (work === "icons" || work === "digits") ? 5 : 15);
   if (readyToCraft) return begin(s, "craft", at, 25);
+  if (w.here) {
+    if (hour >= 21) return begin(s, "home", at, 15);
+    // Keep the long-term house project moving alongside the visible workshop.
+    if (s.action === "duty") {
+      if (growth(s, at) === 100) return begin(s, "garden", at, 5);
+      if (searching && s.digits < goal.digits) return begin(s, "digits", at, 5);
+      if (searching && s.icons < goal.icons) return begin(s, "icons", at, 5);
+    }
+    return beginDuty(s, at, busy);
+  }
   const trait = character(s);
   const scores: Partial<Record<Action, number>> = {
     digits: s.digits < goal.digits ? 4 : 0,
@@ -328,17 +379,29 @@ function decide(s: Life, at: number) {
   }
   begin(s, "home", at, 10);
 }
-function finish(s: Life, at: number, record: (text: string, kind?: string) => void) {
+const finished: Partial<Record<Action, string>> = {
+  tea: "下午茶", music: "听音乐", meal: "吃饭", snowman: "堆雪人", icons: "收集图标",
+  digits: "拓印数字", travel: "旅行", craft: "制作手工",
+};
+function finish(s: Life, at: number, emit: (fact: Fact) => void, pickedUp = false) {
+  // A timed-out search did not take anything off the page.
+  if (s.world.pack && !pickedUp && (s.action === "digits" || s.action === "icons")) {
+    s.world.retrySearch = at + 60 * minute;
+    return;
+  }
   const goal = project(s);
   if (s.action === "play" && s.world.wish?.drawing === s.until) {
     s.world.wish.drawing = -1;
   }
   const key = s.action;
+  const record = (text: string, kind?: string, activity = finished[key]) =>
+    emit({ at, text, kind: kind ?? (key === "craft" ? "craft-" + s.level : key), activity });
   const milestone =
     key === "digits" || key === "icons" || key === "garden" || key === "draw" || key === "make"
       ? complete(s, key, at)
       : undefined;
-  if (milestone) record(milestone.text, milestone.kind);
+  if (milestone) record(milestone.text, milestone.kind,
+    key === "make" ? "制作礼物" : key === "draw" ? "画画" : undefined);
   switch (s.action) {
     case "tea":
       s.energy = cap(s.energy + 8);
@@ -353,7 +416,7 @@ function finish(s: Life, at: number, record: (text: string, kind?: string) => vo
       record("给今天选了一首晚安曲，听到最后一个音才摘下耳机。");
       break;
     case "snowman":
-      if (s.winter && s.winter.depth >= 15 && !s.winter.figure) {
+      if (s.winter && s.winter.depth >= 15 && !s.winter.figure && canProduce(s, "object", at)) {
         s.winter.figure = { city: s.world.here, built: at, size: 100 };
         s.winter.depth -= 12;
         record("在雪地里滚了两颗雪球，插上树枝，最后把红围巾借给了它。");
@@ -379,16 +442,17 @@ function finish(s: Life, at: number, record: (text: string, kind?: string) => vo
       const job = gardenJob(s, at);
       const fact = job && careForBed(s, job, at, false);
       if (fact && job.action !== "clear") paid(s,job.action,at);
-      if (fact) record(fact.text, fact.kind);
+      if (fact && job) record(fact.text, fact.kind,
+        { sow: "播种", water: "浇水", harvest: "采收", clear: "清理枯叶" }[job.action]);
       break;
     }
     case "digits":
-      s.digits++;
+      if (!pickedUp) s.digits++;
       if (milestone) break;
       record("给数字拓了个印，离" + goal.name + "又近了一步。");
       break;
     case "icons":
-      s.icons++;
+      if (!pickedUp) s.icons++;
       if (milestone) break;
       record("收好一枚图标印章，留着做" + goal.name + "。");
       break;
@@ -396,15 +460,16 @@ function finish(s: Life, at: number, record: (text: string, kind?: string) => vo
       if (growth(s, at) === 100) {
         s.flowers++;
         s.planted = at;
-        record("收下一朵小花，给下一颗种子留了位置。");
+        record("收下一朵小花，给下一颗种子留了位置。", undefined, "采收");
       }
       break;
     case "pack":
     case "travel": {
       if (s.world.journey) {
-        if (s.world.journey.phase === "out") s.trips++;
+        const phase = s.world.journey.phase;
+        if (phase === "out") s.trips++;
         const text = arrive(s, at);
-        if (text) record(text, "journey-" + at);
+        if (text) record(text, "journey-" + at, { out: "旅行", pack: "打包行李", moving: "搬家", back: "旅行归来", stay: "旅行归来" }[phase]);
         break;
       }
       s.trips++;
@@ -438,18 +503,23 @@ function finish(s: Life, at: number, record: (text: string, kind?: string) => vo
       record("在外面搭了帐篷。世界好大，小小的帐篷刚刚好。");
       break;
     case "shelter":
-      record("雨点落在伞上，敲出了好听的节拍。");
+      if (s.sky === "rain") record("雨点落在伞上，敲出了好听的节拍。");
       break;
   }
 }
 // An animation may end in several windows. The first matching action deadline wins.
 export function collect(s: Life, action: "icons" | "digits", until: number, now: number): Fact[] {
   if (s.action !== action || s.until !== until || until <= now) return [];
+  const pickedUp = !!s.world.pack;
+  if (pickedUp) {
+    if (!stow(s, { type: "mark", kind: action, count: 1, at: now })) return [];
+    if (s.world.cabinet) s.world.cabinet.revision++;
+  }
   const events: Fact[] = [];
-  finish(s, now, (text, kind) => {
-    s.feeling = text;
-    events.push({ kind: kind ?? action, text, at: now });
-  });
+  finish(s, now, (fact) => {
+    s.feeling = fact.text;
+    events.push(fact);
+  }, pickedUp);
   for (const event of events) trace(s, event);
   begin(s, s.world.journey ? "explore" : "home", now, 10);
   return events;
@@ -461,28 +531,45 @@ function suspend(s: Life, at: number) {
   )
     s.paused = { action: s.action, remaining: Math.ceil((s.until - at) / minute) };
 }
+function needsShelter(s: Life, weather: ReturnType<typeof shelterFor>) {
+  return !!weather && !["shelter", "craft", "draw", "make", "meal", "tea", "music"].includes(s.action) &&
+    !(s.action === "snowman" && weather === "snow");
+}
 // Respond on the first visible tick even between the five-minute simulation steps.
-export function alignActivity(s: Life, now: number) {
+export function alignActivity(s: Life, now: number, busy = false) {
   const { hour } = localTime(now, s.zone);
   const sleeping = s.action === "camp" || s.action === "nap";
   if (hour < 7 || hour >= 23) {
     if (!sleeping) {
       suspend(s, now);
-      decide(s, now);
+      decide(s, now, busy);
     } else s.overnight = true;
     return;
   }
-  if (sleeping && s.overnight) return decide(s, now);
-  if (s.action === "shelter" && s.sky !== "rain") return decide(s, now);
+  if (sleeping && s.overnight) return decide(s, now, busy);
+  const weather = shelterFor(s, now);
+  if (s.action === "shelter" && !weather) return decide(s, now, busy);
   if (sleeping || ["meal", "tea", "music"].includes(s.action)) return;
-  if (s.sky === "rain" && !["shelter", "craft", "draw", "make"].includes(s.action)) {
+  if (needsShelter(s, weather)) {
     suspend(s, now);
-    decide(s, now);
-  } else if (s.action === "home" || s.action === "visit") routine(s, now);
+    decide(s, now, busy);
+  } else if (["home", "visit", "duty", "shelter"].includes(s.action)) {
+    if (s.energy < 24 || s.food < 32 || (s.stamina ?? 90) < 28) {
+      if (s.energy < 24) begin(s, s.away ? "camp" : "nap", now, 30);
+      else decide(s, now, busy);
+    } else routine(s, now);
+  }
 }
-export function advance(s: Life, now: number): Fact[] {
+export function advance(s: Life, now: number, changed?: (at: number, reset?: boolean) => void, busy = false): Fact[] {
   const events: Fact[] = [];
   if (now < s.at) return events;
+  // A long sleep or spell of bad weather can span many simulation intervals.
+  function endRest(previous: Action, at: number) {
+    if ((previous === "nap" || previous === "camp") && s.action !== "nap" && s.action !== "camp")
+      events.push({ at, kind: "awake", text: "睡醒啦。", activity: previous === "camp" ? "露营" : "睡觉" });
+    if (previous === "shelter" && s.action !== "shelter" && !shelterFor(s, at))
+      events.push({ at, kind: "sheltered", text: "从避风处出来了。", activity: "躲避坏天气" });
+  }
   if (now - s.at > dayMs * 2) {
     delete s.paused;
     settleYard(s, s.at, events);
@@ -499,10 +586,20 @@ export function advance(s: Life, now: number): Fact[] {
         5,
       );
     } else begin(s, "home", s.at, 10);
+    changed?.(s.at, true);
     events.push({ kind: "return", text: "这几天把自己照顾得很好，小屋也收拾好啦。", at: s.at });
+  }
+  // Counting stock is exclusive and shorter than a simulation step. A late
+  // heartbeat still hands the rest of the shift back at the actual deadline.
+  function finishInventory(at: number) {
+    if (s.action !== "work" || at < s.until) return;
+    const end = s.until;
+    begin(s, "duty", end, 24.5);
+    changed?.(end);
   }
   while (s.at + step <= now) {
     const t = (s.at += step);
+    finishInventory(t);
     const weather = weatherStep(s, t, () => random(s));
     if (weather) events.push(weather);
     cultivate(s, t);
@@ -517,10 +614,10 @@ export function advance(s: Life, now: number): Fact[] {
     s.food = cap(s.food - (sleeping ? 0.2 : 1));
     s.curiosity = cap(s.curiosity + 1);
     const { hour } = localTime(t, s.zone);
-    if (t >= s.until || (s.action === "shelter" && s.sky !== "rain")) {
-      finish(s, t, (text, kind) => {
-        s.feeling = text;
-        const fact = { at: t, text, kind: kind ?? (s.action === "craft" ? "craft-" + s.level : s.action) };
+    const shelter = shelterFor(s, t);
+    if (t >= s.until || (s.action === "shelter" && (!shelter || (shelter === "snow" && canMakeSnowman(s, t))))) {
+      finish(s, t, (fact) => {
+        s.feeling = fact.text;
         events.push(fact);
         trace(s, fact);
       });
@@ -529,17 +626,22 @@ export function advance(s: Life, now: number): Fact[] {
       (hour >= 7 &&
         hour < 23 &&
         s.energy >= 15 &&
-        (s.sky !== "rain" ||
-          ["meal", "tea", "music", "craft", "make", "draw", "shelter", "home"].includes(s.action)))
+        !needsShelter(s, shelter))
     )
       continue;
     else suspend(s, t);
-    decide(s, t);
+    const previous = s.action;
+    decide(s, t, busy);
+    endRest(previous, t);
+    changed?.(t);
     if (s.away) settleYard(s, t, events);
   }
+  finishInventory(now);
   expireWeather(s, now);
   expire(s, now);
-  alignActivity(s, now);
+  const beforeAlignment = s.action;
+  alignActivity(s, now, busy);
+  endRest(beforeAlignment, now);
   settleYard(s, now, events);
   const date = day(now, s.zone);
   if (s.daily.date < date) {
@@ -559,7 +661,7 @@ export function interact(s: Life, action: Interaction, now: number): Fact | unde
   if (now - s.lastCare < 5000 || (action === "walk" && s.world.journey)) return;
   if (
     (action === "feed" && s.food >= 95) ||
-    (action === "walk" && (s.energy < 20 || s.sky === "rain")) ||
+    (action === "walk" && (s.energy < 20 || shelterFor(s, now))) ||
     (action === "water" && growth(s, now) === 100)
   )
     return;
@@ -584,7 +686,8 @@ export function interact(s: Life, action: Interaction, now: number): Fact | unde
   }
   if (action === "water") s.planted -= 30 * minute;
   s.feeling = lines[action];
-  const event = { kind: action, at: now, text: lines[action] };
+  const event = { kind: action, at: now, text: lines[action],
+    activity: { feed: "吃点心", pat: "被摸摸头", walk: "一起散步", rest: "一起休息", water: "一起浇水" }[action] };
   trace(s, event);
   return event;
 }

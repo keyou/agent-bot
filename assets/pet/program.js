@@ -39,7 +39,7 @@
       dy = pos ? pos.y - y : 0;
     const moving = !!(pos && (pet.drag || pet.route));
     const env = {
-      sky: pet.world?.visibleSky ?? state.sky ?? 'cloud',
+      sky: weather.sky ?? pet.world?.visibleSky ?? state.sky ?? 'cloud',
       rain: !!weather.rain,
       snow: !!weather.snow,
       sun: !!weather.sun,
@@ -112,6 +112,7 @@
         }
       }
     env.crowded = neighbors.length >= 2;
+    const hours = item.type === 'animal' ? 48 : 24;
     const request = {
       time: t,
       stage,
@@ -122,7 +123,7 @@
       ready: !!item.ready,
       hop: motion?.hop || 0,
       preview: !!preview,
-      age: clamp(24 - (item.remaining ?? 86400000) / 3600000, 0, 24),
+      age: clamp(hours - (item.remaining ?? hours * 3600000) / 3600000, 0, hours),
       feeding,
       offer: feeding && offer ? offer.progress : 0,
       food: feeding ? job.kind || '' : '',

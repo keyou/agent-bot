@@ -92,8 +92,8 @@ test("城市按动作完成施工，打断后沿旧路继续，跨城回执和�
     advanceStep(s, now + index + 10, a, step);
     expect(advanceStep(s, now + index + 10, a, step)).toEqual([]);
   }
-  expect(cityStatus(first)?.built.sort()).toEqual(["build", "flowers", "grass", "magic", "plant"]);
-  expect(cityStatus(first)?.next).toBeUndefined();
+  expect(cityStatus(first)?.built.sort()).toEqual(["build", "flowers", "grass", "plant"]);
+  expect(cityStatus(first)?.next?.kind).toBe("magic");
   expect(JSON.stringify(first.map)).toBe(map);
   enterCity(s, b, now + 25);
   expect(route(s)?.calls).toEqual(["scout", "grass"]);

@@ -10,6 +10,12 @@
   const go=(a,b,t,h=0)=>({
     x:mix(a.x,b.x,smooth(t)),y:mix(a.y,b.y,smooth(t))-arc(t)*h,size:mix(a.size,b.size,smooth(t)),
   });
+  // The rig stretches around its soles and lifts only the swinging foot.
+  function gait(p,cycle,t,run=false) {
+    p.stride=sin(cycle);
+    p.step=cos(cycle)*arc(t);
+    p.squash=(p.squash || 0)+abs(p.step)*(run ? .055 : .03);
+  }
   const ink='#10284d',ice='#abfdff',blue='#2487ff',mint='#11e0cd',gold='#ffba36',red='#ff5462',white='#fffdf5';
   const colors=[gold,blue,mint,'#bb89ff',red];
   const warm=[red,'#ff903d',gold,white];
@@ -57,8 +63,8 @@
       if (t>=1) {p.air=0;return {...b};}
       if (abs(dy)<5 && (walk || abs(dx)<span*3) && abs(a.size-b.size)<8) {
         const cycle=t*PI*2*max(1,Math.round(abs(dx)/24));
-        p.stride=sin(cycle);p.step=cos(cycle)*arc(t);p.air=0;
-        const pos=go(a,b,t);pos.y-=abs(p.step)*3;return pos;
+        gait(p,cycle,t);p.air=0;
+        return go(a,b,t);
       }
       if (abs(dy)>span*1.85 || abs(dx)>span*3.2) {
         const f=phase(t,.13,.87);
@@ -123,7 +129,7 @@
       const t=p.clock-this.start, c=this.ctx;
       const step=this.script.steps.findLast(s=>s.start<=t) || this.script.steps[0];
       if (!this.measure(step)) return null;
-      const a=step.from.read(),b=step.to===step.from?a:step.to.read();
+      const a=step.grapple?.a || step.from.read(),b=step.to===step.from?a:step.to.read();
       if (!a || !b) return null;
       const action=Catalog.get('atom',step.id);
       if (step.filters) {
@@ -161,26 +167,29 @@
       this.box(left,top,w,26,11,'#132742f2','#5b9ab9');
       c.fillStyle=white;c.fillText(text,left+10,top+13,w-18);c.restore();
     }
+    water(a,p,x,y,beat) {
+      if (!(x>0 && x<this.w && y>0 && y<this.h && Math.hypot(x-a.x,y-a.y)<a.size*1.5)) return null;
+      const side=x<a.x?-1:1;
+      p.act='watering';p.faceLeft=side<0;p.beat=beat;p.lookX=.8;p.lookY=.55;
+      // The mouth of the spout is at (48,-19) in the rotated can's frame.
+      const can=PetShow.wateringCan(beat), scale=a.size/200;
+      const sx=a.x+side*scale*(can.x-100+48*cos(can.angle)+19*sin(can.angle));
+      const sy=a.y+scale*(can.y-100+48*sin(can.angle)-19*cos(can.angle));
+      for (let i=0;i<17;i++) {
+        const t=(beat-.22-i*.029)/.18;
+        if (t<0 || t>1) continue;
+        this.dot(mix(sx,x+sin(i*4)*3,t),mix(sy,y,t*t)-arc(t)*2,1.1,1.6,'#65dcff','#247ab7',.5);
+      }
+      return a;
+    }
     pose({a,p,step}) {
+      if (step.act==='watering') return a.plot ? this.water(a,p,a.plot.x,a.plot.y-2,p.beat) : null;
       p.act=step.act;
       if (this.plan.landing.kind==='plot') {
         p.faceLeft=a.direction<0;
         p.lookX=.86;
         p.lookY=.52;
         if (p.act==='push') p.hands=1;
-      }
-      if(step.tree && p.act!=='box'){
-        const c=this.ctx;
-        const growth=p.act==='joy'?1:ramp(p.beat,.25,.88);
-        const x=a.x+(a.x+1.2*a.size>this.w?-1:1)*a.size*.56;
-        c.save();c.translate(x,a.y+a.size*.47);c.scale(a.size/55,a.size/55);
-        this.dot(0,0,12,3,'#74503c');
-        c.scale(growth,growth);
-        this.box(-2,-17,4,18,2,'#6b4323');
-        this.dot(-6,-15,8,6,'#51ae62','#205449',1.4);
-        this.dot(6,-18,8,8,'#85dc73','#205449',1.4);
-        this.dot(-2,-24,8,7,'#b2e67c','#205449',1.4);
-        c.restore();
       }
       if (p.act==='look') p.tilt+=.13;
       else if (p.act==='joy') p.squash=.09*sin(4*PI*p.beat);
@@ -208,17 +217,20 @@
       // A pane may have reflowed after the plan was made.
       if (abs(a.y-b.y)>9) return PetShow.transfer(a,b,u,p);
       const run=step.id==='run',k=u*PI*2*max(1,Math.round(abs(b.x-a.x)/(run?45:33)));
-      const pos=go(a,b,u);
-      p.stride=sin(k);p.step=cos(k)*arc(u);p.lean=dir*(run ? .22:.07)*arc(u);
-      p.lookX=dir;pos.y-=abs(p.step)*(run?5:2);return pos;
+      gait(p,k,u,run);p.lean=dir*(run ? .22:.07)*arc(u);
+      p.lookX=dir;return go(a,b,u);
     }
     run(frame) {return this.walk(frame);}
     skate({a,b,p,u,dir}) {
       if (abs(a.y-b.y)>9) return PetShow.transfer(a,b,u,p);
       const pos=go(a,b,u);
       p.lean=dir*.23*arc(u);p.lookX=dir;
-      this.box(pos.x-18,pos.y+pos.size*.39,36,4,2,gold,ink);
-      for (const side of [-12,12]) this.dot(pos.x+side,pos.y+pos.size*.39+5,3,3,mint,ink);
+      const deploy=ramp(u,0,.1)*ramp(u,1,.9),floor=pos.y+pos.size*.455;
+      if (deploy>0) {
+        pos.y-=9*deploy;
+        this.box(pos.x-18,floor-9*deploy,36,4*deploy,2*deploy,gold,ink);
+        for (const side of [-12,12]) this.dot(pos.x+side,floor-3*deploy,3*deploy,3*deploy,mint,ink);
+      }
       return pos;
     }
     hop({a,b,p,u,dir}) {
@@ -395,28 +407,46 @@
       pos.x+=p.step*4*arc(u);
       return pos;
     }
-    grapple({a,b,p,u,dir}) {
-      const aim=this.port,hook=phase(u,0,.19),release=phase(u,.87,1);
-      const climb=phase(u,.19,.88);
-      const pos=go(a,b,climb);
-      // A rope must lead upward. Use the upper edge of the destination pane if necessary.
-      const overhead=aim.y<=min(a.y,b.y)+5;
-      const x=overhead?aim.x:b.x;
-      const y=overhead?aim.y:0;
-      pos.x+=arc(climb)*sin(climb*2*PI)*min(30,this.w*.04);
-      pos.y+=arc(climb)*min(35,this.h-max(a.y,b.y)-20);
-      p.act='climb';p.air=arc(climb);p.lean=dir*.17*sin(2*PI*climb);
-      p.step=sin(12*PI*climb);p.stride=p.step*.36;p.lookY=-.88;
-      const hx=pos.x+dir*pos.size*.27,hy=pos.y+pos.size*.16;
-      const f=hook*(1-release),ex=mix(hx,x,f),ey=mix(hy,y,f)-arc(f)*min(66,y*.7);
-      const line=[[hx,hy],[(hx+ex)/2,(hy+ey)/2+arc(f)*80,ex,ey]];
+    grapple({a,b,p,u,step}) {
+      if (!window.AgentBotPetStage.supportsHook(step.to,b)) return null;
+      const plan=step.grapple ??= window.KakaPhysics.grapplePlan({...a},{...b});
+      if (!plan) return null;
+      const {hit,side,duration}=plan,t=u*duration;
+      const dx=b.x-plan.b.x,dy=b.y-plan.b.y;
+      // A flying hook cannot steer after a scrolling target. Once caught,
+      // move with the ledge, independently of the starting surface.
+      if (b.size!==plan.b.size || (!step.latched && Math.hypot(dx,dy)>3)) return null;
+      if (t>=hit) step.latched=true;
+      const {pos,hand,tip,lift,mantle}=window.KakaPhysics.grapple(plan,t,this.w,this.h);
+      const shift=ramp(t,hit,plan.pull);
+      const point={x:pos.x+dx*shift,y:pos.y+dy*shift,size:pos.size};
+      if (point.x<0 || point.x>this.w || point.y<0 || point.y>this.h) return null;
+      p.act='climb';p.squash=0;
+      p.air=ramp(lift,0,.1)*(1-mantle);
+      p.lean=-side*.17*p.air*ramp(this.h-point.y,point.size*.46,point.size*.64);
+      p.step=sin(2*PI*lift*Math.ceil(plan.length/74))*p.air;
+      p.stride=p.step*.44;p.lookY=-.9*(1-mantle);p.lookX=side*.65;
+      const release=ramp(mantle,.64,1);
+      p.grip={side,x:mix((hand.x-pos.x)/pos.size,side*.17,release),
+        y:mix((hand.y-pos.y)/pos.size,.3,release)};
+      if (mantle>0) return point;
+      const hx=hand.x+dx*shift,hy=hand.y+dy*shift;
+      const ex=tip.x+(t>=hit?dx:0),ey=tip.y+(t>=hit?dy:0);
+      const nodes=window.KakaPhysics.grappleRope(plan,t,this.w,this.h,{hand:{x:hx,y:hy},tip:{x:ex,y:ey}});
+      const line=[nodes[0]];
+      for (let i=1;i<nodes.length-1;i++) {
+        const [x,y]=nodes[i],[nx,ny]=nodes[i+1];
+        line.push([x,y,(x+nx)/2,(y+ny)/2]);
+      }
+      line.push(nodes.at(-1));
       this.path(line,ink,3.7);this.path(line,'#64d5ff',1.8);
-      this.signal({x,y},phase(u,.19,.39));
-      this.ctx.translate(ex,ey);this.ctx.rotate(dir*(1-f)*PI*2);
-      this.path([[0,7],[0,-8],[6,-8,8,-3,5,1]],ink,6);
-      this.path([[0,7],[0,-8],[6,-8,8,-3,5,1]],gold,3.4);
-      this.dot(0,6,3,3,ice,ink,1);
-      return pos;
+      this.signal({x:ex,y:ey},phase(t,hit,hit+.26));
+      const scale=ramp(t,0,.08)*(1-ramp(lift,.98,1));
+      this.ctx.translate(ex,ey);this.ctx.scale(side*scale,scale);
+      const hook=[[0,0],[0,-4],[0,-10,8,-10,8,0]];
+      this.path(hook,ink,5);this.path(hook,gold,2.8);
+      this.dot(0,0,2.5,2.5,ice,ink,1);
+      return point;
     }
     dive({a,b,p,u}) {
       const down=u<.5;

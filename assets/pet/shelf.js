@@ -1,6 +1,5 @@
 (() => {
   const { min, max, round, abs } = Math;
-  // Only automatic placement needs a shortlist of gaps on the toolbars.
   const rails = {
     top: '.workspace-header',
     chat: '.session-chat-header',
@@ -9,8 +8,9 @@
     files: '.file-toolbar',
     terminal: '.workspace-terminal-header',
   };
-  const { title, paint, air, state } = window.KakaPiece;
+  const { title, paint, preview, air, state, footprint, fieldWidth, timber } = window.KakaPiece;
   const size = 36;
+  const holdToDragMs = 350;
   const panes = {
     messages: '.session-chat-body',
     code: '.content-body',
@@ -88,12 +88,13 @@
     const hit = underneath(x, y);
     return hit && ports.find((port) => port.el.contains(hit));
   }
-  const overlaps = (a, x, y) => abs(a.x - x) < size + 1 && abs(a.y - y) < size + 1;
+  const overlaps = (a, x, y, width = size) =>
+    2 * abs(a.x - x) < (a.width || size) + width + 2 && abs(a.y - y) < size + 1;
   // A full-width paragraph or line box often contains a large blank right margin.
   // Inspect only runs touched by the proposed footprint, never the entire document.
-  function blank(port, x, y) {
+  function blank(port, x, y, width = size) {
     const { box, el } = port;
-    const pad = 18;
+    const pad = width / 2;
     const half = min(17, box.height / 2 - 1);
     if (
       x - pad < max(0, box.left) ||
@@ -103,8 +104,9 @@
     )
       return false;
     const seen = new Set();
+    const columns = width === size ? [0, -17, 17] : [0, 1-pad, pad-1, -34, 34, -17, 17];
     for (const dy of [0, 1 - half, half - 1])
-      for (const dx of [0, 1 - pad, pad - 1]) {
+      for (const dx of columns) {
         const hit = underneath(x + dx, y + dy);
         if (!hit || !el.contains(hit)) return false;
         if (seen.has(hit)) continue;
@@ -129,22 +131,22 @@
       }
     return true;
   }
-  function surfaceSpot(port, x, y, mount) {
+  function surfaceSpot(port, x, y, mount, width = size) {
     const { box, el, name } = port;
     const height = min(34, box.height - 2);
     // Let the cursor reach the edges of a short toolbar without clipping the art.
     if (box.height < 2 * size)
       y = max(box.top + height / 2, min(box.bottom - height / 2, y));
-    if (!blank(port, x, y)) return;
+    if (!blank(port, x, y, width)) return;
     mount ??= [
       name,
       round(((x - box.left) * precision) / box.width),
       round(((y - box.top) * precision) / box.height),
     ];
-    return { el, x, y, height, mount };
+    return { el, x, y, height, mount, width };
   }
-  function scrollSpot(port, x, y, mount) {
-    if (!blank(port, x, y)) return;
+  function scrollSpot(port, x, y, mount, width = size) {
+    if (!blank(port, x, y, width)) return;
     if (!mount) {
       const turn =
         port.name === 'messages' &&
@@ -162,9 +164,9 @@
         turn ? max(0, round(y - turn.getBoundingClientRect().top)) : 0,
       ];
     }
-    return { el: port.el, x, y, mount, height: size };
+    return { el: port.el, x, y, mount, height: size, width };
   }
-  function resolve(ports, mount) {
+  function resolve(ports, mount, width = size) {
     const [name, x, y, scope, turn, offset] = mount;
     const port = ports.find((p) => p.name === name && p.scope === scope);
     if (!port) return;
@@ -173,7 +175,7 @@
       const left = round(box.left + (x * box.width) / precision);
       const top = round(box.top + (y * box.height) / precision);
       if (portAt(ports, left, top) !== port) return;
-      return surfaceSpot(port, left, top, mount);
+      return surfaceSpot(port, left, top, mount, width);
     }
     let top = port.top + y;
     if (turn) {
@@ -183,7 +185,7 @@
       if (!row) return;
       top = row.getBoundingClientRect().top + offset;
     }
-    return scrollSpot(port, round(port.left + x), round(top), mount);
+    return scrollSpot(port, round(port.left + x), round(top), mount, width);
   }
 
   const sameSlot = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -212,7 +214,7 @@
           const x = round((start + end + (2 * i - count + 1) * (size + 2)) / 2);
           const height = min(34, Math.floor(r.height - 2));
           const mount = [name, round((1000 * (x - r.left)) / r.width)];
-          slots.push({ el, x, y, height, mount });
+          slots.push({ el, x, y, height, mount, field: i > 0 && i < count - 1 });
         }
         start = max(start, b.right + (name === 'top' ? 16 : 5));
       }
@@ -228,25 +230,81 @@
     }
     return slots.sort((a, b) => order.get(a) - order.get(b));
   }
+  // Probe a bounded number of visible margins. Never walk the rows of a long file.
+  function openings(ports, occupied) {
+    const result = [];
+    if (!document.elementFromPoint) return result;
+    for (const port of ports) {
+      if (port.fixed && port.name !== 'tabs') continue;
+      const r = port.box;
+      const left = max(0, r.left) + 12, right = min(window.innerWidth, r.right) - 14;
+      const bottom = min(r.bottom, window.innerHeight), top = max(0, r.top);
+      if (right - left < size || bottom - top < size) continue;
+      const points = [];
+      const samples = port.fixed ? [[0.72, 0.5], [0.43, 0.5], [0.94, 0.5], [0.2, 0.5]] :
+        [[1, 0.92], [0.08, 0.76], [0.54, 0.58], [1, 0.24], [0.35, 0.08],
+          [0.42, 0.92], [1, 0.52], [0, 0.35], [1, 0.76], [0.7, 0.4], [1, 0.08]];
+      for (const [u, v] of samples) {
+        if (points.length === 3) break;
+        const y = round(top + 18 + (bottom - top - size) * v);
+        const x = round((left + right) / 2 + (u - 0.5) * max(0, right - left - fieldWidth));
+        if (points.some(p => overlaps(p, x, y, fieldWidth)) || occupied.some(p => overlaps(p, x, y))) continue;
+        const locate = port.fixed ? surfaceSpot : scrollSpot;
+        const field = locate(port, x, y, undefined, fieldWidth);
+        const slot = field || locate(port, x, y);
+        if (!slot) continue;
+        slot.width = size;
+        slot.field = !!field;
+        points.push(slot);
+      }
+      result.push(...points);
+    }
+    return result;
+  }
+  const regions = { messages:'chat', composer:'chat', projects:'tasks', recent:'tasks', navigation:'files' };
+  const region = (name) => regions[name] || name;
+  const fits = (slot, placed, width) => width === size ||
+    (slot.field && ![...placed.values()].some(p => overlaps(p, slot.x, slot.y, width)));
+  function availableSpot(free, placed, width, item = {}) {
+    const usage = new Map();
+    for (const p of placed.values()) {
+      const area = region(p.mount[0]);
+      usage.set(area, (usage.get(area) || 0) + 1);
+    }
+    let best, score = Infinity;
+    for (const slot of free) {
+      if (!fits(slot, placed, width)) continue;
+      const name = slot.mount[0];
+      const cost = (usage.get(region(name)) || 0) * 10 +
+        (slot.mount.length === 6 ? 0 : name === 'tabs' ? 1 : 2) +
+        (name === 'top' && item.kind === 'build' ? 3 : 0) +
+        (item.type === 'animal' && !slot.field ? 3 : 0);
+      if (cost < score) {
+        best = slot;
+        score = cost;
+      }
+    }
+    return best;
+  }
   // Bind the nearest vacancy once per new document. Scrolling must keep that binding.
-  function nearby(item, ports, placed, cache) {
+  function nearby(item, ports, placed, cache, width) {
     const [name, x, y] = item.mount;
     const port = ports.find((p) => p.name === name);
     const key = [item.id, item.at, item.mount, port?.scope].join(':');
     const saved = cache.get(key);
-    if (saved) return resolve(ports, saved);
+    if (saved) return resolve(ports, saved, width);
     const [u, v] = item.point || [];
     const px = u == null ? (port?.left ?? 0) + x : round(u * window.innerWidth / precision);
     const py = v == null ? (port?.top ?? 0) + y : round(v * window.innerHeight / precision);
     const { box } = port || {};
     if (!box) return;
-    const cx = max(box.left + 18, min(px, box.right - 18));
+    const cx = max(box.left + width/2, min(px, box.right - width/2));
     const cy = max(box.top + 18, min(py, box.bottom - 18));
     for (const [dx, dy] of offsets) {
       const tx = round(cx + dx), ty = round(cy + dy);
-      if ([...placed.values()].some((p) => overlaps(p, tx, ty))) continue;
+      if ([...placed.values()].some((p) => overlaps(p, tx, ty, width))) continue;
       if (portAt(ports, tx, ty) !== port) continue;
-      const point = port.fixed ? surfaceSpot(port, tx, ty) : scrollSpot(port, tx, ty);
+      const point = port.fixed ? surfaceSpot(port, tx, ty, undefined, width) : scrollSpot(port, tx, ty, undefined, width);
       if (!point) continue;
       if (cache.size >= 128) cache.delete(cache.keys().next().value);
       cache.set(key, point.mount);
@@ -274,59 +332,39 @@
       .sort(
         (a, b) =>
           Number(!!a.nearby) - Number(!!b.nearby) ||
-          Number(b.moved) - Number(a.moved) ||
+          Number(!!b.moved) - Number(!!a.moved) ||
           Number(pair.has(b)) - Number(pair.has(a)) ||
           Number(!!b.mount) - Number(!!a.mount) ||
+          Number(cache.has('auto:' + b.id)) - Number(cache.has('auto:' + a.id)) ||
+          footprint(b) - footprint(a) ||
           Number(a.type === 'animal') - Number(b.type === 'animal') ||
           Number(previous.has(b.id)) - Number(previous.has(a.id)) ||
           b.at - a.at,
       );
     for (const item of live) {
       let spot;
-      if (item.mount?.length > 2 || anchored.has(item.id)) {
-        const changed = item.nearby || (['code','navigation'].includes(item.mount?.[0]) &&
-          !ports.some((p) => p.name === item.mount[0] && p.scope === item.mount[3]));
-        const point = changed ? nearby(item, ports, placed, cache) :
-          item.mount ? resolve(ports, item.mount) : anchored.get(item.id);
-        if (point && ![...placed.values()].some((a) => overlaps(a, point.x, point.y))) {
-          placed.set(item.id, point);
-          for (const slot of free) if (overlaps(slot, point.x, point.y)) free.delete(slot);
-          continue;
-        }
-        continue;
-      }
-      const assigned = item.mount || cache.get('rail:' + item.id);
-      if (assigned) {
+      const width = footprint(item);
+      const assigned = item.mount || cache.get('auto:' + item.id);
+      if (assigned?.length > 2) {
+        const changed = item.nearby || (['code','navigation'].includes(assigned[0]) &&
+          !ports.some((p) => p.name === assigned[0] && p.scope === assigned[3]));
+        spot = changed ? nearby({ ...item, mount: assigned }, ports, placed, cache, width) :
+          resolve(ports, assigned, width);
+      } else if (assigned) {
         const [name, u] = assigned;
         for (const slot of free) {
-          if (slot.mount[0] !== name) continue;
+          if (slot.mount[0] !== name || !fits(slot, placed, width)) continue;
           if (!spot || abs(slot.mount[1] - u) < abs(spot.mount[1] - u)) spot = slot;
         }
-        if (!spot) continue;
+      } else if (anchored.has(item.id)) {
+        spot = anchored.get(item.id);
+      } else if (!item.moved) {
+        spot = availableSpot(free, placed, width, item);
+        if (spot) cache.set('auto:' + item.id, spot.mount);
       }
-      if (!spot && !item.moved) {
-        const cached = previous.get(item.id);
-        if (cached) spot = slots.find((p) => free.has(p) && sameSlot(p.mount, cached.mount));
-        if (!spot && item.type === 'animal') {
-          // Prefer the middle of an uninterrupted path after stationary pieces have settled.
-          let best = -1;
-          for (const p of free) {
-            const left = slots.some((q) => q.el === p.el && q.x === p.x - 38 && free.has(q));
-            const right = slots.some((q) => q.el === p.el && q.x === p.x + 38 && free.has(q));
-            const score = Number(left) + Number(right);
-            if (score > best) {
-              best = score;
-              spot = p;
-            }
-            if (best === 2) break;
-          }
-        }
-        if (!spot && item.kind === 'build') spot = slots.find((p) => free.has(p) && p.mount[0] !== 'top');
-        spot ||= free.values().next().value;
-      }
-      if (!spot) continue;
-      if (!assigned) cache.set('rail:' + item.id, spot.mount);
-      free.delete(spot);
+      if (!spot || [...placed.values()].some(p => overlaps(p, spot.x, spot.y, width))) continue;
+      spot.width = width;
+      for (const other of free) if (overlaps(other, spot.x, spot.y, width)) free.delete(other);
       placed.set(item.id, spot);
     }
     return { placed, free };
@@ -337,10 +375,52 @@
     parent.append(el);
     return el;
   }
+  function byDay(items) {
+    const days = new Map();
+    for (const item of items) {
+      const date = item.createdDay || new Date(item.at || 0).toISOString().slice(0, 10);
+      if (!days.has(date)) days.set(date, { groups: new Map(), count: 0 });
+      const day = days.get(date);
+      // Generated designs have content-based ids. Equal names need not mean equal artwork.
+      const key = item.kind === 'creation' ? item.id : JSON.stringify([item.kind, item.crop, title(item)]);
+      let group = day.groups.get(key);
+      if (!group) {
+        group = { item, count: 0, stored: 0 };
+        day.groups.set(key, group);
+      }
+      day.count++;
+      group.count++;
+      if (!item.remaining) {
+        group.stored++;
+        if (group.item.remaining) group.item = item;
+      }
+    }
+    return [...days].sort(([a], [b]) => b.localeCompare(a));
+  }
+  function elapsed(ms) {
+    const seconds = Math.floor(ms / 1000);
+    if (!seconds) return '不足 1 秒';
+    const h = Math.floor(seconds / 3600), m = Math.floor(seconds / 60) % 60, s = seconds % 60;
+    return [h && h + ' 小时', m && m + ' 分', (!h && s) && s + ' 秒'].filter(Boolean).join(' ');
+  }
+  function dayHeading(parent, date, today, total, existing) {
+    const heading = existing || node('h3', 'pet-day', parent);
+    heading.dataset.date = date;
+    const [year, month, day] = date.split('-');
+    const ago = (Date.parse(today) - Date.parse(date)) / 86400000;
+    const prefix = ago === 0 ? '今天 · ' : ago === 1 ? '昨天 · ' : '';
+    const stamp = heading.firstChild || node('time', '', heading);
+    stamp.dateTime = date;
+    stamp.textContent = prefix + (year === today?.slice(0, 4) ? '' : year + '年') + Number(month) + '月' + Number(day) + '日';
+    const amount = heading.querySelector('span') || node('span', '', heading);
+    amount.textContent = total;
+    return heading;
+  }
   function center(el, slot) {
     el.style.left = slot.x + 'px';
     el.style.top = slot.y + 'px';
     el.style.height = slot.height + 'px';
+    el.style.width = (slot.width || size) + 'px';
   }
   class Shelf {
     constructor(life) {
@@ -351,6 +431,7 @@
       this.slots = [];
       this.placed = new Map();
       this.bindings = new Map();
+      this.seenPorts = new Set();
       this.free = new Set();
       const { signal } = this.pet.abort;
       const schedule = () => {
@@ -369,7 +450,7 @@
           if (
             this.follows &&
             records.some((r) =>
-              (r.target.parentElement || r.target).closest?.(
+              (r.target.nodeType === 1 ? r.target : r.target.parentElement)?.closest(
                 'workspace-chat,workspace-files,workspace-task-list',
               ),
             )
@@ -393,7 +474,10 @@
         { capture: true, passive: true, signal },
       );
       window.addEventListener('resize', schedule, { signal });
-      window.addEventListener('blur', () => this.cancel(), { signal });
+      window.addEventListener('blur', () => {
+        this.stopPreview();
+        this.cancel();
+      }, { signal });
       document.addEventListener(
         'pointerdown',
         (e) => {
@@ -431,6 +515,7 @@
       this.buttons.clear();
       this.placed.clear();
       this.bindings.clear();
+      this.seenPorts.clear();
       this.free.clear();
       this.slots = [];
       this.items = [];
@@ -449,27 +534,46 @@
           this.items.some((i) => i.remaining && !local.exhibits?.some((p) => p.id === i.id && p.remaining)));
       this.city = local.id;
       this.version = local.revision;
+      this.activityRevision = local.activityRevision;
       this.items = local.exhibits || [];
-      const active = new Set(this.items.filter((p) => p.remaining && !p.mount).map((p) => 'rail:' + p.id));
+      const active = new Set(this.items.filter((p) => p.remaining && !p.mount).map((p) => 'auto:' + p.id));
       for (const key of this.bindings.keys())
-        if (key.startsWith('rail:') && !active.has(key)) this.bindings.delete(key);
+        if (key.startsWith('auto:') && !active.has(key)) this.bindings.delete(key);
       this.redraw = true;
-      this.refresh();
-      if (reload) this.loadAll();
+      this.refresh([...active].some(key => !this.bindings.has(key)));
+      if (reload && this.drawer) {
+        if (this.drawer.dataset.tab === 'works') this.loadAll();
+        else this.reloadWorks = true;
+      }
     }
-    refresh() {
+    refresh(survey = false) {
       if (this.city === null || this.city !== this.life.city || this.pet.hidden) return this.clear();
       if (this.drag) return;
       const app = this.pet.app;
       const slots = vacancies(app);
       const scroll = ports(app);
+      // The file pane can finish opening after the first layout. Only rebalance
+      // provisional pieces on crowded, visible surfaces the first time a pane appears.
+      if (scroll.some(p => !this.seenPorts.has(p.name))) {
+        const visible = new Map(scroll.map(p => [p.name, p]));
+        const used = new Set();
+        for (const [key, mount] of this.bindings) {
+          const port = visible.get(mount[0]);
+          if (!key.startsWith('auto:') || !port) continue;
+          const area = region(mount[0]);
+          if (used.has(area) || (!port.fixed && mount[1] > port.box.width)) this.bindings.delete(key);
+          else used.add(area);
+        }
+        for (const name of visible.keys()) this.seenPorts.add(name);
+        survey = true;
+      }
       const anchored = new Map();
       for (const item of this.items) {
         const mark =
           item.remaining &&
           !item.moved &&
           !item.mount &&
-          item.kind !== 'bed' &&
+          footprint(item) === size &&
           this.life.shop?.sites?.[item.index];
         if (
           !mark ||
@@ -489,12 +593,21 @@
               scrollSpot(port, round(r.right + 24), round(r.top + 9))),
         );
       }
+      if (survey) {
+        const occupied = this.items.flatMap(i => {
+          const p = this.placed.get(i.id);
+          return p && (i.mount || this.bindings.has('auto:' + i.id)) ? [p] : [];
+        });
+        slots.unshift(...openings(scroll, occupied));
+      }
       const { placed, free } = layout(this.items, slots, scroll, anchored, this.placed, this.bindings);
-      this.follows =
-        anchored.size > 0 ||
-        this.items.some((item) => item.remaining && item.mount?.length > 2 && item.mount[0] !== 'top');
+      this.follows = anchored.size > 0 || this.items.some((item) => {
+        const mount = item.mount || this.bindings.get('auto:' + item.id);
+        return item.remaining && mount?.length > 2 && mount[0] !== 'top';
+      });
       this.scroll = scroll;
-      this.slots = [...slots, ...[...placed.values()].filter((s) => s.mount.length > 2)];
+      this.slots = [...slots.filter(s => s.mount.length === 2 || free.has(s)),
+        ...[...placed.values()].filter(s => s.mount.length > 2)];
       this.placed = placed;
       this.free = free;
       // Observe the bars and their immediate controls, never every line of chat or code.
@@ -540,7 +653,7 @@
           };
           this.buttons.set(item.id, b);
         }
-        if (item.type === 'animal') {
+        if (item.type === 'animal' && !item.incubating) {
           b.motion ||= { dir: 1, dx: 0 };
           if (!this.canWalk(slot, b.motion.dx, item.id) || this.pet.quiet) {
             b.motion.dx = 0;
@@ -548,7 +661,13 @@
           }
           b.classList.toggle('is-passing', this.passing(slot, b.motion.dx, item.id));
           center(b, { ...slot, x: slot.x + b.motion.dx });
-        } else center(b, slot);
+        } else {
+          if (b.motion) {
+            delete b.motion;
+            b.classList.remove('is-passing');
+          }
+          center(b, slot);
+        }
         if (this.redraw || fresh)
           paint(b.firstChild, this.life, item, this.pet.quiet ? 0 : this.pet.clock, b.motion);
       }
@@ -561,43 +680,220 @@
       this.redraw = false;
       if (this.drawer) this.contents();
     }
+    openSlot(slot) {
+      const current = slot.mount.length === 2
+        ? [...this.free].find(s => sameSlot(s.mount, slot.mount))
+        : resolve(this.scroll, slot.mount);
+      if (current?.el === slot.el && ![...this.placed.values()].some(p => overlaps(p, current.x, current.y)))
+        return current;
+    }
     toggle() {
       if (this.drawer) return this.close();
-      this.refresh();
-      this.drawer = node('section', 'pet-storage', document.body);
-      this.drawer.setAttribute('aria-label', '咔咔的家');
+      this.refresh(true);
+      const panel = this.drawer = node('section', 'pet-storage', document.body);
+      panel.setAttribute('aria-label', '咔咔的家');
+      const head = node('header', '', panel);
+      node('strong', '', head).textContent = '咔咔的家';
+      node('span', '', head);
+      const close = node('button', '', head);
+      close.type = 'button';
+      close.textContent = '×';
+      close.setAttribute('aria-label', '关闭咔咔的家');
+      close.onclick = () => {
+        this.close();
+        this.life.sill.node.focus({ preventScroll: true });
+      };
+      const tabs = node('nav', 'pet-home-tabs', panel);
+      tabs.setAttribute('role', 'tablist');
+      tabs.setAttribute('aria-label', '咔咔的家');
+      const views = ['works', 'achievements'];
+      const select = key => {
+        clearInterval(this.activityTimer);
+        this.stopPreview();
+        panel.dataset.tab = key;
+        for (const tab of tabs.children) {
+          const active = tab.dataset.view === key;
+          tab.setAttribute('aria-selected', String(active));
+          tab.tabIndex = active ? 0 : -1;
+          panel.querySelector('#pet-' + tab.dataset.view).hidden = !active;
+        }
+        this.contents();
+        if (key === 'achievements') this.activityTimer = setInterval(() => {
+          if (this.liveTime?.show !== this.pet.show) this.contents();
+          else this.updateElapsed();
+        }, 1000);
+        if (key === 'works' && this.reloadWorks) this.loadAll();
+        tabs.querySelector('[aria-selected=true]').focus({ preventScroll: true });
+      };
+      for (const key of views) {
+        const tab = node('button', '', tabs);
+        tab.type = 'button';
+        tab.dataset.view = key;
+        tab.id = 'pet-tab-' + key;
+        tab.textContent = key === 'works' ? '作品' : '每日活动';
+        tab.setAttribute('role', 'tab');
+        tab.setAttribute('aria-controls', 'pet-' + key);
+        tab.onclick = () => select(key);
+        tab.onkeydown = e => {
+          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          select(e.key === 'Home' ? views[0] : e.key === 'End' ? views[1] : views[1 - views.indexOf(key)]);
+        };
+        const view = node('section', 'pet-home-view', panel);
+        view.id = 'pet-' + key;
+        view.setAttribute('role', 'tabpanel');
+        view.setAttribute('aria-labelledby', tab.id);
+        if (key === 'achievements') view.tabIndex = 0;
+      }
       this.life.sill.node.setAttribute('aria-expanded', 'true');
-      this.contents();
+      select('works');
       this.loadAll();
-      this.drawer.querySelector('button')?.focus({ preventScroll: true });
     }
     close() {
       if (!this.drawer) return;
+      clearInterval(this.activityTimer);
+      this.liveTime = null;
+      this.stopPreview();
+      if (this.drag) this.cancel();
       this.drawer.remove();
       this.drawer = null;
+      this.reloadWorks = false;
+      this.history = null;
       this.all = null;
       this.life.sill.node?.setAttribute('aria-expanded', 'false');
     }
     async loadAll() {
       const panel = this.drawer;
+      this.reloadWorks = false;
+      const token = this.loading = {};
       try {
         const data = await this.life.request({ op: 'collection' });
-        if (this.drawer !== panel || data.version < this.version) return;
+        if (this.drawer !== panel || this.loading !== token || data.version < this.version) return;
         if (data.version > this.version) this.life.resume();
         this.all = data.items;
+        delete panel.dataset.error;
       } catch {
-        if (this.drawer !== panel) return;
-        this.all = [];
+        if (this.drawer !== panel || this.loading !== token) return;
+        this.all ||= [];
         this.drawer.dataset.error = 'true';
       }
       if (!this.drag) this.contents();
     }
+    updateElapsed() {
+      const live = this.liveTime;
+      if (!live || !live.el.isConnected) return;
+      const text = live.prefix + elapsed(live.ms + performance.now() - live.at);
+      if (live.el.textContent !== text) live.el.textContent = text;
+    }
+    async achievements(view, today) {
+      if (this.history?.pending) return;
+      const revision = this.activityRevision;
+      if (!this.history || (this.history.failedAt ?? this.history.revision) < revision ||
+          (!this.history.error && this.history.today !== today)) {
+        const previous = this.history;
+        this.history = { pending: true };
+        if (!view.childNodes.length) node('p', '', view).textContent = '正在整理每日活动…';
+        try {
+          const data = await this.life.request({ op: 'achievements', after: previous?.revision });
+          if (!this.drawer?.contains(view)) return;
+          const days = previous?.days || new Map();
+          for (const row of data.rows) {
+            if (!days.has(row.date)) days.set(row.date, new Map());
+            days.get(row.date).set(row.activity, row);
+          }
+          this.history = { days, today, current: data.current, at: performance.now(), revision: data.revision };
+        } catch {
+          if (!this.drawer?.contains(view)) return;
+          this.history = { ...previous, failedAt: revision, error: true };
+        }
+      }
+      const { current, error } = this.history;
+      const show = this.pet.show;
+      const cue = show?.directive;
+      const creating = this.life.atelier?.busy;
+      const action = creating ? 'AI 创作' : cue?.activity;
+      const key = [this.history.revision, today, error, current?.activity, action, cue?.id, cue?.index].join('/');
+      if (view.dataset.key === key) return this.updateElapsed();
+      view.dataset.key = key;
+      this.liveTime = null;
+      const days = new Map(this.history.days);
+      const at = performance.now();
+      const include = (date, activity, ms, live) => {
+        const entries = new Map(days.get(date));
+        const prior = entries.get(activity);
+        entries.set(activity, {
+          activity, live, count: (prior?.count || 0) + 1,
+          durationMs: (prior?.durationMs || 0) + Math.max(0, ms), untimed: prior?.untimed || 0,
+        });
+        days.set(date, entries);
+      };
+      if (current) {
+        // While a job is on screen, pause the underlying routine. Only a
+        // successful receipt turns this provisional activity into history.
+        const busy = creating ? this.life.atelier.elapsed * 1000 : action ? (this.pet.clock - show.start) * 1000 : 0;
+        if (current.activity !== action)
+          include(current.date, current.activity, current.durationMs + at - this.history.at - busy, !action);
+        if (action) include(current.date, action, busy, true);
+      }
+      const scroll = view.scrollTop;
+      view.replaceChildren();
+      if (error) {
+        const note = node('p', '', view);
+        note.textContent = '暂时无法更新每日活动。';
+        const retry = node('button', '', note);
+        retry.textContent = '重试';
+        retry.type = 'button';
+        retry.onclick = () => {
+          this.history = null;
+          this.contents();
+        };
+      }
+      if (!error && !days.has(today)) {
+        node('p', 'pet-day-empty', view).textContent = '今天还没有活动记录。';
+      }
+      for (const date of [...days.keys()].sort().reverse()) {
+        const entries = [...days.get(date).values()].sort((a, b) => Number(!!b.live) - Number(!!a.live) ||
+          b.count - a.count || b.durationMs - a.durationMs);
+        const total = entries.reduce((sum, item) => sum + item.count, 0);
+        dayHeading(view, date, today, total + ' 次');
+        const list = node('ul', 'pet-day-list', view);
+        for (const { activity, count, durationMs, untimed, live } of entries) {
+          const row = node('li', '', list);
+          node('span', '', row).textContent = activity;
+          node('strong', '', row).textContent = count ? count + ' 次' : '未完成';
+          const time = node('small', '', row);
+          const prefix = untimed ? '已计时 ' : '总时长 ';
+          if (untimed) time.title = '有 ' + untimed + ' 次旧记录未计时';
+          if (live) {
+            row.dataset.active = 'true';
+            this.liveTime = { el: time, prefix: '进行中 · ' + (untimed ? '已计时 ' : ''), ms: durationMs, at, show };
+            this.updateElapsed();
+          } else {
+            time.textContent = durationMs == null || (untimed && untimed === count && !durationMs)
+              ? '未计时' : prefix + elapsed(durationMs);
+          }
+        }
+      }
+      view.scrollTop = scroll;
+    }
     contents() {
       const panel = this.drawer;
       const r = this.life.sill.node.getBoundingClientRect();
-      panel.style.right =
-        max(6, min(window.innerWidth - panel.offsetWidth - 6, window.innerWidth - r.right)) + 'px';
+      const width = panel.offsetWidth;
+      panel.style.left = max(8, min(window.innerWidth - width - 8, (r.left + r.right - width) / 2)) + 'px';
       panel.style.top = r.bottom + 6 + 'px';
+      panel.style.maxHeight = 'min(600px, calc(100dvh - ' + (r.bottom + 14) + 'px))';
+      const today = this.life.state?.weather?.clock?.date || this.life.state?.daily?.date;
+      const stamina = Math.round(this.life.state?.stamina ?? 90);
+      const energy = panel.querySelector('header span');
+      const value = '体力 ' + stamina + ' / 100';
+      if (energy.textContent !== value) energy.textContent = value;
+      if (panel.dataset.tab === 'achievements') {
+        this.achievements(panel.querySelector('#pet-achievements'), today);
+        return;
+      }
+      const works = panel.querySelector('#pet-works');
       const available = new Map(this.all?.map((item) => [item.id, item]));
       for (const item of this.items) available.set(item.id, item);
       const stored = [...available.values()].sort(
@@ -605,34 +901,32 @@
       );
       const weather = air(this.life);
       const stock = this.life.state?.stock || [];
-      const stamina = Math.round(this.life.state?.stamina ?? 90);
+      const pack = this.life.state?.pack;
+      const parts = [...(this.life.shop?.parts || [])];
+      if (this.life.state?.icons) parts.push('图标印章 × ' + this.life.state.icons);
+      if (this.life.state?.digits) parts.push('数字拓印 × ' + this.life.state.digits);
       const atelier = this.life.atelier;
+      let grid = works.querySelector('div');
+      const gallery = JSON.stringify([this.version, !!this.all, today,
+        ...stored.map(item => [item.id, item.createdDay, state(item, weather, this.pet.clock)])]);
       const key = JSON.stringify([
-        this.version,
-        stamina,
+        panel.dataset.error,
+        pack, parts,
         atelier?.enabled && [atelier.detail, atelier.step, atelier.elapsed, atelier.used],
         stock.map(({kind, count, remaining}) => [kind, count, Math.ceil(remaining / 60000)]),
         !!this.free.size,
-        !!this.all,
-        ...stored.map((item) => [item.id, state(item, weather, this.pet.clock)]),
       ]);
-      if (panel.dataset.key === key) return;
+      if (panel.dataset.key === key && grid?.dataset.key === gallery) return;
       panel.dataset.key = key;
-      const scroll = panel.querySelector('div')?.scrollTop || 0;
-      const focus = document.activeElement?.dataset?.id;
-      panel.replaceChildren();
-      const head = node('header', '', panel);
-      node('strong', '', head).textContent = '咔咔的家';
-      node('span', '', head).textContent = '体力 ' + stamina + ' / 100';
-      const close = node('button', '', head);
-      close.type = 'button';
-      close.textContent = '×';
-      close.setAttribute('aria-label', '关闭收纳');
-      close.onclick = () => {
-        this.close();
-        this.life.sill.node.focus({ preventScroll: true });
-      };
-      const supplies = node('section', 'pet-stock', panel);
+      const info = works.querySelector('.pet-inventory') || node('section', 'pet-inventory', works);
+      info.replaceChildren();
+      if (pack) {
+        const carried = node('section', 'pet-stock', info);
+        node('strong', '', carried).textContent = '随身背包 ' + pack.used + ' / ' + pack.capacity;
+        if (!pack.used) node('small', '', carried).textContent = '空背包';
+        for (const item of pack.items) node('span', '', carried).textContent = item.name + ' × ' + item.count;
+      }
+      const supplies = node('section', 'pet-stock', info);
       node('strong', '', supplies).textContent = '储物间';
       if (!stock.length) node('small', '', supplies).textContent = '还没带回物资';
       for (const lot of stock) {
@@ -641,8 +935,13 @@
         const t = Math.ceil(lot.remaining / 60000);
         row.title = '最早一批还可用 ' + (t >= 60 ? Math.floor(t / 60) + ' 小时 ' : '') + (t % 60) + ' 分钟';
       }
+      if (parts.length) {
+        const bin = node('section', 'pet-stock', info);
+        node('strong', '', bin).textContent = '零件与拓印';
+        for (const part of parts) node('span', '', bin).textContent = part;
+      }
       if (atelier?.enabled) {
-        const work = node('section','pet-atelier',panel);
+        const work = node('section','pet-atelier',info);
         work.setAttribute('role','status');
         node('strong','',work).textContent = atelier.busy ? this.life.creationLabel : atelier.detail;
         node('small','',work).textContent = this.life.creationDetail;
@@ -654,38 +953,116 @@
         }
         work.title = '所需物资 · ' + atelier.recipe.join('、');
       }
-      const note = node('p', '', panel);
+      const note = node('p', '', info);
+      const coarse = window.matchMedia?.('(pointer: coarse)').matches;
       note.textContent = panel.dataset.error
         ? '暂时只能查看当前任务的作品。'
         : !stored.length
           ? this.all
-            ? '作品会在一天后回家，也可以拖回这里。'
+            ? '动物在 48 小时后回家，其他作品在 24 小时后回家。'
             : '正在整理作品…'
           : this.free.size
-            ? '作品 ' + stored.length + ' · 点击或拖到空白处摆放'
-            : '作品 ' + stored.length + ' · 拖到工作台空白处摆放';
-      const grid = node('div', '', panel);
-      for (const item of stored) {
-        const b = node('button', '', grid);
+            ? '作品 ' + stored.length + (coarse ? ' · 轻点摆放，长按拖动' : ' · 点击或拖到空白处摆放')
+            : '作品 ' + stored.length + (coarse ? ' · 长按拖到工作台空白处摆放' : ' · 拖到工作台空白处摆放');
+      if (stored.length && !coarse && !this.pet.reduced.matches && !this.pet.paused)
+        note.textContent += ' · 悬停预览生命周期';
+      if (!grid) {
+        grid = node('div', '', works);
+        // Keep native momentum scrolling until a long press takes ownership of the touch.
+        grid.addEventListener('touchmove', (e) => {
+          if (this.drag?.held && e.touches.length === 1 && e.cancelable) e.preventDefault();
+        }, { passive: false });
+      }
+      // Stock and job updates must not detach the playing canvas or reset the scroll position.
+      if (grid.dataset.key === gallery) return;
+      grid.dataset.key = gallery;
+      const cards = new Map([...grid.children].map(b => [b.dataset.id || b.dataset.date, b]));
+      let index = 0;
+      for (const [date, day] of byDay(stored)) {
+        const heading = dayHeading(grid, date, today, day.count + ' 件', cards.get(date));
+        cards.delete(date);
+        if (grid.children[index] !== heading) grid.insertBefore(heading, grid.children[index]);
+        index++;
+        for (const group of day.groups.values()) {
+          this.card(grid, index++, group, cards);
+        }
+      }
+      for (const b of cards.values()) {
+        if (this.reel?.button === b) this.stopPreview();
+        b.remove();
+      }
+    }
+    card(grid, index, { item, count, stored }, cards) {
+      const b = cards.get(item.id) || node('button', '', grid);
+      cards.delete(item.id);
+      if (grid.children[index] !== b) grid.insertBefore(b, grid.children[index]);
+      if (!b.firstChild) {
         b.type = 'button';
         b.dataset.id = item.id;
-        b.dataset.stored = String(!item.remaining);
-        paint(node('canvas', '', b), this.life, item, 0, null, true);
+        node('canvas', '', b);
         node('span', '', b).textContent = title(item);
-        node('small', '', b).textContent = state(item, weather, this.pet.clock);
-        b.title =
-          title(item) +
-          ' · ' +
-          (item.remaining ? '重新放置' : '从家里取出');
-        b.onpointerdown = (e) => this.begin(e, item.id, true);
-        b.onclick = () => {
-          this.refresh();
-          const slot = this.free.values().next().value || this.placed.get(item.id);
-          if (slot) this.save(item.id, slot.mount, true);
-        };
-        if (item.id === focus) b.focus({ preventScroll: true });
+        node('small', '', b);
+        if (item.kind === 'creation') {
+          const badge = node('strong', 'pet-creation-badge', b);
+          badge.textContent = 'AI';
+          badge.setAttribute('aria-hidden', 'true');
+          b.setAttribute('aria-description', 'AI 创作');
+        }
       }
-      grid.scrollTop = scroll;
+      b.dataset.stored = String(!item.remaining);
+      let badge = b.querySelector('.pet-piece-count');
+      if (count > 1) {
+        badge ||= node('strong', 'pet-piece-count', b);
+        badge.textContent = '×' + count;
+        badge.dataset.storedCount = stored < count ? String(stored) : '';
+        badge.setAttribute('aria-label', '共 ' + count + ' 件，已收纳 ' + stored + ' 件');
+      } else badge?.remove();
+      if (this.reel?.button === b) this.reel.item = item;
+      else this.thumbnail(b, item);
+      b.onpointerenter = e => {
+        if (e.pointerType === 'mouse' || e.pointerType === 'pen') this.startPreview(b, item);
+      };
+      b.onpointerleave = b.onpointercancel = () => {
+        if (this.reel?.button === b) this.stopPreview();
+      };
+      b.onpointerdown = (e) => this.begin(e, item.id, true);
+      b.onclick = () => {
+        this.refresh(true);
+        const slot = availableSpot(this.free, this.placed, footprint(item), item) || this.placed.get(item.id);
+        if (slot) this.save(item.id, slot.mount, true);
+      };
+    }
+    thumbnail(b, item) {
+      paint(b.firstChild, this.life, item, 0, null, true);
+      const stored = Number(b.querySelector('.pet-piece-count')?.dataset.storedCount);
+      b.querySelector('small').textContent = stored ? '已收纳 ' + stored + ' 件' : state(item, air(this.life), this.pet.clock);
+      b.title = [title(item), item.kind === 'creation' && 'AI 创作', item.remaining ? '重新放置' : '从家里取出']
+        .filter(Boolean).join(' · ');
+    }
+    startPreview(button, item) {
+      if (this.drag || this.pet.reduced.matches || this.pet.paused || this.reel?.button === button) return;
+      this.stopPreview();
+      button.title = '';
+      button.dataset.preview = 'true';
+      this.reel = { button, item, label: button.querySelector('small'), start: this.pet.clock, painted: -Infinity };
+      this.playPreview(this.pet.clock);
+    }
+    playPreview(t) {
+      const reel = this.reel;
+      if (this.pet.reduced.matches || this.pet.paused) return this.stopPreview();
+      if (t - reel.painted < 1 / 30) return;
+      reel.painted = t;
+      const frame = preview(reel.button.firstChild, this.life, reel.item, t - reel.start);
+      if (reel.label.textContent !== frame.label) reel.label.textContent = frame.label;
+      reel.button.style.setProperty('--played', frame.fraction);
+    }
+    stopPreview() {
+      if (!this.reel) return;
+      const { button, item } = this.reel;
+      this.reel = null;
+      delete button.dataset.preview;
+      button.style.removeProperty('--played');
+      this.thumbnail(button, item);
     }
     async grow(kind, ref) {
       const city = this.life.city;
@@ -697,7 +1074,8 @@
           ? this.dropAt(round(near.root), round(near.base - 18))
           : null;
       try {
-        const data = await this.life.request({ op: 'nature', kind, target: target?.mount });
+        const durationMs = this.pet.show && Math.round(Math.max(0, this.pet.clock - this.pet.show.start) * 1000);
+        const data = await this.life.request({ op: 'nature', kind, target: target?.mount, durationMs: durationMs || 0 });
         if (!this.pet.abort.signal.aborted && city === this.life.city) this.life.receive(data);
       } catch {
         if (!this.pet.abort.signal.aborted) this.life.resume();
@@ -733,6 +1111,10 @@
       if ([...this.placed.values()].some((slot) => overlaps(slot, x, y))) return;
       return scrollSpot(port, x, y);
     }
+    visibleTarget(item, slot, b) {
+      return b?.isConnected && !b.hidden && slot.el.isConnected && window.KakaPiece.opacity(item) === 1 &&
+        (!document.elementFromPoint || document.elementFromPoint(slot.x, slot.y) === b);
+    }
     pasture(mounts) {
       if (!this.city || this.drawer || this.drag || this.pending || this.version == null) return;
       const weather = air(this.life);
@@ -742,28 +1124,41 @@
         if (!slot) continue;
         if (item.type === 'animal') {
           const motion = this.buttons.get(item.id)?.motion;
+          const phase = state(item, weather, this.pet.clock);
           if (!motion || this.passing(slot, motion.dx, item.id) ||
-              ['熟睡', '打盹'].includes(state(item, weather, this.pet.clock))) continue;
-        } else if (!item.ready) continue;
+              phase === '熟睡' || (phase === '打盹' && !weather.shelter)) continue;
+        } else if (item.type !== 'plant' && item.kind !== 'factory') continue;
+        else if ((!item.ready || timber(item)) && !this.visibleTarget(item, slot, this.buttons.get(item.id))) continue;
         visible.push(item.id);
       }
       // Leave a space for a visitor when the first crop ripens.
       const reserve = this.items.some((i) => i.type === 'animal' && this.placed.has(i.id)) ? 0 : 1;
-      const slots = [...this.free];
-      const room = slots.find((s) => slots.some((q) => s.el === q.el && q.x === s.x - 38));
-      const gap = this.free.size > reserve ? (room || slots[0]).mount :
+      const gap = this.free.size > reserve ? availableSpot(this.free, this.placed, size)?.mount :
         mounts.find(([, mount, used]) => !used && mount.length === 6)?.[1];
+      const field = availableSpot(this.free, this.placed, fieldWidth)?.mount ?? null;
       const home = this.life.sill.node?.getBoundingClientRect();
-      return { visible: visible.slice(0, 64), revision: this.version, gap,
-        home: !!home?.width, indoors: !!(weather.rain || weather.snow) };
+      return { shifts: true, visible: visible.slice(0, 64), revision: this.version, gap, field,
+        home: !!home?.width, indoors: weather.shelter };
     }
     farmTarget(job, id) {
-      const item = this.items.find((i) => i.id === id);
+      const logging = job.kind === 'wood' && (job.op === 'shift' || job.op === 'harvest');
+      if (logging && (!job.plant || id !== job.plant)) return;
       const trail = id === 'trail' && this.life.terrain.find(job.trail);
+      if (job.prospect && (!trail || trail.type !== job.prospect.type || this.life.imprints.marked(trail) ||
+          (trail.type === 'text' ? !trail.word : !window.AgentBotPetStage.prototype.canBorrow(trail.el)))) return;
+      const row = trail?.row;
+      const foothold = row?.ref((row.a + row.b) / 2);
       const read = () => {
         if (this.drag || this.drawer || this.pending || this.version !== job.revision ||
-            this.life.city !== job.city || ((job.op !== 'feed' || job.plant) &&
+            this.life.city !== job.city || (job.op !== 'unload' && (job.op !== 'feed' || job.plant) &&
             ['rain', 'snow'].includes(this.pet.world.visibleSky))) return null;
+        if (id === 'door') {
+          const svg = this.life.sill.scene?.querySelector('svg');
+          const box = svg?.getBoundingClientRect();
+          if (!box?.width || !box.height || !svg.isConnected) return null;
+          const scale = min(box.width / 110, box.height / 42);
+          return { x: box.left + box.width/2 - 26*scale, y: box.top + box.height/2 + 8*scale };
+        }
         if (id === 'home') {
           const box = this.life.sill.node?.getBoundingClientRect();
           return box?.width ? { x: box.left + min(22,box.width/2), y: box.top + box.height/2 } : null;
@@ -771,62 +1166,82 @@
         if (id === 'trail') {
           const box = trail?.read();
           if (!box || box.top < 0 || box.top > window.innerHeight - 10) return null;
-          return { x: max(18,min(box.left + box.width/2,window.innerWidth - 18)), y:max(20,box.top-10) };
+          if (job.prospect) {
+            if (box.left < 0 || box.right > window.innerWidth || box.top < 38 ||
+                box.bottom > window.innerHeight || this.life.imprints.marked(trail)) return null;
+            return { x: box.left + box.width / 2, y: box.top - 13.5, box };
+          }
+          const top = foothold?.read();
+          if (foothold && !top) return null;
+          return { x: max(18,min(box.left + box.width/2,window.innerWidth - 18)),
+            y:max(20,top ? top.y + top.size*.455 - 13.5 : box.top-13.5) };
         }
         if (id) {
+          const item = this.items.find((i) => i.id === id);
           const slot = this.placed.get(id);
           const b = this.buttons.get(id);
-          if (!slot || !b || !item || b.matches(':hover,:focus') ||
-              (id === job.plant ? !item.ready : !b.motion || item.full || item.wear >= 0.62)) return null;
+          if (!slot || !b?.isConnected || !item || b.matches(':hover,:focus')) return null;
+          if (logging) {
+            if (!timber(item) || !item.ready || !this.visibleTarget(item, slot, b)) return null;
+          } else if (job.op === 'water' || job.station === id) {
+            if (item.kind !== (job.station === id ? 'factory' : job.kind ?? 'bloom') ||
+                !this.visibleTarget(item, slot, b)) return null;
+          } else if (id === job.plant ? !item.ready : !b.motion || item.full || item.wear >= 0.62) return null;
           return { x: slot.x + (b.motion?.dx || 0), y: slot.y };
         }
-        if (job.gap.length === 2) return [...this.free].find((slot) => sameSlot(slot.mount, job.gap));
-        const slot = resolve(this.scroll, job.gap);
-        if (slot && ![...this.placed.values()].some((p) => overlaps(p, slot.x, slot.y))) return slot;
+        const width = footprint(job);
+        if (job.gap.length === 2) {
+          const slot = [...this.free].find(s => sameSlot(s.mount, job.gap));
+          if (slot && fits(slot, this.placed, width)) return { ...slot, width };
+          return;
+        }
+        const slot = resolve(this.scroll, job.gap, width);
+        if (slot && ![...this.placed.values()].some((p) => overlaps(p, slot.x, slot.y, width))) return slot;
       };
       const target = read();
       if (!target) return;
       const room = (x) => [...this.free].some((p) => abs(p.x - x) < 16 && abs(p.y - target.y) < 4);
-      const dir = target.x < 57 || (id !== 'home' && !room(target.x - 38) && room(target.x + 38)) ? -1 : 1;
+      const occupied = x => [...this.placed.values()].some(p => abs(p.x-x) < 29 && abs(p.y-target.y) < 28);
+      const right = target.x + 32, left = target.x - 32;
+      const dir = target.x < 57 || (id !== 'home' && id !== 'door' && right < window.innerWidth - 17 &&
+        ((!occupied(right) && occupied(left)) || (!room(target.x - 38) && room(target.x + 38)))) ? -1 : 1;
       return {
         kind: 'shelf', dir, target: read,
+        ...(job.prospect ? { rock: trail, el: trail.el } : {}),
         read: () => {
           const spot = read();
-          return spot && { x: spot.x - dir * 32, y: max(18, spot.y - 2), size: 34 };
+          return spot && { x: max(17,min(spot.x - dir * (id === 'door' ? 39 : 32),window.innerWidth-17)),
+            y: max(18, spot.y - (id === 'door' ? 7 : 2)), size: 34 };
         },
       };
     }
     dropAt(x, y, id, available = ports(this.pet.app)) {
       const port = portAt(available, x, y);
       if (!port) return;
-      const spot = port.fixed ? surfaceSpot(port, x, y) : scrollSpot(port, x, y);
+      const width = footprint(this.items.find(i => i.id === id) || this.all?.find(i => i.id === id));
+      const spot = port.fixed ? surfaceSpot(port, x, y, undefined, width) : scrollSpot(port, x, y, undefined, width);
       if (!spot) return;
       for (const [key, box] of this.placed)
-        if (key !== id && overlaps(box, spot.x, spot.y)) return;
+        if (key !== id && overlaps(box, spot.x, spot.y, width)) return;
       return spot;
     }
     begin(e, id, fromStorage = false) {
       if (e.button !== 0 || this.drag || this.pending || e.isPrimary === false) return;
-      this.refresh();
+      this.stopPreview();
+      const touch = fromStorage && e.pointerType === 'touch';
+      if (!touch) this.refresh();
       const original = fromStorage ? e.currentTarget : this.buttons.get(id);
       if (!original || !original.isConnected) return;
-      const b = fromStorage ? node('span', 'pet-piece', document.body) : original;
-      if (fromStorage) {
-        paint(
-          node('canvas', '', b),
-          this.life,
-          this.items.find((item) => item.id === id) || this.all.find((item) => item.id === id),
-          0,
-          null,
-          true,
-        );
-        b.hidden = true;
-      } else this.close();
-      e.preventDefault();
+      if (!fromStorage) this.close();
+      if (!touch) e.preventDefault();
       e.stopPropagation();
       const events = new AbortController(),
         pid = e.pointerId;
-      const drag = (this.drag = { b, original, pid, events });
+      const item = this.items.find(i => i.id === id) || this.all?.find(i => i.id === id);
+      const drag = (this.drag = { original, pid, events });
+      if (touch) {
+        drag.hold = setTimeout(() => { drag.held = true; }, holdToDragMs);
+      }
       const home = this.life.sill.node;
       original.setPointerCapture?.(pid);
       const on = (type, fn) =>
@@ -841,30 +1256,45 @@
         const x = p.clientX,
           y = p.clientY;
         if (!drag.active) {
-          if (Math.hypot(x - e.clientX, y - e.clientY) < 4) return;
+          if (Math.hypot(x - e.clientX, y - e.clientY) < (touch ? 8 : 4)) return;
+          if (touch && !drag.held) {
+            this.cancel();
+            return;
+          }
           drag.active = true;
+          drag.b = original;
           if (fromStorage) {
-            b.hidden = false;
+            drag.b = node('span', 'pet-piece', document.body);
+            const canvas = node('canvas', '', drag.b);
+            if (footprint(item) > size) paint(canvas, this.life, { ...item, remaining: 3600000 }, 0);
+            else {
+              const source = original.querySelector('canvas');
+              canvas.width = source.width;
+              canvas.height = source.height;
+              canvas.getContext('2d').drawImage(source, 0, 0);
+            }
             this.drawer.style.opacity = '0';
             this.drawer.style.pointerEvents = 'none';
+            drag.click = original.onclick;
             original.onclick = null;
           }
           home?.classList.add('is-receiving');
-          b.classList.add('is-carrying');
+          drag.b.classList.add('is-carrying');
         }
         const box = home?.getBoundingClientRect();
         drag.home = box?.width > 0 && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
         home?.classList.toggle('is-drop', !!drag.home);
         // Hit-test the live DOM on every move, remeasure the panes on release.
         drag.target = drag.home ? null : this.dropAt(round(x), round(y), id, this.scroll);
-        center(b, drag.target || { x, y, height: size });
-        b.classList.toggle('is-blocked', !drag.home && !drag.target);
+        center(drag.b, drag.target || { x, y, height: size, width: footprint(item) });
+        drag.b.classList.toggle('is-blocked', !drag.home && !drag.target);
       };
       on('pointermove', move);
       on('pointerup', (p) => {
         move(p);
+        if (this.drag !== drag) return;
         const { active, home: store } = drag;
-        this.cancel();
+        this.cancel(true);
         this.refresh();
         if (store && !fromStorage) this.save(id, null);
         else if (active && !store) {
@@ -881,15 +1311,24 @@
         this.refresh();
       });
     }
-    cancel() {
+    cancel(released = false) {
       const d = this.drag;
       if (!d) return;
       this.drag = null;
+      clearTimeout(d.hold);
       d.events.abort();
       if (d.original.hasPointerCapture?.(d.pid)) d.original.releasePointerCapture(d.pid);
+      if (!d.active) return;
       if (d.original !== d.b) {
         d.b.remove();
-        if (d.active) this.close();
+        if (this.drawer) {
+          if (released) this.close();
+          else {
+            this.drawer.style.opacity = '';
+            this.drawer.style.pointerEvents = '';
+            d.original.onclick = d.click;
+          }
+        }
       }
       d.b.classList.remove('is-carrying', 'is-blocked');
       this.life.sill.node?.classList.remove('is-receiving', 'is-drop');
@@ -923,7 +1362,7 @@
       const m = b.motion,
         slot = this.placed.get(item.id);
       const phase = state(item, weather, t);
-      const rest = ['熟睡', '打盹', '躲雨'].includes(phase);
+      const rest = ['熟睡', '打盹', '躲雨', '歇脚'].includes(phase);
       const crossing = this.passing(slot, m.dx, item.id);
       const intent = m.intent;
       m.walking = false;
@@ -935,7 +1374,7 @@
       }
       if (!crossing && (rest || b.matches(':hover,:focus') || this.drawer)) return;
       if (!crossing && intent?.face) m.dir = intent.face;
-      const able = item.art && !rest && item.wear < 0.18 && !weather.cold && !weather.hot;
+      const able = item.art && !rest && item.wear < 0.18 && !weather.shelter && !weather.snow && !weather.cold && !weather.hot;
       if (able && intent?.jump && t >= (m.nextHop || 0)) {
         m.jumped = t;
         m.nextHop = t + 3;
@@ -951,7 +1390,7 @@
         if (intent?.walk) m.dir = intent.walk;
       }
       if (rest) m.dir = -Math.sign(m.dx);
-      const speed = rest ? 28 : (weather.cold ? 10 : 23) * (1 - item.wear);
+      const speed = rest ? 28 : (weather.shelter || weather.snow ? 6 : weather.cold ? 10 : 23) * (1 - item.wear);
       const dx = m.dx + m.dir * Math.min(speed * dt, rest ? abs(m.dx) : Infinity);
       if (abs(dx) > 133 || !this.canWalk(slot, dx, item.id)) {
         m.dir *= -1;
@@ -964,6 +1403,7 @@
       b.style.left = slot.x + dx + 'px';
     }
     tick(t) {
+      if (this.reel) this.playPreview(t);
       if (this.drag || t - this.painted < 0.08 || this.pet.quiet || !this.buttons.size) return;
       const dt = max(0, min(0.18, t - (this.painted ?? t)));
       this.painted = t;
@@ -981,7 +1421,10 @@
         }
         const picked = job?.plant === item.id && (show.step?.cargo || show.step?.id === 'offerFood' ||
           (show.step?.id === 'pickFood' && t - show.start - show.step.start > 0.55));
-        if (item.art || b.motion || item.type === 'plant' || ['mill', 'swing', 'lantern'].includes(item.kind))
+        if (job?.plant === item.id && job.kind === 'wood' && show.step?.id === 'packGoods') {
+          const u = (t - show.start - show.step.start) / show.step.duration;
+          paint(b.firstChild, this.life, item, t, { fall: min(1, max(0, u * 2)) });
+        } else if (item.art || b.motion || item.incubating || item.type === 'plant' || ['mill', 'pump', 'factory', 'swing', 'lantern'].includes(item.kind))
           paint(b.firstChild, this.life, picked ? { ...item, progress: 0, regrowing: true } : item, t, b.motion);
       }
     }

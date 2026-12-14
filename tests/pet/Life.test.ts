@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { advance, collect, describe, createLife, minute, interact } from "../../src/pet/Life.js";
 import { Companion } from "../../src/pet/Companion.js";
+import { PetStore } from "../../src/pet/Store.js";
+import { pieceKey } from "../../src/pet/Decor.js";
 import Database from "better-sqlite3";
 
 const now = new Date(2026, 11, 14, 10, 0).getTime();
@@ -66,11 +68,11 @@ test("升级旧存档仅保留本地设置，保留材料和作物，停用旧�
     }
     const fresh = new Database(file);
     try {
-      expect(fresh.pragma("user_version", { simple: true })).toBe(2);
+      expect(fresh.pragma("user_version", { simple: true })).toBe(5);
       const record = JSON.parse(fresh.prepare("SELECT data FROM profile").pluck().get() as string);
       expect(record.prefs).toEqual({
-        awareness: false, weatherStrength: 40, backgroundStrength: 40,
-        previousWeatherStrength: 40, previousBackgroundStrength: 40, revision: 0,
+        awareness: false, weatherStrength: 40, backgroundStrength: 20,
+        previousWeatherStrength: 40, previousBackgroundStrength: 20, revision: 0,
       });
       expect(record).not.toHaveProperty("mind");
       expect(record.life.world).not.toHaveProperty("plan");
@@ -82,14 +84,164 @@ test("升级旧存档仅保留本地设置，保留材料和作物，停用旧�
     rmSync(dir, { recursive: true, force: true });
   }
 });
-test("天气和背景默认 40%，分项保存，关闭前的强度跨任务和服务重启保留", async () => {
+test("每日活动在当地午夜分摊睡眠时间，跨任务和重启保留，拒绝的操作和刷新不增加次数", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kaka-days-"));
+  let at = Date.UTC(2026, 11, 13, 15, 59, 30);
+  let pet = new Companion(dir, () => at);
+  try {
+    await pet.request({ op: "tick", active: true, zone: "Asia/Singapore" });
+    const pat = { op: "care", action: "pat" };
+    await pet.request(pat, { city: "one" });
+    await expect(pet.request(pat)).rejects.toThrow();
+    at += 6000;
+    await pet.request(pat, { city: "two" });
+    at += 30000;
+    await pet.request(pat);
+    const expected = { revision: 4, current: { date: "2026-12-14", activity: "睡觉", count: 1, durationMs: 6000 }, rows: [
+      { date: "2026-12-14", activity: "被摸摸头", count: 1, durationMs: 0, untimed: 0 },
+      { date: "2026-12-13", activity: "被摸摸头", count: 2, durationMs: 0, untimed: 0 },
+      { date: "2026-12-13", activity: "睡觉", count: 1, durationMs: 30000, untimed: 0 },
+    ] };
+    expect(await pet.request({ op: "achievements" })).toEqual(expected);
+    expect(await pet.request({ op: "achievements", after: 3 })).toEqual({ ...expected, rows: [expected.rows[0]] });
+    expect(await pet.request({ op: "open" })).toMatchObject({ shelf: { activityRevision: 4 } });
+    pet.close();
+    pet = new Companion(dir, () => at);
+    expect(await pet.request({ op: "achievements" })).toEqual(expected);
+    expect(await pet.request({ op: "achievements", after: 4 })).toEqual({ ...expected, rows: [] });
+    expect(await pet.request({ op: "tick", active: true })).not.toHaveProperty("rows");
+  } finally {
+    pet.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+test("旧作品按当地制作日补记成就，重新摆放不改变归属日期", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kaka-gallery-"));
+  try {
+    const life = createLife(now, 11);
+    life.zone = "Asia/Singapore";
+    life.world.cabinet = { revision: 1, pieces: {
+      flower: { kind: "flowers", city: "one", made: Date.UTC(2026, 11, 11, 17), start: now },
+    } };
+    const db = new Database(join(dir, "pet.sqlite"));
+    try {
+      db.exec("CREATE TABLE profile (id INTEGER PRIMARY KEY, data TEXT NOT NULL); PRAGMA user_version=2;");
+      db.prepare("INSERT INTO profile VALUES (1,?)").run(JSON.stringify({ life, prefs: { awareness: true } }));
+    } finally { db.close(); }
+    const pet = new Companion(dir, () => now);
+    try {
+      expect(await pet.request({ op: "collection" })).toMatchObject({
+        items: [{ id: "flower", createdDay: "2026-12-12", at: now }],
+      });
+      expect(await pet.request({ op: "achievements" })).toMatchObject({
+        revision: 1, rows: [{ date: "2026-12-12", activity: "种花", count: 1, untimed: 1, durationMs: 0 }],
+      });
+    } finally { pet.close(); }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+test.each([false, true])("补记第三版成就，去除重复足迹，保留已有次数，增量拉取和重启都不重复（已有记录 %s）", (partial) => {
+  const dir = mkdtempSync(join(tmpdir(), "kaka-recover-"));
+  let store = new PetStore(dir, now);
+  try {
+    const { life } = store.profile;
+    life.zone = "Asia/Singapore";
+    life.world.home = "one";
+    const marks = [
+      { kind: "workshop-plant", at: now - 50, text: "" },
+      { kind: "workshop-help", at: now - 40, text: "" },
+      { kind: "workshop-swing", at: now - 30, text: "" },
+      { kind: "workshop-swing", at: now - 20, text: "" },
+      { kind: "workshop-water", at: now - 15, text: "" },
+      { at: now - 10, text: "不从摘要推算活动次数" },
+    ];
+    life.world.places.push({
+      id: "one", visits: 1, last: now, marks,
+      tree: { planted: now - 60, watered: now - 60, days: 1 },
+      sites: [
+        { area: "chat", type: "edge", shape: "bar", slot: 1, at: now - 50, item: "bloom", watered: now - 15 },
+        { area: "files", type: "edge", shape: "bar", slot: 2, at: now - 45, item: "bloom", watered: now - 13 },
+      ],
+    });
+    life.world.cabinet = { revision: 3, pieces: {
+      [pieceKey("one", "bloom-" + (now - 50) + "-1")]: {
+        kind: "bloom", city: "one", made: now - 50, pickedAt: now - 5, irrigated: now - 6,
+      },
+      [pieceKey("", "pasture-flowers-" + now)]: { kind: "flowers", city: "two", made: now },
+      rabbit: { kind: "rabbit", city: "one", made: now - 55, fedAt: now - 5 },
+      swing: { kind: "swing", city: "one", made: now - 30 },
+      ai: { kind: "creation", city: "one", made: now - 18 },
+    } };
+    store.save(partial ? [{ at: now, activity: ["播种", "采收", "采收"] }] : []);
+    const before = store.activityRevision;
+    store.close();
+    const db = new Database(join(dir, "pet.sqlite"));
+    try {
+      db.exec("ALTER TABLE daily_activities DROP COLUMN duration_ms; ALTER TABLE daily_activities DROP COLUMN untimed");
+      db.pragma("user_version = 3");
+    } finally { db.close(); }
+    store = new PetStore(dir, now);
+    const result = store.achievements();
+    expect(result.rows.every(row => row.date === "2026-12-14")).toBe(true);
+    expect(Object.fromEntries(result.rows.map(row => [row.activity, row.count]))).toEqual({
+      "播种": 3, "采收": partial ? 2 : 1, "浇水": 3, "种树": 1, "喂养动物": 1, "召唤小帮手": 1,
+      "组装秋千": 1, "荡秋千": 1, "AI 创作": 1,
+    });
+    expect(result.revision).toBe(partial ? 14 : 13);
+    expect(store.achievements(before).rows).toEqual(result.rows.filter(row => !partial || row.activity !== "采收"));
+    store.close();
+    store = new PetStore(dir, now);
+    expect(store.achievements()).toEqual(result);
+    store.profile.life.stamina = 17;
+    store.save([{ at: now, activity: "播种" }]);
+    expect(store.achievements(result.revision)).toEqual({
+      revision: result.revision + 1, rows: [{ date: "2026-12-14", activity: "播种", count: 4, untimed: 3, durationMs: 0 }],
+    });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+test("一夜的睡眠只在醒来时记一次成就", () => {
+  const start = Date.UTC(2026, 11, 13, 23);
+  const life = createLife(start, 2);
+  life.zone = "UTC";
+  const events = advance(life, start + 9 * 60 * minute);
+  expect(events.filter(e => e.activity === "睡觉")).toHaveLength(1);
+});
+test("未调整过设置的旧存档使用新背景强度，用户选择的 40% 保持原值", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kaka-background-"));
+  try {
+    const db = new Database(join(dir, "pet.sqlite"));
+    try {
+      db.exec("CREATE TABLE profile (id INTEGER PRIMARY KEY, data TEXT NOT NULL); PRAGMA user_version=2;");
+      const prefs = { awareness: true, backgroundStrength: 40, previousBackgroundStrength: 40, revision: 0 };
+      db.prepare("INSERT INTO profile VALUES (1,?)").run(JSON.stringify({ life: createLife(now, 1), prefs }));
+    } finally { db.close(); }
+    const pet = new Companion(dir, () => now);
+    try {
+      expect(await pet.request({ op: "open" })).toMatchObject({
+        prefs: { backgroundStrength: 20, previousBackgroundStrength: 20, weatherStrength: 40 },
+      });
+      await pet.request({ op: "save", prefs: { backgroundStrength: 40 } });
+    } finally { pet.close(); }
+    const reopened = new Companion(dir, () => now);
+    try {
+      expect(await reopened.request({ op: "open" })).toMatchObject({
+        prefs: { backgroundStrength: 40, previousBackgroundStrength: 40, revision: 1 },
+      });
+    } finally { reopened.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test("天气默认 40%，背景默认 20%，分项保存，关闭前的强度跨任务和服务重启保留", async () => {
   const dir = mkdtempSync(join(tmpdir(), "kaka-effects-"));
   let pet = new Companion(dir, () => now);
   const save = (prefs: object) => pet.request({ op: "save", prefs }, { city: "first" });
   try {
     pet.chatStarted();
     expect(await pet.request({ op: "open" })).toMatchObject({
-      prefs: { weatherStrength: 40, backgroundStrength: 40, revision: 0 },
+      prefs: { weatherStrength: 40, backgroundStrength: 20, previousBackgroundStrength: 20, revision: 0 },
     });
     await save({ weatherStrength: 150 });
     await save({ backgroundStrength: 65 });

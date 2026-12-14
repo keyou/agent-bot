@@ -5,6 +5,8 @@ import { z } from "zod";
 import type { Fact, Life } from "./Life.js";
 import { tendTree, trace } from "./World.js";
 import { projectReady } from "./Pasture.js";
+import { canProduce } from "./Decor.js";
+import { shelterFor } from "./Weather.js";
 
 // The browser binds each step of a local expedition to live surfaces.
 export const skills = {
@@ -95,13 +97,14 @@ export function expeditionStatus(s: Life) {
 }
 export function exploreNearby(s: Life, at: number, calls?: Skill[]) {
   if (
-    s.sky === "rain" ||
+    shelterFor(s, at) ||
     s.energy < 25 ||
     s.food < 32 ||
     s.paused ||
     (s.world.journey && s.world.journey.phase !== "stay") ||
     [
       "camp",
+      "work",
       "nap",
       "snowman",
       "meal",
@@ -135,7 +138,7 @@ export function advanceStep(
   s: Life,
   at: number,
   city: string | undefined,
-  step: { until: number; index: number; actual: Skill },
+  step: { until: number; index: number; actual: Skill; durationMs?: number },
 ): Fact[] {
   const o = route(s);
   if (
@@ -152,10 +155,12 @@ export function advanceStep(
   o.seen.push(step.actual);
   o.index++;
   const facts: Fact[] = [];
-  const permitted = !isProject(step.actual) || !s.world.cabinet || projectReady(s,step.actual,at,true);
+  const permitted = !isProject(step.actual) || (s.world.cabinet
+    ? projectReady(s,step.actual,at,true)
+    : !["build","magic"].includes(step.actual) || canProduce(s, "object", at));
   if (permitted && step.actual === "plant") {
     const fact = tendTree(s, at);
-    if (fact) facts.push(fact);
+    if (fact) facts.push({ ...fact, activity: s.world.places.find(p => p.id === city)?.tree?.planted === at ? "种树" : "浇水" });
   }
   if (permitted && isProject(step.actual) && step.actual !== "plant") {
     const site = s.world.places.find((p) => p.id === city);
@@ -173,6 +178,7 @@ export function advanceStep(
       const fact = {
         at,
         kind: "work-" + step.actual + "-" + at,
+        activity: { grass: "铺草甸", flowers: "种花", build: "搭建林间木屋", magic: "点亮星晶" }[step.actual],
         text: "在" + site.map.name + notes[step.actual],
       };
       trace(s, fact);
@@ -181,8 +187,11 @@ export function advanceStep(
   }
   if (step.actual === "sketch") {
     const result = complete(s, "draw", at);
-    if (result) facts.push(result);
+    if (result) facts.push({ ...result, activity: "画画" });
   }
+  if (!facts.length && !isProject(step.actual))
+    facts.push({ kind: "step-" + step.actual, at, text: skills[step.actual], activity: skills[step.actual] });
+  for (const fact of facts) fact.startedAt = at - (step.durationMs ?? 0);
   if (o.index < o.calls.length) return facts;
   const name = s.world.places.find((place) => place.id === city)?.map?.name;
   const stops = [
@@ -205,7 +214,7 @@ export function advanceStep(
   s.curiosity = Math.max(0, s.curiosity - 15);
   s.energy = Math.max(0, s.energy - 2);
   s.world.walks = (s.world.walks ?? 0) + 1;
-  const fact = { at, kind: "outing-" + o.until, text: note };
+  const fact = { at, kind: "outing-" + o.until, text: note, activity: "外出探险" };
   trace(s, fact);
   if (s.action !== "travel") {
     s.action = s.away ? "visit" : "home";

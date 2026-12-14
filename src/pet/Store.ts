@@ -5,11 +5,18 @@ import { z } from "zod";
 import { createYard } from "./Backyard.js";
 import { newWorld } from "./World.js";
 import { createLife, type Life } from "./Life.js";
+import { currentActivity, measureActivities, timer, type ActivityTimer, type Change, type Receipt } from "./DailyActivities.js";
+import { day } from "./LocalTime.js";
 import { blueprint, decode, type Blueprint } from "./Blueprint.js";
+import { recoverActivities } from "./ActivityHistory.js";
+import { preserve } from "./Decor.js";
 
 const strength = z.number().int().min(0).max(150);
+const defaultBackground = 20;
+export const catalogId = z.string().trim().min(1).max(256).regex(/^[^\x00-\x1f\x7f]+$/);
 const fields = z.object({
   creations: z.boolean().optional(),
+  creation: z.object({ agent: catalogId, model: catalogId.optional() }).strict().nullable().optional(),
   awareness: z.boolean(),
   weatherStrength: strength,
   backgroundStrength: strength,
@@ -19,13 +26,14 @@ export const settingsPatch = fields.partial().strict().refine((patch) =>
 );
 const settings = fields.extend({
   weatherStrength: strength.default(40),
-  backgroundStrength: strength.default(40),
+  backgroundStrength: strength.default(defaultBackground),
   previousWeatherStrength: strength.positive().default(40),
-  previousBackgroundStrength: strength.positive().default(40),
+  previousBackgroundStrength: strength.positive().default(defaultBackground),
   revision: z.number().int().nonnegative().default(0),
 });
 export type Settings = z.infer<typeof settings>;
 interface Profile {
+  running: ActivityTimer;
   browserZone?: string;
   life: Life;
   prefs: Settings;
@@ -34,38 +42,76 @@ export class PetStore {
   private readonly db: Database.Database;
   readonly profile: Profile;
   private saved = "";
+  private activityCount = 0;
   private readonly drawings = new Map<string, Omit<Blueprint, "source">>();
-  constructor(directory: string, now: number) {
+  constructor(directory: string, now: number, private readonly clock: () => number = () => now) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const db = (this.db = new Database(path.join(directory, "pet.sqlite")));
     try {
       const version = db.pragma("user_version", { simple: true });
-      if (version !== 0 && version !== 1 && version !== 2) throw new Error("不支持的宠物存档版本");
+      if (typeof version !== "number" || version < 0 || version > 5) throw new Error("不支持的宠物存档版本");
       if (version === 0)
         db.exec("CREATE TABLE IF NOT EXISTS profile (id INTEGER PRIMARY KEY, data TEXT NOT NULL)");
       this.saved = (db.prepare("SELECT data FROM profile WHERE id=1").pluck().get() as string) || "";
       if (this.saved) {
         // Retire the old controller without touching historical tables or ordinary Workspace tasks.
-        const { life, prefs, browserZone } = JSON.parse(this.saved);
+        const { life, prefs, browserZone, running } = JSON.parse(this.saved);
         life.yard ??= createYard(now);
         life.world ??= newWorld();
         delete life.world.plan;
         delete life.world.thought;
-        this.profile = { life, prefs: settings.parse(prefs), browserZone };
+        // Old "work" was an interruptible 25-minute shift, not a stocktake.
+        if (version < 5 && life.action === "work") life.action = "duty";
+        this.profile = { life, prefs: settings.parse(prefs), browserZone, running: running ?? timer(life, now) };
+        // Earlier profiles wrote the initial 40% even before the first settings change.
+        const saved = this.profile.prefs;
+        if (saved.revision === 0 && saved.backgroundStrength === 40 && saved.previousBackgroundStrength === 40) {
+          saved.backgroundStrength = saved.previousBackgroundStrength = defaultBackground;
+        }
       } else {
+        const life = createLife(now, Math.floor(Math.random() * 2 ** 32));
         this.profile = {
-          life: createLife(now, Math.floor(Math.random() * 2 ** 32)),
+          life, running: timer(life, now),
           prefs: settings.parse({ awareness: true }),
         };
       }
       db.transaction(() => {
         db.exec("CREATE TABLE IF NOT EXISTS artwork (id TEXT PRIMARY KEY, data TEXT NOT NULL)");
-        this.save();
-        if (version !== 2) db.pragma("user_version = 2");
+        if (version < 3) {
+          db.exec(`CREATE TABLE daily_activities (
+            date TEXT NOT NULL, activity TEXT NOT NULL, count INTEGER NOT NULL, updated INTEGER NOT NULL,
+            PRIMARY KEY (date, activity)
+          ) WITHOUT ROWID`);
+        }
+        this.activityCount = Number(db.prepare("SELECT MAX(updated) FROM daily_activities").pluck().get());
+        if (version < 4) {
+          if (this.saved) this.recoverHistory();
+        }
+        if (version < 5) {
+          db.exec(`ALTER TABLE daily_activities ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE daily_activities ADD COLUMN untimed INTEGER NOT NULL DEFAULT 0;
+            UPDATE daily_activities SET untimed = count;
+            PRAGMA user_version = 5`);
+        }
+        this.save([], []);
       })();
     } catch (error) {
       db.close();
       throw error;
+    }
+  }
+  private recoverHistory() {
+    const { life } = this.profile;
+    preserve(life);
+    for (const p of Object.values(life.world.cabinet!.pieces)) p.createdDay ??= day(p.made, life.zone);
+    const existing = this.db.prepare("SELECT count FROM daily_activities WHERE date=? AND activity=?").pluck();
+    const write = this.db.prepare("INSERT OR REPLACE INTO daily_activities (date,activity,count,updated) VALUES (?, ?, ?, ?)");
+    for (const { date, activity, count } of recoverActivities(life)) {
+      // Version 3 may already have counted some of the same events.
+      const prior = Number(existing.get(date, activity) ?? 0);
+      if (count <= prior) continue;
+      this.activityCount += count - prior;
+      write.run(date, activity, count, this.activityCount);
     }
   }
   artwork(id: string) {
@@ -84,16 +130,21 @@ export class PetStore {
     return publicArt;
   }
   // The immutable drawings never participate in the profile's regular heartbeat writes.
-  publish(id: string, design: Blueprint) {
+  publish(id: string, design: Blueprint, startedAt?: number) {
     const before = this.saved;
+    const running = this.profile.running;
+    const count = this.activityCount;
     try {
       this.db.transaction(() => {
         const data = design.version === 2 ? { version: 2, type: design.type, source: design.source } : design;
         this.db.prepare("INSERT INTO artwork VALUES (?,?)").run(id, JSON.stringify(data));
-        this.save();
+        const piece = this.profile.life.world.cabinet?.pieces[id];
+        this.save(piece ? [{ at: piece.made, activity: "AI 创作", startedAt }] : []);
       })();
     } catch (error) {
       this.saved = before;
+      this.profile.running = running;
+      this.activityCount = count;
       throw error;
     }
   }
@@ -110,10 +161,33 @@ export class PetStore {
       throw error;
     }
   }
-  save() {
-    const data = JSON.stringify(this.profile);
-    if (this.saved === data) return;
-    this.db.prepare("INSERT OR REPLACE INTO profile VALUES (1,?)").run(data);
+  get activityRevision() {
+    return this.activityCount;
+  }
+  achievements(after = 0, now?: number) {
+    const rows = this.db.prepare(`SELECT date, activity, count, duration_ms AS durationMs, untimed FROM daily_activities
+      WHERE updated > ? ORDER BY date DESC, count DESC, activity`).all(after) as
+      { date: string; activity: string; count: number; durationMs: number; untimed: number }[];
+    return { revision: this.activityCount, rows, current: now === undefined ? undefined : currentActivity(this.profile.running, now) };
+  }
+  save(events: readonly Receipt[] = [], changes: Change[] = [timer(this.profile.life, this.clock())]) {
+    const { clock, rows } = measureActivities(this.profile.running, changes, events);
+    const data = JSON.stringify({ ...this.profile, running: clock });
+    if (this.saved === data && !rows.length) return;
+    const write = () => this.db.prepare("INSERT OR REPLACE INTO profile VALUES (1,?)").run(data);
+    if (rows.length) {
+      // A receipt and its effects must survive a restart together. Keep history out of heartbeats.
+      this.db.transaction(() => {
+        write();
+        const increment = this.db.prepare(`INSERT INTO daily_activities (date,activity,count,duration_ms,updated)
+          VALUES (?, ?, ?, ?, ?) ON CONFLICT(date, activity) DO UPDATE SET count = count + excluded.count,
+          duration_ms = duration_ms + excluded.duration_ms, updated = excluded.updated`);
+        for (const { date, activity, count, durationMs } of rows)
+          increment.run(date, activity, count, durationMs, this.activityCount + rows.length);
+      })();
+      this.activityCount += rows.length;
+    } else write();
+    this.profile.running = clock;
     this.saved = data;
   }
   close() {

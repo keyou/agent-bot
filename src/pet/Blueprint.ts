@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { compile, ambient, requests, topics } from "./Program.js";
+import { compile, ambient, requests, topics, DrawingIssue } from "./Program.js";
 
 export const kinds = ["plant", "animal", "object"] as const;
 export type Family = (typeof kinds)[number];
@@ -85,7 +85,7 @@ const scriptHeader = z.discriminatedUnion("type", [
 function scripted(source: string, type: Family) {
   const output = compile(source, lifecycle[type], moves[type]);
   const header = scriptHeader.parse(output);
-  if (header.type !== type) return;
+  if (header.type !== type) throw new DrawingIssue("define 的类别应为 " + type);
   return {
     ...header,
     version: 2 as const,
@@ -94,24 +94,36 @@ function scripted(source: string, type: Family) {
     program: output.program,
   };
 }
-export type Blueprint = z.infer<typeof blueprint> | NonNullable<ReturnType<typeof scripted>>;
+export type Blueprint = z.infer<typeof blueprint> | ReturnType<typeof scripted>;
 export type Design = Pick<Blueprint, "type" | "use">;
 export const maxLength = 16_384;
-export function decode(text: string, type: Family) {
-  if (text.length > maxLength) return;
+export function review(text: string, type: Family): { design: Blueprint } | { issue: string } {
+  if (text.length > maxLength) return { issue: "图纸超过长度限制，请精简到 10000 字符以内" };
+  const source = text.trim().replace(/^\x60{3}(?:javascript|js|json)?\s*|\s*\x60{3}$/gi, "");
+  if (!source) return { issue: "未收到图纸，请直接输出完整绘图程序" };
   try {
-    const source = text.trim().replace(/^\x60{3}(?:javascript|js|json)?\s*|\s*\x60{3}$/gi, "");
-    if (!source.startsWith("{")) return scripted(source, type);
+    if (!source.startsWith("{")) return { design: scripted(source, type) };
     const result = blueprint.safeParse(JSON.parse(source));
-    if (result.success && result.data.type === type) return result.data;
-  } catch {
-    // Incomplete output, unrecognized calls or a refusal are never usable designs.
+    if (result.success && result.data.type === type) return { design: result.data };
+    return { issue: "JSON 图纸类别、图层、动作或天气不符合规范，请改用指定的 define 和 frame 程序" };
+  } catch (error) {
+    // Only pass controlled diagnostics back to the artist. Parser exceptions can contain arbitrary input.
+    if (error instanceof DrawingIssue || error instanceof SyntaxError) {
+      const pos = "pos" in error ? error.pos : undefined;
+      const where = typeof pos === "number" ? "第 " + source.slice(0, pos).split("\n").length + " 行，" : "";
+      return { issue: where + (error instanceof DrawingIssue ? error.message : "语法错误，请检查括号、引号和代码完整性") };
+    }
+    return { issue: "请核对 define 的类别、名称和用途，只使用列出的绘图接口" };
   }
+}
+export function decode(text: string, type: Family) {
+  const result = review(text, type);
+  return "design" in result ? result.design : undefined;
 }
 export function brief(type: Family, sky: string, recent: string[]) {
   const subject = {
     animal:
-      "原创小动物，面向右侧，画毛发、耳朵、脚步和脸。幼年、成年、老年、蜷睡各有差异。吃东西低头，睡觉闭眼。use 为偏爱的饲料",
+      "原创小动物，面向右侧，画毛发、耳朵、脚步和脸。生命周期48小时，最初4小时的孵化由宿主绘制，破壳后用8小时长大。幼年、成年、老年、蜷睡各有差异。吃东西低头，睡觉闭眼。use 为偏爱的饲料",
     plant: "原创植物，表现扎根、萌芽、开花、结果、枯萎和花果掉落。use 为收获物",
     object: "原创设施，表现崭新、使用和陈旧。use 选 shelter 遮雨或 harvest 协助采收",
   };

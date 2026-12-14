@@ -3,14 +3,16 @@ import type { Logger } from "pino";
 import type { AppConfig } from "../../config/schema.js";
 import { Companion } from "../../pet/Companion.js";
 import type { PetContext } from "../../pet/World.js";
-import { blueprintArtist } from "./BlueprintArtist.js";
+import type { AgentRuntimeRegistry } from "../../runtime/AgentRuntimeRegistry.js";
+import { blueprintArtists } from "./BlueprintArtist.js";
 
-export function workspacePet(config: AppConfig, logger: Logger) {
+export function workspacePet(config: AppConfig, logger: Logger, runtimes: AgentRuntimeRegistry) {
   const directory = path.join(path.dirname(config.storage.sqlitePath), "pet");
   let pet: Companion | undefined;
   return {
     request(body: unknown, context?: PetContext) {
-      return (pet ??= new Companion(directory, Date.now, undefined, blueprintArtist(config, logger))).request(body, context);
+      pet ??= new Companion(directory, Date.now, undefined, blueprintArtists(config, logger, runtimes));
+      return pet.request(body, context);
     },
     chatStarted() {
       if (!pet) return;

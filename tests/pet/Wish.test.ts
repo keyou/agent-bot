@@ -54,7 +54,8 @@ test("短途写生不必按剧本打包、回程，种树也可以是终点", ()
   const entries = calls.flatMap((actual, index) =>
     advanceStep(s, start + index, ctx.city, { index, actual, until }),
   );
-  expect(entries.map((e) => e.kind.split("-")[0])).toEqual(["making", "tree", "outing"]);
+  expect(entries.map((e) => e.kind.split("-")[0])).toEqual(["step", "making", "tree", "outing"]);
+  expect(entries[0].activity).toBe("攀上瞭望台");
   expect(s.world.wish?.done).toEqual(["draw"]);
   expect(s.world.walks).toBe(1);
   expect(s.world.places[0].tree?.days).toBe(1);

@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { advance, createLife, describe } from "../../src/pet/Life.js";
-import { arrangeItem, exhibits, grow, naturalize, preserve } from "../../src/pet/Decor.js";
+import { arrangeItem, exhibits, grow, naturalize, preserve, type Mount } from "../../src/pet/Decor.js";
 import { chore, finishChore } from "../../src/pet/Pasture.js";
 import { scene, StageManager } from "../../src/pet/Scene.js";
 import { discover, enterCity } from "../../src/pet/World.js";
@@ -18,6 +18,7 @@ test("整日经营会另种菜地，按日照和间隔劳作，降雨期间只�
   enterCity(s, city, dawn);
   s.forecastAt = dawn + 1440 * minute;
   s.sky = "sun";
+  deposit(s, "stone", 2, dawn);
   let last = -60,
     sown = -60,
     gather = -60;
@@ -48,7 +49,7 @@ test("整日经营会另种菜地，按日照和间隔劳作，降雨期间只�
     expect(finishChore(s, job, at)).toBe(true);
     jobs.add(job.op);
   }
-  expect(plants).toEqual(new Set(["grass", "bed", "plant", "flowers"]));
+  expect(plants).toEqual(new Set(["grass", "bed", "plant", "pine", "flowers"]));
   expect(jobs).toEqual(new Set(["forage", "sow", "harvest", "feed", "build"]));
 });
 const map = scene.parse({
@@ -80,6 +81,45 @@ function setup() {
   return { s, cabinet, items, plan };
 }
 
+test("清点物资时不派活、不接受旧播种回执，清点结束才允许正常播种", () => {
+  const { s, cabinet } = setup();
+  const view = { revision: cabinet.revision, visible: [], home: true, gap };
+  const job = chore(s, city, start, view)!;
+  expect(job.op).toBe("sow");
+  const stage = new StageManager();
+  s.action = "work";
+  s.until = start + 30000;
+  advance(s, start + 29000);
+  expect(stage.available(s, city, start + 29000)).toBe(false);
+  expect(chore(s, city, start + 29000, view, map)).toBeUndefined();
+  expect(finishChore(s, job, start + 29000)).toBe(false);
+  expect(stock(s, start)[0].count).toBe(3);
+  advance(s, start + 30000);
+  expect(s.action).toBe("duty");
+  expect(stage.available(s, city, start + 30000)).toBe(true);
+  const fresh = chore(s, city, start + 30000, view, map)!;
+  expect(fresh.op).toBe("sow");
+  expect(finishChore(s, fresh, start + 31000)).toBe(true);
+});
+
+test("草地和菜畦只在能放下一整片的空位播种，小空位仍可栽树", () => {
+  const { s, cabinet, items } = setup();
+  const field: Mount = ["code", 402, 150, 10, 0, 0];
+  const view = () => ({ revision: cabinet.revision, visible: [], home: true, gap });
+  expect(chore(s, city, start, { ...view(), field: null })).toMatchObject({ kind: "plant", gap });
+  const grass = chore(s, city, start, { ...view(), field })!;
+  expect(grass).toMatchObject({ op: "sow", kind: "grass", gap: field });
+  expect(finishChore(s, grass, start)).toBe(true);
+  expect(items(start).filter(p => p.kind === "grass")).toHaveLength(1);
+  const at = start + 40 * minute;
+  const plot: Mount = ["messages", 280, 320, 0, 11, 50];
+  const bed = chore(s, city, at, { ...view(), field: plot })!;
+  expect(bed).toMatchObject({ op: "sow", kind: "bed", gap: plot });
+  expect(finishChore(s, bed, at)).toBe(true);
+  expect(items(at).find(p => p.mount === plot)).toMatchObject({ kind: "bed", progress: 0 });
+  expect(chore(s, city, at + 40 * minute, { ...view(), field: null })).toMatchObject({ kind: "plant", gap });
+});
+
 test("沿真实地形找种子，带回后才能播种，体力和冷却跨任务共用", () => {
   const { s, cabinet, items } = setup();
   s.world.supplies = [];
@@ -106,9 +146,9 @@ test("沿真实地形找种子，带回后才能播种，体力和冷却跨任�
   expect(chore(s, "port", t + minute * 10, view(), map)).toBeUndefined();
 });
 
-test("农场优先照顾饥饿动物，雨雪天或庄稼未熟时取一份库存，不提前采收", () => {
+test.each(["rain", "snow"] as const)("农场优先照顾饥饿动物，%s 或庄稼未熟时取一份库存，不提前采收", (sky) => {
   const { s, cabinet, items } = setup();
-  naturalize(s, city, { op: "nature", kind: "deer" }, start);
+  naturalize(s, city, { op: "nature", kind: "deer" }, start - 220 * minute);
   naturalize(s, city, { op: "nature", kind: "plant" }, start);
   deposit(s, "bed", 2, start);
   const serve = (t: number) =>
@@ -118,7 +158,7 @@ test("农场优先照顾饥饿动物，雨雪天或庄稼未熟时取一份库�
   expect(first).toMatchObject({ op: "feed", kind: "bed", plant: undefined });
   expect(finishChore(s, first, early)).toBe(true);
   expect(serve(early + 45 * minute)).toBeUndefined();
-  s.sky = "rain";
+  s.sky = sky;
   s.action = "shelter";
   s.paused = { action: "icons", remaining: 5 };
   const rainy = start + 130 * minute;
@@ -141,13 +181,19 @@ test("木石有来源，配方缺料时不会部分扣除，建造后再采收�
       map,
     );
   cabinet.lastSown = start;
+  expect(next(start)).toBeUndefined();
+  expect(finishChore(s, { city, revision: cabinet.revision, op: "forage", kind: "wood",
+    trail: 1, label: "文件林" }, start)).toBe(false);
+  naturalize(s, city, { op: "nature", kind: "fir" }, start - 120 * minute);
   const wood = next(start)!;
-  expect(wood).toMatchObject({ op: "forage", kind: "wood", trail: 1 });
+  expect(wood).toMatchObject({ op: "harvest", kind: "wood", plant: items(start)[0]!.id });
   expect(finishChore(s, wood, start)).toBe(true);
   expect(next(start + 19 * minute)).toBeUndefined();
-  const stone = next(start + 20 * minute)!;
-  expect(stone).toMatchObject({ op: "forage", kind: "stone", trail: 3 });
-  expect(finishChore(s, stone, start + 20 * minute)).toBe(true);
+  // A client without the survey animation cannot pick stone up from a UI ledge.
+  expect(next(start + 20 * minute)).toBeUndefined();
+  expect(finishChore(s, { city, revision: cabinet.revision, op: "forage", kind: "stone",
+    trail: 3, label: "代码岩壁" }, start + 20 * minute)).toBe(false);
+  deposit(s, "stone", 2, start + 20 * minute);
   const t = start + 28 * minute;
   const build = next(t)!;
   expect(build).toMatchObject({ op: "build", kind: "build" });
@@ -162,7 +208,7 @@ test("木石有来源，配方缺料时不会部分扣除，建造后再采收�
   const later = t + 120 * minute;
   const job = chore(s, city, later, {
     revision: cabinet.revision,
-    visible: items(later).map((p) => p.id),
+    visible: items(later).filter(p => p.kind !== "fir").map((p) => p.id),
     home: true,
   })!;
   expect(job).toMatchObject({ op: "harvest", kind: "plant" });
@@ -245,7 +291,8 @@ test("幼兔长大后仍按上一餐计时，采摘后按天气再生，整株�
   grow(s, ripe, false, false, false);
   expect(items(ripe).find((p) => p.kind === "rabbit")).toBeDefined();
   expect(plan(ripe)).toBeUndefined();
-  const meal = ripe + 10 * minute;
+  const meal = ripe + 240 * minute;
+  expect(plan(meal - 1)).toBeUndefined();
   const job = plan(meal)!;
   expect(job).toMatchObject({ op: "feed", kind: "grass" });
   expect(finishChore(s, job, meal)).toBe(true);
@@ -268,7 +315,7 @@ test("只喂当前页可见的动物，果树只摘果，收起动物打断喂�
   const { s, cabinet, plan, items } = setup();
   naturalize(s, city, { op: "nature", kind: "deer" }, start);
   naturalize(s, city, { op: "nature", kind: "plant" }, start);
-  const t = start + 120 * minute;
+  const t = start + 240 * minute;
   const deer = items(t).find((p) => p.kind === "deer")!;
   const tree = items(t).find((p) => p.kind === "plant")!;
   expect(chore(s, city, t, { revision: cabinet.revision, visible: [tree.id] })).toBeUndefined();
@@ -301,7 +348,7 @@ test("只喂当前页可见的动物，果树只摘果，收起动物打断喂�
     ready: false,
     at: start,
   });
-  cabinet.pieces[deer.id].start = t - 18 * 60 * minute;
+  cabinet.pieces[deer.id].start = t - 40 * 60 * minute;
   expect(plan(t + 180 * minute)).toBeUndefined();
   cabinet.pieces[deer.id].start = start;
   cabinet.pieces[tree.id].start = t - 15 * 60 * minute;
@@ -312,7 +359,7 @@ test("换窗、取消和过期都不记账，重复回执只扣一份", () => {
   const { s, items, plan, cabinet } = setup();
   finishChore(s, plan(start, true)!, start);
   naturalize(s, city, { op: "nature", kind: "deer" }, start);
-  const t = start + 100 * minute;
+  const t = start + 240 * minute;
   const stage = new StageManager();
   const view = scene.parse({
     objects: [],

@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Life, Fact } from "./Life.js";
 import type { Growth } from "./Cultivation.js";
-import { conditions } from "./Weather.js";
-import { mount, siteId, type Mount } from "./Decor.js";
+import { conditions, shelterFor } from "./Weather.js";
+import { canProduce, mount, pieceKey, siteId, type Mount } from "./Decor.js";
 import { canTend, chore, finishChore, paid, pasture, readyFor, type Chore } from "./Pasture.js";
-import type { Work, Material } from "./Supplies.js";
+import { materials as goods, parts as materials, workshop, load, capacity, stow, type Work, type Material } from "./Supplies.js";
+export { workshop } from "./Supplies.js";
+import { facilities, leisure, nextFacility, onDuty, orders, shortfall } from "./Industry.js";
 
 // Only quantized geometry and finite symbols cross this boundary. Handles are scoped
 // to a browser document. They cannot encode selectors or be used as DOM commands.
@@ -82,14 +84,6 @@ export const recipes = {
 } as const;
 type Design = keyof typeof recipes;
 type Part = (typeof recipes)[Design]["parts"][number];
-const materials: Record<Part, string> = {
-  wheel: "圆轮",
-  board: "木板",
-  rod: "直杆",
-  cord: "细绳",
-  light: "星光",
-  hook: "挂钩",
-};
 const craft = z.enum(Object.keys(recipes) as [Design, ...Design[]]);
 const verbs = [
   "look",
@@ -149,9 +143,6 @@ export interface Workshop {
   count: number;
   started: number;
 }
-export function workshop(life: Life): Workshop {
-  return (life.world.shop ??= { bag: {}, made: [], likes: {}, project: "cart", count: 0, started: life.at });
-}
 export function outstanding(w: Workshop, design = w.project) {
   const bag = { ...w.bag };
   return recipes[design].parts.filter((p) => {
@@ -205,10 +196,13 @@ function affordances(o: Item, w: Workshop, placed?: Keepsite["item"]) {
   if (!["input", "open"].includes(type)) actions.push("freeze", "melt", "glow");
   return actions;
 }
-export function inventory(s: Life, city?: string) {
+export function inventory(s: Life, city?: string, at = s.at) {
   const w = workshop(s);
+  const design = nextFacility(s);
   return {
     ...w,
+    facility: facilities[design].name,
+    suppliesNeeded: shortfall(s, at, design).map(k => goods[k]),
     projectName: recipes[w.project].name,
     remaining: outstanding(w).map((p) => materials[p]),
     parts: Object.entries(w.bag)
@@ -249,10 +243,10 @@ function occupant(sites: Keepsite[], view: Scene, o: Item) {
   return sites.find((p) => p.mount === shelf[1] || (shelf[2] && siteId(p) === shelf[2]));
 }
 // Simulation and playback share preconditions, including duplicate parts and unlocks.
-function apply(w: Workshop, o: Item, step: Routine[number], at: number, placed?: Keepsite["item"]) {
+function apply(w: Workshop, o: Item, step: Routine[number], at: number, placed?: Keepsite["item"], carried = false) {
   const [op, , design] = step;
   if (!affordances(o, w, placed).includes(op)) throw new Error("Object cannot do that");
-  if (op === "take") {
+  if (op === "take" && !carried) {
     const key = material(o)!;
     w.bag[key] = (w.bag[key] ?? 0) + 1;
   }
@@ -349,9 +343,21 @@ function continuation(last: Routine[number], op: Verb, item: Item, existing?: Ke
 }
 
 const work: Partial<Record<Verb, Work>> = { take: "forage", plant: "sow", build: "build", water: "water" };
+function canPickUp(s: Life, view: Scene, at: number) {
+  return !!view.pasture?.home && view.pasture.shifts && !view.pasture.indoors &&
+    view.pasture.revision === s.world.cabinet?.revision && load(s) < capacity &&
+    onDuty(s, at) && !conditions(s, at).night;
+}
+
 function localPlan(s: Life, view: Scene, at: number, city?: string, prefer?: Verb): Routine {
   const sites = inventory(s, city).sites;
   const { bag: w, taken, placed, play } = rehearsal(view, workshop(s), sites);
+  const trip = s.world.pack;
+  const collecting = trip && canPickUp(s, view, at);
+  if (trip?.length) {
+    if (prefer !== "take" || !collecting) return [];
+    for (const item of trip) if (item.type === "part") w.bag[item.kind] = (w.bag[item.kind] ?? 0) + 1;
+  }
   const weather = conditions(s, at);
   const env: Context = {
     light: !weather.night,
@@ -363,6 +369,7 @@ function localPlan(s: Life, view: Scene, at: number, city?: string, prefer?: Ver
   const calls: Routine = [];
   const blocked = new Set(Object.values(work).filter((action) =>
     view.pasture && (!s.world.cabinet || !readyFor(s, action, at) || view.pasture.indoors)));
+  if (!canProduce(s, "object", at)) blocked.add("build");
   let [x, y] = view.feet;
   const blooms = sites.filter((p) => p.item === "bloom").length;
   while (calls.length < 6) {
@@ -378,7 +385,9 @@ function localPlan(s: Life, view: Scene, at: number, city?: string, prefer?: Ver
         last && view.links.some(([a, b]) => (a === last[1] && b === id) || (b === last[1] && a === id));
       for (const op of affordances(o, w, spot?.item)) {
         const cost = work[op];
-        if (cost && (blocked.has(cost) || (view.pasture && !prefer && op === "plant"))) continue;
+        if (op === "take" && trip) {
+          if (!collecting || area === "header" || !["icon", "button", "text", "digit"].includes(o[2])) continue;
+        } else if (cost && (blocked.has(cost) || (view.pasture && !prefer && op === "plant"))) continue;
         if (view.shelves && (op === "build" || op === "plant") &&
           (spot || !view.shelves.some(([key, , used]) => key === id && !used))) continue;
         if (prefer && op !== prefer) continue;
@@ -386,13 +395,14 @@ function localPlan(s: Life, view: Scene, at: number, city?: string, prefer?: Ver
         if (!city && ["plant", "water", "build"].includes(op)) continue;
         if (op === "look" || (op === "build" && free && spot)) continue;
         if (op === "water" && (!spot || (spot.watered && spot.watered + 3600000 > at))) continue;
-        if (op === "take" && !remaining.includes(material(o)!)) continue;
+        if (op === "take" && !remaining.includes(material(o)!) &&
+            (!trip?.length || (w.bag[material(o)!] ?? 0) >= 2)) continue;
         if (!prefer && env.snow && (op === "water" || op === "plant")) continue;
         let score = Math.random() * 8 - Math.hypot(o[4] + o[6] * 0.5 - x, o[5] - y) / 280;
         score += instincts.reduce((v, rule) => v + rule(op, o, env), 0);
         if (linked) score += 3;
         if (spot && use[spot.item] === op) score += 5;
-        if (op === "take") score += 17;
+        if (op === "take") score += remaining.includes(material(o)!) ? 17 : 4;
         if (op === "build") score += 25;
         if (op === "water") score += (spot?.growth?.water ?? 0) < 3 ? 12 : -6;
         if (op === "plant") score += Math.max(-8, 8 - 3 * blooms);
@@ -413,7 +423,7 @@ function localPlan(s: Life, view: Scene, at: number, city?: string, prefer?: Ver
   }
   return calls;
 }
-const activities: Record<Verb, string> = {
+export const activities: Record<Verb, string> = {
   look: "看看四周",
   take: "收集材料",
   build: "组装",
@@ -445,6 +455,18 @@ const activities: Record<Verb, string> = {
   follow: "追光标",
   rest: "坐一会儿",
 };
+function finishedWork(job: Chore) {
+  switch (job.op) {
+    case "shift": return job.step === orders[job.kind].steps ? orders[job.kind].name : undefined;
+    case "sow": return "播种";
+    case "water": return "浇水";
+    case "harvest": return "采收";
+    case "feed": return job.plant ? ["采收", "喂养动物"] : "喂养动物";
+    case "unload": return "物资入库";
+    case "forage": return job.kind === "seed" ? "搜集种子" : "采集物资";
+    case "build": return "搭建" + facilities[job.kind].name;
+  }
+}
 export const pageId = z.string().regex(/^[a-zA-Z0-9_-]{8,64}$/);
 export const ticket = z.string().uuid();
 export const preference = z.enum([
@@ -467,6 +489,7 @@ export const preference = z.enum([
   "bounce",
 ]);
 interface Plan {
+  startedAt: number;
   id: string;
   calls: Routine;
   index: number;
@@ -476,8 +499,9 @@ interface Plan {
   source: "local" | "owner";
 }
 export class StageManager {
+  private lastStrike?: number;
   private host?: { page: string; city?: string; until: number };
-  private plan?: Plan | { id: string; job: Chore; index: 0; until: number; city: string };
+  private plan?: Plan | { id: string; job: Chore; index: 0; startedAt: number; until: number; city: string };
   private waitUntil = 0;
   private next = 0;
   private claim?: { page: string; at: number };
@@ -491,6 +515,7 @@ export class StageManager {
     if (this.claim?.page === page) this.claim = undefined;
     if (this.host?.page === page) {
       this.host = undefined;
+      this.lastStrike = undefined;
       this.reset();
     }
   }
@@ -504,6 +529,7 @@ export class StageManager {
     if (!owner || at >= owner.until || owner.page === page) {
       if (owner?.page !== page || owner.city !== city || owner.until <= at) {
         this.reset();
+        this.lastStrike = undefined;
         this.claim = undefined;
       }
       if (focus && claim) this.claim = undefined;
@@ -525,14 +551,19 @@ export class StageManager {
   get waiting() {
     return !!this.claim;
   }
+  get busy() {
+    return !!this.plan;
+  }
   free(now: number) {
     return !this.plan && !this.claim && now >= this.next;
   }
   assign(s: Life, view: Scene, calls: Routine, at: number, source: Plan["source"]) {
+    const builds = calls.filter(([op]) => op === "build").length;
+    if (builds > 1 || (builds && !canProduce(s, "object", at))) throw new Error("Daily build limit reached");
     if (!this.host?.city && calls.some(([op]) => ["plant", "build", "water"].includes(op)))
       throw new Error("No local site");
     checkCode(view, workshop(s), calls, inventory(s, this.host?.city).sites);
-    this.plan = { id: randomUUID(), calls, index: 0, view, city: s.world.here, until: at + 240000, source };
+    this.plan = { id: randomUUID(), calls, index: 0, view, city: s.world.here, startedAt: at, until: at + 240000, source };
   }
   planLocal(s: Life, view: Scene, at: number, prefer?: Verb) {
     const calls = localPlan(s, view, at, this.host?.city, prefer);
@@ -540,21 +571,29 @@ export class StageManager {
     this.assign(s, view, calls, at, prefer ? "owner" : "local");
     return true;
   }
-  available(s: Life, city?: string) {
+  available(s: Life, city?: string, at = s.at) {
     return (
       (!city || s.world.here === city) &&
-      ["home", "visit"].includes(s.action) &&
+      ["duty", "home", "visit"].includes(s.action) &&
       !s.paused &&
       s.food >= 24 &&
       s.energy >= 18 &&
-      s.sky !== "rain"
+      !shelterFor(s, at)
     );
   }
   current(s: Life, city: string | undefined, now: number, view?: Scene, auto = false, need?: Material) {
     if (this.plan && (now > this.plan.until || this.plan.city !== s.world.here)) this.reset();
     if (!this.plan && auto && city && view?.pasture && now >= this.next && !this.claim) {
-      const job = chore(s, city, now, view.pasture, view, need);
-      if (job) this.plan = { id: randomUUID(), job, index: 0, until: now + 90_000, city };
+      // Pick up small parts on the way back. Never wait indefinitely for a
+      // usable icon when the page changes, the weather turns or the pack fills.
+      const first = s.world.pack?.[0];
+      const detour = first && now - first.at < 90_000 && this.available(s, city, now) &&
+        canPickUp(s, view, now) && this.planLocal(s, view, now, "take");
+      if (!detour) {
+        const job = chore(s, city, now, view.pasture, view, need, this.lastStrike);
+        if (job) this.plan = { id: randomUUID(), job, index: 0, startedAt: now, until: now + 90_000, city };
+        else if (first) return;
+      }
     }
     if (this.plan && "job" in this.plan) {
       const { job, id } = this.plan;
@@ -562,19 +601,26 @@ export class StageManager {
         this.reset();
         return;
       }
-      return { id, job, index: 0, total: 1, source: "local", op: job.op, label: job.label,
-        targets: job.op === "forage" ? [job.trail] : [] };
+      const work = finishedWork(job);
+      const activity = job.op === "shift" ? orders[job.kind].phases[job.phase] : Array.isArray(work) ? work.at(-1) : work;
+      return { id, job, index: 0, total: 1, source: "local", op: job.op, label: job.label, activity,
+        targets: "trail" in job && job.trail !== undefined ? [job.trail] : [] };
     }
-    if (!this.available(s, city)) {
+    if (!this.available(s, city, now)) {
       if (this.plan) this.reset();
       return;
     }
-    if (!this.plan && auto && view && now >= this.next && !this.claim) this.planLocal(s, view, now);
+    if (!this.plan && auto && view && now >= this.next && !this.claim) {
+      // Free play has its own breaks. A production cooldown is not an invitation
+      // to climb a scrollbar or dismantle a button every few seconds.
+      if (!view.pasture?.shifts || leisure(s, now))
+        this.planLocal(s, view, now);
+    }
     if (!this.plan || "job" in this.plan) return;
     const { calls, index, id, source, view: original } = this.plan;
     const [op, target, design] = calls[index],
       o = original.objects.find((o) => o[0] === target)!;
-    const placed = occupant(inventory(s, city).sites, original, o)?.item;
+    const occupied = occupant(inventory(s, city).sites, original, o);
     return {
       id,
       index,
@@ -582,7 +628,9 @@ export class StageManager {
       target,
       design,
       source,
-      placed,
+      placed: occupied?.item,
+      plant: op === "water" && occupied?.item === "bloom" && city ? pieceKey(city, siteId(occupied)) : undefined,
+      gap: op === "plant" ? original.shelves?.find(([key]) => key === target)?.[1] : undefined,
       targets: calls.slice(index).map((call) => call[1]),
       part: material(o),
       partName: op === "take" ? materials[material(o)!] : undefined,
@@ -590,6 +638,7 @@ export class StageManager {
       shape: o[3],
       kind: o[2],
       total: calls.length,
+      activity: design ? "组装" + recipes[design].name : activities[op],
       label:
         activities[op] +
         (design ? recipes[design].name : op === "take" ? " · " + materials[material(o)!] : ""),
@@ -603,6 +652,8 @@ export class StageManager {
     index: number,
     ok: boolean,
     pace: number,
+    struck?: number,
+    durationMs?: number,
   ): Fact[] {
     const ticket = this.plan;
     if (
@@ -613,40 +664,53 @@ export class StageManager {
       s.world.here !== ticket.city
     )
       return [];
+    // Exclude the wait between issuing an instruction and starting its animation.
+    const startedAt = durationMs === undefined ? ticket.startedAt : Math.max(ticket.startedAt, at - durationMs);
     if ("job" in ticket) {
+      const { job } = ticket;
+      const probe = job.op === "shift" && job.prospect;
+      if (probe && struck !== job.trail) ok = false;
       this.reset();
-      this.next = at + 45_000;
+      this.next = at + (ok ? [0, 9500, 5500, 4000][pace] : 5000);
       if (ok && pace && city === ticket.city && finishChore(s, ticket.job, at)) {
+        if (load(s) === capacity) this.next = at;
         const w = workshop(s);
         w.count++;
-        w.last = ticket.job.label;
-        return [{ at, kind: "pasture-" + ticket.job.op, text: w.last }];
+        if (probe) this.lastStrike = struck;
+        w.last = probe ? (probe.found ? "发现矿脉" : "没有矿石，换个地方找找") : job.label;
+        const activity = finishedWork(job);
+        return [{ at, startedAt, kind: "pasture-" + job.op, text: w.last, activity,
+          phase: job.op === "shift" ? orders[job.kind].phases[job.phase] : undefined,
+          progress: job.op === "shift" && !activity ? orders[job.kind].name : undefined }];
       }
       return [];
     }
     const step = ticket.calls[index],
       o = ticket.view.objects.find((o) => o[0] === step[1])!;
-    const cost = ticket.view.pasture && work[step[0]];
-    if (!ok || !this.available(s, city) || (cost && !readyFor(s, cost, at))) {
+    const old = occupant(inventory(s, city).sites, ticket.view, o);
+    const carried = step[0] === "take" && !!s.world.pack;
+    const cost = !carried && ticket.view.pasture && work[step[0]];
+    if (!ok || !this.available(s, city, at) || (cost && !readyFor(s, cost, at)) ||
+        (carried && (!pace || !canPickUp(s, ticket.view, at))) ||
+        (step[0] === "water" && old?.item !== "bloom") ||
+        (step[0] === "build" && !canProduce(s, "object", at))) {
       this.reset();
       this.next = at + 3000;
       return [];
     }
     const w = workshop(s);
     if (cost) paid(s, cost, at);
-    apply(
-      w,
-      o,
-      step,
-      at,
-      occupant(inventory(s, city).sites, ticket.view, o)?.item,
-    );
+    if (carried) {
+      if (!stow(s, { type: "part", kind: material(o)!, count: 1, at })) return [];
+      s.stamina = (s.stamina ?? 90) - 1;
+      s.world.cabinet!.revision++;
+    }
+    apply(w, o, step, at, old?.item, carried);
     const [op, , design] = step;
     const place = s.world.places.find((p) => p.id === city);
     if (place && (design || op === "plant" || op === "water")) {
       const spot = site(o, ticket.view, design ?? "bloom", at);
       const sites = (place.sites ??= []);
-      const old = occupant(sites, ticket.view, o);
       if (op === "water") {
         if (old?.item === "bloom") {
           old.watered = at;
@@ -660,10 +724,12 @@ export class StageManager {
         sites.splice(16);
       }
     }
+    ticket.startedAt = at;
     ticket.until = at + 240000;
     if (++ticket.index >= ticket.calls.length) {
       this.plan = undefined;
-      this.next = at + [0, 62000, 26000, 9000][pace];
+      // A pickup continues the current outing. Don't wait for a new play session to head home.
+      this.next = carried ? at : at + [0, 62000, 26000, 9000][pace];
     }
     const notes: Partial<Record<Verb, string>> = {
       take: "我拓下一份" + materials[material(o)!] + "，离做好" + recipes[w.project].name + "又近了一步。",
@@ -678,14 +744,11 @@ export class StageManager {
       ? "做好了" + recipes[design].name + "，把它放在这里，下次再来用。"
       : (notes[op] ?? "今天试了试" + activities[op] + "。");
     s.curiosity = Math.max(0, s.curiosity - 1);
-    if (design || (notes[op] && op !== "take") || w.count % 7 === 1) {
-      const fact = { kind: "workshop-" + (design ?? op), at, text: w.last };
-      if (place) {
-        place.marks.unshift(fact);
-        place.marks.length = Math.min(12, place.marks.length);
-      }
-      return [fact];
+    const fact = { kind: "workshop-" + (design ?? op), at, text: w.last };
+    if (place && (design || (notes[op] && op !== "take") || w.count % 7 === 1)) {
+      place.marks.unshift(fact);
+      place.marks.length = Math.min(12, place.marks.length);
     }
-    return [];
+    return [{ ...fact, startedAt, activity: design ? "组装" + recipes[design].name : activities[op] }];
   }
 }

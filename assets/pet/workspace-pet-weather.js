@@ -1,7 +1,7 @@
 (() => {
   const {Layer,ease}=window.AgentBotPetWorld;
   const {sin,cos,min,max,PI,floor}=Math;
-  const ice='#c6edff',white='#f6ffff';
+  const ice='#c6edff',white='#f6ffff',fadeStart=.69;
   class Weather extends Layer {
     constructor(...args) {
       super(...args);
@@ -13,18 +13,31 @@
         x:(i+this.range(0,.45))/9,y:this.range(.05,.24),width:this.range(185,442),speed:this.range(5,19),
         puffs:Array.from({length:10},(_,j)=>({x:(j-4.5)*.08,r:this.range(.065,.156)*(1.3-.14*Math.abs(j-4.5))})),
       }));
-      this.surfaces=[];this.drops=[];this.splashes=[];this.boltAt=this.range(3.5,7);
+      const prior=this.world.sky;
+      if (prior?.snow && !this.snow) this.flurry=prior.drops;
+      this.hasSnow=!!prior?.hasSnow;
+      this.surfaces=this.hasSnow?prior.surfaces:[];
+      this.drops=[];this.splashes=[];this.boltAt=this.range(3.5,7);
     }
+    get windingDown() {return this.world.pet.clock-this.start>=this.duration*fadeStart;}
     measure() {
       const {w,h,pet}=this.world;
       const old=new Map(this.surfaces.map(edge=>[edge.el,edge]));
+      // Only reconstruct old snow when opening a page after the snowfall.
+      const cover=this.ambient && !this.snow && !this.nextMeasure && !old.size
+        ? (pet.life.state.weather?.snow || 0)/100 : 0;
       this.surfaces=[];
       const add=(el,l,r,y,height)=>{
         if (r-l<46 || y<12 || y>h) return;
         const prior=old.get(el);
         const n=min(128,Math.ceil((r-l)/9));
-        const bins=Array.from({length:n},(_,i)=>prior?.bins[floor(i*prior.bins.length/n)] || 0);
-        this.surfaces.push({el,l,r,y,height,bins,phase:prior?.phase??this.range(0,30)});
+        const phase=prior?.phase??this.range(0,30);
+        // A stable, uneven wind line keeps even a long snowfall from forming a flat bar.
+        const peaks=prior?.bins.length===n ? prior.peaks : Array.from({length:n},(_,i)=>
+          height*(.91+.16*sin(i*.36+phase)+.09*cos(i*.86+phase)+.07*sin(i*.14+phase*2)));
+        const bins=prior?.bins.length===n ? prior.bins : peaks.map((peak,i)=>
+          prior ? prior.bins[floor(i*prior.bins.length/n)] : peak*cover);
+        this.surfaces.push({el,l,r,y,height,bins,peaks,phase});
       };
       const selectors='.session-search,.session-composer,.session-message.user,.workspace-terminal-header,.file-toolbar,.session-project>summary,.session-chat-header,.file-tab-strip,.session-task-header,.git-graph-header';
       const targets=[...pet.app.querySelectorAll(selectors)];
@@ -58,21 +71,13 @@
       this.breeze=sin(this.gust+t*.32)*.4+sin(t*.09)*.36+this.wind*.66;
       const ground=this.ambient && pet.life.state.weather;
       if (ground?.wind !== undefined) this.breeze *= .35 + min(1.4,ground.wind/25);
-      if (this.snow || this.rain || ground?.snow) {
+      if (this.snow || this.rain || ground?.snow || this.hasSnow || this.flurry) {
         if (!this.surfaces.length || !this.nextMeasure || pet.clock>=this.nextMeasure || this.world.dirty && pet.clock-this.lastMeasure>.12) {
           this.measure();this.lastMeasure=pet.clock;
         }
-        if (this.snow || this.rain) this.resizeDrops();
-        const fade=ease(u,.81,.69);
-        const depth=min(1,(ground?.snow || 0)/100+(this.snow ? .12:0));
-        this.depth=this.ambient ? depth+((this.depth??depth)-depth)*Math.exp(-dt*.35) : ease(u,1,.78);
-        this.drizzle=fade>0;
-        if (this.kind==='christmas') this.aurora(t);
-        else if(this.kind!=='thaw') this.cloudbank(t);
-        if (this.kind==='storm' && fade>.5 && !this.world.dim) this.lightning(t);
-        if (this.snow || ground?.snow) this.drifts(t);
-        if (this.rain || this.snow) this.precipitation(t,dt,fade);
-      } else if (this.kind==='mist') {
+      }
+      if (this.kind==='christmas') this.aurora(t);
+      else if (this.kind==='mist') {
         const sky=this.gradient(0,h, dark?'#91bae300':'#8aacd000',dark?'#cbe7ff2a':'#789ec234');
         c.fillStyle=sky;c.fillRect(0,0,w,h);
         for (let i=0;i<12;i++) {
@@ -81,7 +86,35 @@
             this.glow(0,0,w*.36+115,dark?'#dbf4ff':'#81aaca',.16*this.boost);
           });
         }
-      } else this.cloudbank(t);
+      } else if(this.kind!=='thaw') this.cloudbank(t);
+      const fade=ease(u,.81,fadeStart);
+      this.drizzle=fade>0;
+      if (this.kind==='storm' && fade>.5 && !this.world.dim) this.lightning(t);
+      if (this.snow || ground?.snow || this.hasSnow || this.flurry) {
+        const alpha=c.globalAlpha;
+        c.globalAlpha=this.snowAlpha;
+        const cover=(ground?.snow || 0)/100;
+        const previous=this.depth??1;
+        this.depth=this.ambient ? (this.snow ? .86+.14*cover : cover) : ease(u,1,.78);
+        // Cold weather preserves the pack. Sun and rain erode the loose top first.
+        let melt=0;
+        if (this.snow) {
+          if (!this.ambient) melt=max(0,previous-this.depth)*1.25;
+        } else if (!cover || ground.thaw || this.rain) {
+          const seconds=this.rain ? 12 : pet.life?.state?.sky==='sun' ? 26 : 55;
+          melt=dt/seconds;
+        }
+        this.drifts(t,melt,cover*(this.rain ? .45 : .7));
+        if (this.flurry) {
+          if (t>=4) this.flurry=null;
+          else this.precipitation(t,dt,ease(t,4,0),this.flurry);
+        }
+        c.globalAlpha=alpha;
+      }
+      if (this.rain || this.snow) {
+        this.resizeDrops();
+        this.precipitation(t,dt,fade);
+      }
     }
     cloudbank(t) {
       const {w,h,dark}=this.world,c=this.ctx,high=this.kind==='cloud';
@@ -177,36 +210,53 @@
       }
       this.ctx.restore();
     }
-    precipitation(t,dt,fade) {
+    deposit(edge,j,mass) {
+      const {bins,peaks}=edge;
+      for (let k=max(0,j-2);k<=min(bins.length-1,j+2);k++) {
+        const cap=peaks[k]*this.depth;
+        if (cap<=bins[k]) continue;
+        const distance=Math.abs(k-j);
+        const amount=mass*(distance===0?2.3:distance===1?1.1:.32);
+        // Fresh powder spreads to either side. A full patch catches less snow.
+        bins[k]=min(cap,bins[k]+amount*(1-(bins[k]/cap)**3));
+      }
+      this.hasSnow=true;
+    }
+    precipitation(t,dt,fade,flurry) {
       const {w,h,dark,pet}=this.world,c=this.ctx;
-      const rain=this.rain,speed=rain?494:56,color=dark?(rain?'#8accff':white):(rain?'#4188cf':'#81b5dd');
+      const drops=flurry || this.drops;
+      const rain=this.rain && !flurry,speed=rain?494:56,color=dark?(rain?'#8accff':white):(rain?'#4188cf':'#81b5dd');
       const wind=rain?this.breeze*95:this.breeze*34;
+      const buildup=this.snow ? (1.05+.95*ease(t,1,38))*fade : 0;
       const {x:px,y:py,size}=pet.position;
       const umbrella=rain && !pet.life?.elsewhere && (pet.show?.step?.id==='watchSky' || ((!pet.action || pet.life?.state?.action==='shelter') && !pet.show && !pet.route && !pet.drag && py>size));
       const hitUmbrella=umbrella?{y:py-size*.68,l:px-size*.4,r:px+size*.4}:null;
       const edges=hitUmbrella?[hitUmbrella,...this.surfaces]:this.surfaces;
       const alpha=c.globalAlpha;
-      for (let i=0;i<this.drops.length;i++) {
-        const d=this.drops[i],{z,phase}=d,prev=d.y;
+      for (let i=0;i<drops.length;i++) {
+        const d=drops[i],{z,phase}=d,prev=d.y;
         d.x+=(wind*z+(rain?0:sin(t*1.13+phase)*19))*dt;
         d.y+=speed*(.32+d.speed)*dt;
         if (d.x<0) d.x+=w;
         if (d.x>w) d.x-=w;
         let caught=d.y>h;
         for (const edge of edges) {
-          if (prev>edge.y || d.y<edge.y || d.x<edge.l || d.x>edge.r) continue;
+          if (prev>edge.y || d.y<edge.y-(edge.height || 0)*1.25 || d.x<edge.l || d.x>edge.r) continue;
+          const n=edge.bins?.length || 0;
+          const j=min(n-1,floor((d.x-edge.l)/(edge.r-edge.l)*n));
+          const surface=edge.y-(n?edge.bins[j]:0);
+          if (prev>surface || d.y<surface) continue;
           // Front flakes pass a ledge in parallax. Don't let the header catch the whole sky.
           if (edge.el && (z<.37 || this.brain.random()>(edge.y<85 ? .14 : .48))) continue;
-          if (fade>0 && rain && this.splashes.length<48) this.splashes.push({x:d.x,y:edge.y,start:t,z});
-          if (fade>0 && this.snow) {
-            const j=floor((d.x-edge.l)/(edge.r-edge.l)*edge.bins.length);
-            const bins=edge.bins;
-            for (let k=max(0,j-1);k<=min(bins.length-1,j+1);k++)
-              bins[k]=min(edge.height*.7,bins[k]+z*(j===k?2:.8));
-          }
+          if (fade>0 && rain && this.splashes.length<48) this.splashes.push({x:d.x,y:surface,start:t,z});
+          if (buildup) this.deposit(edge,j,z*buildup);
           caught=true;break;
         }
-        if (caught) {this.drops[i]=this.particle();continue;}
+        if (caught) {
+          if (flurry) {drops[i--]=drops[drops.length-1];drops.pop();}
+          else drops[i]=this.particle();
+          continue;
+        }
         if (d.y<0 || fade<=0) continue;
         const {x,y}=d;
         c.globalAlpha=alpha*fade*(rain ? .48 : .88)*z;
@@ -223,6 +273,8 @@
           });
         } else this.dot(x,y,1.85*z,1.85*z,color);
       }
+      c.globalAlpha=alpha;
+      if (!rain) return;
       this.splashes=this.splashes.filter(drop=>t-drop.start<.44);
       for (const {x,y,start,z} of this.splashes) {
         const f=(t-start)/.44;
@@ -232,25 +284,37 @@
       }
       c.globalAlpha=alpha;
     }
-    drifts(t) {
+    drifts(t,melt,cover) {
       const {dark}=this.world,c=this.ctx;
-      const buildup=this.ambient?1:ease(t,1,38),depth=this.depth;
-      for (const {bins,l,r,y,phase,height} of this.surfaces) {
+      this.hasSnow=false;
+      for (const {bins,l,r,y,phase,height,peaks} of this.surfaces) {
         const dx=(r-l)/bins.length;
+        let peak=0,wet=false;
+        for (let i=0;i<bins.length;i++) {
+          if (melt && bins[i]>peaks[i]*cover) {
+            bins[i]=max(peaks[i]*cover,bins[i]-height*melt);
+            wet=true;
+          }
+          peak=max(peak,bins[i]);
+        }
+        if (!peak) continue;
+        this.hasSnow=true;
         c.beginPath();c.moveTo(l,y);
+        let prev=0;
         for (let i=0;i<bins.length;i++) {
           const x=l+dx*(i+.5);
-          const mound=.56+sin(i*.36+phase)*.13+cos(i*.86)*.085;
-          const level=min(height*1.1,buildup*height*mound+bins[i]);
-          const thick=depth*level*min(1,(x-l)/9,(r-x)/9);
-          c.quadraticCurveTo(x,y-thick,x+.5*dx,y-thick);
+          const thick=bins[i]*min(1,(x-l)/9,(r-x)/9);
+          if (i) c.quadraticCurveTo(x-dx,y-prev,x-dx*.5,y-(prev+thick)*.5);
+          prev=thick;
         }
-        c.lineTo(r,y+.1);c.lineTo(l,y+.1);
-        if (buildup*depth>.005) this.paint(this.gradient(y-height*depth,height*depth,white,ice,dark?'#88bde5':'#76abd9'));
-        if (depth<1 && depth>.1 && (!this.ambient || this.world.pet.life.state.weather?.thaw)) {
-          for (let k=0;k<3;k++) {
-            const f=(t*.7+phase+k*.61)%1,x=l+(r-l)*(.5+.38*sin(phase+k*5+floor(t*.7)));
-            this.dot(x,y+26*f*f,1.4*(1-f),2.5*(1-f),dark?ice:'#80afd6');
+        c.quadraticCurveTo(r-dx*.5,y-prev,r,y);
+        this.paint(this.gradient(y-peak,peak,white,ice,dark?'#88bde5':'#76abd9'));
+        if (wet && y<this.world.h) {
+          for (let k=0;k<min(3,Math.ceil((r-l)/260));k++) {
+            const time=t*.65+phase+k*.61,f=time%1;
+            const i=floor(bins.length*(.5+.46*sin(phase+k*5+floor(time))));
+            if (bins[i]<.6 || bins[i]<=peaks[i]*cover) continue;
+            this.dot(l+(i+.5)*dx,y+26*f*f,1.4*(1-f),2.5*(1-f),dark?ice:'#80afd6');
           }
         }
       }

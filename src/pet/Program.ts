@@ -126,17 +126,23 @@ const ops = new Set(["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "===", "!=="
 type Value = number | string | boolean;
 type Term = Value | [string, ...Term[]];
 type Scope = Map<string, number>;
-function check(ok: unknown): asserts ok {
-  if (!ok) throw new Error("Invalid drawing program");
+export class DrawingIssue extends Error {
+  constructor(message: string, readonly pos?: number) {
+    super(message);
+  }
+}
+function check(ok: unknown, reason = "图纸中有不支持的表达式或参数，请按绘图接口重写", pos?: number): asserts ok {
+  if (!ok) throw new DrawingIssue(reason, pos);
 }
 
 // Turn a bounded JS subset into data. Never evaluate the source, including during validation.
 // Helpers and literal repeats are expanded here, so scripts cannot loop or grow the runtime stack.
 export function compile(source: string, stages: string[], actions: string[]) {
   const [header, ...declarations] = parse(source, { ecmaVersion: 2022 }).body;
-  check(header?.type === "ExpressionStatement" && header.expression.type === "CallExpression");
+  check(header?.type === "ExpressionStatement" && header.expression.type === "CallExpression", "请以 define 调用开头，省略说明文字");
   const init = header.expression;
-  check(init.callee.type === "Identifier" && init.callee.name === "define" && init.arguments.length === 3);
+  check(init.callee.type === "Identifier" && init.callee.name === "define" && init.arguments.length === 3,
+    "define 必须有类别、名称、用途三个字符串参数");
   const [type, name, use] = init.arguments.map((arg) => {
     check(arg.type === "Literal" && typeof arg.value === "string");
     return arg.value;
@@ -154,6 +160,7 @@ export function compile(source: string, stages: string[], actions: string[]) {
     frame &&
       frame.params.length === 2 &&
       frame.params.every((arg, i) => arg.type === "Identifier" && arg.name === ["env", "request"][i]),
+    "缺少 function frame(env, request) 或参数不正确",
   );
   const inputs = new Set<string>(),
     tags = new Set<string>();
@@ -164,7 +171,7 @@ export function compile(source: string, stages: string[], actions: string[]) {
     stack = 0;
   const program: Term[][] = [];
   function expr(e: Expression, scope: Scope, depth = 0): Term {
-    check(--budget >= 0 && depth < 24);
+    check(--budget >= 0 && depth < 24, "计算过于复杂，请减少重复次数和嵌套表达式", e.start);
     const sub = (v: Expression) => expr(v, scope, depth + 1);
     if (e.type === "Literal") {
       const v = e.value;
@@ -178,7 +185,7 @@ export function compile(source: string, stages: string[], actions: string[]) {
     }
     if (e.type === "Identifier") {
       const index = scope.get(e.name);
-      check(index !== undefined);
+      check(index !== undefined, "变量未在当前作用域定义，请先用 const 声明", e.start);
       return ["get", index];
     }
     if (e.type === "MemberExpression") {
@@ -186,7 +193,8 @@ export function compile(source: string, stages: string[], actions: string[]) {
       const key = e.property.name,
         object = e.object.name;
       if (object === "Math" && key === "PI") return Math.PI;
-      check(object === "env" ? ambient.includes(key) : object === "request" && requests.includes(key));
+      check(object === "env" ? ambient.includes(key) : object === "request" && requests.includes(key),
+        "字段不可用，请只读取列出的 env 和 request 字段", e.start);
       inputs.add(key);
       return [object, key];
     }
@@ -211,7 +219,8 @@ export function compile(source: string, stages: string[], actions: string[]) {
             f.property.type === "Identifier"
           ? f.property.name
           : "";
-    check(Object.hasOwn(math, id) && math[id].includes(e.arguments.length));
+    check(Object.hasOwn(math, id) && math[id].includes(e.arguments.length),
+      "计算函数或参数个数不符合规范，请核对函数签名", e.start);
     const args = e.arguments.map((v) => {
       check(v.type !== "SpreadElement");
       return sub(v);
@@ -228,15 +237,15 @@ export function compile(source: string, stages: string[], actions: string[]) {
     return [id, ...args];
   }
   function local(scope: Scope, id: string, value: Term) {
-    check(slots < 160 && !["env", "request"].includes(id));
+    check(slots < 160 && !["env", "request"].includes(id), "展开后变量超过 160 个或覆盖了 env、request");
     scope.set(id, slots);
     program.push(["set", slots++, value]);
   }
   function block(stmts: Statement[], scope: Scope, depth: number) {
     const base = stack;
-    check(depth < 12 && ++calls <= 128);
+    check(depth < 12 && ++calls <= 128, "分支嵌套或展开次数过多，请简化结构");
     for (const stmt of stmts) {
-      check(--budget >= 0);
+      check(--budget >= 0, "展开后指令过多，请减少绘图调用和重复次数", stmt.start);
       if (stmt.type === "EmptyStatement") continue;
       if (stmt.type === "VariableDeclaration") {
         for (const decl of stmt.declarations) {
@@ -260,7 +269,8 @@ export function compile(source: string, stages: string[], actions: string[]) {
         } else skip[2] = program.length;
         continue;
       }
-      check(stmt.type === "ExpressionStatement" && stmt.expression.type === "CallExpression");
+      check(stmt.type === "ExpressionStatement" && stmt.expression.type === "CallExpression",
+        "不支持此语句，请只用变量声明、条件和绘图调用", stmt.start);
       const call = stmt.expression;
       check(call.callee.type === "Identifier");
       const id = call.callee.name;
@@ -317,16 +327,16 @@ export function compile(source: string, stages: string[], actions: string[]) {
         return expr(v, scope);
       });
       if (Object.hasOwn(drawing, id)) {
-        check(drawing[id].includes(args.length));
-        if (["face", "walk", "jump"].includes(id)) check(type === "animal");
+        check(drawing[id].includes(args.length), id + " 的参数个数应为 " + drawing[id].join(" 或 "), call.start);
+        if (["face", "walk", "jump"].includes(id)) check(type === "animal", "只有动物可以使用移动指令", call.start);
         else if (id === "save") check(++stack <= 10);
         else if (id === "restore") check(--stack >= base);
-        else if (!["move", "rotate", "scale", "fade"].includes(id)) check(++paints <= 160);
+        else if (!["move", "rotate", "scale", "fade"].includes(id)) check(++paints <= 160, "展开后绘制次数超过 160 次", call.start);
         program.push([id, ...args]);
         continue;
       }
       const fn = helpers.get(id);
-      check(fn && fn !== frame && fn.params.length === args.length);
+      check(fn && fn !== frame && fn.params.length === args.length, "绘图函数不存在或参数个数错误", call.start);
       const child = new Map<string, number>();
       fn.params.forEach((arg, i) => {
         check(arg.type === "Identifier");
@@ -334,16 +344,17 @@ export function compile(source: string, stages: string[], actions: string[]) {
       });
       block(fn.body.body, child, depth + 1);
     }
-    check(stack === base);
+    check(stack === base, "请在各分支内配对 save 和 restore");
   }
   block(frame.body.body, new Map(), 0);
-  check(
-    paints >= 3 &&
-      inputs.has("stage") &&
-      inputs.has("action") &&
-      program.some(([op]) => op === "on") &&
-      ["sun", "rain", "snow", "wind", "night"].every((key) => inputs.has(key) || (inputs.has("sky") && tags.has(key))) &&
-      [...stages, ...actions].every((k) => tags.has(k)),
-  );
+  const missing = [
+    ...(paints < 3 ? ["至少 3 次绘制"] : []),
+    ...["stage", "action"].filter(k => !inputs.has(k)).map(k => "request." + k),
+    ...(program.some(([op]) => op === "on") ? [] : ["on 事件订阅"]),
+    ...["sun", "rain", "snow", "wind", "night"]
+      .filter(k => !inputs.has(k) && !(inputs.has("sky") && tags.has(k))).map(k => "env." + k),
+    ...[...stages, ...actions].filter(k => !tags.has(k)),
+  ];
+  check(!missing.length, "请补全缺少的绘制或响应项 " + missing.join("、"));
   return { type, name, use, program };
 }

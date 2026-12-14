@@ -199,6 +199,7 @@
       }
     }
     reset() {
+      this.vein = undefined;
       this.snapshots = [];
       this.checked = 0;
       this.rows = [];
@@ -262,6 +263,7 @@
       const regular = (el, type, form) => candidate(el, type, form, () => el.getBoundingClientRect());
       // Share the current work sites and unobstructed gaps with the planner.
       const shelf = this.life.shelf;
+      if (shelf.city && !shelf.drag) shelf.refresh(true);
       const mounts = [];
       for (const slot of shelf.slots) {
         if (mounts.length >= 12) break;
@@ -270,10 +272,11 @@
         const el = used ? shelf.buttons.get(used) : slot.el;
         const item = used && shelf.items.find(i => i.id === used);
         if (!el || (used && (!item || item.kind === 'bed' || item.index === undefined))) continue;
+        if (item?.kind === 'bloom' && window.KakaPiece.opacity(item) < 1) continue;
         const read = () => {
-          const now = used ? shelf.placed.get(used) : shelf.slots.find(s => s.el === slot.el && s.mount[1] === slot.mount[1]);
-          if (now?.mount.length > 2 && used && now.el !== slot.el) return null;
-          if (!now || shelf.drag || (used ? shelf.placed.get(used) !== now : !shelf.free.has(now))) return null;
+          if (shelf.drag) return null;
+          const now = used ? shelf.placed.get(used) : shelf.openSlot(slot);
+          if (!now || now.el !== slot.el) return null;
           return { left:now.x-17, top:now.y-15, right:now.x+17, bottom:now.y+15, width:34, height:30 };
         };
         const o = candidate(el, 'open', 'flat', read);
@@ -299,14 +302,16 @@
         const title =
           el.matches('.session-task,.session-project>summary') &&
           el.querySelector('.session-task-title,.session-project-title');
-        const card = el.matches('.session-task,summary,.file-tab,.session-answer-actions');
-        const floor = (r) => (text || title ? Math.floor(r.top) - 4 : top || card ? r.top : r.bottom);
+        const chatLine = el.matches(Stage.chatRows);
+        const card = chatLine || el.matches('.session-task,summary,.file-tab');
+        const floor = (r) => (text || title ? Stage.textFloor(r) : top || card ? r.top : r.bottom);
         let span;
         if ((text || title) && document.createRange) {
           span = document.createRange();
           span.selectNodeContents(title || el);
         }
         const get = () => {
+          if (chatLine) return Stage.chatLine(el);
           const box = (title || el).getBoundingClientRect();
           if (!box.width || box.top >= h || box.bottom < 32) return null;
           if (!span?.getClientRects) return box;
@@ -334,7 +339,10 @@
             } else {
               line.left = min(line.left, left);
               line.right = max(line.right, right);
-              line.top = min(line.top, part.top);
+              if (part.top < line.top) {
+                line.top = part.top;
+                line.bottom = part.bottom;
+              }
             }
           }
           return line && { ...line, width: line.right - line.left, height: line.bottom - line.top };
@@ -370,6 +378,9 @@
               el,
               kind: 'platform',
               platform: o.id,
+              hookEdge: row.text || chatLine ? 'text' : top || card ? 'top' : 'bottom',
+              // A stroll must use the same line, even when its container is much wider.
+              along: (f) => row.ref(a + (b - a) * f, size),
               read() {
                 const box = o.read();
                 if (!box) return null;
@@ -414,10 +425,13 @@
           const node = nodes[i];
           if (!node) continue;
           const owner = node.parentElement?.closest(
-            '.session-task,.session-project>summary,.tree-file-name,.tree-directory-name,.line-text,.diff-text,.session-message-text,.markdown-body :is(p,li,h1,h2,h3,pre),.session-answer-actions,.file-tab,summary',
+            '.session-task,.session-project>summary,.tree-file-name,.tree-directory-name,.line-text,.diff-text,.session-message-text,.markdown-body :is(p,li,h1,h2,h3,pre),.session-answer-timing,.session-thinking-heading,.file-tab,summary',
           );
           if (owner) surface(owner);
         }
+      for (const icon of scene.art) {
+        if (icon.closest('.session-answer-action')) surface(icon.closest('.session-answer-actions'));
+      }
       // Re-test clearings on approach in case messages arrived in the meantime.
       for (const pane of pet.app.querySelectorAll(
         '.session-chat-body,.file-navigation,.content-body,.session-groups',
@@ -539,6 +553,7 @@
       }
       const list = candidates.filter((o) => o.row);
       const reserved = new Set(this.life.cue?.targets);
+      if (this.vein !== undefined) reserved.add(this.vein);
       for (const id of reserved) {
         if (list.some((o) => o.id === id)) continue;
         const target = candidates.find((o) => o.id === id) || this.find(id);
@@ -556,7 +571,6 @@
       this.rows = rows;
       this.links = connect(rows);
       if (shelf.city && !shelf.drag) {
-        shelf.refresh();
         for (const row of rows) {
           if (mounts.length >= 16) break;
           if (!row.text && row.type !== 'open') continue;
@@ -579,7 +593,7 @@
       return {
         size: [min(16384, w), min(16384, h)],
         feet: [scale(p?.x ?? w / 2, w), scale(p ? p.y + p.size * 0.455 : h, h)],
-        objects: Array.from(this.objects.values(), (o) => {
+        objects: [...this.objects.values()].filter(o => o.row || !this.life.imprints?.marked(o)).map((o) => {
           const r = o.rect;
           return [
             o.id,
@@ -629,9 +643,7 @@
         if (mode === 'hop' && (dx > 132 || abs(dy) > 86)) mode = 'rope';
         const start = s.duration;
         if (mode === 'walk' && dx > 100) mode = dx > 250 ? 'skate' : 'run';
-        if (mode === 'rope' && (dy >= -24 || d > 815)) {
-          s.add('ferry', bound(d / 205, 0.8, 4.5), { to: ref });
-        } else window.AgentBotPetBehavior.get('motion', mode).compose(s, ref, { distance: d });
+        window.AgentBotPetBehavior.get('motion', mode).compose(s, ref, { distance: d, from: a, to: b });
         legs.push({ a: s.steps.find((step) => step.start === start)?.from, b: ref, mode });
       };
       for (const e of path) {
