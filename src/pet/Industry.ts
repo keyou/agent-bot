@@ -1,5 +1,5 @@
 import type { Life } from "./Life.js";
-import { picked, standingTree } from "./Decor.js";
+import { equipped, picked, standingTree } from "./Decor.js";
 import { deposit, gather, type Material, stock, withdraw } from "./Supplies.js";
 import { conditions } from "./Weather.js";
 import { localTime } from "./LocalTime.js";
@@ -112,7 +112,8 @@ export function shift(
     let prospect: Shift["prospect"];
     if (searching) {
       if (!source || source.type === "edge") return;
-      prospect = { type: source.type, found: Math.random() < 1 / (surveys - step + 1) };
+      const samples = equipped(s, "magic", at) ? 2 : 1;
+      prospect = { type: source.type, found: Math.random() < samples / (surveys - step + 1) };
     }
     const purpose = kind !== "service" && needed.includes(kind) ? facilities[design].name : recipe.name;
     const progress = kind === "stone" ? ((step - 1) % surveys + 1) + "/" + surveys : step + "/" + total;
@@ -155,20 +156,25 @@ export function finishShift(s: Life, job: Shift, at: number) {
   if (job.step === recipe.steps) {
     if (job.kind === "stone" || job.kind === "wood") {
       if (at - (c.lastGather ?? -Infinity) < 20 * 60000) return false;
-      if (!gather(s, job.kind, 2, at)) return false;
+      if (!gather(s, job.kind, equipped(s, "cart", at) ? 3 : 2, at)) return false;
       if (tree) picked(tree, at);
       c.lastGather = at;
     } else {
       if (!withdraw(s, at, ...recipe.input)) return false;
       if (job.kind === "service") c.servicedUntil = at + 90 * 60000;
-      else deposit(s, job.kind, job.station ? 2 : 1, at);
+      else {
+        const dried = job.kind === "fodder" && equipped(s, "swing", at);
+        deposit(s, job.kind, 1 + Number(!!job.station) + Number(dried), at);
+      }
     }
   } else if (recipe.input.some((k) => !stock(s, at).some((p) => p.kind === k))) return false;
   if (tree) {
     if (job.step < recipe.steps) tree.cuts = job.step;
   } else (c.batches ??= {})[job.kind] = job.step === recipe.steps ? 0 : job.prospect?.found ? surveys : job.step;
   c.lastBatch = at;
-  s.stamina = (s.stamina ?? 90) - ((c.servicedUntil ?? 0) > at ? 0.25 : 0.5);
+  const lit = conditions(s, at).night && equipped(s, "lantern", at);
+  s.stamina = (s.stamina ?? 90) - ((c.servicedUntil ?? 0) > at || lit ? 0.25 : 0.5);
+  if (job.step === recipe.steps && equipped(s, "tent", at)) s.stamina = Math.min(100, s.stamina + 1);
   if (job.step % 8 === 0) s.energy--;
   if (job.step % 6 === 0) s.food--;
   c.revision++;

@@ -9,6 +9,8 @@ const creations = new Map([
   ["plant", "种树"], ["fir", "种树"], ["flowers", "种花"], ["deer", "迎来小鹿"],
   ["snowman", "堆雪人"], ["magic", "点亮星晶"], ["creation", "AI 创作"],
 ]);
+// Backfilling pre-receipt saves must describe the designs that actually existed then.
+const originalNames = new Map([["swing", "秋千"], ["cart", "小汽车"], ["bridge", "木桥"], ["tent", "小帐篷"]]);
 
 function creation(id: string, { kind, made, yard }: Cabinet["pieces"][string]) {
   if (yard) return;
@@ -17,7 +19,7 @@ function creation(id: string, { kind, made, yard }: Cabinet["pieces"][string]) {
   if (Object.hasOwn(facilities, kind) && (pasture || kind !== "mill"))
     return "搭建" + facilities[kind as keyof typeof facilities].name;
   if (pasture) return "播种";
-  if (Object.hasOwn(recipes, kind)) return "组装" + recipes[kind as keyof typeof recipes].name;
+  if (Object.hasOwn(recipes, kind)) return "组装" + (originalNames.get(kind) ?? recipes[kind as keyof typeof recipes].name);
   return creations.get(kind);
 }
 
@@ -51,7 +53,7 @@ export function recoverActivities(life: Life) {
       if (!("kind" in mark) || typeof mark.kind !== "string" || !mark.kind.startsWith("workshop-")) continue;
       const op = mark.kind.slice("workshop-".length);
       // A swing's assembly and a later ride both used the same mark kind.
-      if (op === "swing" && recorded.has(mark.at + "/组装" + recipes.swing.name)) continue;
+      if (op === "swing" && recorded.has(mark.at + "/组装秋千")) continue;
       if (!Object.hasOwn(activities, op)) continue;
       const name = activities[op as keyof typeof activities];
       if (!recorded.has(mark.at + "/" + name)) add(mark.at, name);

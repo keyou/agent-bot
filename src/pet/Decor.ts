@@ -218,6 +218,13 @@ function age(id: string, p: Piece, now: number) {
   return { type, progress, wear, ready, full, remaining: Math.max(0, span - elapsed),
     ...(incubating ? { incubating: true, hatchIn: incubation - elapsed } : {}) };
 }
+
+// Facilities apply once per kind, across the shared workspace. A stored or
+// expired piece must not grant a bonus between collection refreshes.
+export function equipped(s: Life, kind: string, at: number) {
+  return Object.values(s.world.cabinet?.pieces ?? {}).some(p =>
+    p.kind === kind && p.start !== undefined && p.start <= at && at - p.start < lifetime[family(p)]);
+}
 export function standingTree(s: Life, id: string | undefined, now: number) {
   if (!id) return;
   const p = s.world.cabinet?.pieces[id];

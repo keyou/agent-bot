@@ -187,9 +187,9 @@ test("all six designs consume real materials, enable play and preserve the colle
   const designs = [
     ["cart", [1, 2, 3], "ride"],
     ["mill", [1, 8, 3], "twirl"],
-    ["swing", [9, 3], "swing"],
+    ["swing", [9, 3], "rest"],
     ["lantern", [10, 11], "glow"],
-    ["bridge", [3, 8, 9], "bounce"],
+    ["bridge", [3, 8, 9], "rest"],
     ["tent", [8, 9, 3], "camp"],
   ] as const;
   for (const [day, [design, parts, verb]] of designs.entries()) {

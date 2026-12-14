@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { canProduce, exhibits, mount, picked, pieceKey, standingTree, timber, type Cabinet } from "./Decor.js";
+import { canProduce, equipped, exhibits, mount, picked, pieceKey, standingTree, timber, type Cabinet } from "./Decor.js";
 import type { Life } from "./Life.js";
 import { day as localDay } from "./LocalTime.js";
 import type { Scene } from "./Scene.js";
-import { backpack, gather, load, materials, rested, spend, stock, unload, withdraw, type Material, type Work } from "./Supplies.js";
+import { backpack, deposit, gather, load, materials, rested, spend, stock, unload, withdraw, type Material, type Work } from "./Supplies.js";
 import { conditions } from "./Weather.js";
 import { facilities as blueprints, finishShift, nextFacility, onDuty, shift, shortfall, type Facility as Design, type Shift } from "./Industry.js";
 
@@ -314,7 +314,8 @@ export function finishChore(s: Life, job: Chore, at: number) {
     if (!item || item.type !== "plant" || item.progress >= 1 || item.wear) return false;
     const plant = c.pieces[item.id];
     plant.irrigated = at;
-    plant.offset = (plant.offset ?? 0) + 8 * minute;
+    const boost = (equipped(s, "bridge", at) ? 4 : 0) + (equipped(s, "snowman", at) ? 2 : 0);
+    plant.offset = (plant.offset ?? 0) + (8 + boost) * minute;
   } else if (job.op === "sow" || job.op === "build") {
     if (!canPlace(c, job.kind, at)) return false;
     if (job.op === "build" && !withdraw(s, at, ...blueprints[job.kind].needs)) return false;
@@ -337,18 +338,26 @@ export function finishChore(s: Life, job: Chore, at: number) {
     if (job.op === "feed" && (!animal || animal.incubating || animal.full || animal.wear >= 0.62)) return false;
     if (job.plant) {
       if (!live.some((p) => p.id === job.plant && p.ready && yieldOf(p) === job.kind)) return false;
-      const yieldSize = live.some((p) => p.kind === "farm" || p.kind === "mill" || p.design?.use === "harvest") ? 3 : 2;
+      const harvest = live.some(p => p.kind === "farm" || p.kind === "mill" || p.kind === "bouquet" || p.design?.use === "harvest");
+      const yieldSize = 2 + Number(harvest) + Number(equipped(s, "cart", at));
       if (!gather(s, job.kind, yieldSize - Number(!!animal), at)) return false;
       picked(c.pieces[job.plant], at);
+      if ((job.kind === "plant" || job.kind === "bed") && equipped(s, "letter", at)) deposit(s, "seed", 1, at);
       if (animal) paid(s, "harvest", at);
     } else if (!withdraw(s, at, job.kind)) return false;
     if (animal) {
       const eater = c.pieces[animal.id];
       eater.fedAt = at;
-      const shelter = live.some((p) => p.kind === "build" || p.design?.use === "shelter") && !outside(s, at);
+      const shelter = live.some(p => p.kind === "build" || p.design?.use === "shelter") && !outside(s, at);
       eater.fullUntil =
         at + ((animal.progress < 1 ? 90 : animal.wear > 0.18 ? 180 : 120) + (shelter ? 30 : 0)) * minute;
       eater.lastFood = job.kind;
+      // Each successful feeding supplies compost to one growing crop.
+      const seedling = live.find(p => p.type === "plant" && !p.wear && p.progress < 1 && p.id !== job.plant);
+      if (seedling) {
+        const crop = c.pieces[seedling.id];
+        crop.offset = (crop.offset ?? 0) + 5 * minute;
+      }
     }
   }
   paid(s, job.op, at);

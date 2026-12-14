@@ -75,12 +75,12 @@ export const scene = z
 export type Scene = z.infer<typeof scene>;
 type Item = Scene["objects"][number];
 export const recipes = {
-  cart: { name: "小汽车", parts: ["wheel", "wheel", "board"] },
+  cart: { name: "丰收货车", parts: ["wheel", "wheel", "board"] },
   mill: { name: "风车", parts: ["wheel", "rod", "board"] },
-  swing: { name: "秋千", parts: ["cord", "board"] },
+  swing: { name: "牧草晾架", parts: ["cord", "board"] },
   lantern: { name: "萤火灯", parts: ["light", "hook"] },
-  bridge: { name: "木桥", parts: ["board", "rod", "cord"] },
-  tent: { name: "小帐篷", parts: ["rod", "cord", "board"] },
+  bridge: { name: "灌溉水槽", parts: ["board", "rod", "cord"] },
+  tent: { name: "田间帐篷", parts: ["rod", "cord", "board"] },
 } as const;
 type Design = keyof typeof recipes;
 type Part = (typeof recipes)[Design]["parts"][number];
@@ -185,10 +185,8 @@ function affordances(o: Item, w: Workshop, placed?: Keepsite["item"]) {
     actions.push("rest", "camp");
     if (!placed) actions.push("plant");
     if (placed === "bloom") actions.push("water");
-    if (placed === "swing") actions.push("swing");
     if (placed === "lantern") actions.push("glow");
     if (placed === "mill") actions.push("twirl");
-    if (placed === "bridge") actions.push("bounce");
     if (w.made.includes("cart")) actions.push("ride");
     if (w.count >= 8) actions.push("help");
     if (!outstanding(w).length && placed !== "bloom") actions.push("build");
@@ -297,12 +295,10 @@ export function checkCode(view: Scene, w: Workshop, calls: Routine, sites: Keeps
   for (const call of calls) sim.play(call);
 }
 
-const use: Record<Keepsite["item"], Verb> = {
+const use: Partial<Record<Keepsite["item"], Verb>> = {
   mill: "twirl",
-  swing: "swing",
   lantern: "glow",
   cart: "ride",
-  bridge: "bounce",
   tent: "camp",
   bloom: "water",
 };
@@ -449,7 +445,7 @@ export const activities: Record<Verb, string> = {
   plant: "播种",
   water: "浇水",
   fish: "在湖边钓鱼",
-  ride: "开小汽车",
+  ride: "开丰收货车",
   camp: "搭帐篷",
   help: "召唤小帮手",
   follow: "追光标",

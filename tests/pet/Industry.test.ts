@@ -1,7 +1,7 @@
 import { expect, test, vi } from "vitest";
 import { advance, collect, createLife, minute } from "../../src/pet/Life.js";
-import { exhibits, grow, preserve } from "../../src/pet/Decor.js";
-import { facilities, nextFacility } from "../../src/pet/Industry.js";
+import { equipped, exhibits, grow, preserve } from "../../src/pet/Decor.js";
+import { facilities, finishShift, nextFacility, shift } from "../../src/pet/Industry.js";
 import { chore, finishChore, type Chore } from "../../src/pet/Pasture.js";
 import { scene, StageManager } from "../../src/pet/Scene.js";
 import { backpack, deposit, expire, load, stock, stow, withdraw } from "../../src/pet/Supplies.js";
@@ -35,6 +35,68 @@ function setup() {
   const next = (t: number) => chore(s, s.world.here!, t, view(t), map);
   return { s, c, view, next };
 }
+
+test("摆放水槽增强浇水，收纳、过期、重复摆放都不会叠加", () => {
+  const { s, c } = setup();
+  s.sky = "sun";
+  for (const id of ["first", "second"])
+    c.pieces[id] = { kind: "bridge", made: start, start, city };
+  const plant = "af".repeat(12);
+  c.pieces[plant] = { kind: "bed", made: start, start, city };
+  const water = (at: number) => finishChore(s, {
+    city, op: "water", revision: c.revision, label: "", plant, kind: "bed",
+  }, at);
+  expect(water(start)).toBe(true);
+  expect(c.pieces[plant].offset).toBe(12 * minute);
+  expect(equipped(s, "bridge", start + 1440 * minute)).toBe(false);
+  delete c.pieces.first.start;
+  delete c.pieces.second.start;
+  expect(water(start + 10 * minute)).toBe(true);
+  expect(c.pieces[plant].offset).toBe(20 * minute);
+});
+
+test("货车、风车和留种袋只结算一次，喂兔施肥不提前催熟整片田", () => {
+  const { s, c } = setup();
+  s.sky = "sun";
+  s.world.pack = [];
+  for (const kind of ["cart", "mill", "letter"])
+    c.pieces[kind] = { kind, made: start, start, city };
+  const tree = "af".repeat(12), grass = "ef".repeat(12);
+  c.pieces[tree] = { kind: "plant", made: start, start: start - 180 * minute, city };
+  c.pieces[grass] = { kind: "grass", made: start, start, city };
+  c.pieces.rabbit = { kind: "rabbit", made: start, start: start - 750 * minute, city };
+  const job: Chore = { city, op: "feed", revision: c.revision, label: "", plant: tree, kind: "plant", animal: "rabbit" };
+  expect(finishChore(s, job, start)).toBe(true);
+  expect(finishChore(s, job, start)).toBe(false);
+  expect(load(s)).toBe(3);
+  expect(stock(s, start)).toContainEqual(expect.objectContaining({ kind: "seed", count: 1 }));
+  const growing = Object.values(c.pieces).filter(p => p.kind === "grass" || p.kind === "bed");
+  expect(growing.filter(p => p.offset === 5 * minute)).toHaveLength(1);
+  expect(growing.reduce((sum, p) => sum + (p.offset ?? 0), 0)).toBe(5 * minute);
+  expect(c.pieces[tree].offset).toBe(0);
+});
+
+test("晾架增加饲料，帐篷在整批完工时恢复体力，探矿仍需真实目标", () => {
+  const { s, c } = setup();
+  s.sky = "sun";
+  s.stamina = 60;
+  for (const kind of ["swing", "tent", "magic"])
+    c.pieces[kind] = { kind, made: start, start, city };
+  deposit(s, "grass", 2, start);
+  c.batches = { fodder: 8 };
+  expect(finishShift(s, { op: "shift", kind: "fodder", phase: 2, step: 9, total: 9 }, start)).toBe(true);
+  expect(stock(s, start)).toContainEqual(expect.objectContaining({ kind: "fodder", count: 2 }));
+  expect(s.stamina).toBe(60.5);
+  const now = start + minute;
+  expect(shift(s, now, { stone: () => undefined }, "stone")?.kind).not.toBe("stone");
+  const dice = vi.spyOn(Math, "random").mockReturnValue(0.25);
+  try {
+    const search = () => shift(s, now, { stone: () => ({ id: 2, type: "icon" }) }, "stone")?.prospect;
+    expect(search()?.found).toBe(true);
+    delete c.pieces.magic.start;
+    expect(search()?.found).toBe(false);
+  } finally { dice.mockRestore(); }
+});
 
 test("订单跨任务接续，丢失目标、重复回执、恶劣天气均不增加进度", () => {
   const { s, c, next, view } = setup();
