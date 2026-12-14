@@ -7278,7 +7278,7 @@ test("file previews keep independent bottom terminal tabs and share the bare ter
   expect(panel.style.getPropertyValue("--terminal-panel-height")).toBe("274px");
   expect(visibleFrame()).toBe(bottomFrame);
   f.fetcher.mockImplementationOnce(async () => ({ ok:true, json:async () => ({ url:"http://localhost/terminal/Bottom02" }) }));
-  add.click(); await vi.waitFor(() => expect(frames()).toHaveLength(2));
+  add.click(); await vi.waitFor(() => expect(frames().length).toBe(2));
   const second = bottomTabs()[1]!;
   const secondFrame = frames()[1]!;
   expect(second.textContent).toBe("终端 2");
