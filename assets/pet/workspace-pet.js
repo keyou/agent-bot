@@ -983,7 +983,7 @@
           if(this.life.visitor)item(menu,'叫 kaka 过来',()=>this.life.summon());
           else if(!this.quiet&&!this.life.elsewhere){
             const toys=sub('和 kaka 一起玩');
-            const verbs={take:'收集材料',build:'动手组装',ride:'试开小汽车',fish:'湖边钓鱼',plant:'种一朵花',water:'给小花浇水',mine:'敲文字',roll:'滚动图标',throw:'抛接道具',carry:'举起道具',surf:'借道具滑行',swing:'荡秋千',spell:'数字魔法',hide:'捉迷藏',bounce:'踩弹簧',glow:'点亮星光',help:'召唤分身'};
+            const verbs={take:'收集材料',build:'动手组装',ride:'试开丰收货车',fish:'湖边钓鱼',plant:'种一朵花',water:'给小花浇水',mine:'敲文字',roll:'滚动图标',throw:'抛接道具',carry:'举起道具',surf:'借道具滑行',swing:'荡秋千',spell:'数字魔法',hide:'捉迷藏',bounce:'踩弹簧',glow:'点亮星光',help:'召唤分身'};
             for(const [v,title] of Object.entries(verbs)){
               if(!this.life.city&&['build','plant','water'].includes(v))continue;
               if(v==='water'&&!this.life.shop?.sites.some(p=>p.item==='bloom')||v==='take'&&!this.life.shop?.remaining.length)continue;

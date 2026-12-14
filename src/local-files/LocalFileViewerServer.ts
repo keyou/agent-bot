@@ -11,7 +11,7 @@ import MarkdownIt from "markdown-it";
 import { detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
 import { CSV_PREVIEW_CSS, renderCsvPreview, csvSourcePreview } from "./CsvPreview.js";
 import { GIT_DIFF_PREVIEW_CSS, readGitFileDiff, renderGitFileDiff } from "./GitDiffPreview.js";
-import { renderWorkspacePage, WORKSPACE_ICON, WORKSPACE_ICON_NAME, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_LOGO, WORKSPACE_LOGO_NAME, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
+import { renderWorkspacePage, WORKSPACE_CANVAS_FRAME, WORKSPACE_ICON, WORKSPACE_ICON_NAME, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_LOGO, WORKSPACE_LOGO_NAME, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
 import { PREVIEW_CODE_FONT, PREVIEW_CODE_FONT_NAME, previewCodeFontCss } from "./PreviewCodeFont.js";
 import { highlightLines, highlightTextLines, MARKDOWN_SOURCE_SYNTAX_CSS, MAX_SYNTAX_HIGHLIGHT_BYTES, syntaxLanguageFor } from "./PreviewSyntaxHighlight.js";
 import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
@@ -627,6 +627,14 @@ export class LocalFileViewerServer {
       }
       response.setHeader("Content-Type", "text/javascript; charset=utf-8");
       sendWorkspaceText(response, workspaceScriptBytes, request.method === "HEAD");
+      return;
+    }
+    if (route === "/assets/kaka-canvas.html") {
+      setSecurityHeaders(response);
+      response.setHeader("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
+      response.setHeader("Content-Type", "text/html; charset=utf-8");
+      response.setHeader("Cache-Control", "no-cache");
+      response.end(request.method === "HEAD" ? undefined : WORKSPACE_CANVAS_FRAME);
       return;
     }
     if (route === "/assets/workspace-find-worker.js") {

@@ -10,6 +10,7 @@ import { day } from "./LocalTime.js";
 import { blueprint, decode, type Blueprint } from "./Blueprint.js";
 import { recoverActivities } from "./ActivityHistory.js";
 import { preserve } from "./Decor.js";
+import { illustration, illustrationKey, redraw } from "./Illustrations.js";
 
 const strength = z.number().int().min(0).max(150);
 const defaultBackground = 20;
@@ -43,7 +44,7 @@ export class PetStore {
   readonly profile: Profile;
   private saved = "";
   private activityCount = 0;
-  private readonly drawings = new Map<string, Omit<Blueprint, "source">>();
+  private readonly drawings = new Map<string, Blueprint>();
   constructor(directory: string, now: number, private readonly clock: () => number = () => now) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const db = (this.db = new Database(path.join(directory, "pet.sqlite")));
@@ -114,20 +115,31 @@ export class PetStore {
       write.run(date, activity, count, this.activityCount);
     }
   }
-  artwork(id: string) {
+  private drawing(id: string) {
     const cached = this.drawings.get(id);
     if (cached) return cached;
     const raw = this.db.prepare("SELECT data FROM artwork WHERE id=?").pluck().get(id);
     if (typeof raw !== "string") return;
     const saved = JSON.parse(raw);
-    const design = saved.version === 2 ? decode(saved.source, saved.type) : blueprint.safeParse(saved).data;
+    const design = saved.version === 2 || saved.version === 3 ? decode(saved.source, saved.type) : blueprint.safeParse(saved).data;
     if (!design) return;
-    const publicArt = design.version === 2
-      ? { type: design.type, version: design.version, name: design.name, use: design.use, program: design.program }
-      : design;
     if (this.drawings.size >= 64) this.drawings.delete(this.drawings.keys().next().value!);
-    this.drawings.set(id,publicArt);
-    return publicArt;
+    const current = redraw(design);
+    this.drawings.set(id, current);
+    return current;
+  }
+  artwork(id: string) {
+    const design = this.drawing(id);
+    if (!design || design.version === 1) return design;
+    const { source: _, ...metadata } = design;
+    return metadata;
+  }
+  canvas(id: string) {
+    const piece = this.profile.life.world.cabinet?.pieces[id];
+    const key = piece && illustrationKey(piece);
+    if (key) return illustration(key);
+    const design = this.drawing(id);
+    return design?.version === 3 ? design : undefined;
   }
   // The immutable drawings never participate in the profile's regular heartbeat writes.
   publish(id: string, design: Blueprint, startedAt?: number) {

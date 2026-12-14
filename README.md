@@ -470,7 +470,7 @@ Enable “用 App Server 创作新制品” in the paw menu’s settings to let 
 
 Choose kaka’s Agent and creation model in the same settings panel. A single App Server Agent is selected automatically. Switching Agents resets the model to that Agent’s default and loads its available models. The server saves your choice for the next creation without changing chat settings.
 
-Each new creation runs a local behavior program that can sense weather, time, terrain and neighbors and subscribe to changes in kaka’s position and activity. An animal can walk up to kaka and start chewing when the food reaches its mouth. These interactions need no additional model calls. See the [program format and examples](docs/kaka/kaka-blueprint.md).
+New creations use native Canvas 2D. Before saving a piece, Workspace tests its life stages, actions and weather responses in an isolated browser worker. Keep a Workspace window active during creation. If no result arrives within two minutes, the attempt counts toward the daily limit and kaka keeps the materials. Creations can react to time, weather, terrain, neighbors and kaka’s movements, such as chewing when food reaches their mouth. Interactions run locally without additional model calls. Existing creations still work. See the [program format and examples](docs/kaka/kaka-blueprint.md).
 
 Each task gets its own landscape on the first visit. The mountains, stream, groves and plots keep their positions across visits and window sizes. A small flag in the pet view marks the next local project. Use the paw menu to join the pet as it sows grass, plants flowers or a tree, builds a cabin or lights up crystals. Cities remember their own outings. Tasks and windows share one collection of creations.
 

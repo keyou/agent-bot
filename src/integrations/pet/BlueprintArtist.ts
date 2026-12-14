@@ -5,7 +5,7 @@ import type { Logger } from "pino";
 import { z } from "zod";
 import type { AppConfig } from "../../config/schema.js";
 import { CodexRuntime } from "../../codex/CodexRuntime.js";
-import { maxLength } from "../../pet/Blueprint.js";
+import { maxLength, tooLong } from "../../pet/CanvasArt.js";
 import { ArtistFailure, SessionUnavailable, type Artist, type DrawingSession } from "../../pet/Atelier.js";
 import type { AgentRuntimeRegistry } from "../../runtime/AgentRuntimeRegistry.js";
 
@@ -49,7 +49,7 @@ async function drawTurn(
       offline.removeEventListener("abort", disconnected);
       signal.removeEventListener("abort", abort);
       remove();
-      if (text && text.length > maxLength) reject(new ArtistFailure("图纸过长，请精简到 10000 字符以内"));
+      if (text && text.length > maxLength) reject(new ArtistFailure(tooLong));
       else if (text) resolve(text);
       else reject(failure ?? new ArtistFailure("未收到完整图纸"));
     };
@@ -79,7 +79,7 @@ async function drawTurn(
           itemId = data.itemId ?? "";
         }
         partial += data.delta;
-        if (partial.length > maxLength) return interrupt(new ArtistFailure("图纸过长，请精简到 10000 字符以内"));
+        if (partial.length > maxLength) return interrupt(new ArtistFailure(tooLong));
         progress(partial);
       }
       const items = method === "item/completed" ? [data.item] : (data.turn?.items ?? []);

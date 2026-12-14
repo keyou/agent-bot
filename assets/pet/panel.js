@@ -119,7 +119,7 @@
       this.syncArtist = null;
       if (artists.length) this.artistPicker(group, artists, prefs);
       group.append(el('small','',artists.length
-        ? '每天最多 5 次临时任务，会消耗模型额度。只发送制品要求、天气和近期作品名。'
+        ? '每天最多 5 次临时任务，会消耗模型额度。作品由浏览器在独立环境中试画，天气与位置由工作台本地提供。'
         : '配置支持临时任务的 App Server 后即可开启。'),status);
     }
     artistPicker(group, artists, prefs) {

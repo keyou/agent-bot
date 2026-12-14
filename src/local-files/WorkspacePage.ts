@@ -14,6 +14,12 @@ import { WORKSPACE_FIND_PATTERN_SCRIPT } from "./WorkspaceFindPattern.js";
 import { PROMPT_ANNOTATION_INSTRUCTION, PROMPT_QUOTE_TEXT_LIMIT, promptQuoteTextLength } from "../utils/promptQuotes.js";
 
 const FEISHU_LOGO = fs.readFileSync(new URL("../../assets/feishu-logo.png", import.meta.url), "base64");
+// Fixed, packaged scripts only. Artwork reaches a separate worker over a message port.
+export const WORKSPACE_CANVAS_FRAME = '<!doctype html><meta charset="utf-8"><script id="renderer" type="text/plain">'
+  + fs.readFileSync(new URL("../../docs/kaka/canvas/atelier.js", import.meta.url), "utf8")
+  + fs.readFileSync(new URL("../../assets/pet/canvas-worker.js", import.meta.url), "utf8")
+  + '</script><script>' + fs.readFileSync(new URL("../../assets/pet/canvas-frame.js", import.meta.url), "utf8")
+  + '</script>';
 export const WORKSPACE_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + MARKDOWN_EXPORT_CLIENT_SCRIPT + LIVE_MARKUP_CLIENT_SCRIPT + WORKSPACE_IMAGE_CLIENT_SCRIPT
   + WORKSPACE_FIND_PATTERN_SCRIPT
   + `const workspaceApplyTailEdit = ${applyWorkspaceTailEdit.toString()};\n`
@@ -44,6 +50,7 @@ export const WORKSPACE_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + MARKDOWN_EXPORT_
   + fs.readFileSync(new URL("../../assets/pet/windowsill.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/blueprint.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/program.js", import.meta.url), "utf8")
+  + fs.readFileSync(new URL("../../assets/pet/canvas.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/piece.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/shelf.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/landscape.js", import.meta.url), "utf8")
@@ -68,7 +75,7 @@ export const WORKSPACE_REVISION_HEADER = "X-AgentBot-Workspace-Revision";
 export const WORKSPACE_INSTANCE_HEADER = "X-AgentBot-Workspace-Instance";
 export const WORKSPACE_INSTANCE = randomBytes(16).toString("hex");
 export const WORKSPACE_REVISION = createHash("sha256").update(readPackageVersion()).update("\0")
-  .update(WORKSPACE_SCRIPT).update("\0").update(WORKSPACE_CSS).digest("hex");
+  .update(WORKSPACE_SCRIPT).update("\0").update(WORKSPACE_CSS).update("\0").update(WORKSPACE_CANVAS_FRAME).digest("hex");
 
 function escapeHtml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");

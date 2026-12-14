@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -47,7 +48,7 @@ test("图纸必须涵盖全部生命阶段、动作、天气与有效图层，�
     const draft = art(type);
     const valid = (value: unknown) => decode(JSON.stringify(value), type);
     expect(valid(draft)).toEqual(draft);
-    expect(brief(type, "sun", [])).toContain(lifecycle[type].join(","));
+    for (const stage of lifecycle[type]) expect(brief(type)).toContain(stage);
     expect(valid({ ...draft, weather: {} })).toBeUndefined();
     expect(valid({ ...draft, code: "alert()" })).toBeUndefined();
     expect(
@@ -93,6 +94,92 @@ function artists(draw: DrawingSession["draw"]): Artist[] {
     },
   ];
 }
+test("三类首轮创作逐字使用选定的 A 组输入，不包含人工看图修订", () => {
+  const hashes = {
+    animal: "20ccf2c884a44f517fa32a568b3ed37ebff5940cbf199eb767ae403a12bb7208",
+    plant: "9cec941ef67785463958c080a311967c670aa4aa461a4a0d883d189756989a45",
+    object: "7a4dddf3b5727c774d8e7f33f27104e1c96429f63bf44a3633f56e3a78962333",
+  };
+  for (const type of kinds) {
+    expect(createHash("sha256").update(brief(type)).digest("hex")).toBe(hashes[type]);
+    const source = readFileSync(new URL("../../docs/kaka/canvas/" + type + ".js", import.meta.url), "utf8").trim();
+    expect(decode(source, type)).toMatchObject({ version: 3, type, source });
+  }
+});
+const canvasSource = readFileSync(new URL("../../docs/kaka/canvas/plant.js", import.meta.url), "utf8").trim();
+test("原生作品只解析注册信息，不在服务端执行绘图程序", () => {
+  expect(canvasSource.length).toBeGreaterThan(16384);
+  expect(decode(canvasSource, "animal")).toBeUndefined();
+  expect(decode(canvasSource + "\nthrow Error()", "plant")).toBeUndefined();
+  expect(decode(canvasSource.replace('name:', 'name: "重名", name:'), "plant")).toBeUndefined();
+  expect(decode(canvasSource.replace('name:', 'get name() {}, name:'), "plant")).toBeUndefined();
+  expect(decode(canvasSource.replace("Kaka.define({", "Kaka.define({extra:(()=>{throw Error()})(),"), "plant"))
+    .toMatchObject({ version: 3 });
+});
+test("仅驻留页试画，越界后在同一临时会话中修正，通过后才扣料，重启后按需读取源码", async () => {
+  const { db, s, path } = setup();
+  deposit(s, "seed", 2, start);
+  db.save();
+  db.close();
+  const draw = vi.fn<DrawingSession["draw"]>(async () => canvasSource);
+  const session = studio(draw);
+  const options = artists(draw);
+  const open = vi.spyOn(options[0], "open").mockReturnValue(session);
+  const pet = new Companion(path, () => start, undefined, options);
+  cleanup.push(() => pet.close());
+  const page = "atelier-test";
+  const tick = () => pet.request({ op: "tick", active: true, focus: true, page, scene: view }, { city });
+  await tick();
+  await settled();
+  const pending = await tick() as { proof: string };
+  expect(pending).toMatchObject({ proof: expect.any(String), atelier: { step: 3, made: 0, used: 1 } });
+  expect(JSON.stringify(pending)).not.toContain("Kaka.define");
+  const proof = { op: "proof", id: pending.proof, page };
+  expect(await pet.request({ ...proof, page: "other-page" }, { city })).toEqual({});
+  expect(await pet.request(proof, { city })).toMatchObject({ design: { source: canvasSource } });
+  expect(await pet.request({ ...proof, result: "clipped" }, { city })).toEqual({ accepted: true });
+  await settled();
+  expect(draw.mock.calls[0][0]).toBe(brief("plant"));
+  expect(draw.mock.calls[1][0]).toContain("伸出画布");
+  const second = await tick() as { proof: string };
+  expect(second.proof).not.toBe(pending.proof);
+  expect(await pet.request({ ...proof, result: "ok" }, { city })).toEqual({ accepted: false });
+  expect(await pet.request({ ...proof, id: second.proof, result: "ok" }, { city })).toEqual({ accepted: true });
+  await settled();
+  expect(open).toHaveBeenCalledOnce();
+  expect(session.close).toHaveBeenCalledOnce();
+  expect(await tick()).toMatchObject({ atelier: { used: 1, made: 1 } });
+  pet.close();
+  const again = new Companion(path, () => start);
+  cleanup.push(() => again.close());
+  const collection = await again.request({ op: "collection" }, { city }) as { items: { id: string; kind: string }[] };
+  const creation = collection.items.find(item => item.kind === "creation")!;
+  expect(creation).toMatchObject({ art: { version: 3, type: "plant" } });
+  expect(JSON.stringify(collection)).not.toContain("Kaka.define");
+  expect(await again.request({ op: "artwork", id: creation.id })).toMatchObject({
+    design: { source: canvasSource },
+  });
+});
+test("试画失联两分钟后释放会话，保留材料且不重复请求模型", async () => {
+  const { db, s } = setup();
+  deposit(s, "seed", 2, start);
+  const draw = vi.fn<DrawingSession["draw"]>(async () => canvasSource);
+  const atelier = new Atelier(db, () => start, artists(draw));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    atelier.begin(city, view, start);
+    await settled();
+    const id = atelier.proofId!;
+    expect(id).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(2 * minute);
+    expect(atelier.confirm(id, "ok")).toBe(false);
+    expect(atelier.status(start)).toMatchObject({ busy: false, made: 0, used: 1 });
+    expect(stock(s, start).find(k => k.kind === "seed")?.count).toBe(2);
+    expect(draw).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
 test("创作 Agent 与模型一起保存，拒绝其他 Agent 的模型，关闭或重启后保留设置", async () => {
   const { path, db } = setup();
   db.close();
@@ -167,7 +254,7 @@ test("开工前先备料，多个页面共用一个进度，未完成时关闭�
     complete = resolve;
   });
   const draw = vi.fn<DrawingSession["draw"]>((_p, _sig, progress) => {
-    progress('{"layers":{},"stages":');
+    progress("Kaka.define({");
     return response;
   });
   const atelier = new Atelier(db, () => start, artists(draw));
@@ -181,8 +268,8 @@ test("开工前先备料，多个页面共用一个进度，未完成时关闭�
     busy: true,
     used: 1,
     elapsed: 5,
-    step: 3,
-    detail: "描绘成长",
+    step: 2,
+    detail: "绘制植物 · 已生成 13 字符",
   });
   atelier.cancel();
   expect(draw.mock.calls[0][1].aborted).toBe(true);

@@ -63,7 +63,7 @@
         disk(dx, -4, 3, '#9cbad5');
         disk(dx + 1.6 * cos(t * 11), -4 + 1.6 * sin(t * 11), 1.2, dark);
       }
-    } else if (item === 'farm') {
+    } else if (item === 'farm' || item === 'swing') {
       rect(-11,-18,22,15,'#b7493e');
       for (let j=-9;j<=9;j+=3) rect(j,-16,1,13,'#e7794d');
       stroke([[-14,-16],[-9,-24],[0,-28],[9,-24],[14,-16]],dark,1.3,'#d95746');
@@ -88,7 +88,7 @@
       rect(-14,-12,28,12,'#437183');
       for (let i=0;i<3;i++) rect(-12+i*4,-10,3,5,'#ffcf78');
       cog(c,6,-8,t,7);
-    } else if (item === 'pump') {
+    } else if (item === 'pump' || item === 'bridge') {
       stroke([[-7,-1],[0,-15],[7,-1]],wood,3);
       stroke([[-16,-1],[16,-1]],'#54bbe1',3);
       stroke([[14,-3],[14,-23],[4,-23],[4,-21]],'#7e979c',3);
@@ -133,28 +133,6 @@
         );
       }
       disk(0, 0, 2.4, wood);
-    } else if (item === 'swing') {
-      stroke(
-        [
-          [-12, 0],
-          [-10, -21],
-          [10, -21],
-          [12, 0],
-        ],
-        wood,
-        3,
-      );
-      const dx = sin(t * 2) * 3;
-      for (const d of [-6, 6])
-        stroke(
-          [
-            [d, -20],
-            [dx + d, -5],
-          ],
-          cream,
-          1.2,
-        );
-      rect(dx - 8, -6, 16, 3, '#56bda7');
     } else if (item === 'lantern') {
       stroke(
         [
@@ -172,24 +150,6 @@
       c.shadowBlur = 0;
       rect(-1, -17, 10, 2, wood);
       rect(-1, -7, 10, 2, wood);
-    } else if (item === 'bridge') {
-      for (let i = -2; i <= 2; i++) {
-        const j = abs(i) * 2;
-        rect(i * 6 - 3, -4 - j, 5, 4, wood);
-        rect(i * 6 - 3, -4 - j, 5, 1, cream);
-      }
-      stroke(
-        [
-          [-14, -14],
-          [-8, -10],
-          [0, -9],
-          [8, -10],
-          [14, -14],
-        ],
-        cream,
-        1.4,
-      );
-      for (const d of [-14, 14]) rect(d - 1, -16, 2, 15, wood);
     } else if (item === 'tent') {
       stroke(
         [
@@ -973,46 +933,6 @@
       p.act = 'wave';
       p.faceLeft = false;
       draw(c, 'mill', a.x + 20, foot, t + u * 14.78, null, 1 + 0.2 * f);
-    } else if (o.row && cue.placed === 'bridge' && op === 'bounce') {
-      p.act = 'joy';
-      p.air = f;
-      pos.x += 20 * f;
-      pos.y -= 6 * f + 18 * abs(sin(u * PI * 3));
-      draw(c, 'bridge', a.x + 20, foot, t);
-    } else if (o.row && cue.placed === 'swing' && op === 'swing') {
-      const dx = sin(u * PI * 4) * f * 13;
-      const pivot = a.x + 20;
-      pos.x += f * 20 + dx;
-      pos.y -= f * 5 + abs(dx) * 0.4;
-      p.act = 'carry';
-      p.lean = -dx * 0.02;
-      scene.path(
-        [
-          [pivot - 19, foot],
-          [pivot - 16, foot - 41],
-          [pivot + 16, foot - 41],
-          [pivot + 19, foot],
-        ],
-        wood,
-        3,
-      );
-      for (const side of [-10, 10])
-        scene.path(
-          [
-            [pivot + side, foot - 41],
-            [pivot + side + dx, foot - 5 - abs(dx) * 0.4],
-          ],
-          cream,
-          1.4,
-        );
-      scene.path(
-        [
-          [pivot + dx - 11, foot - 5 - abs(dx) * 0.4],
-          [pivot + dx + 11, foot - 5 - abs(dx) * 0.4],
-        ],
-        aqua,
-        3,
-      );
     } else if (op === 'build') {
       p.act = 'work';
       p.lean = 0.14 * sin(t * 8);

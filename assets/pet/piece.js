@@ -9,25 +9,25 @@
     farm: '丰收农场',
     factory: '齿轮加工厂',
     pump: '灌溉水车',
-    magic: '星晶',
+    magic: '探矿晶簇',
     bloom: '小花',
     mill: '风车',
-    cart: '小汽车',
-    tent: '小帐篷',
-    bridge: '木桥',
+    cart: '丰收货车',
+    tent: '田间帐篷',
+    bridge: '灌溉水槽',
     lantern: '萤火灯',
-    swing: '秋千',
+    swing: '牧草晾架',
     snowman: '雪人',
     bed: '菜畦',
     rabbit: '白兔',
     deer: '小鹿',
     fir: '圣诞树',
     pine: '松树',
-    letter: '信笺',
+    letter: '留种袋',
     bouquet: '花束',
   };
   const title = (item) =>
-    item.title || { tomato: '番茄', pumpkin: '南瓜', radish: '萝卜' }[item.crop] || titles[item.kind];
+    (item.kind === 'letter' && titles.letter) || item.title || { tomato: '番茄', pumpkin: '南瓜', radish: '萝卜' }[item.crop] || titles[item.kind];
   function air(life) {
     const { weather = {}, sky } = life.state;
     const local = life.pet.world?.visibleSky ?? sky;
@@ -49,7 +49,7 @@
   }
   function state(item, weather, t) {
     if (!item.remaining) return '已收纳';
-    if (item.art && item.type === 'plant') {
+    if (item.art && !item.art.key && item.type === 'plant') {
       const frame = window.KakaDrawing.stage(item)[0];
       return { root:'扎根', sprout:'萌芽', flower:'花期', fruit:'可采收', wilt:'枯萎', fall:'凋落' }[frame];
     }
@@ -182,7 +182,7 @@
   }
   const fieldWidth = 104;
   const timber = item => item.kind === 'pine' || item.kind === 'fir';
-  const footprint = item => !item?.art && (item?.kind === 'grass' || item?.kind === 'bed') ? fieldWidth : 36;
+  const footprint = item => item?.kind === 'grass' || item?.kind === 'bed' ? fieldWidth : 36;
 
   // One field has one growth clock and one harvest. Shoots grow in place across the whole bed.
   function field(a, item, width, age, wilt, weather, t) {
@@ -281,11 +281,20 @@
   }
   function paint(canvas, life, item, t, motion, thumbnail = false) {
     const scripted = item.art?.version === 2;
+    const native = item.art?.version === 3;
     const inCard = thumbnail || !!motion?.previewWeather;
-    const k = scripted || inCard ? 2 : min(window.devicePixelRatio || 1, 2);
+    const k = scripted || native || inCard ? 2 : min(window.devicePixelRatio || 1, 2);
     const width = inCard ? 36 : footprint(item);
     if (canvas.width !== Math.round(width * k)) canvas.width = Math.round(width * k);
     if (canvas.height !== Math.round(36 * k)) canvas.height = Math.round(36 * k);
+    const weather = motion?.previewWeather ?? (thumbnail ? {} : air(life));
+    if (native && item.incubating) window.KakaCanvas.reset(canvas);
+    // Leave the previous bitmap in place while the worker draws its successor.
+    if (native && !item.incubating) {
+      if (window.KakaCanvas.paint(canvas, life, item, t, motion, weather, state(item, weather, t), thumbnail)) return;
+      const fallback = { animal: 'rabbit', plant: 'plant', object: 'mill' }[item.type];
+      item = { ...item, art: undefined, kind: item.art.key ? item.kind : fallback };
+    }
     const c = canvas.getContext('2d');
     c.setTransform(k, 0, 0, k, 0, 0);
     c.clearRect(0, 0, width, 36);
@@ -293,7 +302,6 @@
     const { kind, type } = item;
     const age = thumbnail ? 1 : (item.progress ?? 1),
       wear = thumbnail ? 0 : item.wear || 0;
-    const weather = motion?.previewWeather ?? (thumbnail ? {} : air(life));
     const plant = type === 'plant',
       living = plant || type === 'animal';
     const wilt = plant ? wear * (weather.rain ? 0.72 : 1) : 0;

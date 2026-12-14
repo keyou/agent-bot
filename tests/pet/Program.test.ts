@@ -98,6 +98,31 @@ function scene() {
   };
 }
 
+test("原生 Canvas 宿主传入阶段进度、天气与投喂位置，缩略图和预览不读取现场坐标", () => {
+  const host = readFileSync(new URL("../../assets/pet/canvas.js", import.meta.url), "utf8");
+  const canvas = runInNewContext(host + "\nwindow.KakaCanvas", {
+    document: {},
+    window: { KakaProgram: runtime },
+  }) as {
+    snapshot(...args: unknown[]): { env: Record<string, unknown>; r: Record<string, unknown> };
+  };
+  const life = scene();
+  const item = { id: "a", type: "animal", progress: 1, wear: 0.4, remaining: 3600000 };
+  const motion = { dx: 10, dir: -1 };
+  const weather = { rain: true, night: true };
+  const actual = canvas.snapshot(life, item, 11, motion, "old", "eat", weather, false);
+  expect(actual.env).toMatchObject({
+    sky: "rain", night: true, hour: 19, terrain: "cliff", kakaDx: -30, kakaDistance: 50, kakaState: "feed",
+  });
+  expect(actual.r).toMatchObject({ action: "eat", stage: "old", offer: 0.56, facing: -1, feeding: true });
+  expect(actual.r.phase).toBeCloseTo(0.5);
+  const card = canvas.snapshot(life, item, 0, null, "adult", "idle", {}, true);
+  expect(card.env).toMatchObject({ sky: "sun", night: false, kakaPresent: false, kakaDistance: Infinity });
+  const reel = canvas.snapshot(life, item, 3.51, { previewWeather: {} }, "adult", "eat", {}, false);
+  expect(reel.env).toMatchObject({ kakaPresent: true, kakaDistance: 48, kakaState: "feed" });
+  expect(reel.r.offer).toBeCloseTo(0.5);
+});
+
 test("食物与咔咔方位按动物当前位置换算，右侧接近、夜雨、附近植物和分身隔离", () => {
   const life = scene();
   const snap = () =>

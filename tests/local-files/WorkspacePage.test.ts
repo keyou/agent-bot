@@ -521,6 +521,23 @@ test("compresses Workspace text without caching private pages and revalidates th
   expect(await compressed.text()).toEqual(await plain.text());
 });
 
+test("isolates the Canvas renderer from workspace credentials and the network", async () => {
+  const { url } = await viewer();
+  const frame = new URL("/assets/kaka-canvas.html", url);
+  const response = await fetch(frame);
+  expect(response.headers.get("content-type")).toContain("text/html");
+  const csp = response.headers.get("content-security-policy");
+  expect(csp).toContain("sandbox allow-scripts;");
+  expect(csp).toContain("connect-src 'none'");
+  expect(csp).toContain("worker-src blob:");
+  expect(csp).not.toContain("allow-same-origin");
+  const html = await response.text();
+  expect(html).toContain("new OffscreenCanvas");
+  expect(html).toContain("new Worker(url)");
+  expect(html).not.toContain("Kaka.define({");
+  expect(await (await fetch(frame, { method: "HEAD" })).text()).toBe("");
+});
+
 test("serves a scoped workspace linked from directory previews", async () => {
   const { server, root, url } = await viewer(); fs.writeFileSync(path.join(root, "file.txt"), "hello");
   const response = await fetch(url), html = await response.text();

@@ -244,6 +244,7 @@
         if (data.presence) {
           this.retry = data.presence.retry;
           this.setResident(data.presence.resident, data.presence.ttl - (Date.now() - sent));
+          if (data.proof && data.presence.resident) void window.KakaCanvas.verify(this, data.proof);
         }
         if (enter && data.local?.id === city && !this.visitor) this.reported = city;
         if (data.life) {

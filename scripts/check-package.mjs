@@ -67,6 +67,18 @@ const requiredFiles = [
   "assets/pet/piece.js",
   "assets/pet/blueprint.js",
   "assets/pet/program.js",
+  "assets/pet/canvas.js",
+  "assets/pet/canvas-frame.js",
+  "assets/pet/canvas-worker.js",
+  ...fs.readdirSync(path.join(repositoryRoot, "assets/pet/illustrations"))
+    .filter(name => name.endsWith(".js"))
+    .map(name => "assets/pet/illustrations/" + name),
+  "docs/kaka/canvas/atelier.js",
+  "docs/kaka/canvas/trial/prompt.md",
+  "docs/kaka/canvas/trial/api.md",
+  "docs/kaka/canvas/trial/animal.md",
+  "docs/kaka/canvas/trial/plant.md",
+  "docs/kaka/canvas/trial/object.md",
   "assets/pet/shelf.js",
   "assets/pet/landscape.js",
   "assets/pet/city.js",

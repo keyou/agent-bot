@@ -9,6 +9,30 @@
     terminal: '.workspace-terminal-header',
   };
   const { title, paint, preview, air, state, footprint, fieldWidth, timber } = window.KakaPiece;
+  const benefits = {
+    grass: '喂养与制饲料', bed: '蔬菜口粮', plant: '水果口粮', pine: '采伐木材', fir: '采伐木材',
+    bloom: '采收花草', flowers: '采收花草', herb: '采收花草',
+    swing: '制饲料多 1 份', bridge: '浇水加速 4 分', pump: '灌溉促生长', snowman: '融水助长',
+    mill: '采收多 1 份', farm: '采收多 1 份', bouquet: '授粉助收', harvest: '采收多 1 份',
+    cart: '运输多 1 份', factory: '加工多 1 份', lantern: '夜工省体力', magic: '探矿更准',
+    tent: '完工回 1 体力', letter: '果蔬采收留种', shelter: '避雨更耐饥', build: '避雨更耐饥',
+  };
+  const benefit = item => item.type === 'animal' ? '喂养后施肥' : benefits[item.art?.use || item.kind];
+  const details = {
+    swing: '每批饲料多做 1 份', bridge: '每次浇水额外推进 4 分钟的生长',
+    pump: '白天不寒冷时加快生长', snowman: '每次浇水额外推进 2 分钟的生长',
+    cart: '采收、伐木或采矿时每趟多带 1 份物资', factory: '在厂里加工时每批多产 1 份',
+    lantern: '夜间加工的体力消耗减半，与工具检修取其一', magic: '每次勘探发现矿脉的概率翻倍',
+    tent: '每完成一批采集或加工恢复 1 点体力', letter: '每次采收水果或蔬菜时留 1 颗种子入库',
+    build: '坏天气下喂食，动物多饱 30 分钟', mill: '采收多 1 份，同类增产效果不叠加',
+  };
+  function description(item) {
+    const kind = item.art?.use || item.kind;
+    if (item.type === 'animal') return '喂食后为一株生长中的植物施肥，加速 5 分钟';
+    if (['bouquet', 'farm', 'harvest'].includes(kind)) return details.mill;
+    if (kind === 'shelter') return details.build;
+    return details[kind] || benefit(item);
+  }
   const size = 36;
   const holdToDragMs = 350;
   const panes = {
@@ -511,7 +535,10 @@
     clear() {
       this.cancel();
       this.close();
-      for (const button of this.buttons.values()) button.remove();
+      for (const button of this.buttons.values()) {
+        window.KakaCanvas?.reset(button.firstChild);
+        button.remove();
+      }
       this.buttons.clear();
       this.placed.clear();
       this.bindings.clear();
@@ -622,6 +649,7 @@
       this.tracked = watch;
       for (const [id, button] of this.buttons)
         if (!placed.has(id)) {
+          window.KakaCanvas?.reset(button.firstChild);
           button.remove();
           this.buttons.delete(id);
         }
@@ -752,6 +780,8 @@
     }
     close() {
       if (!this.drawer) return;
+      this.cardObserver?.disconnect();
+      this.cardObserver = null;
       clearInterval(this.activityTimer);
       this.liveTime = null;
       this.stopPreview();
@@ -989,6 +1019,8 @@
       }
       for (const b of cards.values()) {
         if (this.reel?.button === b) this.stopPreview();
+        this.cardObserver?.unobserve(b);
+        window.KakaCanvas?.reset(b.firstChild);
         b.remove();
       }
     }
@@ -1002,7 +1034,9 @@
         node('canvas', '', b);
         node('span', '', b).textContent = title(item);
         node('small', '', b);
-        if (item.kind === 'creation') {
+        const purpose = benefit(item);
+        if (purpose) node('em', 'pet-piece-benefit', b).textContent = purpose;
+        if (item.kind === 'creation' || item.art?.key) {
           const badge = node('strong', 'pet-creation-badge', b);
           badge.textContent = 'AI';
           badge.setAttribute('aria-hidden', 'true');
@@ -1018,7 +1052,7 @@
         badge.setAttribute('aria-label', '共 ' + count + ' 件，已收纳 ' + stored + ' 件');
       } else badge?.remove();
       if (this.reel?.button === b) this.reel.item = item;
-      else this.thumbnail(b, item);
+      else this.thumbnail(b, item, true);
       b.onpointerenter = e => {
         if (e.pointerType === 'mouse' || e.pointerType === 'pen') this.startPreview(b, item);
       };
@@ -1032,17 +1066,29 @@
         if (slot) this.save(item.id, slot.mount, true);
       };
     }
-    thumbnail(b, item) {
-      paint(b.firstChild, this.life, item, 0, null, true);
+    thumbnail(b, item, defer = false) {
+      // Don't fetch a year's worth of JS or start workers for offscreen cards.
+      if (defer && item.art?.version === 3 && window.IntersectionObserver) {
+        this.cardObserver ||= new IntersectionObserver(entries => {
+          for (const { target, isIntersecting } of entries) {
+            if (!isIntersecting || !target.isConnected) continue;
+            this.cardObserver?.unobserve(target);
+            if (this.reel?.button !== target) target.drawThumbnail?.();
+          }
+        }, { rootMargin: '120px' });
+        b.drawThumbnail = () => paint(b.firstChild, this.life, item, 0, null, true);
+        this.cardObserver.observe(b);
+      } else paint(b.firstChild, this.life, item, 0, null, true);
       const stored = Number(b.querySelector('.pet-piece-count')?.dataset.storedCount);
       b.querySelector('small').textContent = stored ? '已收纳 ' + stored + ' 件' : state(item, air(this.life), this.pet.clock);
-      b.title = [title(item), item.kind === 'creation' && 'AI 创作', item.remaining ? '重新放置' : '从家里取出']
+      b.title = [title(item), (item.kind === 'creation' || item.art?.key) && 'AI 创作', item.remaining ? '重新放置' : '从家里取出']
         .filter(Boolean).join(' · ');
     }
     startPreview(button, item) {
       if (this.drag || this.pet.reduced.matches || this.pet.paused || this.reel?.button === button) return;
       this.stopPreview();
-      button.title = '';
+      if (item.art?.version === 3) window.KakaCanvas.remember(button.firstChild);
+      button.title = description(item) ? '摆放后 · ' + description(item) : '';
       button.dataset.preview = 'true';
       this.reel = { button, item, label: button.querySelector('small'), start: this.pet.clock, painted: -Infinity };
       this.playPreview(this.pet.clock);

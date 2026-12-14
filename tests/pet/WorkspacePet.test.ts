@@ -1725,6 +1725,7 @@ test("家中已收纳和摆放中的 AI 作品保留来源标识，普通作品�
     }
     expect(card("builtin").querySelector(".pet-creation-badge")).toBeNull();
     expect(card("builtin").title).toBe("星星花 · 从家里取出");
+    expect(card("builtin").querySelector(".pet-piece-benefit")?.textContent).toBe("采收花草");
   } finally { pet.dispose(); }
 });
 

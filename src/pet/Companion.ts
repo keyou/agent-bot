@@ -11,8 +11,10 @@ import { settleYard } from "./Backyard.js";
 import { accompany, advance, alignActivity, collect, day, describe, interact, type Fact } from "./Life.js";
 import { catalogId, PetStore, settingsPatch } from "./Store.js";
 import { arrange, arrangeItem, collection, exhibits, naturalize, nature, preserve } from "./Decor.js";
+import { illustrationKey } from "./Illustrations.js";
 import { paid, projectReady, readyFor } from "./Pasture.js";
 import { Atelier, type Artist } from "./Atelier.js";
+import { resultCode } from "./CanvasArt.js";
 import { shows, timer, type Change } from "./DailyActivities.js";
 
 const pace = z.number().int().min(0).max(3).default(1);
@@ -20,6 +22,8 @@ const command = z.discriminatedUnion("op", [
   arrange,
   nature,
   collection,
+  z.object({ op: z.literal("artwork"), id: z.string().regex(/^[a-f0-9]{24}$/) }),
+  z.object({ op: z.literal("proof"), id: z.uuid(), result: resultCode.optional() }),
   z.object({ op: z.literal("achievements"), after: z.number().int().nonnegative().optional() }),
   z.object({
     op: z.literal("show"),
@@ -140,8 +144,15 @@ export class Companion {
     this.store.save(events, changes);
   }
   private pieces(city: string, scope: "active" | "local" | "all") {
-    return exhibits(this.store.profile.life, city, this.clock(), scope).map(item =>
-      item.design ? { ...item, art: this.store.artwork(item.id) } : item);
+    return exhibits(this.store.profile.life, city, this.clock(), scope).map(item => {
+      if (!item.design) {
+        const key = illustrationKey(item);
+        return key ? { ...item, art: { version: 3, key } } : item;
+      }
+      // The collection can outgrow the source cache. No parsing JS just to list cards.
+      const art = item.design.version === 3 ? { ...item.design, name: item.title } : this.store.artwork(item.id);
+      return { ...item, art };
+    });
   }
   private snapshot(city?: string, scope: "active" | "local" = "active") {
     const { life, prefs } = this.store.profile;
@@ -201,6 +212,11 @@ export class Companion {
     const source = z.object({ page: pageId.optional() }).safeParse(raw);
     if (!source.success) throw new PetError("页面标识有误。");
     const page = source.data.page;
+    if (cmd.op === "artwork") return { design: this.store.canvas(cmd.id) };
+    if (cmd.op === "proof") {
+      if (!this.stage.owns(page, context.city, this.clock())) return {};
+      return cmd.result ? { accepted: this.atelier.confirm(cmd.id, cmd.result) } : { design: this.atelier.proof(cmd.id) };
+    }
     if (cmd.op === "models") return { models: await this.models(cmd.agent) };
     if (cmd.op === "save" && cmd.prefs.creation) {
       const { agent, model } = cmd.prefs.creation;
@@ -398,6 +414,7 @@ export class Companion {
           ...(page
             ? {
                 presence: { resident: true, retry: this.atelier.busy ? 2000 : 5500, ttl: 12000 },
+                proof: this.atelier.proofId,
                 cue: this.atelier.busy ? undefined : this.stage.current(life, context.city, now, cmd.scene, !!cmd.pace, need),
               }
             : {}),

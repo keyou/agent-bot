@@ -238,8 +238,10 @@ body:has(> .pet-habitat[data-view=pet]) agentbot-workspace[data-task-overlay] wo
 }
 .pet-storage button {border:0;background:transparent;cursor:pointer;color:inherit;border-radius:8px;padding:5px 3px;font-size:12px;}
 .pet-storage div button {position:relative;min-width:0;overflow:hidden;background:color-mix(in srgb,var(--text) 4%,transparent);}
+.pet-storage canvas {height:36px;}
+.pet-piece-benefit {display:block;line-height:1.6;font-size:11px;font-style:normal;color:var(--muted);}
 .pet-creation-badge {
-  position:absolute;top:4px;right:3px;pointer-events:none;
+  position:absolute;top:4px;left:3px;pointer-events:none;
   padding:0 4px;border-radius:4px;font:700 10px/15px system-ui,sans-serif;
   color:light-dark(#08665c,#8ae9d4);background:color-mix(in srgb,currentColor 13%,transparent);
 }

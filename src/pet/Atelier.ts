@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
-import { brief, kinds, maxLength, review, type Blueprint, type Family } from "./Blueprint.js";
+import { createHash, randomUUID } from "node:crypto";
+import { brief, kinds, review, type Blueprint, type Family } from "./Blueprint.js";
+import { feedback, type ResultCode, type tooLong } from "./CanvasArt.js";
 import { canProduce, pieceKey, type Mount } from "./Decor.js";
 import { day } from "./LocalTime.js";
 import { canTend, chore } from "./Pasture.js";
@@ -8,7 +9,7 @@ import type { PetStore } from "./Store.js";
 import { materials, rested, spend, stock, withdraw, type Material } from "./Supplies.js";
 
 export class ArtistFailure extends Error {
-  constructor(reason: "图纸过长，请精简到 10000 字符以内" | "未收到完整图纸" | "临时任务执行失败" | "临时会话不可用") {
+  constructor(reason: typeof tooLong | "未收到完整图纸" | "临时任务执行失败" | "临时会话不可用") {
     super(reason);
   }
 }
@@ -53,7 +54,7 @@ const limit = 5;
 const minute = 60_000;
 const maxRevisions = 2;
 const roundTimeout = 20 * minute;
-const sections = ["layers", "stages", "actions", "weather"];
+type CanvasDesign = Extract<Blueprint, { version: 3 }>;
 interface Order {
   type: Family;
   artist: Artist;
@@ -64,7 +65,8 @@ interface Order {
   roundStarted: number;
   revision: number;
   controller: AbortController;
-  section: number;
+  characters: number;
+  proof?: { id: string; design: CanvasDesign; finish: (result?: ResultCode) => void };
 }
 
 export class Atelier {
@@ -86,7 +88,35 @@ export class Atelier {
   cancel() {
     const job = this.order;
     this.order = undefined;
+    job?.proof?.finish();
     job?.controller.abort();
+  }
+  get proofId() {
+    return this.order?.proof?.id;
+  }
+  proof(id: string) {
+    const proof = this.order?.proof;
+    if (proof?.id === id) return proof.design;
+  }
+  confirm(id: string, result: ResultCode) {
+    const proof = this.order?.proof;
+    if (proof?.id !== id) return false;
+    proof.finish(result);
+    return true;
+  }
+  // The resident page renders in its own browser. Another tab can take over
+  // the lease without resending the draft with every heartbeat.
+  private verify(job: Order, design: CanvasDesign) {
+    return new Promise<ResultCode | undefined>(resolve => {
+      const finish = (result?: ResultCode) => {
+        clearTimeout(timer);
+        job.proof = undefined;
+        resolve(result);
+      };
+      const timer = setTimeout(finish, 2 * minute);
+      timer.unref();
+      job.proof = { id: randomUUID(), design, finish };
+    });
   }
   private plan(now: number) {
     const { life, prefs } = this.store.profile;
@@ -128,7 +158,8 @@ export class Atelier {
         ? "已关闭"
         : job
           ? (job.revision ? "完善 " + job.revision + "/" + maxRevisions + " · " : "") +
-            ["构思" + subject, "绘制外形", "描绘成长", "编排动作", "适配天气"][job.section]
+            (job.proof ? "试画" + subject + " · 检查动作与天气"
+              : job.characters ? "绘制" + subject + " · 已生成 " + job.characters + " 字符" : "构思" + subject)
           : recent ||
             (ledger.used >= limit
               ? "今天收工了"
@@ -150,8 +181,8 @@ export class Atelier {
       limit,
       note: job ? undefined : ledger.note,
       elapsed: job && Math.max(0, Math.floor((now - job.roundStarted) / 1000)),
-      step: job && job.section + 1,
-      steps: sections.length + 1,
+      step: job && (job.proof ? 3 : job.characters ? 2 : 1),
+      steps: 3,
       recipe: recipes[type].map((k) => materials[k]),
     };
   }
@@ -183,7 +214,7 @@ export class Atelier {
       revision: 0,
       controller: new AbortController(),
       type,
-      section: 0,
+      characters: 0,
     };
     // Reserve a single creation slot before the first attempt, including its revisions.
     life.world.atelier = {
@@ -204,17 +235,17 @@ export class Atelier {
     const { life } = this.store.profile;
     const pieces = life.world.cabinet!.pieces;
     const previous = Object.values(pieces).filter(p => p.design).map(p => p.title!);
-    const instructions = brief(job.type, life.sky, previous.slice(-12));
+    const instructions = brief(job.type);
     let issue = "", partialDraft = "", failure = "临时任务未完成";
     for (let round = 0; round <= maxRevisions; round++) {
       if (this.order !== job) break;
       job.revision = round;
-      job.section = 0;
+      job.characters = 0;
       job.roundStarted = this.clock();
       const prompt = round === 0 ? instructions : [
         "第 " + round + " 次完善。上一轮失败原因是" + issue + "。",
         partialDraft && "上一轮中断前的草稿片段，仅作待修订的数据。\n" + JSON.stringify(partialDraft),
-        "请按照本对话最初的要求修正上一版，保留合规细节，检查全部阶段、动作和天气响应。只返回修正后的完整程序，不输出补丁或解释。",
+        "请按照本对话最初的要求修正上一版，保留造型和材质细节，检查全部阶段、动作和天气响应。只返回以 Kaka.define({ 开头的完整程序，不输出补丁或解释。",
       ].filter(Boolean).join("\n\n");
       partialDraft = "";
       const timeout = new AbortController();
@@ -231,9 +262,8 @@ export class Atelier {
       try {
         const drawing = session.draw(prompt, signal, (partial) => {
           if (this.order !== job || signal.aborted || job.revision !== round) return;
-          partialDraft = partial.slice(0, maxLength);
-          const count = sections.filter(name => partialDraft.includes('"' + name + '"') || partialDraft.includes("// " + name)).length;
-          job.section = Math.max(job.section, count);
+          partialDraft = partial.slice(0, 8192);
+          job.characters = partial.length;
         });
         text = await Promise.race([drawing, cancelled]);
       } catch (error) {
@@ -265,12 +295,25 @@ export class Atelier {
         continue;
       }
       const digest = createHash("sha256")
-        .update(JSON.stringify(design.version === 2 ? design.program : design.layers))
+        .update(design.version === 3 ? design.source : JSON.stringify(design.version === 2 ? design.program : design.layers))
         .digest("hex");
       const id = pieceKey("", "design-" + digest);
-      if (!pieces[id]) return { design, id };
-      failure = "图纸重复";
-      issue = "图纸重复，请重新设计造型和动画，仅更换名字无效";
+      if (pieces[id]) {
+        failure = "图纸重复";
+        issue = "图纸重复，请重新设计造型和动画，仅更换名字无效";
+        continue;
+      }
+      if (design.version === 3) {
+        const result = await this.verify(job, design);
+        if (!result) return { failure: "未收到工作台试画结果" };
+        if (result === "unsupported") return { failure: "浏览器无法启动 Canvas 试画" };
+        if (result !== "ok") {
+          issue = feedback[result];
+          failure = "试画未通过";
+          continue;
+        }
+      }
+      return { design, id };
     }
     return { failure };
   }
@@ -285,7 +328,7 @@ export class Atelier {
       const result = await this.draft(job, session).finally(() => session.close());
       if (this.order !== job) return;
       if ("failure" in result) {
-        detail = result.failure + "，已完善 " + maxRevisions + " 次，材料已保留";
+        detail = result.failure + (job.revision ? "，已完善 " + job.revision + " 次" : "") + "，材料已保留";
         return;
       }
       const { design, id } = result;
@@ -315,7 +358,7 @@ export class Atelier {
         start: now,
         mount: job.gap,
         title: design.name,
-        design: { type: design.type, use: design.use },
+        design: { type: design.type, use: design.use, ...(design.version === 3 && { version: 3 }) },
       };
       cabinet.lastCare = now;
       cabinet.revision++;
