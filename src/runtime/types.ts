@@ -180,6 +180,11 @@ export interface RemoteTurnPage {
   nextCursor?: string;
 }
 
+export interface RemoteHistoryPage {
+  turns: (RemoteTurnDetails & { inProgress?: boolean })[];
+  nextCursor?: string;
+}
+
 export interface RemoteSessionSummary {
   id: string;
   title?: string;
@@ -328,7 +333,8 @@ export interface AgentRuntime {
   // Drop local monitoring only; do not interrupt, unsubscribe, or archive remote work.
   forgetSession?(localSessionId: string): void;
   readSessionMetadata(remoteSessionId: string): Promise<RuntimeSessionMetadata>;
-  listRemoteSessions?(input?: { searchTerm?: string; cursor?: string; limit?: number }): Promise<RemoteSessionPage>;
+  listRemoteSessions?(input?: { searchTerm?: string; cursor?: string; limit?: number; catalogue?: boolean; archived?: boolean }): Promise<RemoteSessionPage>;
+  readRemoteHistoryPage?(remoteSessionId: string, input: { cursor?: string; limit: number }): Promise<RemoteHistoryPage>;
   readRemoteSession?(remoteSessionId: string, view?: "metadata" | "latest" | "latest-full"): Promise<RemoteSessionSummary>;
   readRemoteSessionMetrics?(remoteSessionId: string): Promise<RemoteSessionMetrics>;
   getSessionStorageBytes?(localSessionId: string, remoteSessionId?: string): number | undefined;

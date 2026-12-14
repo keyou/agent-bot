@@ -15,6 +15,7 @@ import type {
   ModelProviderOption,
   ModelQueueStatus,
   PermissionMode,
+  RemoteHistoryPage,
   RemoteSessionActivity,
   RemoteSessionMetrics,
   RemoteSessionPage,
@@ -65,6 +66,8 @@ const SYNC_REQUEST_TIMEOUT_MS = 5_000;
 const FORK_SOURCE_TURN_PAGE_SIZE = 20;
 const FORK_SOURCE_REQUEST_TIMEOUT_MS = 15_000;
 const USER_RESUMABLE_THREAD_SOURCE_KINDS = ["cli", "vscode", "exec", "appServer"] as const;
+const WORKSPACE_THREAD_SOURCE_KINDS = [...USER_RESUMABLE_THREAD_SOURCE_KINDS, "subAgent", "subAgentReview",
+  "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"];
 const BUILT_IN_CODEX_PROVIDER_ID = "openai";
 const BUILT_IN_TRAEX_PROVIDER_ID = "trae";
 // A timed-out fork keeps running in App Server and can create an orphan thread.
@@ -135,6 +138,7 @@ interface PendingModeChange {
 export class CodexRuntime implements AgentRuntime {
   readonly kind = "codex" as const;
   private readonly sessions = new Map<string, CodexSession>();
+  private readonly backgroundThreads = new Map<string, AbortController>();
   private readonly listeners = new Set<(event: RuntimeEvent) => void>();
   private readonly approvals = new Map<string, PendingApproval>();
   private readonly modeChanges = new Map<string, PendingModeChange>();
@@ -178,6 +182,63 @@ export class CodexRuntime implements AgentRuntime {
     return this.runSessionOperation(input.localSessionId, () => this.createSessionNow(input));
   }
 
+  // Internal work shares this Agent's process, but never enters the user session/event stream.
+  async openReadOnlyThread(input: {
+    cwd: string;
+    model?: string;
+    modelProvider?: string;
+    developerInstructions: string;
+  }) {
+    const client = await this.client();
+    const { thread } = await client.request<ThreadResponse>("thread/start", {
+      ...input,
+      ephemeral: true,
+      sandbox: "read-only",
+      approvalPolicy: "never",
+      config: { web_search: "disabled" },
+    }, SESSION_REQUEST_TIMEOUT_MS);
+    const threadId = thread.id;
+    if (!threadId || this.attachedClient !== client || this.backgroundThreads.has(threadId)
+      || [...this.sessions.values()].some(session => session.remoteSessionId === threadId)) {
+      throw new Error("Invalid background thread.");
+    }
+    if (thread.ephemeral !== true) {
+      await this.unsubscribeThread(client, threadId);
+      throw new Error("App Server did not confirm an ephemeral thread.");
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.backgroundThreads.set(threadId, controller);
+    return {
+      signal,
+      onNotification: (listener: (method: string, data: unknown) => void) =>
+        client.onNotification((method, data) => {
+          if (!signal.aborted && isRecord(data) && data.threadId === threadId) listener(method, data);
+        }),
+      start: async (prompt: string) => {
+        signal.throwIfAborted();
+        const { turn } = await client.request<{ turn: { id: string } }>("turn/start", {
+          threadId,
+          cwd: input.cwd,
+          approvalPolicy: "never",
+          sandboxPolicy: { type: "readOnly", networkAccess: false },
+          input: [{ type: "text", text: prompt, text_elements: [] }],
+        }, SESSION_REQUEST_TIMEOUT_MS);
+        return turn.id;
+      },
+      interrupt: async (turnId: string) => {
+        signal.throwIfAborted();
+        await client.request("turn/interrupt", { threadId, turnId }, CONTROL_REQUEST_TIMEOUT_MS);
+      },
+      close: async () => {
+        if (signal.aborted) return;
+        this.backgroundThreads.delete(threadId);
+        controller.abort();
+        await this.unsubscribeThread(client, threadId);
+      },
+    };
+  }
+
   private async createSessionNow(input: CreateRuntimeSessionInput): Promise<RuntimeSession> {
     const client = await this.client();
     const response = await client.request<ThreadResponse>("thread/start", {
@@ -190,7 +251,7 @@ export class CodexRuntime implements AgentRuntime {
       ...permissionParams(input.permissionMode),
     }, SESSION_REQUEST_TIMEOUT_MS);
     if (input.ephemeral && response.thread.ephemeral !== true) {
-      await this.releaseUnusedSettingsThread(client, response.thread.id);
+      await this.unsubscribeThread(client, response.thread.id);
       throw new Error("当前 App Server 未确认临时对话，未发送消息。");
     }
     const requestedTitle = normalizeTaskTitle(input.title);
@@ -385,9 +446,17 @@ export class CodexRuntime implements AgentRuntime {
     searchTerm?: string;
     cursor?: string;
     limit?: number;
+    catalogue?: boolean;
+    archived?: boolean;
   } = {}): Promise<RemoteSessionPage> {
     const client = await this.client();
     const response = await this.requestThreadList(client, input);
+    // Enumerating all pages must not also read the turns of every thread.
+    if (input.catalogue) return {
+      sessions: response.data.map(thread => ({ ...remoteSessionSummary(thread), model: thread.model ?? undefined,
+        reasoningEffort: thread.reasoningEffort ?? undefined })),
+      nextCursor: response.nextCursor ?? undefined,
+    };
     const sessions = await Promise.all(response.data.map(async (thread) => {
       const listed = remoteSessionSummary(thread);
       if (listed.status === "active" || listed.lastTurnStatus === "inProgress") return listed;
@@ -409,11 +478,11 @@ export class CodexRuntime implements AgentRuntime {
     };
   }
 
-  private requestThreadList(
+  private async requestThreadList(
     client: AppServerClient,
-    input: { searchTerm?: string; cursor?: string; limit?: number },
+    input: { searchTerm?: string; cursor?: string; limit?: number; catalogue?: boolean; archived?: boolean },
   ): Promise<ThreadListResponse> {
-    return client.request<ThreadListResponse>(
+    const request = (allSources: boolean) => client.request<ThreadListResponse>(
       "thread/list",
       {
         cursor: input.cursor,
@@ -422,12 +491,20 @@ export class CodexRuntime implements AgentRuntime {
         sortDirection: "desc",
         // Omitting this filter only lists the App Server's current Provider.
         modelProviders: [],
-        sourceKinds: USER_RESUMABLE_THREAD_SOURCE_KINDS,
-        archived: false,
+        sourceKinds: allSources ? WORKSPACE_THREAD_SOURCE_KINDS : USER_RESUMABLE_THREAD_SOURCE_KINDS,
+        ...(allSources ? { includeAttachedThreads: true } : {}),
+        archived: input.archived ?? false,
         searchTerm: input.searchTerm,
       },
       CONTROL_REQUEST_TIMEOUT_MS,
     );
+    if (!input.catalogue) return request(false);
+    try { return await request(true); }
+    catch (error) {
+      // Compatible servers can expose a smaller ThreadSourceKind enum.
+      if (!(error instanceof AppServerRequestError) || !/unknown (?:variant|field)|sourceKinds|includeAttachedThreads/i.test(error.serverMessage)) throw error;
+      return request(false);
+    }
   }
 
   async readRemoteSession(
@@ -500,6 +577,14 @@ export class CodexRuntime implements AgentRuntime {
       cursor = nextCursor;
     } while (cursor);
     return { turnCount: turnIds.size, turnIds };
+  }
+
+  async readRemoteHistoryPage(remoteSessionId: string, input: { cursor?: string; limit: number }): Promise<RemoteHistoryPage> {
+    const page = await this.readTurnPage(await this.client(), remoteSessionId, { ...input, itemsView: "full" }, CONTROL_REQUEST_TIMEOUT_MS);
+    return {
+      turns: page.data.map(turn => ({ ...remoteTurnDetails(remoteSessionId, turn), inProgress: turn.status === "inProgress" })),
+      nextCursor: page.nextCursor ?? undefined,
+    };
   }
 
   async listRemoteTurnSummaries(
@@ -1056,21 +1141,21 @@ export class CodexRuntime implements AgentRuntime {
         needsResume: this.attachedClient !== client, settingsRecoveryError: undefined, remoteSummary: undefined,
       });
     } catch (error) {
-      if (replacementId) await this.releaseUnusedSettingsThread(client, replacementId);
+      if (replacementId) await this.unsubscribeThread(client, replacementId);
       throw new ProviderSwitchError(`Provider 切换失败：${providerSwitchFailure(error)} 原会话和设置已保留。`,
         !session.needsResume && !session.settingsRecoveryError, { cause: error });
     }
     if (![...this.sessions.values()].some(other => other.remoteSessionId === oldId)) {
-      await this.releaseUnusedSettingsThread(client, oldId);
+      await this.unsubscribeThread(client, oldId);
     }
     return session;
   }
 
-  private async releaseUnusedSettingsThread(client: AppServerClient, threadId: string): Promise<void> {
+  private async unsubscribeThread(client: AppServerClient, threadId: string): Promise<void> {
     try {
       await client.request("thread/unsubscribe", { threadId }, CONTROL_REQUEST_TIMEOUT_MS);
     } catch (error) {
-      this.logger.warn({ error, threadId }, "Could not release an unused empty settings thread.");
+      this.logger.warn({ error, threadId }, "Could not unsubscribe from an App Server thread.");
     }
   }
 
@@ -1320,7 +1405,7 @@ export class CodexRuntime implements AgentRuntime {
     const activeSessionIds = [...this.sessions.values()]
       .filter((session) => Boolean(session.activeTurnId) || this.sessionOperations.has(session.localSessionId))
       .map((session) => session.localSessionId);
-    if (activeSessionIds.length > 0 && options.force !== true) {
+    if ((activeSessionIds.length > 0 || this.backgroundThreads.size > 0) && options.force !== true) {
       return { status: "busy", activeSessionIds };
     }
 
@@ -1339,6 +1424,7 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   close(): void {
+    this.endBackgroundThreads();
     this.unsubscribe?.();
     this.unsubscribeDisconnect?.();
     for (const pending of this.approvals.values()) pending.resolve({ decision: "cancel" });
@@ -1372,6 +1458,13 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   private handleNotification(method: string, params: unknown): void {
+    if (isRecord(params) && typeof params.threadId === "string" && this.backgroundThreads.has(params.threadId)) {
+      if (method === "thread/closed") {
+        this.backgroundThreads.get(params.threadId)?.abort();
+        this.backgroundThreads.delete(params.threadId);
+      }
+      return;
+    }
     if (method === "account/updated" || method === "account/rateLimits/updated") {
       this.quota.clear();
       return;
@@ -2039,7 +2132,13 @@ export class CodexRuntime implements AgentRuntime {
     });
   }
 
+  private endBackgroundThreads(): void {
+    for (const controller of this.backgroundThreads.values()) controller.abort();
+    this.backgroundThreads.clear();
+  }
+
   private handleDisconnect(error: Error, intentionalRelease = false): void {
+    this.endBackgroundThreads();
     if (intentionalRelease) this.released = true;
     this.quota.clear();
     this.unsubscribe?.();
@@ -2099,6 +2198,8 @@ interface ThreadTurnsListResponse {
 
 interface CodexThreadSnapshot {
   id: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
   name?: string | null;
   preview?: string;
   cwd?: string;

@@ -2597,6 +2597,26 @@ describe("CodexRuntime", () => {
     }));
   });
 
+  test("Workspace enumerates sources and archived providers without reading or resuming each thread", async () => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime(provider(client), logger());
+    client.listResult = { data: [{ id: "thread", name: "External", model: "test-model" }], nextCursor: "next" };
+    expect(await runtime.listRemoteSessions({ catalogue: true, archived: true, cursor: "first", limit: 100 }))
+      .toMatchObject({ sessions: [{ id: "thread", title: "External", model: "test-model" }], nextCursor: "next" });
+    expect(client.requests).toEqual([{ method: "thread/list", params: expect.objectContaining({
+      limit: 100, cursor: "first", modelProviders: [], archived: true, includeAttachedThreads: true,
+      sourceKinds: expect.arrayContaining(["cli","vscode","exec","appServer","subAgent","unknown"]),
+    }) }]);
+    client.turnListResults.push({ data: [{ id: "failed", status: "failed", items: [] },
+      { id: "done", status: "completed", items: [{ type: "agentMessage", text: "reply" }] }], nextCursor: "older" });
+    expect(await runtime.readRemoteHistoryPage("thread", { cursor: "a", limit: 4 })).toMatchObject({
+      turns: [{ turnId: "failed", status: "failed" }, { turnId: "done", finalResponse: "reply" }], nextCursor: "older",
+    });
+    expect(client.requests.slice(1)).toEqual([{ method: "thread/turns/list", params: {
+      threadId: "thread", itemsView: "full", sortDirection: "desc", cursor: "a", limit: 4,
+    } }]);
+  });
+
   test.each(["codex", "traex"] as const)("lists every Provider on %s for initial and searched cursor pages", async (family) => {
     const client = new FakeAppServerClient();
     const threads = [
