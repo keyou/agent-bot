@@ -1,6 +1,8 @@
 class WorkspaceImagePreview {
   constructor(dialog) {
     this.dialog = dialog;
+    this.shade = dialog.querySelector('.session-image-shade');
+    this.dismissButton = dialog.querySelector('.session-image-dismiss');
     this.pointers = new Map();
     this.reset();
 
@@ -22,15 +24,21 @@ class WorkspaceImagePreview {
   show(image) {
     if (this.dialog.open) return;
     // Keep the decoded image (including animated frames) and reserve its place in chat.
-    const origin = document.createElement('span'), rect = image.getBoundingClientRect();
+    const origin = document.createElement('span');
     const style = window.getComputedStyle?.(image);
     this.fit = style?.objectFit;
     this.restoreFocus = document.activeElement === image;
     // A streaming Markdown patch must not repurpose this slot for new text.
     origin.dataset.previewKey = 'image-preview-origin';
     origin.setAttribute('aria-hidden','true');
-    Object.assign(origin.style,{display:'inline-block',visibility:'hidden',flex:'none',
-      width:rect.width+'px',height:rect.height+'px',verticalAlign:style?.verticalAlign || 'middle'});
+    if (image.parentElement?.classList.contains('session-message-images')) {
+      // Keep the thumbnail background in place while only the image moves.
+      origin.className = 'session-image-slot';
+    } else {
+      const rect = image.getBoundingClientRect();
+      Object.assign(origin.style,{display:'inline-block',visibility:'hidden',flex:'none',
+        width:rect.width+'px',height:rect.height+'px',verticalAlign:style?.verticalAlign || 'middle'});
+    }
     image.replaceWith(origin);
     this.dialog.prepend(image);
     this.image = image;
@@ -55,7 +63,11 @@ class WorkspaceImagePreview {
       {transform:start ?? 'scale(.9)',opacity:start ? 1 : 0},
       {transform:'none',opacity:1},
     ],timing);
-    this.shade = dialog.animate({backgroundColor:['transparent',window.getComputedStyle(dialog).backgroundColor]},timing);
+    this.fade([0,1],timing);
+  }
+
+  fade(opacity,timing) {
+    this.fades = [this.shade,this.dismissButton].map(node => node.animate({opacity},timing));
   }
 
   canAnimate() {
@@ -89,7 +101,7 @@ class WorkspaceImagePreview {
 
     const target = this.originTransform();
     const {transform,opacity} = window.getComputedStyle(image);
-    const backgroundColor = window.getComputedStyle(dialog).backgroundColor;
+    const shadeOpacity = window.getComputedStyle(this.shade).opacity;
     this.cancelMotion();
     this.closing = true;
     const timing = {duration:200,easing:'cubic-bezier(.35,0,.25,1)',fill:'forwards'};
@@ -97,7 +109,7 @@ class WorkspaceImagePreview {
       {transform,opacity},
       {transform:target ?? this.transform(this.x,this.y,this.scale*.88),opacity:target ? 1 : 0},
     ],timing);
-    this.shade = dialog.animate({backgroundColor:[backgroundColor,'transparent']},timing);
+    this.fade([shadeOpacity,0],timing);
     void motion.finished.then(() => { if (this.motion === motion) this.close(); },() => {});
   }
 
@@ -127,8 +139,8 @@ class WorkspaceImagePreview {
 
   cancelMotion() {
     this.motion?.cancel();
-    this.shade?.cancel();
-    this.motion = this.shade = undefined;
+    this.fades?.forEach(fade => fade.cancel());
+    this.motion = this.fades = undefined;
   }
 
   transform(x,y,scale) {

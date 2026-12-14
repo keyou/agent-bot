@@ -13,18 +13,19 @@ import { CSV_PREVIEW_CSS, renderCsvPreview, csvSourcePreview } from "./CsvPrevie
 import { GIT_DIFF_PREVIEW_CSS, readGitFileDiff, renderGitFileDiff } from "./GitDiffPreview.js";
 import { renderWorkspacePage, WORKSPACE_ICON, WORKSPACE_ICON_NAME, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_LOGO, WORKSPACE_LOGO_NAME, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
 import { PREVIEW_CODE_FONT, PREVIEW_CODE_FONT_NAME, previewCodeFontCss } from "./PreviewCodeFont.js";
-import { highlightLines, highlightTextLines, MAX_SYNTAX_HIGHLIGHT_BYTES, syntaxLanguageFor } from "./PreviewSyntaxHighlight.js";
+import { highlightLines, highlightTextLines, MARKDOWN_SOURCE_SYNTAX_CSS, MAX_SYNTAX_HIGHLIGHT_BYTES, syntaxLanguageFor } from "./PreviewSyntaxHighlight.js";
 import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
 import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
 import { WorkspaceSourcePreview, type WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
 import { MAX_PAGED_DIFF_BYTES } from "./WorkspaceFiles.js";
+import { sendWorkspaceText } from "./WorkspaceTransfer.js";
 import { WorkspaceDiffPreview, needsDiffWindow } from "./WorkspaceDiffPreview.js";
 import { searchWorkspaceText } from "./WorkspaceTextSearch.js";
 import { projectSearchSchema, WorkspaceProjectSearch, type PathResults } from "./WorkspaceProjectSearch.js";
 import { WORKSPACE_FIND_WORKER_SCRIPT } from "./WorkspaceFindPattern.js";
 import { readWebPageTitle } from "./WebPageTitle.js";
-import { WORKSPACE_COMMIT_ID, WORKSPACE_INDEX_BASELINE, WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceChanges,
-  readWorkspaceFileVersions, readWorkspaceGitGraph, readWorkspaceCommitFiles, readWorkspaceCommitVersions,
+import { WORKSPACE_COMMIT_ID, WORKSPACE_INDEX_BASELINE, workspaceCommitRange, WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceChanges,
+  readWorkspaceFileVersions, readWorkspaceGitGraph, readWorkspaceGitRange, readWorkspaceCommitFile, readWorkspaceCommitFiles, readWorkspaceCommitVersions,
   createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, within, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
@@ -49,6 +50,8 @@ const SECRET_FILE = "secret";
 const PORT_FILE = "port";
 const SHORT_TOKEN_BYTES = 12;
 const SHORT_TOKEN_LENGTH = 16;
+const workspaceRoute = new RegExp("^/workspace/([A-Za-z0-9_-]{" + SHORT_TOKEN_LENGTH + "})$", "u");
+const workspaceScriptBytes = Buffer.from(WORKSPACE_SCRIPT);
 const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
 const MAX_CONTENT_SAMPLE_BYTES = 64 * 1024;
 const DIRECTORY_PAGE_SIZE = 100;
@@ -58,7 +61,8 @@ const WORKSPACE_QUERY = z.object({
   line: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER).default(1),
   mode: z.enum(["all", "staged", "unstaged"]).default("all"), original: z.string().optional(),
   commit: z.string().regex(WORKSPACE_COMMIT_ID).optional(),
-  baseline: z.union([z.literal(["HEAD", WORKSPACE_INDEX_BASELINE]), z.string().regex(WORKSPACE_COMMIT_ID)]).optional(),
+  baseline: z.string().refine(value => value === "HEAD" || value === WORKSPACE_INDEX_BASELINE
+    || WORKSPACE_COMMIT_ID.test(value) || !!workspaceCommitRange(value)).optional(),
   branch: z.string().max(1024).regex(/^(?:HEAD|all|refs\/(?:heads|remotes)\/[^\x00-\x20\x7f]+)$/u).optional(),
   source: z.literal("1").optional(), compare: z.literal("1").optional(),
   diffStyle: z.enum(["file","diff"]).optional(),
@@ -543,6 +547,14 @@ export class LocalFileViewerServer {
     } catch { return undefined; }
   }
 
+  resolveSignedWorkspaceRoot(url: URL): string | undefined {
+    const match = workspaceRoute.exec(routeWithinBasePath(url.pathname, this.basePath));
+    const root = normalizeAbsolutePath(url.searchParams.get("path") ?? "");
+    if (!match || !root) return undefined;
+    const expected = this.createShortToken("workspace:" + root);
+    return timingSafeEqual(Buffer.from(expected), Buffer.from(match[1]!)) ? root : undefined;
+  }
+
   createWorkspaceEntryUrl(directory?: string, taskId?: string): string | undefined {
     if (!this.address) return undefined;
     const projectUrl = directory && !detectProjectlessWorkspace(directory) ? this.createWorkspaceUrl(directory) : undefined;
@@ -605,18 +617,25 @@ export class LocalFileViewerServer {
     if (route === "/assets/workspace.js") {
       response.setHeader(WORKSPACE_REVISION_HEADER, WORKSPACE_REVISION);
       response.setHeader(WORKSPACE_INSTANCE_HEADER, WORKSPACE_INSTANCE);
-      this.sendJavascript(response, request.method === "HEAD", WORKSPACE_SCRIPT);
+      setSecurityHeaders(response);
+      const etag = `W/"${WORKSPACE_REVISION}"`;
+      response.setHeader("Cache-Control", request.method === "HEAD" ? "no-store" : "no-cache");
+      response.setHeader("ETag", etag);
+      response.setHeader("Vary", "Accept-Encoding");
+      if (request.headers["if-none-match"] === etag) {
+        response.writeHead(304); response.end(); return;
+      }
+      response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+      sendWorkspaceText(response, workspaceScriptBytes, request.method === "HEAD");
       return;
     }
     if (route === "/assets/workspace-find-worker.js") {
       this.sendJavascript(response, request.method === "HEAD", WORKSPACE_FIND_WORKER_SCRIPT);
       return;
     }
-    const workspaceMatch = new RegExp("^/workspace/([A-Za-z0-9_-]{" + SHORT_TOKEN_LENGTH + "})$", "u").exec(route);
-    if (workspaceMatch) {
-      const root = normalizeAbsolutePath(requestUrl.searchParams.get("path") ?? "");
-      const expected = root ? this.createShortToken("workspace:" + root) : "";
-      if (!root || !timingSafeEqual(Buffer.from(expected), Buffer.from(workspaceMatch[1]!))) {
+    if (workspaceRoute.test(route)) {
+      const root = this.resolveSignedWorkspaceRoot(requestUrl);
+      if (!root) {
         this.sendWorkspaceJson(response, 403, { error: "工作台链接无效，项目签名校验失败。" }, request.method === "HEAD");
         return;
       }
@@ -1145,15 +1164,18 @@ export class LocalFileViewerServer {
   private sendWorkspaceJson(response: ServerResponse, status: number, value: unknown, headOnly: boolean, request?: IncomingMessage): void {
     const body = Buffer.from(JSON.stringify(value), "utf8");
     setSecurityHeaders(response);
+    response.setHeader("Vary", "Accept-Encoding");
     if (request) {
-      const etag = '"' + createHash("sha256").update(body).digest("base64url") + '"';
+      const etag = 'W/"' + createHash("sha256").update(body).digest("base64url") + '"';
       response.setHeader("ETag", etag);
       if (request.headers["if-none-match"] === etag) {
         response.writeHead(304, { "Cache-Control": "no-store" }); response.end(); return;
       }
     }
-    response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Content-Length": body.length });
-    response.end(headOnly ? undefined : body);
+    response.statusCode = status;
+    response.setHeader("Content-Type", "application/json; charset=utf-8");
+    response.setHeader("Cache-Control", "no-store");
+    sendWorkspaceText(response, body, headOnly);
   }
 
   async serveTaskDirectory(request: IncomingMessage, response: ServerResponse, url: URL, root: string, base: URL): Promise<void> {
@@ -1263,14 +1285,28 @@ export class LocalFileViewerServer {
       else this.sendWorkspaceJson(response, 200, {}, true);
       return;
     }
+    if (api === "git-range") {
+      this.sendWorkspaceJson(response, 200, await readWorkspaceGitRange(root, page, selectedBase), headOnly, request);
+      return;
+    }
     if (api === "git-graph" || api === "commit-files") {
       if (api === "commit-files" && !commit) throw new WorkspaceError("请选择一个提交。");
       const data = api === "git-graph" ? await readWorkspaceGitGraph(root, page, branch) : await readWorkspaceCommitFiles(root, commit!);
       this.sendWorkspaceJson(response, 200, data, headOnly, request);
       return;
     }
+    if (commit && api === "raw") {
+      const type = contentTypeFor(path.extname(entry).toLowerCase());
+      if (!type.startsWith("image/")) throw new WorkspaceError("仅支持预览提交中的图片。", 415);
+      const { bytes: image } = await readWorkspaceCommitFile(root, entry, commit, MAX_PAGED_DIFF_BYTES);
+      setSecurityHeaders(response);
+      response.writeHead(200, { "Content-Type": type, "Content-Length": image.length, "Cache-Control": "no-store",
+        "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" });
+      response.end(headOnly ? undefined : image);
+      return;
+    }
     let change: WorkspaceChange | undefined, gitError: string | undefined;
-    if (api === "file") {
+    if (api === "file" && !commit) {
       const relative = path.relative(root, resolveWorkspacePath(root, entry, true)).split(path.sep).join("/");
       const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
       try {
@@ -1280,10 +1316,10 @@ export class LocalFileViewerServer {
     }
     const compareFile = api === "file" && parsed.data.compare && change &&
       (source || !(HTML_EXTENSIONS.has(path.extname(entry).toLowerCase()) || isMarkdownFile(entry)));
-    if (api === "diff" || compareFile) {
+    if (api === "diff" || compareFile || (api === "file" && commit)) {
       try {
-        if (baseline && (commit || mode !== "all")) throw new WorkspaceError("基线仅支持与当前工作区比较。");
-        let previousPath = api === "file" ? change?.originalPath : original;
+        if (baseline && (commit || mode !== "all")) throw new WorkspaceError("不能同时选择多个 Git 比较范围。");
+        let previousPath = api === "file" && !commit ? change?.originalPath : original;
         if (baseline && api === "diff") {
           resolveWorkspacePath(root, entry, true);
           const { changes } = await this.workspaceFileEvents.gitStatus(root, selectedBase, false);
@@ -1292,9 +1328,23 @@ export class LocalFileViewerServer {
         }
         const file = commit ? entry : resolveWorkspacePath(root, entry, true);
         const emptyNotice = commit || baseline ? (previousPath ? `路径变更 ${escapeHtml(previousPath)} → ${escapeHtml(entry)}，文件内容相同。`
-          : commit ? "这个提交中的该文件没有文本差异。" : "此文件与所选基线没有文本差异。") : undefined;
+          : commit ? "这个提交中的该文件没有文本差异。" : workspaceCommitRange(baseline) ? "两个提交中的该文件没有文本差异。" : "此文件与所选基线没有文本差异。") : undefined;
         const key = JSON.stringify([root,entry,previousPath,mode,commit,selectedBase]);
         const {diffRevision,diffTarget,diffRow,findColumn,findCase,findWord,findRegex} = parsed.data;
+        const range = workspaceCommitRange(baseline);
+        const revision = commit ?? range?.end;
+        if (revision && isMarkdownFile(entry) && !source && !find && (parsed.data.diffStyle ?? api) === "file") {
+          const snapshot = await readWorkspaceCommitFile(root, entry, revision, MAX_PAGED_DIFF_BYTES, { original: previousPath, start: range?.start });
+          const classification = classifyContentSample(snapshot.bytes, true);
+          if (classification.kind !== "text") throw new WorkspaceError("这个文件是二进制格式，无法渲染 Markdown。", 415);
+          const truncated = snapshot.bytes.length > MAX_TEXT_PREVIEW_BYTES;
+          const text = decodeText(snapshot.bytes.subarray(0, MAX_TEXT_PREVIEW_BYTES), classification.encoding, !truncated);
+          const notice = snapshot.commit === revision ? "" : '<div class="workspace-notice">此提交已删除该文件，正在预览删除前的版本。</div>';
+          const html = notice + this.renderWorkspaceMarkdown(root, path.resolve(root, snapshot.entry), { text, truncated }, workspaceUrl,
+            undefined, snapshot.commit);
+          this.sendWorkspaceJson(response, 200, { html, canTogglePreview: true, canViewFile: false, original: previousPath }, headOnly, request);
+          return;
+        }
         const cached = this.recentDiff?.key === key && this.recentDiff.preview.revision === diffRevision ? this.recentDiff : undefined;
         let preview = cached?.preview, canViewFile = cached?.canViewFile, binary = false, html = "";
         if (!cached) {
@@ -1322,8 +1372,8 @@ export class LocalFileViewerServer {
           return;
         }
         if (!compareFile || !binary) {
-          const canTogglePreview = !commit && mode === "all" && canViewFile &&
-            (HTML_EXTENSIONS.has(path.extname(file).toLowerCase()) || isMarkdownFile(file));
+          const canTogglePreview = mode === "all" && !binary && (revision ? isMarkdownFile(file)
+            : canViewFile && (HTML_EXTENSIONS.has(path.extname(file).toLowerCase()) || isMarkdownFile(file)));
           const window = preview?.render(file,{...parsed.data,diffStyle:parsed.data.diffStyle ?? api,
             diffTarget:diffTarget ?? (url.searchParams.has("line") ? "L"+line : undefined),
             diffRow:diffRow ?? (api === "file" ? 1 : undefined)},emptyNotice);
@@ -1385,10 +1435,7 @@ export class LocalFileViewerServer {
       const signImage = this.workspaceAppBase && origin
         ? this.services.get(this.workspaceAppBase)?.workspaceImageSigner?.(request, origin) : undefined;
       const preview = readTextPreview(file, stat.size, classification.encoding);
-      const lines = preview.text.split(/\r\n?|\n/u);
-      const text = lines.slice(0, 10_000).join("\n");
-      html = (preview.truncated || lines.length > 10_000 ? '<div class="workspace-notice">渲染预览最多处理前 2 MiB 或 10,000 行，可切换到源码继续查看。</div>' : "")
-        + this.renderWorkspaceMarkdown(root, file, text, workspaceUrl, signImage);
+      html = this.renderWorkspaceMarkdown(root, file, preview, workspaceUrl, signImage);
     } else if (classification.kind === "text") {
       const preview = await this.workspaceSourcePreview.read(file, stat, classification.encoding, line);
       sourceRange = preview.range;
@@ -1407,8 +1454,11 @@ export class LocalFileViewerServer {
     this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), canTogglePreview, sourceRange, change, gitError, fileRevision }, headOnly, request);
   }
 
-  private renderWorkspaceMarkdown(root: string, file: string, value: string, workspaceUrl: string,
-    signImage?: (file: string) => URL | undefined): string {
+  private renderWorkspaceMarkdown(root: string, file: string, preview: { text: string; truncated: boolean }, workspaceUrl: string,
+    signImage?: (file: string) => URL | undefined, commit?: string): string {
+    const lines = preview.text.split(/\r\n?|\n/u);
+    const value = lines.slice(0, 10_000).join("\n");
+    const notice = preview.truncated || lines.length > 10_000 ? '<div class="workspace-notice">渲染预览最多处理前 2 MiB 或 10,000 行，可切换到源码继续查看。</div>' : "";
     const environment = {}, tokens = MARKDOWN_RENDERER.parse(value, environment), targets = new Map<string, string>();
     for (const token of tokens) {
       if (token.map && !token.hidden && token.tag && token.nesting >= 0) {
@@ -1421,13 +1471,16 @@ export class LocalFileViewerServer {
       if (external && !signImage) return;
       if (external && image) return signImage!(target);
       const entry = external ? target : path.relative(root, target).split(path.sep).join("/");
-      if (!external) {
+      if (commit) {
+        if (entry.split("/").some(part => part.toLowerCase() === ".git")) return;
+      } else if (!external) {
         try {
           const resolved = resolveWorkspacePath(root, entry);
           if (!fs.statSync(resolved).isFile()) return;
         } catch { return; }
       }
       const url = new URL(workspaceUrl); url.searchParams.set("api", "raw"); url.searchParams.set("entry", entry);
+      if (commit) url.searchParams.set("commit", commit);
       if (image) url.searchParams.set("raw", "1");
       else targets.set(url.href, entry);
       return url;
@@ -1447,6 +1500,7 @@ export class LocalFileViewerServer {
             const url = new URL(href); url.searchParams.delete("api");
             token.attrSet("href", path.isAbsolute(entry) ? url.hash || "#" : workspaceResourcePath(url));
             token.attrSet("data-workspace-entry", entry);
+            if (commit) token.attrSet("data-workspace-commit", commit);
           }
         }
         const src = token.type === "image" ? token.attrGet("src") : null;
@@ -1455,7 +1509,7 @@ export class LocalFileViewerServer {
       }
     };
     rewriteLinks(tokens);
-    return '<article class="markdown-body">' + MARKDOWN_RENDERER.renderer.render(tokens, MARKDOWN_RENDERER.options, environment) + '</article>';
+    return notice + '<article class="markdown-body">' + MARKDOWN_RENDERER.renderer.render(tokens, MARKDOWN_RENDERER.options, environment) + '</article>';
   }
 
   private renderDirectoryViewer(directory: string, stat: fs.Stats, requestedPage: number): string {
@@ -1566,6 +1620,7 @@ export class LocalFileViewerServer {
     response.statusCode = status;
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("Content-Type", "text/html; charset=utf-8");
+    if (workspace) { sendWorkspaceText(response, body, headOnly); return; }
     response.setHeader("Content-Length", body.length);
     response.end(headOnly ? undefined : body);
   }
@@ -1737,6 +1792,7 @@ function renderViewerPage(input: {
       .hljs-addition { color: #aff5b4; background: #033a16; }
       .notice, .unsupported { color: #f5d58a; background: #3b321c; border-color: #705b28; }
     }
+    ${MARKDOWN_SOURCE_SYNTAX_CSS}
   </style>
 </head>
 <body${input.viewMode ? ' data-view-mode="rendered"' : ""}${liveAttributes}${input.diagramScriptPath ? ` data-diagram-script="${escapeAttribute(input.diagramScriptPath)}"` : ""}>

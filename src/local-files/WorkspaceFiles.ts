@@ -167,7 +167,14 @@ function gitText(value: Buffer): string { return new TextDecoder("utf-8", { fata
 
 export const WORKSPACE_COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 export const WORKSPACE_INDEX_BASELINE = "INDEX";
+export function workspaceCommitRange(baseline?: string) {
+  if (!baseline?.includes("..")) return;
+  const [start, end, extra] = baseline.split("..");
+  if (start && end && extra === undefined && start.length === end.length && WORKSPACE_COMMIT_ID.test(start) && WORKSPACE_COMMIT_ID.test(end))
+    return { start, end };
+}
 const GRAPH_PAGE_SIZE = 50;
+const RANGE_PAGE_SIZE = 4096;
 
 async function workspaceHistory(root: string) {
   const git = await readOnlyGit(root, "history");
@@ -232,6 +239,19 @@ export async function readWorkspaceGitGraph(root: string, page: number, branch?:
   return { commits: commits.slice(0, GRAPH_PAGE_SIZE), more: commits.length > GRAPH_PAGE_SIZE, ...branchInfo };
 }
 
+export async function readWorkspaceGitRange(root: string, page: number, baseline?: string) {
+  const range = workspaceCommitRange(baseline);
+  if (!range || !Number.isSafeInteger(page * RANGE_PAGE_SIZE)) throw new WorkspaceError("提交范围无效。");
+  const history = await workspaceHistory(root);
+  if (!history) throw new WorkspaceError("这个目录不在 Git 仓库中。", 404);
+  const { git, scope, repoRoot } = history;
+  const result = await git(["rev-list", "--full-history", `--max-count=${RANGE_PAGE_SIZE + 1}`, `--skip=${page * RANGE_PAGE_SIZE}`,
+    range.end, "^" + range.start, "--", ...(scope === repoRoot ? [] : ["."])]);
+  if (result.code !== 0) throw new WorkspaceError("无法读取所选提交范围。", 404);
+  const ids = gitText(result.stdout).trim().split("\n").filter(Boolean);
+  return { ids: ids.slice(0, RANGE_PAGE_SIZE), more: ids.length > RANGE_PAGE_SIZE };
+}
+
 async function workspaceCommit(root: string, commit: string) {
   const history = await workspaceHistory(root);
   if (!history) throw new WorkspaceError("这个目录不在 Git 仓库中。", 404);
@@ -291,27 +311,45 @@ function checkDiffSize(size: number, limit: number) {
   if (size > limit) throw new WorkspaceError(`文件版本超过 ${limit / 1024 / 1024} MiB，无法生成完整 Diff。`, 413);
 }
 
-export async function readWorkspaceCommitVersions(root: string, entry: string, commit: string, original?: string, limit = MAX_FILE_BYTES) {
-  const { git, repoRoot, scope, parent } = await workspaceCommit(root, commit);
-  const treePath = (value: string) => {
-    const file = path.resolve(scope, value);
-    if (!value || value.includes("\0") || path.isAbsolute(value) || (process.platform === "win32" && value.includes(":"))
-      || file === scope || !within(scope, file) || gitInternal(scope, file)) throw new WorkspaceError("文件路径无效。", 403);
-    return workspaceGitPath(path.relative(repoRoot, file));
-  };
-  const read = async (revision: string | undefined, pathname: string) => {
-    if (!revision) return undefined;
-    const result = await git(["ls-tree", "--full-tree", "-z", revision, "--", pathname]);
-    if (result.code !== 0) throw new WorkspaceError("读取文件版本失败：" + result.stderr.trim(), 502);
-    const id = /^\d{6} blob ([a-f\d]+)\t/u.exec(gitText(result.stdout))?.[1];
-    if (result.stdout.length && !id) throw new WorkspaceError("目录或子模块不支持文本 Diff。");
-    return id;
-  };
-  const current = treePath(entry), previous = treePath(original ?? entry);
-  const [beforeId, afterId] = await Promise.all([read(parent, previous), read(commit, current)]);
+async function commitBlobId({ git, repoRoot, scope }: Awaited<ReturnType<typeof workspaceCommit>>, revision: string | undefined, entry: string) {
+  const file = path.resolve(scope, entry);
+  if (!entry || entry.includes("\0") || path.isAbsolute(entry) || (process.platform === "win32" && entry.includes(":"))
+    || file === scope || !within(scope, file) || gitInternal(scope, file)) throw new WorkspaceError("文件路径无效。", 403);
+  if (!revision) return undefined;
+  const pathname = workspaceGitPath(path.relative(repoRoot, file));
+  const result = await git(["ls-tree", "--full-tree", "-z", revision, "--", pathname]);
+  if (result.code !== 0) throw new WorkspaceError("读取文件版本失败：" + result.stderr.trim(), 502);
+  const id = /^\d{6} blob ([a-f\d]+)\t/u.exec(gitText(result.stdout))?.[1];
+  if (result.stdout.length && !id) throw new WorkspaceError("目录或子模块不支持文本 Diff。");
+  return id;
+}
+
+export async function readWorkspaceCommitFile(root: string, entry: string, commit: string, limit: number,
+  deleted?: { original?: string; start?: string }) {
+  const history = await workspaceCommit(root, commit);
+  const current = await commitBlobId(history, commit, entry);
+  if (current) return { bytes: await readWorkspaceBlob(history.git, current, limit), commit, entry };
+  const previous = deleted?.start ?? history.parent;
+  if (deleted && previous) {
+    if (deleted.start) await readWorkspaceCommitParent(history.git, previous);
+    const original = deleted.original ?? entry;
+    const id = await commitBlobId(history, previous, original);
+    if (id) return { bytes: await readWorkspaceBlob(history.git, id, limit), commit: previous, entry: original };
+  }
+  throw new WorkspaceError("此提交中没有该文件。", 404);
+}
+
+export async function readWorkspaceCommitVersions(root: string, entry: string, commit: string, original?: string, limit = MAX_FILE_BYTES, start?: string) {
+  const history = await workspaceCommit(root, commit);
+  const { git, parent } = history;
+  if (start) await readWorkspaceCommitParent(git, start);
+  const previousCommit = start ?? parent;
+  const [beforeId, afterId] = await Promise.all([
+    commitBlobId(history, previousCommit, original ?? entry), commitBlobId(history, commit, entry),
+  ]);
   if (!beforeId && !afterId) throw new WorkspaceError("此提交中没有该文件。", 404);
   const [before, after] = await Promise.all([readWorkspaceBlob(git, beforeId, limit), readWorkspaceBlob(git, afterId, limit)]);
-  return { before, after, canViewFile: false };
+  return { before, after, beforeExists: beforeId !== undefined, canViewFile: false };
 }
 
 export async function resolveWorkspaceDirectoryAddress(input: string, { directoryOnly = false, locateDirectory = false } = {}): Promise<{ root: string; entry?: string }> {
@@ -462,18 +500,19 @@ async function assignUntrackedLineStats(root: string, changes: WorkspaceChange[]
 
 async function readWorkspaceBaselineChanges(root: string, baseline: string, lineStats: boolean) {
   const git = await readOnlyGit(root, "baseline");
-  const revisions = baseline === WORKSPACE_INDEX_BASELINE ? [] : [baseline];
-  if (revisions.length) await readWorkspaceCommitParent(git, baseline);
+  const range = workspaceCommitRange(baseline);
+  const revisions = range ? [range.start, range.end] : baseline === WORKSPACE_INDEX_BASELINE ? [] : [baseline];
+  await Promise.all(revisions.map(revision => readWorkspaceCommitParent(git, revision)));
   const args = ["-z", "--relative", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", ...revisions, "--", "."];
   const [status, others, branch] = await Promise.all([
     git(["diff", "--name-status", ...args]),
-    git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."]),
+    range ? undefined : git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."]),
     git(["symbolic-ref", "--quiet", "--short", "HEAD"]),
   ]);
-  if (baseline === WORKSPACE_INDEX_BASELINE && /not a git repository/iu.test(others.stderr))
+  if (baseline === WORKSPACE_INDEX_BASELINE && /not a git repository/iu.test(others?.stderr ?? ""))
     return { changes: [], repository: false, notice: "这个项目不是 Git 仓库，仍可浏览文件。" };
-  if (status.code !== 0 || others.code !== 0)
-    throw new WorkspaceError("读取相对基线的改动失败：" + (status.stderr || others.stderr).trim(), 502);
+  if (status.code !== 0 || (others && others.code !== 0))
+    throw new WorkspaceError("读取 Git 改动失败：" + (status.stderr || others?.stderr || "").trim(), 502);
   const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
   const paths = new Map<string, WorkspaceChange>();
   for (const file of parseWorkspaceNameStatus(status.stdout)) {
@@ -482,7 +521,7 @@ async function readWorkspaceBaselineChanges(root: string, baseline: string, line
       untracked: false, conflict: file.status === "U" });
   }
   const restored = new Set<string>();
-  for (const entry of gitText(others.stdout).split("\0").filter(Boolean)) {
+  for (const entry of others ? gitText(others.stdout).split("\0").filter(Boolean) : []) {
     const key = normalize(entry), tracked = paths.get(key);
     if (tracked?.worktree === "D") { tracked.worktree = "M"; restored.add(key); }
     else if (!tracked) paths.set(key, { path: entry, index: "?", worktree: "?", untracked: true, conflict: false });
@@ -498,7 +537,7 @@ async function readWorkspaceBaselineChanges(root: string, baseline: string, line
         const counts = stats.get(item.path);
         if (counts && !restored.has(normalize(item.path))) Object.assign(item, counts);
       }
-      await assignUntrackedLineStats(root, changes);
+      if (!range) await assignUntrackedLineStats(root, changes);
     } catch (error) { lineStatsError = error instanceof Error ? error.message : String(error); }
   }
   return { changes, repository: true, branch: branch.code === 0 ? gitText(branch.stdout).trimEnd() : "分离 HEAD", lineStatsError };
@@ -657,6 +696,11 @@ export async function readWorkspaceChanges(root: string, entry: string, page: nu
 }
 
 export async function readWorkspaceFileVersions(root: string, entry: string, mode: WorkspaceDiffMode, originalEntry?: string, baseline?: string, limit = MAX_FILE_BYTES): Promise<{ before: Buffer; after: Buffer; beforeExists: boolean; canViewFile: boolean }> {
+  const range = workspaceCommitRange(baseline);
+  if (range) {
+    if (mode !== "all") throw new WorkspaceError("提交之间的比较不支持暂存范围。");
+    return readWorkspaceCommitVersions(root, entry, range.end, originalEntry, limit, range.start);
+  }
   const indexBaseline = baseline === WORKSPACE_INDEX_BASELINE;
   const compareIndex = indexBaseline || mode === "unstaged";
   const file = resolveWorkspacePath(root, entry, true);

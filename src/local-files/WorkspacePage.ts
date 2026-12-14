@@ -8,13 +8,15 @@ import { PREVIEW_CODE_ROW_HEIGHT, previewCodeFontCss } from "./PreviewCodeFont.j
 import { MARKDOWN_EXPORT_CLIENT_SCRIPT } from "./MarkdownExport.js";
 import { LIVE_MARKUP_CLIENT_SCRIPT } from "./LiveMarkup.js";
 import { WORKSPACE_IMAGE_CLIENT_SCRIPT } from "./WorkspaceImages.js";
-import { splitHighlightedLines } from "./PreviewSyntaxHighlight.js";
+import { applyWorkspaceTailEdit } from "./WorkspaceTail.js";
+import { MARKDOWN_SOURCE_SYNTAX_CSS, splitHighlightedLines } from "./PreviewSyntaxHighlight.js";
 import { WORKSPACE_FIND_PATTERN_SCRIPT } from "./WorkspaceFindPattern.js";
 import { PROMPT_ANNOTATION_INSTRUCTION, PROMPT_QUOTE_TEXT_LIMIT, promptQuoteTextLength } from "../utils/promptQuotes.js";
 
 const FEISHU_LOGO = fs.readFileSync(new URL("../../assets/feishu-logo.png", import.meta.url), "base64");
 export const WORKSPACE_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + MARKDOWN_EXPORT_CLIENT_SCRIPT + LIVE_MARKUP_CLIENT_SCRIPT + WORKSPACE_IMAGE_CLIENT_SCRIPT
   + WORKSPACE_FIND_PATTERN_SCRIPT
+  + `const workspaceApplyTailEdit = ${applyWorkspaceTailEdit.toString()};\n`
   + `const workspaceHighlightedLines = ${splitHighlightedLines.toString()};\nconst workspacePatchHunkHeader = ${PATCH_HUNK_HEADER};\n`
   + `const workspacePromptQuoteTextLimit = ${PROMPT_QUOTE_TEXT_LIMIT};\nconst workspacePromptQuoteTextLength = ${promptQuoteTextLength.toString()};\n`
   + `const workspacePromptAnnotationInstruction = ${JSON.stringify(PROMPT_ANNOTATION_INSTRUCTION)};\n`
@@ -61,7 +63,7 @@ export const WORKSPACE_LOGO = fs.readFileSync(new URL("../../assets/" + WORKSPAC
 const WORKSPACE_CSS = fs.readFileSync(new URL("../../assets/workspace.css", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/pet.css", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/windowsill.css", import.meta.url), "utf8")
-  + GIT_DIFF_PREVIEW_CSS + DIAGRAM_PREVIEW_CSS;
+  + GIT_DIFF_PREVIEW_CSS + MARKDOWN_SOURCE_SYNTAX_CSS + DIAGRAM_PREVIEW_CSS;
 export const WORKSPACE_REVISION_HEADER = "X-AgentBot-Workspace-Revision";
 export const WORKSPACE_INSTANCE_HEADER = "X-AgentBot-Workspace-Instance";
 export const WORKSPACE_INSTANCE = randomBytes(16).toString("hex");

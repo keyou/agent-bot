@@ -373,7 +373,8 @@ if (localFileViewer && feishuOutbound) {
   };
   workspaceSessions = new WorkspaceSessions(localFileViewer, {
     store, controller, logger, temporary: temporaryWorkspace,
-    pet: workspacePet(config, logger),
+    appServers: new Map(runtimes.entries("codex")),
+    pet: workspacePet(config, logger, runtimes),
     getFeishuGroupName: (chatId) => feishuOutbound.getGroupName(chatId),
     loadTurnDetails: (turnId) => controller.loadTurnDetails(turnId),
     inboundImageDirectory: inboundImageDirectory(config.storage.sqlitePath),

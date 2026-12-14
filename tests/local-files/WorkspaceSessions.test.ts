@@ -19,6 +19,7 @@ import { baseChatContextKey, threadContextKey } from "../../src/feishu/contextKe
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
 import { WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER } from "../../src/local-files/WorkspacePage.js";
 import { WorkspaceSessions } from "../../src/local-files/WorkspaceSessions.js";
+import { applyWorkspaceTailEdit } from "../../src/local-files/WorkspaceTail.js";
 import { renderTurnPreviewSnapshot } from "../../src/local-files/TurnPreviewPage.js";
 import { inboundImageDirectory } from "../../src/config/paths.js";
 import { DEFAULT_TERMINAL_PASSWORD } from "../../src/config/schema.js";
@@ -47,7 +48,15 @@ function requestWithHost(url: string, method: string, headers: Record<string, st
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { await Promise.all(cleanup.splice(0).map((close) => close())); });
-async function fixture(options: { temporary?: StateStore; pet?: ConstructorParameters<typeof WorkspaceSessions>[1]["pet"]; publicBaseUrl?: string; storageBytes?: number; safeRestartStatus?: () => SafeRestartStatus | undefined } = {}) {
+async function fixture(options: {
+  appServers?: ConstructorParameters<typeof WorkspaceSessions>[1]["appServers"];
+  temporary?: StateStore;
+  pet?: ConstructorParameters<typeof WorkspaceSessions>[1]["pet"];
+  publicBaseUrl?: string;
+  storageBytes?: number;
+  safeRestartStatus?: () => SafeRestartStatus | undefined;
+  fileManager?: ConstructorParameters<typeof WorkspaceSessions>[1]["fileManager"];
+} = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-workspace-sessions-")));
   const cwd = path.join(root, "project");
   fs.mkdirSync(cwd);
@@ -145,6 +154,8 @@ async function fixture(options: { temporary?: StateStore; pet?: ConstructorParam
   const browserPassword = () => password ?? DEFAULT_TERMINAL_PASSWORD;
   let acceptingInbound = true;
   const service = new WorkspaceSessions(viewer, { store, controller, pet: options.pet, inboundImageDirectory: images, owner: () => owner, password: browserPassword,
+    appServers: options.appServers,
+    fileManager: options.fileManager,
     temporary: options.temporary && { store: options.temporary, controller: {
       ...controller, controlTemporaryTaskEnded: () => false,
       controlCreateWorkspaceTask(localSessionId, _owner, title, agentName, directory) {
@@ -263,6 +274,60 @@ test("Workspace entries preserve the published prefix and open the project or ho
   expect(response.status).toBe(200);
 });
 
+test("Workspace merges all App Server pages by Agent and thread, opens external history without importing it", async () => {
+  const remote = (id: string) => ({ id, title: "Title " + id, cwd: "/external", source: "vscode", status: "idle" as const, updatedAt: 123 });
+  const listRemoteSessions = vi.fn(async ({ archived, cursor }: { archived?: boolean; cursor?: string } = {}) =>
+    archived ? { sessions: [remote("closed")] } : cursor
+      ? { sessions: [remote("duplicate"), remote("later")] }
+      : { sessions: [remote("task-a-remote"), remote("duplicate")], nextCursor: "more" });
+  const readRemoteHistoryPage = vi.fn(async (_id: string, {cursor}: { cursor?: string }) => ({
+    turns: [{ turnId: cursor ? "old" : "new", status: "completed" as const, startedAt: 1234,
+      items: [{ kind: "message" as const, role: "user" as const, text: "question", id: "msg" }], finalResponse: "**reply**" }],
+    nextCursor: cursor ? undefined : "previous",
+  }));
+  const f = await fixture({ appServers: new Map([
+    ["test-agent", { listRemoteSessions, readRemoteHistoryPage }],
+    ["other", { listRemoteSessions: async () => ({ sessions: [remote("duplicate")] }), readRemoteHistoryPage }],
+  ]) });
+  expect((await f.get("/tasks")).status).toBe(401);
+  expect(listRemoteSessions).not.toHaveBeenCalled();
+  await f.login();
+  const result = await (await f.get("/tasks")).json();
+  expect(result.groups.map((group: {count: number}) => group.count)).toEqual([2,3]);
+  expect(listRemoteSessions.mock.calls.map(([input]) => input?.cursor)).toEqual([undefined,"more"]);
+  expect(readRemoteHistoryPage).not.toHaveBeenCalled();
+  const project = encodeURIComponent(result.groups[1].id);
+  const { items } = await (await f.get("/tasks?project=" + project)).json();
+  expect(new Set(items.map((row: {id: string}) => row.id)).size).toBe(3);
+  expect(items.map((row: {remoteId: string}) => row.remoteId)).toEqual(["duplicate","later","duplicate"]);
+  const task = items[1].id;
+  expect((await (await f.get("/tasks?project=" + project + "&q=later")).json()).items).toMatchObject([{id:task, external:true}]);
+  expect((await (await f.get("/tasks?q=task-a-remote")).json()).groups).toMatchObject([{count:1}]);
+  expect((await (await f.get("/tasks?q=Title%20task-a-remote")).json()).groups).toMatchObject([{id:result.groups[0].id,count:1}]);
+  expect((await (await f.get("/tasks?archived=1&project=" + project)).json()).items[0]).toMatchObject({remoteId:"closed",status:"closed"});
+  const data = await (await f.get("/task?task=" + task)).json();
+  expect(data).toMatchObject({task:{id:task,external:true,agent:"test-agent"}, head:"new", more:true,
+    turns:[{id:"new",prompt:"question",answer:{html:expect.stringContaining("<strong>reply</strong>")}}]});
+  expect(await (await f.get("/task?task=" + task + "&before=new")).json()).toMatchObject({more:false,turns:[{id:"old"}]});
+  expect(readRemoteHistoryPage).toHaveBeenLastCalledWith("later",{cursor:"previous",limit:4});
+  expect((await f.post("/task-archive", {task})).status).toBe(404);
+  expect(f.store.getSession(task)).toBeUndefined();
+  expect(f.store.getTurnSnapshot("new")).toBeUndefined();
+});
+
+test("Workspace keeps local and partial external sessions when a server fails or repeats a cursor", async () => {
+  const listRemoteSessions = vi.fn(async () => ({ sessions: [{id:"only",source:"cli",cwd:"",status:"idle" as const}], nextCursor:"again" }));
+  const f = await fixture({appServers:new Map([
+    ["loop", {listRemoteSessions}],
+    ["down", {listRemoteSessions:async () => { throw new Error("offline"); }}],
+  ])});
+  await f.login();
+  expect(await (await f.get("/tasks")).json()).toMatchObject({
+    groups:[{count:2},{id:"",count:1}],unavailableAgents:["loop","down"],
+  });
+  expect(listRemoteSessions).toHaveBeenCalledTimes(2);
+});
+
 test("home stats count visible and archived tasks with shared turns counted only once", async () => {
   const f = await fixture();
   expect((await f.get("/home-stats",false)).status).toBe(401);
@@ -342,6 +407,51 @@ test("creates a bound Feishu group using the authenticated Workspace owner", asy
   expect(await response.json()).toEqual({ group });
   expect(f.controller.controlCreateWorkspaceTaskGroup).toHaveBeenCalledExactlyOnceWith("task-a", "owner");
   expect((await (await f.get("/task?task=task-a")).json()).task.feishuGroup).toEqual(group);
+});
+
+test("reveals only entries of a signed project or an authorized directory on the workspace host", async () => {
+  const show = vi.fn(async () => {});
+  const fileManager = { label: "在访达中显示", show };
+  const f = await fixture({ fileManager, publicBaseUrl: "https://workspace.example.test/custom" });
+  const url = new URL(f.viewer.createWorkspaceUrl(f.cwd)!);
+  const body = { workspace: url.pathname + url.search, entry: "file.txt" };
+  expect((await f.post("/reveal", body)).status).toBe(401);
+  expect((await f.login()).session.fileManager).toBe(fileManager.label);
+  expect(await (await f.get("/session")).json()).toMatchObject({ fileManager: fileManager.label });
+  expect((await f.post("/reveal", body, { "x-workspace-csrf": "bad" })).status).toBe(403);
+  url.searchParams.set("path", f.root);
+  expect((await f.post("/reveal", { ...body, workspace: url.pathname + url.search })).status).toBe(403);
+  for (const entry of ["../store.sqlite", ".git/config", f.root]) {
+    expect((await f.post("/reveal", { ...body, entry })).status).toBe(403);
+  }
+  expect(show).not.toHaveBeenCalled();
+  expect(await (await f.post("/reveal", body)).json()).toEqual({ fallback: false });
+  expect(show).toHaveBeenLastCalledWith(path.join(f.cwd, "file.txt"), true);
+  const folder = path.join(f.cwd, "子目录 & 1");
+  fs.mkdirSync(folder);
+  expect((await f.post("/reveal", { ...body, entry: path.basename(folder) })).status).toBe(200);
+  expect(show).toHaveBeenLastCalledWith(folder, true);
+  expect(await (await f.post("/reveal", { ...body, entry: "子目录 & 1/gone/deleted.txt" })).json()).toEqual({ fallback: true });
+  expect(show).toHaveBeenLastCalledWith(folder, false);
+  const extra = path.join(f.root, "other");
+  fs.mkdirSync(extra);
+  fs.writeFileSync(path.join(extra, body.entry), "different root");
+  fs.symlinkSync(extra, path.join(f.cwd, "outside"), "junction");
+  expect((await f.post("/reveal", { ...body, entry: "outside/file.txt" })).status).toBe(403);
+  const local = await (await f.post("/directory", { address: extra })).json();
+  const scoped = { ...body, workspace: "/custom/workspace-app/directory?local=" + local.id };
+  expect((await f.post("/reveal", scoped)).status).toBe(200);
+  expect(show).toHaveBeenLastCalledWith(path.join(extra, body.entry), true);
+  await f.login();
+  expect((await f.post("/reveal", scoped)).status).toBe(404);
+  const panel = await (await f.post("/directory-panel", { task: "task-a", action: "open-path", address: extra })).json();
+  const fromTask = (task: string) => f.post("/reveal", {
+    ...body, workspace: "/custom/workspace-app/directory?task=" + task + "&directory=" + panel.active,
+  });
+  expect((await fromTask("task-b")).status).toBe(404);
+  expect((await fromTask("task-a")).status).toBe(200);
+  expect(show).toHaveBeenLastCalledWith(path.join(extra, body.entry), true);
+  expect(show).toHaveBeenCalledTimes(5);
 });
 
 test("opens typed local paths at their Git root or ordinary directory within the current login", async () => {
@@ -1780,7 +1890,7 @@ test("Workspace pet receives only task activity summaries for accessible tasks w
   } finally { await reader.cancel(); }
 });
 
-test("streams journal text in batches without waiting for the periodic Workspace poll", async () => {
+test.each([false,true])("streams journal text in batches without waiting for the periodic Workspace poll (delta %s)", async delta => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
@@ -1788,7 +1898,7 @@ test("streams journal text in batches without waiting for the periodic Workspace
     const running = f.turn("task-a", "live-text", undefined, "running");
     f.store.previews.seed(running);
     await f.login();
-    const page = randomUUID(), response = await f.get(`/events?page=${page}`);
+    const page = randomUUID(), response = await f.get(`/events?page=${page}` + (delta ? "&delta=1" : ""));
     reader = response.body!.getReader();
     expect((await f.post("/focus", { page, task: "task-a", generation: 1 })).status).toBe(200);
     const decoder = new TextDecoder();
@@ -1804,15 +1914,27 @@ test("streams journal text in batches without waiting for the periodic Workspace
         }
         const frame = buffer.slice(0, boundary);
         buffer = buffer.slice(boundary + 2);
-        if (frame.includes("\nevent: tail\n")) return JSON.parse(frame.split("\ndata: ")[1]!);
+        if (frame.includes("\nevent: tail\n")) return { version:Number(frame.split("\n")[0]!.slice(4)), ...JSON.parse(frame.split("\ndata: ")[1]!) };
       }
     };
     const append = (text: string) => f.store.previews.event({ type: "agent_text_delta", sessionId: "task-a", turnId: running.turnId, text });
-    append("First part");
+    const prefix = "进展".repeat(4000);
+    append(prefix);
     append(" of the reply");
-    expect(await nextTail()).toMatchObject({ generation: 1, value: { turn: { answer: { html: "<p>First part of the reply</p>\n" } } } });
+    const first = await nextTail();
+    expect(first).toMatchObject({ generation: 1, value: { turn: { answer: { html: "<p>"+prefix+" of the reply</p>\n" } } } });
     append(" is ready.");
-    expect(await nextTail()).toMatchObject({ generation: 1, value: { turn: { answer: { html: "<p>First part of the reply is ready.</p>\n" } } } });
+    const second = await nextTail();
+    if (delta) {
+      expect(second.base).toBe(first.version);
+      expect(second.value).toBeUndefined();
+      expect(JSON.stringify(second).length).toBeLessThan(500);
+    }
+    const result = delta ? applyWorkspaceTailEdit(first.value, second.patch) : second.value;
+    expect(result).toMatchObject({ turn: { answer: { html: "<p>"+prefix+" of the reply is ready.</p>\n" } } });
+    expect((await f.post("/focus", {page,task:"task-a",generation:2})).status).toBe(200);
+    append(" Done.");
+    expect(await nextTail()).toMatchObject({generation:2,value:{turn:{answer:{html:expect.stringContaining("Done.")}}}});
   } finally {
     await reader?.cancel();
     vi.useRealTimers();

@@ -8,6 +8,7 @@ import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
 import { WorkspaceDiffPreview } from "../../src/local-files/WorkspaceDiffPreview.js";
+import { workspaceTailEdit } from "../../src/local-files/WorkspaceTail.js";
 import { highlightRecordedPatch, renderGitFileDiff, renderRecordedDiff } from "../../src/local-files/GitDiffPreview.js";
 import { highlightLines } from "../../src/local-files/PreviewSyntaxHighlight.js";
 import { renderWorkspacePage, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "../../src/local-files/WorkspacePage.js";
@@ -80,6 +81,11 @@ test("Git Graph lists branch tips and opens immutable commit diffs, including ro
   expect(selected.commits.map((commit: { id: string }) => commit.id)).toEqual([feature,initial]);
   const allBranches = await branchGraph("all");
   expect(allBranches.commits.map((commit: { id: string }) => commit.id)).toEqual(origin.commits.map((commit: { id: string }) => commit.id));
+  const range = async (start:string,end:string) => (await fetch(api(url,"git-range",undefined,{baseline:start+".."+end}))).json();
+  expect(await range(rename,merge)).toEqual({ids:[merge,feature],more:false});
+  expect(await range(feature,rename)).toEqual({ids:[rename],more:false});
+  expect(await range(merge,initial)).toEqual({ids:[],more:false});
+  expect((await fetch(api(url,"git-range",undefined,{baseline:"HEAD"}))).status).toBe(400);
   const missingBranch = await branchGraph("refs/heads/deleted");
   expect(missingBranch.selectedBranch).toBe("HEAD");
   expect(missingBranch.commits[0].id).toBe(merge);
@@ -198,6 +204,62 @@ test("a commit baseline compares the scoped working tree, including committed re
   expect((await fetch(api(scoped,"diff","../sibling.txt",{baseline}))).status).toBe(403);
 },20_000);
 
+test("a commit range compares only the two scoped snapshots, excluding the start and including the end", async () => {
+  const {root,server} = await viewer();
+  git(root,"init","-b","main");
+  git(root,"config","user.name","Range Tester"); git(root,"config","user.email","test@example.invalid");
+  const folder = path.join(root,"src");
+  fs.mkdirSync(folder);
+  const save = (name:string,content:string) => fs.writeFileSync(path.join(folder,name),content+"\n");
+  const commit = (message:string) => {
+    git(root,"add","."); git(root,"commit","-m",message);
+    return git(root,"rev-parse","HEAD").trim();
+  };
+  const prefix = "keep this line\n".repeat(12);
+  save("old.txt",prefix+"start version"); save("only-start.txt","unchanged"); save("deleted.txt","removed");
+  const start = commit("start");
+  git(root,"mv","src/old.txt","src/new.txt"); git(root,"rm","src/deleted.txt");
+  save("new.txt",prefix+"middle version"); save("transient.txt","transient");
+  commit("rename and remove");
+  git(root,"rm","src/transient.txt");
+  save("new.txt",prefix+"end version"); save("added.txt","end only");
+  fs.writeFileSync(path.join(root,"outside.txt"),"not in scope");
+  const end = commit("end");
+  save("new.txt",prefix+"later version"); commit("unrelated later commit");
+  save("staged.txt","staged"); git(root,"add","src/staged.txt");
+  save("new.txt","uncommitted"); save("local.txt","untracked");
+  const url = new URL(server.createWorkspaceUrl(folder)!);
+  const baseline = start+".."+end;
+  const changes = await (await fetch(api(url,"changes","",{baseline,prefetch:"1"}))).json();
+  expect(changes.totalChanges).toBe(3);
+  expect(changes.entries).toEqual(expect.arrayContaining([
+    expect.objectContaining({path:"new.txt",originalPath:"old.txt",worktree:"R",additions:1,deletions:1}),
+    expect.objectContaining({path:"deleted.txt",worktree:"D"}),
+    expect.objectContaining({path:"added.txt",worktree:"A"}),
+  ]));
+  expect((await (await fetch(api(url,"changes-summary","",{baseline}))).json()).totalChanges).toBe(3);
+  const diff = async (entry:string) => (await (await fetch(api(url,"diff",entry,{baseline}))).json()).html;
+  const renamed = await diff("new.txt");
+  expect(renamed).toContain("start version");
+  expect(renamed).toContain("end version");
+  expect(renamed).not.toMatch(/middle version|later version|uncommitted/u);
+  expect(await diff("added.txt")).toContain("end only");
+  expect(await diff("deleted.txt")).toContain("removed");
+  const result = await (await fetch(api(url,"search","",{baseline,kind:"changes",query:"version",include:"new.txt"}))).text();
+  expect(result).toContain("start version");
+  expect(result).toContain("end version");
+  expect(result).not.toMatch(/middle version|later version|uncommitted/u);
+  const reversed = await (await fetch(api(url,"changes","",{baseline:end+".."+start}))).json();
+  expect(reversed.entries).toEqual(expect.arrayContaining([
+    expect.objectContaining({path:"old.txt",originalPath:"new.txt",worktree:"R"}),
+    expect.objectContaining({path:"added.txt",worktree:"D"}),
+  ]));
+  expect((await fetch(api(url,"changes","",{baseline:"HEAD~1.."+end}))).status).toBe(400);
+  expect((await fetch(api(url,"changes","",{baseline:start+"..."+end}))).status).toBe(400);
+  expect((await fetch(api(url,"diff","added.txt",{baseline,mode:"staged"}))).status).toBe(400);
+  expect((await fetch(api(url,"diff","../outside.txt",{baseline}))).status).toBe(403);
+}, 20000);
+
 test("the Index baseline compares the scoped working tree against staged content", async () => {
   const {root,url,server} = await viewer();
   git(root,"init","-b","main");
@@ -249,6 +311,51 @@ test("the Index baseline compares the scoped working tree against staged content
   expect((await (await fetch(api(scoped,"changes","",{baseline,refresh:"1"}))).json()).totalChanges).toBe(3);
   expect((await (await fetch(api(url,"changes-summary","",{baseline}))).json()).totalChanges).toBe(4);
 },20_000);
+
+test("commit Markdown renders the selected revision, including relative links, images and deleted documents", async () => {
+  const { root, url } = await viewer();
+  git(root, "init");
+  git(root, "config", "user.name", "Tester");
+  git(root, "config", "user.email", "test@example.invalid");
+  const entry = "build/README.md", png = Buffer.from([137, 80, 78, 71, 1]);
+  fs.mkdirSync(path.join(root, "build"));
+  fs.writeFileSync(path.join(root, entry), "# Snapshot\n\n[Guide](guide.md) ![Logo](logo.png) [Outside](../../outside.md)\n");
+  fs.writeFileSync(path.join(root, "build/guide.md"), "# Historical guide\n");
+  fs.writeFileSync(path.join(root, "build/logo.png"), png);
+  git(root, "add", "build");
+  git(root, "commit", "-m", "Add docs");
+  const commit = git(root, "rev-parse", "HEAD").trim();
+  git(root, "rm", "-r", "build");
+  git(root, "commit", "-m", "Remove docs");
+  const deletion = git(root, "rev-parse", "HEAD").trim();
+  fs.mkdirSync(path.join(root, "build"));
+  fs.writeFileSync(path.join(root, entry), "# Working tree\n");
+  fs.writeFileSync(path.join(root, "build/logo.png"), "current");
+  const load = async (params: Record<string, string>) => {
+    const response = await fetch(api(url, "diff", entry, { commit, ...params }));
+    expect(response.status).toBe(200);
+    const data = await response.json();
+    expect(data).toMatchObject({ canTogglePreview: true, canViewFile: false });
+    expect(data.html).not.toContain("Working tree");
+    return parseHTML(data.html).document;
+  };
+  expect((await load({})).querySelector(".git-diff")?.textContent).toContain("# Snapshot");
+  for (const revision of [commit, deletion]) {
+    const document = await load({ commit: revision, diffStyle: "file" });
+    expect(document.querySelector(".markdown-body h1")?.textContent).toBe("Snapshot");
+    expect(Boolean(document.querySelector(".workspace-notice"))).toBe(revision === deletion);
+    expect(document.querySelector("a[data-workspace-entry='build/guide.md']")?.getAttribute("data-workspace-commit")).toBe(commit);
+    expect(document.querySelector("[href*='outside.md']")).toBeNull();
+    const image = new URL(document.querySelector("img")!.getAttribute("src")!, url);
+    expect(image.searchParams.get("commit")).toBe(commit);
+    expect(Buffer.from(await (await fetch(image)).arrayBuffer())).toEqual(png);
+  }
+  expect((await load({ diffStyle: "file", source: "1" })).querySelector(".git-diff .hljs-section")?.textContent).toContain("Snapshot");
+  const range = await (await fetch(api(url, "diff", entry, { baseline: deletion + ".." + commit, diffStyle: "file" }))).json();
+  expect(parseHTML(range.html).document.querySelector(".markdown-body h1")?.textContent).toBe("Snapshot");
+  expect((await fetch(api(url, "raw", "build/logo.png", { commit: deletion }))).status).toBe(404);
+  expect((await fetch(api(url, "raw", entry, { commit }))).status).toBe(415);
+}, 20_000);
 
 test("renders Markdown and highlighted fences while local links and images remain inside the project", async () => {
   const { root, url } = await viewer(), outside = directory(); fs.writeFileSync(path.join(outside, "secret.md"), "secret");
@@ -393,6 +500,25 @@ test("keeps adjacent rows visible around very long lines in a paged Diff", async
   expect(data.html).toContain("超长行");
   expect(data.html).toContain('id="L350"');
   expect(data.sourceRange.total).toBe(601);
+});
+
+test("compresses Workspace text without caching private pages and revalidates the shared script", async () => {
+  const { url } = await viewer();
+  const script = new URL("/assets/workspace.js", url);
+  const response = await fetch(script, { headers: { "Accept-Encoding": "gzip" } });
+  expect(response.headers.get("content-encoding")).toBe("gzip");
+  expect(response.headers.get("vary")).toContain("Accept-Encoding");
+  expect(Number(response.headers.get("content-length"))).toBeLessThan(Buffer.byteLength(WORKSPACE_SCRIPT) / 2);
+  expect(await response.text()).toBe(WORKSPACE_SCRIPT);
+  const cached = await fetch(script, { headers: { "If-None-Match": response.headers.get("etag")! } });
+  expect(cached.status).toBe(304);
+  expect(await cached.text()).toBe("");
+  const plain = await fetch(url,{headers:{"Accept-Encoding":"gzip;q=0, *;q=1"}});
+  expect(plain.headers.get("content-encoding")).toBeNull();
+  const compressed = await fetch(url,{headers:{"Accept-Encoding":"gzip"}});
+  expect(compressed.headers.get("content-encoding")).toBe("gzip");
+  expect(compressed.headers.get("cache-control")).toBe("no-store");
+  expect(await compressed.text()).toEqual(await plain.text());
 });
 
 test("serves a scoped workspace linked from directory previews", async () => {
@@ -950,15 +1076,126 @@ test("Graph shows commit metadata, switches file layouts without refetching, and
   expect(branchButton.getAttribute("aria-expanded")).toBe("false");
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
   expect(f.location.searchParams.get("commit")).toBe(id);
+  const restoredTopic = client(null,"",undefined,response,"/project",storage);
+  expect(restoredTopic.document.querySelector(".git-graph-branch-label")?.textContent).toBe("topic");
+  await vi.waitFor(() => expect(restoredTopic.document.querySelector(".git-commit-title")?.textContent).toBe("Topic commit"));
   branchButton.click();
   f.document.querySelector<HTMLButtonElement>('.git-graph-branch-option[data-branch="all"]')!.click();
   await vi.waitFor(() => expect(f.document.querySelector(".git-graph-subject .git-commit-title")?.textContent).toBe("Update file"));
   expect(branchLabel.textContent).toBe("全部分支");
+  const restoredAll = client(null,"",undefined,response,"/project",storage);
+  await vi.waitFor(() => expect(restoredAll.document.querySelector(".git-commit-title")?.textContent).toBe("Update file"));
+  expect(restoredAll.document.querySelector(".git-graph-branch-label")?.textContent).toBe("全部分支");
+  expect(restoredAll.fetcher.mock.calls.find(([url]) => url.searchParams.get("api")==="git-graph")?.[0].searchParams.get("branch")).toBe("all");
+  for (const fixture of [f,reopened,restoredTopic,restoredAll]) fixture.document.body.replaceChildren();
 });
 
-test("the baseline picker and Graph menu update the change list and active diff and can quote a commit", async () => {
+test("Graph restores the selected remote and both Diff markers across filters and pages without duplicating rows", async () => {
+  const root = "/compare", graphKey = "agentbot-workspace-git-graph:"+root, rangeKey = "agentbot-workspace-diff-range:"+root;
+  const branch = "refs/remotes/origin/feature", name = "origin/feature";
+  const start = {id:"a".repeat(40),subject:"Before",parents:[],refs:[{kind:"branch",name:"before"}]};
+  const middle = {id:"d".repeat(40),subject:"Middle",parents:[start.id],refs:[]};
+  const unrelated = {id:"e".repeat(40),subject:"Other branch",parents:[start.id],refs:[]};
+  const end = {id:"b".repeat(40),subject:"After",parents:[middle.id],refs:[{kind:"branch",name:"topic"},{kind:"remote",name}]};
+  const storage = new Map([[graphKey,JSON.stringify({open:true,branch})],[rangeKey,JSON.stringify({start,end})]]);
+  const response = async (url:URL) => {
+    const params = url.searchParams, next = params.get("page")==="1";
+    if (params.get("api")==="git-range") return {ok:true,json:async () => ({ids:[end.id,middle.id],more:false})};
+    const result = params.get("api") === "git-graph"
+      ? {commits:next?[middle,start]:[end,unrelated],more:!next,branches:[{ref:branch,name}],currentBranch:"main",selectedBranch:params.get("branch")}
+      : {entries:[],total:0,totalChanges:0,page:0,totalPages:1,repository:true,branch:"main"};
+    return {ok:true,json:async () => result};
+  };
+  const open = () => client(null,"","http://localhost/workspace/token?path=/compare&pane=files&list=changes",response,root,storage);
+  const f = open(), { document } = f;
+  const rows = (id:string) => document.querySelectorAll('.git-graph-commit[data-commit="'+id+'"]');
+  try {
+    await vi.waitFor(() => expect(document.querySelector(".git-graph-more")).not.toBeNull());
+    expect(document.querySelector(".git-graph-branch-label")?.textContent).toBe(name);
+    expect(document.querySelector(".git-diff-endpoint[data-diff-side=end] .git-diff-branch")?.textContent).toBe(name);
+    expect(document.querySelector(".git-graph-subject[data-diff-side=end] .git-commit-ref")?.textContent).toBe(name);
+    expect(rows(start.id)).toHaveLength(1);
+    const before = rows(start.id)[0]!;
+    expect(before.hasAttribute("data-detached")).toBe(true);
+    expect(before.querySelector(".git-graph-edge")).toBeNull();
+    expect(before.querySelector("summary")?.dataset.diffSide).toBe("start");
+    document.querySelector<HTMLButtonElement>(".git-graph-more")!.click();
+    await vi.waitFor(() => expect(before.hasAttribute("data-detached")).toBe(false));
+    expect(rows(start.id)).toHaveLength(1);
+    expect(rows(start.id)[0]).toBe(before);
+    expect(before.querySelector(".git-graph-edge")).not.toBeNull();
+    expect(before.querySelector("summary")?.dataset.diffSide).toBe("start");
+    expect([...document.querySelectorAll(".git-graph-subject[data-diff-member]")].map(row => row.parentElement?.dataset.commit))
+      .toEqual([end.id,middle.id]);
+    document.querySelector<HTMLButtonElement>(".git-diff-range-clear")!.click();
+    expect(document.querySelectorAll(".git-graph-subject[data-diff-side]")).toHaveLength(0);
+    expect(document.querySelectorAll(".git-graph-subject[data-diff-member]")).toHaveLength(0);
+    expect(document.querySelector(".git-graph-branch-label")?.textContent).toBe(name);
+  } finally { document.body.replaceChildren(); }
+  storage.set(graphKey,JSON.stringify({open:true}));
+  storage.set(rangeKey,JSON.stringify({start,end}));
+  const legacy = open();
+  try {
+    await vi.waitFor(() => expect(legacy.document.querySelector(".git-graph-branch-label")?.textContent).toBe("全部分支"));
+    legacy.document.querySelector<HTMLButtonElement>(".git-diff-range-clear")!.click();
+    expect(legacy.document.querySelector(".git-graph-commit[data-detached]")).toBeNull();
+  } finally { legacy.document.body.replaceChildren(); }
+});
+
+test("Graph filters local and remote branch names in place and selects the keyboard match", async () => {
+  const branches = [
+    { ref:"refs/heads/main", name:"main" },
+    { ref:"refs/heads/fix/Preview", name:"fix/Preview" },
+    { ref:"refs/remotes/origin/fix/preview", name:"origin/fix/preview" },
+  ];
+  const requested: string[] = [];
+  const f = client(null,"",undefined,async url => {
+    if (url.searchParams.get("api") !== "git-graph")
+      return {ok:true,json:async () => ({entries:[],page:0,total:0,totalPages:1,repository:true})};
+    const selectedBranch = url.searchParams.get("branch")!;
+    requested.push(selectedBranch);
+    return {ok:true,json:async () => ({branches,currentBranch:"main",selectedBranch,commits:[],more:false})};
+  });
+  const {document} = f, window = document.defaultView!;
+  const button = document.querySelector<HTMLButtonElement>(".git-graph-branch")!;
+  const search = document.querySelector<HTMLInputElement>(".git-graph-branch-search input")!;
+  const input = (value: string) => { search.value = value; search.dispatchEvent(new window.Event("input",{bubbles:true})); };
+  const key = (key: string, isComposing = false) => search.dispatchEvent(Object.assign(new window.Event("keydown",{bubbles:true,cancelable:true}),{key,isComposing}));
+  const matches = () => [...document.querySelectorAll(".git-graph-branch-option:not([hidden])")].map(item => item.textContent);
+  try {
+    button.click();
+    expect(vi.mocked(window.HTMLElement.prototype.focus).mock.contexts.at(-1)).toBe(search);
+    input(" PREView ");
+    await vi.waitFor(() => expect(matches()).toEqual(["fix/Preview","origin/fix/preview"]));
+    input("unknown");
+    expect(matches()).toEqual([]);
+    expect(document.querySelector(".git-graph-branches [role=status]:not([hidden])")?.textContent).toBe("没有匹配的分支");
+    key("Enter");
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    document.querySelector<HTMLButtonElement>(".git-graph-branch-clear")!.click();
+    expect(matches()).toEqual(["当前分支 · main","全部分支","fix/Preview","origin/fix/preview"]);
+    input("main");
+    expect(matches()).toEqual(["当前分支 · main"]);
+    key("Escape");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    button.click();
+    expect(search.value).toBe("");
+    input("fix/");
+    key("Enter",true);
+    expect(requested).toEqual(["HEAD"]);
+    key("ArrowDown");
+    expect(document.getElementById(search.getAttribute("aria-activedescendant")!)?.textContent).toBe("origin/fix/preview");
+    key("Enter");
+    await vi.waitFor(() => expect(requested).toEqual(["HEAD","refs/remotes/origin/fix/preview"]));
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector(".git-graph-branch-label")?.textContent).toBe("origin/fix/preview");
+  } finally { document.body.replaceChildren(); }
+});
+
+test("Graph marks a commit range in either order, updates the change list and active diff and can quote a commit", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/baseline-project";
   const project = {name:"Baseline project",root:"/baseline-project"};
+  const storage = new Map<string,string>(), rangeKey = "agentbot-workspace-diff-range:"+project.root;
   const task = {id:"baseline-task",title:"Baseline task",project,workspace};
   const timestamp = Math.floor(Date.now()/1000)-120, id = "e".repeat(40), older = "b".repeat(40), branch = "c".repeat(40);
   const headTimestamp = timestamp-8*86400;
@@ -976,15 +1213,16 @@ test("the baseline picker and Graph menu update the change list and active diff 
     if (url.pathname === base+"/task") return json({task,turns:[]});
     if (url.pathname === base+"/operation" && init?.body) { sent = JSON.parse(String(init.body)); return json({status:"accepted"}); }
     const basis = params.get("baseline") || "HEAD";
+    if (params.get("api") === "git-range") return json({ids:[basis.split("..")[1]],more:false});
     if (params.get("api") === "git-graph") return json(params.get("page") === "1"
       ? {commits:[{id:branch,subject:"Feature branch",author:"Branch author",timestamp:headTimestamp,parents:[],refs:[{name:"checked-out",kind:"branch",head:true}]}],more:false}
       : {commits,more:true});
     if (params.get("api") === "diff") return json({html:`<pre class="code">Basis ${basis}</pre>`,canViewFile:true});
     if (params.get("api") === "changes") return json({total:1,totalChanges:1,repository:true,page:0,totalPages:1,entries:[{
-      name:basis === "HEAD"?"file.txt":basis === "INDEX"?"unstaged.txt":basis === older?"older.txt":"recent.txt",path:"file.txt",directory:false,worktree:"M",
+      name:basis === "HEAD"?"file.txt":"range.txt",path:"file.txt",directory:false,worktree:"M",
     }]});
     return json({groups:[],entries:[],total:0,page:0,totalPages:1});
-  },project.root,undefined,base);
+  },project.root,storage,base);
   const window = document.defaultView!;
   const select = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
   try {
@@ -993,34 +1231,23 @@ test("the baseline picker and Graph menu update the change list and active diff 
     await vi.waitFor(() => expect(select(".change-file")?.textContent).toContain("file.txt"));
     select(".change-file").click();
     await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis HEAD"));
-    const picker = select(".diff-baseline-toggle");
-    expect(picker.closest(".file-toolbar")).not.toBeNull();
-    picker.click();
-    const indexChoice = () => select(".diff-baseline-index");
-    expect(indexChoice()?.textContent).toBe("暂存区Index");
-    indexChoice().click();
-    await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis INDEX"));
-    await vi.waitFor(() => expect(select(".change-file")?.textContent).toContain("unstaged.txt"));
-    expect(picker.getAttribute("aria-label")).toContain("暂存区");
-    expect(select(".git-preview-commit").textContent).toBe("暂存区");
-    expect(document.querySelectorAll(".file-tab")).toHaveLength(1);
-    picker.click();
-    expect(indexChoice().getAttribute("aria-selected")).toBe("true");
-    const choices = () => Array.from(document.querySelectorAll<HTMLElement>(".diff-baseline-option:not(.diff-baseline-index)"));
+    expect(select(".diff-baseline-toggle")).toBeNull();
+    expect(select(".git-diff-range").hidden).toBe(true);
+    select(".git-graph-toggle").click();
+    const choices = () => Array.from(document.querySelectorAll<HTMLElement>(".git-graph-commit > summary"));
     await vi.waitFor(() => expect(choices()).toHaveLength(2));
     expect(choices()[0]!.querySelectorAll(".git-graph-edge")).toHaveLength(2);
     expect(choices()[0]!.querySelector(".git-graph-edge[data-color='1']")).not.toBeNull();
-    select(".diff-baseline-options .git-graph-more:not(.diff-baseline-reset)").click();
+    select(".git-graph-more").click();
     await vi.waitFor(() => expect(choices()).toHaveLength(3));
     expect(choices()[1]!.querySelector(".git-graph-edge[data-color='1']")).not.toBeNull();
     const head = choices()[2]!;
     expect(head.querySelector(".git-graph-node.is-head[data-color='1']")).not.toBeNull();
-    expect(head.querySelector(".git-commit-ref")?.textContent).toBe("HEAD");
+    expect(head.querySelector(".git-commit-ref")?.textContent).toBe("checked-out");
     expect(head.dataset.tooltipDetail).toContain("checked-out");
     expect(head.querySelector(".git-commit-time")?.textContent).toMatch(/^\d{2}\/\d{2}$/u);
     expect(head.dataset.tooltipDetail).toContain(String(new Date(headTimestamp*1000).getFullYear()));
-    expect(head.getAttribute("aria-selected")).toBe("false");
-    const laneWidth = (row: HTMLElement) => parseInt(row.style.getPropertyValue("--graph-track-width"),10);
+    const laneWidth = (row: HTMLElement) => parseInt(row.parentElement!.style.getPropertyValue("--graph-track-width"),10);
     const recent = choices()[0]!;
     expect(recent.querySelector(".git-graph-node.is-default-branch")).not.toBeNull();
     expect(head.querySelector(".git-graph-node.is-default-branch")).toBeNull();
@@ -1035,40 +1262,54 @@ test("the baseline picker and Graph menu update the change list and active diff 
     expect(recent.dataset.tooltipDetail).toContain("提交 "+id.slice(0,8));
     expect(recent.dataset.tooltipDetail).not.toContain(id);
     expect(recent.dataset.tooltipDetail).not.toMatch(/GMT|UTC/u);
-    const pickerLabel = recent.querySelector(".git-commit-labels")?.textContent;
-    recent.click();
-    await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis "+id));
-    expect(select(".change-file")?.textContent).toContain("recent.txt");
-    select(".git-graph-toggle").click();
-    const oldSummary = `.git-graph-commit[data-commit="${older}"] > summary`;
-    await vi.waitFor(() => expect(select(oldSummary)).not.toBeNull());
-    const recentSummary = select(`.git-graph-commit[data-commit="${id}"] > summary`);
-    expect(recentSummary.querySelector(".git-commit-labels")?.textContent).toBe(pickerLabel);
-    expect(recentSummary.dataset.tooltipDetail).toContain("v1.0，main，topic，origin/main");
     const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
-    const menu = select(".workspace-reference-menu"), summary = select(oldSummary);
-    Object.defineProperty(menu,"getBoundingClientRect",{value:bounds});
-    Object.defineProperty(summary,"getBoundingClientRect",{value:bounds});
-    const context = () => summary.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
-    context();
-    expect([...menu.children].map(item => item.textContent)).toEqual(["设为 Diff 基线","引用该提交"]);
+    const menu = select(".workspace-reference-menu"), summary = choices()[1]!;
+    for (const node of [menu,summary,recent,head]) Object.defineProperty(node,"getBoundingClientRect",{value:bounds});
+    const context = (node: HTMLElement) => node.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
+    context(recent);
+    expect([...menu.children].map(item => item.textContent)).toEqual(["设为 Diff 起点","设为 Diff 终点","引用该提交"]);
+    (menu.children[1] as HTMLElement).click();
+    expect(recent.dataset.diffSide).toBe("end");
+    expect(JSON.parse(storage.get(rangeKey)!)).toEqual({end:commits[0]});
+    expect(select(".git-diff-range").textContent).toContain("待选起点");
+    expect(select(".content-body").textContent).toBe("Basis HEAD");
+    select('[data-list="files"]').click();
+    expect(select(".git-diff-range").hidden).toBe(true);
+    context(summary);
     (menu.firstElementChild as HTMLElement).click();
-    await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis "+older));
-    expect(select(".change-file")?.textContent).toContain("older.txt");
+    await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis "+older+".."+id));
+    expect(select(".change-file")?.textContent).toContain("range.txt");
+    expect(select('[data-list="changes"]').getAttribute("aria-pressed")).toBe("true");
+    expect(select(".git-diff-range").hidden).toBe(false);
+    expect(summary.dataset.diffSide).toBe("start");
+    await vi.waitFor(() => expect(recent.hasAttribute("data-diff-member")).toBe(true));
+    expect(select(".git-diff-range").textContent).toBe(older.slice(0,8)+"→"+id.slice(0,8)+"main");
+    expect(select(".content-toolbar .git-preview-commit")).toBeNull();
+    expect(select(".git-diff-endpoint[data-diff-side=end]").dataset.tooltipDetail).toContain("main，topic，origin/main");
     expect(document.querySelectorAll(".file-tab")).toHaveLength(1);
-    context();
+    context(head);
+    (menu.children[1] as HTMLElement).click();
+    await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis "+older+".."+branch));
+    expect(recent.dataset.diffSide).toBeUndefined();
+    expect(recent.hasAttribute("data-diff-member")).toBe(false);
+    await vi.waitFor(() => expect(head.hasAttribute("data-diff-member")).toBe(true));
+    expect(head.dataset.diffSide).toBe("end");
+    context(summary);
+    expect(menu.firstElementChild?.textContent).toContain("取消 Diff 起点");
     (menu.lastElementChild as HTMLElement).click();
     expect(select(".session-file-label").textContent).toBe("Older change");
+    const commitDetails = [project.root,older.slice(0,8),"Older author",new Date(1700000000*1000).toISOString()].join(" · ");
+    expect(select<HTMLElement & {tooltipDetail():string}>(".session-file-label").tooltipDetail()).toBe(commitDetails);
     select(".session-composer textarea").dispatchEvent(Object.assign(new window.Event("keydown",{bubbles:true,cancelable:true}),{key:"Enter"}));
     await vi.waitFor(() => expect(sent).toMatchObject({quotes:[{kind:"reference",source:{
       commitId:older,repository:project.root,title:"Older change",author:"Older author",committedAt:new Date(1700000000*1000).toISOString(),
     }}]}));
-    picker.click();
-    await vi.waitFor(() => expect(select(".diff-baseline-reset")).not.toBeNull());
-    select(".diff-baseline-options .git-graph-more:not(.diff-baseline-reset)").click();
-    await vi.waitFor(() => expect(choices()).toHaveLength(3));
-    expect(select(".diff-baseline-reset")).toBeNull();
-    choices()[2]!.click();
+    expect(select(".session-quote-title").dataset.tooltipDetail).toBe(commitDetails);
+    select(".git-diff-range-clear").click();
+    expect(JSON.parse(storage.get(rangeKey)!)).toBeNull();
+    expect(select(".git-diff-range").hidden).toBe(true);
+    expect(document.querySelector(".git-graph-subject[data-diff-side]")).toBeNull();
+    await vi.waitFor(() => expect(select(".change-file").textContent).toContain("file.txt"));
     await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis HEAD"));
     expect(fetcher.mock.calls.some(([url]) => new URL(String(url)).searchParams.get("baseline") === "HEAD")).toBe(true);
   } finally { document.body.replaceChildren(); }
@@ -3498,6 +3739,38 @@ test("grows the annotation editor without resizing on every character or resetti
   } finally { f.document.body.replaceChildren(); }
 });
 
+test.each([
+  ["files", ".tree-file", "在资源管理器中显示"],
+  ["changes", ".change-file", "在访达中显示"],
+])("reveals the current path in the host file manager from the %s menu", async (mode, selector, fileManager) => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};
+  const requests: unknown[] = [];
+  const {document} = client(null,"",workspace+"&task=task-a&pane=files&list="+mode,async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant",fileManager});
+    if (url.pathname === base+"/task") return json({task,turns:[]});
+    if (url.pathname === base+"/reveal") { requests.push(JSON.parse(String(init?.body))); return json({fallback:false}); }
+    if (["tree","changes"].includes(url.searchParams.get("api")!)) return json({entries:[
+      {name:"new file.ts",path:"new file.ts",directory:false,originalPath:"old.ts",worktree:"R"},
+    ],total:1,totalChanges:1,page:0,totalPages:1,repository:true});
+    return json({groups:[]});
+  },"/project",undefined,base);
+  try {
+    await vi.waitFor(() => expect(document.querySelector(selector)).not.toBeNull());
+    const row = document.querySelector<HTMLElement>(selector)!;
+    const menu = document.querySelector<HTMLElement>(".workspace-reference-menu")!;
+    const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
+    for (const node of [row,menu]) Object.defineProperty(node,"getBoundingClientRect",{value:bounds});
+    row.dispatchEvent(new document.defaultView!.Event("contextmenu",{bubbles:true,cancelable:true}));
+    expect([...menu.children].map(item => item.textContent)).toEqual(["引用该文件",fileManager]);
+    expect(requests).toEqual([]);
+    (menu.lastElementChild as HTMLButtonElement).click();
+    expect(menu.hidden).toBe(true);
+    await vi.waitFor(() => expect(requests).toEqual([{workspace:"/workspace/token?path=/project",entry:"new file.ts"}]));
+  } finally { document.body.replaceChildren(); }
+});
+
 test("offers one contextual reference and sends structured directory, file, selection and web quotes", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};
@@ -3630,12 +3903,14 @@ test("reuses prompt and Markdown images at their DPI-adjusted size without fetch
       expect(dialog.open).toBe(true);
       const preview = dialog.querySelector("img")!;
       expect(preview).toBe(image);
+      expect(parent.querySelector(".session-image-slot") !== null).toBe(image === promptImage);
       expect(preview.getAttribute("src")).toBe(src);
       expect([preview.getAttribute("width"),preview.getAttribute("height")]).toEqual([width,height]);
       expect(preview.style.getPropertyValue("--chat-image-pixel-width")).toBe(image === promptImage ? "300px" : "");
       preview.dispatchEvent(new document.defaultView!.Event("click",{bubbles:true}));
       expect(dialog.open).toBe(false);
       expect(image.parentElement).toBe(parent);
+      expect(parent.querySelector(".session-image-slot")).toBeNull();
     }
     expect(fetcher.mock.calls.filter(([url]) => url.pathname === base+"/image")).toHaveLength(0);
 
@@ -4113,6 +4388,74 @@ test.each(["send","steer"])("moves a bottom-pinned draft and its history togethe
     prototype.animate = originalAnimate;
     prototype.getBoundingClientRect = bounds;
   }
+});
+
+test("mobile chat loads a restored file only after opening Files", async () => {
+  const url = "http://localhost/workspace/token?path=/project&pane=chat&entry=large.ts";
+  const f = client(null,"",url,async url => {
+    const api = url.searchParams.get("api");
+    const data = api === "file" ? {html:"<pre>file after opening</pre>"} : {entries:[],page:0,total:0,totalPages:1};
+    return {ok:true,json:async () => data};
+  },"/project",undefined,undefined,undefined,true,undefined,390);
+  try {
+    const previews = () => f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "file");
+    expect(previews()).toHaveLength(0);
+    expect(f.fileEvents).toHaveLength(0);
+    f.document.querySelector<HTMLButtonElement>('button[data-pane="files"]')!.click();
+    await vi.waitFor(() => expect(f.files.querySelector(".content-body")?.textContent).toContain("file after opening"));
+    expect(previews()).toHaveLength(1);
+    expect(f.fileEvents).toHaveLength(1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("mobile chat defers older history, resumes from a fresh snapshot and rejects stale patches", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = { id:"mobile",title:"Mobile",status:"running",project:{name:"project",root:"/project"},workspace };
+  const value = (label:string) => ({task,turn:{id:"live",status:"running",prompt:"hello",timeline:[],
+    answer:{html:"<p>" + "work ".repeat(500) + label + "</p>"}}});
+  const ok = (data:unknown) => ({ok:true,json:async () => data});
+  const focus: {initial?:boolean}[] = [];
+  const f = client(null,"",workspace+"&task=mobile&pane=chat",async (url,init) => {
+    if (url.pathname === base+"/session") return ok({csrf:"test"});
+    if (url.pathname === base+"/tasks") return ok({groups:[]});
+    if (url.pathname === base+"/focus") focus.push(JSON.parse(String(init?.body)));
+    if (url.pathname === base+"/task" || url.pathname === base+"/focus")
+      return ok({task,head:"live",turns:[value(focus.length > 1 ? "resumed" : "first").turn],version:1,more:true});
+    return ok({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base,undefined,true,undefined,390);
+  try {
+    const {document} = f;
+    const body = () => document.querySelector("[data-turn=live]")?.textContent;
+    await vi.waitFor(() => expect(body()).toContain("first"));
+    const stream = f.eventSources[0]!;
+    expect(stream.url.searchParams.get("delta")).toBe("1");
+    stream.emit("sync",{});
+    await vi.waitFor(() => expect(focus).toHaveLength(1));
+    const packet = {taskId:task.id,generation:1};
+    stream.emit("tail",{...packet,value:{...value("first"),queued:0,queuedPrompts:[]}},2);
+    stream.emit("heartbeat",{},3);
+    const patch = workspaceTailEdit(JSON.stringify(value("first")), JSON.stringify(value("updated")));
+    stream.emit("tail",{...packet,base:2,patch},4);
+    await vi.waitFor(() => expect(body()).toContain("updated"));
+    await new Promise(resolve => setTimeout(resolve,450));
+    expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.has("before"))).toBe(false);
+    const hide = (hidden:boolean) => {
+      Object.defineProperty(document,"hidden",{configurable:true,value:hidden});
+      document.dispatchEvent(new document.defaultView!.Event("visibilitychange"));
+    };
+    hide(true);
+    stream.emit("tail",{...packet,value:value("stale")},5);
+    expect(body()).toContain("updated");
+    hide(false);
+    expect(f.eventSources).toHaveLength(2);
+    const resumed = f.eventSources[1]!;
+    resumed.emit("sync",{});
+    await vi.waitFor(() => expect(body()).toContain("resumed"));
+    expect(focus.at(-1)?.initial).toBe(true);
+    resumed.emit("tail",{...packet,base:2,patch},5);
+    expect(f.eventSources).toHaveLength(3);
+    expect(body()).toContain("resumed");
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("shows outgoing messages immediately and retries only the failed bubble with the original request ID", async () => {
@@ -5997,6 +6340,36 @@ test.each([true,false])("ignored items stay readable but are excluded from searc
   f.document.body.replaceChildren();
 });
 
+test("toggles commit Markdown in one tab and restores the cached diff without reading the working tree", async () => {
+  const commit = "a".repeat(40);
+  const f = client(null,"",`http://localhost/workspace/token?path=/project&entry=build/README.md&kind=diff&commit=${commit}`,async url => ({ok:true,json:async () => {
+    const params = url.searchParams;
+    if (params.get("api") !== "diff") return {entries:[],total:0,page:0,totalPages:1};
+    return {canTogglePreview:true,canViewFile:false,html:params.get("diffStyle") === "file" && !params.has("source")
+      ? '<article class="markdown-body"><h1>Snapshot</h1></article>'
+      : '<pre class="code git-diff"><code><span class="line" id="L1"><span class="diff-text"># Snapshot</span></span></code></pre>'};
+  }}));
+  try {
+    const toggle = () => f.document.querySelector<HTMLButtonElement>(".toggle-file-preview")!;
+    await vi.waitFor(() => expect(toggle()?.getAttribute("aria-label")).toBe("切换到预览模式"));
+    const original = f.document.querySelector(".git-diff");
+    toggle().click();
+    await vi.waitFor(() => expect(f.document.querySelector(".markdown-body h1")?.textContent).toBe("Snapshot"));
+    expect(f.location.searchParams.get("commit")).toBe(commit);
+    expect(toggle().getAttribute("aria-label")).toBe("查看原文件");
+    toggle().click();
+    await vi.waitFor(() => expect(f.document.querySelector(".git-diff")).toBe(original));
+    expect(f.location.searchParams.get("kind")).toBe("diff");
+    expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
+    f.history.back();
+    expect(f.document.querySelector(".markdown-body h1")?.textContent).toBe("Snapshot");
+    f.history.forward();
+    expect(f.document.querySelector(".git-diff")).toBe(original);
+    const requests = f.fetcher.mock.calls.map(([url]) => url.searchParams).filter(p => ["file","diff"].includes(p.get("api")!));
+    expect(requests.map(p => [p.get("api"),p.get("commit"),p.get("diffStyle")])).toEqual([["diff",commit,"diff"],["diff",commit,"file"]]);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("toggles Markdown views in the same tab, restoring each view and the active URL", async () => {
   const response = async (url: URL) => ({ok:true,json:async () => {
     if (url.searchParams.get("api") !== "file") return {entries:[],total:0,page:0,totalPages:1};
@@ -6109,7 +6482,7 @@ test("one Diff highlight toggle shares rows, folds and scope without a version o
     expect(reader.dataset.change).toBe("edit");
     expect(get("#D2").hidden).toBe(true);
     expect(get(".diff-marker")).toBeNull();
-    expect(get(".diff-baseline-toggle").hidden).toBe(false);
+    expect(get(".diff-baseline-toggle")).toBeNull();
     expect(get(".diff-next").hidden).toBe(false);
     expect(f.fetcher.mock.calls.some(([url])=>url.searchParams.has("compare"))).toBe(true);
     const calls = f.fetcher.mock.calls.length;
@@ -6822,6 +7195,48 @@ test("launch shortcuts retain exact file matching and keep unsafe addresses out 
   (f.document.querySelector('.new-tab') as HTMLElement).click(); const row = f.document.querySelector('.file-tab.is-active') as HTMLElement, key = row.dataset.key;
   (f.document.querySelector('[data-launch=file]') as HTMLElement).click(); (f.document.querySelector('.workspace-address input') as HTMLInputElement).value = 'https://intranet:8080/docs'; submitAddress(f.document);
   expect(f.history.state!.route.tab).toMatchObject({ kind: 'web', path: 'https://intranet:8080/docs' }); expect((f.document.querySelector('.file-tab.is-active') as HTMLElement).dataset.key).toBe(key); f.document.body.replaceChildren();
+});
+
+test.each(["file","diff"])("Ctrl+Backquote toggles the %s bottom panel from the workspace and terminal without restarting it", async kind => {
+  const f = client(null,"","http://localhost/workspace/token?path=/project&entry=file.ts&pane=files&kind="+kind);
+  const {document} = f, window = document.defaultView!;
+  const press = (extra:Partial<KeyboardEvent> = {},target:EventTarget = window) => {
+    const event = Object.assign(new window.Event("keydown",{cancelable:true}),{ctrlKey:true,key:"`",...extra});
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const toggle = document.querySelector<HTMLButtonElement>(".toggle-terminal-panel")!;
+    const panel = document.querySelector<HTMLElement>(".workspace-terminal-panel")!;
+    expect(toggle.getAttribute("aria-keyshortcuts")).toBe("Control+`");
+    for (const extra of [{ctrlKey:false},{shiftKey:true},{altKey:true},{metaKey:true},{isComposing:true},{key:"p",ctrlKey:false}])
+      expect(press(extra)).toBe(false);
+    const dialog = document.createElement("dialog");
+    document.body.append(dialog); dialog.showModal();
+    expect(press()).toBe(false);
+    dialog.close();
+    expect(panel.hidden).toBe(true);
+    f.fetcher.mockImplementationOnce(async () => ({ok:true,json:async () => ({url:"http://localhost/terminal/Bottom01"})}));
+    expect(press()).toBe(true);
+    expect(press({repeat:true})).toBe(true);
+    expect(panel.hidden).toBe(false);
+    await vi.waitFor(() => expect(panel.querySelector("iframe")).not.toBeNull());
+    const frame = panel.querySelector("iframe")!, inner = parseHTML("<html></html>").document;
+    Object.defineProperty(frame,"contentDocument",{value:inner});
+    frame.dispatchEvent(new window.Event("load"));
+    expect(press({},inner)).toBe(true);
+    expect(panel.hidden).toBe(true);
+    expect(press({key:"Dead",code:"Backquote"})).toBe(true);
+    panel.querySelector<HTMLButtonElement>(".workspace-terminal-collapse")!.click();
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(press()).toBe(true);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(panel.querySelector("iframe")).toBe(frame);
+    expect(f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "terminal")).toHaveLength(1);
+    document.querySelector<HTMLButtonElement>(".new-tab")!.click();
+    expect(press()).toBe(false);
+  } finally { document.body.replaceChildren(); }
 });
 
 test("file previews keep independent bottom terminal tabs and share the bare terminal view", async () => {
@@ -8320,6 +8735,11 @@ test("project search streams grouped matches, tracks scope options and reuses on
     get(".file-tab [role=tab]").dispatchEvent(new f.document.defaultView!.Event("dblclick"));
     buttons[0]!.click();
     expect(f.document.querySelectorAll(".file-tab")).toHaveLength(2);
+    get(".project-search-clear").click();
+    expect(input.value).toBe("");
+    expect(f.document.querySelector(".search-results-bar")).toBeNull();
+    expect(get(".project-search-mode").getAttribute("aria-pressed")).toBe("true");
+    expect(get(".project-search-chip").textContent).toContain("src/");
   } finally { f.document.body.replaceChildren(); }
 });
 

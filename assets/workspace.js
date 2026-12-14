@@ -91,8 +91,11 @@
   const previewKey = (kind,path,source,commit) => (source ? source+':' : '')+kind+':'+(commit ? commit+':' : '')+path;
   const fileKind = kind => kind === 'file' || kind === 'diff';
   const documentKey = (kind,path,source,commit) => previewKey(fileKind(kind)?'file':kind,path,source,commit);
-  const previewRequest = tab => tab.commit || tab.mode !== 'all' ? 'diff' : tab.kind;
-  const previewCacheKey = tab => previewRequest(tab) === 'diff' ? 'diff' : Boolean(tab.sourceView);
+  const previewRequest = tab => tab.commit || tab.rangePreview || tab.mode !== 'all' ? 'diff' : tab.kind;
+  const previewCacheKey = tab => {
+    if (tab.kind === 'file' && !tab.sourceView && (tab.commit || tab.rangePreview)) return false;
+    return previewRequest(tab) === 'diff' ? 'diff' : Boolean(tab.sourceView);
+  };
   const commitReference = (kind,mode,value) => {
     if (value == null) return;
     if (!fileKind(kind) || mode !== 'all' || typeof value !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(value))
@@ -1210,14 +1213,16 @@
       const directoryRow = target.closest('.file-navigation details:is([data-directory],[data-filter-directory]) > summary');
       const directoryControl = target.closest('[data-reference-directory]');
       const inPreview = !files.hidden && files.renderedKey === files.activeKey && files.content.contains(target);
-      if (!task && !inPreview && !contextTab && !directoryRow) return;
-      let reference, trigger, location;
+      if (!task && !inPreview && !contextTab && !directoryRow && !fileRow) return;
+      let reference, trigger, location, revealEntry;
       if (fileRow && !fileRow.disabled) {
+        revealEntry = fileRow.dataset.filePath;
         reference = fileReference(files.previewRoot(files.explorerDirectory),fileRow.dataset.filePath,fileRow.dataset.originalPath);
         trigger = fileRow;
       } else if (directoryRow) {
         const {directory,filterDirectory} = directoryRow.parentElement.dataset;
-        reference = directoryReference(files.treeRoot,directory ?? filterDirectory);
+        revealEntry = directory ?? filterDirectory;
+        reference = directoryReference(files.treeRoot,revealEntry);
         trigger = directoryRow;
       } else if (directoryControl) {
         reference = directoryReference(undefined,directoryControl.dataset.referenceDirectory);
@@ -1241,6 +1246,16 @@
       if (task && reference) {
         const label = reference.url ? '引用该网页' : reference.quote ? '引用该选区' : reference.directory ? '引用该路径' : '引用该文件';
         items.push(['quote',label,() => this.addReference(reference,task)]);
+      }
+      const sessions = this.app.sessions;
+      if (revealEntry && sessions?.csrf && sessions.fileManager && files.treeApi) {
+        const url = new URL(files.treeApi), workspace = url.pathname + url.search;
+        items.push(['folder',sessions.fileManager,async () => {
+          try {
+            const result = await sessions.fetch('/reveal',{body:{workspace,entry:revealEntry}});
+            if (result.fallback) this.showReferenceStatus(undefined,'原路径已不存在，已打开上级目录');
+          } catch (error) { this.showReferenceStatus(error.message); }
+        }]);
       }
       if (directoryRow) {
         const path = directoryRow.parentElement.dataset.directory;
@@ -1538,10 +1553,10 @@
     svg.setAttribute('stroke','none'); svg.setAttribute('stroke-linecap','butt'); svg.setAttribute('stroke-linejoin','miter');
     svg.classList.add('file-icon'); svg.dataset.type = type; return svg;
   };
-  const gitStatus = (item, baseline) => {
+  const gitStatus = (item, comparingCommits) => {
     const index = item.index || ' ', worktree = item.worktree || ' '; if (index === ' ' && worktree === ' ') return;
     const names = {M:'修改',A:'新增',D:'删除',R:'重命名',C:'复制',T:'类型变化'};
-    const labels = item.conflict ? ['冲突'] : item.untracked ? ['未跟踪'] : baseline ? ['相对基线 · '+(names[worktree] || worktree)]
+    const labels = item.conflict ? ['冲突'] : item.untracked ? ['未跟踪'] : comparingCommits ? ['提交间改动 · '+(names[worktree] || worktree)]
       : [index !== ' ' ? '已暂存 · '+(names[index] || index) : '',worktree !== ' ' ? '未暂存 · '+(names[worktree] || worktree) : ''].filter(Boolean);
     const status = element('span',item.conflict?'!':item.untracked?'U':index === 'D' || worktree === 'D'?'D':index !== ' '?index:worktree,'change-status');
     status.dataset.tooltip = labels.join(' / '); status.setAttribute('aria-hidden','true'); status.dataset.kind = item.conflict?'conflict':item.untracked?'untracked':index === 'D' || worktree === 'D'?'deleted':'changed'; return status;
@@ -1696,7 +1711,7 @@
       this.frame = window.requestAnimationFrame(() => { this.frame = undefined; this.render(); });
     };
     axes(node) {
-      if (!this.host.contains(node) || !(node.clientWidth > 0 && node.clientHeight > 0) || node.matches('.address-options')) return;
+      if (!this.host.contains(node) || !(node.clientWidth > 0 && node.clientHeight > 0) || node.matches('.address-options,.git-graph-branch-list')) return;
       const x = node.scrollWidth > node.clientWidth+1, y = node.scrollHeight > node.clientHeight+1; if (!x && !y) return;
       const style = window.getComputedStyle(node), horizontal = x && ['auto','scroll'].includes(style.overflowX), vertical = y && ['auto','scroll'].includes(style.overflowY);
       if (horizontal || vertical) return {horizontal,vertical};
@@ -2002,7 +2017,7 @@
         if (!ids.includes(this.tip.id)) node.setAttribute('aria-describedby',[...ids,this.tip.id].join(' '));
       }
       const anchor = node.getBoundingClientRect(), bubble = this.tip.getBoundingClientRect();
-      const options = node.closest('.diff-baseline-options')?.getBoundingClientRect();
+      const options = node.closest('.git-diff-range')?.getBoundingClientRect();
       const beside = options && options.left >= bubble.width+15;
       const left = beside ? options.left-bubble.width-7
         : Math.max(8,Math.min(window.innerWidth-bubble.width-8,anchor.left+(anchor.width-bubble.width)/2));
@@ -2576,7 +2591,8 @@
       }
       this.previous.disabled = this.next.disabled = !this.canStep();
     }
-    previewRevision(tab) { return tab.preview?.diffWindow?.revision ?? (tab.preview?.comparison || tab.kind === 'diff' ? tab.preview : tab.preview?.fileRevision); }
+    searchesPreview(tab) { return tab.kind === 'diff' || Boolean(tab.preview?.comparison || tab.preview?.commitMarkdown); }
+    previewRevision(tab) { return tab.preview?.diffWindow?.revision ?? (this.searchesPreview(tab) ? tab.preview : tab.preview?.fileRevision); }
     refresh(tab) {
       const state = this.state, revision = this.previewRevision(tab);
       if (!state || state.tab !== tab || state.busy || !revision || revision === state.previewRevision) return;
@@ -2605,10 +2621,16 @@
       const state = this.state;
       return !state?.busy && (state?.total > 1 || state?.total === 1 && state.index === undefined);
     }
-    diffPage(preview,query,options,page,origin,signal) {
-      const code = preview?.code?.firstElementChild;
-      const targets = code?.parentElement.classList.contains('git-diff') ? [...code.querySelectorAll('.diff-text')] : code ? [code] : [];
-      const rows = targets.map(target => ({id:target === code ? origin?.id : target.parentElement.id,text:target.textContent}));
+    previewPage(preview,query,options,page,origin,signal) {
+      const code = preview?.code?.firstElementChild, markdown = preview?.commitMarkdown;
+      // A rendered revision must search the visible document, never the working tree.
+      const targets = markdown ? [...markdown.children]
+        : code?.parentElement.classList.contains('git-diff') ? [...code.querySelectorAll('.diff-text')] : code ? [code] : [];
+      if (markdown && origin) origin = {...origin,id:'L'+origin.line};
+      const rows = targets.map(target => ({
+        id:markdown ? 'L'+target.dataset.sourceStart : target === code ? origin?.id : target.parentElement.id,
+        text:target.textContent,
+      }));
       const targetMatches = result => ({...result,matches:result.matches.map(({row,column,value}) => ({target:targets[row],column,value}))});
       return options.regex ? runWorkspaceRegex({rows,query,options,page,origin},signal).then(targetMatches)
         : targetMatches(workspaceFindRows(rows,query,options,page,origin));
@@ -2617,7 +2639,7 @@
       const {jump = true,pulse = false,origin} = options;
       if (jump) this.clearPulse();
       const {tab,query,options:searchOptions,pages} = state;
-      const diff = Boolean(tab.preview?.comparison) || tab.kind === 'diff';
+      const inPreview = this.searchesPreview(tab);
       const previewAtStart = tab.preview;
       const controller = state.controller = new AbortController();
       const current = () => this.state === state && this.activeTab === tab && state.controller === controller;
@@ -2627,18 +2649,18 @@
         // The first window can start at the caret, between ordinary result page boundaries.
         let results = !origin && pages.find(item => index >= item.start && index < item.start+item.matches.length);
         if (!results) {
-          if (diff && !previewAtStart?.diffWindow) {
-            const found = this.diffPage(tab.preview,query,searchOptions,page,origin,controller.signal);
+          if (inPreview && !previewAtStart?.diffWindow) {
+            const found = this.previewPage(tab.preview,query,searchOptions,page,origin,controller.signal);
             results = searchOptions.regex ? await found : found;
           } else {
             const params = {entry:tab.path,find:query,page,line:origin?.line,findColumn:origin?.column,
               findCase:searchOptions.matchCase?'1':undefined,findWord:searchOptions.wholeWord?'1':undefined,findRegex:searchOptions.regex?'1':undefined};
             if (previewAtStart?.diffWindow) Object.assign(params,this.files.diffWindowParams(tab,undefined,origin?.id));
-            results = await this.files.request(diff?'diff':'find',params,controller,undefined,undefined,this.files.previewApi(tab.source));
+            results = await this.files.request(inPreview?'diff':'find',params,controller,undefined,undefined,this.files.previewApi(tab.source));
           }
           if (!current()) return;
-          if (diff && tab.preview !== previewAtStart) return await this.go(state,index,options);
-          const revision = diff ? this.previewRevision(tab) : results.fileRevision;
+          if (inPreview && tab.preview !== previewAtStart) return await this.go(state,index,options);
+          const revision = inPreview ? this.previewRevision(tab) : results.fileRevision;
           if (revision !== state.resultsRevision) pages.length = 0;
           state.resultsRevision = revision;
           if (pages.length >= 3) pages.shift();
@@ -2648,7 +2670,7 @@
         if (origin) index = results.focusIndex ?? 0;
         const match = results.matches[index-results.start];
         const atFocus = origin?.after && match && match.column <= origin.column && origin.column < match.column+match.value.length
-          && (diff ? match.id ? match.id === origin.id : match.target === tab.preview.code.firstElementChild || match.target.parentElement.id === origin.id : match.line === origin.line);
+          && (inPreview ? match.id ? match.id === origin.id : match.target === tab.preview.code?.firstElementChild || match.target.parentElement.id === origin.id : match.line === origin.line);
         if (!jump && state.nearby && state.index === undefined) {
           state.firstIndex = index;
           state.skipSelected = atFocus;
@@ -2668,7 +2690,7 @@
           state.match = undefined;
           await this.files.revealDiffRow(tab,match.id,controller);
           if (!current()) return;
-        } else if (jump && !diff && !row && (!preview?.sourceRange || match.line <= preview.sourceRange.total)) {
+        } else if (jump && !inPreview && !row && (!preview?.sourceRange || match.line <= preview.sourceRange.total)) {
           state.match = undefined;
           await this.files.revealFileFind(tab,match.line,controller);
           if (!current()) return;
@@ -2787,10 +2809,30 @@
   const commitDate = new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'});
   const commitDateTime = new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
   const commitRelativeTime = new Intl.RelativeTimeFormat('zh-CN');
-  const diffBaselines = new Map();
-  const indexBaseline = {id:'INDEX'};
-  const indexBaselineTitle = '暂存区（Index）';
-  const indexBaselineDetail = '比较暂存区与当前工作区，显示未暂存改动和未跟踪文件。';
+  const diffRanges = new Map();
+  const diffSides = [['start','起点'],['end','终点']];
+  function graphBranch(saved,range) {
+    const ref = saved?.branch;
+    if (typeof ref === 'string' && ref.length <= 1024 && /^(?:HEAD|all|refs\/(?:heads|remotes)\/[^\x00-\x20\x7f]+)$/u.test(ref)) return ref;
+    return range?.id ? 'all' : 'HEAD';
+  }
+  function diffRange(start,end) {
+    return {start,end,id:start && end ? start.id+'..'+end.id : undefined};
+  }
+  function storedEndpoint(commit) {
+    if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(commit?.id) && Array.isArray(commit.refs)
+      && commit.refs.every(ref => typeof ref?.name === 'string')) return commit;
+  }
+  function markGraphRange(title,state) {
+    const id = title.commit.id, {range,members} = state;
+    if (id === range?.start?.id) title.dataset.diffSide = 'start';
+    else if (id === range?.end?.id) title.dataset.diffSide = 'end';
+    else delete title.dataset.diffSide;
+    const member = !!members?.has(id);
+    title.toggleAttribute('data-diff-member',member);
+    if (member) title.setAttribute('aria-description','在当前 Diff 范围内');
+    else title.removeAttribute('aria-description');
+  }
   const commitTitle = commit => commit.subject || '（无提交说明）';
   const commitRefs = commit => commit.refs.map(ref => ref.name).join('，');
   const commitTime = commit => Number.isFinite(commit.timestamp) && Math.abs(commit.timestamp) <= 8.64e12 ? commit.timestamp*1000 : undefined;
@@ -2827,11 +2869,20 @@
     details.append(labels); row.append(details);
     return {subject,ref,author,time};
   }
-  function drawGitCommitDetails(row,details,commit) {
+  function commitBranch(commit,branch) {
+    if (branch?.startsWith('refs/')) {
+      const kind = branch.startsWith('refs/remotes/') ? 'remote' : 'branch';
+      const name = branch.replace(/^refs\/(?:heads|remotes)\//u,'');
+      const selected = commit.refs.find(ref => ref.kind === kind && ref.name === name);
+      if (selected) return selected;
+    }
+    return commit.refs.find(ref => ref.head && ref.kind === 'branch')
+      ?? commit.refs.find(ref => ref.kind === 'branch') ?? commit.refs.find(ref => ref.kind === 'remote');
+  }
+  function drawGitCommitDetails(row,details,commit,branch) {
     details.subject.textContent = commitTitle(commit);
     details.author.textContent = commit.author || '未知作者';
-    const ref = commit.refs.find(ref => ref.head) ?? commit.refs.find(ref => ref.kind === 'branch')
-      ?? commit.refs.find(ref => ref.kind === 'remote') ?? commit.refs[0];
+    const ref = commitBranch(commit,branch) ?? commit.refs[0];
     details.ref.hidden = !ref;
     details.ref.textContent = ref?.name ?? '';
     details.ref.dataset.kind = ref?.kind ?? '';
@@ -2890,154 +2941,6 @@
     graph.replaceChildren(...links,dot);
   }
 
-  class WorkspaceDiffBaselinePicker {
-    constructor(files,searchBox) {
-      this.files = files;
-      const button = this.button = element('button',undefined,'diff-baseline-toggle');
-      this.label = element('span','基线');
-      button.append(this.label,icon('moreTabs')); button.setAttribute('aria-expanded','false');
-      const options = this.options = element('div',undefined,'diff-baseline-options');
-      options.id = 'diff-baselines-'+instanceId();
-      options.tabIndex = -1;
-      options.setAttribute('aria-label','选择 Diff 基线'); options.setAttribute('role','listbox'); options.hidden = true;
-      button.setAttribute('aria-haspopup','listbox'); button.setAttribute('aria-controls',options.id);
-      files.querySelector('.file-toolbar').append(button); searchBox.append(options);
-      button.onclick = () => this.options.hidden ? this.open() : this.close(true);
-      button.onkeydown = event => {
-        if (event.key !== 'ArrowDown') return;
-        event.preventDefault();
-        if (options.hidden) this.open();
-        else options.querySelector('[aria-selected=true]')?.focus();
-      };
-      options.onkeydown = event => this.keys(event);
-      this.sync();
-    }
-    sync() {
-      const api = this.files.treeApi, baseline = this.files.baselineFor(this.files.explorerDirectory);
-      this.button.hidden = !api;
-      if (this.api !== api || this.button.hidden) this.close();
-      this.api = api;
-      const indexed = baseline?.id === indexBaseline.id;
-      const title = indexed ? indexBaselineTitle : baseline ? commitTitle(baseline) : 'HEAD';
-      this.label.textContent = indexed ? '暂存区' : baseline?.id.slice(0,7) || '基线';
-      this.button.setAttribute('aria-label','Diff 基线 '+title);
-      this.button.dataset.tooltip = 'Diff 基线 · '+title;
-    }
-    open() {
-      if (!this.api) return;
-      this.lanes = []; this.nextLaneColor = 0;
-      this.options.append(this.indexOption());
-      this.options.hidden = false;
-      this.button.setAttribute('aria-expanded','true');
-      this.options.focus({preventScroll:true});
-      document.addEventListener('pointerdown',this.outside,true);
-      void this.load(0);
-    }
-    close(focus = false) {
-      this.controller?.abort(); this.controller = undefined;
-      document.removeEventListener('pointerdown',this.outside,true);
-      this.options.hidden = true; this.options.replaceChildren();
-      this.button.setAttribute('aria-expanded','false');
-      if (focus) this.button.focus({preventScroll:true});
-    }
-    outside = event => {
-      if (!this.button.contains(event.target) && !this.options.contains(event.target) && !event.target.closest?.('.workspace-tooltip')) this.close();
-    };
-    keys(event) {
-      if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); this.close(true); return; }
-      if (!['ArrowUp','ArrowDown','Home','End'].includes(event.key)) return;
-      const rows = [...this.options.querySelectorAll('button:not(:disabled)')], index = rows.indexOf(event.target);
-      const target = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length-1
-        : Math.max(0,Math.min(rows.length-1,index+(event.key === 'ArrowUp'?-1:1)));
-      event.preventDefault(); rows[target]?.focus();
-    }
-    indexOption() {
-      const option = element('button',undefined,'diff-baseline-option diff-baseline-index git-commit-row');
-      const selected = this.files.baselineFor(this.files.explorerDirectory)?.id === indexBaseline.id;
-      option.append(icon('index'),element('span','暂存区','git-commit-title'),element('span','Index','git-commit-ref'));
-      option.setAttribute('role','option'); option.setAttribute('aria-selected',String(selected));
-      option.dataset.tooltip = indexBaselineTitle; option.dataset.tooltipDetail = indexBaselineDetail;
-      option.onclick = () => this.choose(indexBaseline);
-      return option;
-    }
-    option(commit,track) {
-      const option = element('button',undefined,'diff-baseline-option git-commit-row');
-      const head = commit.refs.some(ref => ref.head);
-      const baseline = this.files.baselineFor(this.files.explorerDirectory);
-      option.setAttribute('role','option');
-      option.setAttribute('aria-selected',String(baseline ? commit.id === baseline.id : head));
-      option.style.setProperty('--graph-track-width',gitGraphWidth(track.width));
-      const graph = element('span',undefined,'git-graph-track');
-      graph.setAttribute('aria-hidden','true');
-      drawGitGraphTrack(graph,track,commit);
-      option.append(graph);
-      const details = gitCommitDetails(option);
-      drawGitCommitDetails(option,details,commit);
-      if (head) {
-        details.ref.textContent = 'HEAD';
-        details.ref.dataset.kind = 'head';
-        option.dataset.tooltipDetail += '\nHEAD · 基线随当前检出的提交更新';
-      }
-      option.onclick = () => this.choose(head ? undefined : commit);
-      return option;
-    }
-    choose(commit) {
-      this.close(true);
-      this.files.setBaseline(commit);
-    }
-    syncHeadReset() {
-      const reset = this.options.querySelector('.diff-baseline-reset');
-      if (this.options.querySelector('.git-commit-ref[data-kind=head]') || !this.files.baselineFor(this.files.explorerDirectory)) {
-        reset?.remove();
-      } else if (!reset) {
-        const button = element('button','恢复 HEAD 基线','git-graph-more diff-baseline-reset');
-        button.onclick = () => this.choose();
-        this.options.querySelector('.diff-baseline-index').after(button);
-      }
-    }
-    async load(page) {
-      if (this.controller) return;
-      const controller = this.controller = new AbortController();
-      this.options.querySelector('.diff-baseline-loading')?.remove();
-      const status = element('div','正在读取提交…','git-graph-message diff-baseline-loading');
-      status.setAttribute('role','status'); this.options.append(status);
-      try {
-        const data = await this.files.request('git-graph',{page},controller,undefined,undefined,this.api);
-        if (this.controller !== controller) return;
-        status.remove();
-        const focus = document.activeElement === this.options;
-        const options = data.commits.map(commit => {
-          const track = gitGraphTrack(this.lanes,commit,() => this.nextLaneColor++ % 6);
-          this.lanes = track.lanes;
-          return this.option(commit,track);
-        });
-        this.options.append(...options);
-        this.syncHeadReset();
-        if (page === 0 && focus) {
-          const current = this.options.querySelector('[aria-selected=true]') ?? this.options.querySelector('button');
-          current?.focus({preventScroll:true}); current?.scrollIntoView({block:'nearest'});
-        }
-        if (data.more) this.more('加载更多提交',page+1);
-        else if (!options.length && page === 0) this.options.append(element('div',data.notice || '暂无提交记录。','git-graph-message'));
-      } catch (error) {
-        if (this.controller === controller) {
-          status.textContent = '读取提交失败。'+error.message;
-          this.syncHeadReset();
-          this.more('重试',page);
-        }
-      } finally { if (this.controller === controller) this.controller = undefined; }
-    }
-    more(label,page) {
-      const button = element('button',label,'git-graph-more');
-      button.onclick = () => {
-        [...this.options.querySelectorAll('[role=option]')].at(-1)?.focus({preventScroll:true});
-        button.remove();
-        void this.load(page);
-      };
-      this.options.append(button);
-    }
-  }
-
   class WorkspaceGitGraph {
     constructor(files) {
       this.files = files;
@@ -3055,12 +2958,29 @@
       this.branchLabel.dataset.tooltipOverflow = '';
       this.branchOptions = element('div',undefined,'git-graph-branches');
       this.branchOptions.id = 'git-graph-branches-'+instanceId();
-      this.branchOptions.tabIndex = -1; this.branchOptions.hidden = true;
-      this.branchOptions.setAttribute('role','listbox');
+      this.branchOptions.hidden = true;
+      this.branchOptions.setAttribute('role','dialog');
       this.branchOptions.setAttribute('aria-label','选择 Graph 分支');
       this.branchButton.setAttribute('aria-controls',this.branchOptions.id);
-      this.branchButton.setAttribute('aria-haspopup','listbox');
+      this.branchButton.setAttribute('aria-haspopup','dialog');
       this.branchButton.setAttribute('aria-expanded','false');
+      this.branchList = element('div',undefined,'git-graph-branch-list');
+      this.branchList.id = this.branchOptions.id+'-list';
+      this.branchList.setAttribute('role','listbox');
+      this.branchList.setAttribute('aria-label','分支');
+      const field = element('div',undefined,'git-graph-branch-search');
+      const search = this.branchSearch = element('input');
+      search.placeholder = '搜索分支'; search.autocomplete = 'off'; search.spellcheck = false;
+      search.setAttribute('role','combobox'); search.setAttribute('aria-label','搜索分支');
+      search.setAttribute('aria-controls',this.branchList.id); search.setAttribute('aria-autocomplete','list');
+      search.setAttribute('aria-expanded','true');
+      search.oninput = () => this.filterBranches();
+      const clear = iconControl('button','close','清除搜索','git-graph-branch-clear');
+      clear.onclick = () => { search.value = ''; this.filterBranches(); search.focus({preventScroll:true}); };
+      field.append(icon('search'),search,clear);
+      this.noBranches = this.message('没有匹配的分支');
+      this.noBranches.setAttribute('role','status'); this.noBranches.hidden = true;
+      this.branchOptions.append(field,this.branchList,this.noBranches);
       this.fileViewButton = iconControl('button','list','按目录显示提交文件','git-graph-file-view');
       this.body = element('div',undefined,'git-graph-scroll');
       this.body.id = 'git-graph-'+instanceId();
@@ -3097,7 +3017,7 @@
         if (event.key !== 'ArrowDown') return;
         event.preventDefault();
         if (this.branchOptions.hidden) this.openBranches();
-        else this.branchOptions.querySelector('[aria-selected=true]')?.focus();
+        else this.branchSearch.focus({preventScroll:true});
       };
       this.branchOptions.onkeydown = event => this.branchKeys(event);
       this.branchOptions.onfocusout = event => {
@@ -3129,8 +3049,8 @@
     }
     updateBranchLabel() {
       const state = this.state, current = state?.currentBranch || '当前分支';
-      const name = state?.branch === 'all' ? '全部分支' :
-        state?.branches?.find(({ref}) => ref === state.branch)?.name || current;
+      const name = state?.branch === 'all' ? '全部分支' : state?.branch.startsWith('refs/')
+        ? state.branch.replace(/^refs\/(?:heads|remotes)\//u,'') : current;
       if (this.branchLabel.textContent !== name) this.branchLabel.textContent = name;
       const label = '选择分支 · '+name;
       this.branchButton.setAttribute('aria-label',label);
@@ -3149,15 +3069,19 @@
       const below = top < 200 && window.innerHeight-bottom > top;
       this.branchOptions.toggleAttribute('data-below',below);
       this.branchOptions.style.maxHeight = Math.min(240,Math.max(0,(below ? window.innerHeight-bottom : top)-6))+'px';
+      this.branchOptions.style.height = '';
+      this.branchSearch.value = '';
       this.branchOptions.hidden = false;
       this.branchButton.setAttribute('aria-expanded','true');
       document.addEventListener('pointerdown',this.outsideBranches,true);
       this.renderBranches();
+      this.branchSearch.focus({preventScroll:true});
     }
     closeBranches(focus = false) {
       if (this.branchOptions.hidden) return;
       document.removeEventListener('pointerdown',this.outsideBranches,true);
       this.branchOptions.hidden = true;
+      this.setActiveBranch();
       this.branchButton.setAttribute('aria-expanded','false');
       if (focus) this.branchButton.focus({preventScroll:true});
     }
@@ -3166,43 +3090,78 @@
         && !event.target.closest?.('.workspace-tooltip')) this.closeBranches();
     };
     branchKeys(event) {
+      if (event.isComposing) return;
       if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); this.closeBranches(true); return; }
+      if (event.target !== this.branchSearch) return;
+      if (event.key === 'Enter') {
+        event.preventDefault(); event.stopPropagation(); this.activeBranch?.click(); return;
+      }
       if (!['ArrowUp','ArrowDown','Home','End'].includes(event.key)) return;
-      const options = [...this.branchOptions.querySelectorAll('[role=option]')], index = options.indexOf(event.target);
+      if (this.branchSearch.value && ['Home','End'].includes(event.key)) return;
+      const options = [...this.branchList.querySelectorAll('[role=option]:not([hidden])')], index = options.indexOf(this.activeBranch);
       const target = event.key === 'Home' ? 0 : event.key === 'End' ? options.length-1
         : Math.max(0,Math.min(options.length-1,index+(event.key === 'ArrowUp'?-1:1)));
-      event.preventDefault(); options[target]?.focus();
+      event.preventDefault(); this.setActiveBranch(options[target]);
+    }
+    setActiveBranch(item) {
+      this.activeBranch?.removeAttribute('data-active');
+      this.activeBranch = item;
+      if (!item) { this.branchSearch.removeAttribute('aria-activedescendant'); return; }
+      item.setAttribute('data-active','');
+      this.branchSearch.setAttribute('aria-activedescendant',item.id);
+      item.scrollIntoView({block:'nearest'});
+    }
+    filterBranches(preferred) {
+      if (!this.state?.branches) return;
+      const query = this.branchSearch.value.trim().toLowerCase();
+      // Keep the input still when the popup opens upward and the list shrinks.
+      if (query && !this.branchOptions.style.height && !this.branchOptions.hasAttribute('data-below'))
+        this.branchOptions.style.height = this.branchOptions.offsetHeight+'px';
+      const desired = preferred ?? (query ? undefined : this.state.branch);
+      let first, active;
+      for (const item of this.branchList.children) {
+        const hidden = !item.searchName.includes(query);
+        if (item.hidden !== hidden) item.hidden = hidden;
+        if (hidden) continue;
+        first ??= item;
+        if (item.dataset.branch === desired) active = item;
+      }
+      this.noBranches.hidden = !!first;
+      this.setActiveBranch(active || first);
     }
     renderBranches() {
       if (this.branchOptions.hidden) return;
       const state = this.state;
       if (!state.branches) {
-        this.branchOptions.replaceChildren(this.message('正在读取分支…'));
-        this.branchOptions.focus({preventScroll:true});
+        this.noBranches.hidden = true;
+        this.branchList.replaceChildren(this.message('正在读取分支…'));
         return;
       }
       const current = state.currentBranch ? '当前分支 · '+state.currentBranch : '当前分支';
       const choices = [{ref:'HEAD',name:current},{ref:'all',name:'全部分支'},...state.branches.filter(({ref}) =>
         ref !== 'refs/heads/'+state.currentBranch || ref === state.branch)];
-      const focused = this.branchOptions.contains(document.activeElement) ? document.activeElement.dataset.branch : undefined;
-      const options = choices.map(({ref,name}) => {
+      const focused = this.activeBranch?.dataset.branch;
+      const options = choices.map(({ref,name},index) => {
         const item = element('button',name,'git-graph-branch-option');
+        item.id = this.branchList.id+'-'+index; item.tabIndex = -1; item.searchName = name.toLowerCase();
         item.dataset.branch = ref; item.dataset.tooltipOverflow = '';
         item.setAttribute('role','option');
         item.setAttribute('aria-selected',String(ref === state.branch));
         item.onclick = () => this.selectBranch(ref);
         return item;
       });
-      this.branchOptions.replaceChildren(...options);
-      const active = options.find(item => item.dataset.branch === (focused || state.branch)) || options[0];
-      active.focus({preventScroll:true}); active.scrollIntoView({block:'nearest'});
+      this.branchList.replaceChildren(...options);
+      this.filterBranches(focused);
     }
     selectBranch(branch) {
       const state = this.state;
       this.closeBranches(true);
       if (!state || branch === state.branch) return;
       state.controller.abort();
-      this.state = {...state,branch,controller:new AbortController(),commits:[],rows:new Map(),page:0,more:false,dirty:true,pending:false,quoted:undefined};
+      this.state = {...state,branch,controller:new AbortController(),commits:[],rows:new Map(),page:0,more:false,dirty:true,pending:false,
+        quoted:undefined,loaded:false,members:state.rangePending || state.rangeError ? undefined : state.members,
+        rangePending:undefined,rangeError:undefined};
+      this.store();
       this.quotedCommit.replaceChildren();
       this.body.scrollTop = 0;
       this.sync();
@@ -3250,8 +3209,8 @@
       this.panel.style.setProperty('--graph-height',this.state.height+'px');
     }
     store() {
-      const {key,open,height,tree} = this.state;
-      put(key,{open,height,tree});
+      const {key,open,height,tree,branch} = this.state;
+      put(key,{open,height,tree,branch});
     }
     updateFileView() {
       const tree = this.state?.tree === true, button = this.fileViewButton;
@@ -3271,9 +3230,11 @@
         this.state?.controller.abort(); this.state = undefined;
         this.drag = undefined; this.quotedCommit.replaceChildren(); this.list.replaceChildren(); this.body.scrollTop = 0;
         if (api) {
-          const key = 'agentbot-workspace-git-graph:'+root, saved = stored(key);
+          const prefix = 'agentbot-workspace-git-graph:', key = prefix+projectPath(root,root);
+          const saved = stored(key) ?? (key !== prefix+root ? stored(prefix+root) : undefined);
+          const range = this.files.rangeFor(source);
           this.state = {api,source,key,open:saved?.open === true,tree:saved?.tree === true,height:Number.isFinite(saved?.height)?Math.max(50,saved.height):236,
-            branch:'HEAD',controller:new AbortController(),commits:[],rows:new Map(),page:0,dirty:true};
+            branch:graphBranch(saved,range),range,controller:new AbortController(),commits:[],rows:new Map(),page:0,dirty:true};
         }
       }
       const open = !!this.state?.open;
@@ -3285,6 +3246,7 @@
       this.updateFileView();
       if (this.state) this.panel.style.setProperty('--graph-height',this.state.height+'px');
       if (!this.panel.hidden && open && this.state.dirty && !this.state.pending) void this.load(this.state,0);
+      if (open) void this.loadRange();
     }
     refresh() {
       if (!this.state) return;
@@ -3312,6 +3274,7 @@
         state.branches = data.branches || [];
         if (data.selectedBranch && data.selectedBranch !== state.branch) {
           state.branch = data.selectedBranch; state.commits = []; state.rows.clear(); state.page = 0;
+          this.store();
           this.body.scrollTop = 0;
           if (page !== 0) { state.dirty = true; return; }
         }
@@ -3335,7 +3298,7 @@
         if (state !== this.state || state.controller.signal.aborted) return;
         const notice = this.message('读取提交记录失败。'+error.message,() => void this.load(state,page));
         if (!this.branchOptions.hidden && !state.branches)
-          this.branchOptions.replaceChildren(this.message('读取分支失败。',() => { this.renderBranches(); void this.load(state,0); }));
+          this.branchList.replaceChildren(this.message('读取分支失败。',() => { this.branchSearch.focus(); this.renderBranches(); void this.load(state,0); }));
         if (state.commits.length) {
           this.list.querySelector('.git-graph-error')?.remove();
           notice.classList.add('git-graph-error'); this.list.append(notice);
@@ -3346,27 +3309,81 @@
         if (state === this.state && state.dirty) this.sync();
       }
     }
-    render(state,notice) {
-      if (!state.commits.length) {
-        state.rows.clear(); this.list.replaceChildren();
-        if (!state.quoted) this.list.append(this.message(notice || '暂无提交记录。'));
-        return;
+    async loadRange() {
+      const state = this.state;
+      if (!state?.open || !state.range?.id || state.members) return;
+      const pending = state.rangePending = new AbortController();
+      const members = state.members = new Set();
+      const signal = state.controller.signal;
+      try {
+        for (let page = 0; ; page++) {
+          const data = await this.files.request('git-range',{baseline:state.range.id,page},pending,undefined,undefined,state.api,signal);
+          if (signal.aborted || state !== this.state || state.members !== members) return;
+          for (const id of data.ids) members.add(id);
+          for (const row of state.rows.values()) markGraphRange(row.title,state);
+          if (state.quoted) markGraphRange(state.quoted.title,state);
+          if (!data.more) break;
+        }
+      } catch (error) {
+        if (signal.aborted || state !== this.state || state.members !== members) return;
+        const notice = this.message('读取比较范围失败。'+error.message,() => {
+          notice.remove(); state.rangeError = state.members = undefined; void this.loadRange();
+        });
+        state.rangeError = notice;
+        this.list.prepend(notice);
+      } finally {
+        if (state.rangePending === pending) state.rangePending = undefined;
       }
+    }
+    syncRange(range) {
+      const state = this.state;
+      if (!state || state.range === range) return;
+      state.rangePending?.abort();
+      state.rangeError?.remove();
+      state.rangeError = state.members = undefined;
+      state.range = range;
+      if (state.quoted) markGraphRange(state.quoted.title,state);
+      for (const [id,row] of state.rows) {
+        markGraphRange(row.title,state);
+        if (row.details.hasAttribute('data-detached') && !row.title.dataset.diffSide) {
+          row.details.remove(); state.rows.delete(id);
+        }
+      }
+      if (state.loaded && [range.start,range.end].some(commit => commit && !state.rows.has(commit.id)
+        && state.quoted?.details.dataset.commit !== commit.id)) this.render(state,state.notice);
+      void this.loadRange();
+    }
+    render(state,notice) {
+      state.loaded = true; state.notice = notice;
       let lanes = [], color = 0, movedQuote;
       const rows = new Map(), nodes = [];
+      if (state.rangeError) nodes.push(state.rangeError);
       const more = element('button','加载更多提交','git-graph-more');
       more.onclick = () => void this.load(state,state.page+1);
-      for (const commit of state.commits) {
-        const track = gitGraphTrack(lanes,commit,() => color++ % 6);
-        lanes = track.lanes;
+      const append = (commit,track,detached) => {
         const quoted = state.quoted?.details.dataset.commit === commit.id ? state.quoted : undefined;
         const row = state.rows.get(commit.id) || quoted || this.commitRow(state,commit);
         if (quoted) { state.quoted = undefined; movedQuote = row.title; }
+        row.details.toggleAttribute('data-detached',detached);
         rows.set(commit.id,row); nodes.push(row.details);
         this.draw(row,track,commit);
+        if (detached) row.title.dataset.tooltipDetail += '\n此提交不在当前已加载的分支记录中';
+      };
+      // Keep off-page or cross-branch endpoints separate from the actual ancestry lanes.
+      for (const commit of [state.range?.start,state.range?.end]) {
+        if (!commit || state.commits.some(item => item.id === commit.id) || rows.has(commit.id)) continue;
+        const isolated = {...commit,parents:[]};
+        append(isolated,gitGraphTrack([],isolated,() => 0),true);
       }
+      for (const commit of state.commits) {
+        const track = gitGraphTrack(lanes,commit,() => color++ % 6);
+        lanes = track.lanes;
+        append(commit,track,false);
+      }
+      if (!state.commits.length && !state.quoted) nodes.push(this.message(notice || '暂无提交记录。'));
       if (state.more) nodes.push(more);
       state.rows = rows;
+      if (!this.files.diffRangeBar.hidden) this.files.syncDiffRange();
       const retained = new Set(nodes);
       for (const child of [...this.list.children]) if (!retained.has(child)) child.remove();
       nodes.forEach((node,index) => {
@@ -3384,7 +3401,13 @@
       const commitDetails = gitCommitDetails(title);
       title.oncontextmenu = event => {
         const app = this.files.closest('agentbot-workspace'), task = app.sessions?.annotationTask();
-        const actions = [['diff','设为 Diff 基线',() => this.files.setBaseline(title.commit)]];
+        const actions = diffSides.map(([side,label]) => {
+          const marker = element('span',undefined,'git-diff-marker');
+          marker.setAttribute('aria-hidden','true');
+          marker.dataset.diffSide = side;
+          const selected = title.dataset.diffSide === side;
+          return [marker,(selected?'取消':'设为')+' Diff '+label,() => this.files.markDiffCommit(side,selected?undefined:title.commit)];
+        });
         if (task) actions.push(['quote','引用该提交',() => {
           const entry = title.commit, timestamp = commitTime(entry);
           app.annotations.addReference({commitId:entry.id,repository:this.files.treeRoot,title:commitTitle(entry),
@@ -3472,7 +3495,8 @@
       drawGitGraphTrack(row.graph,track,commit);
       row.continuation.replaceChildren(...track.lanes.map((lane,index) => gitGraphMark('carry',index,lane.color)));
       row.title.commit = commit;
-      drawGitCommitDetails(row.title,row.commitDetails,commit);
+      drawGitCommitDetails(row.title,row.commitDetails,commit,this.state.branch);
+      markGraphRange(row.title,this.state);
     }
   }
 
@@ -3514,7 +3538,9 @@
       this.explorerPane.before(this.explorerSplitter);
       const searchBox = element('div',undefined,'file-search'), search = element('input'); search.type = 'search'; search.placeholder = '过滤文件 / 路径'; search.maxLength = 160; search.setAttribute('aria-label','过滤文件');
       searchBox.append(search); this.querySelector('.file-toolbar').after(searchBox); this.search = search;
-      this.baselinePicker = new WorkspaceDiffBaselinePicker(this,searchBox);
+      this.diffRangeBar = element('div',undefined,'git-diff-range');
+      this.diffRangeBar.hidden = true;
+      searchBox.append(this.diffRangeBar);
       const scroll = left => this.scrollTabs(left);
       this.tabBar.addEventListener('wheel',event => scrollStripWheel(event,scroll),{passive:false});
       this.tabBar.addEventListener('scroll',() => this.rememberTabsScroll());
@@ -3593,7 +3619,7 @@
           event.preventDefault();
           const entry = link.dataset.workspaceEntry, hash = new URL(link.href,window.location.href).hash;
           if (localAddress(entry)) void this.closest('agentbot-workspace').openChatLocalFile(this,entry,hash);
-          else this.openFile(entry,'file',undefined,hash,undefined,this.tabs.get(this.activeKey)?.source);
+          else this.openFile(entry,'file',undefined,hash,undefined,this.tabs.get(this.activeKey)?.source,undefined,link.dataset.workspaceCommit);
         }
         else if (link.getAttribute('href')?.startsWith('#')) {
           event.preventDefault(); this.navigate(() => { const tab = this.tabs.get(this.activeKey); tab.hash = tab.requestedHash = link.getAttribute('href'); this.restoreHash(tab); });
@@ -3907,50 +3933,99 @@
     }
     get treeApi() { return this.previewApi(this.explorerDirectory); }
     get treeRoot() { return this.directoryPanel?.tabs.find(tab => tab.id === this.explorerDirectory)?.path || this.projectRoot; }
-    baselineKey(source) {
+    rangeKey(source) {
       const root = this.previewRoot(source);
-      return root ? 'agentbot-workspace-diff-baseline:'+projectPath(root,root) : undefined;
+      return root ? 'agentbot-workspace-diff-range:'+projectPath(root,root) : undefined;
     }
-    baselineFor(source) {
-      const key = this.baselineKey(source);
+    rangeFor(source) {
+      const key = this.rangeKey(source);
       if (!key) return;
-      if (!diffBaselines.has(key)) {
+      if (!diffRanges.has(key)) {
         const saved = stored(key);
-        diffBaselines.set(key,saved?.id === indexBaseline.id ? indexBaseline
-          : saved && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(saved.id) && Array.isArray(saved.refs) ? saved : undefined);
+        diffRanges.set(key,diffRange(storedEndpoint(saved?.start),storedEndpoint(saved?.end)));
       }
-      return diffBaselines.get(key);
+      return diffRanges.get(key);
+    }
+    previewRange(tab) {
+      if ((tab.kind !== 'diff' && !tab.rangePreview) || tab.commit || tab.mode === 'recorded') return;
+      const range = this.rangeFor(tab.source);
+      return range?.id ? range : undefined;
     }
     previewBaseline(tab) {
-      if (fileKind(tab?.kind) && !tab.commit && tab.mode === 'all') {
-        return this.baselineFor(tab.source)?.id ?? (tab.followBaseline ? 'HEAD' : undefined);
-      }
+      if (tab?.mode !== 'all' || tab.commit) return;
+      return this.previewRange(tab)?.id ?? (tab.kind === 'diff' && tab.followBaseline ? 'HEAD' : undefined);
     }
-    setBaseline(commit) {
-      const source = this.explorerDirectory || undefined, key = this.baselineKey(source);
-      if (!key || this.baselineFor(source)?.id === commit?.id) return;
-      this.saveScroll();
-      diffBaselines.set(key,commit); put(key,commit ?? null); this.baselinePicker.sync();
-      this.summaryRequest = this.changesSummary = undefined;
-      this.projectSearch.cancel();
-      for (const [mode,view] of this.navigationViews) {
-        view.filterQuery = undefined;
-        view.filterNode?.replaceChildren();
-        void this.loadNavigation(mode);
+    syncDiffRange() {
+      const bar = this.diffRangeBar, range = this.rangeFor(this.explorerDirectory);
+      bar.hidden = this.listMode !== 'changes' || !(range?.start || range?.end);
+      if (bar.hidden) { bar.rangeSignature = undefined; bar.replaceChildren(); return; }
+      const endpoints = diffSides.map(([side,label]) => {
+        const saved = range[side];
+        return {side,label,commit:this.gitGraph.state?.rows.get(saved?.id)?.title.commit ?? saved};
+      });
+      const selectedBranch = this.gitGraph.state?.branch;
+      const signature = JSON.stringify([selectedBranch,...endpoints.map(({commit}) => [commit?.id,commit?.refs,commit?.defaultBranch])]);
+      if (bar.rangeSignature === signature) return;
+      bar.rangeSignature = signature;
+      bar.replaceChildren();
+      for (const {side,label,commit} of endpoints) {
+        if (side === 'end') bar.append(element('span','→','git-diff-arrow'));
+        const node = element('span',undefined,'git-diff-endpoint');
+        if (commit) {
+          node.dataset.diffSide = side;
+          node.tabIndex = 0;
+          const branch = commitBranch(commit,selectedBranch);
+          node.append(element('span',commit.id.slice(0,8),'git-diff-hash'));
+          if (branch) node.append(element('span',branch.name,'git-diff-branch'));
+          commitTooltip(node,commit);
+          node.dataset.tooltip = label+(side === 'start'?'（不含）':'（含）')+' · '+node.dataset.tooltip;
+          node.setAttribute('aria-label',[label,commit.id.slice(0,8),branch?.name].filter(Boolean).join(' '));
+        } else {
+          node.textContent = '待选'+label;
+          node.dataset.tooltip = '在 Graph 中右键点击提交，设为 Diff '+label;
+        }
+        bar.append(node);
       }
+      const clear = iconControl('button','close','清除比较范围，显示未提交改动','git-diff-range-clear');
+      clear.onclick = () => this.setDiffRange(diffRange());
+      bar.append(clear);
+    }
+    markDiffCommit(side,commit) {
+      const {start,end} = this.rangeFor(this.explorerDirectory) ?? {};
+      const other = side === 'start' ? end : start;
+      const keep = other?.id === commit?.id ? undefined : other;
+      this.setDiffRange(side === 'start' ? diffRange(commit,keep) : diffRange(keep,commit));
+    }
+    setDiffRange(range) {
+      const source = this.explorerDirectory, key = this.rangeKey(source);
+      if (!key) return;
+      diffRanges.set(key,range);
+      put(key,range.start || range.end ? {start:range.start,end:range.end} : null);
+      this.applyDiffRange(range,true);
+    }
+    applyDiffRange(range,showChanges) {
+      const previous = this.gitGraph.state?.range, key = this.rangeKey(this.explorerDirectory);
+      this.gitGraph.syncRange(range);
+      this.syncDiffRange();
+      if (previous?.id === range.id) return;
+      this.saveScroll();
+      this.summaryRequest = this.changesSummary = undefined;
+      if (showChanges || this.listMode === 'changes') this.projectSearch.cancel();
+      const view = this.navigationView('changes');
+      view.filterQuery = undefined;
+      view.filterNode?.replaceChildren();
+      view.scrollTop = view.filterScrollTop = 0;
+      void this.loadNavigation('changes');
+      if (showChanges && this.listMode !== 'changes') this.selectList('changes');
       const active = this.tabs.get(this.activeKey);
       for (const views of this.views.values()) for (const tab of views.values()) {
-        if (!fileKind(tab.kind) || this.baselineKey(tab.source) !== key || tab.commit || tab.mode === 'recorded') continue;
+        if ((tab.kind !== 'diff' && !tab.rangePreview) || this.rangeKey(tab.source) !== key || tab.commit || tab.mode === 'recorded') continue;
         tab.followBaseline = true;
+        if (!range.id) tab.rangePreview = false;
         tab.original = undefined;
         tab.diffScroll = undefined;
         this.setDiffMode(tab,'all');
-      }
-      if (!fileKind(active?.kind) || this.baselineKey(active.source) !== key) return;
-      if (active.commit) this.openFile(active.path,active.kind,undefined,undefined,undefined,active.source);
-      else {
-        if (active.mode === 'recorded' && !absoluteFilePath(active.path)) this.setDiffMode(active,'all');
-        void this.loadTab(active,true);
+        if (tab === active) void this.loadTab(tab,true);
       }
     }
     createDirectoryPanel() {
@@ -4112,7 +4187,6 @@
       this.clearRevealToast();
       this.gitGraph.state?.controller.abort();
       this.gitGraph.closeBranches();
-      this.baselinePicker.close();
       this.cancelSourceWindow();
       this.fileFind.close();
       document.removeEventListener('selectionchange',this.previewSelectionChanged);
@@ -4124,6 +4198,7 @@
       this.removeEventListener('keydown',this.clearTreePointerFocus,true);
       this.removeEventListener('scroll',this.trimTreeScroll,true);
       this.disposeAddressPicker(); window.removeEventListener('resize',this.diffResize);
+      window.removeEventListener('keydown',this.terminalPanelShortcut);
       this.endTerminalResize?.();
       this.terminalPanelSize.disconnect();
       for (const tab of this.panelTabs.values()) tab.controller?.abort();
@@ -4192,7 +4267,7 @@
       const apply = () => {
         if (mode === this.listMode) {
           this.gitGraph.sync();
-          this.baselinePicker.sync();
+          this.syncDiffRange();
           const view = this.navigationView(mode), node = view.query?view.filterNode:view.node;
           if (this.navigation !== node) { this.navigation.replaceWith(node); this.navigation = node; }
           this.projectSearch.sync(); this.search.value = view.query || ''; if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
@@ -4206,7 +4281,7 @@
         const node = view.query ? view.filterNode : view.node;
         this.navigation.replaceWith(node); this.navigation = node; this.listMode = mode; this.projectSearch.sync(); this.search.value = view.query || '';
         this.gitGraph.sync();
-        this.baselinePicker.sync();
+        this.syncDiffRange();
         if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
         this.navigationGeneration = view.generation; this.listScrollTop = view.query ? view.filterScrollTop || 0 : view.scrollTop; this.dataset.view = 'list';
         for (const button of this.querySelectorAll('[data-list]')) button.setAttribute('aria-pressed',String(button.dataset.list === mode));
@@ -4241,7 +4316,7 @@
       } finally { clearTimeout(timer); signal?.removeEventListener('abort',abort); this.controllers.delete(controller); }
     }
     requestTree(api, params, controller, conditional, onEtag) {
-      const baseline = ['tree','changes','changes-summary'].includes(api) ? this.baselineFor(this.explorerDirectory)?.id : undefined;
+      const baseline = ['changes','changes-summary'].includes(api) ? this.rangeFor(this.explorerDirectory)?.id : undefined;
       return this.request(api,baseline?{...params,baseline}:params,controller,conditional,onEtag,this.treeApi);
     }
     notice(container, text, retry) {
@@ -4286,7 +4361,7 @@
       return pending;
     }
     directoryKey(mode,entry,page) {
-      const baseline = this.baselineFor(this.explorerDirectory)?.id;
+      const baseline = mode === 'changes' ? this.rangeFor(this.explorerDirectory)?.id : undefined;
       return JSON.stringify([this.treeApi,mode,entry,page,...(baseline?[baseline]:[])]);
     }
     cachedDirectory(mode,entry,page) {
@@ -4322,8 +4397,7 @@
     applyChangesMetadata(data) {
       const button = this.querySelector('[data-list=changes]'), count = button.querySelector('.count-badge');
       count.textContent = String(data.totalChanges); count.hidden = data.totalChanges === 0;
-      const baseline = this.baselineFor(this.explorerDirectory);
-      const label = baseline?.id === indexBaseline.id ? '未暂存改动' : baseline ? '相对基线的改动' : '未提交改动';
+      const label = this.rangeFor(this.explorerDirectory)?.id ? '提交间改动' : '未提交改动';
       button.dataset.tooltip = label+'，'+data.totalChanges+' 个'+(data.notice?' · '+data.notice:''); button.setAttribute('aria-label',button.dataset.tooltip);
       this.gitGraph.updateCurrentBranch(data.branch);
       this.dispatchEvent(new CustomEvent('workspace-status',{bubbles:true,detail:{label:data.branch || data.notice || '只读工作台',repository:data.repository === true}}));
@@ -4348,8 +4422,7 @@
       button.dataset.tooltip = item.error || title; button.disabled = item.blocked;
       if (!item.error && !item.originalPath) button.dataset.tooltipOverflow = ':scope > span:first-of-type';
       if (item.ignored) { button.classList.add('is-git-ignored'); button.setAttribute('aria-label',title+' · Git 已忽略'); }
-      const baseline = this.baselineFor(this.explorerDirectory);
-      const status = gitStatus(item,baseline && baseline.id !== indexBaseline.id);
+      const status = gitStatus(item,changed && this.rangeFor(this.explorerDirectory)?.id);
       if (status) {
         name.dataset.gitStatus = status.textContent;
         const stats = lineStats(item), metadata = element('span',undefined,'tree-git-meta');
@@ -4583,7 +4656,7 @@
       if (!view.restorePages.size) view.restorePages = new Map(view.pages); view.pages.clear();
       view.generation = generation; view.ready = false;
       view.preloaded = view.directoryCache = undefined; view.directories.clear(); view.failures = new Set();
-      view.node.setAttribute('aria-label',mode === 'changes'?'未提交改动目录树':'项目文件');
+      view.node.setAttribute('aria-label',mode === 'changes'?(this.rangeFor(this.explorerDirectory)?.id?'提交间改动目录树':'未提交改动目录树'):'项目文件');
       const list = element('div',undefined,'navigation-tree'); view.node.replaceChildren(list);
       view.loading = this.loadDirectory(list,'',0,generation,mode,false,refresh); await view.loading;
       if (this.isConnected && generation === view.generation) {
@@ -4660,7 +4733,7 @@
       if (!entry) view.gitError = first.gitError;
       const messages = [];
       if (!entry && first.gitError) messages.push(element('div','读取 Git 信息失败：'+first.gitError,'navigation-message error'));
-      const empty = this.baselineFor(this.explorerDirectory) ? '当前工作区与所选基线没有改动。' : '没有尚未提交的改动。';
+      const empty = this.rangeFor(this.explorerDirectory)?.id ? '两个提交之间没有文件改动。' : '没有尚未提交的改动。';
       if (!first.total) messages.push(element('div',first.notice || (mode === 'changes'?empty:'空目录'),'navigation-message'));
       container.expandSingle = undefined;
       for (const item of records.flatMap(page => page.entries)) {
@@ -4820,7 +4893,7 @@
           this.syncingFiles = false;
           if (this.fileChanges) this.queueFileSync({});
         }
-      },350);
+      },delay);
     }
     async refreshTree(mode,change,manual = false) {
       const view = this.navigationView(mode);
@@ -4903,7 +4976,8 @@
       });
       const revision = {};
       for (const views of this.views.values()) for (const tab of views.values()) {
-        if (tab.commit || tab.mode === 'recorded' || !['file','diff'].includes(tab.kind) || tab.source !== (this.explorerDirectory || undefined) || !matches(tab)) continue;
+        if (tab.commit || tab.mode === 'recorded' || !fileKind(tab.kind) || tab.source !== (this.explorerDirectory || undefined)
+          || this.previewRange(tab) || !matches(tab)) continue;
         tab.stale = revision;
         tab.filePreviews?.clear();
       }
@@ -4913,7 +4987,7 @@
     async refreshLivePreview(tab) {
       const visible = () => this.isConnected && !this.hidden && !document.hidden && this.content.clientHeight > 0
         && !this.previewLineDrag && !this.hasPreviewSelection();
-      if (tab.mode === 'recorded' || !visible() || !tab.preview || this.loadingTab || this.sourceLoad || this.livePreview
+      if (tab.mode === 'recorded' || this.previewRange(tab) || !visible() || !tab.preview || this.loadingTab || this.sourceLoad || this.livePreview
         || this.fileFind.state?.busy || this.toolbar.contains(document.activeElement)) return;
       const generation = this.generation, revision = tab.stale, preview = tab.preview;
       this.livePreview = true;
@@ -4979,7 +5053,10 @@
     toggleFileView(tab) {
       this.navigate(() => {
         this.saveScroll();
-        tab.kind = 'file';
+        const range = this.previewRange(tab), historical = tab.commit || range;
+        if (historical && tab.sourceView) tab.markdownSourceKind = tab.kind;
+        tab.kind = historical && !tab.sourceView ? tab.markdownSourceKind ?? 'file' : 'file';
+        tab.rangePreview = tab.kind === 'file' && Boolean(range);
         this.renderTabs();
         tab.sourceView = tab.sourceView ? undefined : true;
         [tab.scrollTop,tab.scrollLeft] = tab.fileScroll?.get(Boolean(tab.sourceView)) ?? [0,0];
@@ -4995,6 +5072,7 @@
         let tab = [...this.tabs.values()].find(tab => (tab.kind === kind || fileKind(tab.kind) && fileKind(kind))
           && tab.source === source && tab.commit === commit && projectPath(tab.path,root) === projectPath(path,root));
         const prepare = tab => {
+          tab.rangePreview = false;
           if (!search?.temporary) tab.temporary = false;
           tab.searchMatch = search?.match;
           if (search?.match) {
@@ -5402,6 +5480,18 @@
       frame.contentWindow?.postMessage({type:'agentbot-workspace-visibility',visible,start,scrollbar},window.location.origin);
       if (start) terminal.startTerminal = false;
     }
+    terminalPanelShortcut = event => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || !event.ctrlKey
+        || event.shiftKey || event.altKey || event.metaKey || (event.code !== 'Backquote' && event.key !== '`')) return;
+      const toggle = this.terminalPanelButton;
+      if (this.hidden || this.toolbar.hidden || !toggle.isConnected || toggle.disabled || document.querySelector('dialog[open]')
+        || (narrowFileLayout() && this.dataset.view !== 'content') || this.closest('agentbot-workspace')?.filesPanel !== this) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      if (!this.terminalPanelBody.hidden && this.terminalPanel.contains(document.activeElement)) toggle.focus({preventScroll:true});
+      toggle.click();
+    };
     installTerminalPanel(main) {
       const panel = this.terminalPanel = element('section',undefined,'workspace-terminal-panel');
       panel.id = 'workspace-terminal-panel-'+instanceId(); panel.hidden = true; panel.setAttribute('aria-label','底部面板');
@@ -5423,6 +5513,8 @@
       this.terminalPanelOpen = false; this.terminalPanelCollapsed = false;
       const toggle = this.terminalPanelButton = iconControl('button','bottomPanel','打开底部面板','toggle-terminal-panel');
       toggle.setAttribute('aria-controls',panel.id);
+      toggle.setAttribute('aria-keyshortcuts','Control+`');
+      window.addEventListener('keydown',this.terminalPanelShortcut);
       toggle.onclick = () => {
         this.terminalPanelOpen = !this.terminalPanelOpen || this.terminalPanelCollapsed;
         this.terminalPanelCollapsed = false;
@@ -5577,7 +5669,11 @@
         || !/^[A-Za-z0-9_-]{8}$/u.test(url.pathname.slice(terminalBase.length)) || url.search || url.hash) throw new Error('终端服务返回了无效地址。');
       const frame = element('iframe',undefined,'workspace-frame workspace-terminal-frame');
       frame.title = terminal.title || 'Terminal'; frame.referrerPolicy = 'no-referrer';
-      frame.addEventListener('load',() => { terminal.frameReady = true; this.syncFrames(); });
+      frame.addEventListener('load',() => {
+        // Terminal keystrokes stay in the iframe. Capture the panel shortcut before xterm handles it.
+        if (this.terminalPanelBody.contains(frame)) frame.contentDocument?.addEventListener('keydown',this.terminalPanelShortcut,true);
+        terminal.frameReady = true; this.syncFrames();
+      });
       frame.src = url.href;
       return frame;
     }
@@ -5996,6 +6092,7 @@
     }
     restoreView(route, listScrollTop) {
       this.selectList(route.listMode); this.dataset.view = route.view;
+      this.deferredPreview = undefined;
       this.listScrollTop = listScrollTop;
       if (route.tab) {
         const key = route.tab.id, tab = this.tabs.get(key);
@@ -6005,7 +6102,11 @@
         tab.mode = route.tab.mode; tab.hash = route.tab.hash;
         this.activateTab(key);
         this.renderTabs();
-        this.restoreScroll(); if (!retained) this.loadTab(tab);
+        this.restoreScroll();
+        if (!retained) {
+          if (fileKind(tab.kind) && this.closest('agentbot-workspace').pauseFileUpdates()) this.deferredPreview = tab;
+          else this.loadTab(tab);
+        }
       } else {
         this.cancelSourceWindow();
         this.tabController?.abort(); this.generation++; this.activeKey = this.renderedKey = undefined;
@@ -6221,7 +6322,9 @@
       chunkCodePreview(gutter);
       const comparison = data.diffWindow && gutter ? new WorkspacePagedComparison(code,gutter,data,tab,block => void this.changeDiffWindow(tab,block)) : compare
         ? new WorkspaceComparison(code,gutter,tab,(group,action) => this.reflowComparison(tab,group,action)) : undefined;
-      return {kind:tab.kind,comparison,diffWindow:data.diffWindow,mode:tab.mode,original:tab.original,baseline:this.previewBaseline(tab),patch:tab.mode === 'recorded'?tab.patch:undefined,sourceView:tab.sourceView,etag,html:data.html,
+      const baseline = this.previewBaseline(tab);
+      const commitMarkdown = tab.commit || tab.rangePreview ? staging.querySelector(':scope > .markdown-body') : undefined;
+      return {kind:tab.kind,comparison,commitMarkdown,diffWindow:data.diffWindow,mode:tab.mode,original:tab.original,baseline,patch:tab.mode === 'recorded'?tab.patch:undefined,sourceView:tab.sourceView,etag,html:data.html,
         nodes:[...staging.childNodes],code,diffBlocks:blocks,sourceRange,sourceNotice,canViewFile:data.canViewFile,canTogglePreview:data.canTogglePreview === true,
         change:data.change,gitError:data.gitError,fileRevision:data.fileRevision};
     }
@@ -6380,9 +6483,13 @@
     setPreviewStyle(tab,kind) {
       if (tab.kind === kind) return;
       this.navigate(() => {
-        this.saveScroll(); tab.kind = kind;
+        this.saveScroll();
+        tab.rangePreview = kind === 'file' && !!this.previewRange(tab);
+        tab.kind = kind;
         this.renderTabs();
-        if (tab.preview?.diffWindow) {
+        if (tab.preview?.baseline !== this.previewBaseline(tab)) {
+          void this.loadTab(tab,true);
+        } else if (tab.preview?.diffWindow) {
           tab.diffReveals = undefined;
           void this.changeDiffWindow(tab);
         } else if (tab.preview?.comparison) {
@@ -6434,13 +6541,7 @@
         const commit = element('span',tab.commit.slice(0,8),'git-preview-commit');
         commit.dataset.tooltip = '提交 '+tab.commit;
         actions.append(commit);
-      } else if (selectedBase) {
-        const indexed = selectedBase.id === indexBaseline.id;
-        const base = element('span',indexed ? '暂存区' : selectedBase.id.slice(0,7),'git-preview-commit');
-        if (indexed) { base.dataset.tooltip = indexBaselineTitle; base.dataset.tooltipDetail = indexBaselineDetail; }
-        else commitTooltip(base,selectedBase);
-        actions.append(base);
-      } else {
+      } else if (!selectedBase) {
         const scopes = [];
         if (!absoluteFilePath(tab.path) && this.previewApi(tab.source)) {
           scopes.push(['all','全部改动'],['staged','已暂存'],['unstaged','未暂存']);
@@ -6461,7 +6562,8 @@
       actions.append(this.terminalPanelButton); this.appendExplorerControls(actions);
     }
     async loadTab(tab, forceRefresh = false, liveData) {
-      const selectedBase = fileKind(tab.kind) && !tab.commit && tab.mode !== 'recorded' ? this.baselineFor(tab.source) : undefined;
+      this.deferredPreview = undefined;
+      const selectedBase = this.previewRange(tab);
       if (selectedBase && tab.mode !== 'all') this.setDiffMode(tab,'all');
       const baseline = this.previewBaseline(tab);
       const line = tab.requestedHash ? sourceLine(tab) : tab.preview?.diffWindow?.center ?? tab.preview?.sourceRange?.start ?? sourceLine(tab);
@@ -6549,6 +6651,14 @@
     }
   }
   class AgentBotWorkspace extends HTMLElement {
+    conserveData() { return narrowFileLayout() || conserveData(); }
+    pauseFileUpdates() {
+      return this.conserveData() && (document.hidden || window.innerWidth <= 950 && this.dataset.pane !== 'files');
+    }
+    syncFileSubscription() {
+      if (this.pauseFileUpdates()) this.stopFileEvents();
+      else if (!this.fileStream && this.filesPanel) this.watchFiles(this.filesPanel);
+    }
     createIcon(name) { return icon(name); }
     toolIcon(kind) {
       const glyph = icon(Object.hasOwn(toolIcons,kind) ? toolIcons[kind] : 'tool');
@@ -6659,7 +6769,10 @@
       }
       this.addEventListener('workspace-status',this.statusChanged);
       this.saveDirectoryCache = () => { this.directoryCache.persist(); this.stopFileEvents(); };
-      this.resumeFileSync = () => { if (!document.hidden && this.filesPanel?.fileChanges) this.filesPanel.queueFileSync({}); };
+      this.resumeFileSync = () => {
+        this.syncFileSubscription();
+        if (!document.hidden && this.filesPanel?.fileChanges) this.filesPanel.queueFileSync({});
+      };
       this.resumeFileEvents = () => { if (this.filesPanel) this.watchFiles(this.filesPanel); };
       this.handleTerminalShortcut = event => {
         if (event.origin !== window.location.origin || event.data?.type !== 'agentbot-workspace-open-file-search') return;
@@ -6937,6 +7050,7 @@
       files.saveScroll();
       if (!this.restoring) for (const node of scrollers) if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
       this.dataset.pane = pane;
+      this.syncFileSubscription();
       files.syncFrames();
       for (const button of this.querySelectorAll('[data-pane]')) button.setAttribute('aria-pressed',String(button.dataset.pane === pane));
       this.updateTaskSidebarButton();
@@ -7016,6 +7130,12 @@
       this.initTreeStorage(files.treeRoot,files.taskId);
       if (files.panelLayout) this.layout = {...this.globalLayout(),...files.panelLayout};
       files.hidden = false; files.setAddressPickerVisible(true); files.updatePreviewZoom();
+      if (files.panelLayout && files.gitGraph.state) {
+        const state = files.gitGraph.state, range = files.rangeFor(files.explorerDirectory);
+        const saved = stored(state.key);
+        if (saved?.branch) files.gitGraph.selectBranch(graphBranch(saved,range));
+        if (range && state.range !== range) files.applyDiffRange(range,false);
+      }
       this.statusChanged({target:files,detail:files.lastStatus || {label:'只读',repository:false}});
       this.watchFiles(files);
     }
@@ -7029,6 +7149,9 @@
       this.watchedFiles = undefined; this.fileStreamReady = false;
     }
     watchFiles(files) {
+      if (this.pauseFileUpdates()) { files.syncOnResume = true; this.stopFileEvents(); return; }
+      const pending = files.deferredPreview;
+      if (pending && files.tabs.get(files.activeKey) === pending) void files.loadTab(pending);
       if (this.watchedFiles === files.treeApi) { if (this.fileStreamReady) this.filesConnected(files); return; }
       this.stopFileEvents();
       if (!files.treeApi) return;
@@ -7065,7 +7188,8 @@
       const resumed = files.liveRevision !== undefined && (!files.liveReady || files.liveRevision !== this.fileRevision);
       const reconnected = files.liveReady;
       files.liveReady = true; files.liveRevision = this.fileRevision;
-      if (resumed || reconnected || files.usedDirectoryCache || files.fileChanges) {
+      if (resumed || reconnected || files.syncOnResume || files.usedDirectoryCache || files.fileChanges) {
+        files.syncOnResume = false;
         files.usedDirectoryCache = false; files.lastFileChange = Date.now(); files.queueFileSync({reset:true});
       }
       files.warmDirectories();
@@ -7298,6 +7422,7 @@
         else if (pane !== 'chat' && (this.taskId || this.sessions?.newDraft)) this.selectPane('chat');
       }
       this.applyLayout();
+      this.syncFileSubscription();
       if (reveal || pane !== this.dataset.pane) this.queuePersist();
     };
     applyTaskSidebarWidth(requested) {

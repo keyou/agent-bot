@@ -9,6 +9,12 @@ class WorkspaceProjectSearchUI {
     input.enterKeyHint = 'search';
     const toggle = this.toggle = iconControl('button','searchFile','切换到搜索内容','project-search-mode');
     toggle.onclick = () => this.mode(!this.options.content);
+    const clear = iconControl('button','close','清除搜索','project-search-clear');
+    clear.type = 'button';
+    clear.onclick = () => {
+      this.clearQuery();
+      input.focus({preventScroll:true});
+    };
     const modes = this.modes = element('div',undefined,'project-search-options');
     for (const [key,title,label] of [['matchCase','区分大小写','Aa'],['wholeWord','全词匹配','ab'],['regex','使用正则表达式','.*']]) {
       const button = element('button',label,'workspace-file-find-mode');
@@ -19,7 +25,7 @@ class WorkspaceProjectSearchUI {
       };
       modes.append(button);
     }
-    field.append(toggle,input,modes);
+    field.append(toggle,input,clear,modes);
     this.advanced = element('button',undefined,'project-search-advanced');
     this.advanced.onclick = () => {
       this.options.expanded = !this.options.expanded;
@@ -166,13 +172,17 @@ class WorkspaceProjectSearchUI {
   change(immediate = false, scope = false) {
     this.files.setFilter(this.files.search.value,immediate,scope);
   }
+  clearQuery() {
+    this.files.search.value = '';
+    this.change();
+  }
   keys(event) {
     if (event.isComposing) return;
     const {key} = event, files = this.files;
     if (key === 'Escape') {
       event.preventDefault(); event.stopPropagation();
       if (this.stop && files.searchController) this.stop();
-      else { files.search.value = ''; this.change(); }
+      else this.clearQuery();
       return;
     }
     if (!['Enter','ArrowDown','ArrowUp'].includes(key) || !this.view.query) return;
@@ -297,7 +307,7 @@ class WorkspaceProjectSearchUI {
         if (content) {
           for (const key of ['regex','matchCase','wholeWord']) if (options[key]) params[key] = '1';
           params.include = options.include; params.exclude = options.exclude;
-          if (mode === 'changes') params.baseline = files.baselineFor(files.explorerDirectory)?.id;
+          if (mode === 'changes') params.baseline = files.rangeFor(files.explorerDirectory)?.id;
         }
         if (view.searchRefresh) { params.refresh = '1'; view.searchRefresh = false; }
         await this.stream(params,controller,receive);
