@@ -2,7 +2,7 @@
 import { parseHTML } from "linkedom";
 import hljs from "highlight.js/lib/common";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { highlightPreviewCode, MAX_PREVIEW_HIGHLIGHT_BYTES } from "../../src/local-files/PreviewSyntaxHighlight.js";
+import { highlightPreviewCode, highlightTextLines, MAX_PREVIEW_HIGHLIGHT_BYTES } from "../../src/local-files/PreviewSyntaxHighlight.js";
 import { renderTurnPreviewPage, renderTurnPreviewSnapshot } from "../../src/local-files/TurnPreviewPage.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
 
@@ -16,6 +16,34 @@ function content(text: string) {
   return parseHTML(`<main>${renderTurnPreviewSnapshot(state(text)).content}</main>`).document;
 }
 afterEach(() => vi.restoreAllMocks());
+
+test("distinguishes Markdown syntax and embedded code while preserving every source line", () => {
+  const source = [
+    "# Guide", "", "> **Example**", "", "[Guide](./guide.md) and `run`", "",
+    "| Name |", "| :--- |", "| Test |", "",
+    "> ~~~ts title=example", '> const view = "<script>";', "> ~~~", "",
+    "````unknown", "```", "<img src=x>", "````", "",
+    "~~~js", "/* a comment", "   continues */", "const next = 42;",
+  ];
+  const rows = highlightTextLines(source.join("\r\n") + "\r\n", "README.md").map(html =>
+    parseHTML(`<div>${html}</div>`).document.querySelector("div")!);
+
+  expect(rows.map(row => row.textContent)).toEqual([...source, ""]);
+  expect(rows[0]!.querySelector(".hljs-md-prose .hljs-section")?.textContent).toBe("# Guide");
+  expect(rows[2]!.querySelector(".hljs-quote .hljs-strong")).not.toBeNull();
+  expect(rows[4]!.querySelector(".hljs-link")?.textContent).toBe("./guide.md");
+  expect(rows[4]!.querySelector(".hljs-code")?.textContent).toBe("`run`");
+  expect(rows[6]!.querySelector(".hljs-md-table-heading")).not.toBeNull();
+  for (const index of [7, 10, 12, 14, 17, 19]) expect(rows[index]!.querySelector(".hljs-md-delimiter")).not.toBeNull();
+  expect(rows[11]!.querySelector(".hljs-keyword")?.textContent).toBe("const");
+  expect(rows[11]!.querySelector(".hljs-string")?.textContent).toBe('"<script>"');
+  expect(rows[11]!.querySelector("script")).toBeNull();
+  expect(rows[15]!.querySelector("span")).toBeNull();
+  expect(rows[16]!.querySelector("img,span")).toBeNull();
+  expect(rows[20]!.querySelector(".hljs-comment")).not.toBeNull();
+  expect(rows[21]!.querySelector(".hljs-comment")).not.toBeNull();
+  expect(rows[22]!.querySelector(".hljs-number")?.textContent).toBe("42");
+});
 
 describe("Turn Preview syntax highlighting", () => {
   test.each([

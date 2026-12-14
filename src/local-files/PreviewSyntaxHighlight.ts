@@ -3,10 +3,13 @@ import hljs from "highlight.js/lib/common";
 import dockerfile from "highlight.js/lib/languages/dockerfile";
 import dos from "highlight.js/lib/languages/dos";
 import powershell from "highlight.js/lib/languages/powershell";
+import MarkdownIt, { type Token } from "markdown-it";
 
 hljs.registerLanguage("dockerfile", dockerfile);
 hljs.registerLanguage("dos", dos);
 hljs.registerLanguage("powershell", powershell);
+
+const markdownSource = new MarkdownIt();
 
 const LANGUAGE_ALIASES: Readonly<Record<string, string>> = { zsh: "bash", pwsh: "powershell" };
 const HIGHLIGHT_LANGUAGE_BY_EXTENSION: Readonly<Record<string, string>> = {
@@ -80,10 +83,69 @@ export function highlightTextLines(value: string, filePath: string): string[] {
 
 export function highlightLines(value: string, language: string): string[] {
   try {
-    return splitHighlightedLines(hljs.highlight(value, { language, ignoreIllegals: true }).value);
+    return language === "markdown" ? highlightMarkdownLines(value) : highlightLanguageLines(value, language);
   } catch {
     return value.split("\n").map(escapeHtml);
   }
+}
+
+function highlightLanguageLines(value: string, language: string): string[] {
+  return splitHighlightedLines(hljs.highlight(value, { language, ignoreIllegals: true }).value);
+}
+
+function markdownSpan(kind: string, html: string): string {
+  return html ? `<span class="hljs-md-${kind}">${html}</span>` : "";
+}
+
+function highlightMarkdownLines(value: string): string[] {
+  const source = value.split("\n");
+  const blocks: Token[] = [];
+  markdownSource.block.parse(value, markdownSource, {}, blocks);
+  const tableHeadings = new Set<number>();
+  const fences = [];
+  for (const block of blocks) {
+    if (!block.map) continue;
+    if (block.type === "thead_open") tableHeadings.add(block.map[0]);
+    if (block.type === "fence") fences.push({ token: block, range: block.map });
+  }
+
+  const lines: string[] = [];
+  function appendProse(end: number): void {
+    const start = lines.length;
+    if (start >= end) return;
+    const prose = highlightLanguageLines(source.slice(start, end).join("\n"), "markdown");
+    for (const [offset, html] of prose.entries()) {
+      const index = start + offset;
+      if (tableHeadings.has(index)) lines.push(markdownSpan("table-heading", markdownSpan("prose", html)));
+      else if (tableHeadings.has(index - 1)) lines.push(markdownSpan("delimiter", escapeHtml(source[index]!)));
+      else lines.push(html.includes("<span ") ? markdownSpan("prose", html) : html);
+    }
+  }
+
+  for (const { token, range: [start, end] } of fences) {
+    appendProse(start);
+    lines.push(markdownSpan("delimiter", escapeHtml(source[start]!)));
+    const body = token.content ? token.content.replace(/\n$/u, "").split("\n") : [];
+    const language = token.info.trim().split(/\s+/u, 1)[0] ?? "";
+    // The block parser removes list indentation and quote markers from the code.
+    // Only use its highlighting when it can be mapped back to the original lines.
+    const exact = start + 1 + body.length <= end && body.every((line, index) => source[start + 1 + index]!.endsWith(line));
+    const highlighted = exact && language ? highlightPreviewCode(body.join("\n"), language) : "";
+    const code = highlighted ? splitHighlightedLines(highlighted) : undefined;
+    while (lines.length < end) {
+      const index = lines.length;
+      const raw = source[index]!;
+      const offset = index - start - 1;
+      const bodyLine = body[offset];
+      if (bodyLine === undefined) lines.push(markdownSpan("delimiter", escapeHtml(raw)));
+      else if (code) {
+        const prefix = raw.slice(0, raw.length - bodyLine.length);
+        lines.push(escapeHtml(prefix) + code[offset]!);
+      } else lines.push(escapeHtml(raw));
+    }
+  }
+  appendProse(source.length);
+  return lines;
 }
 
 export function splitHighlightedLines(value: string): string[] {
@@ -118,6 +180,16 @@ export function splitHighlightedLines(value: string): string[] {
 function escapeHtml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
+
+export const MARKDOWN_SOURCE_SYNTAX_CSS = `
+.code :is(.hljs-md-prose .hljs-section,.hljs-md-table-heading) { color:light-dark(#2059a0,#94bfff); font-weight:600; }
+.code .hljs-md-prose .hljs-quote { color:light-dark(#556273,#adb8c8); }
+.code .hljs-md-prose .hljs-string { color:light-dark(#6542a3,#c8b0fa); }
+.code .hljs-md-prose :is(.hljs-link,.hljs-symbol) { color:light-dark(#485e81,#a4b6d7); }
+.code .hljs-md-prose .hljs-bullet { color:light-dark(#365f96,#8faee1); }
+.code .hljs-md-prose .hljs-code { color:light-dark(#914818,#f1c38e); }
+.code .hljs-md-delimiter { color:light-dark(#5b6476,#99a3b7); }
+`;
 
 export const PREVIEW_SYNTAX_CSS = `
 .markdown pre { --syntax-comment:#667080; --syntax-keyword:#9639a5; --syntax-string:#087f5b; --syntax-number:#986801; --syntax-title:#005cc5; --syntax-deletion:#b31d28; }
