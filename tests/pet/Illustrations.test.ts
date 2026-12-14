@@ -12,6 +12,7 @@ test("全部馆藏有独立可用的原生画稿", () => {
   const keys = [
     "rabbit", "plant", "pine", "grass", "bloom", "flowers", "radish", "tomato", "bridge",
     "build", "cart", "lantern", "letter", "magic", "mill", "swing", "tent", "cloud",
+    "deer", "fir", "bouquet", "pumpkin", "snowman", "farm", "factory", "pump",
   ] as const;
   const designs = keys.map(illustration);
   expect(new Set(designs.map(d => d.name)).size).toBe(keys.length);
@@ -23,7 +24,12 @@ test("全部馆藏有独立可用的原生画稿", () => {
 test("按品种选择重绘，保留其他作物和用户创作的原画", () => {
   expect(illustrationKey({ kind: "bed", crop: "tomato" })).toBe("tomato");
   expect(illustrationKey({ kind: "bed", crop: "radish" })).toBe("radish");
-  expect(illustrationKey({ kind: "bed", crop: "pumpkin" })).toBeUndefined();
+  expect(illustrationKey({ kind: "bed", crop: "pumpkin" })).toBe("pumpkin");
+  expect(illustrationKey({ kind: "bed", crop: "unknown" })).toBeUndefined();
+  for (const kind of ["deer", "fir", "bouquet", "snowman", "farm", "factory", "pump"]) {
+    expect(illustrationKey({ kind })).toBe(kind);
+  }
+  expect(illustrationKey({ kind: "pumpkin" })).toBeUndefined();
   expect(illustrationKey({ kind: "creation" })).toBeUndefined();
   expect(illustrationKey({ kind: "__proto__" })).toBeUndefined();
   const native = illustration("cloud");

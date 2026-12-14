@@ -167,14 +167,18 @@
     if (!job) return false;
     const picking = job.op === 'harvest' || (job.op === 'feed' && job.plant);
     switch (kind) {
+      case 'pump':
+      case 'snowman':
       case 'bridge': return job.op === 'water';
       case 'swing': return job.op === 'shift' && job.kind === 'fodder';
       case 'cart': return picking || job.op === 'unload';
       case 'magic': return !!job.prospect;
+      case 'farm':
       case 'mill': return picking;
       case 'letter': return picking && (job.kind === 'bed' || job.kind === 'plant');
       case 'build': return job.op === 'feed';
       case 'tent': return job.op === 'shift' && job.step === job.total;
+      case 'factory':
       case 'lantern': return job.op === 'shift';
       default: return false;
     }

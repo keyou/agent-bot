@@ -4,14 +4,16 @@ import { decode, type Blueprint, type Family } from "./Blueprint.js";
 
 // Visuals are shared by kind. The cabinet remains the authority for ownership,
 // timestamps, growth, drops and placement of each individual piece.
-const subjects = {
-  rabbit: "animal",
+const pieces = {
+  rabbit: "animal", deer: "animal",
   plant: "plant", pine: "plant", grass: "plant", bloom: "plant", flowers: "plant",
-  radish: "plant", tomato: "plant",
+  fir: "plant", bouquet: "plant",
   bridge: "object", build: "object", cart: "object", lantern: "object", letter: "object",
   magic: "object", mill: "object", swing: "object", tent: "object",
-  cloud: "plant",
+  farm: "object", factory: "object", pump: "object", snowman: "object",
 } as const satisfies Record<string, Family>;
+const crops = { radish: "plant", tomato: "plant", pumpkin: "plant" } as const;
+const subjects = { ...pieces, ...crops, cloud: "plant" } as const;
 type Key = keyof typeof subjects;
 type Artwork = Extract<Blueprint, { version: 3 }>;
 const loaded = new Map<Key, Artwork>();
@@ -19,11 +21,9 @@ const loaded = new Map<Key, Artwork>();
 export function illustrationKey(piece: { kind: string; crop?: string }) {
   if (piece.kind === "bed") {
     const crop = piece.crop ?? "radish";
-    return crop === "tomato" || crop === "radish" ? crop : undefined;
+    return Object.hasOwn(crops, crop) ? crop as keyof typeof crops : undefined;
   }
-  const key = piece.kind;
-  if (key === "cloud" || key === "radish" || key === "tomato" || !Object.hasOwn(subjects, key)) return;
-  return key as Key;
+  return Object.hasOwn(pieces, piece.kind) ? piece.kind as keyof typeof pieces : undefined;
 }
 
 export function illustration(key: Key) {

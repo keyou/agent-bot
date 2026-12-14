@@ -1,438 +1,597 @@
 Kaka.define({
-  type: "plant",
   name: "果树",
+  type: "plant",
   use: "plant",
-  draw: (() => {
-    const path = d => new Path2D(d);
+  draw(c, env = {}, r = {}, a = {}) {
+    const barkInk = "#492b24";
+    const leafInk = "#354423";
+    const appleInk = "#662a2b";
+    const flowerInk = "#6f4449";
+    const brassInk = "#50381f";
     const tau = Math.PI * 2;
-    const clamp = n => Math.max(0, Math.min(1, n));
-    const smooth = (a, b, n) => {
-      const u = clamp((n - a) / (b - a));
+    const number = (value, fallback) => Number.isFinite(value) ? value : fallback;
+    const clamp = (value, low = 0, high = 1) => Math.max(low, Math.min(high, value));
+    const lerp = (from, to, u) => from + (to - from) * u;
+    const smooth = (lo, hi, value) => {
+      const u = clamp((value - lo) / (hi - lo));
       return u * u * (3 - 2 * u);
     };
-    const lerp = (a, b, u) => a + (b - a) * u;
-    const finite = (n, fallback) => Number.isFinite(n) ? n : fallback;
-    const grain = n => {
-      const v = Math.sin(n * 127.1 + 37.7) * 43758.5453;
-      return v - Math.floor(v);
-    };
-    const mix = (a, b, u) => {
-      const x = parseInt(a.slice(1), 16);
-      const y = parseInt(b.slice(1), 16);
-      const ch = k => Math.round(lerp((x >> k) & 255, (y >> k) & 255, u));
-      return `rgb(${ch(16)},${ch(8)},${ch(0)})`;
-    };
 
-    const boughs = [
-      { x: 122, y: 173, side: -1, bark: path("M126 181 C111 174 100 171 92 159 C84 148 82 139 69 133 C58 129 51 123 47 112 C55 121 63 121 72 124 C73 114 66 106 63 100 C73 105 78 113 81 127 C93 133 96 149 107 155 C115 161 123 163 131 169 Z"), seam: path("M121 173 C98 161 100 148 84 136 C77 131 66 128 59 124"), twigs: path("M70 116 Q55 107 53 93 Q56 96 58 100 M91 142 Q97 127 90 112 Q88 107 90 101 M94 127 Q100 121 102 116") },
-      { x: 124, y: 146, side: 0, bark: path("M120 154 C110 137 114 124 121 109 C127 95 128 82 123 71 C131 76 135 84 134 95 C140 90 144 82 151 80 C146 86 145 94 133 102 C131 119 119 126 132 147 Z"), seam: path("M122 143 C115 120 137 101 128 81"), twigs: path("M120 119 Q108 109 107 94 Q107 88 103 84 M134 99 Q147 95 154 90 M128 84 Q131 72 127 63") },
-      { x: 156, y: 166, side: 1, bark: path("M149 169 C162 158 166 140 182 132 C195 125 206 128 217 112 C215 126 206 132 196 135 C206 137 213 134 219 130 C216 138 204 143 188 140 C175 145 169 166 155 175 Z"), seam: path("M158 164 C169 151 173 136 191 135 Q205 133 211 124"), twigs: path("M179 139 Q180 123 189 117 Q195 112 196 105 M191 117 Q187 110 189 104 M207 132 Q217 126 224 128") }
-    ];
-    const trunk = path("M87 223 C96 217 109 219 115 207 C120 195 115 189 123 176 C131 163 123 155 118 148 C111 138 112 127 118 117 C117 133 125 141 134 147 C147 157 161 144 166 137 C175 127 186 125 196 115 C194 125 184 130 179 140 C172 154 167 164 154 172 C141 179 135 182 135 198 C135 213 149 219 164 222 C153 226 140 220 126 222 C112 222 98 225 87 223 Z M137 169 C145 168 156 162 162 153 C152 159 144 159 137 154 C135 160 138 164 137 169 Z");
-    const trunkLight = path("M96 221 C114 215 121 209 121 194 C121 179 137 174 132 158 C131 152 124 147 122 140 C136 153 142 161 136 173 C129 187 127 195 129 204 C132 214 143 219 151 222 C133 215 129 221 119 217 C114 215 106 222 96 221 Z");
-    const grainLines = [
-      "M103 221 C121 217 117 207 123 200 C126 196 127 189 127 184",
-      "M115 220 C130 216 119 207 128 202",
-      "M144 220 C134 214 131 205 133 198",
-      "M123 176 C127 169 127 163 124 157",
-      "M130 176 C135 168 134 163 132 159",
-      "M145 174 C162 167 168 152 174 143",
-      "M154 159 C167 153 173 134 184 129",
-      "M136 151 Q149 158 161 147"
-    ].map(path);
-    const knot = path("M131 177 C133 182 129 185 128 190 C127 196 120 196 120 190 C120 185 125 182 131 177 Z");
-    const knotRing = path("M128 181 C130 186 125 188 125 192 C121 191 123 186 128 181 Z");
+    const stage = r.stage || "fruit";
+    const action = r.action || "idle";
+    const phase = clamp(number(r.phase, stage === "fruit" ? 1 : 0));
+    const time = number(r.time, 0);
+    const t = time % 36000;
+    const wind = clamp(number(env.wind, 0.16));
+    const raining = Boolean(env.rain || env.sky === "rain");
+    const snowing = Boolean(env.snow || env.sky === "snow");
+    const hour = number(env.hour, 12);
+    const night = env.night ?? (hour < 6 || hour >= 19);
+    const sun = !night && !raining && !snowing && Boolean(env.sun || env.sky === "sun");
+    const cold = smooth(9, 21, 16 - number(env.temperature, 18));
+    const water = raining ? 0.58 + 0.39 * wind : snowing ? 0.27 : 0.10;
+    let wet = water;
+    let actionAge = 1.65 * phase;
 
-    const crowns = [
-      [0, 70, 90, -34, "M-46 9 C-53 1-48-9-39-13 C-40-23-28-30-19-27 C-17-37-3-39 5-33 C16-39 28-32 29-23 C42-25 50-14 47-4 C54 5 48 16 37 19 C31 29 19 30 10 25 C2 32-12 30-18 24 C-32 28-43 20-46 9Z",
-        [[-29,-14,22,12,-2.54],[-16,-21,21,12,-1.99],[9,-22,24,12,-.68],[25,-7,21,10,-.26],[-29,5,17,9,2.78]]],
-      [1, 129, 67, -40, "M-47 11 C-53 3-48-8-38-12 C-38-24-28-31-17-29 C-13-39 0-45 11-37 C18-40 30-34 31-26 C43-25 48-15 44-6 C54 2 48 16 38 19 C30 28 17 31 9 25 C-3 35-14 31-22 25 C-33 28-43 22-47 11Z",
-        [[-29,-12,22,11,-2.47],[-10,-24,19,10,-1.69],[5,-23,22,11,-1.08],[18,-18,22,11,-.61],[24,2,21,11,.11]]],
-      [2, 178, 86, -34, "M-44 5 C-49-5-43-14-34-18 C-34-28-23-34-14-29 C-6-40 11-37 17-29 C29-33 40-26 41-17 C51-13 55-3 48 6 C52 17 43 27 32 25 C26 34 12 32 5 27 C-6 35-18 30-24 24 C-37 25-46 16-44 5Z",
-        [[-13,-18,23,11,-1.4],[8,-20,22,11,-.81],[24,-12,19,11,-.36],[30,2,19,10,.18]]],
-      [0, 63, 124, -29, "M-41 4 C-46-6-36-17-28-19 C-24-27-13-29-5-25 C4-34 16-32 22-26 C36-28 45-21 45-11 C57-4 53 8 43 13 C41 23 28 31 18 25 C7 36-8 30-13 23 C-25 27-35 21-35 14 C-42 13-45 8-41 4Z",
-        [[-27,-6,22,13,-2.77],[-18,-15,21,11,-2.12],[2,-18,23,12,-1.13],[24,-10,21,12,-.51],[-17,14,20,11,2.94],[18,17,24,13,.57]]],
-      [1, 119, 105, -32, "M-38 6 C-45-1-39-13-30-16 C-29-26-18-30-10-26 C0-36 13-34 19-27 C31-30 44-24 44-15 C53-12 57-1 51 5 C58 17 47 25 38 24 C32 34 19 38 9 30 C0 37-13 35-20 26 C-30 29-39 19-38 6Z",
-        [[-24,-15,22,12,-2.41],[-7,-19,22,12,-1.76],[13,-18,25,13,-.89],[29,-10,19,10,-.38],[-21,11,18,10,2.99],[9,19,21,12,1.03]]],
-      [2, 191, 121, -27, "M-42 4 C-48-6-41-17-31-17 C-29-26-18-30-10-24 C-1-33 11-33 17-26 C27-29 39-23 39-14 C48-9 48 1 42 8 C47 17 37 27 27 25 C20 33 8 32 0 27 C-9 36-22 30-27 23 C-38 24-44 15-42 4Z",
-        [[-22,-13,21,12,-2.38],[-3,-17,23,13,-1.29],[15,-17,23,12,-.73],[26,-5,21,11,-.24],[17,16,22,12,.65],[-19,19,21,12,1.72]]]
-    ].map(([branch, x, y, top, d, leaves]) => ({ branch, x, y, top, edge: path(d), leaves }));
+    if (a.state) {
+      const state = a.state;
+      const previous = number(state.treeTime, time);
+      const dt = clamp(number(a.dt, time - previous), 0, 0.25);
+      if (state.treeAction !== action || state.treeStage !== stage || time < previous) {
+        state.treeActionStart = time;
+      }
+      wet = lerp(clamp(number(state.treeWet, water)), water, 1 - Math.exp(-3.4 * dt));
+      actionAge = Math.max(0, time - number(state.treeActionStart, time));
+      state.treeTime = time;
+      state.treeWet = wet;
+      state.treeStage = stage;
+      state.treeAction = action;
+    }
 
-    const leaf = path("M0 0 C4-2 7-7 11-7 L13-8 14-7 Q18-8 20-6 L22-6 23-4 Q26-3 28-2 C25 0 25 2 23 2 L22 4 20 4 Q17 7 14 6 L12 7 Q5 6 0 0Z");
-    const leafFold = path("M0 0 C8 1 18-2 28-2 C23 2 21 4 17 5 C9 10 4 4 0 0Z");
-    const leafVeins = path("M1 0 Q14 1 26-2 M7 0 Q8-3 12-5 M12 0 Q15-4 18-5 M18-1 L22-4 M9 0 Q11 3 15 4 M15 0 L21 2");
-    const leafRim = path("M4-3 Q8-7 12-7 M15-7 Q20-7 23-4");
-    const apple = path("M0-12 C-5-13-9-17-14-12 C-21-5-16 6-12 12 C-8 18-4 17 0 16 C5 18 9 17 13 12 C19 4 20-8 14-12 C8-17 5-13 0-12Z");
-    const appleDimple = path("M-9-12 Q-4-10 0-11 Q4-11 10-13 Q6-8 0-8 Q-5-8-9-12Z");
-    const appleGlint = path("M-13-6 C-12-11-7-12-4-9 C-9-9-11-5-12-2 Q-14-2-13-6Z");
-    const appleRim = path("M15 3 C14 10 9 15 5 15");
-    const stem = path("M0-10 Q-1-16 3-23");
-    const petal = path("M0 2 C-4-1-6-6-8-11 C-10-16-7-21-3-20 C-1-20 0-18 2-20 C7-22 11-16 9-11 C8-5 4-1 0 2Z");
-    const petalFold = path("M0 1 C3-5 7-12 7-17 Q10-14 8-10 Q5-3 0 1Z");
-    const petalVeins = path("M0-2 Q-4-9-4-15 M1-3 Q0-11 2-15 M2-3 Q5-8 6-12");
-    const bud = path("M0 4 C-5 1-8-5-4-10 C-1-14 5-13 7-8 C8-3 4 2 0 4Z");
-    const dropShape = path("M0-4 C1-2 3 0 3 2 C3 5-3 5-3 2 C-3 0-1-2 0-4Z");
-    const pip = path("M106 205 C103 195 110 185 123 181 C129 179 138 176 141 180 C149 190 146 207 137 213 C125 220 111 217 106 205Z");
-    const pipSeam = path("M140 181 Q133 188 125 190 Q116 198 117 211");
-    const rootPaths = [
-      "M124 208 C119 214 112 211 106 217 Q100 222 89 222",
-      "M129 211 C138 220 145 214 153 219 Q160 224 170 223",
-      "M125 212 Q123 220 114 223",
-      "M137 214 Q140 221 149 223",
-      "M106 217 Q100 216 97 218 M154 220 Q158 217 164 219"
-    ].map(path);
-    const sites = [
-      [1,128,56,.84,-.16], [0,53,90,.75,-.21], [2,178,76,.78,.17],
-      [3,45,119,.85,-.21], [3,80,135,1.01,.12], [4,109,100,.93,-.12],
-      [4,147,117,.99,.19], [5,194,108,.83,.16], [5,179,145,1.08,-.12],
-      [5,215,130,.68,.15]
-    ];
+    function mix(from, to, u) {
+      const x = parseInt(from.slice(1), 16);
+      const y = parseInt(to.slice(1), 16);
+      const channels = [16, 8, 0].map(shift =>
+        Math.round(lerp((x >> shift) & 255, (y >> shift) & 255, u))
+          .toString(16).padStart(2, "0")
+      );
+      return `#${channels.join("")}`;
+    }
 
-    return function draw(c, env = {}, r = {}, a = {}) {
-      const t = finite(r.time, 0);
-      const phase = clamp(finite(r.phase, 1));
-      const stage = r.stage || "fruit";
-      const action = r.action || "idle";
-      const dt = Math.max(0, Math.min(.1, finite(a.dt, 1 / 60)));
-      const memory = a.state && (a.state.appleTree ||= {});
-      const near = (env.kakaPresent && finite(env.kakaDistance, Infinity) < 90) || env.hover;
-      function signal(key, target, speed) {
-        if (!memory) return target;
-        const old = finite(memory[key], target);
-        return memory[key] = lerp(old, target, 1 - Math.exp(-dt * speed));
-      }
-      const night = signal("night", +!!env.night, 3);
-      const wet = signal("wet", +(env.rain === true || env.sky === "rain"), 4);
-      const snow = signal("snow", +(env.snow === true || env.sky === "snow"), 2);
-      const sun = signal("sun", +(env.sun === true || env.sky === "sun" || !env.sky), 4) * (1 - night);
-      const regard = signal("regard", +!!near, 4);
-      const wind = signal("wind", clamp(finite(env.wind, 0)), 4);
-      const bloom = signal("bloom", +(action === "bloom"), 4);
-      const dropping = signal("drop", +(action === "drop"), 6);
-      if (memory && (memory.action !== action || t < memory.start)) {
-        memory.action = action;
-        if (action === "drop" || !Number.isFinite(memory.start) || t < memory.start) memory.start = t;
-      }
-      const elapsed = memory ? Math.max(0, t - finite(memory.start, t)) : (t % 3 + 3) % 3;
-      const release = clamp((elapsed - .16) / 1.1);
-      const wave = t % 12 * tau / 12;
-      const gust = .59 * Math.sin(wave * 3) + .28 * Math.sin(wave * 5 - .7) + .13 * Math.sin(wave * 11 + .8);
-      const juvenile = stage === "sprout" ? smooth(.06, .98, phase) : 1;
-      const seedling = stage === "root" ? 1 : stage === "sprout" ? 1 - smooth(.10, .58, phase) : 0;
-      const tree = stage === "root" ? 0 : stage === "sprout" ? smooth(0, .40, phase) : 1;
-      const dry = stage === "wilt" ? smooth(.02, .94, phase) : +(stage === "fall");
-      const ripe = stage === "fruit" ? smooth(.05, .89, phase) : (stage === "wilt" || stage === "fall" ? 1 : 0);
-      const weight = clamp(finite(r.growth, 1));
-      const size = lerp(.38, .978 + weight * .022, juvenile);
-      const sag = (ripe * .05 + snow * .058 + dry * .046) * juvenile;
-      const recoil = dropping * Math.sin(23 * Math.max(0, elapsed - .15)) * Math.exp(-5 * Math.max(0, elapsed - .15));
-      const angles = boughs.map(({ side }, i) => side * sag
-        + (.009 + .040 * wind) * (.66 * Math.sin(wave * 3 - i * .77) + .34 * gust)
-        + recoil * (i === 2 ? .047 : .013));
+    const light = (color, strength = 0.32) =>
+      night ? mix(color, "#453640", strength) : color;
+    const sheen = night ? 0.36 : sun ? 0.90 : raining ? 0.70 : 0.67;
 
-      function gradient(x1, y1, x2, y2, ...colors) {
-        const g = c.createLinearGradient(x1, y1, x2, y2);
-        colors.forEach((color, i) => g.addColorStop(i / (colors.length - 1), color));
-        return g;
-      }
-      function radial(x, y, radius, ...colors) {
-        const g = c.createRadialGradient(x, y, 0, x, y, radius);
-        colors.forEach((color, i) => g.addColorStop(i / (colors.length - 1), color));
-        return g;
-      }
-      function paint(p, fill, stroke, width = 1, rule = "nonzero") {
-        if (fill) {
-          c.fillStyle = fill;
-          c.fill(p, rule);
-        }
-        if (stroke) {
-          c.strokeStyle = stroke;
-          c.lineWidth = width;
-          c.stroke(p);
-        }
-      }
-      function dot(x, y, rx, ry, color, angle = 0) {
-        const p = new Path2D();
-        p.ellipse(x, y, rx, ry, angle, 0, tau);
-        paint(p, color);
-      }
-      function at(x, y, angle, sx, sy, fn) {
-        c.save();
-        c.translate(x, y);
-        c.rotate(angle);
-        c.scale(sx, sy);
-        fn();
-        c.restore();
-      }
-      function alpha(amount, fn) {
-        if (amount <= .002) return;
-        c.save();
-        c.globalAlpha *= clamp(amount);
-        fn();
-        c.restore();
-      }
-      function branch(i, fn) {
-        const b = boughs[i];
-        const scale = i === 1 ? lerp(.77, 1, juvenile) : lerp(.42, 1, juvenile);
-        at(b.x, b.y, angles[i], scale, scale, () => {
-          c.translate(-b.x, -b.y);
-          fn();
-        });
-      }
-      function water(x, y, size, angle, opacity) {
-        alpha(opacity, () => at(x, y, angle, size, size, () => {
-          paint(dropShape, gradient(-2,-3,2,4,"#c4f7ef80","#7bb8c346","#173f62ab"), "#dbffff83", .41);
-          dot(-.9, .1, .54, 1.03, "#effff9da", -.23);
-          dot(.9, 2.7, .66, .42, "#bffceac4");
-        }));
-      }
-      function blade(x, y, l, w, angle, shade, old, seed, bead = false) {
-        at(x, y, angle, l / 28, w / 15, () => {
-          const light = old > .5 ? "#d0a45e" : shade ? "#9abe5b" : "#c4d981";
-          const middle = old > .5 ? "#a6673e" : shade ? "#528c55" : "#659f57";
-          const edge = old > .5 ? "#633e38" : "#204b42";
-          paint(leaf, gradient(1,-8,19,7,mix(light,"#365b65",night),mix(middle,"#21444b",night),mix(edge,"#152e3e",night)), edge, .72);
-          paint(leafFold, gradient(3,0,14,7,"#15433339","#234a4040","#112e3d99"));
-          paint(leafVeins, null, old > .5 ? "#ffd68a9b" : "#e3edac8a", .62);
-          paint(leafRim, null, "#f2fcb9aa", .79);
-          dot(11, -3, 1.1, .48, "#f0f5ba61", -.35);
-          if (bead && wet > .01) {
-            const u = ((t / 1.9 + grain(seed)) % 1 + 1) % 1;
-            water(lerp(6, 30, u * u), lerp(-2.8, 1.5, u), lerp(.5, .69, u), .6, wet * smooth(0,.17,u) * (1 - smooth(.85,1,u)));
-          }
-        });
-      }
+    function linear(x0, y0, x1, y1, stops) {
+      const gradient = c.createLinearGradient(x0, y0, x1, y1);
+      for (const [u, color] of stops) gradient.addColorStop(u, color);
+      return gradient;
+    }
 
-      function drawCrown(o, i) {
-        const loss = stage === "fall" ? smooth(.05 + i * .026, .71 + i * .026, phase) : 0;
-        const leafiness = juvenile * (1 - .24 * dry) * (1 - loss);
-        if (leafiness < .011) return;
-        const autumn = dry * .88;
-        const top = mix(i < 3 ? "#8db960" : "#a3c669", "#bc8a4f", autumn);
-        const mid = mix(i < 3 ? "#397d59" : "#559451", "#8f633e", autumn);
-        const low = mix("#204c48", "#553c39", autumn);
-        const settle = .018 * Math.sin(wave * 7 + i) * (1 + wind);
-        branch(o.branch, () => alpha(smooth(0,.45,leafiness), () => {
-          const s = lerp(.35, 1, leafiness);
-          at(o.x, o.y + 2.4 * dry, settle, s, s * (1 - .08 * dry), () => {
-            paint(o.edge, gradient(-21,-32,12,29,top,mid,low), "#234d44", 1.7);
-            c.save();
-            c.clip(o.edge);
-            paint(o.edge, radial(-13,-22,49,"#eff8a26b","#aada691e","#b5ed7900"));
-            alpha(sun * .7, () => paint(o.edge, radial(-23,-19,39,"#fff7be7c","#fff3a800")));
-            paint(o.edge, gradient(-5,-22,12,32,"#141c4900","#17405230","#102d43a8"));
-            alpha(night, () => paint(o.edge, gradient(0,-34,13,29,"#214b758e","#132a4ab4")));
-            alpha(wet * .55, () => paint(o.edge, gradient(-16,-28,6,29,"#9cdace7a","#071f34a1")));
-            for (let j = 0; j < 13; j++) {
-              const k = 46 * i + j;
-              const x = grain(k) * 78 - 39;
-              const y = grain(k + 611) * 56 - 29;
-              const p = new Path2D();
-              p.moveTo(x - 5, y + 2);
-              p.bezierCurveTo(x - 1, y - 5, x + 5, y - 5, x + 10, y - 2);
-              p.bezierCurveTo(x + 6, y - 2, x + 2, y, x - 5, y + 2);
-              paint(p, j % 3 ? "#c8e2a42b" : "#112f423c");
-              dot(x + 2, y - 4, .7, .37, "#e6e5b438", -.25);
-            }
-            c.restore();
-            o.leaves.forEach(([x,y,l,w,angle], j) => {
-              const curl = wind * Math.sin(wave * 9 - i * .61 - j * .63) * .065;
-              blade(x,y,l,w * (1 - .27 * dry),angle + curl + dry * .21, j % 3, dry, i * 11 + j, j === 1 || j === 4);
-            });
-            alpha(snow * .93, () => {
-              const h = o.top;
-              const cap = path(`M-56 -48 H46 L41 ${h+12} Q34 ${h+21} 25 ${h+15} Q19 ${h+13} 12 ${h+22} Q8 ${h+28} 1 ${h+23} Q-5 ${h+17} -13 ${h+24} Q-21 ${h+29} -28 ${h+22} Q-36 ${h+26} -49 ${h+20}Z`);
-              c.save();
-              c.clip(o.edge);
-              paint(cap, gradient(-6,h,0,h+26,mix("#fffdf0","#789dbd",night),mix("#e4f2f3","#547b9b",night),mix("#9fc5d4","#395976",night)));
-              c.restore();
-            });
-          });
-        }));
-      }
+    function radial(x, y, radius, stops) {
+      const gradient = c.createRadialGradient(x, y, 0, x, y, radius);
+      for (const [u, color] of stops) gradient.addColorStop(u, color);
+      return gradient;
+    }
 
-      function blossom(open, id) {
-        const disk = .24 + .76 * open;
-        dot(1, 3, 13 * disk, 9 * disk, "#22384856", .08);
-        at(0, 0, -.19 + id * .38, 1, .86, () => {
-          for (let j = 0; j < 5; j++) {
-            const v = grain(id * 6 + j);
-            at(0, 0, j * tau / 5 + .14 * v, .78 + .18 * v, disk * (.87 + .15 * v), () => {
-              paint(petal, gradient(-5,-19,4,3,mix("#fff9e9","#ffddba",night),mix("#f9d4de","#ce91af",night),mix("#b96184","#783f76",night)), "#824f6b8c", .75);
-              paint(petalFold, gradient(6,-16,1,1,"#fff8f180","#b752884b"));
-              paint(petalVeins, null, "#fff4e67a", .58);
-            });
-          }
-          dot(0, .5, 5.25, 4.7, radial(-1,-1,7,"#fff3a1","#d9a457","#85455c"));
-          const threads = new Path2D();
-          const pollen = new Path2D();
-          for (let j = 0; j < 10; j++) {
-            const angle = j * tau / 10 + .23;
-            const d = (3.7 + 2.7 * grain(80 + id * 11 + j)) * (.73 + .27 * open);
-            const x = Math.cos(angle) * d, y = Math.sin(angle) * d;
-            threads.moveTo(x * .28, y * .28);
-            threads.quadraticCurveTo(x * .58 - .8, y * .6, x, y);
-            pollen.moveTo(x + .85, y);
-            pollen.ellipse(x, y, .85, .58, angle, 0, tau);
-          }
-          paint(threads, null, "#794952", .62);
-          paint(pollen, mix("#ffdf8e","#ffe8a8",night));
-          dot(-.4, .3, 1.25, 1.07, "#d4e3a5");
-        });
+    function draw(d, fill, edge = null, width = 2.4) {
+      const path = typeof d === "string" ? new Path2D(d) : d;
+      if (fill) {
+        c.fillStyle = fill;
+        c.fill(path);
       }
-
-      function pome(maturity, old, id, attached) {
-        const red = smooth(.08,.88,maturity);
-        if (attached) {
-          paint(stem, null, "#453c36", 2.5);
-          paint(stem, null, "#b5ab6b", .79);
-          blade(2,-19,13,6,-.64 + .26 * old,1,old,id);
-          dot(2,0,17,16,"#18353d3d");
-        }
-        const blush = mix("#b5cf73", "#ff9b69", red);
-        const skin = mix("#619245", "#dd4b49", red);
-        const shade = mix("#335c47", "#7e294b", red);
-        paint(apple, gradient(-12,-13,12,19,blush,skin,mix(shade,"#553343",night * .68)), "#572d42", 1.1);
-        c.save();
-        c.clip(apple);
-        paint(apple, radial(-8,-8,27,"#fff3bfa1","#ff825b36","#6b234100"));
-        paint(apple, gradient(8,-12,-2,16,"#652d4f00","#69174436","#3b1d4a82"));
-        alpha(night * .85, () => paint(apple, radial(-3,-5,29,"#ffd08ca9","#ff803c42","#9b3a2600")));
-        alpha(old * .63, () => paint(apple, gradient(-4,-12,8,15,"#c68f4f66","#5c382e7b")));
-        for (let j = 0; j < 16; j++) {
-          const k = 19 * id + j;
-          dot(grain(k + 233) * 31 - 16, grain(k + 533) * 28 - 13, .38 + grain(k) * .41, .38, j % 3 ? "#ffe4ad87" : "#873b4e6b", -.48);
-        }
-        c.restore();
-        paint(appleDimple, "#6530328f");
-        alpha(.53 + .33 * sun + .14 * wet, () => paint(appleGlint, "#fff3cdb9"));
-        paint(appleRim, null, "#ffa899a2", .91);
-        if (attached && wet > .02) {
-          const u = ((t * .62 + grain(id + 34)) % 1 + 1) % 1;
-          water(lerp(10,13,u), lerp(-8,10,u*u), .44, -.14, wet * Math.sin(Math.PI * u));
-        }
+      if (edge) {
+        c.strokeStyle = edge;
+        c.lineWidth = width;
+        c.stroke(path);
       }
+    }
 
-      function drawSeed() {
-        const up = stage === "root" ? phase : 1;
-        const shoot = smooth(.27,1,up);
-        alpha(seedling, () => {
-          at(126,223,0,lerp(.49,1,up),lerp(.56,1,up), () => {
-            c.translate(-126,-223);
-            rootPaths.forEach((p,j) => {
-              paint(p,null,"#47383a",j < 2 ? 3.7 : 2);
-              paint(p,null,j < 2 ? "#bb946b" : "#d2ae7d",j < 2 ? 2.1 : 1.1);
-            });
-          });
-          alpha(shoot, () => at(127,190,0,1,lerp(.09,1,shoot), () => {
-            const bend = .8 + wind * gust * 2;
-            const stemPath = path(`M0 1 C-6 -13 ${5+bend} -21 ${bend-1} -39`);
-            paint(stemPath,null,"#33594a",4.2);
-            paint(stemPath,null,"#b8cb81",1.7);
-            blade(bend-1,-36,24,13,-2.6+gust*.09,0,0,14,true);
-            blade(bend-1,-39,21,11,-.83+gust*.12,1,0,15);
-          }));
-          paint(pip,gradient(110,181,142,216,mix("#f4cd8e","#a18677",night),"#ae6849","#522f3c"),"#4a3136",1.45);
-          paint(pipSeam,null,"#f1c58cae",1.34);
-          paint(path("M117 185 C115 190 107 194 109 202 Q110 190 117 185Z"),"#ffe3a38e");
-          dot(121,205,5,2.3,"#ad684c62",.12);
-        });
-      }
+    function stroke(d, color, width) {
+      draw(d, null, color, width);
+    }
 
-      function drawSites() {
-        sites.forEach(([b,x,y,s,angle], i) => branch(crowns[b].branch, () => {
-          const pulse = Math.sin(wave * 7 - i * .73);
-          const sway = angle + pulse * (.035 + .055 * wind);
-          const opening = stage === "flower" ? smooth(.037 * (i % 5), .68 + .024 * (i % 5), phase) : 1;
-          const flowers = stage === "flower" ? 1 : stage === "fruit" ? 1-smooth(.03,.44,phase+i*.008) : 0;
-          const open = clamp(opening * (.91 + .09 * bloom) + .17 * bloom);
-          const survivor = i === 4 || i === 8;
-          const off = stage === "fall" ? clamp((phase - (i === 4 ? .10 : .31)) / .51) : i === 8 ? release * smooth(.035,.25,dropping) : 0;
-          const color = Math.max(.12, ripe - .12 * grain(i));
-          const fruit = stage === "fruit" ? smooth(.035 + i*.007,.61,phase)
-            : stage === "wilt" ? (survivor ? 1 : 1-smooth(.15+i*.022,.83,phase))
-            : stage === "fall" && survivor ? 1 : 0;
-          const body = s * lerp(.41,1,color) * (1 - .18 * dry) * lerp(.92,1,weight);
-          alpha(flowers, () => at(x,y-3,sway,s,s,() => {
-            alpha(night * (.62 + .16 * regard), () => dot(0,0,25,23,radial(0,0,25,"#ffbf726b","#ffb46729","#ffb46700")));
-            alpha(1 - smooth(.04,.41,open), () => paint(bud,gradient(-4,-11,5,4,"#ffe1df","#db839e","#6d4869"),"#684859",.8));
-            alpha(smooth(.02,.38,open), () => blossom(open,i));
-          }));
-          alpha(fruit * (1 - smooth(.73,1,off)), () => {
-            const side = i % 2 ? 1 : -1;
-            const fx = x + (side * 14 + gust * 8) * off * off;
-            const fy = lerp(y,207,Math.pow(off,1.64));
-            at(fx,fy-14*body,sway + side * off * 2.7,body,body,() => {
-              c.translate(0,14);
-              alpha(night * (.70 + .16 * regard) * (1-off), () => dot(0,0,28,26,radial(0,-3,28,"#ffba7a69","#fc9b5340","#fc9b5300")));
-              pome(color,dry,i,off < .025);
-            });
-          });
-          const shed = stage === "fall" ? clamp((phase - .03 - i*.046) / .53)
-            : stage === "flower" && (i === 2 || i === 5 || i === 7) ? clamp(release - i * .015) : 0;
-          alpha(smooth(0,.06,shed) * (1 - smooth(.74,1,shed)) * (stage === "fall" ? 1 : dropping), () => {
-            const z = i % 2 ? -1 : 1;
-            const px = x + z * 12 * Math.sin(shed * 4.5) + wind * shed * 10;
-            const py = lerp(y+10,211,Math.pow(shed,1.45));
-            if (stage === "fall") blade(px,py,12+i%3*2,6+2*Math.abs(Math.cos(shed*10)),z*shed*7,0,1,i);
-            else at(px,py,z*shed*7,.31 + .16 * Math.abs(Math.cos(shed*12)),.39,() => paint(petal,gradient(-4,-16,6,0,"#fff1eb","#dc92ab"),"#b56a885c",.8));
-          });
-        }));
-      }
+    function oval(x, y, rx, ry, color, angle = 0, edge = null, width = 1.5) {
+      const path = new Path2D();
+      path.ellipse(x, y, rx, ry, angle, 0, tau);
+      draw(path, color, edge, width);
+    }
 
+    function at(x, y, angle, sx, sy, paint) {
       c.save();
-      c.lineJoin = "round";
-      c.lineCap = "round";
-      drawSeed();
-      alpha(tree, () => {
-        c.translate(128,224);
-        c.scale(size,size);
-        c.transform(1,0,-(.009 + .023 * wind) * gust,1,0,0);
-        c.translate(-128,-224);
+      c.translate(x, y);
+      c.rotate(angle);
+      c.scale(sx, sy);
+      paint();
+      c.restore();
+    }
 
-        crowns.slice(0,3).forEach(drawCrown);
-        boughs.forEach((b,i) => branch(i, () => {
-          paint(b.twigs,null,mix("#594238","#303443",night),2.6);
-          paint(b.twigs,null,"#ce9c6c8e",.88);
-          paint(b.bark,gradient(106,100,136,177,mix("#bb9366","#695365",night),mix("#8a5e47","#4f424e",night),mix("#57393b","#313144",night)),"#443438",1.25);
-          paint(b.seam,null,"#edb88477",1.25);
-          alpha(snow * dry, () => paint(b.seam,null,mix("#e9f4f1","#759cba",night),2.25));
-        }));
-        paint(trunk,gradient(102,174,155,191,mix("#dbad74","#837071",night),mix("#ad7550","#655061",night),mix("#6d473d","#403746",night),mix("#966748","#605066",night)),"#493439",1.22,"evenodd");
+    function wood(x0, y0, x1, y1) {
+      return linear(x0, y0, x1, y1, [
+        [0, light("#ffe0a9")], [0.28, light("#dda568")],
+        [0.57, light("#ac6d47")], [0.85, light("#69443e")],
+        [1, light("#987064", 0.19)]
+      ]);
+    }
+
+    const blade = new Path2D(`
+      M 0 0 C 6 -15 21 -23 39 -18
+      Q 44 -17 42 -13 C 35 -1 17 8 0 0 Z
+    `);
+
+    function leaf(autumn = 0) {
+      const upper = light(mix("#ecf4ad", "#ffe2a0", autumn));
+      const middle = light(mix("#8eb952", "#dfa252", autumn));
+      const edge = light(mix("#4b6832", "#8d5840", autumn));
+      const outline = mix(leafInk, "#634128", autumn);
+      draw(blade, linear(13, -18, 25, 6, [[0, upper], [0.49, middle], [1, edge]]), outline, 3.6);
+      c.save();
+      c.clip(blade);
+      draw(`M 1 0 Q 16 -6 40 -15 Q 27 4 5 4 Z`, "rgba(63,61,32,0.18)");
+      stroke(`M 3 -1 Q 18 -7 33 -13`, "rgba(255,247,204,0.59)", 1.6);
+      if (snowing && autumn < 0.5) {
+        draw(`M 0 -15 Q 21 -32 43 -21 L 45 -14
+          Q 39 -10 33 -14 Q 27 -11 21 -13 Q 12 -8 4 -10 Z`,
+          light("#f3eee5", 0.26));
+      }
+      c.restore();
+    }
+
+    c.save();
+    c.lineCap = "round";
+    c.lineJoin = "round";
+
+    if (stage === "root") {
+      const extension = smooth(0, 1, phase);
+      at(128, 222, 0, 0.90 + 0.10 * extension, 0.74 + 0.26 * extension, () => {
+        c.translate(-128, -222);
+        const tap = `M 126 195 C 119 202 122 213 115 221`;
+        const side = `M 122 207 Q 114 206 110 212 M 122 204 Q 133 205 136 215`;
+        stroke(side, barkInk, 3.5);
+        stroke(tap, barkInk, 5.6);
+        stroke(side, light("#d6af82"), 1.5);
+        stroke(tap, light("#ffe3b6"), 3.5);
+        const seed = new Path2D(`
+          M 105 179 C 109 169 123 162 136 167
+          C 148 171 154 182 149 191 C 144 201 130 203 117 197
+          C 107 193 102 186 105 179 Z
+        `);
+        draw(seed, wood(109, 169, 146, 199), barkInk, 4.2);
         c.save();
-        c.clip(trunk,"evenodd");
-        paint(trunkLight,gradient(112,182,143,201,"#f8d196c4","#d19a6491","#c1875430"));
-        paint(trunk,radial(147,154,25,"#382c406e","#402e4000"),null,1,"evenodd");
-        grainLines.forEach((p,j) => paint(p,null,j%3 ? "#603d3c82" : "#ffe2a891",j%3 ? .86 : 1.19));
-        for (let i=0; i<37; i++) {
-          const x = lerp(109,145,grain(i + 63));
-          const y = lerp(150,221,grain(i + 48));
-          dot(x,y,.39 + .43 * grain(i),.59 + grain(i),i%2 ? "#ffe0a967" : "#5e3b4358",.24);
+        c.clip(seed);
+        draw(`M 128 166 C 117 173 115 183 121 191
+          Q 129 200 141 198 L 136 202 Q 119 203 113 191
+          C 107 178 117 169 124 166 Z`, light("#ffe5b4"));
+        stroke(`M 130 166 Q 116 177 122 188 Q 126 195 136 197`, light("#80513d"), 2.1);
+        stroke(`M 109 181 Q 112 173 120 171`, light("#fff1d3"), 2.6);
+        if (snowing) {
+          draw(`M 106 170 Q 127 157 145 169 L 146 175
+            Q 137 178 131 173 Q 122 176 116 173 Z`, light("#f5f0e7"));
         }
-        paint(knot,"#633d40","#e4b47a",1);
-        paint(knotRing,gradient(122,183,131,191,"#321f32","#a26b55"),"#bf8a63",.67);
         c.restore();
-        alpha(regard * smooth(.43,.92,juvenile) * (1-.63*dry), () => {
-          const reach = smooth(.10,.87,regard);
-          blade(124,191,8+8*reach,7,-2.45-.61*reach+.05*Math.sin(wave*6),0,0,94,true);
-          blade(124,191,5+6*reach,5,-1.22+.63*reach,1,0,95);
-        });
-
-        crowns.slice(3).forEach((o,i) => drawCrown(o,i+3));
-        if (stage === "sprout") {
-          alpha(1 - smooth(.47,.90,juvenile), () => {
-            branch(1, () => {
-              blade(128,88,42,22,-2.10 + wind * gust * .11,0,0,61,true);
-              blade(128,88,44,23,-.57 - .12 * bloom,1,0,62,true);
-              at(126,70,.13,.69,.69,()=>paint(bud,gradient(-5,-11,6,5,"#efe3b0","#a9bc77","#427955"),"#3f6450",.85));
-            });
-            branch(0, () => blade(79,127,37,20,-2.68,1,0,63,true));
-            branch(2, () => blade(180,134,38,20,-.35,0,0,64,true));
-          });
-        }
-        drawSites();
       });
       c.restore();
-    };
-  })()
+      return;
+    }
+
+    if (stage === "sprout") {
+      const grow = smooth(0, 1, phase);
+      const flutter = (0.035 + 0.10 * wind) * Math.sin(t * 2.5);
+      at(125, 222, 0, 0.73 + 0.27 * grow, 0.61 + 0.39 * grow, () => {
+        c.translate(-125, -222);
+        draw(`M 108 217 C 123 207 114 192 117 173 C 118 162 123 151 122 137
+          Q 122 132 126 132 Q 131 132 132 139 C 133 154 126 165 126 177
+          C 125 193 129 207 138 216 Q 143 219 137 221
+          Q 130 221 125 218 Q 119 218 113 222 Q 103 222 108 217 Z`,
+          linear(112, 147, 138, 218, [
+            [0, light("#bbd37b")], [0.44, light("#cca068")],
+            [0.76, light("#9c6344")], [1, light("#65463e")]
+          ]),
+          linear(121, 137, 126, 217, [[0, leafInk], [0.68, barkInk], [1, barkInk]]), 4.1);
+        stroke(`M 119 209 Q 123 201 121 186`, light("#efbf85"), 2.1);
+        at(125, 140, -0.92 + 0.55 * flutter, 0.50 + grow * 0.28, 0.53 + grow * 0.29, () => leaf());
+        at(127, 155, -0.24 + flutter, 1.14, 1.10, () => leaf());
+        at(122, 168, 0.17 + 0.85 * flutter, -1.19, 1.18, () => leaf());
+      });
+      c.restore();
+      return;
+    }
+
+    const autumn = stage === "fall" ? 1 : stage === "wilt" ? 0.38 + 0.62 * smooth(0, 1, phase) : 0;
+    const blooming = stage === "flower" || (action === "bloom" && stage !== "fall");
+    const bloom = action === "bloom" ? clamp(0.13 + actionAge / 1.62) : 0.21 + 0.79 * phase;
+    const fruitGrowth = stage === "fruit" ? 0.61 + 0.39 * smooth(0, 0.88, phase) : 1;
+    const growth = 0.94 + 0.06 * clamp(number(r.growth, 1));
+    const lean = (0.010 + 0.025 * wind) * Math.sin(t * 1.62)
+      + 0.005 * wind * Math.sin(t * 3.3 - 0.8);
+
+    const crowns = [
+      {
+        pivot: [117, 158], center: [67, 117], lamp: [49, 72], side: -1,
+        colors: ["#e7efad", "#9bc66c", "#5d8a45", "#3b542d"],
+        edge: "#304122",
+        shape: `M 31 114 C 22 110 18 100 21 90 C 24 81 32 75 41 74
+          C 45 62 57 56 70 59 C 79 60 85 66 89 72 C 101 70 113 77 118 87
+          C 124 96 121 107 118 114 C 124 126 117 140 103 145
+          C 92 150 82 147 75 142 C 63 147 46 143 39 134 C 34 128 33 122 31 114 Z`,
+        shade: `M 17 104 C 33 121 47 114 56 119 C 72 121 76 135 99 130
+          Q 120 126 127 110 L 132 157 L 13 157 Z`,
+        gleam: `M 27 94 Q 31 83 44 79 C 49 68 60 63 70 66`,
+        rim: `M 43 133 Q 55 143 72 137 M 83 142 Q 101 149 113 135`,
+        snow: `M 20 76 Q 48 46 74 54 Q 89 57 99 72 L 95 80
+          C 92 85 83 83 79 79 C 72 77 69 85 62 81 C 55 79 51 84 47 84
+          Q 35 82 30 91 Q 24 91 20 88 Z`,
+        dew: [[39, 99], [77, 84]],
+        limb: `M 120 165 C 108 158 103 145 92 136 C 80 128 67 129 57 118
+          Q 52 113 56 109 Q 59 106 63 110 C 75 121 90 120 101 128
+          C 111 135 116 148 123 151 Z`,
+        twig: `M 94 132 C 84 121 83 109 85 100 Q 86 97 89 100 Q 87 117 100 130 Z`,
+        branchLight: `M 62 115 Q 72 124 88 126 Q 101 129 108 142`
+      },
+      {
+        pivot: [124, 139], center: [131, 88], lamp: [107, 36], side: 0.28,
+        colors: ["#f8f6c3", "#c4de80", "#83a84a", "#485e32"],
+        edge: "#3a4924",
+        shape: `M 67 77 C 64 65 72 52 83 47 C 84 34 95 25 108 26
+          C 116 17 129 13 140 18 C 150 21 156 28 158 36
+          C 174 35 186 46 186 59 C 196 66 199 81 192 92
+          C 186 104 172 108 158 104 C 150 113 137 117 124 111
+          C 113 117 98 114 90 107 C 76 106 65 94 67 77 Z`,
+        shade: `M 60 81 C 77 95 91 85 102 91 C 123 104 142 99 152 93
+          C 165 87 183 97 199 79 L 205 126 L 62 124 Z`,
+        gleam: `M 90 49 C 92 38 100 32 111 32 C 120 23 134 21 142 26`,
+        rim: `M 96 105 Q 110 113 124 105 M 136 109 Q 147 109 156 101 Q 176 108 187 94`,
+        snow: `M 80 41 Q 102 9 143 12 Q 159 16 168 39 L 157 45
+          C 147 46 142 40 133 43 Q 120 49 112 44 Q 105 43 99 49
+          Q 90 53 85 49 Z`,
+        dew: [[92, 63], [153, 57]],
+        limb: `M 120 148 C 116 130 119 112 129 98 C 136 86 139 78 136 67
+          Q 134 62 138 59 Q 143 57 146 63 C 152 80 146 94 138 107
+          C 132 118 130 130 133 141 L 130 148 Z`,
+        twig: `M 134 104 Q 150 99 156 87 Q 157 84 160 86 Q 159 98 141 110 Z`,
+        branchLight: `M 140 66 Q 145 80 136 96 Q 125 113 125 126`
+      },
+      {
+        pivot: [128, 148], center: [183, 113], lamp: [178, 72], side: 1,
+        colors: ["#fbf0ad", "#d4d779", "#99a24e", "#565f33"],
+        edge: "#454923",
+        shape: `M 143 117 C 133 111 132 95 141 85 C 146 78 154 74 164 75
+          C 171 61 189 57 201 64 C 211 68 216 77 217 85
+          C 227 88 234 99 232 111 C 232 123 224 132 214 135
+          C 208 145 191 149 178 143 C 165 146 151 140 147 132
+          C 144 129 143 123 143 117 Z`,
+        shade: `M 133 107 C 151 118 156 114 169 118 C 181 123 187 135 206 126
+          Q 225 119 237 103 L 242 155 L 135 155 Z`,
+        gleam: `M 165 81 C 172 69 185 64 197 69 Q 208 74 211 84`,
+        rim: `M 153 132 Q 162 142 178 137 M 187 142 Q 201 145 211 133 Q 227 129 229 113`,
+        snow: `M 148 76 Q 174 53 198 58 Q 214 60 221 84 L 214 89
+          Q 208 90 202 84 C 196 78 190 86 184 82 Q 175 78 170 85
+          Q 161 92 151 87 Z`,
+        dew: [[180, 96], [218, 108]],
+        limb: `M 124 157 C 140 158 148 149 157 140 C 168 130 180 129 191 119
+          Q 196 114 193 111 Q 189 108 185 112 C 176 121 163 120 151 129
+          C 141 137 134 145 124 143 Z`,
+        twig: `M 154 132 Q 166 119 163 107 Q 164 103 168 106 Q 172 118 161 132 Z`,
+        branchLight: `M 137 147 Q 149 139 156 133 Q 166 126 181 121`
+      }
+    ];
+
+    const fruit = [
+      { branch: 0, x: 49, y: 87, size: 0.94, tilt: -0.17, release: 0.30, landing: 33, leaf: true },
+      { branch: 0, x: 92, y: 113, size: 1.08, tilt: 0.12, release: 0.12, landing: 77, leaf: false },
+      { branch: 1, x: 124, y: 60, size: 1.00, tilt: -0.07, release: 0.40, landing: 172, leaf: true },
+      { branch: 2, x: 200, y: 94, size: 1.10, tilt: 0.15, release: 0.23, landing: 217, leaf: true }
+    ];
+
+    for (const [i, f] of fruit.entries()) {
+      f.scale = f.size * fruitGrowth * growth;
+      f.air = stage === "fall" ? (phase - f.release) / 0.43
+        : action === "drop" && !blooming && i === 1 ? (actionAge - 0.25) / 1.12 : -1;
+      f.swing = f.tilt + (0.032 + 0.075 * wind) * Math.sin(t * 2.7 - i * 0.63);
+    }
+
+    for (const [i, b] of crowns.entries()) {
+      b.path = new Path2D(b.shape);
+      let load = 0;
+      let rebound = 0;
+      for (const f of fruit) {
+        if (f.branch !== i || blooming) continue;
+        load += 0.65 * f.scale * (1 - smooth(0, 0.16, f.air));
+        const u = Math.max(0, f.air);
+        rebound += Math.sin(u * 23) * Math.exp(-5.5 * u);
+      }
+      const gust = (0.013 + wind * (0.037 - cold * 0.012)) * Math.sin(t * 2.26 - i * 0.71);
+      const pull = action === "drop" && i === 0 && stage !== "fall" && !blooming
+        ? 0.031 * Math.sin(Math.PI * clamp(actionAge / 0.25)) : 0;
+      b.turn = clamp(gust + b.side * (
+        0.061 * load + 0.020 * autumn + (snowing ? 0.013 : 0) + pull - 0.046 * rebound
+      ), -0.113, 0.113);
+      b.flutter = (0.009 + 0.018 * wind) * Math.sin(t * 2.26 - i * 0.71 - 0.83);
+      const shed = stage === "fall" ? smooth(0.19 + i * 0.045, 0.86 + i * 0.055, phase) : 0;
+      b.alpha = 1 - smooth(0.31, 1, shed);
+      b.sx = 1 - 0.63 * shed;
+      b.sy = (1 - 0.57 * shed) * (1 - 0.023 * autumn + 0.013 * Math.sin(t * 1.6 - i));
+    }
+
+    function onBranch(b, paint) {
+      const [x, y] = b.pivot;
+      at(x + lean * (224 - y), y, b.turn, 1, 1, () => {
+        c.translate(-x, -y);
+        paint();
+      });
+    }
+
+    function pointOnCrown(b, x, y) {
+      const [cx, cy] = b.center;
+      const [px, py] = b.pivot;
+      const dx = (x - cx) * b.sx;
+      const dy = (y - cy) * b.sy;
+      const u = cx - px + dx * Math.cos(b.flutter) - dy * Math.sin(b.flutter);
+      const v = cy - py + dx * Math.sin(b.flutter) + dy * Math.cos(b.flutter);
+      return [
+        px + lean * (224 - py) + u * Math.cos(b.turn) - v * Math.sin(b.turn),
+        py + u * Math.sin(b.turn) + v * Math.cos(b.turn)
+      ];
+    }
+
+    const trunk = new Path2D(`
+      M 88 214 C 93 211 104 207 109 198 C 116 184 110 172 111 159
+      C 110 146 116 137 117 128 C 118 117 116 109 113 104
+      Q 111 98 116 96 Q 121 94 125 100 C 133 110 136 125 132 139
+      C 125 158 128 173 134 189 C 138 203 145 210 156 213
+      C 163 215 163 220 157 221 C 145 223 137 215 132 217
+      C 126 217 127 222 119 222 C 111 222 111 218 106 218
+      C 101 219 94 222 90 220 Q 85 219 88 214 Z
+    `);
+
+    for (const b of crowns) {
+      onBranch(b, () => {
+        const [x, y] = b.center;
+        draw(b.twig, wood(x - 13, y - 24, x + 22, y + 18), barkInk, 2.9);
+        draw(b.limb, wood(x - 22, y - 19, x + 27, y + 28), barkInk, 3.9);
+        stroke(b.branchLight, light("#f2c18a"), 2.2);
+      });
+    }
+
+    c.save();
+    c.transform(1, 0, -lean, 1, 224 * lean, 0);
+    draw(`M 108 183 C 105 178 114 175 123 175 C 132 175 140 176 139 182
+      C 139 189 127 192 118 190 Q 109 189 108 183 Z`,
+      linear(111, 175, 134, 189, [
+        [0, light("#e0bd76")], [0.48, light("#9d6d38")], [1, "#5c402a"]
+      ]), brassInk, 3.0);
+    draw(trunk, wood(104, 169, 153, 187), barkInk, 4.3);
+    c.save();
+    c.clip(trunk);
+    draw(`M 110 141 Q 117 145 133 139 L 138 146
+      Q 124 149 112 158 Z`, "rgba(75,42,35,0.23)");
+    stroke(`M 120 145 C 115 158 116 167 118 176 M 115 194 Q 113 207 100 213`,
+      light("#f7cb97"), 2.7);
+    stroke(`M 130 195 Q 134 210 151 216`, light("#bd9280", 0.23), 2.05);
+    c.restore();
+
+    const band = new Path2D(`M 108 181 C 112 187 124 189 138 180
+      L 139 187 C 134 194 120 197 111 192 Q 106 189 108 181 Z`);
+    draw(band, linear(116, 180, 122, 195, [
+      [0, light("#ffebae", 0.24)], [0.38, light("#d5a650", 0.23)],
+      [0.72, light("#a57338", 0.20)], [1, "#62452d"]
+    ]), brassInk, 2.8);
+    stroke(`M 111 185 Q 117 189 123 188 M 130 186 L 136 183`,
+      night ? "#e1c28c" : "#fff0c3", 1.15);
+    const chamber = new Path2D(`M 124 181 Q 125 179 127 181
+      C 130 183 132 186 131 189 C 130 193 124 194 122 190
+      C 121 188 122 185 124 181 Z`);
+    draw(chamber, "#38352a", brassInk, 1.7);
+    c.save();
+    c.clip(chamber);
+    const level = lerp(191, 181.2, wet);
+    draw(`M 120 ${level + 1} Q 126 ${level - 2.4} 133 ${level}
+      L 134 195 H 119 Z`,
+      linear(124, level, 129, 193, [
+        [0, "#bbf8e0"], [0.36, night ? "#70e4d6" : "#6ccfbd"], [1, "#307e72"]
+      ]));
+    oval(126, 182.9, 1.1, 0.76, "rgba(250,246,219,0.76)", -0.6);
+    c.restore();
+    c.restore();
+
+    const ochre = ["#fff0be", "#edc775", "#c78e46", "#78563a"];
+
+    function paintCrown(b, index) {
+      if (b.alpha < 0.012) return;
+      const [cx, cy] = b.center;
+      const [lx, ly] = b.lamp;
+      const colors = b.colors.map((color, i) => light(mix(color, ochre[i], autumn)));
+      const shade = light(mix("#364727", "#62402c", autumn), 0.22);
+      const outline = mix(b.edge, "#583b24", autumn);
+      onBranch(b, () => {
+        at(cx, cy, b.flutter, b.sx, b.sy, () => {
+          c.translate(-cx, -cy);
+          c.globalAlpha *= b.alpha;
+          draw(b.path, radial(lx, ly, index === 1 ? 111 : 101, [
+            [0, colors[0]], [0.38, colors[1]], [0.76, colors[2]], [1, colors[3]]
+          ]));
+          c.save();
+          c.clip(b.path);
+          draw(b.shade, linear(cx, cy - 19, cx + 12, cy + 33, [
+            [0, `${shade}00`], [0.68, `${shade}2b`], [1, `${shade}4a`]
+          ]));
+          stroke(b.rim, night ? mix("#a3a873", "#ba946b", autumn)
+            : mix("#bed386", "#e5b678", autumn), 2.1);
+
+          for (const f of fruit) {
+            if (f.branch !== index || f.air >= 0) continue;
+            const radius = blooming ? 14 : 20 * f.scale;
+            const x = f.x + 3;
+            const y = f.y + (blooming ? 13 : 17 * f.scale);
+            oval(x, y, radius, radius, radial(x, y, radius, [
+              [0, `${shade}45`], [1, `${shade}00`]
+            ]));
+          }
+
+          stroke(b.gleam, `rgba(255,248,211,${sheen * 0.84})`, 2.65);
+          if (snowing) {
+            draw(b.snow, linear(lx, ly - 14, lx + 13, ly + 17, [
+              [0, light("#fffaf0", 0.20)], [0.57, light("#eeeae0", 0.26)],
+              [1, light("#c4b7b2", 0.24)]
+            ]));
+            stroke(b.gleam, `rgba(255,251,235,${night ? 0.40 : 0.87})`, 2.15);
+          } else if (wet > 0.22) {
+            c.globalAlpha *= smooth(0.22, 0.60, wet);
+            for (const [i, [x, y]] of b.dew.entries()) {
+              const bead = 2.2 + 1.1 * wet - i * 0.45;
+              const jiggle = 1.2 * wet * Math.sin(t * 2.1 + index + i * 0.9);
+              oval(x + jiggle, y, bead, bead * 0.60, "rgba(50,73,39,0.34)", -0.36);
+              oval(x + jiggle - 0.8, y - 0.7, bead * 0.52, bead * 0.27,
+                "rgba(242,250,229,0.83)", -0.36);
+            }
+          }
+          c.restore();
+          stroke(b.path, outline, 4.4);
+        });
+      });
+    }
+
+    paintCrown(crowns[2], 2);
+    paintCrown(crowns[1], 1);
+    paintCrown(crowns[0], 0);
+
+    const skin = new Path2D(`
+      M 0 8 C -5 5 -11 3 -16 8 C -22 14 -18 25 -15 31
+      C -12 37 -7 40 -2 38 C 1 36 3 37 6 38
+      C 13 40 19 30 20 22 C 22 14 18 6 12 5 C 7 4 4 6 0 8 Z
+    `);
+    const petal = new Path2D(`
+      M 0 3 C -6 2 -10 -5 -9 -11 C -8 -17 -2 -20 3 -17
+      C 10 -16 11 -10 8 -5 C 6 0 3 2 0 3 Z
+    `);
+
+    function apple(f) {
+      stroke(`M 0 11 Q -2 4 2 -1 Q 3 -3 5 -3`, barkInk, 3.8);
+      stroke(`M 0 8 Q -1 2 3 -2`, light("#da9c63"), 1.5);
+      if (f.leaf) {
+        draw(`M 2 3 Q 6 -8 17 -6 Q 16 3 5 5 Z`,
+          linear(8, -6, 12, 5, [
+            [0, light(mix("#d9e99a", "#ecd08b", autumn))],
+            [1, light(mix("#63893b", "#957347", autumn))]
+          ]), mix(leafInk, "#634128", autumn), 2.2);
+      }
+      draw(skin, radial(-9, 11, 36, [
+        [0, light("#ffb57d", 0.24)], [0.34, light("#fc6b54", 0.23)],
+        [0.68, light(mix("#df3839", "#ca493a", autumn), 0.24)],
+        [1, light("#883039", 0.20)]
+      ]), appleInk, 3.25);
+      c.save();
+      c.clip(skin);
+      draw(`M -21 25 C -12 30 -6 27 1 30
+        C 10 34 18 26 22 19 L 24 42 L -22 42 Z`, "rgba(115,33,44,0.22)");
+      oval(0, 8.5, 6.1, 1.95, "rgba(125,44,32,0.37)", -0.10);
+      stroke(`M -14 17 Q -13 12 -8 11`, night ? "#eeac91" : "#fff0d1", 2.6);
+      oval(-14.7, 21.1, 1.16, 1.0, night ? "#db8d77" : "#ffd3ab", -0.4);
+      stroke(`M 5 35 Q 12 36 16 28`, night ? "#b67572" : "#ef9581", 1.8);
+      if (wet > 0.42) {
+        oval(13.8, 21.5, 2.0, 3.0, "rgba(128,46,39,0.41)", 0.31);
+        oval(13.3, 20.6, 0.86, 1.45, "rgba(255,240,220,0.81)", 0.31);
+      }
+      c.restore();
+    }
+
+    function blossom(i) {
+      const open = smooth(0.07 + i * 0.105, 0.58 + i * 0.105, bloom);
+      stroke(`M 0 0 Q 2 6 -1 13`, leafInk, 3.45);
+      stroke(`M 0 1 Q 1 6 -1 12`, light("#bdc17a"), 1.55);
+      at(-1, 13, 0.19 * i, 0.76 + 0.24 * open, 0.76 + 0.24 * open, () => {
+        oval(0, 0, 6.1, 7.7, light("#eab4ba"), 0, flowerInk, 2.6);
+        for (const edgePass of [true, false]) {
+          for (let j = 0; j < 5; j++) {
+            const spread = smooth(j * 0.057, 0.76 + j * 0.055, open);
+            const spring = 0.10 * Math.sin(Math.PI * spread) * spread;
+            const angle = j * tau / 5 + 0.33 * (1 - spread) + 0.037 * Math.sin(t * 2 - j);
+            at(0, 0, angle, 0.41 + 0.59 * spread, 0.36 + 0.64 * spread + spring, () => {
+              const paint = edgePass ? light("#edbbc1") : linear(-4, -15, 4, 2, [
+                [0, light("#fff9ec", 0.24)], [0.55, light("#f8d9d9", 0.24)],
+                [1, light("#c98593", 0.30)]
+              ]);
+              draw(petal, paint, edgePass ? flowerInk : null, 2.5);
+            });
+          }
+        }
+        const center = 2.4 + 1.5 * open;
+        oval(0, 0.3, center + 0.9, center * 0.87, light("#9b5c4b"), 0.13);
+        oval(-0.4, -0.6, center, center * 0.73, light("#ffd383"), 0.13);
+        oval(-1.35, -1.52, 1.05, 0.65, light("#fff0be"), -0.3);
+      });
+    }
+
+    if (stage === "fall") {
+      const fallingLeaves = [
+        { branch: 0, x: 43, y: 122, end: 55, start: 0.08, spin: -1 },
+        { branch: 1, x: 148, y: 101, end: 139, start: 0.30, spin: 1 },
+        { branch: 2, x: 208, y: 120, end: 197, start: 0.19, spin: 1 }
+      ];
+      for (const f of fallingLeaves) {
+        const u = (phase - f.start) / 0.55;
+        if (u <= 0) continue;
+        const [x, y] = pointOnCrown(crowns[f.branch], f.x, f.y);
+        const flight = clamp(u);
+        const swing = Math.sin(flight * tau * 1.7) * Math.sin(Math.PI * flight);
+        const angle = f.spin * (swing * (0.9 + wind) + 0.34 * (1 - flight)) + 0.08;
+        at(lerp(x, f.end, smooth(0, 1, flight)) + swing * (6 + 8 * wind),
+          lerp(y, 219, flight * flight), angle, 0.57, 0.56 + 0.20 * swing, () => {
+            c.globalAlpha *= smooth(0, 0.08, flight);
+            leaf(1);
+          });
+      }
+    }
+
+    const released = [];
+    for (const [i, f] of fruit.entries()) {
+      const b = crowns[f.branch];
+      const [x, y] = pointOnCrown(b, f.x, f.y);
+      const angle = b.turn + b.flutter + f.swing;
+      if (blooming) {
+        at(x, y, angle, f.size, f.size, () => blossom(i));
+      } else if (f.air < 0) {
+        at(x, y, angle, f.scale, f.scale, () => apple(f));
+      } else {
+        const u = clamp(f.air);
+        const flight = clamp(u / 0.72);
+        const rest = (i % 2 === 0 ? -1 : 1) * 0.22;
+        const landingAngle = lerp(angle, rest, smooth(0, 0.72, u))
+          + (i % 2 === 0 ? -0.57 : 0.64) * Math.sin(Math.PI * flight)
+          + 0.14 * Math.sin((u - 0.72) * 35) * Math.sin(Math.PI * smooth(0.72, 1, u));
+        const roll = smooth(0.72, 1, u);
+        const floor = 223 - (18.2 + 4 * Math.abs(Math.sin(landingAngle))) * f.scale;
+        const bounceTime = clamp((u - 0.72) / 0.28);
+        const bounce = 6.1 * Math.sin(Math.PI * bounceTime) * (1 - 0.43 * bounceTime);
+        released.push({
+          f,
+          angle: landingAngle,
+          x: lerp(x - 21 * f.scale * Math.sin(angle), f.landing, smooth(0, 1, u))
+            + (i % 2 === 0 ? 3 : -3) * Math.sin(Math.PI * roll),
+          y: lerp(y + 21 * f.scale * Math.cos(angle), floor, flight * flight) - bounce
+        });
+      }
+    }
+
+    released.sort((left, right) => left.y - right.y);
+    for (const { f, x, y, angle } of released) {
+      at(x, y, angle, f.scale, f.scale, () => {
+        c.translate(0, -21);
+        apple(f);
+      });
+    }
+
+    if (night || env.hover) {
+      c.save();
+      c.transform(1, 0, -lean, 1, 224 * lean, 0);
+      c.clip(band);
+      const pulse = 0.12 + 0.17 * wet + 0.045 * Math.sin(t * 2.2);
+      oval(126, 187, 12, 9, radial(126, 187, 12, [
+        [0, `rgba(255,220,147,${pulse})`], [1, "rgba(255,220,147,0)"]
+      ]));
+      c.restore();
+    }
+
+    c.restore();
+  }
 });

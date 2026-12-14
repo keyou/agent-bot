@@ -98,14 +98,18 @@ function scene() {
   };
 }
 
-test("原生 Canvas 宿主传入阶段进度、天气与投喂位置，缩略图和预览不读取现场坐标", () => {
+function canvasHost() {
   const host = readFileSync(new URL("../../assets/pet/canvas.js", import.meta.url), "utf8");
-  const canvas = runInNewContext(host + "\nwindow.KakaCanvas", {
+  return runInNewContext(host + "\nwindow.KakaCanvas", {
     document: {},
     window: { KakaProgram: runtime },
   }) as {
     snapshot(...args: unknown[]): { env: Record<string, unknown>; r: Record<string, unknown> };
   };
+}
+
+test("原生 Canvas 宿主传入阶段进度、天气与投喂位置，缩略图和预览不读取现场坐标", () => {
+  const canvas = canvasHost();
   const life = scene();
   const item = { id: "a", type: "animal", progress: 1, wear: 0.4, remaining: 3600000 };
   const motion = { dx: 10, dir: -1 };
@@ -121,6 +125,18 @@ test("原生 Canvas 宿主传入阶段进度、天气与投喂位置，缩略图
   const reel = canvas.snapshot(life, item, 3.51, { previewWeather: {} }, "adult", "eat", {}, false);
   expect(reel.env).toMatchObject({ kakaPresent: true, kakaDistance: 48, kakaState: "feed" });
   expect(reel.r.offer).toBeCloseTo(0.5);
+});
+
+test.each([
+  ["farm", "harvest"], ["factory", "shift"], ["pump", "water"], ["snowman", "water"],
+])("内置制品 %s 在对应的农场活动中使用，在无关活动中待机", (kind, op) => {
+  const canvas = canvasHost();
+  const life = scene();
+  const item = { id: "a", type: "object", kind, art: { key: kind }, remaining: 3600000 };
+  const action = () => canvas.snapshot(life, item, 1, null, "new", "idle", {}, false).r.action;
+  expect(action()).toBe("idle");
+  life.pet.show.directive.job.op = op;
+  expect(action()).toBe("use");
 });
 
 test("食物与咔咔方位按动物当前位置换算，右侧接近、夜雨、附近植物和分身隔离", () => {
