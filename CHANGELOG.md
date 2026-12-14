@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Redraw kaka’s animals, plants and equipment with rounded shapes and natural colors. The workshop uses the same art direction for future creations.
+
 ## [0.1.28-alpha.7] - 2026-12-14
 
 - Run ten core tests per platform in CI and attach the same smoke-tested npm tarball and SHA-512 checksums to GitHub Releases.

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -94,14 +93,14 @@ function artists(draw: DrawingSession["draw"]): Artist[] {
     },
   ];
 }
-test("三类首轮创作逐字使用选定的 A 组输入，不包含人工看图修订", () => {
-  const hashes = {
-    animal: "20ccf2c884a44f517fa32a568b3ed37ebff5940cbf199eb767ae403a12bb7208",
-    plant: "9cec941ef67785463958c080a311967c670aa4aa461a4a0d883d189756989a45",
-    object: "7a4dddf3b5727c774d8e7f33f27104e1c96429f63bf44a3633f56e3a78962333",
-  };
+test("三类首轮创作只使用自然配色美术要求、原生接口和对应的经营题目", () => {
+  const part = (file: string) => readFileSync(new URL("../../docs/kaka/canvas/" + file + ".md", import.meta.url), "utf8")
+    .replaceAll("\r\n", "\n").trim();
   for (const type of kinds) {
-    expect(createHash("sha256").update(brief(type)).digest("hex")).toBe(hashes[type]);
+    const prompt = brief(type);
+    expect(prompt).toBe([part("farm/prompt"), part("trial/api"), part("farm/" + type)].join("\n\n"));
+    expect(prompt).toContain("自然配色");
+    expect(prompt).toContain("type 为 " + type);
     const source = readFileSync(new URL("../../docs/kaka/canvas/" + type + ".js", import.meta.url), "utf8").trim();
     expect(decode(source, type)).toMatchObject({ version: 3, type, source });
   }

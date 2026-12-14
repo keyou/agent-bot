@@ -2,9 +2,11 @@
 
 在 Chrome 中打开 [交互预览](index.html)。点击绒狸投喂，点击灯兰切换生长阶段，点击风坊改变风力。移动鼠标模拟咔咔靠近。下方是深浅背景的 36 像素小样。
 
-## 工坊采用 A 组首轮输入
+## 工坊的自然配色
 
-正式工坊按顺序拼接[美术与交付要求](trial/prompt.md)、[简明 Canvas API](trial/api.md) 和一个分类题目（[动物](trial/animal.md)、[植物](trial/plant.md)、[设施](trial/object.md)）。三段之间各加两个换行。首轮不附带范例源码、看图意见或历史聊天。组装实现见 [CanvasArt.ts](../../../src/pet/CanvasArt.ts)，试画和入库流程见[制品程序标准](../kaka-blueprint.md)。
+正式工坊按顺序拼接[美术与交付要求](farm/prompt.md)、[简明 Canvas API](trial/api.md) 和一个分类题目（[动物](farm/animal.md)、[植物](farm/plant.md)、[设施](farm/object.md)）。每段去掉首尾空白，段间加两个换行。首轮不附带范例源码、看图意见或历史聊天。组装实现见 [CanvasArt.ts](../../../src/pet/CanvasArt.ts)，试画和入库流程见[制品程序标准](../kaka-blueprint.md)。
+
+先在 36 像素下检查剪影。咔咔保留原有的青蓝色，动植物与设施按材质选色，沿轮廓加深本色。圆角、柔光和体积感使它们看起来像一套玩具。上面的交互预览和下文的 A、B 组记录保留早期试画的原始风格。
 
 ## B 组对照实验
 

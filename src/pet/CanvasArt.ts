@@ -4,13 +4,13 @@ import { z } from "zod";
 import type { Family } from "./Blueprint.js";
 import { DrawingIssue } from "./Program.js";
 
-// The A trial's first turns. No critique or generated examples in the model input.
+// Keep the common drawing contract independent of the collection's art direction.
 function read(name: string) {
-  return readFileSync(new URL("../../docs/kaka/canvas/trial/" + name + ".md", import.meta.url), "utf8")
-    .replaceAll("\r\n", "\n");
+  return readFileSync(new URL("../../docs/kaka/canvas/" + name + ".md", import.meta.url), "utf8")
+    .replaceAll("\r\n", "\n").trim();
 }
-const common = [read("prompt"), read("api")];
-const subjects = { animal: read("animal"), plant: read("plant"), object: read("object") };
+const common = [read("farm/prompt"), read("trial/api")];
+const subjects = { animal: read("farm/animal"), plant: read("farm/plant"), object: read("farm/object") };
 export function brief(type: Family) {
   return [...common, subjects[type]].join("\n\n");
 }
