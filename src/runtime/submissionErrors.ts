@@ -13,3 +13,12 @@ export class TurnStoppedBeforeSubmissionError extends TurnNotSubmittedError {
     this.name = "TurnStoppedBeforeSubmissionError";
   }
 }
+
+export class ThreadOccupiedError extends TurnNotSubmittedError {
+  static readonly message = "这个任务正在外部 Agent 中执行。Agent Bot 不会接管或追加消息，请等待外部执行完成。";
+
+  constructor() {
+    super(ThreadOccupiedError.message);
+    this.name = "ThreadOccupiedError";
+  }
+}

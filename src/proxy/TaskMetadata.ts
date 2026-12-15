@@ -8,6 +8,34 @@ import type { StateStore } from "../state/StateStore.js";
 
 export const TASK_DIRECTORY_KIND = "directory";
 export const taskDirectoryId = z.string().regex(/^[a-f0-9]{32}$/u);
+
+// Only explicit project selections belong to the runtime. File browser tabs change independently.
+const additionalProjects = z.array(z.string().refine((root) => path.isAbsolute(root)));
+
+export function saveAdditionalProjects(store: StateStore, task: string, directories: string[]): void {
+  if (directories.length) store.setTaskMetadata(task, "workspace-create", "additional-projects", JSON.stringify(directories));
+}
+
+export function readAdditionalProjects(store: StateStore, task: string): string[] {
+  const saved = store.getTaskMetadata(task, "workspace-create", "additional-projects");
+  if (!saved) return [];
+  try { return additionalProjects.parse(JSON.parse(saved)); } catch { return []; }
+}
+
+type ProjectTask = { localSessionId: string; cwd: string };
+
+export function taskWorkspaceRoots(store: StateStore, source: ProjectTask) {
+  const extra = readAdditionalProjects(store, source.localSessionId);
+  return extra.length ? { runtimeWorkspaceRoots: [source.cwd, ...extra] } : {};
+}
+
+export function inheritTaskProjects(store: StateStore, source: ProjectTask | undefined, target: ProjectTask) {
+  if (!source || source.cwd !== target.cwd) return {};
+  const roots = taskWorkspaceRoots(store, source);
+  if (roots.runtimeWorkspaceRoots) saveAdditionalProjects(store, target.localSessionId, roots.runtimeWorkspaceRoots.slice(1));
+  return roots;
+}
+
 const commandSchema = z.discriminatedUnion("operation", [
   z.object({ kind: z.literal(TASK_DIRECTORY_KIND), operation: z.literal("list") }),
   z.object({ kind: z.literal(TASK_DIRECTORY_KIND), operation: z.literal("add"),

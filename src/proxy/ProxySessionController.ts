@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Logger } from "pino";
 import { createProjectlessWorkspace, detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
+import { inheritTaskProjects, taskWorkspaceRoots } from "./TaskMetadata.js";
 import { CodexVersionError } from "../codex/CodexVersion.js";
 import { assertProviderSettingsApplied, ProviderSwitchError } from "../codex/ProviderSwitch.js";
 import {
@@ -70,7 +71,7 @@ import { splitMarkdown } from "../presentation/splitMarkdown.js";
 import { isTemporaryWorkspaceTask, isWorkspaceContextKey, workspaceContextKey } from "../presentation/WorkspaceContext.js";
 import type { AgentRuntimeRegistry } from "../runtime/AgentRuntimeRegistry.js";
 import { displayRuntimeError, isResponseContinuationError } from "../runtime/responseErrors.js";
-import { TurnNotSubmittedError, TurnStoppedBeforeSubmissionError } from "../runtime/submissionErrors.js";
+import { ThreadOccupiedError, TurnNotSubmittedError, TurnStoppedBeforeSubmissionError } from "../runtime/submissionErrors.js";
 import type {
   AgentRuntime,
   ApprovalDecision,
@@ -626,6 +627,9 @@ export class ProxySessionController {
   private readonly recoveredLiveAttempts = new Set<string>();
   private readonly recoveryResultNotices = new Set<string>();
   private readonly recoverySupersededSessions = new Set<string>();
+  private readonly restartPausing = new Map<string, Promise<void>>();
+  private readonly restartResumeTurns = new Set<string>();
+  private readonly startingTurns = new Set<string>();
   private recoveryClosed = false;
   private readonly pendingMessageReferences = new Map<string, PendingMessageReference>();
   private readonly relatedReactionMessageIds = new Map<string, string[]>();
@@ -734,7 +738,7 @@ export class ProxySessionController {
     let coalescedForwardAttachment = false;
     if (!message.text.trim().startsWith("/")) {
       const currentId = this.store.getUserContext(message.contextKey)?.currentSessionId;
-      if (currentId) this.recoverySupersededSessions.add(currentId);
+      if (currentId && !this.store.isPausedForRestart(currentId)) this.recoverySupersededSessions.add(currentId);
     }
     const acceptedAt = Date.now();
     const receivedAt = message.receivedAt ?? acceptedAt;
@@ -1577,6 +1581,76 @@ export class ProxySessionController {
     clearInterval(this.recoveryActivityHeartbeat);
   }
 
+  async pauseTaskForRestart(id: string, turnId: string | null): Promise<void> {
+    const record = this.store.getSession(id);
+    if (!record || (record.lastTurnId ?? null) !== turnId) throw new Error("任务状态已变化，请重试。");
+    const pending = this.restartPausing.get(id);
+    if (pending) return pending;
+    if (this.store.isPausedForRestart(id)) return;
+    if (this.startingTurns.has(id)) throw new Error("任务正在提交，请稍后重试。");
+    const runtime = this.runtimes.forAgent(record.agentName);
+    const active = runtime.getSession(id)?.activeTurnId;
+    if (active && active !== turnId) throw new Error("任务已开始新一轮，请重试。");
+    if (!active && record.status !== "running") {
+      this.store.setRestartPause(id);
+      return;
+    }
+    const attempt = turnId && this.store.findIncompleteTurnAttemptByTurnId(turnId);
+    if (!turnId || !attempt || attempt.localSessionId !== id || !isIncompleteTurnAttemptStatus(attempt.status)
+      || attempt.executionGeneration !== this.store.executionGeneration(id) || !this.store.isLatestTurnAttempt(attempt.attemptId)
+      || (!active && !(record.remoteSessionId && runtime.interruptRemoteTurn && runtime.readRemoteSession))) {
+      throw new Error("无法确认正在执行的轮次，请稍后重试。");
+    }
+    // Persist the exact source before interrupting. A normal stop invalidates its generation.
+    this.store.setRestartPause(id, attempt.attemptId);
+    this.recoverySupersededSessions.delete(id);
+    const pause = this.interruptForRestart(runtime, record, turnId);
+    this.restartPausing.set(id, pause);
+    try {
+      await pause;
+    } catch (error) {
+      this.store.clearRestartPause(id);
+      throw error;
+    } finally {
+      this.restartPausing.delete(id);
+    }
+  }
+
+  private async interruptForRestart(runtime: AgentRuntime, record: SessionRecord, turnId: string): Promise<void> {
+    const id = record.localSessionId;
+    const attached = runtime.getSession(id)?.activeTurnId === turnId;
+    if (attached) await runtime.cancelTurn(id, turnId);
+    else await runtime.interruptRemoteTurn!(record.remoteSessionId!, turnId);
+
+    // The interrupt RPC only acknowledges receipt. Wait for the turn to actually leave execution.
+    const deadline = Date.now() + 10_000;
+    do {
+      if (attached) {
+        if (!runtime.getSession(id)?.activeTurnId) return;
+      } else {
+        const remote = await runtime.readRemoteSession!(record.remoteSessionId!);
+        if (remote?.lastTurnId === turnId && !isRemoteSessionActive(remote)
+          && ["interrupted", "completed", "failed"].includes(remote.lastTurnStatus ?? "")) return;
+      }
+      await delay(attached ? 50 : 250);
+    } while (Date.now() < deadline && !this.recoveryClosed);
+    throw new Error("未能确认任务已暂停，请稍后重试。");
+  }
+
+  async pauseAllForRestart(): Promise<void> {
+    // Dispatch is closed by the caller. Let accepted submissions acquire their turn IDs first.
+    const deadline = Date.now() + 10_000;
+    while (this.startingTurns.size > 0) {
+      if (Date.now() >= deadline) throw new Error("任务仍在提交，无法确认暂停。");
+      await delay(50);
+    }
+    const results = await Promise.allSettled([
+      ...this.restartPausing.values(),
+      ...this.store.listSafeRestartBlockingTasks().map(({ id, turnId }) => this.pauseTaskForRestart(id, turnId)),
+    ]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
+
   async controlStopTask(localSessionId: string, expectedTurnId?: string): Promise<string> {
     const record = this.store.getSession(localSessionId);
     if (!record || record.status === "closed") throw new Error(`Task not found: ${localSessionId}`);
@@ -1828,6 +1902,10 @@ export class ProxySessionController {
     this.messageQueues.set(responseContextKey, next);
     try {
       await next;
+    } catch (error) {
+      if (workspace && error instanceof TurnNotSubmittedError && record.remoteSessionId
+        && activeWriterThreadId(error) === record.remoteSessionId) throw new ThreadOccupiedError();
+      throw error;
     } finally {
       if (this.messageQueues.get(responseContextKey) === next) this.messageQueues.delete(responseContextKey);
     }
@@ -2099,7 +2177,10 @@ export class ProxySessionController {
     const root = cwd ?? createProjectlessWorkspace(this.store.inMemory ? { directoryName: "temporary" }
       : { prompt: initialTitle ?? normalizeTaskTitle(directoryPrompt) }).cwd;
     this.store.createSession({ localSessionId, contextKey, agentName, cwd: root, status: "ready" });
-    this.store.updateRuntimeSession(localSessionId, { ...settings, title: initialTitle, runtimeKind: this.runtimes.forAgent(agentName).kind });
+    const taskTitle = initialTitle ?? this.defaultNewTaskTitle();
+    this.store.updateRuntimeSession(localSessionId, { ...settings, title: taskTitle, runtimeKind: this.runtimes.forAgent(agentName).kind });
+    // Workspace creates the local task before the first prompt. Keep a placeholder out of thread/name/set.
+    if (!initialTitle) this.store.setTaskMetadata(localSessionId, "workspace-create", "fallback-title", taskTitle);
     return this.store.getSession(localSessionId)!;
   }
 
@@ -2172,6 +2253,61 @@ export class ProxySessionController {
     const plan = this.prepareForkSessionFromTurn(source, turnId, undefined, "当前任务");
     const origin = this.store.getTurnRuntimeOrigin(turnId);
     if (origin?.agentName === source.agentName) plan.remoteSessionId = origin.remoteSessionId;
+    return (await this.forkSessionIntoContext(undefined, plan)).record;
+  }
+
+  controlAttachWorkspaceChat(task: SessionRecord): SessionRecord {
+    const { localSessionId, agentName, remoteSessionId, cwd } = task;
+    if (!remoteSessionId || !cwd || task.status === "closed" || this.store.inMemory
+      || this.runtimes.forAgent(agentName).getAgentFamily?.() !== "codex") throw new Error("无法继续这个 Codex 会话。");
+    if (this.store.getSession(localSessionId) || this.store.findSessionByRemoteSessionId(remoteSessionId, undefined, agentName))
+      throw new Error("此会话已关联本地任务，请刷新后打开。");
+    const agent = this.ensureAgent(agentName);
+    this.store.createSession({ localSessionId, contextKey: workspaceContextKey(localSessionId), agentName, cwd, status: "ready" });
+    this.store.updateRuntimeSession(localSessionId, {
+      runtimeKind: "codex", remoteSessionId, title: task.title, modelProvider: task.modelProvider,
+      model: task.model, reasoningEffort: task.reasoningEffort, permissionMode: task.permissionMode ?? agent.defaults?.permissionMode ?? "auto",
+    });
+    return this.store.getSession(localSessionId)!;
+  }
+
+  async controlWorkspaceChatOccupied(task: SessionRecord): Promise<boolean> {
+    const runtime = this.runtimes.forAgent(task.agentName);
+    if (!task.remoteSessionId || runtime.getAgentFamily?.() !== "codex") return false;
+    if (runtime.ownsThreadWriter?.(task.localSessionId, task.remoteSessionId)) return false;
+    try {
+      await this.assertSessionTurnOwnership(task, runtime);
+    } catch (error) {
+      if (error instanceof ThreadOccupiedError) return true;
+      throw error;
+    }
+    // Desktop can keep an idle thread open. Only a live, different writer counts.
+    const lock = runtime.getThreadWriterLockPath?.(task.remoteSessionId);
+    if (!lock) return false;
+    try {
+      const owners = await this.threadWriterProcesses.inspect(lock);
+      const pid = runtime.getProcessInfo?.().pid;
+      return owners.some(owner => owner.writerPid !== pid);
+    } catch (error) {
+      this.logger.warn({ error, task: task.localSessionId }, "Could not inspect the Workspace thread writer.");
+      return false; // thread/resume still enforces the writer lock.
+    }
+  }
+
+  async controlForkWorkspaceChat(task: SessionRecord): Promise<SessionRecord> {
+    const runtime = this.runtimes.forAgent(task.agentName);
+    if (!task.remoteSessionId || task.status === "closed" || runtime.getAgentFamily?.() !== "codex"
+      || !runtime.forkSession || !runtime.readRemoteForkSource) throw new Error("当前会话不支持创建分支。");
+    // The other client may have completed more turns than our local history knows about.
+    const remote = await runtime.readRemoteForkSource(task.remoteSessionId);
+    if (remote.id !== task.remoteSessionId) throw new Error("会话已变化，请刷新后重试。");
+    const source = this.store.getSession(task.localSessionId);
+    if (source && (source.remoteSessionId !== remote.id || source.status === "closed")) throw new Error("会话已变化，请刷新后重试。");
+    const plan = this.forkPlan("当前任务", runtime, task.agentName, remote.id, source, remote);
+    plan.modelProvider ??= task.modelProvider;
+    plan.model ??= task.model;
+    plan.reasoningEffort = remote.reasoningEffort ?? task.reasoningEffort;
+    plan.permissionMode = task.permissionMode ?? remote.permissionMode ?? this.ensureAgent(task.agentName).defaults?.permissionMode ?? "auto";
     return (await this.forkSessionIntoContext(undefined, plan)).record;
   }
 
@@ -3059,7 +3195,36 @@ export class ProxySessionController {
     return recovery;
   }
 
-  private async runStartupRecovery(updateRecoveryAttempts: ReadonlySet<string>): Promise<void> {
+  private takeRestartPauses() {
+    const pauses = this.store.listRestartPauses();
+    for (const { localSessionId, attemptId } of pauses) {
+      const attempt = attemptId && this.store.getTurnAttempt(attemptId);
+      if (attempt && attempt.turnId && attempt.localSessionId === localSessionId) {
+        this.restartResumeTurns.add(attempt.turnId);
+      }
+      this.store.clearRestartPause(localSessionId);
+    }
+    return pauses;
+  }
+
+  async resumeRestartPauses(): Promise<void> {
+    await Promise.allSettled(this.restartPausing.values());
+    for (const { localSessionId, attemptId } of this.takeRestartPauses()) {
+      if (attemptId) {
+        const attempt = this.store.getTurnAttempt(attemptId);
+        const session = this.store.getSession(localSessionId);
+        if (attempt && session && this.canContinueAfterRestart(attempt, session)) {
+          this.store.prepareInterruptedTurnAttemptRecovery(attemptId, new Date(0).toISOString());
+          const current = this.store.getTurnAttempt(attemptId);
+          if (current && isIncompleteTurnAttemptStatus(current.status)) await this.recoverStartupAttempt(current);
+        }
+      }
+      await this.scheduleNextQueuedPrompt(localSessionId);
+    }
+  }
+
+  private async runStartupRecovery(updateRecoveryAttempts: Set<string>): Promise<void> {
+    for (const pause of this.takeRestartPauses()) if (pause.attemptId) updateRecoveryAttempts.add(pause.attemptId);
     await this.recoverUnprocessedMessages();
     await this.finishPersistedCancellationRequests();
     await this.recoverShellCommandJobs();
@@ -3092,21 +3257,25 @@ export class ProxySessionController {
         await this.expireStaleTurnAttempt(attempt);
         continue;
       }
-      if (!this.outbound.canRoute(attempt.contextKey)) continue;
-      this.recoveryRetryStartedAt.set(attempt.attemptId, Date.now());
-      try {
-        await this.recoverTurnAttempt(attempt);
-      } catch (error) {
-        await this.handleRecoveryError(attempt.attemptId, error);
-      } finally {
-        if (!this.recoveryRetryTimers.has(attempt.attemptId)) this.recoveryRetryStartedAt.delete(attempt.attemptId);
-      }
+      await this.recoverStartupAttempt(attempt);
     }
     if (this.recoveryClosed) return;
     for (const pending of this.store.listPendingProviderSettings()) {
       await this.applyPendingProviderWhenIdle(pending.localSessionId);
     }
     this.restorePersistedQueuedPrompts();
+  }
+
+  private async recoverStartupAttempt(attempt: TurnAttemptRecord): Promise<void> {
+    if (!this.outbound.canRoute(attempt.contextKey)) return;
+    this.recoveryRetryStartedAt.set(attempt.attemptId, Date.now());
+    try {
+      await this.recoverTurnAttempt(attempt);
+    } catch (error) {
+      await this.handleRecoveryError(attempt.attemptId, error);
+    } finally {
+      if (!this.recoveryRetryTimers.has(attempt.attemptId)) this.recoveryRetryStartedAt.delete(attempt.attemptId);
+    }
   }
 
   private async recoverUnprocessedMessages(): Promise<void> {
@@ -3383,7 +3552,7 @@ export class ProxySessionController {
   }
 
   private async recoverTurnAttempt(attempt: TurnAttemptRecord, announce = true): Promise<void> {
-    if (this.recoveryClosed) return;
+    if (this.recoveryClosed || this.store.isPausedForRestart(attempt.localSessionId)) return;
     if (attempt.executionGeneration !== this.store.executionGeneration(attempt.localSessionId)) {
       if (attempt.submissionState === "not_submitted") this.store.updateTurnAttempt(attempt.attemptId, { status: "cancelled" });
       else await this.markAttemptUnknown(attempt, "停止意图已保存，原执行结果待核实，未自动续跑。");
@@ -3456,6 +3625,14 @@ export class ProxySessionController {
       return;
     }
     if (remote && remoteTurnBelongsToAttempt && (remote.lastTurnStatus === "failed" || remote.lastTurnStatus === "interrupted")) {
+      if (remote.lastTurnStatus === "interrupted" && sourceTurnId && this.restartResumeTurns.has(sourceTurnId)
+        && !isRemoteSessionActive(remote) && this.canContinueAfterRestart(attempt, session)) {
+        const continuation = this.store.claimRecoveryContinuation(attempt.attemptId, RECOVERY_CONTINUATION_PROMPT, true);
+        if (continuation) {
+          await this.submitRecoveryContinuation(continuation, session);
+          return;
+        }
+      }
       await this.reconcileRecoveredRemoteTurn(attempt, session, remote.lastTurnId);
       return;
     }
@@ -3502,7 +3679,8 @@ export class ProxySessionController {
       && !this.store.schedules.getRun(attempt.attemptId) && this.store.isLatestTurnAttempt(attempt.attemptId)
       && !this.store.hasUnknownTurnAttemptForSession(source.localSessionId)
       && !this.store.hasCancellationRequestedForSession(source.localSessionId)
-      && this.store.countQueuedPrompts(source.localSessionId) === 0
+      && !this.store.isPausedForRestart(source.localSessionId)
+      && ((sourceTurnId && this.restartResumeTurns.has(sourceTurnId)) || this.store.countQueuedPrompts(source.localSessionId) === 0)
       && [source, ...(priorSettings ? [priorSettings] : [])].every((settings) =>
         (["cwd", "agentName", "modelProvider", "model", "reasoningEffort", "permissionMode"] as const)
           .every((key) => settings[key] === undefined || settings[key] === current[key]));
@@ -3893,6 +4071,10 @@ export class ProxySessionController {
     try {
       loaded = await this.loadSession(record, Boolean(this.store.getPendingProviderSettings(record.localSessionId)));
     } catch (error) {
+      if (workspace && record.remoteSessionId && activeWriterThreadId(error) === record.remoteSessionId) {
+        await this.outbound.failPendingTurn(record.localSessionId, "会话已在其他应用中打开。");
+        throw new ThreadOccupiedError();
+      }
       if (await this.presentThreadWriterConflict(record, contextKey, error, true)) {
         throw new PresentedRequestError(error);
       }
@@ -4349,6 +4531,7 @@ export class ProxySessionController {
         lastTurnId: anchor.turnId,
         agentName: source.agentName,
         cwd: source.cwd,
+        ...inheritTaskProjects(this.store, source, record),
         title: forkTitle,
         modelProvider: source.modelProvider,
         model: source.model,
@@ -4487,6 +4670,11 @@ export class ProxySessionController {
         ? await runtime.readRemoteForkSource(remoteSessionId)
         : await runtime.readRemoteSession?.(remoteSessionId);
     }
+    return this.forkPlan(sourceLabel, runtime, agentName, remoteSessionId, source, remote, localCompletedTurnId, requestedTitle);
+  }
+
+  private forkPlan(sourceLabel: string, runtime: AgentRuntime, agentName: string, remoteSessionId: string,
+    source?: SessionRecord, remote?: RemoteSessionSummary, localCompletedTurnId?: string, requestedTitle?: string): ForkSessionPlan {
     const latestTurnId = remote?.lastTurnId ?? source?.lastTurnId ?? localCompletedTurnId;
     const latestSnapshot = turnViewSnapshot(latestTurnId ? this.store.getTurnSnapshot(latestTurnId) : undefined);
     const isRunning = remote
@@ -4685,6 +4873,7 @@ export class ProxySessionController {
         lastTurnId: plan.lastTurnId,
         agentName: plan.agentName,
         cwd: plan.cwd,
+        ...inheritTaskProjects(this.store, plan.source, record),
         title: plan.forkTitle,
         modelProvider: plan.modelProvider,
         model: plan.model,
@@ -5108,11 +5297,14 @@ export class ProxySessionController {
     const executionGeneration = options.executionGeneration
       ?? (options.attemptId ? this.store.getTurnAttempt(options.attemptId)?.executionGeneration : undefined)
       ?? this.store.executionGeneration(loaded.record.localSessionId);
+    if (!this.acceptingInboundMessages) throw new TurnNotSubmittedError("服务正在重启，请稍后重试。");
     this.assertExecutionGeneration(loaded.record.localSessionId, executionGeneration);
     this.assertTaskAcceptsWork(loaded.record.localSessionId);
     const currentRecord = this.store.getSession(loaded.record.localSessionId);
-    const title = currentRecord?.title ?? normalizeTaskTitle(options.displayPrompt ?? text)
-      ?? (localImagePaths?.length ? defaultResourcePromptFromCounts(localImagePaths.length, 0) : undefined);
+    const title = currentRecord?.title ?? (isWorkspaceContextKey(currentRecord?.contextKey ?? loaded.record.contextKey)
+      ? this.defaultNewTaskTitle()
+      : normalizeTaskTitle(options.displayPrompt ?? text)
+        ?? (localImagePaths?.length ? defaultResourcePromptFromCounts(localImagePaths.length, 0) : undefined));
     if (!currentRecord?.title && title) this.store.updateRuntimeSession(loaded.record.localSessionId, { title });
     if (title) this.outbound.updateSessionTitle(loaded.record.localSessionId, title);
     const attemptId = options.attemptId ?? createId("attempt");
@@ -5151,6 +5343,7 @@ export class ProxySessionController {
         settings: runtimeSession,
       });
     };
+    this.startingTurns.add(loaded.record.localSessionId);
     try {
       while (true) {
         let pendingTurnId: string | undefined;
@@ -5289,6 +5482,7 @@ export class ProxySessionController {
         }
       }
     } finally {
+      this.startingTurns.delete(loaded.record.localSessionId);
       if (retriedStart) this.llmRetryingSessions.delete(loaded.record.localSessionId);
     }
     const attempt = this.store.getTurnAttempt(attemptId);
@@ -5557,6 +5751,11 @@ export class ProxySessionController {
     }
   }
 
+  private defaultNewTaskTitle(): string {
+    const format = this.config.feishu?.groupNameFormat?.dateFormat ?? DEFAULT_GROUP_NAME_FORMAT.dateFormat;
+    return `新任务 (${formatGroupNameDate(new Date(), format)})`;
+  }
+
   private async createFeishuGroupWithTask(
     sourceContextKey: string,
     agentName: string,
@@ -5565,11 +5764,7 @@ export class ProxySessionController {
     boundProjectCwd: string | undefined,
     executionSettings: SessionExecutionSettings,
   ): Promise<CreatedFeishuTaskGroup> {
-    const explicitTitle = normalizeTaskTitle(requestedTitle);
-    const taskTitle = explicitTitle ?? `新任务 (${formatGroupNameDate(
-      new Date(),
-      this.config.feishu?.groupNameFormat?.dateFormat ?? DEFAULT_GROUP_NAME_FORMAT.dateFormat,
-    )})`;
+    const taskTitle = normalizeTaskTitle(requestedTitle) ?? this.defaultNewTaskTitle();
     const group = await this.createFeishuGroupContext(
       sourceContextKey,
       agentName,
@@ -5688,6 +5883,7 @@ export class ProxySessionController {
 
   private async startCloneImport(source: SessionRecord, task: SessionRecord, contextKey: string,
     exported: Awaited<ReturnType<typeof exportConversation>>, replyTarget?: MessageReplyTarget): Promise<void> {
+    inheritTaskProjects(this.store, source, task);
     this.store.audit(contextKey, "session_cloned", {
       sourceLocalSessionId: source.localSessionId, clonedLocalSessionId: task.localSessionId,
       contextFile: exported.filePath, turnCount: exported.turnCount,
@@ -5922,6 +6118,7 @@ export class ProxySessionController {
           remoteSessionId: record.remoteSessionId,
           agentName: record.agentName,
           cwd: record.cwd,
+          ...taskWorkspaceRoots(this.store, record),
           title: record.title,
           modelProvider: record.modelProvider,
           model: record.model,
@@ -5939,12 +6136,15 @@ export class ProxySessionController {
           throw new Error("加载设置返回了不同的任务 ID，不允许替换任务或更改历史。");
         }
       } else {
+        const fallbackTitle = this.store.getTaskMetadata(record.localSessionId, "workspace-create", "fallback-title");
         session = await runtime.createSession({
           localSessionId: record.localSessionId,
           ...(this.store.inMemory ? { ephemeral: true } : {}),
           agentName: record.agentName,
           cwd: record.cwd,
-          title: record.title,
+          ...taskWorkspaceRoots(this.store, record),
+          title: record.title === fallbackTitle ? undefined : record.title,
+          ...(fallbackTitle ? { fallbackTitle } : {}),
           modelProvider: record.modelProvider,
           model: record.model,
           reasoningEffort: record.reasoningEffort,
@@ -6011,8 +6211,10 @@ export class ProxySessionController {
     const recoverySource = recoveryResultAttempt ? this.store.getSession(event.sessionId) : undefined;
     const recoveryContinuation = event.type === "turn_cancelled" && recoveryResultAttempt && recoverySource
       && this.canContinueAfterRestart(recoveryResultAttempt, recoverySource)
-      ? this.store.claimRecoveryContinuation(recoveryResultAttempt.attemptId, RECOVERY_CONTINUATION_PROMPT) : undefined;
-    if (event.type === "turn_cancelled" && recoveryResultAttempt) {
+      ? this.store.claimRecoveryContinuation(recoveryResultAttempt.attemptId, RECOVERY_CONTINUATION_PROMPT, this.restartResumeTurns.has(event.turnId)) : undefined;
+    if (event.type === "turn_cancelled" && this.store.isPausedForRestart(event.sessionId)) {
+      event = { ...event, message: "任务已暂停，等待重启。" };
+    } else if (event.type === "turn_cancelled" && recoveryResultAttempt) {
       event = { ...event, message: recoveryContinuation ? RECOVERY_RESULTS.continuing : RECOVERY_RESULTS.cancelled };
     }
     if ("turnId" in event) {
@@ -6404,7 +6606,12 @@ export class ProxySessionController {
 
   private async startNextQueuedPromptIfIdleNow(sessionId: string): Promise<void> {
     const canClaimPrompt = (): boolean => {
-      if (!this.acceptingInboundMessages) return false;
+      if (!this.acceptingInboundMessages || this.store.isPausedForRestart(sessionId)) return false;
+      if (this.restartResumeTurns.size) {
+        const pending = this.store.findIncompleteTurnAttemptForSession(sessionId);
+        const turnId = pending?.turnId ?? pending?.recoveredFromTurnId;
+        if (turnId && this.restartResumeTurns.has(turnId)) return false;
+      }
       if (this.lifecycle?.canStartScheduledTasks?.() !== false) return true;
       const head = this.store.peekQueuedPrompt(sessionId);
       return !head || !this.store.schedules.getRun(head.promptId);
@@ -6910,6 +7117,7 @@ export class ProxySessionController {
       localSessionId: current.localSessionId,
       agentName: current.agentName,
       cwd: current.cwd,
+      ...taskWorkspaceRoots(this.store, current),
       title: current.title,
       modelProvider: current.modelProvider,
       model: current.model,
@@ -9232,7 +9440,7 @@ export class ProxySessionController {
         && activity.activeTurnId === record.lastTurnId;
       const botOwnsActiveTurn = runtimeOwnsActiveTurn || persistedTurnMatches;
       if (activity.active && !botOwnsActiveTurn) {
-        throw new Error("这个任务正在外部 Agent 中执行。Agent Bot 不会接管或追加消息，请等待外部执行完成。");
+        throw new ThreadOccupiedError();
       }
       return activity;
     }
@@ -9247,7 +9455,7 @@ export class ProxySessionController {
     }
     const botOwnsActiveTurn = isBotOwnedActiveTurn(record, remote);
     if ((remote.status === "active" || remote.lastTurnStatus === "inProgress") && !botOwnsActiveTurn) {
-      throw new Error("这个任务正在外部 Agent 中执行。Agent Bot 不会接管或追加消息，请等待外部执行完成。");
+      throw new ThreadOccupiedError();
     }
     return undefined;
   }
@@ -9609,6 +9817,7 @@ export class ProxySessionController {
   }
 
   private assertTaskAcceptsWork(localSessionId: string): void {
+    if (this.store.isPausedForRestart(localSessionId)) throw new TurnNotSubmittedError("任务已暂停，等待重启后继续。");
     if (this.isWorkspaceTaskArchiving(localSessionId)) throw new TurnNotSubmittedError("任务正在归档，请稍后重试。");
     if (this.store.getSession(localSessionId)?.status === "closed") throw new TurnNotSubmittedError("任务已归档。");
   }

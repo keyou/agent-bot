@@ -28,7 +28,9 @@ export interface PendingProviderSettings {
 export type SessionStatus = "starting" | "ready" | "running" | "closed" | "failed";
 
 // Scheduled queue entries survive a safe restart, but an in-flight submission must block it.
-const RESTART_BLOCKING_WORK_SQL = `sessions.status = 'running'
+const RESTART_BLOCKING_WORK_SQL = `NOT EXISTS (
+    SELECT 1 FROM task_metadata m WHERE m.local_session_id = sessions.local_session_id AND m.kind = 'restart' AND m.key = 'pause'
+  ) AND (sessions.status = 'running'
   OR EXISTS (
     SELECT 1 FROM queued_prompts q WHERE q.local_session_id = sessions.local_session_id
     AND NOT EXISTS (SELECT 1 FROM scheduled_runs r WHERE r.id = q.prompt_id)
@@ -36,7 +38,7 @@ const RESTART_BLOCKING_WORK_SQL = `sessions.status = 'running'
   OR EXISTS (
     SELECT 1 FROM scheduled_jobs j JOIN scheduled_runs r ON r.job_id = j.id
     WHERE j.local_session_id = sessions.local_session_id AND r.status IN ('dispatching','submitting','running')
-  )`;
+  ))`;
 
 const RESTART_PENDING_DELIVERY_SQL = `
   SELECT x.local_session_id
@@ -46,7 +48,8 @@ const RESTART_PENDING_DELIVERY_SQL = `
   WHERE json_extract(s.snapshot_json, '$.status') = 'completed'
     AND length(coalesce(json_extract(s.snapshot_json, '$.finalResponse'), '')) > 0
     AND d.final_delivered_at IS NULL
-    AND coalesce(s.context_key, x.context_key) NOT LIKE '${WORKSPACE_CONTEXT_PREFIX}%'`;
+    AND coalesce(s.context_key, x.context_key) NOT LIKE '${WORKSPACE_CONTEXT_PREFIX}%'
+    AND NOT EXISTS (SELECT 1 FROM task_metadata m WHERE m.local_session_id = x.local_session_id AND m.kind = 'restart' AND m.key = 'pause')`;
 
 export interface UserContextRecord {
   contextKey: string;
@@ -895,12 +898,12 @@ export class StateStore {
       .get(attemptId));
   }
 
-  claimRecoveryContinuation(attemptId: string, promptText: string): TurnAttemptRecord | undefined {
+  claimRecoveryContinuation(attemptId: string, promptText: string, resumeBeforeQueue = false): TurnAttemptRecord | undefined {
     return this.db.transaction(() => {
       const source = this.getTurnAttempt(attemptId);
       if (!source?.turnId || source.submissionState !== "submitted" || !isIncompleteTurnAttemptStatus(source.status)
         || source.executionGeneration !== this.executionGeneration(source.localSessionId)
-        || !this.isLatestTurnAttempt(attemptId) || this.countQueuedPrompts(source.localSessionId) > 0) return undefined;
+        || !this.isLatestTurnAttempt(attemptId) || (!resumeBeforeQueue && this.countQueuedPrompts(source.localSessionId) > 0)) return undefined;
       const continuationId = `recovery_continuation:${source.localSessionId}:${source.turnId}`;
       if (this.getTurnAttempt(continuationId)) return undefined;
       // Commit the terminal source and its one-shot successor together, including across a second crash.
@@ -1106,6 +1109,7 @@ export class StateStore {
 
   requestSessionExecutionStop(localSessionId: string): void {
     this.db.transaction(() => {
+      this.clearRestartPause(localSessionId);
       this.db.prepare(`INSERT INTO task_execution_control (local_session_id, generation) VALUES (?, 1)
         ON CONFLICT(local_session_id) DO UPDATE SET generation = generation + 1`).run(localSessionId);
       this.db.prepare(`UPDATE turn_attempts SET status = 'cancelling', updated_at = ?
@@ -2425,6 +2429,24 @@ export class StateStore {
       LIMIT 1
     `).get(contextKey) as { message_id: string } | undefined;
     return row?.message_id;
+  }
+
+  // A restart pause preserves the execution generation, queue and delivery ledger.
+  setRestartPause(localSessionId: string, attemptId?: string): void {
+    this.setTaskMetadata(localSessionId, "restart", "pause", attemptId ?? "");
+  }
+
+  clearRestartPause(localSessionId: string): void {
+    this.removeTaskMetadata(localSessionId, "restart", "pause");
+  }
+
+  isPausedForRestart(localSessionId: string): boolean {
+    return this.getTaskMetadata(localSessionId, "restart", "pause") !== undefined;
+  }
+
+  listRestartPauses(): Array<{ localSessionId: string; attemptId: string }> {
+    return this.db.prepare(`SELECT local_session_id AS localSessionId, value AS attemptId
+      FROM task_metadata WHERE kind = 'restart' AND key = 'pause'`).all() as Array<{ localSessionId: string; attemptId: string }>;
   }
 
   getServerActivityState(): {

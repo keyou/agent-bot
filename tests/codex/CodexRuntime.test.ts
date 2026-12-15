@@ -2209,6 +2209,25 @@ describe("CodexRuntime", () => {
     runtime.close();
   });
 
+  test.each(["start", "resume", "fork"])("passes selected projects through thread/%s and turn/start without replacing configured roots", async (operation) => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime(provider(client), logger());
+    const cwd = process.cwd(), second = path.join(cwd, "second"), third = path.join(cwd, "third"), configured = path.join(cwd, "configured");
+    const runtimeWorkspaceRoots = [cwd, second, third];
+    const sandbox = { type: "workspaceWrite", writableRoots: [configured, second], networkAccess: true,
+      excludeTmpdirEnvVar: true, excludeSlashTmp: false };
+    const response = { thread: { id: "thr_multi" }, model: "gpt-test", reasoningEffort: "medium", sandbox };
+    client.startResult = client.resumeResult = client.forkResult = response;
+    const input = { localSessionId: "multi", agentName: "codex", cwd, runtimeWorkspaceRoots, permissionMode: "confirm" as const };
+    if (operation === "resume") await runtime.resumeSession({ ...input, remoteSessionId: "thr_multi" });
+    else if (operation === "fork") await runtime.forkSession({ ...input, remoteSessionId: "thr_original", lastTurnId: "source_turn" });
+    else await runtime.createSession(input);
+    expect(client.requests.find((r) => r.method === "thread/" + operation)?.params).toMatchObject({ cwd, runtimeWorkspaceRoots });
+    await runtime.startTurn("multi", "continue");
+    expect(client.requests.at(-1)).toMatchObject({ method: "turn/start", params: { cwd, runtimeWorkspaceRoots,
+      sandboxPolicy: { ...sandbox, writableRoots: [configured, second, third] } } });
+  });
+
   test.each(["resume", "fork"])("uses the %s response's workspace policy without extra config or history reads", async (operation) => {
     const client = new FakeAppServerClient();
     const runtime = new CodexRuntime(provider(client), logger());
@@ -2355,6 +2374,27 @@ describe("CodexRuntime", () => {
 
     expect(created.title).toBe("Generated title");
     expect(resumed.title).toBe("Restored first prompt");
+  });
+
+  test("keeps a Workspace fallback local and never uses the prompt preview over a saved title", async () => {
+    const client = new FakeAppServerClient();
+    const input = { localSessionId: "workspace", agentName: "codex", cwd: process.cwd(), permissionMode: "auto" as const };
+    const fallbackTitle = "新任务 (12-15)";
+    client.startResult = { thread: { id: "thr_ws", preview: "first prompt" }, model: "gpt-test", reasoningEffort: "medium" };
+    const runtime = new CodexRuntime(provider(client), logger());
+    const created = await runtime.createSession({ ...input, fallbackTitle });
+    expect(created.title).toBe(fallbackTitle);
+    expect(client.requests.some(request => request.method === "thread/name/set")).toBe(false);
+
+    client.resumeResult = { thread: { id: "thr_ws", preview: "first prompt", turns: [] }, model: "gpt-test", reasoningEffort: "medium" };
+    const restored = await new CodexRuntime(provider(client), logger()).resumeSession({
+      ...input, remoteSessionId: "thr_ws", title: created.title,
+    });
+    expect(restored.title).toBe(fallbackTitle);
+    client.startResult = { thread: { id: "thr_named", name: "Generated task name", preview: "first prompt" },
+      model: "gpt-test", reasoningEffort: "medium" };
+    expect((await runtime.createSession({ ...input, localSessionId: "other", fallbackTitle })).title).toBe("Generated task name");
+    expect(client.requests.some(request => request.method === "thread/name/set")).toBe(false);
   });
 
   test("updates task metadata from a thread name notification without an active turn", async () => {

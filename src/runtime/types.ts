@@ -250,7 +250,11 @@ export interface CreateRuntimeSessionInput {
   ephemeral?: boolean;
   agentName: string;
   cwd: string;
+  /** Explicit multi-project selection, with cwd first. */
+  runtimeWorkspaceRoots?: string[];
   title?: string;
+  /** Local display name only. Leave the remote thread free to generate its own name. */
+  fallbackTitle?: string;
   modelProvider?: string;
   model?: string;
   reasoningEffort?: string;
@@ -323,6 +327,8 @@ export interface AgentRuntime {
   readSubscriptionQuota?(localSessionId?: string, provider?: string): Promise<SubscriptionQuota | undefined>;
   getProcessInfo?(): AgentProcessInfo;
   getThreadWriterLockPath?(remoteSessionId: string): string | undefined;
+  getAgentFamily?(): "codex" | "traex" | undefined;
+  ownsThreadWriter?(localSessionId: string, remoteSessionId: string): boolean;
   createSession(input: CreateRuntimeSessionInput): Promise<RuntimeSession>;
   resumeSession(input: ResumeRuntimeSessionInput): Promise<RuntimeSession>;
   // Hydrate the saved same-thread snapshot without contacting the old Provider.

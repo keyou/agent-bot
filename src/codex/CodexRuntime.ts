@@ -96,6 +96,7 @@ export interface AppServerClientProvider {
 }
 
 interface CodexSession extends RuntimeSession {
+  runtimeWorkspaceRoots?: string[];
   activeTurnStartedAt?: number;
   modelQueue?: ModelQueueStatus;
   terminalTurnIds: Set<string>;
@@ -178,6 +179,15 @@ export class CodexRuntime implements AgentRuntime {
     return this.codexHome ? threadWriterLockPath(this.codexHome, remoteSessionId) : undefined;
   }
 
+  getAgentFamily() {
+    return this.provider.getAgentFamily?.();
+  }
+
+  ownsThreadWriter(localSessionId: string, remoteSessionId: string) {
+    const session = this.sessions.get(localSessionId);
+    return Boolean(session && session.remoteSessionId === remoteSessionId && !session.needsResume && this.attachedClient);
+  }
+
   async createSession(input: CreateRuntimeSessionInput): Promise<RuntimeSession> {
     return this.runSessionOperation(input.localSessionId, () => this.createSessionNow(input));
   }
@@ -247,7 +257,7 @@ export class CodexRuntime implements AgentRuntime {
       model: input.model,
       ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}),
       threadSource: "user",
-      ...threadLifecycleParams(input.cwd),
+      ...threadLifecycleParams(input),
       ...permissionParams(input.permissionMode),
     }, SESSION_REQUEST_TIMEOUT_MS);
     if (input.ephemeral && response.thread.ephemeral !== true) {
@@ -294,7 +304,7 @@ export class CodexRuntime implements AgentRuntime {
       cwd: input.cwd,
       model: input.model,
       ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}),
-      ...threadLifecycleParams(input.cwd),
+      ...threadLifecycleParams(input),
       ...permissionParams(input.permissionMode),
     }, SESSION_REQUEST_TIMEOUT_MS);
     if (response.thread.id !== input.remoteSessionId) throw new Error("App Server 返回了不同的任务 ID，未恢复会话。");
@@ -324,7 +334,7 @@ export class CodexRuntime implements AgentRuntime {
       model: input.model,
       ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}),
       threadSource: "user",
-      ...threadLifecycleParams(input.cwd),
+      ...threadLifecycleParams(input),
       ...permissionParams(input.permissionMode),
     };
     const response = await client.request<ThreadResponse>("thread/fork", {
@@ -399,6 +409,7 @@ export class CodexRuntime implements AgentRuntime {
       threadId: session.remoteSessionId,
       input: responseContinuation ? [] : codexUserInput(prompt),
       cwd: session.cwd,
+      ...workspaceRootParams(session),
       model: session.model,
       effort: session.reasoningEffort,
       ...(typeof prompt !== "string" && prompt.collaborationMode ? {
@@ -1040,7 +1051,7 @@ export class CodexRuntime implements AgentRuntime {
     try {
       const params = {
         cwd: session.cwd, modelProvider: settings.modelProvider, model: settings.model,
-        ...threadLifecycleParams(session.cwd), ...permissionParams(settings.permissionMode),
+        ...threadLifecycleParams(session), ...permissionParams(settings.permissionMode),
       };
       await this.detachThreadForSettings(client, session, () => { detached = true; });
       resumeRequested = true;
@@ -1069,7 +1080,7 @@ export class CodexRuntime implements AgentRuntime {
           const restored = await client.request<ThreadResponse>("thread/resume", {
             threadId: previous.remoteSessionId, excludeTurns: true, cwd: previous.cwd,
             modelProvider: restoreProvider, model: previous.model,
-            ...threadLifecycleParams(previous.cwd), ...permissionParams(previous.permissionMode),
+            ...threadLifecycleParams(previous), ...permissionParams(previous.permissionMode),
           }, SESSION_REQUEST_TIMEOUT_MS);
           assertProviderSettingsApplied(restored, {
             modelProvider: restoreProvider, model: previous.model,
@@ -1122,7 +1133,7 @@ export class CodexRuntime implements AgentRuntime {
       // Keep the original attachment until target verification and persistence both succeed.
       const response = await client.request<ThreadResponse>("thread/start", {
         cwd: session.cwd, modelProvider: settings.modelProvider, model: settings.model, threadSource: "user",
-        ...threadLifecycleParams(session.cwd), ...permissionParams(settings.permissionMode),
+        ...threadLifecycleParams(session), ...permissionParams(settings.permissionMode),
       }, SESSION_REQUEST_TIMEOUT_MS);
       if (!response.thread.id || response.thread.id === oldId) throw new Error("App Server 未创建独立的空任务，未保存设置。");
       replacementId = response.thread.id;
@@ -1134,6 +1145,7 @@ export class CodexRuntime implements AgentRuntime {
       if (this.attachedClient !== client) throw new Error("App Server 连接已变化，请重试 Provider 切换。");
       const candidate = this.makeSession({
         localSessionId: session.localSessionId, agentName: session.agentName, cwd: session.cwd, title: session.title, ...settings,
+        ...workspaceRootParams(session),
       }, response, settings.reasoningEffort);
       candidate.title = session.title;
       await persist?.(candidate, { emptyRemoteSessionId: oldId });
@@ -1814,7 +1826,7 @@ export class CodexRuntime implements AgentRuntime {
       cwd: session.cwd,
       model: session.model,
       ...(session.modelProvider ? { modelProvider: session.modelProvider } : {}),
-      ...threadLifecycleParams(session.cwd),
+      ...threadLifecycleParams(session),
       ...permissionParams(session.permissionMode),
     }, SESSION_REQUEST_TIMEOUT_MS);
     if (response.thread.id !== session.remoteSessionId) throw new Error("App Server 返回了不同的任务 ID，未恢复会话。");
@@ -1832,7 +1844,9 @@ export class CodexRuntime implements AgentRuntime {
       }, CONTROL_REQUEST_TIMEOUT_MS);
       session.workspaceSandboxPolicy = workspaceSandboxFromConfig(response.config);
     }
-    return session.workspaceSandboxPolicy;
+    const policy = session.workspaceSandboxPolicy;
+    if (!session.runtimeWorkspaceRoots?.length) return policy;
+    return { ...policy, writableRoots: [...new Set([...policy.writableRoots, ...session.runtimeWorkspaceRoots.slice(1)])] };
   }
 
   private async synchronizeSessionNow(sessionId: string): Promise<RuntimeSession> {
@@ -1996,9 +2010,11 @@ export class CodexRuntime implements AgentRuntime {
       runtimeKind: "codex",
       agentName: input.agentName,
       cwd: input.cwd,
+      ...workspaceRootParams(input),
       title: normalizeTaskTitle(response.thread.name)
-        ?? normalizeTaskTitle(response.thread.preview)
-        ?? input.title,
+        ?? input.title
+        ?? input.fallbackTitle
+        ?? normalizeTaskTitle(response.thread.preview),
       modelProvider: input.modelProvider ?? response.modelProvider,
       model: input.model ?? response.model,
       reasoningEffort,
@@ -2256,11 +2272,13 @@ function hasKnownCodeModeFailure(response: string): boolean {
     || /exec expects an object containing raw JavaScript in [`'"]?input[`'"]?/i.test(response);
 }
 
-function threadLifecycleParams(cwd: string): {
-  developerInstructions: string;
-} {
-  const projectless = detectProjectlessWorkspace(cwd);
-  if (!projectless) return { developerInstructions: WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS };
+function workspaceRootParams({ runtimeWorkspaceRoots }: Pick<CreateRuntimeSessionInput, "runtimeWorkspaceRoots">) {
+  return runtimeWorkspaceRoots?.length ? { runtimeWorkspaceRoots } : {};
+}
+
+function threadLifecycleParams(input: Pick<CreateRuntimeSessionInput, "cwd" | "runtimeWorkspaceRoots">) {
+  const projectless = detectProjectlessWorkspace(input.cwd);
+  if (!projectless) return { ...workspaceRootParams(input), developerInstructions: WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS };
   const projectlessInstructions = [
     "### Projectless Chat",
     "This projectless thread starts in a generated directory under the user's Documents/Codex folder.",
@@ -2270,6 +2288,7 @@ function threadLifecycleParams(cwd: string): {
     "Do not write directly in the home directory unless the user explicitly asks.",
   ].join("\n");
   return {
+    ...workspaceRootParams(input),
     developerInstructions: `${WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS}\n\n${projectlessInstructions}`,
   };
 }

@@ -116,7 +116,7 @@ export class ScheduledTaskStore {
 
   workspaceSummary(localSessionId: string, ownerId: string): { count: number; unreadFailure: boolean } {
     const row = this.db.prepare(`
-      SELECT COUNT(*) AS count, MAX(EXISTS (
+      SELECT COUNT(*) FILTER (WHERE j.status = 'enabled' AND j.next_run_at IS NOT NULL) AS count, MAX(EXISTS (
         SELECT 1 FROM scheduled_runs AS r WHERE r.job_id = j.id AND ${unviewedFailure}
       )) AS unread_failure
       FROM scheduled_jobs AS j WHERE j.local_session_id = ? AND j.status != 'deleted'
