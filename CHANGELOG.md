@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.28-alpha.10] - 2026-12-15
+
 - Put common actions at the top of Feishu's `/help` card, group the command reference into collapsible sections and add a Workspace link to startup notifications.
 - Sync Workspace task title changes to the current Feishu group created by this bot. Keep the new task title and show a warning if Feishu denies the rename.
 - Open the current task through a single Workspace address, preserve older links and keep sidebar navigation history separate for each task.
