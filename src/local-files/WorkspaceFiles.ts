@@ -63,6 +63,22 @@ function directoryNode(root: string, directory: string, name: string) {
   }
 }
 
+export async function listProjectDirectories(address: string, page: number) {
+  const { root } = await resolveWorkspaceDirectoryAddress(address, { directoryOnly: true });
+  let directories: fs.Dirent[];
+  try {
+    directories = await fs.promises.readdir(root, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "EACCES") throw new WorkspaceError("没有读取该目录的权限。", 403);
+    throw new WorkspaceError("无法读取该目录。", 404);
+  }
+  const names = directories.filter((item) => item.isDirectory() && !gitInternal(root, path.join(root, item.name)))
+    .map((item) => item.name).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const result = paginate(names, page);
+  return { ...result, entries: result.entries.map((name) => ({ name, directory: true, path: path.join(root, name) })) };
+}
+
 export function readWorkspaceDirectory(root: string, entry: string, page: number) {
   const directory = resolveWorkspacePath(root, entry);
   if (!fs.statSync(directory).isDirectory()) throw new WorkspaceError("这不是目录。");
@@ -349,7 +365,7 @@ export async function readWorkspaceCommitVersions(root: string, entry: string, c
   ]);
   if (!beforeId && !afterId) throw new WorkspaceError("此提交中没有该文件。", 404);
   const [before, after] = await Promise.all([readWorkspaceBlob(git, beforeId, limit), readWorkspaceBlob(git, afterId, limit)]);
-  return { before, after, beforeExists: beforeId !== undefined, canViewFile: false };
+  return { before, after, beforeExists: beforeId !== undefined, afterExists: afterId !== undefined, beforeCommit: previousCommit, canViewFile: false };
 }
 
 export async function resolveWorkspaceDirectoryAddress(input: string, { directoryOnly = false, locateDirectory = false } = {}): Promise<{ root: string; entry?: string }> {
@@ -695,7 +711,7 @@ export async function readWorkspaceChanges(root: string, entry: string, page: nu
   return { ...result, entries: visible, ...metadata, ...(options.prefetch && flat.size <= PRELOAD_LIMIT ? { preloaded: [...flat.values()].map(checked) } : {}) };
 }
 
-export async function readWorkspaceFileVersions(root: string, entry: string, mode: WorkspaceDiffMode, originalEntry?: string, baseline?: string, limit = MAX_FILE_BYTES): Promise<{ before: Buffer; after: Buffer; beforeExists: boolean; canViewFile: boolean }> {
+export async function readWorkspaceFileVersions(root: string, entry: string, mode: WorkspaceDiffMode, originalEntry?: string, baseline?: string, limit = MAX_FILE_BYTES): Promise<{ before: Buffer; after: Buffer; beforeExists: boolean; afterExists: boolean; beforeCommit?: string; canViewFile: boolean }> {
   const range = workspaceCommitRange(baseline);
   if (range) {
     if (mode !== "all") throw new WorkspaceError("提交之间的比较不支持暂存范围。");
@@ -741,9 +757,11 @@ export async function readWorkspaceFileVersions(root: string, entry: string, mod
   };
   const [before, indexed] = await Promise.all([readBlob(beforeId), mode === "staged" ? readBlob(staged?.id) : Promise.resolve(Buffer.alloc(0))]);
   let after = indexed;
+  let afterExists = staged !== undefined;
   resolveWorkspacePath(root, entry, true);
   if (mode !== "staged") {
     const current = fs.lstatSync(file, { throwIfNoEntry: false });
+    afterExists = current !== undefined;
     if (current?.isSymbolicLink()) after = Buffer.from(fs.readlinkSync(file));
     else if (current?.isFile()) {
       const descriptor = fs.openSync(file, "r");
@@ -759,7 +777,7 @@ export async function readWorkspaceFileVersions(root: string, entry: string, mod
     }
   }
   checkDiffSize(after.length,limit);
-  return { before, after, beforeExists: beforeId !== undefined, canViewFile: fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false };
+  return { before, after, beforeExists: beforeId !== undefined, afterExists, canViewFile: fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false };
 }
 
 export async function createWorkspaceDiff(root: string, before: string, after: string, indexOnly = false): Promise<string> {

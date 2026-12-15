@@ -236,17 +236,35 @@ function escapeHtml(value: string): string {
 }
 
 export const GIT_DIFF_PREVIEW_CSS = `
+.git-diff, .workspace-comparison, .markdown-diff {
+  --comparison-add:light-dark(#1d864e, #82d99f);
+  --comparison-edit:light-dark(#3174c5, #70aaf2);
+  --comparison-remove:light-dark(#b83f48, #f18484);
+  --comparison-add-bg:light-dark(#c7f2d6, #154535);
+  --comparison-edit-bg:light-dark(#cfe4ff, #203c5c);
+  --comparison-remove-bg:light-dark(#ffd6da, #552b31);
+}
+.code.git-diff {
+  --diff-base:var(--bg, light-dark(#fff, #1a1b1d));
+  background-color:var(--diff-base);
+  color:light-dark(#1f2328, #e0e3e8);
+}
 .git-diff .line { display:flex; width:max-content; min-width:100%; padding-right:0; }
-.git-diff .diff-number { display:inline-block; flex:none; box-sizing:content-box; width:var(--new-line-number-width, 2ch); padding:0 6px; text-align:right; color:var(--git-diff-gutter-text, light-dark(#6e7781, #8b949e)); border-right:1px solid var(--git-diff-gutter-border, light-dark(#d8dee4, #3a3b3d)); text-decoration:none; user-select:none; }
+.git-diff .diff-number { display:inline-block; flex:none; box-sizing:content-box; width:var(--new-line-number-width, 2ch); padding:0 6px; text-align:right; color:var(--change-stripe, var(--git-diff-gutter-text, light-dark(#6e7781, #9699a3))); border-right:1px solid var(--git-diff-gutter-border, light-dark(#d8dee4, #36373c)); text-decoration:none; user-select:none; }
 .git-diff .diff-number:first-child { width:var(--old-line-number-width, 2ch); }
-.git-diff .diff-marker { flex:0 0 1.4em; text-align:center; user-select:none; }
+.git-diff .diff-marker { flex:0 0 1.4em; text-align:center; user-select:none; color:var(--change-stripe, inherit); }
 .git-diff .diff-text { flex:1 0 auto; padding-inline-end:16px; white-space:pre; background-color:var(--diff-code-background, transparent); }
 .git-diff .diff-hunk { padding-inline-start:6px; color:var(--git-diff-gutter-text, light-dark(#6e7781, #8b949e)); }
-.git-diff .diff-addition { --diff-code-background:light-dark(#ebf7ee, #2b473c); }
-.git-diff .diff-replacement { --diff-code-background:light-dark(#f1f8f3, #293b34); }
-.git-diff .diff-deletion { --diff-code-background:light-dark(#fdf0f0, #432d30); }
-.git-diff .diff-addition > .diff-marker { color:light-dark(#1d7649, #82d99f); }
-.git-diff .diff-deletion > .diff-marker { color:light-dark(#a63b42, #ef9b99); }
+.git-diff .diff-addition { --change-stripe:var(--comparison-add); --diff-code-background:var(--comparison-add-bg); }
+.git-diff .diff-replacement { --change-stripe:var(--comparison-edit); --diff-code-background:var(--comparison-edit-bg); }
+.git-diff .diff-deletion { --change-stripe:var(--comparison-remove); --diff-code-background:var(--comparison-remove-bg); }
+.git-diff :is(.diff-addition, .diff-deletion) {
+  --preview-line-overlay:var(--change-stripe);
+}
+.git-diff .line:is(.workspace-anchor, .is-target-line, :target) > .diff-text {
+  background-color:color-mix(in srgb, var(--preview-line-overlay, light-dark(#4d8ada, #8eb0d6)) 22%, var(--diff-code-background, var(--diff-base)));
+}
+.git-diff .line:is(.is-target-line, :target) { background:transparent; box-shadow:none; }
 .git-diff .diff-text :is(.hljs-keyword, .hljs-literal, .hljs-selector-tag, .hljs-section) { color:light-dark(#7040ad, #c6a6ff); }
 .git-diff .diff-text :is(.hljs-type, .hljs-title.class_) { color:light-dark(#066378, #87d9ea); }
 .git-diff .diff-text :is(.hljs-title:not(.class_), .hljs-built_in, .hljs-builtin-name) { color:light-dark(#963d19, #ffac8b); }

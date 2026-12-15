@@ -763,6 +763,7 @@ describe("LocalFileViewerServer", () => {
     const page = await pageResponse.text();
     expect(pageResponse.status).toBe(200);
     expect(page).toContain("该文件是二进制格式");
+    expect(page).toContain('class="file-download"');
     expect(page).not.toContain("class=\"code\"");
 
     const rawLink = /href="([^"]+)">打开原始文件/u.exec(page)?.[1]?.replaceAll("&amp;", "&");

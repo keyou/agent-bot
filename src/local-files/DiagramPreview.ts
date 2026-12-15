@@ -1,6 +1,6 @@
 import type MarkdownIt from "markdown-it";
 
-export function enableDiagramFences(markdown: InstanceType<typeof MarkdownIt>): void {
+export function enableDiagramFences(markdown: InstanceType<typeof MarkdownIt>, { noscript = true } = {}): void {
   const original = markdown.renderer.rules.fence!;
   markdown.renderer.rules.fence = (tokens, index, options, environment, renderer) => {
     const token = tokens[index]!;
@@ -16,7 +16,7 @@ export function enableDiagramFences(markdown: InstanceType<typeof MarkdownIt>): 
       <p class="diagram-notice" role="status">${zh ? "正在渲染图表…" : "Rendering diagram…"}</p>
       <div class="diagram-preview" role="img" aria-label="${zh ? "Mermaid 图表" : "Mermaid diagram"}"></div>
       <pre class="diagram-source" hidden><code>${source}</code></pre>
-      <noscript><pre><code>${source}</code></pre></noscript>
+      ${noscript ? `<noscript><pre><code>${source}</code></pre></noscript>` : ""}
     </div>`;
   };
 }

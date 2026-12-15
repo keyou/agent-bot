@@ -32,7 +32,7 @@ export const LIVE_MARKUP_CLIENT_SCRIPT = `(() => {
       const code = current.querySelector(".diagram-source code");
       const nextCode = next.querySelector(".diagram-source code");
       if (code && nextCode && code.textContent !== nextCode.textContent) {
-        code.textContent = nextCode.textContent;
+        patchNode(code, nextCode);
         window.agentBotDiagrams.refresh(current);
       }
       return;

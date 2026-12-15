@@ -109,16 +109,17 @@ test("centers the first line of contiguous changes, keeps horizontal scrolling a
   expect(f.events).not.toHaveBeenCalled();
 });
 
-test("supports scroll-relative navigation and opening a copied block URL", async () => {
+test("keeps copied block URLs and scroll positions while highlighting the first edited line like Workspace", async () => {
   const f = previewClient(await previewScript(), separatedDiff(), "#diff-D221");
   expect(f.window.scrollY).toBe(4060);
-  expect(f.document.querySelector(".is-target-line")?.id).toBe("D221");
+  expect(f.document.querySelector(".diff-replacement.is-target-line")?.id).toBe("L221");
   f.window.scrollY = 3000; f.listeners.get("scroll")!();
   expect(f.previous!.disabled).toBe(false); expect(f.next!.disabled).toBe(false);
   f.previous!.click(); expect(f.window.scrollY).toBe(2040);
+  expect(f.document.querySelector(".is-target-line")?.id).toBe("L121");
   f.window.location.hash = "#diff-D221"; f.listeners.get("hashchange")!(); f.flush();
   expect(f.window.scrollY).toBe(4060);
-  expect(f.document.querySelector(".is-target-line")?.id).toBe("D221");
+  expect([...f.document.querySelectorAll(".is-target-line")].map(row => row.id)).toEqual(["L221"]);
 });
 
 test("keeps separate blocks reachable when they share a clamped scroll position", async () => {
@@ -162,7 +163,8 @@ test.each([
   ["@@ -1 +1,2 @@\n keep\n+added\n", "keep\nadded\n", "L2"],
   ["@@ -1,2 +1 @@\n keep\n-removed\n", "keep\n", "D2"],
   ["@@ -1,2 +0,0 @@\n-one\n-two\n", "", "D1"],
-] as const)("centers addition-only, deletion-only and deleted-file diffs: %s", async (patch, source, first) => {
+  ["@@ -1,2 +1,2 @@\n-one\n-two\n+first\n+second\n", "first\nsecond\n", "L1"],
+] as const)("highlights the first current line or the first deletion for a removal-only diff: %s", async (patch, source, first) => {
   const f = previewClient(await previewScript(), renderGitFileDiff("diff --git a/file.ts b/file.ts\n" + patch, source)!);
   expect(f.window.scrollTo).toHaveBeenCalledExactlyOnceWith(0, 0);
   expect(f.document.querySelector(".is-target-line")?.id).toBe(first);

@@ -16,7 +16,9 @@ import { PREVIEW_CODE_FONT, PREVIEW_CODE_FONT_NAME, previewCodeFontCss } from ".
 import { highlightLines, highlightTextLines, MARKDOWN_SOURCE_SYNTAX_CSS, MAX_SYNTAX_HIGHLIGHT_BYTES, syntaxLanguageFor } from "./PreviewSyntaxHighlight.js";
 import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
 import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
+import { serveWorkspaceHtml } from "./WorkspaceHtmlPreview.js";
 import { WorkspaceSourcePreview, type WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
+import { FILE_PREVIEW_CSS, FILE_PREVIEW_SCRIPT, VIDEO_CONTENT_TYPES, ZIP_EXTENSIONS, hasZipSignature } from "./FilePreview.js";
 import { MAX_PAGED_DIFF_BYTES } from "./WorkspaceFiles.js";
 import { sendWorkspaceText } from "./WorkspaceTransfer.js";
 import { WorkspaceDiffPreview, needsDiffWindow } from "./WorkspaceDiffPreview.js";
@@ -46,6 +48,7 @@ import {
 
 const require = createRequire(import.meta.url);
 let mermaidSource: string | undefined;
+let zipSource: string | undefined;
 const SECRET_FILE = "secret";
 const PORT_FILE = "port";
 const SHORT_TOKEN_BYTES = 12;
@@ -66,6 +69,7 @@ const WORKSPACE_QUERY = z.object({
   branch: z.string().max(1024).regex(/^(?:HEAD|all|refs\/(?:heads|remotes)\/[^\x00-\x20\x7f]+)$/u).optional(),
   source: z.literal("1").optional(), compare: z.literal("1").optional(),
   diffStyle: z.enum(["file","diff"]).optional(),
+  markdownDiff: z.literal("1").optional(),
   diffOpen: z.enum(["0","1"]).optional(),
   diffRevision: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   diffRow: z.coerce.number().int().positive().safe().optional(),
@@ -110,7 +114,7 @@ for (const kind of ["fence", "code_block"] as const) {
 const validateMarkdownLink = MARKDOWN_RENDERER.validateLink.bind(MARKDOWN_RENDERER);
 MARKDOWN_RENDERER.validateLink = (url) => isFileUrl(url) || validateMarkdownLink(url);
 
-const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
+const VIEWER_CLIENT_SCRIPT = FILE_PREVIEW_SCRIPT + DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
   const eventsUrl = document.body.dataset.eventsUrl;
   const content = document.getElementById("viewer-content");
   const metadata = document.getElementById("viewer-metadata");
@@ -121,6 +125,7 @@ const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
   const diffNext = document.getElementById("diff-next");
   const viewButtons = Array.from(document.querySelectorAll("[data-view-mode-button]"));
   if (!content || !metadata || !header || !title) return;
+  FilePreview.mount(content);
   const filePath = title.dataset.filePath || title.textContent || "";
 
   const syncViewMode = () => {
@@ -158,7 +163,10 @@ const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
   if (diffPrevious && diffNext) {
     for (const line of content.querySelectorAll(".git-diff .diff-addition, .git-diff .diff-deletion")) {
       if (!line.previousElementSibling?.matches(".diff-addition, .diff-deletion")) {
-        diffBlocks.push({ first: line, hash: "#diff-" + line.id });
+        diffBlocks.push({ first: line, highlight: line, hash: "#diff-" + line.id });
+      } else if (line.matches(".diff-replacement") && line.previousElementSibling.matches(".diff-deletion")) {
+        // Highlight the edited code like Workspace, keeping the original block URL and scroll position.
+        diffBlocks[diffBlocks.length - 1].highlight = line;
       }
     }
   }
@@ -209,7 +217,7 @@ const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
     try { id = decodeURIComponent(hash.slice(1)); } catch { id = ""; }
     const lineNumber = /^L(\\d+)$/.exec(id)?.[1];
     title.textContent = lineNumber ? filePath + ":" + lineNumber : filePath;
-    const target = diffBlocks[selectedDiff]?.first ?? (lineNumber ? document.getElementById(id) : null);
+    const target = diffBlocks[selectedDiff]?.highlight ?? (lineNumber ? document.getElementById(id) : null);
     target?.classList.add("is-target-line");
     return target;
   };
@@ -304,6 +312,7 @@ const VIEWER_CLIENT_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
       next.replaceWith(current);
     }
     content.replaceChildren(template.content);
+    FilePreview.mount(content);
     metadata.innerHTML = nextMetadata;
     syncViewMode();
     window.agentBotDiagrams.scan();
@@ -345,7 +354,7 @@ type TextEncoding = "utf-8" | "utf-16le" | "utf-16be" | "gb18030";
 
 type FileContentClassification =
   | { kind: "text"; encoding: TextEncoding }
-  | { kind: "binary" };
+  | { kind: "binary"; archive?: true };
 
 type DirectoryViewerEntryKind = "directory" | "text" | "image" | "pdf" | "media" | "binary";
 
@@ -580,6 +589,16 @@ export class LocalFileViewerServer {
     this.serveRawFile(request, response, file, stat, false);
   }
 
+  serveWorkspaceAttachment(request: IncomingMessage, response: ServerResponse, root: string,
+    attachment: { entry: string; name: string }, preview: boolean): void {
+    const file = resolveWorkspacePath(root, attachment.entry);
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) throw new WorkspaceError("附件不可用。", 404);
+    const type = preview && VIDEO_CONTENT_TYPES.get(path.extname(attachment.name).toLowerCase());
+    response.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+    this.streamFile(request, response, file, stat.size, type || "application/octet-stream", attachment.name, !type);
+  }
+
   createTurnPreviewUrl(turnId: string): string | undefined {
     const normalizedTurnId = normalizeTurnId(turnId);
     if (!this.address || !this.secret || !this.options.getTurnSnapshot || !normalizedTurnId) return undefined;
@@ -660,6 +679,11 @@ export class LocalFileViewerServer {
     }
     if (route === "/assets/viewer.js") {
       this.sendJavascript(response, request.method === "HEAD");
+      return;
+    }
+    if (route === "/assets/zip-reader.js") {
+      zipSource ??= fs.readFileSync(path.join(path.dirname(require.resolve("@zip.js/zip.js/package.json")), "dist/zip-native.min.js"), "utf8");
+      this.sendJavascript(response, request.method === "HEAD", zipSource);
       return;
     }
     if (route === "/assets/turn-preview.js") {
@@ -812,7 +836,7 @@ export class LocalFileViewerServer {
         this.sendHtml(response, 400, errorPage("无法打开目录", "目录只能通过文件列表页面浏览。"), request.method === "HEAD");
         return;
       }
-      this.serveRawFile(request, response, filePath, stat, requestUrl.searchParams.get("download") === "1", renderHtml);
+      this.serveRawFile(request, response, filePath, stat, requestUrl.searchParams.get("download") === "1", renderHtml ? "standalone" : undefined);
       return;
     }
 
@@ -953,16 +977,18 @@ export class LocalFileViewerServer {
           : renderText(preview.text, filePath);
         content = `${notice}${previewContent}`;
       }
+    } else if (classification.archive) {
+      content = renderArchive(rawUrl, fileName);
     } else if (contentType.startsWith("image/")) {
       content = `<div class="media"><img src="${escapeAttribute(rawUrl.toString())}" alt="${escapeAttribute(fileName)}"></div>`;
     } else if (contentType === "application/pdf") {
-      content = `<object class="document" data="${escapeAttribute(rawUrl.toString())}" type="application/pdf"><p>浏览器无法内嵌该 PDF，请打开原始文件。</p></object>`;
+      content = `<object class="document" data="${escapeAttribute(rawUrl.toString())}" type="application/pdf">${renderDownload(rawUrl, "浏览器无法预览该 PDF。")}</object>`;
     } else if (contentType.startsWith("audio/")) {
       content = `<div class="media"><audio controls src="${escapeAttribute(rawUrl.toString())}"></audio></div>`;
     } else if (contentType.startsWith("video/")) {
-      content = `<div class="media"><video controls src="${escapeAttribute(rawUrl.toString())}"></video></div>`;
+      content = `<div class="media"><video controls playsinline preload="metadata" src="${escapeAttribute(rawUrl.toString())}"></video></div>`;
     } else {
-      content = '<div class="unsupported">该文件是二进制格式，无法直接预览。可以打开原始文件或下载到本地。</div>';
+      content = renderDownload(rawUrl, "该文件是二进制格式，无法直接预览。");
     }
     return {
       content,
@@ -1322,9 +1348,18 @@ export class LocalFileViewerServer {
         change = status.changes.find(item => normalize(item.path) === normalize(relative));
       } catch (error) { gitError = error instanceof Error ? error.message : String(error); }
     }
-    const compareFile = api === "file" && parsed.data.compare && change &&
-      (source || !(HTML_EXTENSIONS.has(path.extname(entry).toLowerCase()) || isMarkdownFile(entry)));
-    if (api === "diff" || compareFile || (api === "file" && commit)) {
+    // Binary previews stream from disk. Avoid loading a large video or archive into a text comparison.
+    let workingBinary = false;
+    if ((api === "diff" || api === "file" && parsed.data.compare && change) && !commit && !workspaceCommitRange(baseline) && mode === "all") {
+      const current = resolveWorkspacePath(root, entry, true);
+      const stat = fs.statSync(current, { throwIfNoEntry: false });
+      workingBinary = !!stat?.isFile() && classifyFileContent(current, stat.size).kind === "binary";
+    }
+    const markdownDiff = parsed.data.markdownDiff === "1";
+    const removedMarkdown = change && isMarkdownFile(entry) && (change.index === "D" || change.worktree === "D");
+    const compareFile = !workingBinary && api === "file" && parsed.data.compare && change &&
+      (source || removedMarkdown || (isMarkdownFile(entry) ? markdownDiff : !HTML_EXTENSIONS.has(path.extname(entry).toLowerCase())));
+    if ((api === "diff" && !workingBinary) || compareFile || (api === "file" && commit)) {
       try {
         if (baseline && (commit || mode !== "all")) throw new WorkspaceError("不能同时选择多个 Git 比较范围。");
         let previousPath = api === "file" && !commit ? change?.originalPath : original;
@@ -1341,10 +1376,21 @@ export class LocalFileViewerServer {
         const {diffRevision,diffTarget,diffRow,findColumn,findCase,findWord,findRegex} = parsed.data;
         const range = workspaceCommitRange(baseline);
         const revision = commit ?? range?.end;
-        if (revision && isMarkdownFile(entry) && !source && !find && (parsed.data.diffStyle ?? api) === "file") {
+        const snapshotDownload = () => {
+          const target = new URL(url);
+          target.searchParams.set("api", "diff");
+          target.searchParams.set("source", "1");
+          return renderDownload(target, "这个文件是二进制格式，无法显示文本 Diff。");
+        };
+        const renderedMarkdown = !source && !find && mode === "all" && isMarkdownFile(entry)
+          && (markdownDiff || (parsed.data.diffStyle ?? api) === "file");
+        if (renderedMarkdown && !markdownDiff && revision) {
           const snapshot = await readWorkspaceCommitFile(root, entry, revision, MAX_PAGED_DIFF_BYTES, { original: previousPath, start: range?.start });
           const classification = classifyContentSample(snapshot.bytes, true);
-          if (classification.kind !== "text") throw new WorkspaceError("这个文件是二进制格式，无法渲染 Markdown。", 415);
+          if (classification.kind !== "text") {
+            this.sendWorkspaceJson(response, 200, { html: snapshotDownload(), canViewFile: false }, headOnly, request);
+            return;
+          }
           const truncated = snapshot.bytes.length > MAX_TEXT_PREVIEW_BYTES;
           const text = decodeText(snapshot.bytes.subarray(0, MAX_TEXT_PREVIEW_BYTES), classification.encoding, !truncated);
           const notice = snapshot.commit === revision ? "" : '<div class="workspace-notice">此提交已删除该文件，正在预览删除前的版本。</div>';
@@ -1353,7 +1399,7 @@ export class LocalFileViewerServer {
           this.sendWorkspaceJson(response, 200, { html, canTogglePreview: true, canViewFile: false, original: previousPath }, headOnly, request);
           return;
         }
-        const cached = this.recentDiff?.key === key && this.recentDiff.preview.revision === diffRevision ? this.recentDiff : undefined;
+        const cached = !renderedMarkdown && this.recentDiff?.key === key && this.recentDiff.preview.revision === diffRevision ? this.recentDiff : undefined;
         let preview = cached?.preview, canViewFile = cached?.canViewFile, binary = false, html = "";
         if (!cached) {
           const versions = commit ? await readWorkspaceCommitVersions(root, entry, commit, original, MAX_PAGED_DIFF_BYTES)
@@ -1361,9 +1407,40 @@ export class LocalFileViewerServer {
           canViewFile = versions.canViewFile;
           const before = classifyContentSample(versions.before, true), after = classifyContentSample(versions.after, true);
           binary = before.kind === "binary" || after.kind === "binary";
-          if (before.kind === "binary" || after.kind === "binary") html = '<div class="workspace-notice">这个文件是二进制格式，无法显示文本 Diff。</div>';
-          else {
+          if (before.kind === "binary" || after.kind === "binary") {
+            if (api === "diff" && url.searchParams.get("download") === "1") {
+              // Preserve the selected Git version, including files deleted from the working tree.
+              const bytes = versions.afterExists ? versions.after : versions.before;
+              setSecurityHeaders(response);
+              response.writeHead(200, { "Content-Type":"application/octet-stream", "Content-Length":bytes.length,
+                "Cache-Control":"no-store", "Content-Disposition":contentDisposition(path.basename(entry),true) });
+              response.end(headOnly ? undefined : bytes);
+              return;
+            }
+            html = snapshotDownload();
+          } else {
             const previous = decodeText(versions.before, before.encoding, true), current = decodeText(versions.after, after.encoding, true);
+            if (renderedMarkdown) {
+              const deleted = !versions.afterExists && versions.beforeExists;
+              const bytes = deleted ? versions.before : versions.after;
+              const truncated = bytes.length > MAX_TEXT_PREVIEW_BYTES;
+              const text = truncated ? decodeText(bytes.subarray(0, MAX_TEXT_PREVIEW_BYTES), deleted ? before.encoding : after.encoding, false)
+                : deleted ? previous : current;
+              const comparison = markdownDiff && !deleted ? await WorkspaceDiffPreview.create(root, previous, current) : undefined;
+              const changes = comparison?.markdownChanges(text.split(/\r\n?|\n/u, 10_000).length, MAX_TEXT_PREVIEW_BYTES) ?? [];
+              const signImage = !revision && this.workspaceAppBase && origin
+                ? this.services.get(this.workspaceAppBase)?.workspaceImageSigner?.(request, origin) : undefined;
+              const pathInTree = deleted ? previousPath ?? entry : entry;
+              const rendered = this.renderWorkspaceMarkdown(root, path.resolve(root,pathInTree), { text, truncated }, workspaceUrl,
+                signImage, deleted ? versions.beforeCommit : revision);
+              let notice = "";
+              if (deleted && !markdownDiff) notice = '<div class="workspace-notice">文件已删除，正在预览删除前的版本。</div>';
+              else if (comparison && !changes.length) notice = '<div class="workspace-notice">' + (emptyNotice ?? "预览范围内没有内容差异。") + '</div>';
+              this.sendWorkspaceJson(response, 200, { html: notice + rendered, change,
+                ...(markdownDiff ? { markdownChanges: changes, markdownDeleted: deleted } : {}),
+                canTogglePreview: true, canViewFile, original: previousPath }, headOnly, request);
+              return;
+            }
             if (needsDiffWindow(previous,current)) {
               preview = await WorkspaceDiffPreview.create(root,previous,current);
               this.recentDiff = {key,preview,canViewFile};
@@ -1380,8 +1457,8 @@ export class LocalFileViewerServer {
           return;
         }
         if (!compareFile || !binary) {
-          const canTogglePreview = mode === "all" && !binary && (revision ? isMarkdownFile(file)
-            : canViewFile && (HTML_EXTENSIONS.has(path.extname(file).toLowerCase()) || isMarkdownFile(file)));
+          const canTogglePreview = mode === "all" && !binary && (isMarkdownFile(file)
+            || (!revision && canViewFile && HTML_EXTENSIONS.has(path.extname(file).toLowerCase())));
           const window = preview?.render(file,{...parsed.data,diffStyle:parsed.data.diffStyle ?? api,
             diffTarget:diffTarget ?? (url.searchParams.has("line") ? "L"+line : undefined),
             diffRow:diffRow ?? (api === "file" ? 1 : undefined)},emptyNotice);
@@ -1395,12 +1472,13 @@ export class LocalFileViewerServer {
         gitError = error instanceof Error ? error.message : String(error);
       }
     }
-    if (api !== "file" && api !== "raw" && api !== "render-html" && api !== "find") throw new WorkspaceError("工作台接口不存在。", 404);
+    if (!workingBinary && api !== "file" && api !== "raw" && api !== "render-html" && api !== "find") throw new WorkspaceError("工作台接口不存在。", 404);
     const file = resolveWorkspacePath(root, entry);
     const stat = fs.statSync(file);
     if (!stat.isFile()) throw new WorkspaceError("这不是普通文件，未读取内容。");
     if (api === "raw" || api === "render-html") {
-      this.serveRawFile(request, response, file, stat, api === "raw" && url.searchParams.get("download") === "1", api === "render-html");
+      this.serveRawFile(request, response, file, stat, api === "raw" && url.searchParams.get("download") === "1",
+        api === "render-html" ? "workspace" : undefined);
       return;
     }
     const classification = classifyFileContent(file, stat.size);
@@ -1433,7 +1511,16 @@ export class LocalFileViewerServer {
     const canTogglePreview = classification.kind === "text" && (isHtml || isMarkdown);
     let html: string;
     let sourceRange: WorkspaceSourceRange | undefined;
-    if (fileRevision && isHtml && source !== "1") {
+    if (classification.kind === "binary" && classification.archive) {
+      const archiveUrl = new URL(raw);
+      archiveUrl.searchParams.set("version", revision);
+      html = renderArchive(archiveUrl, path.basename(file));
+    } else if (type.startsWith("video/")) {
+      const previewUrl = new URL(raw);
+      previewUrl.searchParams.set("version", revision);
+      html = '<div class="workspace-media workspace-video"><video controls playsinline preload="metadata" src="'
+        + escapeAttribute(workspaceResourcePath(previewUrl)) + '" aria-label="' + escapeAttribute(path.basename(file)) + '"></video></div>';
+    } else if (fileRevision && isHtml && source !== "1") {
       const renderUrl = new URL(raw);
       renderUrl.searchParams.set("api", "render-html");
       renderUrl.searchParams.set("version", fileRevision);
@@ -1455,9 +1542,9 @@ export class LocalFileViewerServer {
       previewUrl.searchParams.set("version", revision);
       html = '<div class="workspace-media"><img src="' + escapeAttribute(workspaceResourcePath(previewUrl)) + '" alt="' + escapeAttribute(path.basename(file)) + '"></div>';
     } else if (type === "application/pdf") {
-      html = '<object class="workspace-pdf" type="application/pdf" data="' + escapeAttribute(workspaceResourcePath(raw)) + '">当前浏览器无法显示 PDF 预览。</object>';
+      html = '<object class="workspace-pdf" type="application/pdf" data="' + escapeAttribute(workspaceResourcePath(raw)) + '">' + renderDownload(raw, "浏览器无法预览该 PDF。") + '</object>';
     } else {
-      html = '<div class="workspace-notice">这个文件是二进制格式，当前没有可用的预览。</div>';
+      html = renderDownload(raw, "当前不支持预览此文件。");
     }
     this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), canTogglePreview, sourceRange, change, gitError, fileRevision }, headOnly, request);
   }
@@ -1568,7 +1655,7 @@ export class LocalFileViewerServer {
     filePath: string,
     stat: fs.Stats,
     download: boolean,
-    renderHtml = false,
+    renderHtml?: "standalone" | "workspace",
   ): void {
     const extension = path.extname(filePath).toLowerCase();
     const classification = classifyFileContent(filePath, stat.size);
@@ -1579,9 +1666,6 @@ export class LocalFileViewerServer {
     const contentType = classification.kind === "text"
       ? textContentTypeFor(extension, classification.encoding)
       : binaryContentTypeFor(extension);
-    const range = parseRange(request.headers.range, stat.size);
-    const fileName = path.basename(filePath);
-    const disposition = download ? "attachment" : "inline";
     setSecurityHeaders(response);
     if (renderHtml) {
       // A response-level sandbox also isolates this document when opened outside the viewer iframe.
@@ -1590,30 +1674,41 @@ export class LocalFileViewerServer {
       // Raw HTML/SVG/XML must not gain the shared origin's storage or execution privileges.
       response.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
     }
+    if (renderHtml === "workspace" && classification.kind === "text") {
+      serveWorkspaceHtml(request, response, filePath, classification.encoding);
+      return;
+    }
+    this.streamFile(request, response, filePath, stat.size, contentType, path.basename(filePath), download);
+  }
+
+  private streamFile(request: IncomingMessage, response: ServerResponse, filePath: string, size: number,
+    contentType: string, fileName: string, download: boolean): void {
+    const range = parseRange(request.headers.range, size);
     response.setHeader("Accept-Ranges", "bytes");
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("Content-Type", contentType);
-    response.setHeader("Content-Disposition", `${disposition}; filename*=UTF-8''${encodeURIComponent(fileName)}`);
+    response.setHeader("Content-Disposition", contentDisposition(fileName, download));
 
     if (range === "invalid") {
       response.statusCode = 416;
-      response.setHeader("Content-Range", `bytes */${stat.size}`);
+      response.setHeader("Content-Range", `bytes */${size}`);
       response.end();
       return;
     }
 
     const start = range?.start ?? 0;
-    const end = range?.end ?? Math.max(0, stat.size - 1);
-    const contentLength = stat.size === 0 ? 0 : end - start + 1;
+    const end = range?.end ?? Math.max(0, size - 1);
+    const contentLength = size === 0 ? 0 : end - start + 1;
     response.statusCode = range ? 206 : 200;
     response.setHeader("Content-Length", contentLength);
-    if (range) response.setHeader("Content-Range", `bytes ${start}-${end}/${stat.size}`);
-    if (request.method === "HEAD" || stat.size === 0) {
+    if (range) response.setHeader("Content-Range", `bytes ${start}-${end}/${size}`);
+    if (request.method === "HEAD" || size === 0) {
       response.end();
       return;
     }
 
     const stream = fs.createReadStream(filePath, { start, end });
+    response.once("close", () => stream.destroy());
     stream.on("error", (error) => response.destroy(error));
     stream.pipe(response);
   }
@@ -1623,7 +1718,7 @@ export class LocalFileViewerServer {
     setSecurityHeaders(response);
     // External frame redirects must not expose privileged viewer documents.
     response.setHeader("X-Frame-Options", "DENY");
-    if (workspace) response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data: blob:; media-src 'self'; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    if (workspace) response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
     else response.setHeader("Content-Security-Policy", String(response.getHeader("Content-Security-Policy")).replace("frame-ancestors 'self'", "frame-ancestors 'none'"));
     response.statusCode = status;
     response.setHeader("Cache-Control", "no-store");
@@ -1681,7 +1776,7 @@ function renderViewerPage(input: {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(input.title)} · Agent Bot</title>
-  <style>${input.scriptPath ? previewCodeFontCss(input.scriptPath) : ""}${input.diagramScriptPath ? DIAGRAM_PREVIEW_CSS : ""}
+  <style>${FILE_PREVIEW_CSS}${input.scriptPath ? previewCodeFontCss(input.scriptPath) : ""}${input.diagramScriptPath ? DIAGRAM_PREVIEW_CSS : ""}
     :root { --viewer-header-offset: 56px; color-scheme: light dark; font-family: Inter, "Segoe UI", system-ui, sans-serif; }
     * { box-sizing: border-box; }
     body { margin: 0; background: #f5f7fa; color: #1f2329; }
@@ -2010,6 +2105,9 @@ function readTextPreview(
 }
 
 export function classifyFileContent(filePath: string, size = fs.statSync(filePath).size): FileContentClassification {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ZIP_EXTENSIONS.includes(ext)) return { kind: "binary", archive: true };
+  if (VIDEO_CONTENT_TYPES.has(ext)) return { kind: "binary" };
   const length = Math.min(size, MAX_CONTENT_SAMPLE_BYTES);
   if (length === 0) return { kind: "text", encoding: "utf-8" };
 
@@ -2025,6 +2123,7 @@ export function classifyFileContent(filePath: string, size = fs.statSync(filePat
 
 function classifyContentSample(sample: Buffer, complete: boolean): FileContentClassification {
   if (sample.length === 0) return { kind: "text", encoding: "utf-8" };
+  if (hasZipSignature(sample)) return { kind: "binary", archive: true };
 
   if (sample.length >= 4 && (
     sample.subarray(0, 4).equals(Buffer.from([0xff, 0xfe, 0x00, 0x00]))
@@ -2112,18 +2211,18 @@ export function isWorkspaceChatImagePath(file: string): boolean {
 
 function contentTypeFor(extension: string): string {
   const known: Record<string, string> = {
-    ".aac": "audio/aac", ".avi": "video/x-msvideo", ".bmp": "image/bmp", ".css": "text/css; charset=utf-8",
+    ".aac": "audio/aac", ".bmp": "image/bmp", ".css": "text/css; charset=utf-8",
     ".csv": "text/csv; charset=utf-8", ".gif": "image/gif", ".htm": "text/html; charset=utf-8",
     ".html": "text/html; charset=utf-8", ".ico": "image/x-icon", ".jpeg": "image/jpeg", ".jpg": "image/jpeg",
     ".js": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8", ".m4a": "audio/mp4",
-    ".md": "text/markdown; charset=utf-8", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".mp4": "video/mp4",
-    ".mpeg": "video/mpeg", ".oga": "audio/ogg", ".ogg": "audio/ogg", ".ogv": "video/ogg", ".pdf": "application/pdf",
+    ".md": "text/markdown; charset=utf-8", ".mp3": "audio/mpeg",
+    ".oga": "audio/ogg", ".ogg": "audio/ogg", ".pdf": "application/pdf",
     ".png": "image/png", ".svg": "image/svg+xml", ".tif": "image/tiff", ".tiff": "image/tiff",
     ".ts": "text/plain; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".wav": "audio/wav",
-    ".webm": "video/webm", ".webp": "image/webp", ".xml": "application/xml; charset=utf-8",
+    ".webp": "image/webp", ".xml": "application/xml; charset=utf-8",
     ".yaml": "text/yaml; charset=utf-8", ".yml": "text/yaml; charset=utf-8",
   };
-  return known[extension] ?? "application/octet-stream";
+  return VIDEO_CONTENT_TYPES.get(extension) ?? known[extension] ?? "application/octet-stream";
 }
 
 function binaryContentTypeFor(extension: string): string {
@@ -2192,7 +2291,7 @@ const workspaceAssets = new Map<string, [Buffer, string]>([
 ]);
 
 function setSecurityHeaders(response: ServerResponse): void {
-  response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; object-src 'self'; frame-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
+  response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data: blob:; media-src 'self'; object-src 'self'; frame-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
   response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Content-Type-Options", "nosniff");
@@ -2205,6 +2304,21 @@ function escapeHtml(value: string): string {
 
 function escapeAttribute(value: string): string {
   return escapeHtml(value);
+}
+
+function contentDisposition(name: string, download: boolean): string {
+  const encoded = encodeURIComponent(name).replace(/['()*]/gu, char => "%" + char.charCodeAt(0).toString(16));
+  return `${download ? "attachment" : "inline"}; filename*=UTF-8''${encoded}`;
+}
+
+function renderArchive(url: URL, name: string): string {
+  return `<div class="file-archive" data-archive-url="${escapeAttribute(workspaceResourcePath(url))}" data-name="${escapeAttribute(name)}">正在读取压缩包目录…</div>`;
+}
+
+function renderDownload(url: URL, reason: string): string {
+  const download = new URL(url);
+  appendUrlQueryParameter(download, "download", "1");
+  return `<div class="file-unavailable" role="status"><span>${escapeHtml(reason)}</span><a class="file-download" href="${escapeAttribute(workspaceResourcePath(download))}" download>下载文件</a></div>`;
 }
 
 // Embedded resources must use the same browser-facing origin as the Workspace shell.

@@ -8,6 +8,7 @@ import { PREVIEW_CODE_ROW_HEIGHT, previewCodeFontCss } from "./PreviewCodeFont.j
 import { MARKDOWN_EXPORT_CLIENT_SCRIPT } from "./MarkdownExport.js";
 import { LIVE_MARKUP_CLIENT_SCRIPT } from "./LiveMarkup.js";
 import { WORKSPACE_IMAGE_CLIENT_SCRIPT } from "./WorkspaceImages.js";
+import { FILE_PREVIEW_CSS, FILE_PREVIEW_SCRIPT } from "./FilePreview.js";
 import { applyWorkspaceTailEdit } from "./WorkspaceTail.js";
 import { MARKDOWN_SOURCE_SYNTAX_CSS, splitHighlightedLines } from "./PreviewSyntaxHighlight.js";
 import { WORKSPACE_FIND_PATTERN_SCRIPT } from "./WorkspaceFindPattern.js";
@@ -30,9 +31,11 @@ export const WORKSPACE_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + MARKDOWN_EXPORT_
   + `const workspaceFeishuLogo = "data:image/png;base64,${FEISHU_LOGO}";\n`
   + fs.readFileSync(new URL("../../assets/workspace-drafts.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/workspace-image-preview.js", import.meta.url), "utf8")
+  + FILE_PREVIEW_SCRIPT
   + fs.readFileSync(new URL("../../assets/workspace-quota.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/workspace-status-bar.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/workspace-comparison.js", import.meta.url), "utf8")
+  + fs.readFileSync(new URL("../../assets/workspace-markdown-diff.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/workspace-search.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/workspace-pet-rig.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/workspace-pet-stage.js", import.meta.url), "utf8")
@@ -68,6 +71,7 @@ export const WORKSPACE_ICON = fs.readFileSync(new URL("../../assets/" + WORKSPAC
 export const WORKSPACE_LOGO_NAME = "agent-bot-logo.png";
 export const WORKSPACE_LOGO = fs.readFileSync(new URL("../../assets/" + WORKSPACE_LOGO_NAME, import.meta.url));
 const WORKSPACE_CSS = fs.readFileSync(new URL("../../assets/workspace.css", import.meta.url), "utf8")
+  + FILE_PREVIEW_CSS
   + fs.readFileSync(new URL("../../assets/pet/pet.css", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/windowsill.css", import.meta.url), "utf8")
   + GIT_DIFF_PREVIEW_CSS + MARKDOWN_SOURCE_SYNTAX_CSS + DIAGRAM_PREVIEW_CSS;

@@ -16,6 +16,22 @@ function positionFold({mark,button},start,end,open,visibleRows) {
   mark.style.setProperty('--fold-rows',String(visibleRows));
 }
 
+function trackFoldHover(layout) {
+  let active;
+  const show = button => {
+    if (active === button) return;
+    active?.classList.remove('block-hover');
+    active = button;
+    active?.classList.add('block-hover');
+  };
+  layout.addEventListener('pointerover',event => {
+    if (event.pointerType === 'touch') return;
+    const row = event.target.closest('.line');
+    show((row?.codeLine ?? row)?.foldButton);
+  });
+  layout.addEventListener('pointerleave',() => show());
+}
+
 // Both views use the same ordered Git rows. Expanded rows keep their own
 // version's line numbers in the shared gutter.
 class WorkspaceComparison {
@@ -41,9 +57,11 @@ class WorkspaceComparison {
       }
       group[side].push(row);
       row.comparisonGroup = group;
+      row.foldButton = group.button;
     }
     this.foldOverrides = tab.foldOverrides ??= new Map();
     this.folds = this.groups.filter(group => group.before.length);
+    if (this.folds.length) trackFoldHover(this.layout);
     for (const group of this.groups) {
       group.mark.hidden = !group.before.length;
       if (group.before.length) group.key = group.before[0].id+'-'+group.before.at(-1).id;
@@ -53,12 +71,12 @@ class WorkspaceComparison {
     this.apply(tab);
   }
   apply(tab, preservePosition = false) {
-    if (this.layout.dataset.style === tab.kind) return;
-    let changed = !this.layout.dataset.style;
-    this.layout.dataset.style = tab.kind;
-    // Only explicit fold choices survive a view switch. Search and links can reveal a row temporarily.
+    const initial = tab.foldDefault ?? (tab.kind === 'diff');
+    if (this.foldDefault === initial) return;
+    let changed = this.foldDefault === undefined;
+    this.foldDefault = initial;
     for (const group of this.folds) {
-      const open = this.foldOverrides.get(group.key) ?? (tab.kind === 'diff');
+      const open = this.foldOverrides.get(group.key) ?? initial;
       changed ||= group.open !== open;
       group.open = open;
     }
@@ -79,8 +97,10 @@ class WorkspaceComparison {
     let index = 0, page, count = 0;
     const finish = () => {
       if (!page) return;
-      page.style.setProperty('--preview-row-count',String(count));
-      page.firstElementChild.gutterLine.parentElement.style.setProperty('--preview-row-count',String(count));
+      for (const section of [page,page.firstElementChild.gutterLine.parentElement]) {
+        section.hidden = count === 0;
+        section.style.setProperty('--preview-row-count',String(count));
+      }
     };
     for (const row of this.rows) {
       if (row.parentElement !== page && row.parentElement.classList.contains('workspace-code-page')) {
@@ -120,7 +140,6 @@ class WorkspacePagedComparison {
     this.onChange = onChange;
     this.layout = gutter.parentElement;
     this.layout.classList.add('workspace-comparison','workspace-paged-comparison');
-    this.layout.dataset.style = tab.kind;
     this.rows = [...code.querySelectorAll('.line')];
     const {contextStart:first,contextEnd:last,total} = data.sourceRange;
     let index = first-1;
@@ -137,12 +156,15 @@ class WorkspacePagedComparison {
       if (removed && (visible ? start+visible > first : start >= first) && (start <= last || start === total+1 && last === total)) {
         Object.assign(block,comparisonFold(gutter,() => this.toggle(block)));
         const top = Math.max(start,first);
+        const end = Math.min(start+visible+added,last+1);
+        for (let i = top; i < end; i++) this.rows[i-first].foldButton = block.button;
         block.mark.style.setProperty('--fold-start',String(top-first));
         positionFold(block,old,old+removed-1,Boolean(visible),Math.max(0,Math.min(start+visible,last+1)-top));
       }
       return block;
     });
     this.folds = this.blocks.filter(block => block.removed);
+    if (this.folds.length) trackFoldHover(this.layout);
     this.anyOpen = this.folds.some(block => block.visible);
   }
   deletion(id) {

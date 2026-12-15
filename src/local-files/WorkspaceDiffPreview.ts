@@ -116,6 +116,15 @@ export class WorkspaceDiffPreview {
     return new WorkspaceDiffPreview(revision,before,after,edits);
   }
 
+  markdownChanges(visibleLines: number, previousBytes: number) {
+    return this.edits.filter(([, , line, added]) => line <= visibleLines + Number(!added)).map(([old, removed, line, added]) => {
+      const text = removed && previousBytes > 0 ? this.before.slice(old, old + removed) : "";
+      if (removed && previousBytes <= 0) return { old, removed, line, added };
+      previousBytes -= Buffer.byteLength(text);
+      return { old, removed, line, added, previous: previousBytes >= 0 ? text : undefined };
+    });
+  }
+
   render(file: string, view: View, emptyNotice?: string) {
     const {blocks,extra} = layout(this.edits,view.diffOpen ? view.diffOpen === "1" : view.diffStyle !== "file",view.diffFolds);
     const total = this.after.length + extra;

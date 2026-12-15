@@ -180,6 +180,7 @@ class WorkspaceProjectSearchUI {
     if (event.isComposing) return;
     const {key} = event, files = this.files;
     if (key === 'Escape') {
+      if (!files.search.value && !this.view.query && files.hasAttribute('data-explorer-preview')) return;
       event.preventDefault(); event.stopPropagation();
       if (this.stop && files.searchController) this.stop();
       else this.clearQuery();
@@ -426,7 +427,7 @@ class WorkspaceProjectSearchUI {
       button.classList.add('search-focus');
       const temporary = Boolean((event.detail || 0) < 2 && !event.ctrlKey && !event.metaKey);
       const hash = row ? '#'+(row.deletion?'D':'L')+row.line : undefined;
-      files.openFile(path,mode === 'changes'?'diff':'file',original,hash,undefined,files.explorerDirectory || undefined,undefined,undefined,{temporary,match});
+      files.openListFile(path,mode,original,hash,undefined,{temporary,match});
     };
   }
   clearHighlight() { window.CSS?.highlights?.delete('workspace-project-hit'); }
