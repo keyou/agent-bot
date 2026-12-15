@@ -11,6 +11,9 @@
   const plainLinkClick = event => event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
   const headerNumbers = new Intl.NumberFormat('zh-CN');
   const temporaryTask = id => id?.startsWith('sess_tmp_');
+  const projectName = root => root.split(/[\\/]/u).filter(Boolean).at(-1) || root;
+  const projectKey = root => /^(?:[a-z]:[\\/]|\\\\)/iu.test(root)
+    ? root.replaceAll('\\','/').replace(/\/+$/u,'').toLowerCase() : root.replace(/\/+$/u,'') || '/';
   const temporaryHelp = '仅在本次 Agent Bot 运行期间保留对话，服务重启后清除。项目中的文件改动会保留。';
   const headerTokens = new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1});
   const localDateTime = (date,timeZone) => new Intl.DateTimeFormat('sv-SE',{
@@ -42,6 +45,16 @@
   };
   const scheduleOptions = [['once','仅一次'],['hourly','每小时'],['daily','每天'],['weekdays','工作日'],
     ['weekly','每周'],['monthly','每月'],['yearly','每年'],['cron','自定义 Cron']];
+  const scheduleTimes = [[5,'5 分钟后'],[15,'15 分钟后'],[30,'半小时后'],[60,'1 小时后'],[120,'2 小时后'],[0,'指定时间']];
+  const scheduleTitle = value => Array.from(value).slice(0,20).join('');
+  const scheduleRemaining = ms => {
+    if (ms <= 0) return '已到执行时间';
+    if (ms < 60_000) return `还有 ${Math.ceil(ms/1000)} 秒`;
+    const minutes = Math.ceil(ms/60_000), hours = Math.floor(minutes/60);
+    if (hours >= 24) return `还有 ${Math.floor(hours/24)} 天`+(hours%24 ? ` ${hours%24} 小时` : '');
+    if (hours) return `还有 ${hours} 小时`+(minutes%60 ? ` ${minutes%60} 分钟` : '');
+    return `还有 ${minutes} 分钟`;
+  };
   const scheduleRunStatuses = {queued:'排队中',dispatching:'准备中',submitting:'提交中',running:'运行中',completed:'已完成',
     failed:'失败',cancelled:'已取消',expired:'已过期',skipped:'已跳过',unknown:'待核实'};
   const labelButton = (node,label) => { if (node.getAttribute('aria-label') !== label) node.setAttribute('aria-label',label); };
@@ -122,6 +135,27 @@
   const quoteLimitMessage = '文字附件合计不能超过 20,000 字符。';
   const chatImageSizeLimit = 256;
   const chatAnchorParts = '.session-message-text,.session-prompt-quote,.session-message-images > *,.session-message-files,.markdown-body > *';
+  const bindChatDiagrams = root => {
+    // Bind after the live patch, which clones new blocks and preserves existing diagrams.
+    for (const block of root.querySelectorAll('[data-diagram]')) {
+      const toolbar = block.querySelector('.diagram-toolbar');
+      if (toolbar.querySelector('[data-diagram-copy]')) continue;
+      let reset;
+      const copy = button('复制',async () => {
+        try {
+          await window.agentBotMarkdown.copy(block.querySelector('.diagram-source code').textContent);
+          copy.textContent = '已复制';
+        } catch { copy.textContent = '复制失败'; }
+        clearTimeout(reset);
+        reset = setTimeout(() => { copy.textContent = '复制'; },1800);
+      });
+      copy.dataset.diagramCopy = '';
+      copy.dataset.tooltip = '复制源码';
+      copy.setAttribute('aria-live','polite');
+      toolbar.append(copy);
+      window.agentBotDiagrams.refresh(block);
+    }
+  };
   const numberChatCode = (code,diff) => {
     const source = code.textContent.replace(/\r\n?/gu,'\n');
     const lines = source.split('\n'), highlighted = workspaceHighlightedLines(code.innerHTML.replace(/\r\n?/gu,'\n'));
@@ -229,7 +263,7 @@
   const exceedsQuoteLimit = attachments => draftQuoteTextLength(attachments) > workspacePromptQuoteTextLimit;
   const draftQuote = ({kind,source,quote,note}) => ({id:uuid(),...(kind === 'annotation'
     ? {annotation:{...source,quote,note}} : {reference:{...source,quote}})});
-  const attachmentName = item => item.file?.name || sourceTitle(item.annotation || item.reference || {});
+  const attachmentName = item => item.file?.name || item.name || sourceTitle(item.annotation || item.reference || {});
   const packDraftAttachment = ({id,file,src,annotation,reference}) => ({id,file,preview:Boolean(src),annotation,reference});
   const draftPreview = text => {
     if (typeof text !== 'string') return '';
@@ -766,8 +800,13 @@
       recentRows.append(recentMore); recent.append(recentToggle,recentRows,divider);
       setRecentOpen(read(this.recentTasksOpenKey,true) !== false);
       this.groupList.append(recent,this.projectList);
-      field.oninput = event => { if (event.isComposing) return; clearTimeout(this.searchTimer); this.searchTimer = setTimeout(() => this.loadGroups(),220); };
-      field.oncompositionend = () => { clearTimeout(this.searchTimer); void this.loadGroups(); };
+      const scheduleSearch = () => {
+        clearTimeout(this.searchTimer);
+        this.searchTimer = setTimeout(() => void this.loadGroups(),220);
+      };
+      field.oninput = event => { if (!event.isComposing) scheduleSearch(); };
+      field.addEventListener('compositionstart',() => clearTimeout(this.searchTimer));
+      field.addEventListener('compositionend',scheduleSearch);
       filter.onchange = () => { clearTimeout(this.searchTimer); void this.loadGroups(); };
       controls.append(field,filter); this.left.replaceChildren(bar,controls,this.archiveError,this.listNote,this.groupList);
     }
@@ -833,7 +872,18 @@
       const title = make('h2',null,caption); title.id = 'session-dialog-'+uuid();
       const close = iconButton('关闭','M6 6l12 12M18 6 6 18','session-dialog-close',() => dialog.close());
       dialog.setAttribute('aria-labelledby',title.id); header.append(title,close); dialog.append(header);
-      dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
+      const onBackdrop = event => {
+        if (event.target !== dialog) return false;
+        const {left,right,top,bottom} = dialog.getBoundingClientRect();
+        return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom;
+      };
+      let pressedOutside = false;
+      dialog.addEventListener('pointerdown',event => { pressedOutside = event.button === 0 && onBackdrop(event); },true);
+      dialog.onpointercancel = () => { pressedOutside = false; };
+      dialog.onclick = event => {
+        if (pressedOutside && onBackdrop(event)) dialog.close();
+        pressedOutside = false;
+      };
       parent.append(dialog); return dialog;
     }
     dialogField(form,name,field) {
@@ -884,6 +934,13 @@
       return this.addDraftQuote(task,{reference});
     }
     addDraftQuote(task,item) {
+      const edit = this.sentPromptEdit;
+      if (edit?.task === task && edit.form.isConnected) {
+        if (edit.input.readOnly) return '正在重发消息，请稍后再添加附件。';
+        if (exceedsQuoteLimit([...edit.items,item])) return quoteLimitMessage;
+        edit.replace([...edit.items,{id:uuid(),...item}]);
+        return;
+      }
       const items = this.images(task);
       if (exceedsQuoteLimit([...items,item])) return quoteLimitMessage;
       const position = this.position(true);
@@ -918,10 +975,25 @@
       const dialog = this.scheduleDialog = this.createDialog('定时任务',this.chat);
       dialog.classList.add('session-schedule-dialog');
       const current = () => dialog.open && this.task?.id === task && this.csrf === grant;
-      dialog.onclose = () => dialog.remove();
+      let clock;
+      dialog.onclose = () => { clearTimeout(clock); dialog.remove(); };
       const history = make('div','session-schedule-history'); history.setAttribute('aria-label','本会话的定时任务');
       const feedback = make('p','session-schedule-feedback'); feedback.setAttribute('role','status');
-      const area = make('div'); dialog.append(area,history,feedback);
+      const area = make('div'); dialog.append(area,feedback,history);
+      const updateTimes = () => {
+        clearTimeout(clock);
+        if (!current()) return;
+        const now = Date.now();
+        let wait = 60_000-now%60_000;
+        area.firstElementChild?.updateTimeHint?.();
+        for (const node of history.querySelectorAll('[data-schedule-at]')) {
+          const remaining = Number(node.dataset.scheduleAt)-now;
+          setText(node,scheduleRemaining(remaining));
+          const step = remaining <= 60_000 ? 1000 : 60_000;
+          if (remaining > 0) wait = Math.min(wait,remaining%step || step);
+        }
+        clock = setTimeout(updateTimes,wait);
+      };
       let offset = 0, version = 0;
       const load = async (more = false) => {
         const loading = ++version;
@@ -940,12 +1012,15 @@
           if (data.more) {
             const next = button('更多',() => { next.remove(); void load(true); },'session-more'); history.append(next);
           }
+          updateTimes();
         } catch (error) { if (current() && version === loading) history.replaceChildren(make('p','session-error',error.message),button('重试',() => void load(),'session-more')); }
       };
       let usedDraft = false;
       const edit = job => {
         feedback.textContent = '';
-        if (!job && (usedDraft || !(prompt || attachments.length))) {
+        dialog.scrollTop = 0;
+        if (!job && usedDraft) { area.replaceChildren(); return; }
+        if (!job && !(prompt || attachments.length)) {
           area.replaceChildren(make('p','session-schedule-feedback','在聊天框输入消息或添加附件后可创建定时任务。')); return;
         }
         area.replaceChildren(this.scheduleForm(job,prompt,attachments,current,async (schedule,request) => {
@@ -973,7 +1048,15 @@
       const dateLabel = value => new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'short',timeZone:job.timeZone}).format(value);
       const details = [scheduleStatuses[job.status] || job.status,scheduleFrequency(job.cron),time === undefined ? '' : dateLabel(time)].filter(Boolean);
       const unread = make('span','session-schedule-unread','未查看的失败'); unread.hidden = !job.unreadFailure;
-      summary.append(make('span','session-schedule-prompt',job.name || job.prompt),make('small','session-muted',details.join(' · ')),unread);
+      const heading = make('span','session-schedule-heading');
+      heading.append(make('span','session-schedule-prompt',scheduleTitle(job.name || job.prompt || '定时任务')));
+      if (job.status === 'enabled' && Number.isFinite(time)) {
+        const countdown = make('time','session-schedule-countdown');
+        countdown.dateTime = new Date(time).toISOString();
+        countdown.dataset.scheduleAt = String(time);
+        heading.append(countdown);
+      }
+      summary.append(heading,make('small','session-muted',details.join(' · ')),unread);
       row.append(summary);
       if (job.prompt) row.append(make('p','session-schedule-preview',job.prompt));
       const names = [...(job.images ? [`${job.images} 张图片`] : []),...(job.files || []),...(job.quotes ? [`${job.quotes} 条引用或批注`] : [])];
@@ -1039,24 +1122,36 @@
       const count = summary?.count || 0, failed = Boolean(summary?.unreadFailure);
       const state = failed ? 'failed' : count ? 'scheduled' : '';
       if (this.schedule.dataset.state !== state) this.schedule.dataset.state = state;
-      labelButton(this.schedule,count ? `定时任务 · ${count} 个${failed ? ' · 有未查看的失败' : ''}` : '定时任务');
+      labelButton(this.schedule,'定时任务'+(count ? ` · ${count} 个已启用` : '')+(failed ? ' · 有未查看的失败' : ''));
     }
     scheduleForm(job,prompt,attachments,current,saveSchedule,cancel) {
       const form = make('form','session-schedule-form'), fields = make('div','session-schedule-fields');
       const name = make('input'), frequency = make('select'), date = make('input'), cron = make('input'), timeZone = make('input'), end = make('input');
       timeZone.value = job?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone; timeZone.required = true;
       date.type = end.type = 'datetime-local';
-      const initialTime = job ? job.at ?? job.startsAt : Date.now()+30*60_000;
+      const initialTime = job?.at ?? job?.startsAt;
       if (initialTime !== undefined) date.value = localDateTime(new Date(initialTime),timeZone.value);
       if (job?.endsAt) end.value = localDateTime(new Date(job.endsAt),timeZone.value);
-      name.maxLength = 120; name.placeholder = '定时任务';
-      name.value = job?.name || prompt.split('\n')[0].slice(0,120) || (attachments[0] && attachmentName(attachments[0])?.slice(0,120)) || '';
+      name.placeholder = '定时任务';
+      name.value = scheduleTitle(job?.name || prompt.split('\n')[0] || (attachments[0] && attachmentName(attachments[0])) || '');
+      name.oninput = name.oncompositionend = event => {
+        if (!event.isComposing && name.value.length > 20) {
+          const value = scheduleTitle(name.value);
+          if (name.value !== value) name.value = value;
+        }
+      };
       for (const [value,label] of scheduleOptions) {
         const option = make('option',null,label); option.value = value; option.selected = value === (job?.cron ? 'cron' : 'once'); frequency.append(option);
       }
       cron.value = job?.cron || ''; cron.maxLength = 120; cron.placeholder = '0 9 * * 1-5';
-      let message;
-      this.dialogField(form,'名称',name);
+      let message, delay = job ? 0 : 30;
+      fields.classList.add('session-schedule-basics');
+      form.append(fields); this.dialogField(fields,'名称',name); this.dialogField(fields,'频率',frequency);
+      const timing = make('div','session-schedule-timing'), caption = make('div','session-schedule-caption');
+      const hint = make('span','session-muted'), presets = make('div','session-schedule-presets');
+      presets.setAttribute('role','group'); presets.setAttribute('aria-label','执行时间');
+      caption.append(make('span',null,'执行时间'),hint); timing.append(caption,presets); form.append(timing);
+      this.dialogField(form,'指定时间',date); this.dialogField(form,'Cron 表达式（五段）',cron);
       if (job) {
         message = make('textarea'); message.rows = 3; message.maxLength = 24_000; message.value = job.prompt;
         this.dialogField(form,'Prompt',message);
@@ -1064,7 +1159,6 @@
       const names = job ? [...(job.images ? [`${job.images} 张图片`] : []),...(job.files || []),...(job.quotes ? [`${job.quotes} 条引用或批注`] : [])]
         : attachments.map(attachmentName);
       if (names.length) form.append(make('div','session-muted session-schedule-attachments',names.join(' · ')));
-      form.append(fields); this.dialogField(fields,'频率',frequency); this.dialogField(fields,'执行时间',date); this.dialogField(form,'Cron 表达式（五段）',cron);
       const advanced = make('details','session-schedule-advanced'), settings = make('div','session-schedule-fields');
       advanced.append(make('summary',null,'高级设置'),settings);
       const maxDelay = make('input'), catchUp = make('input');
@@ -1074,29 +1168,55 @@
       this.dialogField(settings,'时区（IANA）',timeZone); this.dialogField(settings,'结束时间（可选）',end);
       this.dialogField(settings,'最长等待（分钟）',maxDelay); this.dialogField(settings,'补跑窗口（分钟，0 为跳过）',catchUp);
       form.append(advanced);
+      form.updateTimeHint = () => {
+        if (frequency.value !== 'once') return;
+        const zone = timeZone.value.trim();
+        if (!delay) { setText(hint,zone); return; }
+        try {
+          const value = localDateTime(Date.now()+delay*60_000,zone);
+          setText(hint,value.slice(5).replace('-','/').replace('T',' ')+' · '+zone);
+          date.value = value;
+        } catch { setText(hint,'请检查时区'); }
+      };
       const syncFields = () => {
         const once = frequency.value === 'once', custom = frequency.value === 'cron';
-        date.required = !custom;
-        date.parentElement.firstElementChild.textContent = `${once ? '执行时间' : '开始时间'}（${timeZone.value.trim()}）`;
+        timing.hidden = !once;
+        for (const preset of presets.children) preset.setAttribute('aria-pressed',String(Number(preset.dataset.minutes) === delay));
+        date.disabled = date.parentElement.hidden = once && !!delay;
+        date.required = !custom && !date.disabled;
+        const label = date.parentElement.firstElementChild;
+        label.hidden = once;
+        label.textContent = `${once ? '指定时间' : '开始时间'}（${timeZone.value.trim()}）`;
+        date.setAttribute('aria-label',label.textContent);
         cron.required = custom; cron.parentElement.hidden = !custom; end.parentElement.hidden = once;
+        form.updateTimeHint();
       };
+      for (const [minutes,label] of scheduleTimes) {
+        const preset = button(label,() => {
+          delay = minutes; syncFields();
+          if (!delay) date.focus();
+        });
+        preset.dataset.minutes = String(minutes); presets.append(preset);
+      }
       frequency.onchange = timeZone.oninput = syncFields; syncFields();
       const actions = make('div','session-schedule-actions'), feedback = make('div','session-muted'); feedback.setAttribute('role','status');
       const submit = button(job?.status === 'draft' ? '保存并启用' : job ? '保存设置' : '创建定时任务',undefined,'session-primary'); submit.type = 'submit';
       if (job) actions.append(button('取消编辑',cancel,'session-quiet'));
       actions.append(submit); form.append(actions,feedback);
-      let sent, request;
+      let sent, request, relativeTime;
       form.onsubmit = async event => {
         event.preventDefault(); if (!current() || submit.disabled) return;
         const timeZoneName = timeZone.value.trim(), type = frequency.value;
         try {
           if (!timeZoneName) throw new Error('请输入时区。');
-          const start = date.value ? scheduleDate(date.value,timeZoneName) : undefined;
+          const relative = type === 'once' ? delay : 0;
+          const unchanged = job?.at && type === 'once' && date.value === localDateTime(new Date(job.at),timeZoneName);
+          const start = !relative && date.value ? (unchanged ? new Date(job.at) : scheduleDate(date.value,timeZoneName)) : undefined;
           const timing = {};
-          if (type === 'once') {
+          if (type === 'once' && !relative) {
             if (!start || start.getTime() <= Date.now()) throw new Error('请选择未来的执行时间。');
             timing.at = start.toISOString();
-          } else {
+          } else if (type !== 'once') {
             if (type === 'cron') timing.cron = cron.value.trim();
             else {
               const nominal = new Date(date.value+'Z'), minute = nominal.getUTCMinutes(), hour = nominal.getUTCHours(), day = nominal.getUTCDate();
@@ -1107,10 +1227,15 @@
             if (start) timing.startsAt = start.toISOString();
             if (end.value) timing.endsAt = scheduleDate(end.value,timeZoneName).toISOString();
           }
-          const schedule = { name:name.value.trim() || '定时任务',prompt:message ? message.value.trim() : prompt,timeZone:timeZoneName,
+          const schedule = { name:scheduleTitle(name.value.trim()) || '定时任务',prompt:message ? message.value.trim() : prompt,timeZone:timeZoneName,
             maxDelayMinutes:Number(maxDelay.value),catchUpMinutes:Number(catchUp.value),...timing };
-          const next = JSON.stringify(schedule);
-          if (sent !== next) { sent = next; request = uuid(); }
+          // Retries of a relative schedule must reuse both the request ID and its absolute time.
+          const next = JSON.stringify([schedule,relative]);
+          if (sent !== next) {
+            sent = next; request = uuid();
+            if (relative) relativeTime = new Date(Date.now()+delay*60_000).toISOString();
+          }
+          if (relative) schedule.at = relativeTime;
           submit.disabled = true; feedback.textContent = '';
           await saveSchedule(schedule,request);
         } catch (error) { if (current()) feedback.textContent = error.message; }
@@ -1166,8 +1291,8 @@
       if (this.newDraft && !this.newDraft.ephemeral) drafts.push(this.newDraft);
       if (drafts.length) {
         this.newDraftSaved = save(this.newDraftKey,{active:(this.newDraft ?? this.resumeNewDraft)?.id,
-          drafts:drafts.map(({id,request,text,sourceTask,directory,agent,provider,model,thinking,creationTitle,directoryPrompt,filesCollapsed}) =>
-            ({id,request,text,sourceTask,directory,agent,provider,model,thinking,creationTitle,directoryPrompt,filesCollapsed}))},'sessionStorage');
+          drafts:drafts.map(({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,thinking,creationTitle,directoryPrompt,filesCollapsed}) =>
+            ({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,thinking,creationTitle,directoryPrompt,filesCollapsed}))},'sessionStorage');
       } else if (this.newDraftSaved) {
         this.newDraftSaved = false;
         save(this.newDraftKey,null,'sessionStorage');
@@ -1214,14 +1339,19 @@
       this.draftTools.hidden = !draft;
       this.draftTools.replaceChildren();
       if (draft) {
-        const project = button(draft.directory ? draft.directory.split(/[\\/]/u).filter(Boolean).at(-1) : '选择项目目录',
-          () => this.openDraftProject(draft),'session-draft-project');
+        const extra = draft.additionalDirectories || [];
+        const project = button('',() => this.openDraftProject(draft),'session-draft-project');
+        project.append(make('span','session-project-name',draft.directory ? projectName(draft.directory) : '选择项目目录'));
         if (draft.directory) project.dataset.tooltip = draft.directory;
+        if (extra.length) {
+          project.append(' +'+extra.length);
+          project.dataset.tooltipDetail = '附加目录\n'+extra.join('\n');
+        }
         project.disabled = Boolean(draft.sending);
         this.draftTools.append(project);
         if (draft.directory) {
           const clear = iconButton('清除项目','M6 6l12 12M18 6 6 18','session-clear-project',() => {
-            draft.directory = undefined; draft.request = uuid(); this.updateDraftView();
+            draft.directory = draft.additionalDirectories = undefined; draft.request = uuid(); this.updateDraftView();
           });
           clear.disabled = project.disabled; this.draftTools.append(clear);
         }
@@ -1245,22 +1375,79 @@
     openDraftProject(draft) {
       if (draft.sending) return;
       const dialog = this.createDialog('选择项目目录',this.chat);
-      const form = make('form'), input = make('input');
-      input.placeholder = '输入主机上的绝对目录路径'; input.required = true; input.maxLength = 4096; input.value = draft.directory || '';
-      this.dialogField(form,'目录路径',input);
+      dialog.classList.add('session-project-dialog');
+      const form = make('form'), pathRow = make('div','session-project-path');
+      const selected = new Map(), choices = new Map();
+      const add = iconButton('添加目录','M12 5v14M5 12h14','session-project-add',() => addPath());
+      add.dataset.tooltip = '添加目录';
+      const pathValue = () => input.value.trim().replace(/^"(.+)"$/u,'$1');
+      const updateAdd = () => { add.disabled = !pathValue() || selected.has(projectKey(pathValue())); };
+      const {address,input,setPath,dismiss} = this.app.filesPanel.createProjectAddress(
+        (address,page,signal) => this.fetch('/project-directories',{body:{address,page},signal}),updateAdd);
+      const label = make('label',null,'目录路径'); label.htmlFor = input.id;
+      pathRow.append(label,address,add);
+      const projects = make('div','session-project-choices'), actions = make('div','session-project-actions');
+      const count = make('span'); count.setAttribute('aria-live','polite');
       const apply = make('button','session-dialog-submit','选择目录'); apply.type = 'submit';
-      const chooseProject = root => {
-        draft.directory = root; draft.request = uuid(); dialog.close(); this.setChatError(''); this.updateDraftView();
+      const refresh = () => {
+        const primary = selected.keys().next().value;
+        for (const [key,{choice,mark}] of choices) {
+          const active = selected.has(key), main = key === primary;
+          choice.setAttribute('aria-pressed',String(active));
+          mark.hidden = !active; mark.textContent = main ? '主' : active ? '✓' : '';
+          mark.classList.toggle('primary',main);
+          choice.dataset.tooltipDetail = main
+            ? '主目录，任务默认在这里执行。'+(selected.size > 1 ? '点击取消，由下一个已选目录接替。' : '再次点击取消选择。')
+            : active ? '附加目录，点击取消选择。' : '点击选择，最先选中的目录为主目录。';
+        }
+        count.textContent = selected.size ? '已选 '+selected.size+' 个目录' : '未选择目录';
       };
-      const projects = make('div','session-project-choices');
+      const addChoice = (root,name) => {
+        const key = projectKey(root);
+        if (choices.has(key)) return choices.get(key).choice;
+        const choice = button('',() => {
+          if (selected.delete(key)) {
+            if (pathValue() && projectKey(pathValue()) === key) setPath(selected.values().next().value || '');
+          } else {
+            selected.set(key,root);
+            if (!pathValue()) setPath(root);
+          }
+          refresh();
+        });
+        const mark = make('span','session-project-mark');
+        choice.dataset.tooltip = root;
+        choice.append(make('span','session-project-name',name || projectName(root)),mark);
+        choices.set(key,{choice,mark}); projects.append(choice);
+        return choice;
+      };
       for (const { group:project } of this.projects.values()) {
-        if (!project?.root) continue;
-        const choice = button(project.name,() => chooseProject(project.root)); choice.dataset.tooltip = project.root; projects.append(choice);
+        if (project?.root) addChoice(project.root,project.name);
       }
-      form.append(projects,apply); dialog.append(form);
-      form.onsubmit = event => { event.preventDefault(); const root = input.value.trim().replace(/^"(.+)"$/u,'$1'); if (root) chooseProject(root); };
-      dialog.addEventListener('close',() => dialog.remove(),{once:true});
-      dialog.showModal(); input.focus();
+      for (const root of [draft.directory,...(draft.additionalDirectories || [])]) {
+        if (root) { addChoice(root); selected.set(projectKey(root),root); }
+      }
+      const addPath = () => {
+        const root = pathValue();
+        if (!root || selected.has(projectKey(root))) return;
+        const choice = addChoice(root);
+        selected.set(projectKey(root),root);
+        setPath(root); refresh();
+        choice.scrollIntoView?.({block:'nearest'});
+      };
+      input.onkeydown = event => {
+        if (event.key === 'Enter' && !event.isComposing && input.value.trim()) { event.preventDefault(); addPath(); }
+      };
+      actions.append(count,apply); form.append(pathRow,projects,actions); dialog.append(form);
+      refresh();
+      form.onsubmit = event => {
+        event.preventDefault(); addPath();
+        const [directory,...extra] = selected.values();
+        draft.directory = directory; draft.additionalDirectories = extra.length ? extra : undefined;
+        draft.request = uuid(); dialog.close(); this.setChatError(''); this.updateDraftView();
+      };
+      dialog.addEventListener('close',() => { dismiss(); dialog.remove(); },{once:true});
+      dialog.showModal(); setPath(draft.directory || '');
+      if (!input.hidden) input.focus();
     }
     listParams() { return {q:this.search.value.trim(),archived:this.filter.value === 'archived'?'1':undefined}; }
     async loadGroups(refresh = false, more = false) {
@@ -1484,7 +1671,7 @@
           subtitleIconName = iconName;
         }
         setText(subtitleText,text);
-        labelButton(node,[label,text,!progress && (draft || prompt) ? status(state) : null,item.agent,item.external?'外部会话（只读）':null,updatedLabel].filter(Boolean).join(' · '));
+        labelButton(node,[label,text,!progress && (draft || prompt) ? status(state) : null,item.agent,item.external?(item.codexChat?'外部会话':'外部会话（只读）'):null,updatedLabel].filter(Boolean).join(' · '));
       };
       node.updateTask(item);
       node.oncontextmenu = event => {
@@ -1644,6 +1831,7 @@
           if (nav.sentDraft && this.newDraft === nav.sentDraft) this.leaveDraft(true);
           if (this.task?.id !== data.task.id) this.app.scrollbars.resetChatScroll(this.body);
           this.imageViewer?.close();
+          this.fileDialog?.close();
           this.imageNotice.hidden = true;
           this.task = {...data.task}; this.updateHead(data.head,data.headStatus,data.execution);
           this.pet?.life?.locationChanged();
@@ -1709,6 +1897,7 @@
         if (generation === this.generation) {
           this.selecting = false; this.app.dataset.taskPending = 'false'; this.taskLoading.hidden = true;
           this.updateComposer(); this.restorePosition();
+          if (snapshot?.task.codexChat) void this.checkChatAccess();
           if (!snapshot) this.target = this.task?.id;
           if (this.connected && this.task && (!snapshot || snapshot.epoch !== this.connectionEpoch)) void this.refreshConversation(true);
           else { this.drainTail(snapshot); void this.loadNewer(); }
@@ -1748,6 +1937,10 @@
       if (!this.task) return;
       if (!data) { this.resetNewer(); this.updateHead(); this.updatePlan(); this.setChatError('此任务已不可用。'); this.task.status = 'closed'; this.updateComposer(); return; }
       const wasClosed = this.task.status === 'closed';
+      if (this.task.external && data.task.codexChat && !data.task.external) {
+        delete this.task.external;
+        this.taskPages.delete(this.task.id);
+      }
       Object.assign(this.task,data.task);
       if (data.queued !== undefined) this.task.queued = data.queued;
       if (data.queuedPrompts !== undefined) this.task.queuedPrompts = data.queuedPrompts;
@@ -1866,7 +2059,9 @@
       const restart = this.safeRestartBar = make('section','session-safe-restart');
       restart.id = 'workspace-restart-'+this.page; restart.tabIndex = -1; restart.setAttribute('role','status');
       const restartHeading = make('header','session-safe-restart-heading');
-      restartHeading.append(this.app.createIcon('hourglass'),make('strong',null,'安全重启'));
+      this.restartNow = button('立即重启',() => void this.runRestartAction(),'session-restart-now');
+      this.restartNow.dataset.tooltip = '暂停所有任务并重启，重启后自动继续';
+      restartHeading.append(this.app.createIcon('hourglass'),make('strong',null,'安全重启'),this.restartNow);
       const restartToggle = this.safeRestartToggle = button('',() => {
         const open = !this.safeRestartPinned;
         this.setSafeRestartOpen(open,open);
@@ -1905,11 +2100,14 @@
       this.chat.onpointerdown = event => {
         if (this.chat.hasAttribute('data-restart-open') && !restart.contains(event.target) && !restartToggle.contains(event.target)) this.setSafeRestartOpen(false);
       };
+      this.safeRestartReason = make('p','session-safe-restart-reason');
       this.safeRestartLead = make('p','session-safe-restart-summary');
       this.safeRestartTaskList = make('ul','session-safe-restart-details');
       this.safeRestartTail = make('p','session-safe-restart-tail');
+      this.safeRestartError = make('p','session-restart-error');
+      this.safeRestartError.setAttribute('role','alert');
       this.safeRestartTaskSignature = undefined;
-      restart.append(restartHeading,this.safeRestartLead,this.safeRestartTaskList,this.safeRestartTail);
+      restart.append(restartHeading,this.safeRestartReason,this.safeRestartLead,this.safeRestartTaskList,this.safeRestartTail,this.safeRestartError);
       this.chatHeader.append(restartToggle); this.renderSafeRestartStatus();
       this.chatError = make('div','session-chat-error'); this.chatError.setAttribute('role','status'); this.chatError.hidden = true;
       const body = this.body = make('div','chat-body session-chat-body');
@@ -2017,6 +2215,16 @@
       this.body.append(history,this.draftPreview);
       body.addEventListener('click', event => {
         if (this.previewChatImage(event)) return;
+        // Acknowledgement patches the outbox row in place. Use the current
+        // attachment URL and release the draft File as soon as it is saved.
+        const attachment = event.target.closest?.('.session-message-files .session-file-preview-link');
+        if (attachment) {
+          const {attachmentUrl:url,attachmentRequest,attachmentId} = attachment.dataset;
+          const file = !url && this.messages(this.newDraft?.id ?? this.task?.id).get(attachmentRequest)
+            ?.images.find(item => item.id === attachmentId)?.file;
+          if (url || file) this.openFileDialog({name:attachment.textContent,url,file});
+          return;
+        }
         const link = event.target.closest?.('[data-chat-file]');
         if (!link || !plainLinkClick(event)) return;
         event.preventDefault();
@@ -2042,15 +2250,9 @@
       this.input = make('textarea'); this.input.rows = 2; this.input.maxLength = 24_000; this.input.setAttribute('aria-label','发送给 Agent 的消息');
       const input = this.input;
       field.append(input);
-      const clearAttachmentSelection = () => form.removeAttribute('data-attachments-selected');
-      const allTextSelected = () => input.selectionStart === 0 && input.selectionEnd === input.value.length;
-      input.addEventListener('blur',clearAttachmentSelection);
-      input.addEventListener('pointerdown',clearAttachmentSelection);
-      input.addEventListener('selectionchange',() => { if (!allTextSelected()) clearAttachmentSelection(); });
       let beforeEdit;
       this.input.onbeforeinput = () => { beforeEdit = this.position(true); };
       this.input.oninput = () => {
-        clearAttachmentSelection();
         const position = beforeEdit; beforeEdit = undefined;
         if (this.newDraft) { this.newDraft.text = this.input.value; this.saveNewTaskDraft(); }
         else if (this.task) this.setDraft(this.task.id,this.input.value);
@@ -2059,15 +2261,11 @@
       };
       this.input.onkeydown = event => {
         if (event.isComposing || this.composing || event.keyCode === 229) return;
-        if (event.key?.toLowerCase() === 'a' && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
-          && this.images(this.annotationTask()).length) {
-          event.preventDefault(); input.select(); form.setAttribute('data-attachments-selected',''); return;
-        }
         if (event.key !== 'Enter' || event.shiftKey) return;
         event.preventDefault();
         this.submit(event.ctrlKey || event.metaKey || event.altKey ? 'queue' : 'send');
       };
-      this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter '+queueShortcuts+' Control+A Meta+A');
+      this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter '+queueShortcuts);
       this.input.oncompositionstart = () => { this.composing = true; }; this.input.oncompositionend = () => { this.composing = false; };
       this.opNote = make('div','session-operation'); this.opNote.setAttribute('role','status'); this.opNote.hidden = true;
       const actions = make('div','session-composer-actions');
@@ -2075,19 +2273,6 @@
       picker.onchange = () => { this.addAttachments(picker.files); picker.value = ''; };
       this.attach = iconButton('添加附件','M12 5v14M5 12h14','session-attach',() => picker.click());
       form.append(picker);
-      input.addEventListener('copy',event => {
-        if (event.defaultPrevented || !event.clipboardData || !form.hasAttribute('data-attachments-selected') || !allTextSelected()) return;
-        if ((this.newDraft ?? this.task)?.ephemeral) return;
-        const items = this.images(this.annotationTask());
-        if (!items.length) return;
-        const id = uuid();
-        // Native clipboard events also work over HTTP. Only the token crosses the clipboard;
-        // IndexedDB keeps the original File objects available to other Workspace tabs.
-        event.clipboardData.setData('text/plain',input.value);
-        event.clipboardData.setData(draftClipboardType,id);
-        event.preventDefault();
-        this.draftFiles.writeClipboard(id,items.map(packDraftAttachment));
-      });
       form.addEventListener('paste',event => {
         if (event.defaultPrevented || this.attach.disabled) return;
         const files = clipboardFiles(event.clipboardData);
@@ -2096,7 +2281,6 @@
         }
         const id = event.clipboardData?.getData?.(draftClipboardType);
         if (event.target === input && id && draftClipboardId.test(id)) {
-          clearAttachmentSelection();
           // The browser inserts plain text at the caret using its normal paste behavior.
           this.pasteDraftAttachments(this.annotationTask(),id);
         }
@@ -2128,6 +2312,7 @@
       form.onsubmit = event => { event.preventDefault(); void this.submit('send'); };
       this.attachments = make('div','session-draft-images'); this.attachments.setAttribute('role','group'); this.attachments.setAttribute('aria-label','待发送附件');
       this.attachments.addEventListener('wheel',this.app.scrollbars.scrollStrip,{passive:false});
+      this.bindPromptSelection(form,input,this.attachments,() => this.images(this.annotationTask()));
       this.imageNotice = make('div','session-image-notice session-error'); this.imageNotice.setAttribute('role','status'); this.imageNotice.hidden = true;
       this.draftStorageNote = make('div','session-image-notice session-error','草稿附件暂未保存，刷新可能会丢失。');
       this.draftStorageNote.setAttribute('role','status'); this.draftStorageNote.hidden = true;
@@ -2171,7 +2356,21 @@
       this.queueList = make('ol','session-prompt-queue'); this.queueList.setAttribute('aria-label','已排队的消息');
       this.queueRows = new Map(); this.queueEdit = undefined;
       this.agentClonePanel = make('div','session-composer session-agent-clone-confirm'); this.agentClonePanel.hidden = true;
-      const footer = make('div','session-chat-footer'); footer.append(this.jump,this.planButton,this.opNote,this.imageNotice,this.draftStorageNote,this.draftTools,this.executionBar,this.queueList,form,this.agentClonePanel);
+      const lock = this.chatLockPanel = make('div','session-composer session-chat-lock');
+      lock.hidden = true;
+      const icon = make('span','session-chat-lock-icon');
+      icon.innerHTML = '<svg class="workspace-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="5" y="10" width="14" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>';
+      const description = make('div','session-chat-lock-description');
+      description.setAttribute('role','status');
+      this.chatLockNote = make('span');
+      description.append(make('strong',null,'此会话已在其他应用中打开'),this.chatLockNote);
+      const lockActions = make('div','session-chat-lock-actions');
+      this.chatRetry = button('重试',() => void this.checkChatAccess(true),'session-quiet');
+      this.chatFork = button('创建分支',() => void this.forkChat(),'session-quiet');
+      this.chatFork.dataset.tooltip = '从最近已完成的轮次创建新会话';
+      lockActions.append(this.chatRetry,this.chatFork);
+      lock.append(icon,description,lockActions);
+      const footer = make('div','session-chat-footer'); footer.append(this.jump,this.planButton,this.opNote,this.imageNotice,this.draftStorageNote,this.draftTools,this.executionBar,this.queueList,form,this.agentClonePanel,lock);
       this.chat.replaceChildren(this.chatHeader,this.chatError,reading,footer,dialog);
       this.pet?.observe();
       this.updateComposer();
@@ -2633,7 +2832,7 @@
       if (!task) return;
       const {turnCount,totalTokens,storageSize} = task.metrics ?? {};
       const items = [
-        [this.chatState,task.ephemeralEnded ? '临时任务已结束' : (task.external ? '外部会话 · 只读 · ' : task.ephemeral ? '临时任务 · ' : '')+status(task.status)],
+        [this.chatState,task.ephemeralEnded ? '临时任务已结束' : this.chatStatus(task)],
         [this.chatAgent,task.agent],
         [this.chatTurns,Number.isSafeInteger(turnCount) ? headerNumbers.format(turnCount)+' 轮' : ''],
         [this.chatTokens,Number.isSafeInteger(totalTokens) ? headerTokens.format(totalTokens)+' tokens' : ''],
@@ -2643,6 +2842,10 @@
         setText(node,text || ''); node.hidden = !text;
       }
       this.chatState.dataset.status = task.status;
+    }
+    chatStatus(task) {
+      const origin = task.external ? (task.codexChat ? '外部会话 · ' : '外部会话 · 只读 · ') : task.ephemeral ? '临时任务 · ' : '';
+      return origin + (task.codexChat && this.chatLock?.task === task.id ? '已占用' : status(task.status));
     }
     renderChatGroup(task) {
       const group = task?.feishuGroup, link = this.chatGroup, create = this.chatGroupCreate, before = link.dataset.groupId;
@@ -2861,7 +3064,7 @@
         const previous = entry.rows.get(key) ?? this.outboxRows.get(request)?.rows.get('prompt');
         startedAt ??= previous?.startedAt;
         const edit = editable && !outgoing?.error && editText !== undefined
-          ? {turn:turn.id,message:messageId,text:editText,attachments:Boolean(images?.length || files?.length || quotes?.length)} : undefined;
+          ? {turn:turn.id,message:messageId,text:editText} : undefined;
         const signature = JSON.stringify([role,text,images,answer,note,outgoing?.error,outgoing?.error && this.task.status,files,startedAt,quotes,edit]);
         if (previous?.signature === signature) { rows.set(key,previous); return; }
         if (this.sentPromptEdit && previous?.node.contains(this.sentPromptEdit.form)) { rows.set(key,previous); return; }
@@ -2890,6 +3093,12 @@
           rows.set(key,{signature,node,startedAt});
           if (!previous && role === 'user' && turn.id === this.head) this.animateQueuedSend(node,request,text);
         }
+        if (edit) {
+          // Live updates clone newly added controls. Bind to the row that survived the patch.
+          const row = rows.get(key).node, control = row.querySelector('.session-edit-sent-message');
+          control.onclick = () => this.openSentPromptEdit(row,row.querySelector('.session-message.user'),control,{...edit,head:this.head,images,files,quotes});
+        }
+        if (answer?.html.includes('data-diagram')) bindChatDiagrams(rows.get(key).node);
         if (before !== undefined) this.outputReveal.update(rows.get(key).node,before);
       };
       let awaitingOutput = !turn.answer;
@@ -3088,8 +3297,16 @@
       if (files?.length) {
         const list = make('ul','session-message-files');
         for (const file of files) {
-          const item = make('li'), label = make(file.url?'a':'span',null,file.name);
-          if (file.url) label.href = file.url;
+          const item = make('li');
+          const preview = (file.url || file.id && outgoing) && FilePreview.kind(file.name);
+          const label = preview ? button('',null,'session-file-preview-link')
+            : make(file.url?'a':'span',null,file.name);
+          if (preview) {
+            if (file.url) label.dataset.attachmentUrl = file.url;
+            else { label.dataset.attachmentRequest = outgoing.payload.request; label.dataset.attachmentId = file.id; }
+            label.append(this.app.createIcon(preview),make('span',null,file.name));
+            labelButton(label,(preview === 'video' ? '预览视频 ' : '预览压缩包 ')+file.name);
+          } else if (file.url) label.href = file.url;
           item.append(label); list.append(item);
         }
         node.append(list);
@@ -3112,12 +3329,77 @@
       const meta = make('div','session-prompt-meta');
       if (Number.isFinite(startedAt) && startedAt > 0) meta.append(chatTime(startedAt,'session-prompt-time'));
       if (edit) {
-        const control = iconButton('编辑消息','M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L9 17l-4 1 1-4Z','session-answer-action session-edit-sent-message',
-          () => this.openSentPromptEdit(row,node,control,{...edit,head:this.head}));
+        const control = iconButton('编辑消息','M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L9 17l-4 1 1-4Z','session-answer-action session-edit-sent-message',null);
         control.dataset.tooltip = ''; meta.append(control);
       }
       if (meta.childElementCount) row.append(meta);
       return row;
+    }
+    bindPromptSelection(form,input,strip,attachments) {
+      const clear = () => form.removeAttribute('data-attachments-selected');
+      const full = () => input.selectionStart === 0 && input.selectionEnd === input.value.length;
+      const selectAll = () => {
+        input.focus({preventScroll:true});
+        input.select();
+        form.setAttribute('data-attachments-selected','');
+      };
+      input.setAttribute('aria-keyshortcuts',((input.getAttribute('aria-keyshortcuts') || '')+' Control+A Meta+A').trim());
+      for (const type of ['blur','input','paste','pointerdown']) input.addEventListener(type,clear);
+      let draggingAll = false;
+      input.addEventListener('selectionchange',() => {
+        if (full()) return;
+        // The browser can keep adjusting the native range while the mouse is held.
+        if (draggingAll) input.select();
+        else clear();
+      });
+      input.addEventListener('keydown',event => {
+        if (event.isComposing || event.keyCode === 229 || input === this.input && this.composing) return;
+        if (event.key?.toLowerCase() !== 'a' || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey
+          || !attachments().length) return;
+        event.preventDefault(); selectAll();
+      });
+      // Keep native text selection until a mouse drag crosses into the other part of the prompt.
+      form.addEventListener('pointerdown',event => {
+        if (event.pointerType !== 'mouse' || event.button !== 0 || !attachments().length) return;
+        const fromStrip = strip.contains(event.target);
+        if (event.target !== input && (!fromStrip || event.target.closest('.session-image-remove'))) return;
+        const boundary = fromStrip ? input.getBoundingClientRect().top : strip.getBoundingClientRect().bottom;
+        const move = next => {
+          if (next.pointerId !== event.pointerId || draggingAll) return;
+          const crossed = fromStrip ? next.clientY >= boundary : next.clientY <= boundary;
+          if (!crossed && !(fromStrip && !input.value && Math.abs(next.clientX-event.clientX) >= 5)) return;
+          if (!form.isConnected || !attachments().length) return;
+          draggingAll = true;
+          form.setPointerCapture?.(event.pointerId);
+          selectAll();
+        };
+        const finish = end => {
+          if (end.type !== 'blur' && end.pointerId !== event.pointerId) return;
+          window.removeEventListener('pointermove',move,true);
+          window.removeEventListener('pointerup',finish,true);
+          window.removeEventListener('pointercancel',finish,true);
+          window.removeEventListener('blur',finish);
+          if (draggingAll && end.type === 'pointerup' && form.isConnected && attachments().length && !full()) selectAll();
+          draggingAll = false;
+        };
+        window.addEventListener('pointermove',move,true);
+        window.addEventListener('pointerup',finish,true);
+        window.addEventListener('pointercancel',finish,true);
+        window.addEventListener('blur',finish);
+      });
+      input.addEventListener('copy',event => {
+        if (event.defaultPrevented || !event.clipboardData || !form.hasAttribute('data-attachments-selected') || !full()) return;
+        if ((this.newDraft ?? this.task)?.ephemeral) return;
+        const items = attachments();
+        if (!items.length) return;
+        const id = uuid();
+        // Only the token crosses the clipboard. Resolve previously sent files on paste.
+        event.clipboardData.setData('text/plain',input.value);
+        event.clipboardData.setData(draftClipboardType,id);
+        event.preventDefault();
+        this.draftFiles.writeClipboard(id,items.map(item => item.imageIndex !== undefined || item.fileIndex !== undefined
+          ? {download:item.src || item.url,name:item.name,preview:item.imageIndex !== undefined} : packDraftAttachment(item)));
+      });
     }
     openSentPromptEdit(row,bubble,control,prompt) {
       if (!this.task || this.task.status === 'closed' || !prompt.head || this.selecting || this.pendingTurnActions.has(this.task.id)
@@ -3125,27 +3407,115 @@
       this.closeSentPromptEdit();
       const form = make('form','session-queue-edit-form session-sent-prompt-edit'), input = make('textarea');
       input.rows = 3; input.maxLength = 24_000; input.value = prompt.text; input.setAttribute('aria-label','编辑已发送的消息');
-      const guide = make('p','session-muted session-edit-reset-note','重发会将对话重置到本轮之前。本轮及之后的消息可在重置历史中查看。'+(prompt.attachments ? '原附件会随消息一起重发。' : ''));
       const actions = make('div','session-queue-edit-actions'), note = make('small','session-queue-edit-note'); note.setAttribute('role','status');
       const cancel = button('取消',() => this.closeSentPromptEdit(true),'session-queue-edit-close');
-      const send = make('button','session-queue-save','重置并重发'); send.type = 'submit';
-      const edit = this.sentPromptEdit = {row,bubble,control,form,input,note,cancel,send,prompt,task:this.task.id};
-      const update = () => { send.disabled = Boolean(edit.unknown) || !input.value.trim() && !prompt.attachments; };
-      edit.update = update;
-      input.oninput = update; update();
+      const send = make('button','session-queue-save','发送'); send.type = 'submit';
+      const items = [
+        ...(prompt.images || []).map((src,imageIndex) => ({id:uuid(),imageIndex,src,name:src ? '图片 '+(imageIndex+1) : '图片不可用'})),
+        ...(prompt.files || []).map(({name,url},fileIndex) => ({id:uuid(),fileIndex,name,url})),
+        ...(prompt.quotes || []).map(draftQuote),
+      ];
+      const edit = this.sentPromptEdit = {row,bubble,control,form,input,note,cancel,send,prompt,items,task:this.task.id};
+      actions.append(note,cancel,send); form.append(input,actions); bubble.hidden = control.hidden = true;
+      row.prepend(form);
+      this.setupSentPromptAttachments(edit,actions);
+      input.oninput = edit.update;
       input.onkeydown = event => {
         if (event.isComposing || event.keyCode === 229) return;
         if (event.key === 'Escape') { event.stopPropagation(); this.closeSentPromptEdit(true); }
         else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void this.saveSentPromptEdit(edit); }
       };
       form.onsubmit = event => { event.preventDefault(); void this.saveSentPromptEdit(edit); };
-      actions.append(note,cancel,send); form.append(input,guide,actions); bubble.hidden = control.hidden = true;
-      row.prepend(form); input.focus();
+      input.focus();
+    }
+    setupSentPromptAttachments(edit,actions) {
+      const {form,input,note,send,items} = edit;
+      const strip = make('div','session-draft-images');
+      strip.setAttribute('role','group'); strip.setAttribute('aria-label','编辑消息附件');
+      this.bindPromptSelection(form,input,strip,() => edit.items);
+      strip.addEventListener('wheel',this.app.scrollbars.scrollStrip,{passive:false});
+      const picker = make('input'); picker.type = 'file'; picker.multiple = true; picker.hidden = true;
+      const attach = iconButton('添加附件','M12 5v14M5 12h14','session-attach',() => picker.click());
+      attach.dataset.tooltip = '';
+      const annotation = make('textarea','session-edit-annotation');
+      annotation.hidden = true; annotation.rows = 2; annotation.maxLength = workspacePromptQuoteTextLimit;
+      annotation.setAttribute('aria-label','编辑批注'); annotation.placeholder = '批注内容';
+      edit.update = () => {
+        attach.disabled = annotation.readOnly = input.readOnly;
+        for (const remove of strip.querySelectorAll('.session-image-remove')) remove.disabled = input.readOnly;
+        send.disabled = Boolean(edit.saving || edit.unknown || edit.pasting) || !input.value.trim() && !edit.items.length
+          || edit.items.some(item => item.annotation && !validAnnotationNote(item.annotation.note));
+      };
+      edit.replace = next => {
+        if (input.readOnly || this.sentPromptEdit !== edit) return;
+        const added = next.length > edit.items.length;
+        for (const item of edit.items) if (item.file && !next.includes(item)) revokeAttachment(item);
+        if (!next.includes(edit.editing)) { edit.editing = undefined; annotation.hidden = true; }
+        edit.items = next; edit.changed = true; edit.payload = undefined; setText(note,'');
+        this.renderAttachmentStrip(edit.task,strip,next,edit);
+        if (added) strip.scrollLeft = strip.scrollWidth;
+        edit.update();
+      };
+      edit.remove = item => {
+        edit.replace(edit.items.filter(other => other !== item));
+        input.focus({preventScroll:true});
+      };
+      edit.editNote = (item,label) => {
+        if (input.readOnly) return;
+        strip.querySelector('[aria-expanded=true]')?.setAttribute('aria-expanded','false');
+        if (edit.editing === item) {
+          edit.editing = undefined; annotation.hidden = true;
+          return;
+        }
+        label.setAttribute('aria-expanded','true');
+        edit.editing = item; annotation.hidden = false; annotation.value = item.annotation.note;
+        annotation.setAttribute('aria-label','编辑批注 · '+attachmentName(item));
+        annotation.focus();
+      };
+      annotation.oninput = () => {
+        edit.editing.annotation = {...edit.editing.annotation,note:annotation.value};
+        edit.changed = true; edit.payload = undefined; edit.update();
+      };
+      const add = items => {
+        if (input.readOnly || this.sentPromptEdit !== edit) return;
+        const {added,notice} = this.appendAttachments(edit.items,items);
+        if (added.length > edit.items.length) edit.replace(added);
+        setText(note,notice);
+      };
+      const addFiles = files => add(Array.from(files,file => ({file,preview:true})));
+      picker.onchange = () => { addFiles(picker.files); picker.value = ''; };
+      input.addEventListener('paste',async event => {
+        if (input.readOnly || event.defaultPrevented) return;
+        const files = clipboardFiles(event.clipboardData);
+        if (files.length) { event.preventDefault(); addFiles(files); return; }
+        const id = event.clipboardData?.getData?.(draftClipboardType);
+        if (!id || !draftClipboardId.test(id)) return;
+        edit.pasting = (edit.pasting || 0)+1; edit.update();
+        try {
+          const pasted = await this.readClipboardAttachments(id);
+          if (pasted?.length) add(pasted);
+          else setText(note,'剪贴板附件不可用，请重新复制。');
+        } finally { edit.pasting--; edit.update(); }
+      });
+      form.ondragover = event => {
+        if (!event.dataTransfer?.types.includes('Files')) return;
+        event.preventDefault(); event.stopPropagation(); this.composer.removeAttribute('data-drop');
+        event.dataTransfer.dropEffect = input.readOnly ? 'none' : 'copy';
+        form.toggleAttribute('data-drop',!input.readOnly);
+      };
+      form.ondragleave = event => { if (!form.contains(event.relatedTarget)) form.removeAttribute('data-drop'); };
+      form.ondrop = event => {
+        if (!event.dataTransfer?.files.length) return;
+        event.preventDefault(); event.stopPropagation(); form.removeAttribute('data-drop'); addFiles(event.dataTransfer.files);
+      };
+      actions.prepend(attach); form.prepend(strip); input.after(annotation); form.append(picker);
+      this.renderAttachmentStrip(edit.task,strip,items,edit); edit.update();
     }
     closeSentPromptEdit(restoreFocus = false) {
       const edit = this.sentPromptEdit;
       if (!edit || edit.saving) return;
       this.sentPromptEdit = undefined;
+      for (const item of edit.items) if (item.file) revokeAttachment(item);
       edit.form.remove(); edit.bubble.hidden = edit.control.hidden = false;
       if (restoreFocus) edit.control.focus({preventScroll:true});
     }
@@ -3156,11 +3526,25 @@
       }
       const {task,prompt,input,note,cancel,send} = edit, generation = this.generation;
       const current = () => !this.disposed && this.csrf && generation === this.generation && this.task?.id === task;
-      if (!edit.payload || edit.payload.text !== input.value.trim()) edit.payload = {task,turn:prompt.turn,message:prompt.message,head:prompt.head,request:uuid(),text:input.value.trim()};
       this.pendingTurnActions.add(task);
-      edit.saving = input.readOnly = cancel.disabled = send.disabled = true;
-      setText(note,'正在重置并重发…'); this.setChatError('');
+      edit.saving = input.readOnly = cancel.disabled = true;
+      edit.update();
+      setText(note,'正在发送…'); this.setChatError('');
       try {
+        if (!edit.payload || edit.payload.text !== input.value.trim()) {
+          let attachments;
+          if (edit.changed) {
+            try {
+              attachments = {
+                keepImages:edit.items.filter(item => item.imageIndex !== undefined).map(item => item.imageIndex),
+                keepFiles:edit.items.filter(item => item.fileIndex !== undefined).map(item => item.fileIndex),
+                ...await encodeAttachments(edit.items),
+              };
+            } catch (error) { setText(note,error.message); return; }
+            if (!current()) return;
+          }
+          edit.payload = {task,turn:prompt.turn,message:prompt.message,head:prompt.head,request:uuid(),text:input.value.trim(),attachments};
+        }
         const result = await this.fetch('/prompt-edit',{body:edit.payload,timeout:300_000});
         if (!current()) return;
         if (result.status === 'accepted') {
@@ -3209,7 +3593,7 @@
     outgoingNode(message) {
       return this.messageNode('user',message.payload.text,message.images.filter(image=>image.src),
         undefined,undefined,message,message.images.filter(image=>image.file && !image.src && !image.annotation && !image.reference)
-          .map(image=>({name:image.file.name})),message.startedAt,promptQuotes(message.images));
+          .map(image=>({name:image.file.name,id:image.id})),message.startedAt,promptQuotes(message.images));
     }
     outgoingRow(message,previous) {
       const signature = JSON.stringify([message.error,message.error && message.stale,this.task.status === 'closed']);
@@ -3336,6 +3720,13 @@
       this.applyChatImagePixels(image,[image.naturalWidth,image.naturalHeight]);
       this.imageViewer.show(image);
     }
+    openFileDialog(file) {
+      this.fileDialog?.close();
+      const dialog = this.fileDialog = FilePreview.open(this.app,file);
+      dialog.addEventListener('close',() => {
+        if (this.fileDialog === dialog) this.fileDialog = undefined;
+      },{once:true});
+    }
     keepExecutionTitle(summary, change) {
       const body = this.body, title = summary?.getBoundingClientRect();
       const viewport = body?.getBoundingClientRect();
@@ -3428,6 +3819,7 @@
         const detail = this.markdown(item.detail);
         if (row.body.firstElementChild) window.agentBotLiveMarkup.patchNode(row.body.firstElementChild,detail);
         else row.body.append(detail);
+        if (html.includes('data-diagram')) bindChatDiagrams(row.body);
         row.detailHtml = html;
       }
       return row;
@@ -3701,6 +4093,7 @@
       if (!turn?.searchIndex) return;
       turn.searchIndex.replaceWith(turn.content); turn.searchIndex = undefined;
       node.removeAttribute('hidden'); node.style.removeProperty('contain-intrinsic-block-size');
+      for (const diagram of turn.content.querySelectorAll('[data-diagram]')) window.agentBotDiagrams.refresh(diagram);
       // A detached image can finish loading outside the chat body's event listeners.
       for (const image of turn.content.querySelectorAll('img[data-chat-image]')) {
         if (!image.complete) continue;
@@ -3888,6 +4281,7 @@
     }
     clearImageInteractions() {
       this.imageViewer?.close();
+      this.fileDialog?.close();
       this.chat.ondragover = this.chat.ondragleave = this.chat.ondragend = this.chat.ondrop = null;
     }
     noticeImages(text) {
@@ -3902,9 +4296,26 @@
       const task = this.annotationTask();
       if (task && files?.length) return this.addDraftAttachments(task,Array.from(files,file => ({file,preview:true})));
     }
+    async readClipboardAttachments(id) {
+      const items = await this.draftFiles.readClipboard(id);
+      if (!items?.some(item => 'download' in item)) return items;
+      try {
+        return await Promise.all(items.map(async item => {
+          if (!('download' in item)) return item;
+          const url = new URL(item.download,window.location.href);
+          if (url.origin !== window.location.origin || url.pathname !== this.base+(item.preview ? '/image' : '/attachment')) {
+            throw new Error('剪贴板附件不可用。');
+          }
+          const response = await fetch(url,{cache:'no-store',credentials:'same-origin',redirect:'error'});
+          if (!response.ok) throw new Error('剪贴板附件不可用。');
+          const blob = await response.blob();
+          return {file:new File([blob],item.name,{type:blob.type}),preview:item.preview};
+        }));
+      } catch { return undefined; }
+    }
     pasteDraftAttachments(task,id) {
       if (!task) return;
-      const grant = this.csrf, previous = this.clipboardPastes.get(task), read = this.draftFiles.readClipboard(id);
+      const grant = this.csrf, previous = this.clipboardPastes.get(task), read = this.readClipboardAttachments(id);
       const paste = Promise.resolve(previous).then(async () => {
         const items = await read;
         if (this.disposed || this.csrf !== grant || !this.clipboardPastes.has(task)) return;
@@ -3918,9 +4329,8 @@
       this.clipboardPastes.set(task,paste);
       this.updateComposer();
     }
-    addDraftAttachments(task,items) {
-      const active = (this.newDraft?.id ?? this.task?.id) === task;
-      const position = active && this.position(true), images = this.images(task), added = [...images];
+    appendAttachments(images,items) {
+      const added = [...images];
       let total = images.reduce((size,image) => size+attachmentBytes(image),0);
       let quoteLength = draftQuoteTextLength(images);
       const issues = new Set();
@@ -3937,9 +4347,15 @@
           quoteLength += length; added.push({id:uuid(),...quote});
         }
       }
+      return {added,notice:[...issues].join(' ')};
+    }
+    addDraftAttachments(task,items) {
+      const active = (this.newDraft?.id ?? this.task?.id) === task;
+      const position = active && this.position(true), images = this.images(task);
+      const {added,notice} = this.appendAttachments(images,items);
       if (added.length !== images.length) this.replaceImages(task,added);
       if (active) {
-        this.noticeImages([...issues].join(' ')); this.updateComposer(); this.keepComposerPosition(position);
+        this.noticeImages(notice); this.updateComposer(); this.keepComposerPosition(position);
         if (added.length > images.length) this.attachments.scrollLeft = this.attachments.scrollWidth;
       }
       return added.length > images.length;
@@ -4244,30 +4660,48 @@
       if (this.renderedDraftImages === all && this.renderedDraftTask === task && this.attachments.childElementCount === all.length) return;
       this.renderedDraftImages = all; this.renderedDraftTask = task;
       this.app.annotations?.updateDrafts(task,all);
-      const existing = new Map([...this.attachments.children].map(node => [node.dataset.image,node]));
+      this.renderAttachmentStrip(task,this.attachments,all);
+    }
+    renderAttachmentStrip(task,strip,all,edit) {
+      const existing = new Map([...strip.children].map(node => [node.dataset.image,node]));
       const nodes = all.map((image,index) => {
         const name = attachmentName(image) || `附件 ${index+1}`;
         if (existing.has(image.id)) return existing.get(image.id);
         const tile = make('div','session-image-tile'); tile.dataset.image = image.id;
-        const remove = iconButton('移除 '+name,'M6 6l12 12M18 6 6 18','session-image-remove',() => this.removeImage(task,image.id));
+        const remove = iconButton('移除 '+name,'M6 6l12 12M18 6 6 18','session-image-remove',
+          () => edit ? edit.remove(image) : this.removeImage(task,image.id));
         if (!image.src) {
           tile.classList.add('session-file-tile');
           const {annotation,reference} = image;
           const source = annotation || reference, jump = source && this.quoteJump(source,source.quote);
-          const label = button('',jump ?? (() => label.focus({preventScroll:true})),'session-file-label');
-          if (jump) label.dataset.tooltipHoverOnly = '';
+          const preview = (image.file || image.url) && FilePreview.kind(name);
+          const label = button('',null,'session-file-label');
+          let focusedOnPress;
+          label.onpointerdown = () => { focusedOnPress = tile.contains(document.activeElement); };
+          label.onclick = event => {
+            label.focus({preventScroll:true});
+            if ((edit || preview) && window.innerWidth <= 650 && event.detail > 0 && !focusedOnPress) return;
+            if (edit && annotation) edit.editNote(image,label);
+            else if (preview) this.openFileDialog({name,file:image.file,url:image.url});
+            else jump?.();
+          };
+          if (jump || edit && annotation) label.dataset.tooltipHoverOnly = '';
           if (annotation || reference) {
             labelButton(label,(annotation ? '批注' : '引用')+' · '+name);
             label.append(this.app.createIcon(annotation ? 'annotation' : 'quote'),make('span',null,name));
+          } else if (preview) {
+            label.append(this.app.createIcon(preview),make('span',null,name));
+            labelButton(label,(preview === 'video' ? '预览视频 ' : '预览压缩包 ')+name);
           } else label.textContent = name;
           if (annotation) {
+            if (edit) label.setAttribute('aria-expanded','false');
             const line = fileLineSource(annotation);
             const excerpt = line ? '' : annotation.quote.trim().replace(/\s+/gu,' ');
             const details = line ? quoteDetails(annotation) : `原文 · ${excerpt.length > 150 ? excerpt.slice(0,150)+'…' : excerpt}`;
             label.classList.add('session-annotation-label');
             label.dataset.tooltip = name; label.dataset.annotationTooltip = '';
             label.tooltipDetail = () => {
-              const current = this.images(task).find(item => item.id === image.id)?.annotation;
+              const current = edit ? image.annotation : this.images(task).find(item => item.id === image.id)?.annotation;
               return current ? `${details}\n批注 · ${current.note}` : '';
             };
           }
@@ -4291,9 +4725,17 @@
         },'session-image-open');
         open.onpointerdown = () => { focusedOnPress = tile.contains(document.activeElement); };
         labelButton(open,'预览 '+name);
-        const thumbnail = make('img'); thumbnail.alt = name; thumbnail.src = image.src;
+        const thumbnail = make('img'); thumbnail.draggable = false; thumbnail.alt = name; thumbnail.src = image.src;
         if (image.displaySize) void image.displaySize.then(size => this.applyChatImageSize(thumbnail,size));
         thumbnail.onerror = () => {
+          if (edit) {
+            if (!edit.items.includes(image)) return;
+            if (image.file) {
+              edit.replace(edit.items.map(item => item === image ? {id:uuid(),file:image.file} : item));
+              setText(edit.note,'此图片无法预览，已作为文件添加。');
+            } else open.textContent = '图片不可用';
+            return;
+          }
           if (!this.images(task).includes(image)) return;
           this.replaceImages(task,this.images(task).map(entry=>entry === image ? {id:uuid(),file:image.file} : entry));
           if ((this.newDraft?.id ?? this.task?.id) === task && this.attachments.isConnected) {
@@ -4305,8 +4747,8 @@
       });
       const keep = new Set(nodes);
       for (const node of existing.values()) if (!keep.has(node)) node.remove();
-      for (const node of nodes) if (!node.isConnected) this.attachments.append(node);
-      this.attachments.hidden = !nodes.length;
+      for (const node of nodes) if (node.parentElement !== strip) strip.append(node);
+      strip.hidden = !nodes.length;
     }
     draft(id) { return this.drafts.get(id) ?? read('agentbot-workspace-draft:'+id,'','sessionStorage'); }
     setDraft(id,text) {
@@ -4352,6 +4794,10 @@
       if (this.task?.id === id) this.updateComposer();
     }
     setSafeRestartStatus(status) {
+      if (status?.scheduleId !== this.safeRestartStatus?.scheduleId) {
+        this.restartAction = undefined;
+        setText(this.safeRestartError,'');
+      }
       this.safeRestartStatus = status;
       this.pet?.restart(status);
       this.renderSafeRestartStatus();
@@ -4362,15 +4808,43 @@
       this.chat.toggleAttribute('data-restart-open',open);
       this.safeRestartToggle.setAttribute('aria-expanded',String(open));
     }
+    async runRestartAction(task) {
+      const status = this.safeRestartStatus;
+      if (!status?.scheduleId || status.phase === 'restarting' || this.restartAction) return;
+      if (task ? task.noResume : status.activeTerminals || status.tasks.some(item => item.noResume)) {
+        const warning = task ? '此任务重启后无法自动继续。仍要暂停吗？'
+          : '将暂停所有任务并重启。临时任务、终端和不支持续跑的任务无法自动恢复。继续吗？';
+        if (!window.confirm(warning)) return;
+      }
+      const body = this.restartAction = {scheduleId:status.scheduleId,...(task ? {task:task.id,turnId:task.turnId ?? null} : {})};
+      setText(this.safeRestartError,'');
+      this.renderSafeRestartStatus();
+      try {
+        const result = await this.fetch(task ? '/safe-restart/pause' : '/safe-restart/force',{body,timeout:60000});
+        if (this.restartAction === body && this.safeRestartStatus === status) this.setSafeRestartStatus(result.status);
+      } catch (error) {
+        if (this.restartAction === body) setText(this.safeRestartError,error.message || '操作未完成，请重试。');
+      } finally {
+        if (this.restartAction === body) {
+          this.restartAction = undefined;
+          this.renderSafeRestartStatus();
+        }
+      }
+    }
     renderSafeRestartStatus() {
       const status = this.safeRestartStatus;
       this.safeRestartBar.hidden = this.safeRestartToggle.hidden = !status;
+      setText(this.safeRestartReason,status?.reason?.trim() || '');
       if (!status) {
         this.setSafeRestartOpen(false);
         this.safeRestartTaskList.replaceChildren(); this.safeRestartTaskSignature = undefined;
         return;
       }
       const {phase,tasks,activeTerminals,pendingInboundMessages,remainingSeconds} = status;
+      const controls = Boolean(status.scheduleId) && phase !== 'restarting';
+      this.restartNow.hidden = !controls;
+      this.restartNow.disabled = Boolean(this.restartAction);
+      setText(this.restartNow,this.restartAction && !this.restartAction.task ? '正在重启…' : '立即重启');
       const countdown = phase === 'countdown' && Number.isFinite(remainingSeconds) ? remainingSeconds+' 秒' : '';
       setText(this.safeRestartValue,'· '+(countdown || tasks.length));
       const lead = [
@@ -4378,6 +4852,7 @@
         tasks.length && (phase === 'waiting_delivery' ? tasks.length+' 个任务待投递回复' : '等待 '+tasks.length+' 个任务'),
       ].filter(Boolean).join(' · ');
       const tail = [
+        status.pausedCount && '已暂停 '+status.pausedCount+' 个任务',
         activeTerminals && '等待 '+activeTerminals+' 个终端',
         pendingInboundMessages && '正在处理 '+pendingInboundMessages+' 条消息',
         phase === 'countdown' && (countdown ? '空闲确认中 '+countdown : '空闲确认中'),
@@ -4386,16 +4861,25 @@
       setText(this.safeRestartLead,summary);
       setText(this.safeRestartTail,lead ? tail : '');
       labelButton(this.safeRestartToggle,'安全重启 · '+[summary,lead && tail].filter(Boolean).join(' · '));
-      const signature = JSON.stringify(tasks);
+      const signature = JSON.stringify([tasks,controls,this.restartAction]);
       if (this.safeRestartTaskSignature === signature) return;
       this.safeRestartTaskSignature = signature;
-      this.safeRestartTaskList.replaceChildren(...tasks.map(task => this.safeRestartTask(task)));
+      this.safeRestartTaskList.replaceChildren(...tasks.map(task => this.safeRestartTask(task,controls)));
     }
-    safeRestartTask(task) {
+    safeRestartTask(task,controls) {
       const title = task.title?.replace(/\s+/gu,' ').trim() || '未命名任务 '+task.id.slice(-8);
-      const node = make('li','session-safe-restart-task',title);
+      const row = make('li','session-safe-restart-task');
+      const node = make('span','session-safe-restart-title',title);
+      row.append(node);
+      if (controls) {
+        const pause = iconButton('暂停任务 '+title,'M8 5v14M16 5v14','session-restart-pause',() => void this.runRestartAction(task));
+        pause.dataset.tooltip = task.noResume ? '暂停任务，重启后无法自动继续' : '暂停任务，重启后自动继续';
+        pause.disabled = Boolean(this.restartAction);
+        if (this.restartAction?.task === task.id) pause.setAttribute('aria-busy','true');
+        row.append(pause);
+      }
       node.dataset.tooltipOverflow = '';
-      if (!task.running) return node;
+      if (!task.running) return row;
       node.tabIndex = 0; node.dataset.tooltip = title; node.dataset.restartPromptTooltip = '';
       let loading = false;
       node.onpointerenter = node.onfocus = () => {
@@ -4407,7 +4891,7 @@
           if (node.isConnected) node.dataset.tooltipDetail = '读取 Prompt 失败。';
         }).finally(() => { loading = false; });
       };
-      return node;
+      return row;
     }
     renderExecutionStatus() {
       let execution;
@@ -4448,10 +4932,62 @@
       return queueableTurn(this.headStatus ?? this.task.status) || Boolean(this.task.queuedPrompts?.length)
         || [...this.messages(this.task.id).values()].some(message => queuedMessage(message) && !message.error);
     }
+    async checkChatAccess(retry = false) {
+      const task = this.task?.id, generation = this.generation;
+      if (!this.task?.codexChat || this.selecting || this.newDraft) return;
+      const check = this.chatAccessCheck = {};
+      const current = () => !this.disposed && this.chatAccessCheck === check && generation === this.generation && this.task?.id === task;
+      if (retry) { this.chatLock = {task,busy:'retry'}; this.updateComposer(); }
+      try {
+        const {occupied} = await this.fetch('/chat-access',{params:{task},signal:this.selection?.signal,timeout:30_000});
+        if (!current()) return;
+        this.chatLock = occupied ? {task,note:retry ? '仍被占用，请在其他应用中关闭此会话后重试。' : undefined} : undefined;
+        this.updateComposer(); this.renderChatHeader();
+        if (retry && !occupied) {
+          await this.refreshConversation(true,{anchor:null});
+          if (current() && !this.newDraft && !this.input.disabled) this.input.focus({preventScroll:true});
+        }
+      } catch (error) {
+        if (!current() || !retry) return;
+        this.chatLock = {task,note:error.message || '检查失败，请重试。'}; this.updateComposer();
+      }
+    }
+    async forkChat() {
+      const task = this.task?.id, generation = this.generation;
+      if (!task || task !== this.chatLock?.task || this.chatLock.busy || this.selecting || this.newDraft) return;
+      this.chatAccessCheck = undefined;
+      const lock = this.chatLock = {task,busy:'fork'};
+      const current = () => !this.disposed && this.chatLock === lock && generation === this.generation && this.task?.id === task;
+      this.updateComposer();
+      try {
+        const {id} = await this.fetch('/chat-access',{body:{task,action:'fork'},timeout:300_000});
+        if (!this.disposed) void this.loadGroups(true);
+        if (!current() || this.newDraft) return;
+        this.setDraft(id,this.draft(task));
+        const images = this.images(task).map(item => item.src ? draftAttachment(item.file,{id:item.id}) : {...item});
+        if (images.length) this.replaceImages(id,images);
+        await this.choose(id);
+        if (this.task?.id === id && !this.newDraft) this.input.focus({preventScroll:true});
+      } catch (error) {
+        if (current()) lock.note = error.message || '创建分支失败，请重试。';
+      } finally {
+        lock.busy = undefined;
+        if (current()) this.updateComposer();
+      }
+    }
     updateComposer() {
       const draft = this.newDraft, task = draft ?? this.task, running = !draft && activeTurn(this.headStatus), archived = task?.status === 'closed';
-      const cloning = Boolean(!draft && !archived && this.agentClone && this.agentClone.task === task?.id);
-      this.composer.hidden = Boolean(task?.external) || cloning || Boolean(draft?.sending);
+      const readOnly = task?.external && !task.codexChat;
+      const lock = !draft && !archived && task?.codexChat && this.chatLock?.task === task.id && this.chatLock;
+      const cloning = Boolean(!lock && !draft && !archived && this.agentClone && this.agentClone.task === task?.id);
+      this.chatLockPanel.hidden = !lock;
+      if (lock) {
+        setText(this.chatLockNote,lock.note || '请先在其他应用中关闭此会话。');
+        this.chatRetry.disabled = this.chatFork.disabled = this.selecting || Boolean(lock.busy);
+        setText(this.chatRetry,lock.busy === 'retry' ? '检查中…' : '重试');
+        setText(this.chatFork,lock.busy === 'fork' ? '创建中…' : '创建分支');
+      }
+      this.composer.hidden = Boolean(readOnly || lock || cloning || draft?.sending);
       this.agentClonePanel.hidden = !cloning;
       const active = this.task;
       const rowSignature = active && JSON.stringify([active.id,active.status,this.headStatus,active.promptPreview,active.taskNotification,
@@ -4461,7 +4997,7 @@
         if (active) this.updateTaskSubtitle(active.id);
       }
       const restoring = this.restoringFromQueue.get(task?.id);
-      const op = !draft && task && this.operation(task.id), unavailable = !task || task.external || task.ephemeralEnded || archived || cloning || Boolean(draft?.sending);
+      const op = !draft && task && this.operation(task.id), unavailable = !task || Boolean(readOnly || lock || task.ephemeralEnded || archived || cloning || draft?.sending);
       const blocked = unavailable || this.selecting;
       const loadingAttachments = this.loadingDraftFiles.has(task?.id);
       this.renderExecutionStatus();
@@ -4478,11 +5014,11 @@
       const pastingAttachments = this.clipboardPastes.has(task?.id);
       this.send.disabled = this.attach.disabled || pastingAttachments || Boolean(restoring) || savingSettings || Boolean(draft && !draft.agent)
         || !((queuedText ?? this.input.value).trim() || this.images(task?.id).length);
-      this.schedule.hidden = Boolean(draft || task?.ephemeral);
+      this.schedule.hidden = Boolean(draft || task?.ephemeral || task?.external);
       this.schedule.disabled = this.attach.disabled || pastingAttachments || Boolean(restoring);
       this.renderScheduleState();
       labelButton(this.send,!draft && queuedText !== undefined ? '排队发送' : running && this.head ? '追加到当前轮次' : '发送');
-      this.stop.hidden = !running || archived;
+      this.stop.hidden = !running || archived || Boolean(task?.external);
       this.stop.disabled = blocked || op?.action === 'stop' && ['pending','unknown'].includes(op.status);
       this.renderPromptQueue();
       if (this.composerMirror && this.composerMirror.dataset.value !== this.input.value) this.composerMirror.dataset.value = this.input.value;
@@ -4626,7 +5162,7 @@
       const origin = this.sendOrigin(action === 'queue');
       const request = uuid();
       const position = action === 'queue' ? this.position() : {bottom:true};
-      const turn = action === 'send' && activeTurn(this.headStatus) ? this.head : undefined;
+      const turn = action === 'send' && !this.task.external && activeTurn(this.headStatus) ? this.head : undefined;
       const message = {payload:{task,request,text:text.trim(),...(turn ? {action:'steer',turn} : {action})},images,startedAt:Date.now()};
       const messages = this.messages(task);
       messages.set(request,message); this.outboxes.set(task,messages);
@@ -4661,7 +5197,8 @@
           ? undefined : (draft.directoryPrompt ??= attachmentPrompt(text,images).slice(0,200));
         const result = await this.fetch('/tasks',{body:{request:draft.request,title:draft.creationTitle,directoryPrompt,
           ...(draft.ephemeral ? {ephemeral:true} : {}),
-          sourceTask:draft.sourceTask,agent:draft.agent,directory:draft.directory,provider:draft.provider,model:draft.model,thinking:draft.thinking},timeout:60_000});
+          sourceTask:draft.sourceTask,agent:draft.agent,directory:draft.directory,additionalDirectories:draft.additionalDirectories,
+          provider:draft.provider,model:draft.model,thinking:draft.thinking},timeout:60_000});
         await this.restoreDraftFiles(result.id);
         if (this.csrf !== grant) return;
         message.payload.task = result.id; message.encoded = encoded;
@@ -4722,11 +5259,22 @@
     }
     handleMessage(message,result) {
       const {task} = message.payload;
+      if (result.occupied && result.status === 'failed' && this.task?.id === task && this.task.codexChat && !this.newDraft) {
+        this.chatAccessCheck = undefined;
+        this.chatLock = {task}; this.renderChatHeader();
+        if (!this.input.value && !this.images(task).length) {
+          this.removeMessage(task,message.payload.request);
+          this.input.value = message.payload.text; this.setDraft(task,this.input.value);
+          this.replaceImages(task,message.images);
+          this.redraw(); this.updateComposer();
+        } else { this.failMessage(message,result.message); this.updateComposer(); }
+        return;
+      }
       message.stale = result.status === 'stale';
       if (result.status === 'accepted') {
         message.accepted = true; message.queued = Boolean(result.queued); message.error = undefined;
         this.updateOutbox(task);
-        if (this.task?.id === task && !this.connected) void this.refreshConversation(false);
+        if (this.task?.id === task && (this.task.external || !this.connected)) void this.refreshConversation(true,{anchor:null});
       } else this.failMessage(message,result.status === 'pending' ? '暂未确认送达，点击重试。'
         : result.status === 'unknown' ? `${result.posted?'已发到飞书，Agent 提交结果待核实':'发送结果待核实'}，不会重复发送。${result.message ? ' '+result.message : ''}`
         : result.message || '发送失败，点击重试。');

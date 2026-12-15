@@ -6,6 +6,13 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Show the safe restart reason in Workspace. Pause individual blocking tasks while keeping their queues, and check the original turn before continuing interrupted work after restart or cancellation.
+- Open several projects in one Workspace task and continue external Codex sessions without replaying drafts when another client holds the thread.
+- Edit sent messages with their attachments and annotations, copy whole drafts between chats, and schedule a draft for a delay or a specific time.
+- Preview videos and ZIP-based packages, follow links in isolated HTML previews, and compare rendered Markdown. Keep folding and reading positions when toggling Diff highlights.
+- Render Mermaid diagrams in chat, remember source and Diff line wrapping, and protect pinned tabs when closing other tabs.
+- Control kaka, creations, backgrounds and weather independently across browsers. Keep animations running while typing and show workshop item details on hover.
+
 ## [0.1.28-alpha.8] - 2026-12-14
 
 - Redraw kaka’s animals, plants and equipment with rounded shapes and natural colors. The workshop uses the same art direction for future creations.

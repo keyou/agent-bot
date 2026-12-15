@@ -55,6 +55,7 @@ async function fixture(options: {
   publicBaseUrl?: string;
   storageBytes?: number;
   safeRestartStatus?: () => SafeRestartStatus | undefined;
+  safeRestartControls?: ConstructorParameters<typeof WorkspaceSessions>[1]["safeRestartControls"];
   fileManager?: ConstructorParameters<typeof WorkspaceSessions>[1]["fileManager"];
 } = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-workspace-sessions-")));
@@ -122,6 +123,17 @@ async function fixture(options: {
       return store.getSession(task)!;
     }),
     controlForkWorkspaceTask: vi.fn(async (task: string, _turn: string) => ({ ...store.getSession(task)!, localSessionId: "branch" })),
+    controlWorkspaceChatOccupied: vi.fn(async (_task: SessionRecord) => false),
+    controlAttachWorkspaceChat: vi.fn((task: SessionRecord) => {
+      store.createSession({ ...task, contextKey: "workspace:" + task.localSessionId, status: "ready" });
+      store.updateRuntimeSession(task.localSessionId, task);
+      return store.getSession(task.localSessionId)!;
+    }),
+    controlForkWorkspaceChat: vi.fn(async (task: SessionRecord) => {
+      store.createSession({ ...task, localSessionId: "branch", contextKey: "workspace:branch", status: "ready" });
+      store.updateRuntimeSession("branch", { runtimeKind: "codex", remoteSessionId: "fork-thread" });
+      return store.getSession("branch")!;
+    }),
     controlQueueTaskPrompt: vi.fn(async (task: string, text: string, localImagePaths?: string[], request?: string,
       _files?: Array<{ fileName: string; filePath: string }>, quotes?: PromptQuote[]) => {
       const promptId = `workspace:${request}`;
@@ -166,7 +178,7 @@ async function fixture(options: {
       },
     } },
     logger: pino({ level: "silent" }), getFeishuGroupName, canSubmit: () => acceptingInbound, sessionStorageBytes: () => options.storageBytes,
-    safeRestartStatus: options.safeRestartStatus });
+    safeRestartStatus: options.safeRestartStatus, safeRestartControls: options.safeRestartControls });
   const basePath = service.start(); viewer.enableWorkspaceApp(basePath);
   const origin = new URL(app.publicBaseUrl).origin;
   const base = `http://127.0.0.1:${app.port}${basePath}`;
@@ -176,7 +188,7 @@ async function fixture(options: {
     store.createSession({ localSessionId: id, contextKey: "chat_id:private", agentName: "test-agent", cwd, status: "ready" });
     store.updateRuntimeSession(id, { runtimeKind: kind, remoteSessionId: `${id}-remote`, title: id });
   }
-  const turn = (task: string, id: string, parent?: string, status: "completed" | "failed" | "running" = "completed", stamp = Date.now()) => {
+  const turn = (task: string, id: string, parent?: string, status: "completed" | "failed" | "running" | "cancelled" = "completed", stamp = Date.now()) => {
     const state = createTurnViewState(task, id, stamp, undefined, undefined, cwd, `prompt-${id}`);
     state.status = status; state.finalResponse = status === "completed" ? "**answer** [file](file.txt#L1) <script>unsafe()</script> ![external](https://example.test/tracker)" : undefined;
     store.saveTurnSnapshot(id, task, state); store.saveTurnParent(id, task, parent);
@@ -313,6 +325,87 @@ test("Workspace merges all App Server pages by Agent and thread, opens external 
   expect((await f.post("/task-archive", {task})).status).toBe(404);
   expect(f.store.getSession(task)).toBeUndefined();
   expect(f.store.getTurnSnapshot("new")).toBeUndefined();
+});
+
+test("external Codex answers open linked files outside the project without taking over the thread", async () => {
+  const remote = { id: "desktop-links", cwd: "", source: "vscode", status: "active" as const };
+  let answer = "";
+  const f = await fixture({ appServers: new Map([["desktop-agent", {
+    getAgentFamily: () => "codex" as const,
+    listRemoteSessions: async () => ({ sessions: [remote] }),
+    readRemoteHistoryPage: async () => ({
+      turns: [{ turnId: "examples", status: "completed" as const, items: [], finalResponse: answer, startedAt: 1234 }],
+    }),
+  }]]) });
+  remote.cwd = f.cwd;
+  const file = path.join(f.root, "examples", "demo.txt");
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, "first\nexample\n");
+  answer = "| Config | Guide |\n| --- | --- |\n| [local](file.txt) | [查看示例](" + pathToFileURL(file).pathname + ":2) |";
+  await f.login();
+  const { groups } = await (await f.get("/tasks?q=desktop-links")).json();
+  const { items } = await (await f.get("/tasks?q=desktop-links&project=" + encodeURIComponent(groups[0].id))).json();
+  const task = items[0].id;
+  const history = async () => (await f.get("/task?task=" + task)).json();
+  const links = parseHTML((await history()).turns[0].answer.html).document.querySelectorAll("td a");
+  expect(links[0]?.getAttribute("data-chat-file")).toBe("file.txt");
+  const address = links[1]?.getAttribute("data-chat-file");
+  expect(address).toBe(file);
+  expect(links[1]?.getAttribute("href")).toBe("#L2");
+  const resolved = await f.post("/directory", { task, address });
+  expect(resolved.status).toBe(200);
+  const { id, entry } = await resolved.json();
+  const route = "/directory?task=" + task + "&directory=" + id;
+  const preview = await (await f.get(route + "&api=file&entry=" + entry)).json();
+  expect(parseHTML(preview.html).document.querySelector("#L2 .line-text")?.textContent).toBe("example");
+  expect((await f.get(route.replace(task, "task-a") + "&info=1")).status).toBe(404);
+  expect((await f.post("/directory", { task: "app_unknown", address })).status).toBe(404);
+  expect((await f.post("/directory-panel", { task, action: "open-recorded", directory: id })).status).toBe(200);
+  expect((await history()).task.directoryPanel).toMatchObject({ active: id, tabs: [{ id }] });
+  expect(f.store.getSession(task)).toBeUndefined();
+  expect(f.controller.controlAttachWorkspaceChat).not.toHaveBeenCalled();
+  expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
+});
+
+test("Workspace continues an external Codex thread only on submission and pages its original history", async () => {
+  const remote = { id: "desktop", title: "Desktop", cwd: "/external", source: "vscode", status: "idle" as const, model: "desktop-model" };
+  const f = await fixture({ appServers: new Map([["desktop-agent", {
+    getAgentFamily: () => "codex" as const,
+    listRemoteSessions: async ({archived} = {}) => ({sessions: [archived ? {...remote,id:"closed"} : remote]}),
+    readRemoteSession: async () => remote,
+    readRemoteHistoryPage: async (_id, {cursor}) => ({
+      turns: [{turnId:cursor === "page3" ? "oldest" : cursor ? "older":"latest", status:"completed" as const, items:[], finalResponse:"Prior answer", startedAt:1234}],
+      nextCursor: cursor === "page3" ? undefined : cursor ? "page3" : "page2",
+    }),
+  }]]) });
+  await f.login();
+  const project = encodeURIComponent((await (await f.get("/tasks")).json()).groups.find((g:{name:string}) => g.name==="external").id);
+  const list = async (archived = 0) => (await (await f.get("/tasks?project="+project+"&archived="+archived)).json()).items;
+  const [{id:task}] = await list();
+  expect(await (await f.get("/task?task="+task)).json()).toMatchObject({task:{codexChat:true,external:true}});
+  expect(await (await f.get("/task?task="+task+"&before=latest")).json()).toMatchObject({more:true,turns:[{id:"older"}]});
+  f.controller.controlWorkspaceChatOccupied.mockResolvedValue(true);
+  expect(await (await f.get("/chat-access?task="+task)).json()).toEqual({occupied:true});
+  const body = {task,request:randomUUID(),action:"send",text:"Continue"};
+  expect(await (await f.post("/operation",body)).json()).toMatchObject({occupied:true,status:"failed"});
+  expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
+  expect(f.store.getSession(task)).toBeUndefined();
+  expect((await f.post("/operation",{...body,task:(await list(1))[0].id})).status).toBe(409);
+  f.controller.controlWorkspaceChatOccupied.mockResolvedValue(false);
+  expect(await (await f.get("/chat-access?task="+task)).json()).toEqual({occupied:false});
+  expect(f.store.getSession(task)).toBeUndefined();
+  const responses = await Promise.all([f.post("/operation",body),f.post("/operation",body)]);
+  expect(await responses[0].json()).toMatchObject({status:"accepted"});
+  expect(f.controller.controlAttachWorkspaceChat).toHaveBeenCalledTimes(1);
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledExactlyOnceWith(task,"Continue",expect.anything());
+  expect(f.store.getSession(task)).toMatchObject({remoteSessionId:"desktop",contextKey:"workspace:"+task,model:"desktop-model"});
+  expect(await list()).toHaveLength(1);
+  const chat = await (await f.get("/task?task="+task)).json();
+  expect(chat.task.external).toBeUndefined();
+  expect(chat).toMatchObject({head:"latest",more:true,turns:[{id:"latest"}]});
+  expect(await (await f.get("/task?task="+task+"&before=older")).json()).toMatchObject({more:false,turns:[{id:"oldest"}]});
+  expect(await (await f.get("/task?task="+task+"&before=latest")).json()).toMatchObject({more:false,turns:[{id:"oldest"},{id:"older"}]});
+  expect(await (await f.post("/chat-access",{task,action:"fork"})).json()).toEqual({id:"branch"});
 });
 
 test("Workspace keeps local and partial external sessions when a server fails or repeats a cursor", async () => {
@@ -582,6 +675,54 @@ test("temporary Workspace tasks and history are visible across requests but neve
   expect(fs.existsSync(attachment)).toBe(false);
 });
 
+test("browses only direct project directories by absolute path, without opening a task or registering a root", async () => {
+  const f = await fixture();
+  const browse = (address: string, page = 0) => f.post("/project-directories", { address, page });
+  const parent = path.join(f.cwd, "project picker");
+  fs.mkdirSync(parent);
+  for (let i = 0; i <= 100; i++) fs.mkdirSync(path.join(parent, "repo" + i));
+  fs.mkdirSync(path.join(parent, ".git"));
+  fs.writeFileSync(path.join(parent, "file.txt"), "not a directory");
+  expect((await browse(parent)).status).toBe(401);
+  await f.login();
+  const result = await (await browse(parent)).json();
+  expect(result).toMatchObject({ total: 101, totalPages: 2, page: 0 });
+  expect(result.entries[2]).toEqual({ name: "repo2", directory: true, path: path.join(parent, "repo2") });
+  expect((await (await browse(parent, 1)).json()).entries).toEqual([
+    { name: "repo100", directory: true, path: path.join(parent, "repo100") },
+  ]);
+  expect((await (await browse(result.entries[0].path)).json()).entries).toEqual([]);
+  expect((await browse(path.join(parent, ".git"))).status).toBe(403);
+  expect((await browse(path.join(parent, "file.txt"))).status).toBe(400);
+  expect((await browse("relative")).status).toBe(400);
+  expect((await browse(parent, -1)).status).toBe(400);
+  expect(f.controller.controlCreateWorkspaceTask).not.toHaveBeenCalled();
+});
+
+test("validates all selected projects before creation and opens additional roots separately from the primary", async () => {
+  const f = await fixture();
+  await f.login();
+  const extra = path.join(f.root, "another-project"), last = path.join(f.root, "last-project");
+  fs.mkdirSync(extra); fs.mkdirSync(last);
+  const input = { request: randomUUID(), agent: "test-agent", directory: f.cwd,
+    additionalDirectories: [extra, f.cwd, extra + path.sep, last] };
+  expect((await f.post("/tasks", { ...input, directory: undefined })).status).toBe(400);
+  expect((await f.post("/tasks", { ...input, additionalDirectories: [extra, "relative"] })).status).toBeGreaterThanOrEqual(400);
+  expect(f.controller.controlCreateWorkspaceTask).not.toHaveBeenCalled();
+  const response = await f.post("/tasks", input);
+  expect(response.status).toBe(201);
+  const { id } = await response.json();
+  expect((await (await f.post("/tasks", input)).json()).id).toBe(id);
+  expect(f.controller.controlCreateWorkspaceTask).toHaveBeenCalledTimes(1);
+  expect(f.store.getSession(id)?.cwd).toBe(f.cwd);
+  const panel = async () => (await (await f.get("/task?task=" + id)).json()).task.directoryPanel;
+  const initial = await panel();
+  expect(initial).toMatchObject({ active: null, tabs: [{ path: extra }, { path: last }] });
+  expect((await f.post("/directory-panel", { task: id, action: "close", directory: initial.tabs[0].id })).status).toBe(200);
+  expect((await panel()).tabs).toMatchObject([{ path: last }]);
+  expect(f.store.getTaskMetadata(id, "workspace-create", "additional-projects")).toBe(JSON.stringify([extra, last]));
+});
+
 test("reads draft Provider models and reserves the first Prompt's task once with the selected settings", async () => {
   const f = await fixture();
   await f.login();
@@ -675,6 +816,30 @@ test("uploads arbitrary file bytes with a Prompt and exposes a task-scoped downl
   expect(Buffer.from(await download.arrayBuffer())).toEqual(contents);
 });
 
+test("streams authenticated video previews beyond the fourth attachment while retaining original downloads", async () => {
+  const f = await fixture();
+  await f.login();
+  const request = randomUUID(), data = Buffer.from("0123456789").toString("base64");
+  const files = ["a.txt", "b.html", "c.bin", "d.jpg", "clip.WEBM"].map(name => ({ name, data }));
+  const sent = await f.post("/operation", { action: "send", task: "task-a", request, text: "watch", files });
+  expect(await sent.json()).toMatchObject({ status: "accepted" });
+  const route = `/attachment?task=task-a&request=${request}&index=4`;
+  const preview = route + "&preview=1";
+  expect((await f.get(preview, false)).status).toBe(401);
+  expect((await f.get(preview.replace("task-a", "task-b"))).status).toBe(404);
+  const video = await f.get(preview, true, { Range: "bytes=-3" });
+  expect(video.status).toBe(206);
+  expect(video.headers.get("content-type")).toBe("video/webm");
+  expect(video.headers.get("content-disposition")).toContain("inline");
+  expect(video.headers.get("content-range")).toBe("bytes 7-9/10");
+  expect(await video.text()).toBe("789");
+  expect((await f.get(preview, true, { Range: "bytes=12-" })).status).toBe(416);
+  expect((await f.get(preview.replace("index=4", "index=1"))).headers.get("content-disposition")).toContain("attachment");
+  const original = await f.get(route);
+  expect(original.headers.get("content-disposition")).toContain("attachment");
+  expect(await original.text()).toBe("0123456789");
+});
+
 test("shows a completed Workspace-only turn without a Feishu delivery status", async () => {
   const f = await fixture();
   await f.login();
@@ -744,7 +909,9 @@ test("keeps rendered HTML inside the authenticated task directory", async () => 
   expect((await f.get("/directory" + target.search, false)).status).toBe(401);
   const rendered = await f.get("/directory" + target.search);
   expect(rendered.status).toBe(200);
-  expect(await rendered.text()).toBe(source);
+  const body = await rendered.text();
+  expect(body).toContain("agentbot-workspace-html-links");
+  expect(body.endsWith(source)).toBe(true);
   target.searchParams.set("entry", "../outside.html");
   expect((await f.get("/directory" + target.search)).status).toBe(403);
 });
@@ -1114,6 +1281,24 @@ test("pages newer turns from the anchor in order through count and byte limits",
   expect((await f.get("/task?task=task-a&after=unused-sibling")).status).toBe(409);
   expect((await f.get("/task?task=task-a&after=other-task")).status).toBe(409);
   expect((await f.get("/task?task=task-a&after=turn-1&before=turn-2")).status).toBe(400);
+});
+
+test("renders Mermaid fences in chat answers and progress without interpreting diagram source as HTML", async () => {
+  const f = await fixture();
+  const turn = f.turn("task-a", "diagrams");
+  const flow = 'flowchart LR\nA["<script>unsafe()</script>"] --> B\n';
+  turn.activities = [{ kind: "assistant", id: "progress", text: "```flowchart\ngraph TD\nX --> Y\n```" }];
+  turn.finalResponse = "```mermaid\n" + flow + "```\n\n```js\nconst x = 3;\n```";
+  f.store.saveTurnSnapshot(turn.turnId, "task-a", turn);
+  await f.login();
+  const data = (await (await f.get("/task?task=task-a")).json()).turns[0];
+  const { document } = parseHTML(data.answer.html);
+  expect(document.querySelectorAll("[data-diagram]")).toHaveLength(1);
+  expect(document.querySelector(".diagram-source code")?.textContent).toBe(flow);
+  expect(document.querySelector("script")).toBeNull();
+  expect(document.querySelector("pre .hljs-keyword")?.textContent).toBe("const");
+  expect(parseHTML(data.timeline[0].rich.html).document.querySelector(".diagram-source code")?.textContent)
+    .toBe("graph TD\nX --> Y\n");
 });
 
 test("renders each conversation table inside its own keyboard-accessible scroll region", async () => {
@@ -1555,6 +1740,20 @@ test("serves live plans, normalized file stats, full Markdown and actions for th
   expect((await action("fork", "task-a", "latest")).status).toBe(404);
 });
 
+test("edits a saved prompt only after the interrupted turn has stopped", async () => {
+  const f = await fixture(); await f.login();
+  const task = "task-a", turn = "interrupted";
+  const payload = {task,turn,head:turn,request:randomUUID(),text:"Edited after stop"};
+  f.turn(task,turn,undefined,"running");
+  expect((await f.post("/prompt-edit",payload)).status).toBe(409);
+  f.turn(task,turn,undefined,"cancelled");
+  const history = await (await f.get("/task?task="+task)).json();
+  expect(history.turns[0]).toMatchObject({id:turn,status:"cancelled",editText:"prompt-interrupted"});
+  expect(await (await f.post("/prompt-edit",payload)).json()).toMatchObject({status:"accepted"});
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledExactlyOnceWith(task,payload.text,
+    expect.objectContaining({edit:{turn,head:turn}}));
+});
+
 test("edits a saved prompt with its original attachments, deduplicates requests, and rejects stale history", async () => {
   const f = await fixture(); await f.login();
   const originalRequest = randomUUID();
@@ -1577,6 +1776,42 @@ test("edits a saved prompt with its original attachments, deduplicates requests,
     edit:{turn:"original",head:"later"},files:[{fileName:"notes.txt",filePath:expect.any(String)}],quotes:[quote],
   }));
   expect(await (await f.get("/attachment?task=task-a&request="+payload.request+"&index=0")).text()).toBe("notes");
+});
+
+test("resends only the selected original attachments, new uploads and edited quotes, including on retry", async () => {
+  const f = await fixture(); await f.login();
+  const task = "task-a", request = randomUUID(), png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jC9sAAAAASUVORK5CYII=";
+  const quote = {kind:"annotation",source:{label:"Chat"},quote:"Text",note:"Old"};
+  const file = (name:string) => ({name,data:Buffer.from(name).toString("base64")});
+  expect((await (await f.post("/operation",{action:"send",task,request,text:"Before",images:[png,png],
+    files:[file("a.txt"),file("b.txt")],quotes:[quote]})).json()).status).toBe("accepted");
+  const original = f.turn(task,"original");
+  original.promptRequestId = request;
+  f.store.saveTurnSnapshot(original.turnId,task,original);
+  const previous = f.controller.controlSendTaskPrompt.mock.calls[0]![2]!;
+  const base = {task,turn:original.turnId,head:original.turnId,request:randomUUID(),text:""};
+  const clear = {keepImages:[],keepFiles:[]};
+  expect((await f.post("/prompt-edit",{...base,attachments:clear})).status).toBe(400);
+  expect((await f.post("/prompt-edit",{...base,attachments:{...clear,keepImages:[2]}})).status).toBe(409);
+  expect((await f.post("/prompt-edit",{...base,attachments:{...clear,keepFiles:[0,0]}})).status).toBe(400);
+  expect((await f.post("/prompt-edit",{...base,attachments:{...clear,images:["not-an-image"]}})).status).toBe(415);
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledOnce();
+  const quotes = [{...quote,note:"New"}];
+  const payload = {...base,attachments:{keepImages:[1],keepFiles:[0],images:[png],quotes,
+    files:[{name:"new.txt",data:Buffer.alloc(140_000,65).toString("base64")}]}};
+  f.controller.controlSendTaskPrompt.mockRejectedValueOnce(new Error("Please retry"));
+  expect((await (await f.post("/prompt-edit",payload)).json()).status).toBe("failed");
+  expect((await (await f.post("/prompt-edit",payload)).json()).status).toBe("accepted");
+  const edited = f.controller.controlSendTaskPrompt.mock.calls[2]![2]!;
+  expect(edited).toMatchObject({localImagePaths:[previous.localImagePaths![1],expect.any(String)],
+    files:[previous.files![0],{fileName:"new.txt"}],quotes});
+  expect(edited.localImagePaths).toEqual(f.controller.controlSendTaskPrompt.mock.calls[1]![2]!.localImagePaths);
+  expect(edited.files).toEqual(f.controller.controlSendTaskPrompt.mock.calls[1]![2]!.files);
+  expect(fs.readFileSync(edited.files![1]!.filePath)).toHaveLength(140_000);
+  expect(fs.readFileSync(previous.files![1]!.filePath,"utf8")).toBe("b.txt");
+  expect(JSON.parse(f.store.getTaskMetadata(task,"workspace-prompt",request)!).quotes).toEqual([quote]);
+  expect((await (await f.post("/prompt-edit",{...base,request:randomUUID(),text:"No attachments",attachments:clear})).json()).status).toBe("accepted");
+  expect(f.controller.controlSendTaskPrompt.mock.calls.at(-1)![2]).toMatchObject({localImagePaths:[],files:[],quotes:undefined});
 });
 
 test.each([false, true])("returns a tool's own file paths and highlights available patches with journal=%s", async (journal) => {
@@ -2007,6 +2242,31 @@ test("enables and lists schedules scoped to the selected Workspace task", async 
   expect(f.store.schedules.get(job.id)).toMatchObject({localSessionId:"task-a",contextKey:"chat_id:private",ownerId:"owner"});
 });
 
+test("limits Workspace schedule names and counts only enabled schedules while preserving past failures", async () => {
+  const f = await fixture(); await f.login();
+  const task = "task-a", name = "检查".repeat(9)+"提醒", prompt = name+"，请输出完整的测试报告。";
+  const at = new Date(Date.now()+3600_000).toISOString();
+  const schedule = {name:prompt,prompt,at,timeZone:"UTC"};
+  const job = await (await f.post("/schedules",{task,request:randomUUID(),schedule})).json();
+  expect(job).toMatchObject({name,prompt});
+  const action = {task,job:job.id};
+  const edit = {...schedule,name:"😀".repeat(25)};
+  expect((await f.post("/schedules/action",{...action,revision:job.revision,action:"edit",schedule:edit})).status).toBe(200);
+  const store = f.store.schedules, updated = store.get(job.id)!;
+  expect(updated.spec).toMatchObject({name:"😀".repeat(20),prompt});
+  const summary = async () => (await (await f.get("/schedules?task=task-a")).json()).summary;
+  const paused = store.change(job.id,updated.revision,"pause");
+  expect(await summary()).toEqual({count:0,unreadFailure:false});
+  const active = store.change(job.id,paused.revision,"resume");
+  expect(await summary()).toEqual({count:1,unreadFailure:false});
+  const run = store.dispatch(active,Date.parse(at),Date.parse(at))!;
+  store.finish(run.id,"failed");
+  expect(store.get(job.id)?.status).toBe("completed");
+  expect(await summary()).toEqual({count:0,unreadFailure:true});
+  store.markWorkspaceFailuresViewed(job.id,[run.id]);
+  expect(await summary()).toEqual({count:0,unreadFailure:false});
+});
+
 test("streams schedule counts and preserves unread failures until their own runs are viewed", async () => {
   const f = await fixture(); await f.login();
   const schedules = f.store.schedules, task = "task-a";
@@ -2406,6 +2666,34 @@ test.each([false, true])("explicitly retries a proven unsubmitted request once w
   expect(history.turns[0]).toMatchObject({ promptRequestId: request, timeline: [{ kind: "user", requestId: steer, text: "follow up" }] });
 });
 
+test("safe restart actions require the current grant, schedule and blocking turn", async () => {
+  let scheduler: SafeRestartScheduler;
+  const pause = vi.fn(async () => true);
+  const ready = vi.fn();
+  const f = await fixture({ safeRestartStatus: () => scheduler.status, safeRestartControls: {
+    pause, force: id => scheduler.forceScheduled(id),
+  } });
+  scheduler = new SafeRestartScheduler({ readActivity: () => f.store.getServerActivityState(), onReady: ready });
+  f.store.updateSession("task-a", { status: "running" });
+  const turn = f.turn("task-a", "active-restart-blocker", undefined, "running");
+  const body = { scheduleId:1, task:"task-a", turnId:turn.turnId };
+  try {
+    scheduler.schedule("test pause");
+    expect((await f.post("/safe-restart/pause", body)).status).toBe(401);
+    await f.login();
+    expect((await f.post("/safe-restart/force", {scheduleId:1}, {"x-workspace-csrf":"wrong"})).status).toBe(403);
+    expect((await f.post("/safe-restart/pause", {...body, turnId:"stale"})).status).toBe(409);
+    expect((await f.post("/safe-restart/force", {scheduleId:2})).status).toBe(409);
+    expect(pause).not.toHaveBeenCalled();
+    expect((await f.post("/safe-restart/pause", body)).status).toBe(200);
+    expect(pause).toHaveBeenCalledExactlyOnceWith(1, "task-a", turn.turnId);
+    expect(ready).not.toHaveBeenCalled();
+    expect((await f.post("/safe-restart/force", {scheduleId:1})).status).toBe(200);
+    expect((await f.post("/safe-restart/force", {scheduleId:1})).status).toBe(409);
+    expect(ready).toHaveBeenCalledTimes(1);
+  } finally { scheduler.cancel(); }
+});
+
 test("streams the same blocking tasks that keep a safe restart pending", async () => {
   let scheduler: SafeRestartScheduler;
   const f = await fixture({ safeRestartStatus: () => scheduler.status });
@@ -2438,7 +2726,7 @@ test("streams the same blocking tasks that keep a safe restart pending", async (
   };
   try {
     const initial = (await next("sync")).safeRestart;
-    expect(initial.phase).toBe("waiting_tasks");
+    expect(initial).toMatchObject({ phase:"waiting_tasks", reason:"wait for tasks" });
     expect(initial.tasks.map(({id}: {id:string}) => id).sort()).toEqual(["hidden-acp","task-a","task-b"]);
     expect(initial.tasks).toContainEqual({id:"task-a",title:"task-a",running:true,turnId:active.turnId});
     expect((await f.get("/safe-restart-prompt?task=task-a",false)).status).toBe(401);
@@ -2449,11 +2737,12 @@ test("streams the same blocking tasks that keep a safe restart pending", async (
     f.store.cancelQueuedPrompt("queued","hidden-acp");
     let delivery = (await next("safe-restart")).status;
     while (delivery.phase !== "waiting_delivery") delivery = (await next("safe-restart")).status;
+    expect(delivery.reason).toBe("wait for tasks");
     expect(delivery.tasks).toEqual([{ id:"task-b", title:"task-b" }]);
     f.store.markFinalDelivered("pending-final",["sent"]);
     let countdown = (await next("safe-restart")).status;
     while (countdown.phase !== "countdown") countdown = (await next("safe-restart")).status;
-    expect(countdown).toMatchObject({phase:"countdown",tasks:[]});
+    expect(countdown).toMatchObject({phase:"countdown",reason:"wait for tasks",tasks:[]});
     await scheduler.cancelCurrent();
     let cancelled = (await next("safe-restart")).status;
     while (cancelled !== null) cancelled = (await next("safe-restart")).status;

@@ -4,7 +4,7 @@ import type { PetContext } from "../pet/World.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { closeSync, mkdtempSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import type { Duplex } from "node:stream";
 import path from "node:path";
 import MarkdownIt from "markdown-it";
@@ -14,9 +14,9 @@ import { DEFAULT_TERMINAL_PASSWORD, terminalPasswordSchema } from "../config/sch
 import { baseChatContextKey } from "../feishu/contextKey.js";
 import type { Logger } from "pino";
 import type { ProxySessionController } from "../proxy/ProxySessionController.js";
-import { listTaskDirectories, TASK_DIRECTORY_KIND, taskDirectoryId } from "../proxy/TaskMetadata.js";
+import { listTaskDirectories, readAdditionalProjects, saveAdditionalProjects, TASK_DIRECTORY_KIND, taskDirectoryId } from "../proxy/TaskMetadata.js";
 import { displayRuntimeError } from "../runtime/responseErrors.js";
-import { TurnNotSubmittedError } from "../runtime/submissionErrors.js";
+import { ThreadOccupiedError, TurnNotSubmittedError } from "../runtime/submissionErrors.js";
 import { scheduleDisplayPrompt, scheduleInputSchema, type ScheduledJob, type ScheduledPromptAttachments } from "../scheduling/types.js";
 import type { ToolState } from "../runtime/types.js";
 import type { QueuedPromptRecord, SessionRecord, StateStore } from "../state/StateStore.js";
@@ -31,10 +31,11 @@ import { WorkspaceAppServerSessions, type WorkspaceAppServer, type ExternalSessi
 import { WORKSPACE_PNG_HEADER_BYTES, workspaceImageExtension, workspacePngDisplaySize } from "./WorkspaceImages.js";
 import { isWorkspaceChatImagePath, type LocalFileViewerServer, type LocalFileViewerService } from "./LocalFileViewerServer.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
+import { enableDiagramFences } from "./DiagramPreview.js";
 import { highlightPreviewCode } from "./PreviewSyntaxHighlight.js";
 import { highlightRecordedPatch, renderRecordedDiff } from "./GitDiffPreview.js";
 import { WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER } from "./WorkspacePage.js";
-import { resolveWorkspaceDirectoryAddress, resolveWorkspacePath, WorkspaceError } from "./WorkspaceFiles.js";
+import { listProjectDirectories, resolveWorkspaceDirectoryAddress, resolveWorkspacePath, WorkspaceError } from "./WorkspaceFiles.js";
 import { revealWorkspaceEntry, workspaceFileManager, type WorkspaceFileManager } from "./WorkspaceFileManager.js";
 import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
 import { workspaceTailEdit } from "./WorkspaceTail.js";
@@ -92,6 +93,8 @@ function editablePromptText(text: string | null, hasImages: boolean): string | u
 const directoryPanelKind = "workspace-directory-panel";
 const directoryPanelKey = "state";
 const maxDirectoryTabs = 24;
+const directoryFingerprint = (root: string) => process.platform === "win32" ? root.toLowerCase() : root;
+const directoryKey = (root: string) => hash(directoryFingerprint(root)).slice(0, 32);
 const directoryPanelState = z.object({
   roots: z.record(taskDirectoryId, imageEntry),
   tabs: z.array(taskDirectoryId),
@@ -106,13 +109,13 @@ const directoryPanelCommand = z.discriminatedUnion("action", [
 const imageQuery = z.object({ task: id.optional(), entry: imageEntry, proof: z.string().regex(/^[A-Za-z0-9_-]{43}$/u) });
 const selection = z.object({ page: key, task: id.optional(), generation: z.int().nonnegative(), anchor: id.optional(), initial: z.boolean().optional() }).strict();
 const newTask = z.object({ request: key, title: z.string().trim().max(200).optional(), directoryPrompt: z.string().trim().max(200).optional(), agent: id,
-  ephemeral: z.boolean().optional(), sourceTask: id.optional(), directory: imageEntry.optional(), provider: id.optional(), model: id.optional(), thinking: id.optional() }).strict();
+  ephemeral: z.boolean().optional(), sourceTask: id.optional(), directory: imageEntry.optional(), additionalDirectories: z.array(imageEntry).optional(),
+  provider: id.optional(), model: id.optional(), thinking: id.optional() }).strict().refine((task) => !task.additionalDirectories?.length || !!task.directory);
 const taskSetting = z.object({ task: id, setting: z.enum(["provider", "model", "thinking"]), value: id }).strict();
 const taskClone = z.object({ task: id, request: key, agent: id, provider: id.optional(), model: id, thinking: id.optional() }).strict();
 const taskUsageHalfLife = 24 * 60 * 60_000;
 const taskUsageWindow = 7 * taskUsageHalfLife;
 const turnAction = z.object({ task: id, turn: id, action: z.enum(["reset", "fork"]) }).strict();
-const promptEdit = z.object({ task: id, turn: id, message: id.optional(), head: id, request: key, text: z.string().trim().max(24_000) }).strict();
 const queueRevision = z.string().regex(/^[a-f0-9]{64}$/u);
 const queueCancel = z.object({ task: id, prompt: id, request: key, revision: queueRevision.optional() }).strict();
 const queueSend = z.object({ task: id, prompt: id, request: key, revision: queueRevision }).strict();
@@ -122,17 +125,32 @@ const uploadFields = {
   images: z.array(attachmentData.min(1)).optional(),
   files: z.array(z.object({ name: attachmentEntry.shape.name, data: attachmentData }).strict()).optional(),
   quotes: promptQuotesSchema.optional() };
+const attachmentIndices = z.array(z.int().nonnegative()).refine(indices => new Set(indices).size === indices.length);
+const promptEdit = z.object({
+  task: id, turn: id, message: id.optional(), head: id, request: key, text: z.string().trim().max(24_000),
+  attachments: z.object({ keepImages: attachmentIndices, keepFiles: attachmentIndices, ...uploadFields }).strict().optional(),
+}).strict();
+function retainedAttachments<T>(items: T[], indices: number[]): T[] {
+  return indices.map(index => {
+    if (index >= items.length) throw new RequestError(409, "原消息的附件已变化，请重新编辑。");
+    return items[index]!;
+  });
+}
+function promptImagePaths(paths: unknown): string[] {
+  return Array.isArray(paths) ? [...new Set(paths.filter((file): file is string => typeof file === "string" && !!file))] : [];
+}
 const hasPromptAttachments = (input: { images?: unknown[]; files?: unknown[]; quotes?: unknown[] }) =>
   Boolean(input.images?.length || input.files?.length || input.quotes?.length);
 function assertPromptQuoteTextLimit(quotes: PromptQuote[] = []): void {
   const length = quotes.reduce((total, quote) => total + promptQuoteTextLength(quote), 0);
   if (length > PROMPT_QUOTE_TEXT_LIMIT) throw new RequestError(413, "文字附件合计不能超过 20,000 字符。");
 }
-const scheduleCreate = z.object({ task: id, request: key, schedule: scheduleInputSchema, ...uploadFields }).strict()
+const workspaceSchedule = scheduleInputSchema.transform(spec => ({ ...spec, name: Array.from(spec.name).slice(0, 20).join("") }));
+const scheduleCreate = z.object({ task: id, request: key, schedule: workspaceSchedule, ...uploadFields }).strict()
   .refine(input => Boolean(input.schedule.prompt || hasPromptAttachments(input)), "请输入 Prompt 或添加附件。");
 const scheduleActionFields = { task: id, job: id, revision: z.int().positive() };
 const scheduleAction = z.discriminatedUnion("action", [
-  z.object({ ...scheduleActionFields, action: z.literal("edit"), schedule: scheduleInputSchema }).strict(),
+  z.object({ ...scheduleActionFields, action: z.literal("edit"), schedule: workspaceSchedule }).strict(),
   z.object({ ...scheduleActionFields, action: z.enum(["pause", "resume", "delete", "run"]) }).strict(),
 ]);
 const scheduleRunPageSize = 10;
@@ -144,6 +162,7 @@ const instruction = z.discriminatedUnion("action", [
   z.object({ action: z.literal("stop"), task: id, request: key, turn: id }).strict(),
 ]).refine((input) => input.action === "stop" || Boolean(input.text || hasPromptAttachments(input)));
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true, highlight: highlightPreviewCode });
+enableDiagramFences(markdown, { noscript: false });
 markdown.renderer.rules.table_open = (tokens, index, options, _env, renderer) =>
   '<div class="markdown-table-scroll" role="region" aria-label="Markdown 表格" tabindex="0">' + renderer.renderToken(tokens, index, options);
 markdown.renderer.rules.table_close = () => '</table></div>\n';
@@ -227,6 +246,7 @@ interface WorkspaceSessionOptions {
   owner(): string | undefined;
   password(): string | undefined;
   controller: Pick<ProxySessionController, "controlSendTaskPrompt" | "controlQueueTaskPrompt" | "controlStopTask"
+    | "controlAttachWorkspaceChat" | "controlWorkspaceChatOccupied" | "controlForkWorkspaceChat"
     | "controlWorkspaceAgents" | "controlWorkspaceDraftSettings" | "controlCreateWorkspaceTask" | "controlCloneWorkspaceTask" | "controlTaskSettings" | "controlSetTaskTitle"
     | "controlWorkspaceFeishuContext" | "controlCreateWorkspaceTaskGroup" | "controlWorkspaceQuota" | "controlArchiveTask"
     | "controlResetTaskToTurn" | "controlForkWorkspaceTask" | "controlCancelWorkspaceQueue" | "controlEditWorkspaceQueue" | "controlSendWorkspaceQueuedPrompt" | "controlCreateWorkspaceSchedule"
@@ -236,6 +256,10 @@ interface WorkspaceSessionOptions {
   isAppServer?(agentName: string): boolean;
   sessionStorageBytes?(task: SessionRecord): number | undefined;
   safeRestartStatus?(): SafeRestartStatus | undefined;
+  safeRestartControls?: {
+    pause(scheduleId: number, task: string, turnId: string | null): Promise<boolean>;
+    force(scheduleId: number): Promise<boolean>;
+  };
   getFeishuGroupName?(chatId: string): Promise<string | undefined>;
   logger: Pick<Logger, "warn">;
 }
@@ -273,6 +297,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
 
   private readonly fileManager?: WorkspaceFileManager;
   private readonly external: WorkspaceAppServerSessions;
+  private readonly attaching = new Map<string, Promise<SessionRecord>>();
   constructor(private readonly viewer: LocalFileViewerServer, private readonly options: WorkspaceSessionOptions) {
     this.fileManager = options.fileManager ?? workspaceFileManager();
     this.external = new WorkspaceAppServerSessions(options.appServers ?? new Map(), options.logger, () => this.catalogue++);
@@ -391,7 +416,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
       || request.headers["content-type"]?.split(";")[0] !== "application/json")) throw new RequestError(403, "工作台请求来源或格式无效。");
     const imageRequest = route === "/image" && (request.method === "GET" || request.method === "HEAD");
     const directoryRequest = route === "/directory" && (request.method === "GET" || request.method === "HEAD");
-    if (request.method !== "GET" && request.method !== "POST" && !imageRequest && !directoryRequest) throw new RequestError(405, "工作台请求方法无效。");
+    const attachmentRequest = route === "/attachment" && (request.method === "GET" || request.method === "HEAD");
+    if (request.method !== "GET" && request.method !== "POST" && !imageRequest && !directoryRequest && !attachmentRequest) throw new RequestError(405, "工作台请求方法无效。");
     const grant = this.grant(request, origin);
     if (route === "/session" && request.method === "GET") {
       const access = this.access();
@@ -432,8 +458,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
       throw new RequestError(401, "请登录工作台后继续。");
     }
     if (imageRequest) { this.serveImage(request, response, url.searchParams); return; }
+    if (attachmentRequest) { this.serveAttachment(request, response, url.searchParams); return; }
     if (directoryRequest) {
-      const { directory, task, root } = this.resolveDirectory(grant, url);
+      const { directory, task, root } = await this.resolveDirectory(grant, url);
       if (url.searchParams.get("info") === "1" && request.method === "GET") {
         this.json(response, 200, this.describeDirectory(directory, root));
         return;
@@ -492,10 +519,23 @@ export class WorkspaceSessions implements LocalFileViewerService {
         const source = new URL(workspace, origin);
         if (source.origin !== origin) throw new RequestError(403, "工作台来源无效。");
         const root = source.pathname === this.base.pathname + "/directory"
-          ? this.resolveDirectory(grant, source).root : this.viewer.resolveSignedWorkspaceRoot(source);
+          ? (await this.resolveDirectory(grant, source)).root : this.viewer.resolveSignedWorkspaceRoot(source);
         if (!root) throw new RequestError(403, "工作台链接无效，项目签名校验失败。");
         this.json(response, 200, await revealWorkspaceEntry(manager, root, entry));
       });
+      return;
+    }
+    if (route === "/project-directories" && request.method === "POST") {
+      const { address, page } = parse(z.object({ address: imageEntry, page: z.int().nonnegative().default(0) }).strict(),
+        await this.body(request, 24_640));
+      try {
+        const result = await listProjectDirectories(address, page);
+        if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+        this.json(response, 200, result);
+      } catch (error) {
+        if (error instanceof WorkspaceError) throw new RequestError(error.status, error.message);
+        throw error;
+      }
       return;
     }
     if (route === "/directory-panel" && request.method === "POST") {
@@ -505,7 +545,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     }
     if (route === "/directory" && request.method === "POST") {
       const { address, task, locateDirectory } = parse(z.object({ address: imageEntry, task: id.optional(), locateDirectory: z.boolean().optional() }).strict(), await this.body(request, 24_640));
-      if (task) this.task(task);
+      if (task) await this.viewTask(task);
       let resolved: Awaited<ReturnType<typeof resolveWorkspaceDirectoryAddress>>;
       try { resolved = await resolveWorkspaceDirectoryAddress(address, { locateDirectory }); }
       catch (error) {
@@ -553,11 +593,11 @@ export class WorkspaceSessions implements LocalFileViewerService {
       this.json(response, 200, this.options.controller.controlWorkspaceAgents()); return;
     }
     if (route === "/agent-quota" && request.method === "GET") {
-      const task = url.searchParams.has("task") ? this.task(parse(id, url.searchParams.get("task"))) : undefined;
+      const task = url.searchParams.has("task") ? await this.viewTask(parse(id, url.searchParams.get("task"))) : undefined;
       const agent = task?.agentName ?? parse(id, url.searchParams.get("agent"));
       const provider = task ? task.modelProvider : parse(id.optional(), url.searchParams.get("provider") ?? undefined);
       const quota = this.options.canSubmit()
-        ? await this.options.controller.controlWorkspaceQuota(agent, task?.localSessionId, provider).catch(() => undefined)
+        ? await this.options.controller.controlWorkspaceQuota(agent, task && !isExternal(task) ? task.localSessionId : undefined, provider).catch(() => undefined)
         : undefined;
       if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
       this.json(response, 200, { quota: quota ?? null }); return;
@@ -587,7 +627,12 @@ export class WorkspaceSessions implements LocalFileViewerService {
           this.json(response, 201, { id: localId }); return true;
         };
         if (alreadyCreated()) return;
-        const cwd = input.directory ? (await resolveWorkspaceDirectoryAddress(input.directory, { directoryOnly: true })).root : undefined;
+        const projects = new Map<string, string>();
+        for (const address of input.directory ? [input.directory, ...(input.additionalDirectories ?? [])] : []) {
+          const { root } = await resolveWorkspaceDirectoryAddress(address, { directoryOnly: true });
+          projects.set(directoryFingerprint(root), root);
+        }
+        const [cwd, ...additional] = projects.values();
         const source = input.sourceTask ? this.backend(input.sourceTask).store.getSession(input.sourceTask) : undefined;
         const inherited = source && this.eligible(source) && source.agentName === input.agent ? source : undefined;
         let model = input.model, thinking = input.thinking;
@@ -612,6 +657,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
         const permissionMode = inherited ? inherited.permissionMode ?? "auto" : undefined;
         controller.controlCreateWorkspaceTask(localId, grant.owner, input.title, input.agent, cwd, model, thinking, input.provider, permissionMode,
           input.directoryPrompt);
+        saveAdditionalProjects(store, localId, additional);
         store.setTaskMetadata(localId, "workspace-create", "request", fingerprint);
         this.json(response, 201, { id: localId });
       });
@@ -641,13 +687,49 @@ export class WorkspaceSessions implements LocalFileViewerService {
       });
       return;
     }
+    if (route === "/chat-access" && (request.method === "GET" || request.method === "POST")) {
+      const fork = request.method === "POST";
+      const key = fork ? parse(z.object({ task: id, action: z.literal("fork") }).strict(), await this.body(request)).task
+        : parse(id, url.searchParams.get("task"));
+      const task = await this.viewTask(key);
+      if (!this.canChat(task)) throw new RequestError(409, "当前会话不可用。");
+      await this.controlAction(grant, async () => {
+        if (!fork) {
+          this.json(response, 200, { occupied: await this.options.controller.controlWorkspaceChatOccupied(task) });
+          return;
+        }
+        if (this.turnActions.has(key)) throw new RequestError(409, "该任务正在重置或创建分支。");
+        this.turnActions.add(key);
+        try {
+          const branch = await this.options.controller.controlForkWorkspaceChat(task);
+          try {
+            await this.external.importPage(this.options.store, branch);
+          } catch (error) {
+            this.options.logger.warn({ error, task: branch.localSessionId }, "Could not load the new branch's history.");
+          }
+          this.json(response, 201, { id: branch.localSessionId });
+        } finally { this.turnActions.delete(key); }
+      });
+      return;
+    }
     if (route === "/task-settings" && (request.method === "GET" || request.method === "POST")) {
       const input = request.method === "POST" ? parse(taskSetting, await this.body(request)) : undefined;
-      const task = this.task(input?.task ?? parse(id, url.searchParams.get("task")));
-      if (input?.setting === "provider" && isTemporaryWorkspaceTask(task.localSessionId))
+      const selectedTask = await this.viewTask(input?.task ?? parse(id, url.searchParams.get("task")));
+      if (isExternal(selectedTask) && !this.canChat(selectedTask)) throw new RequestError(409, "外部会话只读。");
+      if (input?.setting === "provider" && isTemporaryWorkspaceTask(selectedTask.localSessionId))
         throw new RequestError(409, "请在新建临时任务时选择 Provider。");
-      if (task.status === "closed") throw new RequestError(409, "任务已归档。");
+      if (selectedTask.status === "closed") throw new RequestError(409, "任务已归档。");
       await this.controlAction(grant, async () => {
+        if (isExternal(selectedTask) && !input) {
+          const controller = this.options.controller;
+          const choices = await controller.controlWorkspaceDraftSettings(selectedTask.agentName, selectedTask.modelProvider);
+          const model = selectedTask.model ?? choices.model;
+          this.json(response, 200, { ...choices, agent: selectedTask.agentName, agents: [{ name: selectedTask.agentName }],
+            model, thinking: selectedTask.reasoningEffort ?? choices.thinking,
+            reasoningOptions: choices.models.find(item => item.id === model)?.supportedReasoningEfforts ?? [] });
+          return;
+        }
+        const task = isExternal(selectedTask) ? await this.attachChat(selectedTask, grant) : selectedTask;
         const controller = this.backend(task).controller;
         const settings = await controller.controlTaskSettings(task.localSessionId, input?.setting, input?.value, { quiet: true });
         const selected = settings.pendingProvider?.settings ?? settings.session;
@@ -656,9 +738,6 @@ export class WorkspaceSessions implements LocalFileViewerService {
           providers: settings.providers, models: settings.models, reasoningOptions: settings.reasoningOptions, pending: Boolean(settings.pendingProvider) });
       });
       return;
-    }
-    if (route === "/attachment" && request.method === "GET") {
-      await this.serveAttachment(response, url.searchParams); return;
     }
     if (route === "/task" && request.method === "GET") {
       const task = await this.viewTask(parse(id, url.searchParams.get("task")));
@@ -673,6 +752,30 @@ export class WorkspaceSessions implements LocalFileViewerService {
       if (!history) return;
       if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
       this.json(response, 200, { ...history, version }); return;
+    }
+    if (request.method === "POST" && (route === "/safe-restart/pause" || route === "/safe-restart/force")) {
+      const scheduleId = z.number().int().positive();
+      const body = await this.body(request, 4096);
+      const input = route === "/safe-restart/pause"
+        ? { action: "pause" as const, ...parse(z.object({ scheduleId, task: id, turnId: id.nullable() }).strict(), body) }
+        : { action: "force" as const, ...parse(z.object({ scheduleId }).strict(), body) };
+      await this.controlAction(grant, async () => {
+        const controls = this.options.safeRestartControls;
+        const status = this.options.safeRestartStatus?.();
+        if (!controls || !status || status.scheduleId !== input.scheduleId || status.phase === "restarting") {
+          throw new RequestError(409, "安全重启状态已变化，请刷新后重试。");
+        }
+        if (input.action === "pause") {
+          const blocker = this.backend(input.task).store.listSafeRestartBlockingTasks().find(task => task.id === input.task);
+          if (!blocker || blocker.turnId !== input.turnId || !await controls.pause(input.scheduleId, input.task, input.turnId)) {
+            throw new RequestError(409, "任务状态已变化，请重试。");
+          }
+        } else if (!await controls.force(input.scheduleId)) {
+          throw new RequestError(409, "未能暂停所有任务或重启状态已变化，请稍后重试。");
+        }
+        this.json(response, 200, { status: this.describeSafeRestart() });
+      });
+      return;
     }
     if (route === "/safe-restart-prompt" && request.method === "GET") {
       const key = parse(id, url.searchParams.get("task"));
@@ -885,7 +988,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       return;
     }
     if (route === "/prompt-edit" && request.method === "POST") {
-      const input = parse(promptEdit, await this.body(request));
+      const input = parse(promptEdit, await this.body(request, MAX_OPERATION_BYTES));
       await this.controlAction(grant, async () => this.json(response, 200, await this.submitPromptEdit(input)));
       return;
     }
@@ -933,6 +1036,21 @@ export class WorkspaceSessions implements LocalFileViewerService {
       try {
         const input = parse(instruction, await this.body(request, MAX_OPERATION_BYTES));
         if (grant.signal.aborted || !this.valid(grant)) throw new RequestError(401, "工作台会话已过期，未提交此操作。");
+        if ((input.action === "send" || input.action === "queue") && input.task.startsWith("app_") && !this.options.store.getSession(input.task)) {
+          const task = await this.viewTask(input.task);
+          if (isExternal(task)) {
+            if (!this.canChat(task)) throw new RequestError(409, "外部会话只读。");
+            assertPromptQuoteTextLimit(input.quotes);
+            try { await this.attachChat(task, grant); }
+            catch (error) {
+              if (error instanceof ThreadOccupiedError) {
+                this.json(response, 200, { status: "failed", occupied: true, message: error.message }); return;
+              }
+              if (error instanceof RequestError) throw error;
+              throw new RequestError(409, error instanceof Error ? error.message : "会话暂不可用。");
+            }
+          }
+        }
         this.json(response, 200, await this.submit(input, url.searchParams.get("retry") === "1"));
       } finally { this.operationBodies--; }
       return;
@@ -955,10 +1073,12 @@ export class WorkspaceSessions implements LocalFileViewerService {
         displayRuntimeError(error instanceof Error ? error.message.slice(0, 1200) : "操作未完成。"));
     } finally { this.operationBodies--; }
   }
-  private resolveDirectory(grant: Grant, url: URL) {
+  private async resolveDirectory(grant: Grant, url: URL) {
     const local = url.searchParams.get("local");
-    const task = local === null ? this.task(parse(id, url.searchParams.get("task"))).localSessionId : undefined;
+    const task = local === null ? parse(id, url.searchParams.get("task")) : undefined;
     const directory = parse(taskDirectoryId, local ?? url.searchParams.get("directory"));
+    if (task) await this.viewTask(task);
+    if (grant.signal.aborted || !this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
     const root = this.directoryRoot(grant, directory, task);
     if (!root) throw new RequestError(404, task ? "该目录未登记在当前任务中。" : "此目录链接已失效，请在地址栏重新输入路径。");
     return { directory, task, root };
@@ -975,14 +1095,16 @@ export class WorkspaceSessions implements LocalFileViewerService {
         if (result.success) return result.data;
       } catch { /* Recover from invalid saved panel state. */ }
     }
-    return { roots: {}, tabs: [], active: null };
+    const additional = readAdditionalProjects(this.backend(task).store, task);
+    const roots = Object.fromEntries(additional.map((root) => [directoryKey(root), root]));
+    return { roots, tabs: Object.keys(roots).slice(0, maxDirectoryTabs), active: null };
   }
   private describeDirectoryPanel(task: string, state = this.readDirectoryPanel(task)) {
     return { tabs: state.tabs.map((id) => this.describeDirectory(id, state.roots[id]!)), active: state.active,
       directories: Object.entries(state.roots).map(([id, root]) => this.describeDirectory(id, root)) };
   }
   private async updateDirectoryPanel(grant: Grant, input: z.infer<typeof directoryPanelCommand>) {
-    const task = this.task(input.task);
+    const task = await this.viewTask(input.task);
     let opened: { id: string; root: string } | undefined;
     if (input.action === "open-path" || input.action === "open-recorded") {
       const address = input.action === "open-path" ? input.address.trim() : this.directoryRoot(grant, input.directory, input.task);
@@ -992,9 +1114,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
         const primary = this.project(task).root;
         const canonicalPrimary = primary
           ? await resolveWorkspaceDirectoryAddress(primary, { directoryOnly: true }).then(({ root }) => root, () => primary) : undefined;
-        const fingerprint = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
-        if (!canonicalPrimary || fingerprint(canonicalPrimary) !== fingerprint(root)) {
-          opened = { id: hash(fingerprint(root)).slice(0, 32), root };
+        if (!canonicalPrimary || directoryFingerprint(canonicalPrimary) !== directoryFingerprint(root)) {
+          opened = { id: directoryKey(root), root };
         }
       } catch (error) {
         if (error instanceof WorkspaceError) throw new RequestError(error.status, error.message);
@@ -1029,7 +1150,36 @@ export class WorkspaceSessions implements LocalFileViewerService {
     return task.runtimeKind === "codex" || (task.runtimeKind === undefined && this.options.isAppServer?.(task.agentName) === true);
   }
   private async viewTask(key: string): Promise<SessionRecord> {
+    if (key.startsWith("app_") && this.options.store.getSession(key)) return this.task(key);
     return await this.external.resolve(key) ?? this.task(key);
+  }
+  private canChat(task: SessionRecord) {
+    return !isTemporaryWorkspaceTask(task.localSessionId) && this.external.supportsChat(task);
+  }
+  private async attachChat(task: ExternalSession, grant: Grant) {
+    const key = task.localSessionId;
+    const pending = this.attaching.get(key);
+    if (pending) return pending;
+    const attach = this.registerChat(task, grant);
+    this.attaching.set(key, attach);
+    try { return await attach; }
+    finally { this.attaching.delete(key); }
+  }
+  private async registerChat(task: ExternalSession, grant: Grant) {
+    const key = task.localSessionId;
+    if (!this.options.canSubmit()) throw new RequestError(503, "服务正在切换，未提交此操作。");
+    const remote = await this.options.appServers?.get(task.agentName)?.readRemoteSession?.(task.remoteSessionId, "metadata");
+    if (!remote || remote.id !== task.remoteSessionId || !remote.cwd) throw new RequestError(409, "会话信息已变化，请刷新后重试。");
+    if (remote.status === "active" || await this.options.controller.controlWorkspaceChatOccupied(task)) throw new ThreadOccupiedError();
+    await this.external.importPage(this.options.store, task, undefined, () => {
+      if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+      return this.options.controller.controlAttachWorkspaceChat({ ...task, cwd: remote.cwd, title: remote.title || task.title,
+        model: remote.model ?? task.model, modelProvider: remote.modelProvider ?? task.modelProvider,
+        reasoningEffort: remote.reasoningEffort ?? task.reasoningEffort, permissionMode: remote.permissionMode ?? task.permissionMode });
+    });
+    for (const stream of this.streams.values()) if (stream.task === key) stream.external = false;
+    this.catalogue++;
+    return this.task(key);
   }
   private task(key: string): SessionRecord {
     const task = this.backend(key).store.getSession(key);
@@ -1213,6 +1363,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const project = this.project(task);
     return { id: task.localSessionId, title: task.title?.trim().slice(0, 200) || null, agent: task.agentName,
       ...(isExternal(task) ? { external: true, remoteId: task.remoteSessionId } : {}),
+      ...(this.canChat(task) ? { codexChat: true } : {}),
       ...(isTemporaryWorkspaceTask(task.localSessionId) ? { ephemeral: true, ephemeralEnded: this.temporaryEnded(task) } : {}),
       provider: task.modelProvider, model: task.model, thinking: task.reasoningEffort, project, updatedAt: task.updatedAt,
       status: task.status === "closed" ? "closed" : task.status === "running" || task.status === "starting"
@@ -1277,7 +1428,10 @@ export class WorkspaceSessions implements LocalFileViewerService {
       if (task.remoteSessionId) known.add(threadKey(task));
       if ((task.status === "closed") === archived) all.push(task);
     }
-    for (const [key, row] of remote) if (!known.has(key)) all.push(row);
+    // A reset can move an adopted task to a new thread while its original
+    // thread is still present in the catalogue under the same Workspace ID.
+    const adopted = new Set(local.filter(task => task.localSessionId.startsWith("app_")).map(task => task.localSessionId));
+    for (const [key, row] of remote) if (!known.has(key) && !adopted.has(row.localSessionId)) all.push(row);
     if (rows.length) all.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.createdAt.localeCompare(a.createdAt));
     const matchesSearch = (task: SessionRecord, name: string) => {
       if (!search) return true;
@@ -1370,7 +1524,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const project = this.project(task);
     return {
       task: { ...this.describeTaskRow(task), workspace: project.root && this.viewer.createWorkspaceUrl(project.root, origin),
-        directories: [], queuedPrompts: [] },
+        directories: [], directoryPanel: this.describeDirectoryPanel(task.localSessionId), queuedPrompts: [] },
       head: head?.turnId, headStatus: head?.status, plan: head?.plan ?? [], more: page.more,
       turns: page.turns.reverse().map(state => {
         const answer = state.finalResponse || state.assistantText;
@@ -1393,6 +1547,12 @@ export class WorkspaceSessions implements LocalFileViewerService {
     abandoned: () => boolean) {
     if (isExternal(task)) return this.externalHistory(task, origin, before);
     const head = this.head(task), store = this.backend(task).store;
+    if (before && task.localSessionId.startsWith("app_") && !store.getTurnPromptSummary(before))
+      await this.external.bridgeHistory(store, task, before);
+    if (before && store.getTaskMetadata(task.localSessionId, "codex-history", before)) {
+      this.requireBranchTurn(task, before);
+      await this.external.importPage(store, task, before);
+    }
     const describedTask = this.describe(task, origin);
     const anchored = Boolean(anchor && anchor !== head && !store.workspaceTurnPage(task.localSessionId, head, anchor, 1).beforeMissing);
     const page = after ? store.workspaceTurnsAfter(task.localSessionId, head, after, MAX_HISTORY)
@@ -1407,7 +1567,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
       metrics: this.conversationMetrics(task, head) }, head, headStatus: summary?.status,
       execution: this.activeExecution(task, head, summary?.status),
       plan: head ? store.workspaceTurnPlan(head) : [],
-      turns: after ? turns : turns.reverse(), more: page.more || consumed < page.ids.length, anchored,
+      turns: after ? turns : turns.reverse(), more: page.more || consumed < page.ids.length
+        || Boolean(!after && page.ids.length && store.getTaskMetadata(task.localSessionId, "codex-history", page.ids.at(-1)!)), anchored,
       removedHistory: removed?.ids.length ? { revision: removed.revision, anchor: removed.anchor, count: removed.ids.length } : undefined };
   }
   private async historyTurns(task: SessionRecord, ids: string[], head?: string, abandoned?: () => boolean) {
@@ -1463,8 +1624,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
         this.options.logger.warn({ error, turnId }, "Failed to load the Workspace turn history.");
       }
     }
-    const savedPrompt = this.savedPrompt(task.localSessionId, row.promptRequestId ?? undefined);
-    const originalPrompt = row.ownerTask === task.localSessionId ? savedPrompt : this.savedPrompt(row.ownerTask, row.promptRequestId ?? undefined);
+    const originalPrompt = this.savedPrompt(row.ownerTask, row.promptRequestId ?? undefined);
     const scheduled = this.scheduledAttachments(row.ownerTask, row.promptRequestId ?? undefined);
     const { activities, reasoning } = recorded ? recordedWorkspaceTimeline(recorded) : {
       activities: JSON.parse(row.activities) as WorkspaceActivity[], reasoning: JSON.parse(row.reasoning) as WorkspaceReasoning[],
@@ -1492,8 +1652,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
       usage: usage && (usage.tokens.length || usage.activity.length) ? [...usage.tokens, ...usage.activity] : undefined,
       promptRequestId: row.promptRequestId ?? undefined,
       promptQuotes: originalPrompt?.quotes ?? scheduled?.quotes,
-      promptFiles: this.attachmentLinks(task.localSessionId, row.promptRequestId ?? undefined),
-      promptImages: this.attachments(task, savedPrompt?.attachments.images.length ? savedPrompt.attachments.images
+      promptFiles: this.attachmentLinks(row.ownerTask, row.promptRequestId ?? undefined),
+      promptImages: this.attachments(task, originalPrompt?.attachments.images.length ? originalPrompt.attachments.images
         : row.promptImages ? JSON.parse(row.promptImages) : undefined),
       answer: answer ? this.render(task, answer) : undefined, final: Boolean(answer && (finalAnswer || row.status === "completed")),
       answerExport: Boolean(finalAnswer), previewUrl: finalAnswer && !isTemporaryWorkspaceTask(task.localSessionId) ? this.viewer.createTurnPreviewUrl(turnId) : undefined,
@@ -1514,16 +1674,15 @@ export class WorkspaceSessions implements LocalFileViewerService {
       if (item.kind === "reasoning") return { id: item.id, kind: item.kind, title: item.title,
         detail: item.detail ? this.render(task, item.detail, true) : undefined };
       const requestId = !isExternal(task) && item.kind === "user" && item.id.startsWith("steer:workspace:") ? item.id.slice("steer:workspace:".length) : undefined;
-      const submitted = this.savedPrompt(task.localSessionId, requestId);
-      const original = ownerTask === task.localSessionId ? submitted : this.savedPrompt(ownerTask, requestId);
-      const storedImages = submitted?.attachments.images;
+      const original = this.savedPrompt(ownerTask, requestId);
+      const storedImages = original?.attachments.images;
       const images = item.kind === "user" ? this.attachments(task, storedImages?.length ? storedImages : item.images) : undefined;
       const rich = item.text && item.kind === "assistant" ? this.render(task, item.text, true) : undefined;
       return { id: item.id, kind: item.kind, text: rich ? undefined : displaySubmittedPrompt(item.text, original), images, rich, requestId,
         editText: item.kind === "user" && editable
           ? editablePromptText(original?.text ?? item.text, Boolean(images?.length)) : undefined,
         startedAt: item.kind === "user" ? toolTimestamp(item.startedAt) : undefined,
-        files: this.attachmentLinks(task.localSessionId, requestId),
+        files: this.attachmentLinks(ownerTask, requestId),
         quotes: original?.quotes };
     });
   }
@@ -1659,8 +1818,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
   }
   private attachments(task: SessionRecord, paths: unknown): (string | null)[] | undefined {
     if (!Array.isArray(paths) || !paths.length) return;
-    const files = new Set(paths.filter((file): file is string => typeof file === "string" && !!file));
-    return [...files].slice(0, 20).map((file) => {
+    return promptImagePaths(paths).map((file) => {
       const cached = this.relativeWorkspaceEntry(this.options.inboundImageDirectory, file);
       const url = this.imageUrl(file, cached ? undefined : task);
       return url ? url.pathname + url.search + url.hash : null;
@@ -1718,24 +1876,22 @@ export class WorkspaceSessions implements LocalFileViewerService {
       return { name, url: url.pathname + url.search };
     });
   }
-  private async serveAttachment(response: ServerResponse, params: URLSearchParams) {
+  private serveAttachment(http: IncomingMessage, response: ServerResponse, params: URLSearchParams) {
     const task = this.task(parse(id, params.get("task")));
     const request = parse(key, params.get("request"));
-    const index = parse(z.string().regex(/^[0-3]$/u), params.get("index"));
+    const index = parse(z.string().regex(/^(?:0|[1-9]\d{0,9})$/u), params.get("index"));
     const attachment = this.attachmentEntries(task.localSessionId, request)?.[Number(index)];
     if (!attachment) throw new RequestError(404, "找不到此附件。");
-    const data = await Promise.resolve().then(() =>
-      readFile(resolveWorkspacePath(this.attachmentRoot(task.localSessionId), attachment.entry))).catch(() => undefined);
-    if (!data) throw new RequestError(404, "此附件已不可用。");
-    const name = encodeURIComponent(attachment.name).replace(/['()*]/gu, (char) => "%" + char.charCodeAt(0).toString(16));
     this.headers(response);
-    response.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": data.length,
-      "Content-Disposition": `attachment; filename*=UTF-8''${name}` });
-    response.end(data);
+    try {
+      this.viewer.serveWorkspaceAttachment(http, response, this.attachmentRoot(task.localSessionId), attachment, params.get("preview") === "1");
+    } catch {
+      throw new RequestError(404, "此附件已不可用。");
+    }
   }
   private serveImage(request: IncomingMessage, response: ServerResponse, params: URLSearchParams): void {
     const { task: taskId, entry, proof } = parse(imageQuery, Object.fromEntries(params));
-    const task = taskId ? this.external.get(taskId) ?? this.task(taskId) : undefined;
+    const task = taskId ? this.backend(taskId).store.getSession(taskId) ?? this.external.get(taskId) ?? this.task(taskId) : undefined;
     const { root, relative } = this.imageLocation(entry, task);
     if (!timingSafeEqual(Buffer.from(proof), Buffer.from(this.imageProof(root, relative, task)))) {
       throw new RequestError(403, "聊天图片链接无效。");
@@ -1801,10 +1957,17 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private describeSafeRestart() {
     const status = this.options.safeRestartStatus?.();
     if (!status) return null;
+    const controls = this.options.safeRestartControls;
     return {
+      ...(controls ? { scheduleId: status.scheduleId, pausedCount: this.stores.reduce((n, store) => n + store.listRestartPauses().length, 0) } : {}),
       phase: status.phase,
-      tasks: this.stores.flatMap(store => store.listSafeRestartBlockingTasks()).map(({ id, title, status, turnId }) => ({
-        id, title, ...(status === "running" ? { running: true, turnId } : {}),
+      reason: status.reason,
+      tasks: this.stores.flatMap(store => store.listSafeRestartBlockingTasks().map(({ id, title, status, turnId }) => {
+        const running = status === "running";
+        const attempt = controls && running && turnId && store.findIncompleteTurnAttemptByTurnId(turnId);
+        const noResume = isTemporaryWorkspaceTask(id) || (controls && running && (!attempt || store.schedules.getRun(attempt.attemptId)
+          || this.options.isAppServer?.(store.getSession(id)!.agentName) === false));
+        return { id, title, ...(running ? { running: true } : {}), ...(controls || running ? { turnId } : {}), ...(noResume ? { noResume: true } : {}) };
       })),
       activeTerminals: status.activity.activeTerminals ?? 0,
       pendingInboundMessages: status.activity.pendingInboundMessages ?? 0,
@@ -1940,6 +2103,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     this.turnActions.add(input.task);
     try {
       let saved = previous ? this.savedPrompt(input.task, input.request) : undefined;
+      const added = saved ? undefined : input.attachments;
       if (!saved) {
         if (this.requireBranchTurn(task, input.turn) !== input.head) throw new RequestError(409, "任务的对话已变化，请刷新后重新编辑。");
         const row = store.workspaceTurnText(input.turn);
@@ -1955,12 +2119,25 @@ export class WorkspaceSessions implements LocalFileViewerService {
           throw new RequestError(409, "这条消息无法编辑重发。");
         const original = this.savedPrompt(row.ownerTask, originalRequest);
         const paths: unknown = activity && activity.kind === "user" ? activity.images : row.promptImages && JSON.parse(row.promptImages);
-        const attachments = original?.attachments ?? { images: z.array(z.string()).parse(Array.isArray(paths) ? paths : []), files: [] };
-        saved = { action: "send", text: input.text, attachments, quotes: original?.quotes };
+        const images = promptImagePaths(original?.attachments.images.length ? original.attachments.images : paths);
+        // Older queued messages can have file metadata without a saved prompt.
+        const files = original?.attachments.files ?? (originalRequest ? this.attachmentEntries(row.ownerTask, originalRequest) ?? [] : [])
+          .map(({ name, entry }) => {
+            const root = this.attachmentRoot(row.ownerTask), filePath = path.resolve(root, entry);
+            if (!this.relativeWorkspaceEntry(root, filePath)) throw new RequestError(409, "原附件路径无效。");
+            return { fileName: name, filePath };
+          });
+        const changes = input.attachments;
+        saved = { action: "send", text: input.text, attachments: changes ? {
+          images: retainedAttachments(images, changes.keepImages), files: retainedAttachments(files, changes.keepFiles),
+        } : { images, files }, quotes: changes ? changes.quotes : original?.quotes };
       }
       const { images, files } = saved.attachments;
       const quotes = saved.quotes;
-      if (!input.text && !images.length && !files.length && !quotes?.length) throw new RequestError(400, "请输入消息内容。");
+      if (added) assertPromptQuoteTextLimit(quotes);
+      const uploads = added && this.decodeAttachments(added.images ?? [], added.files ?? []);
+      if (!input.text && !images.length && !files.length && !quotes?.length && !(uploads && (uploads.images.length || uploads.files.length)))
+        throw new RequestError(400, "请输入消息内容或添加附件。");
       await Promise.all([...images, ...files.map(file => file.filePath)].map(async file => {
         if (!path.isAbsolute(file) || !(await stat(file).catch(() => undefined))?.isFile())
           throw new RequestError(409, "原消息的附件已不可用，请检查附件后再重发。");
@@ -1969,16 +2146,27 @@ export class WorkspaceSessions implements LocalFileViewerService {
       else store.beginWorkspaceRequest(input.request, input.task, fingerprint);
       this.lastSubmissionAt = Math.max(Date.now(), (this.lastSubmissionAt ?? 0) + 1);
       this.running.add(input.request);
-      let submitting = false;
+      let submitting = false, directory: string | undefined;
       try {
+        if (uploads && (uploads.images.length || uploads.files.length)) {
+          const written = await this.writePromptAttachments(uploads.images, uploads.files, input.task);
+          directory = written.directory;
+          images.push(...written.attachments.images);
+          files.push(...written.attachments.files);
+        }
         if (files.length) store.setTaskMetadata(input.task, attachmentKind, input.request, JSON.stringify(this.promptFileEntries(files)));
         store.setTaskMetadata(input.task, workspacePromptKind, input.request, JSON.stringify(saved));
+        directory = undefined;
         await this.backend(input.task).controller.controlSendTaskPrompt(input.task, input.text, {
           edit: { turn: input.turn, head: input.head }, requestId: input.request, localImagePaths: images, files, quotes,
           onSubmitting: () => { submitting = true; }, onPosted: () => store.markWorkspaceRequestPosted(input.request),
         });
         store.updateWorkspaceRequest(input.request, "accepted");
       } catch (error) {
+        if (directory) {
+          store.removeTaskMetadata(input.task, attachmentKind, input.request);
+          await this.removePromptAttachments(directory);
+        }
         const unknown = submitting && !(error instanceof TurnNotSubmittedError);
         store.updateWorkspaceRequest(input.request, unknown ? "unknown" : "failed", false,
           displayRuntimeError(error instanceof Error ? error.message.slice(0, 1200) : "未能重发消息。"));
@@ -2125,6 +2313,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private operation(request: string, record: NonNullable<ReturnType<StateStore["workspaceRequest"]>>) {
     return { status: record.status === "pending" && !this.running.has(request) ? "unknown" : record.status,
       posted: Boolean(record.posted), message: record.message ?? undefined,
+      ...(record.status === "failed" && record.message === ThreadOccupiedError.message ? { occupied: true } : {}),
       queued: record.status === "accepted" && this.backend(record.localSessionId).store.hasQueuedPrompt(`workspace:${request}`) || undefined };
   }
   private access(): WorkspaceAccess {

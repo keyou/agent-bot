@@ -329,16 +329,14 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
   showUpdates: (contextKey, userId) => manualUpdates.show(contextKey, userId),
   selectUpdate: (action, replyTarget) => manualUpdates.select(action, replyTarget),
   restart: requestRestart,
-  forceSafeRestart: async (scheduleId) => {
-    if (shuttingDown || restartRequested) return false;
-    return safeRestart.forceScheduled(scheduleId);
-  },
+  forceSafeRestart,
   cancelAutomaticUpdate: async (action) => {
     if (!dailyUpdateMonitor) throw new Error("自动更新功能未启用。");
     await dailyUpdateMonitor.cancel(action);
   },
   cancelSafeRestart: async (scheduleId) => {
     const cancelled = await safeRestart.cancelScheduled(scheduleId);
+    if (cancelled) await resumeRestartPauses();
     if (cancelled && pendingSelfUpdatePlanPath) {
       const version = readPendingSelfUpdate(agentBotHome())?.plan.toVersion;
       releaseSelfUpdatePlan(pendingSelfUpdatePlanPath);
@@ -384,6 +382,15 @@ if (localFileViewer && feishuOutbound) {
     sessionStorageBytes: (task) => runtimes.forAgent(task.agentName)
       .getSessionStorageBytes?.(task.localSessionId, task.remoteSessionId),
     safeRestartStatus: () => safeRestart.status,
+    safeRestartControls: {
+      force: forceSafeRestart,
+      async pause(scheduleId, id, turnId) {
+        if (shuttingDown || restartRequested || !safeRestart.isCurrentSchedule(scheduleId)) return false;
+        const target = temporaryWorkspace?.store.getSession(id) ? temporaryWorkspace.controller : controller;
+        await target.pauseTaskForRestart(id, turnId);
+        return true;
+      },
+    },
     canSubmit: canDispatchWork,
   });
   localFileViewer.enableWorkspaceApp(workspaceSessions.start());
@@ -499,6 +506,29 @@ async function requestRestart(
   });
 }
 
+async function forceSafeRestart(scheduleId: number): Promise<boolean> {
+  if (shuttingDown || restartRequested) return false;
+  return safeRestart.forceScheduled(scheduleId);
+}
+
+async function resumeRestartPauses(): Promise<void> {
+  await Promise.all([controller.resumeRestartPauses(), temporaryWorkspace?.controller.resumeRestartPauses()]);
+}
+
+async function pauseBeforeImmediateRestart(): Promise<boolean> {
+  controller.pauseInboundMessages();
+  temporaryWorkspace?.controller.pauseInboundMessages();
+  const results = await Promise.allSettled([controller.pauseAllForRestart(), temporaryWorkspace?.controller.pauseAllForRestart()]);
+  const failure = results.find(result => result.status === "rejected");
+  if (!failure) return true;
+  logger.warn({ error: failure.reason }, "Could not pause all tasks for immediate restart.");
+  restartRequested = false;
+  controller.resumeInboundMessages();
+  temporaryWorkspace?.controller.resumeInboundMessages();
+  if (!safeRestart.scheduled) await resumeRestartPauses();
+  return false;
+}
+
 async function initiateRestart(
   reason: string,
   notificationTargets: RestartNotificationTarget[] = [],
@@ -509,6 +539,7 @@ async function initiateRestart(
     return false;
   }
   restartRequested = true;
+  if (force && !await pauseBeforeImmediateRestart()) return false;
   const activity = serverActivity();
   if (force) safeRestart.cancel();
   await safeRestartNotifier?.flush();
@@ -542,6 +573,7 @@ async function initiateSelfUpdate(
   const planPath = pendingSelfUpdatePlanPath;
   if (!planPath) return false;
   restartRequested = true;
+  if (force && !await pauseBeforeImmediateRestart()) return false;
   const activity = serverActivity();
   await safeRestartNotifier?.flush();
   const allNotificationTargets = mergeRestartNotificationTargets(
@@ -587,7 +619,9 @@ async function initiateSelfUpdate(
   } catch (error) {
     restartRequested = false;
     controller.resumeInboundMessages();
+    temporaryWorkspace?.controller.resumeInboundMessages();
     safeRestart.cancel();
+    await resumeRestartPauses();
     releaseSelfUpdatePlan(planPath);
     pendingSelfUpdatePlanPath = undefined;
     logger.error({ error, planPath }, "Failed to launch Agent Bot self-update; keeping the current service online.");

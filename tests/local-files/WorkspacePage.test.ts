@@ -5,7 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { Script } from "node:vm";
 import { parseHTML } from "linkedom";
+import MarkdownIt from "markdown-it";
 import { afterEach, expect, test, vi } from "vitest";
+import { enableDiagramFences } from "../../src/local-files/DiagramPreview.js";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
 import { WorkspaceDiffPreview } from "../../src/local-files/WorkspaceDiffPreview.js";
 import { workspaceTailEdit } from "../../src/local-files/WorkspaceTail.js";
@@ -355,6 +357,49 @@ test("commit Markdown renders the selected revision, including relative links, i
   expect(parseHTML(range.html).document.querySelector(".markdown-body h1")?.textContent).toBe("Snapshot");
   expect((await fetch(api(url, "raw", "build/logo.png", { commit: deletion }))).status).toBe(404);
   expect((await fetch(api(url, "raw", entry, { commit }))).status).toBe(415);
+  for (const id of [commit, deletion]) {
+    const rendered = await load({ commit:id, diffStyle:"file", markdownDiff:"1" });
+    expect(rendered.querySelector("h1")?.textContent).toBe("Snapshot");
+    expect(rendered.querySelector("a[data-workspace-entry]")?.getAttribute("data-workspace-commit")).toBe(commit);
+  }
+}, 20_000);
+
+test("rendered Markdown compares the requested versions without losing markup or leaking newer edits", async () => {
+  const { root, url } = await viewer();
+  git(root,"init");
+  git(root,"config","user.name","Tester");
+  git(root,"config","user.email","test@example.invalid");
+  const entry = "Guide.MD", file = path.join(root,entry);
+  fs.writeFileSync(file,"# Title\n\nOld **intro**\n\n- Keep\n- Gone\n\n## End\n");
+  git(root,"add",".");
+  git(root,"commit","-m","Original");
+  const first = git(root,"rev-parse","HEAD").trim();
+  fs.writeFileSync(file,"# Title\n\nNew **intro**\n\n- Keep\n\n## End\n\n> Extra\n");
+  const read = async (options: Record<string,string> = {}) =>
+    (await fetch(api(url,"diff",entry,{markdownDiff:"1",diffStyle:"file",...options}))).json();
+  const changed = await read();
+  const filePreview = await (await fetch(api(url,"file",entry,{compare:"1",markdownDiff:"1"}))).json();
+  expect(filePreview.markdownChanges).toEqual(changed.markdownChanges);
+  expect(filePreview.html).toBe(changed.html);
+  expect(changed.markdownChanges).toEqual([
+    {old:3,removed:1,line:3,added:1,previous:"Old **intro**\n"},
+    {old:6,removed:1,line:6,added:0,previous:"- Gone\n"},
+    {old:9,removed:0,line:8,added:2,previous:""},
+  ]);
+  expect(parseHTML(changed.html).document.querySelector(".markdown-body p strong")?.textContent).toBe("intro");
+  expect(changed.html).not.toContain("Old **intro**");
+  git(root,"add",".");
+  git(root,"commit","-m","Edited");
+  const second = git(root,"rev-parse","HEAD").trim();
+  fs.writeFileSync(file,"# Later changes");
+  const historical = await read({baseline:first+".."+second});
+  expect(historical.markdownChanges).toEqual(changed.markdownChanges);
+  expect(historical.html).toBe(changed.html);
+  expect((await read({commit:second,source:"1"})).html).toContain("git-diff");
+  fs.unlinkSync(file);
+  expect(await read()).toMatchObject({markdownDeleted:true,canTogglePreview:true,html:changed.html});
+  const deleted = await (await fetch(api(url,"file",entry,{compare:"1"}))).json();
+  expect(deleted.html).toContain("正在预览删除前的版本");
 }, 20_000);
 
 test("renders Markdown and highlighted fences while local links and images remain inside the project", async () => {
@@ -670,7 +715,9 @@ test.each(["html", "htm"])("previews .%s in a sandbox and switches to line-numbe
   expect(rendered.headers.get("content-type")).toBe("text/html; charset=utf-8");
   expect(rendered.headers.get("content-security-policy")).toContain("sandbox allow-scripts; default-src 'none'");
   expect(rendered.headers.get("content-security-policy")).not.toContain("allow-same-origin");
-  expect(await rendered.text()).toBe(source);
+  const body = await rendered.text();
+  expect(body).toContain("agentbot-workspace-html-links");
+  expect(body.endsWith(source)).toBe(true);
 
   const original = await (await fetch(api(url, "file", entry, { source: "1" }))).json();
   expect(original.canTogglePreview).toBe(true);
@@ -687,6 +734,17 @@ test.each(["html", "htm"])("previews .%s in a sandbox and switches to line-numbe
   expect(updated.html).not.toBe(preview.html);
 });
 
+test("the HTML link bridge preserves the doctype, document language and non-UTF8 links", async () => {
+  const {root, url} = await viewer();
+  const head = '<!doctype html><html lang="zh-CN"><head>';
+  const body = '<title>说明</title></head><body><a href="../指南.html#步骤">返回</a></body></html>';
+  fs.writeFileSync(path.join(root,"guide.htm"), Buffer.from("\ufeff" + head + body,"utf16le"));
+  const rendered = await fetch(api(url,"render-html","guide.htm"));
+  const html = await rendered.text();
+  expect(html.startsWith(head + "<script>")).toBe(true);
+  expect(html.endsWith(body)).toBe(true);
+});
+
 test("embedded PDF uses the page origin and keeps the signed raw route", async () => {
   const { root, url } = await viewer();
   fs.writeFileSync(path.join(root, "file.pdf"), "%PDF-1.4\n\0");
@@ -697,6 +755,94 @@ test("embedded PDF uses the page origin and keeps the signed raw route", async (
   expect(target.pathname).toBe(url.pathname);
   expect(Object.fromEntries(target.searchParams)).toMatchObject({api:"raw", entry:"file.pdf", path:root});
 });
+
+test("Workspace plays working-tree videos inline and seeks with versioned byte ranges", async () => {
+  const { root, url } = await viewer(), entry = "剪辑 & notes.MP4";
+  const file = path.join(root, entry);
+  const bytes = Buffer.from("000000186674797069736f6d0000020069736f6d6d703432", "hex");
+  fs.writeFileSync(file, bytes);
+  const readPlayer = async (kind: "file" | "diff") => {
+    const target = api(url, kind, entry);
+    target.searchParams.set("compare", "1");
+    const data = await (await fetch(target)).json();
+    const video = parseHTML(data.html).document.querySelector(".workspace-video video")!;
+    expect(video.getAttribute("aria-label")).toBe(entry);
+    expect(video.hasAttribute("controls")).toBe(true);
+    expect(video.hasAttribute("playsinline")).toBe(true);
+    expect(video.hasAttribute("autoplay")).toBe(false);
+    expect(video.getAttribute("preload")).toBe("metadata");
+    return new URL(video.getAttribute("src")!, url);
+  };
+  const src = await readPlayer("file");
+  expect((await readPlayer("diff")).href).toBe(src.href);
+  expect(src.searchParams.get("entry")).toBe(entry);
+  const head = await fetch(src, { method: "HEAD" });
+  expect(head.headers.get("content-type")).toBe("video/mp4");
+  expect(head.headers.get("accept-ranges")).toBe("bytes");
+  const range = await fetch(src, { headers: { Range: "bytes=4-7" } });
+  expect(range.status).toBe(206);
+  expect(range.headers.get("content-range")).toBe(`bytes 4-7/${bytes.length}`);
+  expect(await range.text()).toBe("ftyp");
+  fs.appendFileSync(file, bytes);
+  expect((await readPlayer("file")).href).not.toBe(src.href);
+});
+
+test("Workspace recognizes ZIP packages and provides original downloads for unsupported binary data", async () => {
+  const { root, url, server } = await viewer();
+  const emptyZip = Buffer.alloc(22);
+  emptyZip.writeUInt32LE(0x06054b50);
+  for (const entry of ["中文 & test.WHL","test.zip","custom.pkg"]) {
+    const file = path.join(root,entry);
+    fs.writeFileSync(file,emptyZip);
+    const data = await (await fetch(api(url,"file",entry))).json();
+    const archive = parseHTML(data.html).document.querySelector<HTMLElement>(".file-archive")!;
+    expect(archive.dataset.name).toBe(entry);
+    const raw = new URL(archive.dataset.archiveUrl!,url);
+    const response = await fetch(raw,{headers:{Range:"bytes=-4"}});
+    expect(response.status).toBe(206);
+    expect(await response.arrayBuffer()).toHaveProperty("byteLength",4);
+    expect(await (await fetch(server.createFileUrl(file)!)).text()).toContain('class="file-archive"');
+  }
+  const script = await fetch(new URL("/assets/zip-reader.js",url));
+  expect(script.status).toBe(200);
+  expect(await script.text()).toContain("ZipReader");
+  const bytes = Buffer.from([0,3,0,8,0xfe]);
+  const entry = "unknown & content.bin";
+  fs.writeFileSync(path.join(root,entry),bytes);
+  const data = await (await fetch(api(url,"file",entry))).json();
+  const link = parseHTML(data.html).document.querySelector(".file-unavailable a[download]")!;
+  const download = await fetch(new URL(link.getAttribute("href")!,url));
+  expect(download.headers.get("content-disposition")).toContain("attachment");
+  expect(Buffer.from(await download.arrayBuffer())).toEqual(bytes);
+});
+
+test("binary Git downloads use the selected snapshot even after deletion", async () => {
+  const { root, url } = await viewer();
+  git(root,"init");
+  git(root,"config","user.name","Tester");
+  git(root,"config","user.email","test@example.invalid");
+  const file = "data.bin", bytes = Buffer.from([0,1,3,4]);
+  fs.writeFileSync(path.join(root,file),bytes);
+  git(root,"add",file);
+  git(root,"commit","-m","Binary");
+  const initial = git(root,"rev-parse","HEAD").trim();
+  git(root,"rm",file);
+  git(root,"commit","-m","Remove binary");
+  const removed = git(root,"rev-parse","HEAD").trim();
+  fs.writeFileSync(path.join(root,file),"");
+  git(root,"add",file);
+  git(root,"commit","-m","Empty file");
+  const empty = git(root,"rev-parse","HEAD").trim();
+  fs.writeFileSync(path.join(root,file),Buffer.from([0,6]));
+  const revisions: Record<string,string>[] = [{commit:initial},{commit:removed},{baseline:initial+".."+empty}];
+  for (const options of revisions) {
+    const data = await (await fetch(api(url,"diff",file,options))).json();
+    const href = parseHTML(data.html).document.querySelector(".file-download")!.getAttribute("href")!;
+    const response = await fetch(new URL(href,url));
+    expect(response.headers.get("content-disposition")).toContain("attachment");
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(options.baseline ? Buffer.alloc(0) : bytes);
+  }
+}, 20_000);
 
 test("invalidates a PNG preview when the file finishes writing", async () => {
   const { root, url } = await viewer(), entry = "preview.png";
@@ -863,6 +1009,10 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   window.cancelAnimationFrame = (id: number) => clearTimeout(id);
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
   window.HTMLElement.prototype.focus = vi.fn();
+  // LinkeDOM has no layout. Tooltip tests supply rectangles for visible controls.
+  if (!window.HTMLElement.prototype.getClientRects) {
+    Object.defineProperty(window.HTMLElement.prototype,"getClientRects",{configurable:true,writable:true,value:() => []});
+  }
   window.getSelection = () => null;
   Object.defineProperty(window.HTMLElement.prototype, "onbeforematch", { configurable: true, value: null });
   Object.defineProperty(window.HTMLElement.prototype, "open", { configurable: true,
@@ -1209,6 +1359,54 @@ test("Graph filters local and remote branch names in place and selects the keybo
   } finally { document.body.replaceChildren(); }
 });
 
+test("Diff highlighting preserves the file tree's working copy and the changes list's saved Graph range", async () => {
+  const root = "/project", start = {id:"a".repeat(40),refs:[]}, end = {id:"b".repeat(40),refs:[]};
+  const range = start.id+".."+end.id;
+  const storage = new Map([["agentbot-workspace-diff-range:"+root,JSON.stringify({start,end})]]);
+  const open = (href:string) => client(null,"",href,async url => ({ok:true,json:async () => {
+    const api = url.searchParams.get("api"), baseline = url.searchParams.get("baseline");
+    if (api === "file" || api === "diff") {
+      const text = baseline === range ? "snapshot" : "working";
+      return {html:renderGitFileDiff("diff --git a/file.js b/file.js\n@@ -1 +1 @@\n-old\n+"+text+"\n",text+"\n"),canViewFile:true};
+    }
+    return {entries:[{path:"file.js",name:"file.js",worktree:"M",directory:false}],total:1,totalChanges:1,repository:true,page:0,totalPages:1};
+  }}),root,storage);
+  const f = open("http://localhost/workspace/token?path=/project&pane=files");
+  const click = (selector:string) => f.document.querySelector<HTMLElement>(selector)!.click();
+  const check = async (view:typeof f,text:string) => {
+    await vi.waitFor(() => expect(view.document.querySelector("#L1")?.textContent).toBe(text));
+    expect(view.document.querySelectorAll(".file-tab")).toHaveLength(1);
+  };
+  const reload = async (text:string) => {
+    const restored = open(f.location.href);
+    try { await check(restored,text); } finally { restored.document.body.replaceChildren(); }
+  };
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector(".tree-file")).not.toBeNull());
+    click(".tree-file");
+    await check(f,"working");
+    click(".diff-highlight");
+    expect(f.document.querySelector<HTMLElement>("#D1")?.hidden).toBe(true);
+    await check(f,"working");
+    await reload("working");
+    click('[data-list="changes"]');
+    await vi.waitFor(() => expect(f.document.querySelector(".change-file")).not.toBeNull());
+    await reload("working");
+    click(".change-file");
+    await check(f,"snapshot");
+    click(".diff-highlight");
+    await check(f,"snapshot");
+    await reload("snapshot");
+    click(".diff-highlight");
+    click('[data-list="files"]');
+    click(".tree-file");
+    await check(f,"working");
+    click(".diff-highlight");
+    await check(f,"working");
+    expect(JSON.parse(storage.get("agentbot-workspace-diff-range:"+root)!)).toEqual({start,end});
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("Graph marks a commit range in either order, updates the change list and active diff and can quote a commit", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/baseline-project";
   const project = {name:"Baseline project",root:"/baseline-project"};
@@ -1342,6 +1540,56 @@ function refreshPreview(files: HTMLElement) {
   panel.saveScroll();
   void panel.loadTab(panel.tabs.get(panel.activeKey), true);
 }
+
+test("Alt+Z and the code context menu share a remembered word wrap setting", async () => {
+  const storage = new Map<string,string>();
+  const {document} = client(null,"file.ts",undefined,undefined,"/project",storage);
+  const content = document.querySelector<HTMLElement>(".content-body")!;
+  const menu = document.querySelector<HTMLElement>(".workspace-reference-menu")!;
+  const press = (target: Element, options = {}) => {
+    const event = Object.assign(new document.defaultView!.Event("keydown",{bubbles:true,cancelable:true}),{key:"z",altKey:true},options);
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  try {
+    await vi.waitFor(() => expect(content.querySelector("pre.code")).not.toBeNull());
+    const code = content.querySelector("pre.code")!;
+    expect(content.querySelector(".workspace-windowed-code")).toBeNull();
+    const context = () => {
+      code.dispatchEvent(new document.defaultView!.Event("contextmenu",{bubbles:true,cancelable:true}));
+      expect(menu.hidden).toBe(false);
+      expect(menu.querySelector("kbd")?.textContent).toBe("Alt+Z");
+      return menu.querySelector<HTMLButtonElement>("button:has(kbd)")!;
+    };
+    expect(press(document.querySelector(".workspace-address input")!)).toBe(false);
+    expect(press(document.querySelector(".toggle-theme")!)).toBe(false);
+    expect(press(content,{ctrlKey:true})).toBe(false);
+    expect(press(content,{isComposing:true})).toBe(false);
+    expect(content.hasAttribute("data-wrap")).toBe(false);
+    expect(press(content)).toBe(true);
+    expect(press(content,{repeat:true})).toBe(true);
+    expect(content.hasAttribute("data-wrap")).toBe(true);
+    const off = context();
+    expect(off.textContent).toContain("关闭自动换行");
+    off.click();
+    expect(menu.hidden).toBe(true);
+    expect(content.hasAttribute("data-wrap")).toBe(false);
+    const on = context();
+    expect(on.textContent).toContain("开启自动换行");
+    on.click();
+    expect(content.hasAttribute("data-wrap")).toBe(true);
+    expect(press(content,{key:"Ω",code:"KeyZ"})).toBe(true);
+    expect(content.hasAttribute("data-wrap")).toBe(false);
+    press(content);
+    expect(content.querySelector("pre.code")).toBe(code);
+    content.replaceChildren(document.createElement("img"));
+    expect(press(content)).toBe(false);
+  } finally { document.body.replaceChildren(); }
+  const reloaded = client(null,"file.ts",undefined,undefined,"/project",storage);
+  try {
+    await vi.waitFor(() => expect(reloaded.document.querySelector(".content-body[data-wrap] pre.code")).not.toBeNull());
+  } finally { reloaded.document.body.replaceChildren(); }
+});
 
 test("Ctrl and Cmd plus or minus resize only file previews and remember the text size", async () => {
   const storage = new Map<string,string>();
@@ -1867,6 +2115,114 @@ test("Workspace subscription quota keeps one ring per available Agent across tas
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("the project picker keeps text selections dragged outside and dismisses on a backdrop click", async () => {
+  const base = "/workspace-app";
+  const f = client(null, "", "http://localhost"+base, async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task-agents") return {agents:[{name:"codex"}]};
+    return {groups:[],items:[]};
+  }}), "", undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelector(".session-draft-project")).toBeTruthy());
+    document.querySelector<HTMLButtonElement>(".session-draft-project")!.click();
+    const dialog = document.querySelector<HTMLDialogElement>(".session-project-dialog")!;
+    const input = dialog.querySelector("input")!;
+    dialog.getBoundingClientRect = () => ({left:100,top:100,right:500,bottom:400} as DOMRect);
+    const dispatch = (target: HTMLElement, type: string, clientX: number) =>
+      target.dispatchEvent(Object.assign(new window.Event(type,{bubbles:true}),{clientX,clientY:150,button:0}));
+    // When press and release targets differ, Chrome sends the click to their common ancestor.
+    dispatch(input,"pointerdown",180);
+    dispatch(dialog,"pointerup",520);
+    dispatch(dialog,"click",520);
+    expect(dialog.open).toBe(true);
+    dispatch(dialog,"pointerdown",520);
+    dispatch(input,"pointerup",180);
+    dispatch(dialog,"click",180);
+    expect(dialog.open).toBe(true);
+    dispatch(dialog,"pointerdown",520);
+    dispatch(dialog,"pointerup",520);
+    dispatch(dialog,"click",520);
+    expect(dialog.open).toBe(false);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each(["D:\\", "/", "\\\\host\\share\\"])("the project picker fills and browses absolute paths under %s without changing selections", async root => {
+  const base = "/workspace-app", sep = root.endsWith("/") ? "/" : "\\";
+  const parent = root + "dev", project = parent + sep + "first", sibling = parent + sep + "second";
+  const groups = [project, sibling].map((value, i) => ({ name:i ? "second" : "first", id:value, root:value, count:1 }));
+  const requests: string[] = [];
+  let release: () => void = () => {};
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const f = client(null, "", "http://localhost"+base, async (url, init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task-agents") return {agents:[{name:"codex"}]};
+    if (url.pathname === base+"/project-directories") {
+      const {address} = JSON.parse(String(init?.body));
+      requests.push(address);
+      if (address === root) await pending;
+      const names = address === parent ? ["first","second"] : address === sibling ? ["nested"] : ["slow"];
+      return {entries:names.map(name => ({name,directory:true,path:address+sep+name})),totalPages:1};
+    }
+    return {groups,items:[]};
+  }}), "", undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelectorAll(".session-project")).toHaveLength(2));
+    document.querySelector<HTMLButtonElement>(".session-draft-project")!.click();
+    const dialog = document.querySelector<HTMLDialogElement>(".session-project-dialog")!;
+    const input = dialog.querySelector("input")!, crumbs = dialog.querySelector<HTMLElement>(".address-breadcrumbs")!;
+    const [first,second] = dialog.querySelectorAll<HTMLButtonElement>(".session-project-choices button");
+    const segment = (i: number) => crumbs.querySelectorAll<HTMLButtonElement>(".address-path-segment")[i]!.click();
+    const options = () => [...dialog.querySelectorAll<HTMLButtonElement>(".address-options:not([hidden]) .address-option")];
+    expect(input.value).toBe("");
+    first!.click();
+    expect(input.value).toBe(project);
+    expect(crumbs.textContent).toBe(project);
+    expect(input.hidden).toBe(true);
+    second!.click();
+    expect(input.value).toBe(project);
+    first!.click();
+    expect(input.value).toBe(sibling);
+    second!.click();
+    expect(input.hidden).toBe(false);
+    expect(input.value).toBe("");
+    first!.click();
+    segment(1);
+    await vi.waitFor(() => expect(requests).toEqual([root]));
+    segment(2);
+    await vi.waitFor(() => expect(options().map(option => option.textContent)).toEqual(["first","second"]));
+    expect(options()[0]!.getAttribute("aria-current")).toBe("true");
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(options()[1]!.textContent).toBe("second");
+    const previous = options();
+    previous[1]!.click();
+    expect(crumbs.getAttribute("aria-expanded")).toBe("true");
+    expect(crumbs.getAttribute("aria-busy")).toBe("true");
+    expect(options()[0] === previous[0]).toBe(true);
+    previous[0]!.click();
+    await vi.waitFor(() => expect(options()[0]?.textContent).toBe("nested"));
+    expect(crumbs.hasAttribute("aria-busy")).toBe(false);
+    expect(input.value).toBe(sibling);
+    expect(crumbs.textContent).toBe(sibling);
+    expect(second!.getAttribute("aria-pressed")).toBe("false");
+    dialog.querySelector<HTMLButtonElement>(".session-project-add")!.click();
+    expect(second!.getAttribute("aria-pressed")).toBe("true");
+    expect(options()).toHaveLength(0);
+    input.select = vi.fn();
+    crumbs.dispatchEvent(new window.Event("dblclick", {bubbles:true}));
+    expect(input.hidden).toBe(false);
+    expect(input.select).toHaveBeenCalledOnce();
+    input.value = root + "manual"; input.dispatchEvent(new window.Event("input"));
+    second!.click(); second!.click();
+    expect(input.value).toBe(root + "manual");
+    expect(requests).toEqual([root,parent,sibling]);
+    dialog.close();
+    expect(document.querySelector(".session-draft-project")?.textContent).toBe("选择项目目录");
+  } finally { release(); f.document.body.replaceChildren(); }
+});
+
 test.each([false, true])("a new Workspace draft inherits the current project and execution settings before its first Prompt (temporary %s)", async ephemeral => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const mutations: Array<{ route: string; body: Record<string, unknown> }> = [];
@@ -1937,6 +2293,31 @@ test.each([false, true])("a new Workspace draft inherits the current project and
     project.form?.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
     if (!project.form) project.closest("form")!.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
     expect(f.document.querySelector<HTMLElement>(".session-draft-project")!.dataset.tooltip).toBe("/other-project");
+    click(".session-draft-project");
+    const dialog = f.document.querySelector<HTMLDialogElement>(".session-form-dialog[open]")!;
+    const pathInput = dialog.querySelector("input")!;
+    const add = (path: string) => {
+      pathInput.value = path;
+      pathInput.dispatchEvent(new f.document.defaultView!.Event("input"));
+      dialog.querySelector<HTMLButtonElement>(".session-project-add")!.click();
+    };
+    const primary = () => dialog.querySelector<HTMLElement>(".session-project-mark.primary")?.parentElement!;
+    expect(primary().dataset.tooltip).toBe("/other-project");
+    expect(primary().textContent).toContain("主");
+    add("/second"); add("/third"); add("/second/");
+    expect(dialog.querySelectorAll('[aria-pressed="true"]')).toHaveLength(3);
+    expect(primary().dataset.tooltipDetail).toContain("下一个已选目录");
+    const initial = primary();
+    initial.click();
+    expect(primary().dataset.tooltip).toBe("/second");
+    expect(initial.getAttribute("aria-pressed")).toBe("false");
+    initial.click();
+    expect(primary().dataset.tooltip).toBe("/second");
+    primary().click();
+    expect(primary().dataset.tooltip).toBe("/third");
+    expect(dialog.querySelectorAll(".session-project-mark.primary")).toHaveLength(1);
+    pathInput.closest("form")!.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
+    expect(f.document.querySelector(".session-draft-project")?.textContent).toBe("third +1");
     expect(f.document.querySelector(toggle)?.getAttribute("aria-pressed")).toBe(String(ephemeral));
     expect(mutations).toEqual([]);
     const input = f.document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
@@ -1961,7 +2342,7 @@ test.each([false, true])("a new Workspace draft inherits the current project and
     expect(f.document.querySelector(".session-draft-preview .session-message-text")?.textContent).toBe("First Prompt");
     await vi.waitFor(() => expect(mutations.map(item => item.route)).toEqual([base + "/tasks", base + "/operation"]));
     expect(mutations[0]!.body).toMatchObject({ sourceTask: "task-a", agent: "codex", provider: "cloud",
-      model: "source-model", thinking: "high", directory: "/other-project" });
+      model: "source-model", thinking: "high", directory: "/third", additionalDirectories: ["/other-project"] });
     expect(mutations[0]!.body).not.toHaveProperty("title");
     expect(mutations[0]!.body.ephemeral).toBe(ephemeral || undefined);
     expect(mutations[1]!.body).toMatchObject({ task: "task-new", text: "First Prompt", request: mutations[0]!.body.request,
@@ -2261,6 +2642,10 @@ test("restores cached directory pages immediately and patches live changes witho
     expect(root.hasAttribute("open")).toBe(true);
     expect(f.history.length).toBe(history);
     expect(f.files.querySelector(".count-badge")?.textContent).toBe("2");
+    const measure = vi.spyOn(root,"getBoundingClientRect");
+    const tree = f.files.querySelector(".file-navigation")!;
+    tree.dispatchEvent(new f.document.defaultView!.Event("scroll",{bubbles:true}));
+    expect(measure).not.toHaveBeenCalled();
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -2779,6 +3164,33 @@ test("keeps sidebar positions while adding and removing tasks, paginates by serv
   finally { reloaded.document.body.replaceChildren(); }
 });
 
+test("safe restart pauses a single task or requests immediate restart from the current card", async () => {
+  const base = "/workspace-app";
+  const task = { id:"task-a",title:"调试",running:true,turnId:"turn-a" };
+  const status = { scheduleId:12,phase:"waiting_tasks",tasks:[task,{id:"b",title:"发布"}] };
+  const f = client(null,"","http://localhost"+base,async url => ({ok:true,json:async () =>
+    url.pathname === base+"/session" ? {csrf:"test-grant"} :
+    url.pathname === base+"/safe-restart/pause" ? {status:{...status,tasks:status.tasks.slice(1),pausedCount:1}} :
+    url.pathname === base+"/safe-restart/force" ? {status:null} : {groups:[]}}),"",undefined,base);
+  try {
+    await vi.waitFor(() => expect(f.eventSources).toHaveLength(1));
+    f.eventSources[0]!.emit("sync",{safeRestart:status});
+    const bar = f.document.querySelector<HTMLElement>(".session-safe-restart")!;
+    const buttons = bar.querySelectorAll<HTMLButtonElement>(".session-restart-pause");
+    expect(buttons).toHaveLength(2);
+    buttons[0]!.click();
+    await vi.waitFor(() => expect(bar.textContent).toContain("已暂停 1 个任务"));
+    expect(bar.textContent).not.toContain("调试");
+    bar.querySelector<HTMLButtonElement>(".session-restart-now")!.click();
+    await vi.waitFor(() => expect(bar.hidden).toBe(true));
+    expect(f.fetcher.mock.calls.filter(([url]) => url.pathname.startsWith(base+"/safe-restart/"))
+      .map(([url,init]) => [url.pathname,JSON.parse(String(init?.body))])).toEqual([
+      [base+"/safe-restart/pause",{scheduleId:12,task:"task-a",turnId:"turn-a"}],
+      [base+"/safe-restart/force",{scheduleId:12}],
+    ]);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("shows safe restart blockers in the chat rail with a disclosure in the header", async () => {
   const base = "/workspace-app";
   const prompt = "检查回归结果\n\n验证安全重启倒计时";
@@ -2796,7 +3208,11 @@ test("shows safe restart blockers in the chat rail with a disclosure in the head
     expect(toggle.parentElement?.matches(".session-chat-header")).toBe(true);
     expect(bar.parentElement?.matches(".session-chat-rail")).toBe(true);
     expect(toggle.getAttribute("aria-controls")).toBe(bar.id);
-    stream.emit("sync",{safeRestart:{ phase:"waiting_tasks",tasks:[{id:"a",title:"Workspace 优化",running:true},{id:"b",title:"<发布测试>"}] }});
+    const tasks = [{id:"a",title:"Workspace 优化",running:true},{id:"b",title:"<发布测试>"}];
+    stream.emit("sync",{safeRestart:{ phase:"waiting_tasks",reason:"  更新 <Workspace>  ",tasks }});
+    const reason = bar.querySelector<HTMLElement>(".session-safe-restart-reason")!;
+    expect(reason.textContent).toBe("更新 <Workspace>");
+    expect(reason.childElementCount).toBe(0);
     expect(bar.hidden).toBe(false);
     expect(toggle.hidden).toBe(false);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
@@ -2818,11 +3234,15 @@ test("shows safe restart blockers in the chat rail with a disclosure in the head
     expect([...bar.querySelectorAll(".session-safe-restart-details li")].map(task => task.textContent)).toEqual(["Workspace 优化","<发布测试>"]);
     const active = bar.querySelector<HTMLElement>("[data-restart-prompt-tooltip]")!;
     expect(active.textContent).toBe("Workspace 优化");
+    stream.emit("safe-restart",{status:{phase:"waiting_tasks",reason:"应用新配置",tasks}});
+    expect(reason.textContent).toBe("应用新配置");
+    expect(bar.querySelector("[data-restart-prompt-tooltip]")).toBe(active);
     expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/safe-restart-prompt")).toBe(false);
     active.dispatchEvent(new document.defaultView!.Event("pointerenter"));
     await vi.waitFor(() => expect(active.dataset.tooltipDetail).toBe(prompt));
     expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/safe-restart-prompt" && url.searchParams.get("task") === "a")).toBe(true);
     stream.emit("safe-restart",{status:{phase:"waiting_delivery",tasks:[{id:"b",title:"<发布测试>"}]}});
+    expect(reason.matches(":empty")).toBe(true);
     expect(value.textContent).toBe("· 1");
     expect(bar.textContent).toContain("1 个任务待投递回复");
     expect(bar.textContent).not.toContain("Workspace 优化");
@@ -2832,9 +3252,10 @@ test("shows safe restart blockers in the chat rail with a disclosure in the head
     expect(value.textContent).toBe("· 3 秒");
     expect(toggle.getAttribute("aria-label")).toBe("安全重启 · 空闲确认中 3 秒");
     expect(bar.textContent).toContain("空闲确认中 3 秒");
-    stream.emit("safe-restart",{status:{phase:"waiting_tasks",tasks:[{id:"a",title:"Workspace 优化",running:true}]}});
+    stream.emit("safe-restart",{status:{phase:"waiting_tasks",reason:"再次重启",tasks:[{id:"a",title:"Workspace 优化",running:true}]}});
     expect(value.textContent).toBe("· 1");
     stream.emit("safe-restart",{status:null});
+    expect(reason.textContent).toBe("");
     expect(bar.hidden).toBe(true);
     expect(toggle.hidden).toBe(true);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
@@ -3091,6 +3512,61 @@ test("archives from a task context menu and keeps the selected conversation read
     filter.dispatchEvent(new Event("change"));
     await vi.waitFor(() => expect(projectRow()).not.toBeNull());
     expect(open(projectRow()!)).toBeUndefined();
+  } finally { document.body.replaceChildren(); }
+});
+
+test("searches task titles and project names when Chinese input is committed", async () => {
+  const base = "/workspace-app";
+  const project = {id:"project",name:"工作台项目",root:"/project",count:2};
+  const tasks = [
+    {id:"chinese",title:"修复搜索",project,status:"completed"},
+    {id:"other",title:"Other task",project,status:"completed"},
+  ];
+  const f = client(null,"",undefined,async url => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") {
+      const q = url.searchParams.get("q") ?? "";
+      const items = tasks.filter(task => task.title.includes(q) || project.name.includes(q));
+      return url.searchParams.has("project") ? json({items}) : json({groups:[{...project,count:items.length}]});
+    }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base);
+  const {document} = f, window = document.defaultView!;
+  const ids = () => [...document.querySelectorAll<HTMLElement>(".session-projects [data-session-task]")]
+    .map(row => row.dataset.sessionTask);
+  const queries = () => f.fetcher.mock.calls.filter(([url]) => url.pathname === base+"/tasks")
+    .map(([url]) => [url.searchParams.get("q"),url.searchParams.get("project")]);
+  try {
+    await vi.waitFor(() => expect(ids()).toEqual(["chinese","other"]));
+    const field = document.querySelector<HTMLInputElement>(".session-task-controls input")!;
+    const input = (value: string, isComposing: boolean) => {
+      field.value = value;
+      field.dispatchEvent(Object.assign(new window.Event("input"),{isComposing}));
+    };
+    const compose = (value: string) => {
+      field.dispatchEvent(new window.Event("compositionstart"));
+      input(value,true);
+    };
+    const commit = (value: string) => {
+      input(value,true);
+      field.dispatchEvent(new window.Event("compositionend"));
+    };
+    f.fetcher.mockClear();
+    input("x",false);
+    compose("xiu fu");
+    await new Promise(resolve => setTimeout(resolve,250));
+    expect(queries()).toEqual([]);
+    commit("修复");
+    await vi.waitFor(() => expect(ids()).toEqual(["chinese"]));
+    expect(queries()).toEqual([["修复",null],["修复","project"]]);
+
+    f.fetcher.mockClear();
+    compose("xiang mu");
+    commit("项目");
+    input("项目",false);
+    await vi.waitFor(() => expect(ids()).toEqual(["chinese","other"]));
+    expect(queries()).toEqual([["项目",null],["项目","project"]]);
   } finally { document.body.replaceChildren(); }
 });
 
@@ -3404,6 +3880,44 @@ test("fills an anchored timeline in order and retries a failed forward page with
     expect(document.querySelector(".session-history-gap")).toBeNull();
     expect(requests).toHaveLength(3);
   } finally { f.document.body.replaceChildren(); }
+});
+
+test("opens video attachments on demand without changing ordinary file downloads", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = { id: "task-a", title: "Video", status: "ready", project: { id: "project", name: "project", root: "/project" }, workspace };
+  const url = base + "/attachment?task=task-a&index=0";
+  const { document } = client(null, "", workspace + "&task=task-a&pane=chat", async input => {
+    const json = (data: unknown) => ({ ok: true, json: async () => data });
+    if (input.pathname === base + "/session") return json({ csrf: "test-grant" });
+    if (input.pathname === base + "/task") return json({ task, turns: [
+      { id: "t1", status: "completed", timeline: [], prompt: "watch", promptFiles: [
+        { name: "demo.M4V", url }, { name: "notes.pdf", url: url + "1" },
+      ] },
+    ] });
+    return json({ groups: [] });
+  }, "/project", undefined, base);
+  try {
+    await vi.waitFor(() => expect(document.querySelector(".session-file-preview-link")?.textContent).toBe("demo.M4V"));
+    expect(document.querySelector(".session-message-files a")?.getAttribute("href")).toBe(url + "1");
+    expect(document.querySelector(".session-file-dialog")).toBeNull();
+    document.querySelector<HTMLButtonElement>(".session-file-preview-link")!.click();
+    const dialog = document.querySelector<HTMLDialogElement>(".session-file-dialog")!;
+    expect(dialog.open).toBe(true);
+    const video = dialog.querySelector("video")!;
+    expect(video.src).toBe("http://localhost" + url + "&preview=1");
+    expect(dialog.querySelector("a")?.getAttribute("href")).toBe(url);
+    const pause = vi.fn(), load = vi.fn();
+    Object.assign(video, { pause, load });
+    video.dispatchEvent(new document.defaultView!.Event("error"));
+    expect(dialog.querySelector(".file-unavailable")?.textContent).toContain("视频无法播放");
+    expect(dialog.querySelector(".file-unavailable a[download]")?.getAttribute("href")).toBe(url);
+    dialog.querySelector("button")!.click();
+    expect(dialog.open).toBe(false);
+    dialog.dispatchEvent(new document.defaultView!.Event("close"));
+    expect(pause).toHaveBeenCalledOnce();
+    expect(load).toHaveBeenCalledOnce();
+    expect(dialog.isConnected).toBe(false);
+  } finally { document.body.replaceChildren(); }
 });
 
 test("pastes images and ordinary clipboard files into the draft and sends them as attachments", async () => {
@@ -3846,7 +4360,8 @@ test("offers one contextual reference and sends structured directory, file, sele
     const range = {commonAncestorContainer:textNode,startContainer:textNode,endContainer:textNode,startOffset:0,endOffset:quote.length,
       cloneRange: () => ({selectNodeContents() {},setStart() {},setEnd() {},toString: () => ""}),toString: () => quote};
     window.getSelection = () => ({rangeCount:1,isCollapsed:false,getRangeAt:() => range,toString:() => quote} as unknown as Selection);
-    context(app.querySelector<HTMLElement>(".file-tab [role=tab]")!,"引用该文件","固定");
+    const tabActions = ["固定","关闭右侧标签页","关闭其他标签页"];
+    context(app.querySelector<HTMLElement>(".file-tab [role=tab]")!,"引用该文件",...tabActions);
     context(preview,"引用该选区",...copyOptions).click();
     expect(app.sessions.images(task.id)[2]?.reference?.anchor).toEqual({kind:"file",start:0,text:quote});
     window.getSelection = () => null;
@@ -3854,7 +4369,7 @@ test("offers one contextual reference and sends structured directory, file, sele
     app.querySelector<HTMLInputElement>(".workspace-address input")!.value = page;
     submitAddress(document);
     await vi.waitFor(() => expect(app.querySelector('.file-tab[data-kind="web"]')?.textContent).toContain("Example page"));
-    context(app.querySelector<HTMLElement>('.file-tab[data-kind="web"] [role=tab]')!,"引用该网页","固定").click();
+    context(app.querySelector<HTMLElement>('.file-tab[data-kind="web"] [role=tab]')!,"引用该网页",...tabActions).click();
     expect(add({label:"Chat",quote:"字".repeat(20_000)})).toBe("文字附件合计不能超过 20,000 字符。");
     expect(add({label:"Chat",quote:"Fifth reference"})).toBeUndefined();
     const labels = [...app.querySelectorAll<HTMLElement & {tooltipDetail?():string}>(".session-file-label")];
@@ -4580,6 +5095,46 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("external Codex chat offers retry and fork without replaying a blocked draft", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const sends: unknown[] = [];
+  let occupied = true, branch = false;
+  const f = client(null,"",workspace+"&task=app_a",async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") return json({groups:[]});
+    if (url.pathname === base+"/task") {
+      branch = url.searchParams.get("task") === "branch";
+      return json({task:{id:branch?"branch":"app_a",title:"Task",external:!branch,codexChat:true,project:{name:"project",root:"/project"},workspace},turns:[]});
+    }
+    if (url.pathname === base+"/chat-access") return json(init?.method==="POST" ? {id:"branch"} : {occupied:!branch && occupied});
+    if (url.pathname === base+"/operation") {
+      sends.push(JSON.parse(String(init?.body)));
+      return json({status:"failed",occupied:true});
+    }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    const lock = () => document.querySelector<HTMLElement>(".session-chat-lock");
+    const input = () => document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    await vi.waitFor(() => expect(lock()?.hidden).toBe(false));
+    expect(input().disabled).toBe(true);
+    occupied = false;
+    lock()!.querySelector("button")!.click();
+    await vi.waitFor(() => expect(input().disabled).toBe(false));
+    input().value = "Draft"; input().dispatchEvent(new window.Event("input"));
+    input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(lock()?.hidden).toBe(false));
+    expect(sends).toMatchObject([{action:"send",task:"app_a",text:"Draft"}]);
+    expect(input().value).toBe("Draft");
+    lock()!.querySelectorAll("button")[1]!.click();
+    await vi.waitFor(() => expect(branch && !input().disabled).toBe(true));
+    expect(input().value).toBe("Draft");
+    expect(sends).toHaveLength(1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("sends and steers through the same composer while keeping the queue and stale drafts explicit", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const posts: Array<{action:string;turn?:string;text:string}> = [];
@@ -4958,6 +5513,100 @@ test("restores a queued prompt above the composer and schedules the current draf
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("offers relative times from submission, keeps retries stable and updates saved countdowns locally", async () => {
+  vi.useFakeTimers();
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",status:"ready",project:{name:"project",root:"/project"},workspace,scheduleSummary:{count:0,unreadFailure:false}};
+  const prompt = "检查".repeat(9)+"结果，并保存完整报告。";
+  const posts: {request:string;schedule:{at:string;name:string;prompt:string}}[] = [];
+  let reads = 0;
+  const f = client(null,"",workspace+"&task=task-a",async (url,init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,turns:[]};
+    if (url.pathname === base+"/schedules" && init?.method === "POST") {
+      posts.push(JSON.parse(String(init.body)));
+      if (posts.length === 1) throw new Error("retry");
+      return {id:"new"};
+    }
+    if (url.pathname === base+"/schedules") {
+      reads++;
+      const saved = posts.at(-1)?.schedule;
+      const jobs = [{name:prompt,status:"paused",at:new Date(Date.now()+60_000).toISOString(),timeZone:"UTC"}];
+      if (saved) jobs.unshift({...saved,status:"enabled",timeZone:"UTC"});
+      return {jobs,summary:{count:saved?1:0,unreadFailure:false}};
+    }
+    return {groups:[],entries:[]};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelector(".session-schedule")?.getAttribute("data-state")).toBe(""));
+    const editor = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    editor.value = prompt; editor.dispatchEvent(new window.Event("input"));
+    const icon = document.querySelector<HTMLButtonElement>(".session-schedule")!;
+    icon.click();
+    const dialog = document.querySelector<HTMLDialogElement>(".session-schedule-dialog")!;
+    await vi.waitFor(() => expect(dialog.querySelector(".session-schedule-prompt")?.textContent).toBe(prompt.slice(0,20)));
+    expect(dialog.querySelector("time")).toBeNull();
+    const form = dialog.querySelector("form")!;
+    const title = form.querySelector("input")!;
+    expect(title.value).toBe(prompt.slice(0,20));
+    title.value = "😀".repeat(23); title.dispatchEvent(new window.Event("input"));
+    expect(title.value).toBe("😀".repeat(20));
+    const preset = (minutes: number) => form.querySelector<HTMLButtonElement>('[data-minutes="'+minutes+'"]')!;
+    expect(preset(30).getAttribute("aria-pressed")).toBe("true");
+    preset(60).click(); expect(preset(60).getAttribute("aria-pressed")).toBe("true");
+    preset(5).click();
+    expect(form.querySelector<HTMLInputElement>('input[type="datetime-local"]')!.disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(63_000);
+    const time = Date.now()+5*60_000;
+    const submit = () => form.dispatchEvent(new window.Event("submit",{cancelable:true}));
+    submit();
+    await vi.waitFor(() => expect(form.textContent).toContain("retry"));
+    expect(posts[0]?.schedule).toMatchObject({name:"😀".repeat(20),prompt,at:new Date(time).toISOString()});
+    await vi.advanceTimersByTimeAsync(1000);
+    submit();
+    await vi.waitFor(() => expect(dialog.querySelector("time")?.textContent).toBe("还有 5 分钟"));
+    expect(posts[1]).toEqual(posts[0]);
+    expect(icon.dataset.state).toBe("scheduled");
+    expect(dialog.querySelectorAll("time")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(dialog.querySelector("time")?.textContent).toBe("还有 4 分钟");
+    expect(reads).toBe(2);
+    dialog.close();
+  } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
+});
+
+test("edits a one-time schedule at a precise time in its configured time zone", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const job = {id:"job",revision:1,status:"enabled",name:"检查",prompt:"构建",timeZone:"Asia/Singapore",at:"2099-01-01T23:00:00Z"};
+  let edit: unknown;
+  const f = client(null,"",workspace+"&task=task-a",async (url,init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task:{id:"task-a",status:"ready",project:{name:"project",root:"/project"},workspace},turns:[]};
+    if (url.pathname === base+"/schedules") return {jobs:[job]};
+    if (url.pathname === base+"/schedules/action") {edit = JSON.parse(String(init?.body)); return {ok:true};}
+    return {groups:[],entries:[]};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(document.querySelector(".session-schedule")).not.toBeNull());
+    document.querySelector<HTMLButtonElement>(".session-schedule")!.click();
+    await vi.waitFor(() => expect(document.querySelector(".session-schedule-row")).not.toBeNull());
+    document.querySelector<HTMLButtonElement>(".session-schedule-row .session-schedule-actions button")!.click();
+    const form = document.querySelector<HTMLFormElement>(".session-schedule-form")!;
+    const date = form.querySelector<HTMLInputElement>('input[type="datetime-local"]')!;
+    expect(date.value).toBe("2099-01-02T07:00");
+    expect(form.querySelector('[data-minutes="0"]')!.getAttribute("aria-pressed")).toBe("true");
+    form.querySelector<HTMLButtonElement>('[data-minutes="15"]')!.click();
+    expect(date.parentElement!.hidden).toBe(true);
+    form.querySelector<HTMLButtonElement>('[data-minutes="0"]')!.click();
+    expect(date.parentElement!.hidden).toBe(false);
+    date.value = "2099-01-03T03:15";
+    form.dispatchEvent(new document.defaultView!.Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(edit).toMatchObject({action:"edit",schedule:{at:"2099-01-02T19:15:00.000Z",timeZone:"Asia/Singapore"}}));
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("clears the schedule icon failure state only after the failed runs are viewed", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const job = {id:"check",name:"Build check",status:"enabled",timeZone:"UTC",unreadFailure:true};
@@ -5313,6 +5962,49 @@ test("uses tool kind icons and keeps quiet error labels and timing inside expand
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("renders chat diagrams inline, preserves source mode through live updates and copies the current source", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const md = new MarkdownIt();
+  enableDiagramFences(md, { noscript: false });
+  const task = {id:"task-a",title:"Task",status:"running",project:{name:"project",root:"/project"},workspace};
+  const flow = "flowchart LR\n  A --> B\n";
+  const turn = (source: string) => ({id:"turn",status:"running",timeline:[],prompt:"Flow",
+    answer:{html:md.render("```mermaid\n"+source+"```")}});
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task" || url.pathname === base+"/focus") return {task,head:"turn",turns:[turn(flow)],version:1};
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  const {document} = f, copy = vi.fn(), render = vi.fn(async () => ({svg:'<svg><text>Result</text></svg>'}));
+  Object.assign(document.defaultView!,{mermaid:{initialize:vi.fn(),render},agentBotMarkdown:{copy}});
+  try {
+    await vi.waitFor(() => expect(document.querySelector(".session-message [data-diagram]")).not.toBeNull());
+    f.eventSources[0]!.emit("sync");
+    await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/focus")).toBe(true));
+    const block = document.querySelector<HTMLElement>(".session-message [data-diagram]")!;
+    const click = (selector: string) => block.querySelector<HTMLElement>(selector)!.click();
+    await vi.waitFor(() => expect(document.head.querySelector('script[src="/assets/mermaid.js"]')).not.toBeNull());
+    document.head.querySelector('script[src="/assets/mermaid.js"]')!.dispatchEvent(new document.defaultView!.Event("load"));
+    await vi.waitFor(() => expect(block.querySelector(".diagram-preview svg")?.textContent).toBe("Result"));
+    expect(block.querySelector<HTMLElement>(".diagram-source")!.hidden).toBe(true);
+    click("[data-diagram-copy]");
+    expect(copy).toHaveBeenCalledWith(flow);
+    click('[data-diagram-mode="source"]');
+    const updated = flow+"  B --> C\n";
+    f.eventSources[0]!.emit("tail",{taskId:task.id,generation:1,value:{task,turn:turn(updated)}},2);
+    await vi.waitFor(() => expect(block.querySelector(".diagram-source code")?.textContent).toBe(updated));
+    expect(block.querySelectorAll(".session-code-line")).toHaveLength(3);
+    expect(block.querySelector<HTMLElement>(".diagram-source")!.hidden).toBe(false);
+    expect(block.querySelectorAll("[data-diagram-copy]")).toHaveLength(1);
+    click("[data-diagram-copy]");
+    expect(copy).toHaveBeenLastCalledWith(updated);
+    expect(render).toHaveBeenCalledOnce();
+    click('[data-diagram-mode="preview"]');
+    await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(2));
+    expect(block.querySelector<HTMLElement>(".diagram-preview")!.hidden).toBe(false);
+  } finally { document.body.replaceChildren(); }
+});
+
 test("numbers chat code blocks while preserving blank lines, highlighted tokens and source text", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const text = "const text = `one\ntwo`;\n\nuse(text);\n";
@@ -5559,6 +6251,193 @@ test("shows files and plan separately and acts on the final answer's exact turn"
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("edits a prompt and follow-up immediately after a live interruption without reloading the task", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",status:"running",project:{name:"project",root:"/project"},workspace};
+  const followUp = {id:"steer:one",kind:"user",text:"Follow-up"};
+  const turn = {id:"interrupted",status:"running",prompt:"First request",startedAt:1_700_000_000_000,
+    promptFiles:[{name:"notes.txt",url:"/attachment"}],timeline:[followUp]};
+  const requests: unknown[] = [];
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,head:turn.id,headStatus:turn.status,turns:[turn]};
+    if (url.pathname === base+"/prompt-edit") {
+      requests.push(JSON.parse(String(init?.body)));
+      return {status:"pending"};
+    }
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  const {document} = f;
+  try {
+    const rows = () => [...document.querySelectorAll<HTMLElement>("[data-turn=interrupted] .session-user-row")];
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    const [original,follow] = rows();
+    expect(document.querySelector(".session-edit-sent-message")).toBeNull();
+    const app = document.querySelector("agentbot-workspace") as HTMLElement & {sessions:{applyTail(value:unknown):void}};
+    const stopped = {task:{...task,status:"ready"},turn:{...turn,status:"cancelled",editText:turn.prompt,
+      timeline:[{...followUp,editText:followUp.text}]}};
+    app.sessions.applyTail(stopped);
+    expect(rows()[0]).toBe(original);
+    const edit = (row:HTMLElement) => {
+      row.querySelector<HTMLButtonElement>(".session-edit-sent-message")!.click();
+      const input = row.querySelector<HTMLTextAreaElement>(".session-sent-prompt-edit textarea");
+      expect(input).not.toBeNull();
+      return input!;
+    };
+    expect(edit(follow!).value).toBe(followUp.text);
+    follow!.querySelector<HTMLButtonElement>(".session-queue-edit-close")!.click();
+    const input = edit(original!);
+    expect(input.value).toBe(turn.prompt);
+    expect(input.closest("form")!.querySelector("p")).toBeNull();
+    expect(original!.querySelector(".session-queue-save")?.textContent).toBe("发送");
+    input.value = "Edited after stop";
+    app.sessions.applyTail({...stopped,turn:{...stopped.turn,completedAt:turn.startedAt+1000}});
+    expect(input.isConnected).toBe(true);
+    input.closest("form")!.dispatchEvent(new document.defaultView!.Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(requests).toEqual([expect.objectContaining({
+      task:task.id,turn:turn.id,head:turn.id,text:"Edited after stop",
+    })]));
+  } finally { document.body.replaceChildren(); }
+});
+
+test("selects a sent prompt with its attachments by shortcut or mouse and drags across the pasted draft", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",status:"ready",project:{name:"project",root:"/project"},workspace};
+  const turn = {id:"original",status:"completed",timeline:[],prompt:"Review\nthis",editText:"Review\nthis",
+    promptImages:[base+"/image?entry=example.png"],promptFiles:[{name:"notes.md",url:base+"/attachment?index=0"}],
+    promptQuotes:[{kind:"reference",source:{path:"src/main.ts"}},{kind:"annotation",source:{label:"Chat"},quote:"Why?",note:"Check"}]};
+  const downloads: string[] = [];
+  const {document} = client(null,"",workspace+"&task=task-a&pane=chat",async url => {
+    if (url.pathname === base+"/image" || url.pathname === base+"/attachment") {
+      downloads.push(url.pathname);
+      return {ok:true,json:async () => ({}),blob:async () => new Blob(["data"],{type:url.pathname.endsWith("image") ? "image/png" : "text/plain"})};
+    }
+    return {ok:true,json:async () => url.pathname === base+"/session" ? {csrf:"test-grant"}
+      : url.pathname === base+"/task" ? {task,head:turn.id,turns:[turn]} : {groups:[]}};
+  },"/project",undefined,base);
+  const window = document.defaultView!;
+  const dispatch = (target: EventTarget,type: string,props: object = {}) => {
+    const event = Object.assign(new window.Event(type,{bubbles:true,cancelable:true}),props);
+    target.dispatchEvent(event); return event.defaultPrevented;
+  };
+  const drag = (start: HTMLElement,y: number,pointerType = "mouse",x = 25) => {
+    const pointer = {pointerType,pointerId:5,button:0,clientX:25};
+    dispatch(start,"pointerdown",{...pointer,clientY:start.tagName === "TEXTAREA" ? 100 : 20});
+    dispatch(window,"pointermove",{...pointer,clientY:y,clientX:x});
+    if (start.tagName === "TEXTAREA") {
+      (start as HTMLTextAreaElement).selectionEnd = 2;
+      dispatch(start,"selectionchange");
+    }
+    dispatch(window,"pointerup",{...pointer,clientY:y,clientX:x});
+  };
+  const setup = (selector: string) => {
+    const form = document.querySelector<HTMLFormElement>(selector)!;
+    const input = form.querySelector("textarea")!, strip = form.querySelector<HTMLElement>(".session-draft-images")!;
+    input.select = () => { input.selectionStart = 0; input.selectionEnd = input.value.length; };
+    input.getBoundingClientRect = () => ({top:80} as DOMRect);
+    strip.getBoundingClientRect = () => ({bottom:70} as DOMRect);
+    return {form,input,strip,selected:() => form.hasAttribute("data-attachments-selected")};
+  };
+  try {
+    await vi.waitFor(() => expect(document.querySelector(".session-edit-sent-message")).not.toBeNull());
+    document.querySelector<HTMLElement>(".session-edit-sent-message")!.click();
+    const edit = setup(".session-sent-prompt-edit"), draft = setup(".session-composer");
+    expect(dispatch(edit.input,"keydown",{key:"a",ctrlKey:true,isComposing:true})).toBe(false);
+    for (const modifier of [{ctrlKey:true},{metaKey:true}]) {
+      expect(dispatch(edit.input,"keydown",{key:"a",...modifier})).toBe(true);
+      expect(edit.selected()).toBe(true);
+      expect(edit.input.selectionEnd).toBe(turn.prompt.length);
+      dispatch(edit.input,"blur"); expect(edit.selected()).toBe(false);
+    }
+    drag(edit.input,90); expect(edit.selected()).toBe(false);
+    drag(edit.strip.querySelector("img")!,100,"touch"); expect(edit.selected()).toBe(false);
+    drag(edit.strip.querySelector("img")!,100); expect(edit.selected()).toBe(true);
+    expect(draft.selected()).toBe(false);
+    const data = new Map<string,string>();
+    const clipboardData = {getData:(key:string) => data.get(key) ?? "",setData:(key:string,value:string) => data.set(key,value)};
+    expect(dispatch(edit.input,"copy",{clipboardData})).toBe(true);
+    expect(data.get("text/plain")).toBe(turn.prompt);
+    expect(downloads).toEqual([]);
+    edit.form.querySelector<HTMLElement>(".session-queue-edit-close")!.click();
+    dispatch(draft.input,"paste",{clipboardData});
+    draft.input.value = turn.prompt; dispatch(draft.input,"input");
+    await vi.waitFor(() => expect(draft.strip.querySelectorAll(".session-image-tile")).toHaveLength(4));
+    expect(downloads).toEqual([base+"/image",base+"/attachment"]);
+    expect(draft.strip.querySelectorAll("img")).toHaveLength(1);
+    expect(draft.strip.textContent).toContain("notes.md");
+    expect(draft.strip.querySelector(".session-annotation-label")).not.toBeNull();
+    drag(draft.input,20);
+    expect(draft.selected()).toBe(true);
+    expect([draft.input.selectionStart,draft.input.selectionEnd]).toEqual([0,turn.prompt.length]);
+    dispatch(draft.input,"pointerdown");
+    expect(draft.selected()).toBe(false);
+    drag(draft.strip.querySelector<HTMLElement>(".session-image-remove")!,100);
+    expect(draft.selected()).toBe(false);
+    drag(draft.strip.querySelector<HTMLElement>(".session-file-label")!,100);
+    expect(draft.selected()).toBe(true);
+    draft.input.value = ""; dispatch(draft.input,"input");
+    expect(draft.selected()).toBe(false);
+    drag(draft.strip.querySelector("img")!,20,"mouse",60);
+    expect(draft.selected()).toBe(true);
+    expect(dispatch(draft.input,"copy",{clipboardData})).toBe(true);
+    expect(data.get("text/plain")).toBe("");
+  } finally { document.body.replaceChildren(); }
+});
+
+test("edits sent prompt attachments in isolation, cancels changes and submits only the chosen files and notes", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",status:"ready",project:{name:"project",root:"/project"},workspace};
+  const reference = {kind:"reference",source:{path:"src/index.ts"}};
+  const annotation = {kind:"annotation",source:{label:"Chat"},quote:"Question",note:"Before"};
+  const turn = {id:"original",status:"completed",timeline:[],prompt:"",editText:"",promptImages:["/one.png","/two.png"],
+    promptFiles:[{name:"keep.txt",url:"/attachment"}],promptQuotes:[reference,annotation]};
+  const requests: unknown[] = [];
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,head:turn.id,turns:[turn]};
+    if (url.pathname === base+"/prompt-edit") { requests.push(JSON.parse(String(init?.body))); return {status:"pending"}; }
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  const {document} = f, Event = document.defaultView!.Event;
+  try {
+    const open = () => {
+      document.querySelector<HTMLElement>(".session-edit-sent-message")!.click();
+      return document.querySelector<HTMLFormElement>(".session-sent-prompt-edit")!;
+    };
+    await vi.waitFor(() => expect(document.querySelector(".session-edit-sent-message")).not.toBeNull());
+    const draft = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    draft.value = "Keep this draft"; draft.dispatchEvent(new Event("input"));
+    const first = open();
+    expect(first.querySelectorAll(".session-image-tile")).toHaveLength(5);
+    for (const remove of first.querySelectorAll<HTMLButtonElement>(".session-image-remove")) remove.click();
+    expect(first.querySelector<HTMLButtonElement>(".session-queue-save")!.disabled).toBe(true);
+    first.querySelector<HTMLButtonElement>(".session-queue-edit-close")!.click();
+    const form = open();
+    expect(form.querySelectorAll(".session-image-open img")).toHaveLength(2);
+    expect(form.querySelectorAll(".session-file-label")).toHaveLength(3);
+    form.querySelector<HTMLElement>(".session-image-remove")!.click();
+    form.querySelector<HTMLElement>('[aria-label="移除 index.ts"]')!.click();
+    form.querySelector<HTMLElement>(".session-annotation-label")!.click();
+    const note = form.querySelector<HTMLTextAreaElement>(".session-edit-annotation")!;
+    expect(note.value).toBe("Before");
+    note.value = "After"; note.dispatchEvent(new Event("input"));
+    const paste = Object.assign(new Event("paste",{bubbles:true,cancelable:true}),{clipboardData:{files:[
+      new File(["image"],"picture.png",{type:"image/png"}),new File(["new"],"new.txt"),
+    ]}});
+    form.querySelector("textarea")!.dispatchEvent(paste);
+    expect(paste.defaultPrevented).toBe(true);
+    expect(form.querySelectorAll(".session-image-tile")).toHaveLength(5);
+    expect(document.querySelectorAll(".session-composer .session-image-tile")).toHaveLength(0);
+    form.dispatchEvent(new Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(requests).toEqual([expect.objectContaining({text:"",attachments:{
+      keepImages:[1],keepFiles:[0],images:["aW1hZ2U="],files:[{name:"new.txt",data:"bmV3"}],quotes:[{...annotation,note:"After"}],
+    }})]));
+    expect(draft.value).toBe("Keep this draft");
+    expect(form.querySelector<HTMLButtonElement>(".session-attach")!.disabled).toBe(true);
+    expect(document.querySelector(".session-prompt-quote .session-quote-note")!.textContent).toBe("Before");
+  } finally { document.body.replaceChildren(); }
+});
+
 test("edits a sent message at its bubble and refreshes the replacement branch without changing the draft", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = {id:"task-a",title:"Task",status:"ready",project:{id:"project",name:"project",root:"/project"},workspace};
@@ -5587,6 +6466,8 @@ test("edits a sent message at its bubble and refreshes the replacement branch wi
     draft.value = "Draft in progress"; draft.dispatchEvent(new Event("input"));
     control()!.click();
     const form = document.querySelector<HTMLFormElement>("[data-turn=original] .session-sent-prompt-edit")!;
+    expect(form.querySelector(".session-queue-save")?.textContent).toBe("发送");
+    expect(form.querySelector("p")).toBeNull();
     const input = form.querySelector("textarea")!;
     expect(input.value).toBe("Original");
     expect(control()!.hidden).toBe(true);
@@ -6357,6 +7238,92 @@ test.each([true,false])("ignored items stay readable but are excluded from searc
   f.document.body.replaceChildren();
 });
 
+test("Markdown highlight stays rendered, supports old text folds and switches to source Diff in one tab", async () => {
+  const html = '<article class="markdown-body"><h1 data-source-start="1" data-source-end="1">Title</h1>'
+    + '<p data-source-start="3" data-source-end="3">Changed <strong>text</strong></p>'
+    + '<blockquote data-source-start="4" data-source-end="4"><p data-source-start="4" data-source-end="4">Quote</p></blockquote>'
+    + '<ul data-source-start="5" data-source-end="6"><li data-source-start="5" data-source-end="5">Keep</li>'
+    + '<li data-source-start="6" data-source-end="6">Added</li></ul></article>';
+  const markdownChanges = [
+    {old:3,line:3,added:2,removed:1,previous:"<img src=x>"},
+    {old:5,line:6,added:1,removed:0,previous:""},
+    {old:6,line:8,added:0,removed:1,previous:"Removed"},
+  ];
+  const f = client(null,"notes.md",undefined, async url => ({ok:true,json:async () => {
+    const q = url.searchParams;
+    if (q.get("api") === "file") return {html,canTogglePreview:true,change:{path:"notes.md"},markdownChanges:q.has("markdownDiff") ? markdownChanges : undefined};
+    if (q.get("api") === "diff") return q.get("markdownDiff") === "1" ? {html,markdownChanges,canTogglePreview:true}
+      : {html:'<pre class="code git-diff"><code>Source</code></pre>',canTogglePreview:true};
+    return {entries:[],total:0,page:0,totalPages:1};
+  }}));
+  const button = (selector:string) => f.document.querySelector<HTMLButtonElement>(selector)!;
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector(".markdown-body")).not.toBeNull());
+    expect(f.document.querySelector(".markdown-diff")?.getAttribute("data-style")).toBe("file");
+    expect(f.document.querySelectorAll("workspace-markdown-rail .comparison-fold")).toHaveLength(2);
+    const removed = button('workspace-markdown-rail .comparison-fold[aria-controls="D6"]');
+    const deletion = f.document.querySelector<HTMLDetailsElement>("#D6")!;
+    removed.click();
+    expect(deletion.open).toBe(true);
+    const requests = f.fetcher.mock.calls.length;
+    button(".diff-highlight").click();
+    expect(f.document.querySelector(".markdown-diff")?.getAttribute("data-style")).toBe("diff");
+    expect(f.document.querySelector("#D6")).toBe(deletion);
+    expect(deletion.open).toBe(true);
+    expect(f.fetcher.mock.calls).toHaveLength(requests);
+    removed.click();
+    expect(deletion.open).toBe(false);
+    await vi.waitFor(() => expect(f.document.querySelector(".markdown-diff p[data-change=edit] strong")?.textContent).toBe("text"));
+    expect(f.document.querySelectorAll(".markdown-diff li[data-change=insert]")).toHaveLength(1);
+    expect(f.document.querySelector(".markdown-diff img, .markdown-diff ul[data-change]")).toBeNull();
+    const old = f.document.querySelector<HTMLDetailsElement>(".markdown-removal")!;
+    expect(old.querySelector("pre")?.textContent).toBe("<img src=x>");
+    expect(f.document.querySelectorAll(".markdown-removal")).toHaveLength(2);
+    expect(f.document.querySelector(".markdown-removal summary:not([hidden])")).toBeNull();
+    const rail = f.document.querySelector("article.markdown-diff > workspace-markdown-rail")!;
+    expect(rail.querySelectorAll("span[data-color=edit]")).toHaveLength(2);
+    expect(rail.querySelectorAll("span[data-color=insert]")).toHaveLength(1);
+    expect(rail.querySelectorAll("span[data-color=remove]")).toHaveLength(2);
+    const added = f.document.querySelector(".markdown-diff li[data-change=insert]")!;
+    const stripe = rail.querySelector<HTMLElement>("span[data-color=insert]")!;
+    rail.getBoundingClientRect = () => ({top:-40} as DOMRect);
+    f.document.querySelector(".markdown-diff > p")!.getBoundingClientRect = () => ({top:-24,bottom:-2} as DOMRect);
+    f.document.querySelector(".markdown-diff blockquote p")!.getBoundingClientRect = () => ({left:35,top:2,bottom:24} as DOMRect);
+    added.getBoundingClientRect = () => ({left:60,top:30,bottom:52} as DOMRect);
+    const observer = f.resizeObservers.find(o => o.target === rail.parentElement)!;
+    observer.fire();
+    expect(stripe.style.top).toBe("70px");
+    expect(stripe.style.height).toBe("22px");
+    added.getBoundingClientRect = () => ({left:60,top:48,bottom:92} as DOMRect);
+    observer.fire();
+    expect(stripe.style.top).toBe("88px");
+    expect(stripe.style.height).toBe("44px");
+    const previous = button('workspace-markdown-rail button[aria-controls="D3"]');
+    expect(previous.getAttribute("aria-label")).toContain("原第 3 行");
+    expect(previous.style.top).toBe("16px");
+    expect(previous.style.height).toBe("48px");
+    previous.click(); expect(old.open).toBe(true);
+    previous.click(); expect(old.open).toBe(false);
+    expect(f.location.searchParams.get("source")).toBe("0");
+    button(".diff-fold").click(); expect(old.open).toBe(true);
+    button(".diff-fold").click(); expect(old.open).toBe(false);
+    button(".toggle-file-preview").click();
+    await vi.waitFor(() => expect(f.document.querySelector(".git-diff")?.textContent).toBe("Source"));
+    button(".toggle-file-preview").click();
+    await vi.waitFor(() => expect(f.document.querySelector(".markdown-removal")).toBe(old));
+    previous.click();
+    button(".diff-highlight").click();
+    expect(rail.parentElement?.getAttribute("data-style")).toBe("file");
+    expect(f.document.querySelector(".markdown-removal")).toBe(old);
+    expect(old.open).toBe(true);
+    expect(deletion.open).toBe(false);
+    expect(button(".diff-fold").hidden).toBe(false);
+    previous.click(); expect(old.open).toBe(false);
+    expect(f.document.querySelector(".markdown-body h1")?.textContent).toBe("Title");
+    expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("toggles commit Markdown in one tab and restores the cached diff without reading the working tree", async () => {
   const commit = "a".repeat(40);
   const f = client(null,"",`http://localhost/workspace/token?path=/project&entry=build/README.md&kind=diff&commit=${commit}`,async url => ({ok:true,json:async () => {
@@ -6433,7 +7400,40 @@ test("toggles Markdown views in the same tab, restoring each view and the active
   } finally { restored.document.body.replaceChildren(); }
 });
 
-test("Diff expands deletions and File folds them until a block or all blocks are toggled manually", async () => {
+test.each([false,true])("only the hovered change block reveals its fold control in code and gutter (paged %s)", async paged => {
+  const patch = "diff --git a/file.ts b/file.ts\n@@ -1,6 +1,5 @@\n first\n-old\n-older\n+new\n+newer\n middle\n-removed\n last\n";
+  const html = renderGitFileDiff(patch,"first\nnew\nnewer\nmiddle\nlast\n");
+  const href = "http://localhost/workspace/token?path=/project&entry=file.ts&kind=diff&pane=files";
+  const preview = {html,canViewFile:true,...(paged ? {
+    sourceRange:{start:1,end:8,contextStart:1,contextEnd:8,total:8},
+    diffWindow:{revision:"v1",blocks:[[2,2,2,2,2,2],[5,1,5,0,7,1]],center:2},
+  } : {})};
+  const f = client(null,"",href,async url => ({ok:true,json:async () =>
+    url.searchParams.get("api") === "diff" ? preview : {entries:[],total:0,totalPages:1}}));
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelectorAll(".comparison-fold")).toHaveLength(2));
+    const hover = (selector:string, type = "pointerover") => {
+      document.querySelector(selector)!.dispatchEvent(new window.Event(type,{bubbles:true}));
+      return [...document.querySelectorAll(".comparison-fold")].map(button => button.classList.contains("block-hover"));
+    };
+    expect(hover("#D3 .diff-text")).toEqual([true,false]);
+    expect(hover("#L3 .diff-text")).toEqual([true,false]);
+    expect(hover(".workspace-code-gutter .line:nth-child(7) .diff-number")).toEqual([false,true]);
+    expect(hover("#L4")).toEqual([false,false]);
+    expect(hover("#D5")).toEqual([false,true]);
+    expect(hover(".workspace-comparison","pointerleave")).toEqual([false,false]);
+    const calls = f.fetcher.mock.calls.length;
+    const highlight = document.querySelector<HTMLButtonElement>(".diff-highlight")!;
+    highlight.click();
+    expect(document.querySelector(".workspace-comparison")?.getAttribute("data-style")).toBe("file");
+    expect(document.querySelectorAll('.comparison-fold[aria-expanded="true"]')).toHaveLength(2);
+    highlight.click();
+    expect(f.fetcher.mock.calls).toHaveLength(calls);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("openers choose initial folds and toggling highlights keeps every deletion in its current state", async () => {
   const patch = "diff --git a/file.ts b/file.ts\n@@ -1,5 +1,4 @@\n first\n-old\n+new\n middle\n-removed\n last\n";
   const html = renderGitFileDiff(patch,"first\nnew\nmiddle\nlast\n");
   const href = "http://localhost/workspace/token?path=/project&entry=file.ts&kind=diff&pane=files";
@@ -6455,13 +7455,13 @@ test("Diff expands deletions and File folds them until a block or all blocks are
     files.openFile("file.ts","file");
     check([false,false]);
     get(".diff-highlight").click();
-    check([true,true]);
-    get(".comparison-fold").click();
-    check([false,true]);
-    get(".diff-highlight").click();
     check([false,false]);
+    get(".comparison-fold").click();
+    check([true,false]);
+    get(".diff-highlight").click();
+    check([true,false]);
     files.openFile("file.ts","diff");
-    check([false,true]);
+    check([true,true]);
     get(".diff-fold").click();
     check([false,false]);
     get(".diff-highlight").click();
@@ -6528,9 +7528,9 @@ test("one Diff highlight toggle shares rows, folds and scope without a version o
     expect(get("#D2").hidden).toBe(true);
     expect(get("#D4").classList.contains("workspace-anchor")).toBe(true);
     toggle();
-    expect(get("#D4").hidden).toBe(true);
+    expect(get("#D4").hidden).toBe(false);
     toggle();
-    expect(get("#D4").hidden).toBe(true);
+    expect(get("#D4").hidden).toBe(false);
     chooseDiffScope(f.document,"staged");
     await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
     expect(get("#D4").hidden).toBe(false);
@@ -6609,7 +7609,11 @@ test("browses each address segment and restores the current file until a new fil
     expect(input().hidden).toBe(true);
     openSegment(0);
     await vi.waitFor(() => expect(options().map(option => option.textContent)).toEqual(["src","README.md"]));
+    const previous = options();
     openSegment(1);
+    expect(options()[0] === previous[0]).toBe(true);
+    expect(crumbs().getAttribute("aria-expanded")).toBe("true");
+    previous[1]!.click();
     await vi.waitFor(() => expect(options().map(option => option.textContent)).toEqual(["local-files","shared","index.ts"]));
     await click("shared");
     expect(crumbs().textContent).toBe("src/shared/");
@@ -6814,6 +7818,39 @@ test("opens an external Markdown file link at its line through the logged-in loc
     link.dispatchEvent(Object.assign(new f.document.defaultView!.Event("click", { bubbles: true, cancelable: true }), { button: 0 }));
     await vi.waitFor(() => expect(f.document.querySelector(".content-body #L2")?.textContent).toBe("second"));
     expect(f.history.state?.route.tab).toMatchObject({ path: "report.txt", hash: "#L2", source: "local-" + directory.id });
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("only the mounted sandbox can follow HTML links, keeping relative paths and fragments in the file tabs", async () => {
+  const f = client(null, "examples/one.html", undefined, async url => ({ ok: true, json: async () => {
+    if (url.searchParams.get("api") === "file") return {
+      html: '<iframe class="html-preview" src="http://localhost/workspace/token?api=render-html" sandbox="allow-scripts"></iframe>',
+    };
+    return { entries: [], total: 0, page: 0, totalPages: 1 };
+  } }));
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector(".content-body iframe.html-preview")).not.toBeNull());
+    const frame = f.document.querySelector(".content-body iframe")!, win = f.document.defaultView!, source = {};
+    Object.defineProperty(frame,"contentWindow",{value:source});
+    const port: { close: () => void; onmessage?: (event:{data:string}) => void } = { close: vi.fn() };
+    const connect = (sender: object, origin: string) => win.dispatchEvent(Object.assign(new win.Event("message"),{
+      data:"agentbot-workspace-html-links", source:sender, origin, ports:[port],
+    }));
+    connect({}, "null");
+    connect(source, "https://example.org");
+    expect(port.onmessage).toBeUndefined();
+    connect(source, "null");
+    expect(port.onmessage).toBeTypeOf("function");
+    const click = (data: string) => port.onmessage!({data});
+    click("javascript:alert(1)");
+    click("../../outside.txt");
+    expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
+    click("../guide%20page.html?view=docs#step-1");
+    await vi.waitFor(() => expect(f.history.state?.route.tab).toMatchObject({ path:"guide page.html", hash:"#step-1" }));
+    await vi.waitFor(() => expect(f.document.querySelector(".content-body iframe")?.getAttribute("src")).toMatch(/#step-1$/u));
+    expect(port.close).toHaveBeenCalledOnce();
+    click("stale.md");
+    expect(f.document.querySelectorAll(".file-tab")).toHaveLength(2);
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -8440,6 +9477,52 @@ test("saved right workspace collapse must be a boolean", async () => {
   expect(f.document.querySelector('.workspace-notice')!.textContent).toContain('面板折叠状态无效'); expect(f.document.querySelector('agentbot-workspace')!.getAttribute('data-files-collapsed')).toBe('false'); expect(f.files.dataset.view).toBe('list'); f.document.body.replaceChildren();
 });
 
+test.each(["file","diff","new"])("a collapsed %s explorer previews on mouse hover without persisting the overlay", async kind => {
+  const f = client(null,"","http://localhost/workspace/token?path=/project&entry=file.ts&kind="+(kind === "new" ? "file" : kind));
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const button = f.files.querySelector<HTMLButtonElement>(".toggle-explorer")!;
+    const pane = f.files.querySelector<HTMLElement>(".file-explorer")!;
+    const hover = (pointerType = "mouse") => button.onpointerenter!({pointerType} as PointerEvent);
+    const preview = () => f.files.hasAttribute("data-explorer-preview");
+    hover();
+    expect(preview()).toBe(false);
+    if (kind === "new") f.files.querySelector<HTMLButtonElement>(".new-tab")!.click();
+    else button.click();
+    const url = window.location.href, requests = f.fetcher.mock.calls.length;
+    hover("touch");
+    expect(preview()).toBe(false);
+    hover();
+    expect(preview()).toBe(true);
+    const main = f.files.querySelector<HTMLElement>(".file-main")!;
+    expect(pane.style.width).toMatch(/px$/);
+    expect(main.style.getPropertyValue("--explorer-preview-width")).toBe(pane.style.width);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+    button.onpointerleave!({pointerType:"mouse"} as PointerEvent);
+    pane.onpointerenter!({pointerType:"mouse"} as PointerEvent);
+    await new Promise(resolve => setTimeout(resolve,180));
+    expect(preview()).toBe(true);
+    pane.onpointerleave!({pointerType:"mouse"} as PointerEvent);
+    await vi.waitFor(() => expect(preview()).toBe(false));
+    expect(window.location.href).toBe(url);
+    expect(f.fetcher.mock.calls).toHaveLength(requests);
+    hover();
+    window.dispatchEvent(Object.assign(new window.Event("keydown"),{key:"Escape"}));
+    expect(preview()).toBe(false);
+    hover();
+    button.click();
+    expect(preview()).toBe(false);
+    expect(button.getAttribute("aria-pressed")).toBe("true");
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    button.click();
+    Object.defineProperty(window,"innerWidth",{value:390,configurable:true});
+    hover();
+    expect(preview()).toBe(false);
+  } finally { f.files.closest("agentbot-workspace")?.remove(); }
+});
+
 test.each(["file", "diff"])("the explorer toggle belongs to the %s toolbar, not the tab strip, and survives cached switches", async kind => {
   const f = client(null, "", "http://localhost/workspace/token?path=/project&entry=file.ts&kind=" + kind); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const button = f.document.querySelector(".toggle-explorer") as HTMLButtonElement, toolbar = f.document.querySelector(".content-toolbar")!;
@@ -9316,6 +10399,37 @@ test("opens distant line addresses and restores same-file history without a rang
   f.document.body.replaceChildren();
 });
 
+test("wrap maps visual rows back to source positions between unloaded ranges", async () => {
+  const sourceRange = {start:11,end:13,total:23};
+  const rows = [11,12,13].map(n =>
+    `<span class="line" id="L${n}"><a class="line-number">${n}</a><span class="line-text">line ${n}</span></span>`);
+  const html = `<pre class="code"><code>${rows.join("")}</code></pre>`;
+  const f = client(null,"file.ts",undefined,async input => ({
+    ok:true,json:async () => input.searchParams.get("api") === "file" ? {html,sourceRange} : {entries:[],total:0,totalPages:1},
+  }));
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelector(".workspace-code-gutter")).not.toBeNull());
+    document.querySelector(".workspace-code-gutter .line-number")!.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
+    document.querySelector<HTMLButtonElement>(".workspace-reference-menu button:has(kbd)")!.click();
+    const measure = (selector:string,top:number,height:number) =>
+      Object.defineProperty(document.querySelector(selector)!,"getBoundingClientRect",{value:() => ({top,height,bottom:top+height})});
+    measure(".workspace-code-layout",-100,545);
+    measure("#L11",92,23);
+    measure("#L12",115,115);
+    measure("#L13",230,23);
+    const files = f.files as typeof f.files & {
+      sourceGeometry(range: typeof sourceRange): {lineAt(y:number):number;yAt(line:number):number};
+    };
+    const geometry = files.sourceGeometry(sourceRange);
+    expect(geometry.lineAt(8)).toBeCloseTo(1);
+    expect(geometry.lineAt(215+4*23)).toBeCloseTo(12.8);
+    expect(geometry.yAt(13)).toBeCloseTo(330);
+    expect(geometry.yAt(24)).toBeCloseTo(537);
+    for (const line of [5,11,12.75,13,16,22]) expect(geometry.lineAt(geometry.yAt(line))).toBeCloseTo(line);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("automatically pages Diff rows near either edge and when dragging to the end without changing the track or history", async () => {
   const root = directory(); git(root,"init");
   const preview = await WorkspaceDiffPreview.create(root,"","line\n".repeat(12_000));
@@ -9336,7 +10450,8 @@ test("automatically pages Diff rows near either edge and when dragging to the en
     content.dispatchEvent(new f.document.defaultView!.Event("scroll"));
     await vi.waitFor(() => expect(content.querySelector("#L"+expected)).toBeTruthy(),{timeout:3000});
     expect(content.scrollTop).toBeCloseTo(top);
-    expect(content.querySelector<HTMLElement>(".workspace-source-window")!.style.getPropertyValue("--source-total-lines")).toBe("12000");
+    const layout = content.querySelector<HTMLElement>(".workspace-code-layout.workspace-windowed-code")!;
+    expect(layout.querySelector<HTMLElement>(".workspace-source-window")!.style.getPropertyValue("--source-total-lines")).toBe("12000");
   };
   await scroll(470,800);
   await scroll(11_970,12_000);
@@ -9625,7 +10740,7 @@ test("pins tabs in a separate icon rail, restores the pin on reload and keeps it
     const context = (label: string) => {
       tab.dispatchEvent(new f.document.defaultView!.Event("contextmenu",{bubbles:true,cancelable:true}));
       expect(menu.hidden).toBe(false);
-      expect(menu.textContent).toBe(label);
+      expect([...menu.children].map(item => item.textContent)).toEqual([label,"关闭右侧标签页","关闭其他标签页"]);
       (menu.firstElementChild as HTMLButtonElement).click();
     };
     const historyLength = f.history.length;
@@ -9664,9 +10779,80 @@ test("pins tabs in a separate icon rail, restores the pin on reload and keeps it
     Object.defineProperty(menu,"getBoundingClientRect",{value:bounds});
     Object.defineProperty(selected,"getBoundingClientRect",{value:bounds});
     selected.dispatchEvent(new reloaded.document.defaultView!.Event("contextmenu",{bubbles:true,cancelable:true}));
-    expect(menu.textContent).toBe("Unpin");
+    expect([...menu.children].map(item => item.textContent)).toEqual(["Unpin","Close Tabs to the Right","Close Other Tabs"]);
+    expect(menu.querySelectorAll("button:disabled")).toHaveLength(2);
     await vi.waitFor(() => expect(reloaded.files.controllers.size).toBe(0));
   } finally { reloaded.document.body.replaceChildren(); }
+});
+
+function tabMenu(document: Document, path: string) {
+  const tab = document.querySelector<HTMLElement>('[data-tab-path="'+path+'"]')!;
+  const menu = document.querySelector<HTMLElement>(".workspace-reference-menu")!;
+  const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
+  for (const node of [tab,menu]) Object.defineProperty(node,"getBoundingClientRect",{configurable:true,value:bounds});
+  tab.dispatchEvent(new document.defaultView!.Event("contextmenu",{bubbles:true,cancelable:true}));
+  expect(menu.hidden).toBe(false);
+  const item = (label: string) => [...menu.querySelectorAll("button")].find(button => button.textContent === label)!;
+  return {pin:menu.querySelector("button")!,right:item("关闭右侧标签页"),others:item("关闭其他标签页")};
+}
+
+test("closes tabs relative to the context tab, preserving pins, the surviving view and saved history", async () => {
+  const f = client();
+  try {
+    const files = f.files as typeof f.files & {openFile(path:string,kind:string):void};
+    const paths = () => [...f.document.querySelectorAll<HTMLElement>(".file-tab [role=tab]")].map(tab => tab.dataset.tabPath);
+    for (const path of ["left.ts","target.ts","right.ts","pinned.ts"]) {
+      files.openFile(path,path === "target.ts" ? "diff" : "file");
+      await vi.waitFor(() => expect(files.controllers.size).toBe(0));
+    }
+    tabMenu(f.document,"pinned.ts").pin.click();
+    files.openFile("https://example.invalid/","web");
+    const frame = f.document.querySelector(".workspace-frame")!;
+    f.document.querySelector<HTMLButtonElement>(".new-tab")!.click();
+    files.openFile("left.ts","file");
+    const preview = f.document.querySelector(".content-body")!.firstElementChild;
+    const length = f.history.length;
+    const menu = () => tabMenu(f.document,"target.ts");
+    menu().right.click();
+    expect(paths()).toEqual(["pinned.ts","left.ts","target.ts"]);
+    expect(frame.isConnected).toBe(false);
+    expect(f.document.querySelector(".content-body")!.firstElementChild).toBe(preview);
+    expect(f.history.state!.route.tab?.path).toBe("left.ts");
+    const {right,others} = menu();
+    expect(right.disabled).toBe(true);
+    expect(others.disabled).toBe(false);
+    others.click();
+    expect(paths()).toEqual(["pinned.ts","target.ts"]);
+    expect(f.history.state!.route.tab?.path).toBe("target.ts");
+    expect(f.history.length).toBe(length);
+    expect(menu().others.disabled).toBe(true);
+    const saved = JSON.parse(decodeURIComponent(f.document.defaultView!.location.hash.slice(11)));
+    expect(saved.tabs.map((tab:{path:string}) => tab.path)).toEqual(["target.ts","pinned.ts"]);
+    tabMenu(f.document,"pinned.ts").right.click();
+    expect(paths()).toEqual(["pinned.ts"]);
+    expect(f.history.state!.route.tab?.path).toBe("pinned.ts");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("closing other tabs respects terminal shutdown and keeps a failed terminal available", async () => {
+  const f = client(null,"file.ts");
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    f.document.querySelector<HTMLButtonElement>(".new-tab")!.click();
+    f.fetcher.mockImplementationOnce(async () => ({ok:true,json:async () => ({url:"http://localhost/terminal/Abcd1234"})}));
+    f.document.querySelector<HTMLElement>("[data-launch=terminal]")!.click();
+    await vi.waitFor(() => expect(f.document.querySelector(".workspace-terminal-frame")).not.toBeNull());
+    const frame = f.document.querySelector(".workspace-terminal-frame")!;
+    const close = vi.fn(async () => {}).mockRejectedValueOnce(new Error("busy"));
+    Object.defineProperty(frame,"contentWindow",{value:{agentbotCloseWorkspaceTerminal:close,postMessage:vi.fn()}});
+    tabMenu(f.document,"file.ts").others.click();
+    await vi.waitFor(() => expect(f.document.querySelector<HTMLElement>('.file-tab[data-kind="terminal"] .close-tab')!.dataset.tooltip).toContain("busy"));
+    expect(frame.isConnected).toBe(true);
+    tabMenu(f.document,"file.ts").others.click();
+    await vi.waitFor(() => expect(frame.isConnected).toBe(false));
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(f.history.state!.route.tab?.path).toBe("file.ts");
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("expanding the tab strip preserves its left edge until the rightmost tab is reached", async () => {

@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import type { Logger } from "pino";
 import type { AgentRuntime, RemoteSessionSummary } from "../runtime/types.js";
-import type { SessionRecord } from "../state/StateStore.js";
+import type { SessionRecord, StateStore } from "../state/StateStore.js";
 import { createTurnViewState, hydrateTurnViewState } from "../presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
 
-export type WorkspaceAppServer = Pick<AgentRuntime, "listRemoteSessions" | "readRemoteHistoryPage" | "readRemoteTurn">;
+export type WorkspaceAppServer = Pick<AgentRuntime, "listRemoteSessions" | "readRemoteHistoryPage" | "readRemoteTurn" | "readRemoteSession" | "getAgentFamily">;
 export type ExternalSession = SessionRecord & { remoteSessionId: string; external: true; preview?: string };
 type Catalogue = {
   agent: string;
@@ -27,7 +27,7 @@ function externalSession(agentName: string, remote: RemoteSessionSummary, archiv
   return {
     external: true, localSessionId: "app_" + digest, remoteSessionId: remote.id, contextKey: "", runtimeKind: "codex",
     agentName, cwd: remote.cwd, title: remote.title || remote.preview || remote.id, preview: remote.preview,
-    modelProvider: remote.modelProvider, model: remote.model, reasoningEffort: remote.reasoningEffort,
+    modelProvider: remote.modelProvider, model: remote.model, reasoningEffort: remote.reasoningEffort, permissionMode: remote.permissionMode,
     createdAt: timestamp(remote.createdAt), updatedAt: timestamp(remote.recencyAt ?? remote.updatedAt ?? remote.createdAt),
     status: archived ? "closed" : remote.status === "active" ? "running" : remote.status === "error" ? "failed" : "ready",
   };
@@ -37,7 +37,7 @@ function externalSession(agentName: string, remote: RemoteSessionSummary, archiv
 // never registers a local task, subscribes to a writer, or changes a chat binding.
 export class WorkspaceAppServerSessions {
   private readonly catalogues = new Map<boolean, Catalogue[]>();
-  private readonly cursors = new Map<string, string>();
+  private readonly cursors = new Map<string, { cursor: string; before?: string }>();
   private readonly details = new Map<string, TurnViewState>();
   private closed = false;
 
@@ -144,30 +144,78 @@ export class WorkspaceAppServerSessions {
     }
   }
 
-  async history(task: ExternalSession, before?: string) {
+  supportsChat(task: SessionRecord) {
+    return Boolean(task.remoteSessionId && task.status !== "closed"
+      && this.servers.get(task.agentName)?.getAgentFamily?.() === "codex");
+  }
+
+  private async readPage(task: SessionRecord, cursor?: string) {
     const runtime = this.servers.get(task.agentName);
-    if (!runtime?.readRemoteHistoryPage) throw new Error("当前 Agent 不支持读取历史。");
-    const key = (turn: string) => task.localSessionId + ":" + turn;
-    const cursor = before && this.cursors.get(key(before));
-    if (before && !cursor) return;
-    let next = cursor;
+    if (!runtime?.readRemoteHistoryPage || !task.remoteSessionId) throw new Error("当前 Agent 不支持读取历史。");
     const seen = new Set<string>();
-    do {
-      if (next) seen.add(next);
-      const page = await runtime.readRemoteHistoryPage(task.remoteSessionId, { cursor: next, limit: 4 });
-      next = page.nextCursor || undefined;
-      if (next && seen.has(next)) throw new Error("App Server 重复返回了同一页对话。");
+    for (;;) {
+      if (cursor) seen.add(cursor);
+      const page = await runtime.readRemoteHistoryPage(task.remoteSessionId, { cursor, limit: 4 });
+      if (page.nextCursor && seen.has(page.nextCursor)) throw new Error("App Server 重复返回了同一页对话。");
+      cursor = page.nextCursor || undefined;
+      if (!page.turns.length && cursor) continue;
       const turns = page.turns.map(turn => {
-        const state = hydrateTurnViewState(createTurnViewState(task.localSessionId, turn.turnId, turn.startedAt ?? 0,
-          task.title, undefined, task.cwd), turn);
+        const state = hydrateTurnViewState(createTurnViewState(task.localSessionId, turn.turnId, turn.startedAt ?? 0, task.title,
+          undefined, task.cwd), turn);
         if (turn.inProgress) state.status = "running";
-        this.details.set(key(turn.turnId), state);
         return state;
       });
-      while (this.details.size > 32) this.details.delete(this.details.keys().next().value!);
-      if (turns.length && next) this.cursors.set(key(turns.at(-1)!.turnId), next);
-      if (turns.length || !next) return { turns, more: Boolean(next) };
-    } while (next);
+      return { turns, cursor };
+    }
+  }
+
+  // Save only the first page on attachment. Older turns stay paged across restarts.
+  async importPage(store: StateStore, task: SessionRecord, before?: string, register?: () => SessionRecord) {
+    const key = task.localSessionId;
+    const previous = before ? store.getTaskMetadata(key, "codex-history", before) : undefined;
+    if (before && !previous) return;
+    const { turns, cursor } = await this.readPage(task, previous);
+    if (before && store.getTaskMetadata(key, "codex-history", before) !== previous) return;
+    const local = register ? register() : store.getSession(key);
+    if (!local?.remoteSessionId || local.remoteSessionId !== task.remoteSessionId) return;
+    const head = turns[0], tail = turns.at(-1);
+    if (head && tail) {
+      // An old inProgress event is never evidence of a locally owned running turn.
+      for (const state of turns) if (state.status === "running") state.status = "cancelled";
+      store.importCompletedTurnHistory({ localSessionId: key, contextKey: local.contextKey, agentName: task.agentName,
+        remoteSessionId: local.remoteSessionId, turns: turns.reverse().map(snapshot => ({
+          turnId: snapshot.turnId, snapshot, updatedAt: new Date(snapshot.completedAt ?? snapshot.startedAt).toISOString(),
+        })) });
+      if (before) store.saveTurnParent(before, key, head.turnId);
+      else store.updateRuntimeSession(key, { lastTurnId: head.turnId, lastTurnStatus: head.status });
+      if (cursor) store.setTaskMetadata(key, "codex-history", tail.turnId, cursor);
+    }
+    if (before) store.removeTaskMetadata(key, "codex-history", before);
+  }
+
+  // A browser may have paged further back before the first message was sent.
+  // Fill only the gap between that known cursor and the stored conversation.
+  async bridgeHistory(store: StateStore, task: SessionRecord, before: string) {
+    const missing = new Set<string>();
+    let current = before;
+    while (!store.getTaskMetadata(task.localSessionId, "codex-history", current)) {
+      const prior = this.cursors.get(task.localSessionId + ":" + current)?.before;
+      if (!prior || missing.has(prior)) return;
+      missing.add(prior);
+      current = prior;
+    }
+    for (const turn of [...missing].reverse()) await this.importPage(store, task, turn);
+  }
+
+  async history(task: ExternalSession, before?: string) {
+    const key = (turn: string) => task.localSessionId + ":" + turn;
+    const cursor = before && this.cursors.get(key(before))?.cursor;
+    if (before && !cursor) return;
+    const { turns, cursor: next } = await this.readPage(task, cursor);
+    for (const state of turns) this.details.set(key(state.turnId), state);
+    while (this.details.size > 32) this.details.delete(this.details.keys().next().value!);
+    if (turns.length && next) this.cursors.set(key(turns.at(-1)!.turnId), { cursor: next, before });
+    return { turns, more: Boolean(next) };
   }
 
   async detail(task: ExternalSession, turnId: string) {
