@@ -50,7 +50,7 @@ export interface Expedition {
 }
 export function route(s: Life, calls?: Skill[]) {
   const w = s.world;
-  if (!["play", "explore", "travel"].includes(s.action)) {
+  if (s.action !== "play") {
     delete w.outing;
     return;
   }
@@ -62,7 +62,7 @@ export function route(s: Life, calls?: Skill[]) {
     ? [destinations[start], "inspect", "sketch"]
     : ["pack", destinations[start], "inspect", destinations[(start + 1) % destinations.length], "sketch"];
   const city = w.places.find((p) => p.id === w.here);
-  if (s.action !== "travel" && city?.pausedTrip) {
+  if (city?.pausedTrip) {
     const trip = city.pausedTrip;
     delete city.pausedTrip;
     if (!calls) {
@@ -71,13 +71,13 @@ export function route(s: Life, calls?: Skill[]) {
     }
   }
   const tree = city?.tree;
-  if (s.action !== "travel" && w.here && tree && day(tree.watered, s.zone) !== day(s.at, s.zone))
+  if (w.here && tree && day(tree.watered, s.zone) !== day(s.at, s.zone))
     path.splice(-1, 0, "plant");
-  else if (s.action !== "travel") {
+  else {
     const next = nextProject(city);
     if (next && projectReady(s,next,s.at)) path.splice(-1, 0, next);
   }
-  if (s.action !== "travel") path.push("return");
+  path.push("return");
   const outing: Expedition = { action: s.action, until: s.until, calls: calls ?? path, index: 0, seen: [] };
   w.outing = outing;
   return outing;
@@ -92,7 +92,7 @@ export function expeditionStatus(s: Life) {
     index,
     until,
     labels: calls.map((key) => skills[key]),
-    label: next ? skills[next] : "在车上翻看旅行手帐",
+    label: next ? skills[next] : "在整理散步手帐",
   };
 }
 export function exploreNearby(s: Life, at: number, calls?: Skill[]) {
@@ -101,7 +101,6 @@ export function exploreNearby(s: Life, at: number, calls?: Skill[]) {
     s.energy < 25 ||
     s.food < 32 ||
     s.paused ||
-    (s.world.journey && s.world.journey.phase !== "stay") ||
     [
       "camp",
       "work",
@@ -111,8 +110,7 @@ export function exploreNearby(s: Life, at: number, calls?: Skill[]) {
       "tea",
       "music",
       "shelter",
-      "pack",
-      "travel",
+      "christmas",
       "tend",
       "craft",
       "make",
@@ -120,7 +118,7 @@ export function exploreNearby(s: Life, at: number, calls?: Skill[]) {
     ].includes(s.action)
   )
     return false;
-  s.action = s.world.journey ? "explore" : "play";
+  s.action = "play";
   s.until = at + 15 * 60000;
   delete s.world.outing;
   route(s, calls);
@@ -204,9 +202,7 @@ export function advanceStep(
     stops.join("和") +
     "。" +
     (o.seen.includes("sketch")
-      ? s.action === "travel"
-        ? "我把沿途的风景画在车票背面。"
-        : "我把沿途的风景画进了手帐。"
+      ? "我把沿途的风景画进了手帐。"
       : o.seen.includes("inspect")
         ? "凑近看了看，熟悉的路也有新细节。"
         : "记住了这条路，想再来看看。");
@@ -216,10 +212,8 @@ export function advanceStep(
   s.world.walks = (s.world.walks ?? 0) + 1;
   const fact = { at, kind: "outing-" + o.until, text: note, activity: "外出探险" };
   trace(s, fact);
-  if (s.action !== "travel") {
-    s.action = s.away ? "visit" : "home";
-    s.until = at + 10 * 60000;
-    delete s.world.outing;
-  }
+  s.action = "home";
+  s.until = at + 10 * 60000;
+  delete s.world.outing;
   return [...facts, fact];
 }

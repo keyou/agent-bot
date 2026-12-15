@@ -12,13 +12,7 @@ import { checkCode, scene, StageManager, routine, workshop, inventory } from "..
 const now = new Date(2026, 11, 12, 9).getTime();
 const city = "private-town",
   page = "window01";
-const context = {
-  city,
-  towns: [
-    { id: city, title: "任务一", score: 1 },
-    { id: "town-2", title: "新城", score: 2 },
-  ],
-};
+const context = { city };
 const view = scene.parse({
   size: [1200, 800],
   feet: [250, 901],
@@ -46,7 +40,7 @@ const code = routine.parse([
 ]);
 function setup() {
   const s = createLife(now, 32);
-  discover(s, context, now, true);
+  discover(s, context, now);
   const stage = new StageManager();
   stage.renew(page, city, now, true, true);
   return { s, stage };

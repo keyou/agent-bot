@@ -61,10 +61,18 @@
       this.pet = pet;
       this.panel = new window.AgentBotPetPanel(this);
       this.sill = new window.AgentBotPetWindowsill(this);
+      this.decorations = new window.KakaDecorations(this);
       this.shelf = new window.KakaShelf(this);
       this.habitat = new window.AgentBotHabitat(this);
       this.terrain = new window.KakaTerrain(this);
-      this.page = window.crypto?.getRandomValues?.(new Uint32Array(4)).join('-');
+      // A refresh keeps this page's identity. A new tab can inherit a copy
+      // of sessionStorage, so never reuse its ID on a normal navigation.
+      const pageKey = 'agentbot-pet-page';
+      const reload = window.performance?.getEntriesByType?.('navigation')[0]?.type === 'reload';
+      const previous = reload && pet.read(pageKey, '', 'sessionStorage');
+      this.page = previous && /^[0-9-]{8,64}$/.test(previous)
+        ? previous : window.crypto?.getRandomValues?.(new Uint32Array(4)).join('-');
+      if (this.page) pet.save(pageKey, this.page, 'sessionStorage');
       this.claim = true;
       this.activeAt = Date.now();
       this.serial = 0;
@@ -157,8 +165,9 @@
       this.pet.node.toggleAttribute('data-elsewhere', !yes || !!this.elsewhere);
       this.pet.syncArt();
     }
-    locationChanged() {
+    locationChanged(received = false) {
       if (this.currentCity !== this.city) {
+        this.entering = true;
         this.imprints.clear();
         this.currentCity = this.city;
         this.revision++;
@@ -169,15 +178,15 @@
         this.shop = null;
         if (this.local?.id !== this.city) this.local = undefined;
         const pet = this.pet;
-        pet.endShow();
-        pet.action = pet.perch = pet.dock = pet.route = null;
-        pet.world.clear();
-        this.habitat.clear();
-        this.habitat.scene = null;
+        pet.switchTask();
+        pet.world.resetScene();
+        this.habitat.resetScene();
         this.next = 0;
         pet.invalidate();
       }
-      const elsewhere = !!(this.city && this.state?.world?.here && this.city !== this.state.world.here);
+      // The previous task's snapshot is still current until the new city's first response.
+      if (received) this.entering = false;
+      const elsewhere = !!(!this.entering && this.city && this.state?.world?.here && this.city !== this.state.world.here);
       if (elsewhere && !this.elsewhere) this.pet.endShow();
       if (!elsewhere && this.elsewhere) this.pet.nextPlay = this.pet.clock + 1;
       this.elsewhere = elsewhere;
@@ -231,11 +240,9 @@
               ? this.terrain.encode()
               : undefined,
           enter,
-          refresh: !this.refreshed || Date.now() - this.refreshed > 900000,
           active: document.hasFocus?.() !== false && Date.now() - this.activeAt < 60000,
         });
         if (pet.abort.signal.aborted) return;
-        if (!this.refreshed || Date.now() - this.refreshed > 900000) this.refreshed = Date.now();
         if (city !== this.city || revision !== this.revision || this.serial !== serial) return;
         if (document.hidden) {
           if (data.presence?.resident) this.request({ op: 'release' }).catch(() => {});
@@ -298,7 +305,7 @@
         if (data.workshop.count !== this.shop?.count) this.habitat.changed = true;
         this.shop = data.workshop;
       }
-      if (s.action === 'work') {
+      if (s.action === 'work' || (s.action === 'christmas' && !this.pet.show?.manual)) {
         this.cue = null;
         if (this.pet.show) this.pet.endShow();
       } else if (!this.visitor && ('cue' in data || data.presence)) {
@@ -331,12 +338,13 @@
       this.state = s;
       this.imprints.reconcile(s.pack);
       this.pet.syncEffects(data.prefs);
+      this.decorations.update();
       this.panel.updateWeather(data);
       if (data.local) this.local = data.local;
-      this.locationChanged();
+      this.locationChanged(true);
       this.shelf.receive(data.local || data.shelf);
       this.pet.updateHeader();
-      if (this.habitat.enabled || this.pet.quiet || this.pet.hidden) this.pet.invalidate();
+      if (this.habitat.backgroundEnabled || this.pet.quiet || this.pet.hidden) this.pet.invalidate();
       this.pet.node.setAttribute('aria-label', 'kaka · ' + s.label + '，右键打开设置');
       this.pet.node.title = 'kaka · ' + this.activityLabel + ' · ' + (this.atelier?.busy ? this.creationDetail : s.reason);
       this.pet.node.dataset.routine = s.action;
@@ -372,7 +380,6 @@
       if (this.visitor) return '正在别的窗口玩耍';
       if (this.atelier?.busy) return this.creationLabel;
       if (this.pet.show?.directive) return this.pet.show.directive.label;
-      if (this.elsewhere) return '在另一座城市 · ' + this.state.label;
       const step = this.pet.show?.journeyStep;
       if (step) {
         const title = window.AgentBotPetBehavior.get('goal', step.actual)?.label;
@@ -611,6 +618,20 @@
       )
         p.outfit = 'explorer';
       if (!pet.action && !pet.show && !pet.route) p.beat = (pet.clock / 5) % 1;
+      const job = s.christmas?.job;
+      if (s.christmas && !this.resting && !pet.show && !pet.route && (job || s.christmas.day >= 24)) {
+        p.outfit = job?.dish && job.making ? 'chef' : 'yuletide';
+        p.body = 'padded';
+        if (p.act === 'festive' && job) {
+          p.craft = this.sill.canvas;
+          p.tasting = job.dish && !job.making;
+          p.lookX = .6;
+          p.lookY = .85;
+          p.tilt = .09 * Math.sin(pet.clock * 3);
+          p.stitch = job.kind === 'stocking' || job.kind === 'coat';
+          p.lean = .04 * Math.sin(pet.clock * (p.stitch ? 6 : 3));
+        }
+      }
       if (p.act === 'eat') {
         p.food = s.yard?.crops.some((c) => c.count) && !s.away ? 'rice' : 'cookie';
         if (s.action === 'tea' || s.weather?.shelter === 'heat') p.food = 'melon';
@@ -629,6 +650,13 @@
       if (!this.state || this.pet.quiet || this.pet.route || this.pet.drag) return;
       if (this.atelier?.busy) return this.atelier.step > 2 ? 'work' : 'sketch';
       if (this.resting) return 'sleep';
+      const job = this.state.christmas?.job;
+      if (job) {
+        if (!job.making && job.kind === 'broom') return 'broom';
+        if (!job.install && !job.making && job.kind === 'chimes') return 'music';
+        if (!job.making && job.kind === 'coat') return 'joy';
+        return 'festive';
+      }
       if (this.walking) return 'look';
       return (
         {
@@ -647,8 +675,6 @@
           meal: 'eat',
           tend: 'look',
           garden: 'look',
-          pack: 'box',
-          travel: 'sketch',
           icons: 'lens',
           digits: 'lens',
         }[this.state.action] || 'idle'
@@ -658,6 +684,12 @@
       const pet = this.pet,
         s = this.state;
       if (!s || s.action === 'work' || this.elsewhere || this.visitor || this.submitting || this.atelier?.busy) return;
+      if (s.action === 'christmas') {
+        this.next = pet.clock + 2;
+        pet.nextPlay = this.next;
+        if (!this.decorations.settle()) this.sill.settle();
+        return;
+      }
       // A temporary weather effect can arrive between server updates. Keep
       // feeding appointments, but let optional trips wait until it clears.
       const sheltered = window.KakaPiece.air(this).shelter;
@@ -718,7 +750,6 @@
         }
       }
       const tasks = {
-        pack: ['box'],
         shelter: [s.weather?.shelter === 'heat' ? 'eat' : 'coffee'],
         tea: [s.weather?.feels >= 30 ? 'eat' : 'coffee'],
         music: ['music'],
@@ -728,7 +759,6 @@
         craft: ['laptop', 'work'],
         home: ['box', 'broom'],
         meal: ['eat'],
-        travel: ['sketch', 'look'],
         icons: ['lens'],
         digits: ['lens'],
       };

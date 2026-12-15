@@ -180,7 +180,11 @@
       document.addEventListener('scroll', this.scroll, { capture: true, passive: true, signal });
       window.addEventListener('resize', this.scroll, { signal });
       if (window.MutationObserver) {
-        this.watch = new window.MutationObserver(this.invalidate);
+        this.watch = new window.MutationObserver((records) => {
+          this.invalidate();
+          if (records.some((r) => r.attributeName === 'data-task-sidebar' || r.attributeName === 'data-explorer-preview'))
+            this.pet.invalidate();
+        });
         this.watch.observe(this.pet.app, {
           childList: true,
           subtree: true,
@@ -192,6 +196,8 @@
             'data-pane',
             'data-view',
             'data-explorer-collapsed',
+            'data-explorer-preview',
+            'data-task-sidebar',
             'data-sidebar-collapsed',
           ],
         });
@@ -657,7 +663,6 @@
     }
     draw(art, now) {
       const c = art.c;
-      const route = this.pet.show?.plan?.legs || [];
       c.save();
       for (const o of this.objects.values())
         if (!o.row && ['icon', 'digit', 'rail', 'input'].includes(o.type)) {
@@ -668,23 +673,27 @@
           c.fillRect(right - 1 - d, top + 2, 2 * d, 1);
           c.fillRect(right - 1, top + 2 - d, 1, 2 * d);
         }
+      c.restore();
+    }
+    drawRoute(art, route) {
+      const c = art.c;
+      c.save();
       c.globalAlpha = 0.8;
-      c.strokeStyle = '#ffdc8c';
+      c.strokeStyle = art.dark ? '#ffdc8c' : '#a87343';
       c.lineWidth = 1.4;
       c.setLineDash([3, 5]);
-      if (this.trails)
-        for (const l of route) {
-          const a = l.a?.read(),
-            b = l.b.read();
-          if (!a || !b) continue;
-          const y = a.y + 0.455 * a.size,
-            end = b.y + 0.455 * b.size;
-          c.beginPath();
-          c.moveTo(a.x, y);
-          if (l.mode === 'hop') c.quadraticCurveTo((a.x + b.x) / 2, min(y, end) - 34, b.x, end);
-          else c.lineTo(b.x, end);
-          c.stroke();
-        }
+      for (const l of route) {
+        const a = l.a?.read(),
+          b = l.b.read();
+        if (!a || !b) continue;
+        const y = a.y + 0.455 * a.size,
+          end = b.y + 0.455 * b.size;
+        c.beginPath();
+        c.moveTo(a.x, y);
+        if (l.mode === 'hop') c.quadraticCurveTo((a.x + b.x) / 2, min(y, end) - 34, b.x, end);
+        else c.lineTo(b.x, end);
+        c.stroke();
+      }
       c.restore();
     }
   }

@@ -156,7 +156,7 @@ export function finishShift(s: Life, job: Shift, at: number) {
   if (job.step === recipe.steps) {
     if (job.kind === "stone" || job.kind === "wood") {
       if (at - (c.lastGather ?? -Infinity) < 20 * 60000) return false;
-      if (!gather(s, job.kind, equipped(s, "cart", at) ? 3 : 2, at)) return false;
+      if (!gather(s, job.kind, equipped(s, "cart", at) || equipped(s, "sleigh", at) ? 3 : 2, at)) return false;
       if (tree) picked(tree, at);
       c.lastGather = at;
     } else {
@@ -172,7 +172,7 @@ export function finishShift(s: Life, job: Shift, at: number) {
     if (job.step < recipe.steps) tree.cuts = job.step;
   } else (c.batches ??= {})[job.kind] = job.step === recipe.steps ? 0 : job.prospect?.found ? surveys : job.step;
   c.lastBatch = at;
-  const lit = conditions(s, at).night && equipped(s, "lantern", at);
+  const lit = conditions(s, at).night && (equipped(s, "lantern", at) || equipped(s, "yuleTree", at));
   s.stamina = (s.stamina ?? 90) - ((c.servicedUntil ?? 0) > at || lit ? 0.25 : 0.5);
   if (job.step === recipe.steps && equipped(s, "tent", at)) s.stamina = Math.min(100, s.stamina + 1);
   if (job.step % 8 === 0) s.energy--;

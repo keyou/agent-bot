@@ -1,14 +1,15 @@
 (() => {
   const { min, max, round } = Math;
+  const { inFloatingPanel, sceneryElementAt } = window.AgentBotPetStage;
   function visible(el) {
-    if (!el?.isConnected || el.hidden) return;
+    if (!el?.isConnected || el.hidden || inFloatingPanel(el)) return;
     const box = el.getBoundingClientRect();
     const left = max(0, box.left),
       right = min(window.innerWidth, box.right),
       top = max(box.top, 0),
       bottom = min(window.innerHeight, box.bottom);
     if (right - left < 40 || bottom - top < 14) return;
-    const hit = document.elementFromPoint?.((left + right) / 2, (top + bottom) / 2);
+    const hit = sceneryElementAt((left + right) / 2, (top + bottom) / 2);
     if (hit && !el.contains(hit) && !hit.closest('.workspace-pet,.pet-bubble,.pet-menu')) return;
     return { el, left, right, top, bottom, width: right - left, height: bottom - top };
   }
@@ -19,7 +20,7 @@
     const points = [],
       seen = new Set();
     for (let y = area.top + 9; y < area.bottom; y += max(15, area.height / 46)) {
-      const el = document.elementFromPoint(area.left + area.width * fraction, y)?.closest(selector);
+      const el = sceneryElementAt(area.left + area.width * fraction, y)?.closest(selector);
       if (!el || !area.el.contains(el) || seen.has(el)) continue;
       seen.add(el);
       const r = el.getBoundingClientRect();
@@ -79,7 +80,7 @@
         [0, 0.25, 0.5, 0.75, 0.96].some((f) => {
           const px = x - w * 0.23 * f,
             py = y + h * f;
-          const cell = document.elementFromPoint?.(px, py);
+          const cell = sceneryElementAt(px, py);
           if (
             cell?.closest(
               '.session-message,.markdown-body,.session-welcome,.session-answer-actions,.session-composer,.session-task',
@@ -102,6 +103,7 @@
             el: (forest || code || tasks || chat).el,
           };
     return {
+      panels: window.AgentBotPetStage.floatingBounds(app),
       tasks,
       chat,
       code,
@@ -129,27 +131,12 @@
       this.key = () => {
         this.dirty = true;
         this.life.terrain?.invalidate();
-        if (pet.quiet && this.enabled) pet.invalidate();
+        if (pet.quiet && this.backgroundEnabled) pet.invalidate();
       };
       this.observer = new ResizeObserver(this.key);
       this.observer.observe(pet.app);
       this.tracked = new Set();
       document.addEventListener('scroll', this.key, { capture: true, passive: true, signal });
-      document.addEventListener(
-        'keydown',
-        (e) => {
-          if (
-            this.enabled &&
-            e.key === 'Escape' &&
-            !e.defaultPrevented &&
-            !pet.menu &&
-            !life.panel.visible &&
-            !document.querySelector('dialog[open]')
-          )
-            this.toggle();
-        },
-        { signal },
-      );
       this.buttons = new Map();
       if (pet.headerButton) for (const kind of ['background', 'weather']) {
         const button = document.createElement('button');
@@ -171,12 +158,12 @@
         { once: true },
       );
     }
-    get enabled() {
+    get backgroundEnabled() {
       return !!this.life.state && this.life.pet.effectValues.backgroundStrength > 0;
     }
     update() {
       const { pet } = this.life;
-      if (pet.paused || document.hidden) this.clear();
+      if (document.hidden || (pet.paused && !this.backgroundEnabled)) this.clear();
       this.dirty = true;
       this.updateButtons();
     }
@@ -201,7 +188,7 @@
     }
     summary(kind) {
       if (kind === 'weather') return this.weatherSummary();
-      return ['宠物视角', this.life.local?.map?.name].filter(Boolean).join(' · ');
+      return ['背景', this.life.local?.map?.name].filter(Boolean).join(' · ');
     }
     updateOpacity() {
       if (!this.canvas) return;
@@ -224,22 +211,19 @@
     tooltipNote() {
       const { pet, state, local } = this.life;
       if (pet.hidden || !state) return '';
-      const conditions = [local?.map?.name, this.weatherSummary()].filter(Boolean).join(' · ');
-      const hint = this.enabled ? '宠物视角已开启 · 按 Esc 回到工作台' : '选择「宠物视角」看看 kaka 眼里的工作台';
-      return conditions + '\n' + hint;
+      return [local?.map?.name, this.weatherSummary()].filter(Boolean).join(' · ');
     }
-    toggle() {
-      const pet = this.life.pet;
-      pet.toggleEffect('background');
-    }
-    clear() {
+    resetScene() {
       this.pickup = null;
       this.front?.remove();
       this.front = null;
-      this.canvas?.remove();
-      this.canvas = null;
       this.scene = null;
       this.dirty = true;
+    }
+    clear() {
+      this.resetScene();
+      this.canvas?.remove();
+      this.canvas = null;
     }
     layout() {
       const { pet } = this.life;
@@ -253,6 +237,7 @@
             .map((v) => v?.el)
             .filter(Boolean),
         );
+        for (const panel of this.scene.panels) tracked.add(panel.el);
         for (const el of this.tracked) if (!tracked.has(el)) this.observer.unobserve?.(el);
         for (const el of tracked) if (!this.tracked.has(el)) this.observer.observe(el);
         this.tracked = tracked;
@@ -320,7 +305,9 @@
         this.pickup = null;
         this.changed = true;
       }
-      const hiking = pet.show?.name === 'summit' || pet.perch?.kind === 'summit';
+      const showRoutes = pet.effectValues.showRoutes === true;
+      const route = showRoutes && !pet.hidden && pet.show?.plan?.legs;
+      const showRoute = !!route?.length;
       const building = s?.action === 'snowman' && !elsewhere && !pet.hidden;
       const local = this.life.local;
       const ambient = !pet.quiet && pet.prefs.seasons !== false;
@@ -331,14 +318,14 @@
       const rainbow = ambient && pet.world.strength > 0 && s?.weather?.rainbow && sky === 'sun' && !s.night;
       const work = pet.show?.plan?.landing?.kind === 'plot' && pet.show.name;
       const active =
-        this.enabled ||
+        this.backgroundEnabled ||
         work ||
         snow ||
-        hiking ||
+        showRoute ||
         this.pickup ||
         rainbow;
-      if (!active || document.hidden || (pet.paused && !this.enabled)) {
-        if (this.canvas) this.clear();
+      if (!active || document.hidden || (pet.paused && !this.backgroundEnabled)) {
+        if (this.canvas || this.front) this.clear();
         return;
       }
       const w = window.innerWidth,
@@ -346,7 +333,7 @@
       if (!w || !h) return;
       const now = pet.clock;
       if (
-        this.enabled &&
+        this.backgroundEnabled &&
         this.life.terrain?.dirty &&
         !pet.resizing &&
         Date.now() >= this.life.terrain.stale
@@ -354,18 +341,6 @@
         this.life.terrain.measure();
       if (now - this.checked > 1.2 || this.width !== w || this.height !== h) this.dirty = true;
       const scene = this.layout();
-      if (
-        !this.enabled &&
-        !work &&
-        !hiking &&
-        !this.pickup &&
-        !scene.shore &&
-        !rainbow
-      ) {
-        this.clear();
-        return;
-      }
-      const busy = pet.world.dimScene;
       if (
         building &&
         !pet.route &&
@@ -378,24 +353,24 @@
       const progress =
         building && !pet.quiet ? (this.job === s.until ? min(1, (now - this.start) / 17) : 0) : 1;
       const mode = [
-        this.enabled,
+        this.backgroundEnabled,
         sky,
         s?.night,
         s?.weather?.clock?.time,
         s?.weather?.clouds,
         storm,
-        !!hiking,
+        showRoutes,
+        showRoute,
         !!snow,
         !!rainbow,
-        !!busy,
         document.documentElement.dataset.workspaceTheme,
       ].join('/');
       const moving =
         this.pickup ||
         work ||
         (building && progress > 0 && progress < 1 && !pet.quiet) ||
-        (this.enabled && !pet.quiet && pet.show?.plan.legs);
-      if (!this.changed && this.canvas && this.mode === mode && now - this.drawn < (moving ? 0.08 : 1))
+        (showRoute && !pet.quiet);
+      if (!this.changed && (this.canvas || this.front) && this.mode === mode && now - this.drawn < (moving ? 0.08 : 1))
         return;
       this.mode = mode;
       this.drawn = now;
@@ -413,7 +388,6 @@
           canvas.setAttribute('aria-hidden', 'true');
           document.body.prepend(canvas);
         }
-        canvas.dataset.view = this.enabled ? 'pet' : 'ambient';
         canvas.style.clipPath = bottom ? 'inset(0 0 ' + bottom + 'px)' : '';
         if (canvas.width !== Math.ceil(w * scale) || canvas.height !== Math.ceil(h * scale)) {
           canvas.width = Math.ceil(w * scale);
@@ -422,28 +396,32 @@
         const ctx = canvas.getContext('2d');
         ctx.setTransform(scale, 0, 0, scale, 0, 0);
         ctx.clearRect(0, 0, w, h);
-        ctx.globalAlpha = busy ? 0.32 : 1;
-        return new window.AgentBotLandscape(ctx, { ...s, sky, storm }, pet.quiet ? 0 : now);
+        ctx.globalAlpha = 1;
+        return new window.AgentBotLandscape(ctx, { ...s, sky, storm, showRoutes }, pet.quiet ? 0 : now, scene.panels);
       };
-      const art = layer('canvas', 'pet-habitat');
+      const art = this.backgroundEnabled ? layer('canvas', 'pet-habitat') : null;
+      if (!art && this.canvas) {
+        this.canvas.remove();
+        this.canvas = null;
+      }
       // A second canvas exists only while a foreground effect is visible.
-      const front = work || snow || this.pickup || rainbow ? layer('front', 'pet-foreground') : null;
+      const front = work || snow || this.pickup || rainbow || showRoute ? layer('front', 'pet-foreground') : null;
       if (!front && this.front) {
         this.front.remove();
         this.front = null;
       }
-      if (this.enabled) {
-        const trees = (scene.trees ??= rows(scene.forest, 'summary,.tree-file,.change-file', 0.44));
+      if (art) {
         art.sky(w, scene.height);
         scene.city?.ground(art);
-        art.draw(scene, trees);
-        if (!busy && Date.now() >= this.life.terrain.stale) this.life.terrain.draw(art, art.t);
+        if (scene.lake) art.water(scene.lake);
+        if (Date.now() >= this.life.terrain.stale) this.life.terrain.draw(art, art.t);
+        if (scene.mountain) art.peak(scene.mountain);
       }
-      if ((this.enabled || hiking) && scene.mountain) art.peak(scene.mountain);
-      if (scene.city && local) {
+      if (showRoute) this.life.terrain.drawRoute(front, route);
+      if (scene.city && local && (art || work)) {
         const pose = work && pet.show.script.steps.find((step) => step.id === 'pose' && step.act !== 'box');
         const made = pose ? min(1, max(0, (now - pet.show.start - pose.start) / pose.duration)) : 0;
-        scene.city.draw(art, local, this.enabled, work, made, front);
+        scene.city.draw(art || front, local, !!art, work, made, front);
       }
       if (rainbow) front.rainbow(scene.lake || scene.chat || scene.code);
       if (snow && scene.shore) front.snowman(scene.shore, progress, 1);

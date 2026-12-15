@@ -245,7 +245,7 @@ export function complete(s: Life, step: Task | "make", at: number): Fact | undef
     if (elapsed < 1 || (elapsed === 1 && localTime(at, s.zone).hour < 7)) return;
   }
   if (step === "listen") {
-    if (["nap", "meal", "camp", "travel", "play", "pack"].includes(s.action)) return;
+    if (["nap", "meal", "camp", "christmas", "play"].includes(s.action)) return;
     if (!wish.satAt || at - wish.satAt > 5 * 60000) {
       wish.satAt = at;
       return;

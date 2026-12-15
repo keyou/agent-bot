@@ -1,5 +1,6 @@
 (() => {
   const { min, max, round, abs } = Math;
+  const { inFloatingPanel, floatingBounds, coveredByPanel } = window.AgentBotPetStage;
   const rails = {
     top: '.workspace-header',
     chat: '.session-chat-header',
@@ -17,7 +18,8 @@
     cart: '运输多 1 份', factory: '加工多 1 份', lantern: '夜工省体力', magic: '探矿更准',
     tent: '完工回 1 体力', letter: '果蔬采收留种', shelter: '避雨更耐饥', build: '避雨更耐饥',
   };
-  const benefit = item => item.type === 'animal' ? '喂养后施肥' : benefits[item.art?.use || item.kind];
+  const use = item => item.art?.use || ({ sleigh: 'cart', yuleTree: 'lantern' })[item.kind] || item.kind;
+  const benefit = item => item.type === 'animal' ? '喂养后施肥' : benefits[use(item)];
   const details = {
     swing: '每批饲料多做 1 份', bridge: '每次浇水额外推进 4 分钟的生长',
     pump: '白天不寒冷时加快生长', snowman: '每次浇水额外推进 2 分钟的生长',
@@ -27,7 +29,7 @@
     build: '坏天气下喂食，动物多饱 30 分钟', mill: '采收多 1 份，同类增产效果不叠加',
   };
   function description(item) {
-    const kind = item.art?.use || item.kind;
+    const kind = use(item);
     if (item.type === 'animal') return '喂食后为一株生长中的植物施肥，加速 5 分钟';
     if (['bouquet', 'farm', 'harvest'].includes(kind)) return details.mill;
     if (kind === 'shelter') return details.build;
@@ -74,7 +76,7 @@
     filePane: 'workspace-files',
   };
   const precision = 1_000_000;
-  const visible = (el) => el?.clientWidth && el.clientHeight && !el.closest('[hidden],[inert]') &&
+  const visible = (el) => el?.clientWidth && el.clientHeight && !el.closest('[hidden],[inert]') && !inFloatingPanel(el) &&
     el.checkVisibility?.({ visibilityProperty: true }) !== false;
   const visibleSurface = (app, selector) => Array.from(app.querySelectorAll(selector)).find(visible);
   const hash = (s) => {
@@ -111,7 +113,7 @@
       top: box.top - (el.scrollTop || 0),
     };
   }
-  function ports(app) {
+  function ports(app, panels = floatingBounds(app)) {
     const result = [];
     for (const [name, selector] of Object.entries(panes)) {
       const el =
@@ -129,6 +131,7 @@
       if (el && el.clientWidth >= size && el.clientHeight >= 28)
         result.push({ name, el, box: el.getBoundingClientRect(), fixed: true });
     }
+    for (const port of result) port.panels = panels;
     return result;
   }
   // The deepest matching pane owns the point, including when it scrolls offscreen.
@@ -142,6 +145,7 @@
   // Inspect only runs touched by the proposed footprint, never the entire document.
   function blank(port, x, y, width = size) {
     const { box, el } = port;
+    if (coveredByPanel(port.panels, x, y, width, size)) return false;
     const pad = width / 2;
     const half = min(17, box.height / 2 - 1);
     if (
@@ -237,7 +241,7 @@
   }
 
   const sameSlot = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
-  function vacancies(app) {
+  function vacancies(app, panels = floatingBounds(app)) {
     const slots = [];
     for (const [name, selector] of Object.entries(rails)) {
       const el = visibleSurface(app, selector);
@@ -261,8 +265,10 @@
         for (let i = 0; i < count; i++) {
           const x = round((start + end + (2 * i - count + 1) * (size + 2)) / 2);
           const height = min(34, Math.floor(r.height - 2));
+          if (coveredByPanel(panels, x, y, size, height)) continue;
           const mount = [name, round((1000 * (x - r.left)) / r.width)];
-          slots.push({ el, x, y, height, mount, field: i > 0 && i < count - 1 });
+          const field = i > 0 && i < count - 1 && !coveredByPanel(panels, x, y, fieldWidth, height);
+          slots.push({ el, x, y, height, mount, field });
         }
         start = max(start, b.right + (name === 'top' ? 16 : 5));
       }
@@ -492,7 +498,7 @@
       this.resize = new ResizeObserver(schedule);
       if (window.MutationObserver) {
         const visibility = ['data-pane','data-sidebar-collapsed','data-files-collapsed',
-          'data-chat-collapsed','data-explorer-collapsed','data-terminal-collapsed','data-sidebar-peek'];
+          'data-chat-collapsed','data-explorer-collapsed','data-terminal-collapsed','data-task-sidebar','data-explorer-preview'];
         const observe = new window.MutationObserver((records) => {
           if (records.some((r) => visibility.includes(r.attributeName))) return schedule();
           if (
@@ -612,8 +618,9 @@
       }
       if (this.drag) return;
       const app = this.pet.app;
-      const slots = vacancies(app);
-      const scroll = ports(app);
+      const panels = floatingBounds(app);
+      const slots = vacancies(app, panels);
+      const scroll = ports(app, panels);
       // The file pane can finish opening after the first layout. Only rebalance
       // provisional pieces on crowded, visible surfaces the first time a pane appears.
       if (scroll.some(p => !this.seenPorts.has(p.name))) {
@@ -674,6 +681,7 @@
       this.free = free;
       // Observe the bars and their immediate controls, never every line of chat or code.
       const watch = new Set([app]);
+      for (const panel of panels) watch.add(panel.el);
       for (const port of scroll) {
         watch.add(port.el);
         if (port.fixed && (port.name in rails || port.name === 'tabs'))
@@ -958,6 +966,33 @@
       const energy = panel.querySelector('header span');
       const value = '体力 ' + stamina + ' / 100';
       if (energy.textContent !== value) energy.textContent = value;
+      const season = this.life.state?.christmas;
+      let banner = panel.querySelector('.pet-advent');
+      if (!season) banner?.remove();
+      else {
+        if (!banner) {
+          banner = node('aside', 'pet-advent', panel);
+          panel.querySelector('.pet-home-tabs').before(banner);
+          const art = node('canvas', '', banner);
+          banner.append(this.life.sill.cottage());
+          art.width = art.height = 72;
+          art.setAttribute('aria-hidden', 'true');
+          node('strong', '', banner);
+          node('span', '', banner);
+          node('small', '', banner);
+        }
+        const { day, count, job } = season;
+        const title = day === 25 ? '圣诞快乐' : day === 24 ? '平安夜' : '圣诞工坊';
+        banner.querySelector('canvas').hidden = !job;
+        banner.querySelector('svg').toggleAttribute('hidden', !!job);
+        banner.querySelector('strong').textContent = title;
+        banner.querySelector('span').textContent = job ? job.activity + ' · ' + job.step + ' (' + job.half + '/2)'
+          : day < 25 ? '距离圣诞节还有 ' + (25 - day) + ' 天' : '窗台上的灯，今晚为你亮着';
+        const trim = season.decorations;
+        banner.querySelector('small').textContent = trim && this.life.pet.effectValues.showDecorations
+          ? '工作台装扮 ' + trim.done + '/' + trim.total
+          : count ? '今日完成 ' + count + ' 项' : '12 月 ' + day + ' 日';
+      }
       if (panel.dataset.tab === 'achievements') {
         this.achievements(panel.querySelector('#pet-achievements'), today);
         return;
@@ -1033,7 +1068,7 @@
           : this.free.size
             ? '作品 ' + stored.length + (coarse ? ' · 轻点摆放，长按拖动' : ' · 点击或拖到空白处摆放')
             : '作品 ' + stored.length + (coarse ? ' · 长按拖到工作台空白处摆放' : ' · 拖到工作台空白处摆放');
-      if (this.pet.piecesHidden) note.textContent = '工作台上的作品已隐藏，可在宠物菜单的「隐藏」中恢复。';
+      if (this.pet.piecesHidden) note.textContent = '作品已隐藏，可在「显示设置」中勾选「显示咔咔的作品」';
       if (stored.length && !coarse && !this.pet.reduced.matches && !this.pet.paused)
         note.textContent += ' · 悬停预览生命周期';
       if (!grid) {

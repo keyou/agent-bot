@@ -5,7 +5,7 @@ import { syncWeather } from "./Weather.js";
 import { StageManager, inventory, preference, scene, pageId, ticket } from "./Scene.js";
 import { complete, daydream, displayGift } from "./Wish.js";
 import { advanceStep, exploreNearby, skill } from "./Expedition.js";
-import { enterCity, discover, leave, meet, returnTrip, type PetContext } from "./World.js";
+import { enterCity, discover, meet, type PetContext } from "./World.js";
 import { z } from "zod";
 import { settleYard } from "./Backyard.js";
 import { accompany, advance, alignActivity, collect, day, describe, interact, type Fact } from "./Life.js";
@@ -73,17 +73,13 @@ const command = z.discriminatedUnion("op", [
   z.object({ op: z.literal("play"), scene, verb: preference.optional() }),
   z.object({ op: z.literal("open") }),
   z.object({ op: z.literal("models"), agent: catalogId }),
-  z.object({
-    op: z.literal("trip"),
-    action: z.enum(["visit", "back", "move", "defer"]),
-    id: z.string().min(1).max(200).optional(),
-  }),
   z.object({ op: z.literal("collect"), action: z.enum(["digits", "icons"]), until: z.number().int() }),
   z.object({ op: z.literal("care"), action: z.enum(["feed", "walk", "pat", "rest", "water"]) }),
   z.object({ op: z.literal("save"), prefs: settingsPatch }),
 ]);
 export class PetError extends Error {}
 export class Companion {
+  private residentPage?: string;
   private lastShow?: { page: string; sequence: number; at: number };
   private readonly store: PetStore;
   private closed = false;
@@ -232,7 +228,7 @@ export class Companion {
     }
     const now = this.clock();
     const { life, prefs } = this.store.profile;
-    if (this.atelier.busy && ["play", "explore", "step", "collect", "nature", "trip"].includes(cmd.op))
+    if (this.atelier.busy && ["play", "explore", "step", "collect", "nature"].includes(cmd.op))
       throw new PetError("正在创作，等我做完再来吧。");
     if (cmd.op === "cities") {
       try {
@@ -258,13 +254,16 @@ export class Companion {
       this.store.profile.browserZone = cmd.zone;
       this.setZone();
     }
-    // A long workday in another task must not send the resident back home
-    // mid-job. Explicit trips still use their own return time.
-    const visit = life.world.journey;
-    if (master && cmd.op === "tick" && visit?.following && visit.phase === "stay" &&
-        visit.destination === context.city && visit.until - now < 60 * 60_000 && now < visit.until)
-      visit.until = now + 8 * 60 * 60_000;
     this.advance();
+    // A hidden tab can release the lease before the next tab claims it. Keep
+    // the last foreground owner across releases, independent of task changes.
+    if (master && page && cmd.op === "tick" && (cmd.focus ?? cmd.active)) {
+      if (this.residentPage && this.residentPage !== page) {
+        life.trips++;
+        this.store.save([{ at: now, activity: "跨页旅行" }]);
+      }
+      this.residentPage = page;
+    }
     if (cmd.op === "climate") {
       this.feed.cancel();
       life.climate = cmd.location ? { location: cmd.location, next: now } : undefined;
@@ -282,8 +281,8 @@ export class Companion {
       if (this.closed) throw new PetError("kaka 已离线。");
       return this.snapshot(context.city);
     }
-    if (context.city || context.towns) {
-      discover(life, context, now, prefs.awareness);
+    if (context.city) {
+      discover(life, context, now);
       if (context.city && cmd.op === "tick" && (cmd.enter ?? cmd.active)) enterCity(life, context.city, now);
       alignActivity(life, now, this.busy);
       this.store.save();
@@ -292,7 +291,7 @@ export class Companion {
       case "achievements":
         return this.store.achievements(cmd.after, now);
       case "show": {
-        if (life.action === "work") return {};
+        if (life.action === "work" || life.action === "christmas") return {};
         if (!master || !page || (this.lastShow?.page === page && cmd.sequence <= this.lastShow.sequence)) return {};
         const startedAt = Math.max(now - cmd.durationMs, this.lastShow?.at ?? 0, life.born);
         if (startedAt < now) this.store.save([{ at: now, startedAt, activity: shows[cmd.name] }]);
@@ -302,7 +301,7 @@ export class Companion {
       case "collection":
         return { items: this.pieces(context.city ?? "", "all"), version: life.world.cabinet!.revision };
       case "nature":
-        if (life.action === "work") return this.snapshot(context.city);
+        if (life.action === "work" || life.action === "christmas") return this.snapshot(context.city);
         if (cmd.kind !== "deer" && !readyFor(life, "sow", now)) return this.snapshot(context.city);
         const beforeNature = life.world.cabinet!.revision;
         naturalize(life, context.city ?? "", cmd, now);
@@ -351,7 +350,7 @@ export class Companion {
       }
       case "explore": {
         if (life.world.here && life.world.here !== context.city)
-          throw new PetError("我在别的城市，等回来一起出发吧。");
+          throw new PetError("工作区已切换，请稍后重试。");
         const project = nextProject(life.world.places.find((p) => p.id === context.city));
         if (cmd.destination === "project" && !project) throw new PetError("这里的小工程都完工啦。");
         if (cmd.destination === "project" && project && !projectReady(life,project,now))
@@ -366,30 +365,6 @@ export class Companion {
           throw new PetError("先把手头的事忙完，等天气和体力都合适再去吧。");
         this.store.save();
         return this.snapshot(context.city);
-      }
-      case "trip": {
-        const w = life.world,
-          events = [];
-        let text: string;
-        if (cmd.action === "defer" && w.proposal && cmd.id === w.proposal) {
-          delete w.proposal;
-          w.considerAfter = now + 7 * 86400000;
-          text = "先不搬家啦。这里也有我舍不得的风景。";
-        } else if (cmd.action === "back" && returnTrip(life, now)) text = "收好背包，往家走啦。";
-        else if (
-          (cmd.action === "visit" || cmd.action === "move") &&
-          cmd.id &&
-          leave(life, cmd.id, now, cmd.action === "move")
-        )
-          text =
-            cmd.action === "move"
-              ? "你同意了！我先把家里的宝贝收好，再去新家。"
-              : "去别的城市住几小时，看看那里的风景。";
-        else throw new PetError("暂时不能出发，等天气好转、休息好或当前行程结束后再试。");
-        events.push({ kind: "journey-" + now, at: now, text });
-        settleYard(life, now, events);
-        this.store.save();
-        return { ...this.snapshot(context.city), note: text };
       }
       case "tick": {
         if (life.climate && now >= life.climate.next)
@@ -441,8 +416,6 @@ export class Companion {
       }
       case "save": {
         if (cmd.prefs.awareness === false) {
-          delete life.world.favorite;
-          delete life.world.proposal;
           life.world.lastSeen = 0;
           life.world.days = 0;
           life.world.reunions = 0;

@@ -2089,9 +2089,10 @@ test("Workspace pet access requires a valid origin, login and CSRF token", async
   expect((await f.post("/pet", open, { Origin: "https://elsewhere.invalid" })).status).toBe(403);
   expect(pet.request).not.toHaveBeenCalled();
   expect(await (await f.post("/pet", open)).json()).toEqual({ status: "ready" });
-  expect(pet.request).toHaveBeenCalledWith(open, {
-    towns: expect.arrayContaining([expect.objectContaining({ id: "task-b", title: "task-b" })]),
-  });
+  expect(pet.request).toHaveBeenCalledWith(open, {});
+  const refresh = { op: "tick", city: "task-b", refresh: true, active: true };
+  await f.post("/pet", refresh);
+  expect(pet.request).toHaveBeenLastCalledWith(refresh, { city: "task-b" });
   expect(JSON.stringify(pet.request.mock.calls)).not.toContain("hidden-acp");
   const tick = { op: "tick", city: "hidden-acp", active: true };
   await f.post("/pet", tick);

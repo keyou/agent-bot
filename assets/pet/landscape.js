@@ -14,10 +14,11 @@
       return '<svg aria-hidden="true" viewBox="0 0 28 28">' + light + cloud +
         (drops ? '<path stroke="#60adf2" stroke-width="2.4" stroke-linecap="round" d="' + drops + '"/>' : '') + '</svg>';
     }
-    constructor(c, s, t) {
+    constructor(c, s, t, panels = []) {
       this.c = c;
       this.s = s;
       this.t = t;
+      this.panels = panels;
       this.labels = [];
       this.dark = document.documentElement.dataset.workspaceTheme === 'dark';
       this.ice = s.weather?.snow || 0;
@@ -89,6 +90,7 @@
       c.restore();
     }
     pine(x, y, size, a = 1) {
+      if (window.AgentBotPetStage.coveredByPanel(this.panels, x, y - size / 2, size * 0.7, size * 1.14)) return;
       this.at(x, y, size / 48, a, () => {
         this.oval(0, 0, 16, 2.5, '#21455265');
         this.line('#a47452', 3, 0, -17, 0, 0);
@@ -179,38 +181,21 @@
         );
         this.line('#f4ead3', 1.6, 0, 1, 0, -24);
         this.poly('#ff855f', 1, -24, 18, -20, 12, -16, 18, -12, 1, -13);
-        for (let i = 0; i < 4; i++)
-          this.pine(
-            -w * 0.14 + i * w * 0.096,
-            h * (0.96 + sin(i * 2) * 0.033),
-            w * (0.16 + (i % 2) * 0.11),
-            0.84,
-          );
       });
-      c.save();
-      c.setLineDash([3, 5]);
-      this.line(this.dark ? '#ffe1a6bd' : '#876248bb', 1.8, ...path.flatMap((p) => [p.x, p.y]));
-      c.restore();
-      for (let i = 0; i < path.length; i += 2) this.oval(path[i].x, path[i].y, 2.7, 2.7, '#f7c77b');
-      c.restore();
-    }
-    forest(area, trees) {
-      const { bottom, right, top, width } = area;
-      if (width < 84) return;
-      const x = right - min(42, max(32, width * 0.19));
-      const last = trees.filter((r) => r.top > top + 44).slice(0, 20);
-      const ground = last.length
-        ? last.map((r) => r.bottom)
-        : Array.from({ length: 5 }, (_, i) => bottom - 28 - i * 22);
-      const c = this.c;
-      c.save();
-      c.beginPath();
-      c.rect(area.left, top, width, area.height);
-      c.clip();
-      for (const [i, y] of ground.entries()) {
-        if (i % 2 && last.length > 11) continue;
-        this.pine(x + sin(i * 4) * min(16, width * 0.065), y, 27 + 10 * (i % 3), width < 175 ? 0.54 : 0.82);
-        if (i % 3 === 0) this.pine(x - 20, y + 4, 20, 0.7);
+      // Both mountain and map trees use viewport coordinates for panel overlap.
+      for (let i = 0; i < 4; i++)
+        this.pine(
+          x + (m.mirror ? -1 : 1) * w * (i * 0.096 - 0.14),
+          y + h * (0.96 + sin(i * 2) * 0.033),
+          w * (0.16 + (i % 2) * 0.11),
+          0.84,
+        );
+      if (this.s.showRoutes) {
+        c.save();
+        c.setLineDash([3, 5]);
+        this.line(this.dark ? '#ffe1a6bd' : '#876248bb', 1.8, ...path.flatMap((p) => [p.x, p.y]));
+        c.restore();
+        for (let i = 0; i < path.length; i += 2) this.oval(path[i].x, path[i].y, 2.7, 2.7, '#f7c77b');
       }
       c.restore();
     }
@@ -279,10 +264,6 @@
         this.poly('#35a8db', 11, -33, 8, -27, 14, -27);
         this.oval(11, -27, 3, 3, '#35a8db');
       }
-    }
-    draw({ forest, lake, mountain }, trees) {
-      if (forest && mountain?.el !== forest.el) this.forest(forest, trees);
-      if (lake) this.water(lake);
     }
     // Use the companion's local clock, never the browser's clock or animation time.
     static lighting({ sky = 'sun', weather = {}, night = weather.night ?? false, storm = weather.storm }) {

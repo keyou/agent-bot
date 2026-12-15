@@ -11,6 +11,9 @@ const pieces = {
   bridge: "object", build: "object", cart: "object", lantern: "object", letter: "object",
   magic: "object", mill: "object", swing: "object", tent: "object",
   farm: "object", factory: "object", pump: "object", snowman: "object",
+  yuleTree: "object", bauble: "object", stocking: "object", parcel: "object", coat: "object",
+  wreath: "object", broom: "object", gingerbread: "object", sleigh: "object", chimes: "object",
+  roast: "object", logCake: "object", cocoa: "object",
 } as const satisfies Record<string, Family>;
 const crops = { radish: "plant", tomato: "plant", pumpkin: "plant" } as const;
 const subjects = { ...pieces, ...crops, cloud: "plant" } as const;

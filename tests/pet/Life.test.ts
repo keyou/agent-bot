@@ -71,7 +71,7 @@ test("升级旧存档仅保留本地设置，保留材料和作物，停用旧�
       expect(fresh.pragma("user_version", { simple: true })).toBe(5);
       const record = JSON.parse(fresh.prepare("SELECT data FROM profile").pluck().get() as string);
       expect(record.prefs).toEqual({
-        awareness: false, weatherStrength: 40, backgroundStrength: 20,
+        awareness: false, showRoutes: false, showDecorations: true, weatherStrength: 40, backgroundStrength: 20,
         previousWeatherStrength: 40, previousBackgroundStrength: 20, revision: 0,
       });
       expect(record).not.toHaveProperty("mind");
@@ -241,7 +241,7 @@ test("天气默认 40%，背景默认 20%，分项保存，关闭前的强度跨
   try {
     pet.chatStarted();
     expect(await pet.request({ op: "open" })).toMatchObject({
-      prefs: { weatherStrength: 40, backgroundStrength: 20, previousBackgroundStrength: 20, revision: 0 },
+      prefs: { showRoutes: false, weatherStrength: 40, backgroundStrength: 20, previousBackgroundStrength: 20, revision: 0 },
     });
     await save({ weatherStrength: 150 });
     await save({ backgroundStrength: 65 });
@@ -253,7 +253,8 @@ test("天气默认 40%，背景默认 20%，分项保存，关闭前的强度跨
     await save({ hidePet: true });
     await save({ hidePieces: true });
     await save({ hidePet: false });
-    for (const patch of [{}, { hidePet: 1 }, { hidePieces: "true" }, { weatherStrength: -1 }, { backgroundStrength: 151 },
+    await save({ showRoutes: true });
+    for (const patch of [{}, { hidePet: 1 }, { hidePieces: "true" }, { showRoutes: 1 }, { weatherStrength: -1 }, { backgroundStrength: 151 },
       { weatherStrength: 12.5 }, { revision: 1 }, { backgroundStrength: "40" }])
       await expect(save(patch)).rejects.toThrow();
     pet.close();
@@ -261,7 +262,7 @@ test("天气默认 40%，背景默认 20%，分项保存，关闭前的强度跨
     expect(await pet.request({ op: "tick", active: false }, { city: "second" })).toMatchObject({
       prefs: {
         awareness: false, weatherStrength: 0, previousWeatherStrength: 150,
-        backgroundStrength: 65, previousBackgroundStrength: 65, revision: 7,
+        backgroundStrength: 65, previousBackgroundStrength: 65, revision: 8, showRoutes: true,
         hidePet: false, hidePieces: true,
       },
     });
@@ -282,7 +283,7 @@ test("本地感知只记录次数，关闭立即清除", async () => {
     close();
   }
 });
-test("有材料时制作，雨中打断采集，夜晚远行搭帐篷", () => {
+test("有材料时制作，雨中打断采集，夜晚在家休息", () => {
   const life = createLife(now, 42);
   Object.assign(life, { action: "icons", until: now + 30 * minute, icons: 1, digits: 4, sky: "rain" });
   advance(life, now + 5 * minute);
@@ -299,10 +300,11 @@ test("有材料时制作，雨中打断采集，夜晚远行搭帐篷", () => {
   advance(life, now + 55 * minute);
   expect(life).toMatchObject({ icons: 0, digits: 0, level: 1 });
   const dusk = now + 12 * 60 * minute + 50 * minute;
-  const camp = createLife(dusk, 11);
-  interact(camp, "walk", dusk);
-  advance(camp, dusk + 10 * minute);
-  expect(camp.action).toBe("camp");
+  const walker = createLife(dusk, 11);
+  interact(walker, "walk", dusk);
+  advance(walker, dusk + 10 * minute);
+  expect(walker.action).toBe("nap");
+  expect(walker.trips).toBe(0);
 });
 test("同一时刻只结算一次，长离线能恢复，持续多日可以建成阁楼", () => {
   for (let seed = 1; seed <= 12; seed++) {

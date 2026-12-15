@@ -1,5 +1,6 @@
 import { classify, fresh, freshness, type Reading } from "./Climate.js";
 import { day, localTime } from "./LocalTime.js";
+import { christmasDay } from "./Christmas.js";
 import type { Fact, Life } from "./Life.js";
 
 const minute = 60_000;
@@ -67,6 +68,7 @@ function simulate(s: Life, ground: Winter, t: number, light: boolean, random: ()
   const month = Number(date.slice(5, 7));
   const summerShower = month >= 6 && month <= 8 && hour >= 14 && hour < 18;
   const winter = month === 12 || month <= 2;
+  const festive = christmasDay(date);
   // Keep the broader weather pattern across many forecasts and workspace reloads.
   if (!ground.spell || t >= ground.spell.until) {
     const wet = random() < 0.36;
@@ -92,6 +94,10 @@ function simulate(s: Life, ground: Winter, t: number, light: boolean, random: ()
       delete ground.clearing;
       return change("sun", 12, 30);
     }
+    if (festive) {
+      const snow = (wet ? 0.78 : 0.54) - (hour >= 11 && hour < 16 ? 0.18 : 0);
+      if (roll < snow) return change("snow", 9, 19);
+    }
     if (wet) {
       if (winter && roll < (hour >= 11 && hour < 16 ? 0.14 : 0.32)) return change("snow", 7, 17);
       if (summerShower && roll < 0.55) return change("rain", 3, 7);
@@ -109,7 +115,7 @@ function simulate(s: Life, ground: Winter, t: number, light: boolean, random: ()
       return;
     }
   }
-  if (roll < (wet && summerShower ? 0.7 : 0.5)) return change("cloud", 6, 15);
+  if (roll < (festive ? 0.8 : wet && summerShower ? 0.7 : 0.5)) return change("cloud", 6, 15);
   change("sun", 12, 30);
 }
 

@@ -4,6 +4,14 @@
   const navy='#0b203c',ice='#69fcff';
   const hat=(key,draw)=>register('hat',key,{draw});
   hat('plain',()=>{});
+  hat('yuletide',function(p) {
+    const tip = 167 + Math.sin(p.clock * 3) * 5;
+    this.path([[37,40],[47,-12,94,-31,138,-11],[158,-2,tip,18,tip,30],[141,9],[135,39]],navy,4,'#be2942');
+    this.path([[46,30],[66,-14,106,-16,134,-9],[115,-6,95,-4,90,29]],null,0,'#ef4553');
+    this.box(29,27,120,24,12,'#fff7e3',navy,4);
+    this.dot(tip,30,15,15,'#fff7e3',navy,4);
+    this.dot(57,36,11,5,'#147353'); this.dot(48,41,6,6,'#e93142');
+  });
   hat('spy',function() {
     this.box(53,-10,94,48,19,'#233858',navy,4);
     this.box(50,16,100,12,2,'#e7415e',navy,2);

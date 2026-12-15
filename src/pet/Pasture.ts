@@ -339,7 +339,7 @@ export function finishChore(s: Life, job: Chore, at: number) {
     if (job.plant) {
       if (!live.some((p) => p.id === job.plant && p.ready && yieldOf(p) === job.kind)) return false;
       const harvest = live.some(p => p.kind === "farm" || p.kind === "mill" || p.kind === "bouquet" || p.design?.use === "harvest");
-      const yieldSize = 2 + Number(harvest) + Number(equipped(s, "cart", at));
+      const yieldSize = 2 + Number(harvest) + Number(equipped(s, "cart", at) || equipped(s, "sleigh", at));
       if (!gather(s, job.kind, yieldSize - Number(!!animal), at)) return false;
       picked(c.pieces[job.plant], at);
       if ((job.kind === "plant" || job.kind === "bed") && equipped(s, "letter", at)) deposit(s, "seed", 1, at);

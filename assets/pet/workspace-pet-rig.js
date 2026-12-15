@@ -180,6 +180,7 @@
         const reach = wave ? 1 : act==='carry' || act==='climb' ? .85 : air*.7;
         let x = 100+d*(28+reach*34)+stride*7, y = 161-reach*(33+sin(clock*15)*9)-d*step*8;
         if (act==='work' || act==='laptop') { x = 100+d*21; y = 172+sin(clock*20+d)*4; }
+        if (act==='festive') { x=130+d*24; y=157+sin(clock*4+d)*9; }
         if (act==='salute' && d>0) { x=161; y=beat<.8?107:144; }
         if (act==='coffee' && d>0) {x=133;y=168-24*sin(Math.PI*beat);}
         if (act==='lens' && d>0) {x=132;y=145;}
@@ -197,6 +198,19 @@
       const c = this.ctx, {clock:t,act,beat:b} = p;
       const gold = '#ffb334', paper = '#f2ffff';
       if (p.accessory) p.accessory.call(this,p);
+      if (p.craft) {
+        const taste=p.tasting ? Math.pow((1-cos(t*2))*.5,2) : 0;
+        const lift=sin(t*3)*5-36*taste;
+        c.save();c.translate(145-37*taste,156+lift);c.rotate(sin(t*2)*.09-.14*taste);
+        c.drawImage(p.craft,-46,-46,92,92);
+        const y=6+sin(t*(p.stitch?6:3))*12;
+        if (p.stitch) {
+          this.path([[-12,12],[-38,33,-49,y]],'#ffd963',3);
+          this.path([[-51,y],[-27,y-8]],'#ecf6ff',3);
+        }
+        this.ball(-41,y,9);this.ball(35,12,9);
+        c.restore();
+      }
       else if (p.food) window.AgentBotPetSnack.call(this,p);
       else if (p.blaster) {
         c.save();c.translate(100+Math.sign(p.blaster)*44,158);

@@ -1,52 +1,33 @@
 import { expect, test } from "vitest";
 import { advance, createLife, minute, describe } from "../../src/pet/Life.js";
-import { discover, leave, returnTrip, meet } from "../../src/pet/World.js";
+import { discover, enterCity, meet } from "../../src/pet/World.js";
 import { advanceStep, exploreNearby, program } from "../../src/pet/Expedition.js";
 
 const now = new Date(2026, 11, 12, 9).getTime();
-const towns = [
-  { id: "private-A", title: "保密任务", score: 1 },
-  { id: "private-B", title: "研发", score: 12 },
-];
-const city = towns[0].id,
-  destination = towns[1].id;
+const city = "private-A", destination = "private-B";
 const setup = () => {
   const s = createLife(now, 32);
   s.forecastAt = now + 24 * 60 * minute;
-  discover(s, { towns, city }, now, true);
+  discover(s, { city }, now);
   return s;
 };
 const calls = program.parse(["pack", "stairs", "inspect", "files", "sketch", "return"]);
-test("切换观察点不会搬家。kaka在别处暂住、回来并申请搬迁，家与菜园保持唯一", () => {
-  const s = setup(),
-    w = s.world,
-    yard = s.yard;
-  discover(s, { towns, city: destination }, now, true);
-  expect(w).toMatchObject({ home: city, here: city, proposal: destination });
-  expect(leave(s, "unknown", now)).toBe(false);
-  expect(leave(s, destination, now)).toBe(true);
-  advance(s, now + 45 * minute);
-  expect(w).toMatchObject({ home: city, here: destination, journey: { phase: "stay" } });
-  expect(s.away).toBe(true);
-  expect(returnTrip(s, now + 45 * minute)).toBe(true);
-  advance(s, now + 90 * minute);
-  expect(w.here).toBe(city);
-  expect(w.journey).toBeUndefined();
-  expect(leave(s, destination, now + 90 * minute, true)).toBe(true);
-  advance(s, now + 105 * minute);
-  expect(w.home).toBe(city);
-  expect(w.journey).toMatchObject({ phase: "moving" });
-  advance(s, now + 150 * minute);
-  expect(w.home).toBe(destination);
-  expect(w.places.find((t) => t.id === city)?.marks[0].text).toContain("搬走");
+test("切换任务只更新当前地形，工作、家和菜园不变，也不会在数小时后自动返程", () => {
+  const s = setup();
+  const yard = s.yard;
+  s.action = "garden";
+  const until = s.until;
+  enterCity(s, destination, now);
+  expect(s).toMatchObject({ action: "garden", until, away: false });
+  expect(s.world).toMatchObject({ home: city, here: destination });
+  advance(s, now + 9 * 60 * minute);
+  expect(s.world.here).toBe(destination);
+  expect(s.world).not.toHaveProperty("journey");
+  expect(s.trips).toBe(0);
   expect(s.yard).toBe(yard);
 });
-test("无权限的目的地终止行程，重逢和共同生活的日期不会重复", () => {
+test("重逢和共同生活的日期不会重复", () => {
   const s = setup();
-  leave(s, destination, now);
-  discover(s, { towns: [towns[0]], city }, now, true);
-  expect(s.world.journey).toBeUndefined();
-  expect(s.away).toBe(false);
   meet(s, now, "2026-12-12", city);
   meet(s, now + 600 * minute, "2026-12-12", city);
   meet(s, now + 601 * minute, "2026-12-12", city);
@@ -88,6 +69,6 @@ test("纪念树属于所在城市，照料以当地日期去重，开花后仍�
   }
   expect(s.world.places[0].tree?.days).toBe(3);
   expect(s.world.places[0].marks.filter((m) => m.text.includes("开花"))).toHaveLength(1);
-  discover(s, { city: destination, towns }, now + 2 * 86400000, true);
+  enterCity(s, destination, now + 2 * 86400000);
   expect(s.world.places.find((p) => p.id === destination)?.tree).toBeUndefined();
 });

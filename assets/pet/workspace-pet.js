@@ -22,8 +22,10 @@
   };
   const settingsKey = 'agentbot-workspace-pet';
   const effects = {
-    pieces: {name:'咔咔的作品',key:'hidePieces',initial:false},
-    pet: {name:'咔咔',key:'hidePet',initial:false},
+    pieces: {name:'咔咔的作品',key:'hidePieces',initial:false,inverted:true},
+    pet: {name:'咔咔',key:'hidePet',initial:false,inverted:true},
+    routes: {name:'通行路线',key:'showRoutes',initial:false},
+    decorations: {name:'工作台装扮',key:'showDecorations',initial:true},
     weather: {name:'天气效果',key:'weatherStrength',last:'previousWeatherStrength',initial:40},
     background: {name:'背景',key:'backgroundStrength',last:'previousBackgroundStrength',initial:20},
   };
@@ -141,8 +143,15 @@
       on(document,'keydown',e=>{
         if (e.isComposing) return;
         if (this.menu && e.key==='Escape') {
+          e.preventDefault(); e.stopPropagation();
+          const active=this.menu.querySelector('.pet-activities details[open]');
+          if (active) {
+            active.open=false;
+            active.querySelector('summary').focus({preventScroll:true});
+            return;
+          }
           const anchor=this.menuAnchor || node;
-          e.preventDefault(); e.stopPropagation(); this.closeMenu(); anchor.focus({preventScroll:true}); return;
+          this.closeMenu(); anchor.focus({preventScroll:true}); return;
         }
         if (e.target===node && (e.key==='ContextMenu' || e.key==='F10' && e.shiftKey)) {
           e.preventDefault();this.settings();return;
@@ -150,7 +159,7 @@
         this.lastInput=Date.now();
         if (e.key==='Escape' && (this.show || this.world.active)) {
           this.endShow();
-          if (!this.life?.habitat.enabled) this.world.dismiss();
+          this.world.resetScene();
           this.nextPlay=Math.max(this.nextPlay,this.clock+15);
         }
         if (e.target.closest?.('.pet-strength')) return;
@@ -190,7 +199,8 @@
       if (!this.observer) return;
       this.observer.disconnect();
       const {chat,left,composer,jump,planButton}=this.session;
-      for (const el of [this.app,chat,left,composer,composer?.parentElement,jump,planButton,this.home,this.home?.parentElement]) {
+      for (const el of [this.app,chat,left,composer,composer?.parentElement,jump,planButton,this.home,this.home?.parentElement,
+        this.life?.sill.node,this.headerButton?.parentElement]) {
         if (el) this.observer.observe(el);
       }
     }
@@ -247,20 +257,56 @@
       if (this.hidden) this.fallback?.();
       else this.home.hidden=false;
     }
+    sharedArea(point) {
+      if (!point) return;
+      const header=this.app.querySelector('.workspace-header') || this.headerButton?.parentElement;
+      for (const area of [header,this.session.left]) {
+        const r=visible(area);
+        if (r && point.x>=r.left && point.x<r.right && point.y>=r.top && point.y<r.bottom) return area;
+      }
+    }
+    switchTask() {
+      const moving=this.show || this.route || this.drag;
+      const point=moving ? this.position : this.anchor || this.position;
+      const area=this.sharedArea(point);
+      this.nextPlay=Math.max(this.nextPlay,this.clock+2);
+      if (area && !this.large) {
+        if (this.drag || this.route?.body) return;
+        if (this.show && !this.show.directive && !this.show.journeyStep && !this.show.errand &&
+            this.sharedArea(this.show.plan.landing.read())===area) return;
+        if (!this.show && !this.route && !this.dock && !this.perch) return;
+        if (!this.show && this.perch?.el && area.contains(this.perch.el) && this.perch.read()) return;
+        // A task-specific interaction cannot finish against a new task's objects.
+        // Keep the resting point on the surviving panel even if the old target is gone.
+        this.endShow();
+        this.route=this.dock=null;
+        this.perch={kind:'shelf',el:area,read:()=>this.sharedArea(point)===area ? point : null};
+        return;
+      }
+      this.endShow();
+      this.action=this.drag=this.perch=this.dock=this.route=this.suit=null;
+      this.fileScrollUntil=0;
+    }
     setHome(art,sending=false,fallback) {
       if (!this.node) return;
-      this.life?.locationChanged();
-      this.endShow();
+      const keepSpot=!art && !this.large && this.sharedArea(this.position);
       const from = (this.large || this.perch) && this.position;
+      this.life?.locationChanged();
       this.home?.removeAttribute('data-alive');
       this.home=art;
       this.fallback=fallback;
       this.syncArt();
       this.closeMenu();
       this.observe();
+      if (keepSpot) {
+        this.onHome=false;
+        this.invalidate();
+        return;
+      }
+      this.endShow();
       this.drag=this.action=this.route=this.dock=this.perch=null;
       this.large=this.onHome=false;
-      if (from && sending && !this.quiet) this.route={from,sending:true,landing:this.base(true),start:this.clock,duration:.92};
+      if (from && sending && !this.quiet) this.route={from,sending:true,start:this.clock,duration:.92};
       this.invalidate();
     }
     reconnect() {
@@ -417,25 +463,12 @@
       return {...p,x:clamp(p.x,m,window.innerWidth-m),y:clamp(p.y,m,window.innerHeight-m)};
     }
     // Positions are measured only for layout changes or the start of a trip, never on every frame.
-    base(leavingDraft=false) {
-      const composer=visible(this.session.composer), pane=visible(this.session.chat);
-      const small=window.innerWidth<600;
-      const size=small ? 43:55;
-      if (composer) {
-        const room=pane && composer.left-pane.left>size;
-        if (room) return {x:composer.left-size*.55,y:composer.bottom-size*.55,size};
-        const edge=leavingDraft ? composer.top : visible(this.session.composer.parentElement)?.top ?? composer.top;
-        if (!leavingDraft && (visible(this.session.jump) || visible(this.session.planButton) || edge-composer.top < -8)) {
-          const gap=this.freeSlots('.session-composer-actions',size)[0];
-          if (gap) return gap;
-          return this.bound({x:composer.left+size*.8,y:edge-size*.44,size});
-        }
-        return this.bound({x:composer.right-size*.83,y:edge-size*.44,size});
-      }
-      return this.route?.landing || this.freeSlots('.workspace-header',size)[0]
-        || this.bound({x:window.innerWidth-size*.65,y:window.innerHeight-size*.64,size:small?38:49});
+    base() {
+      const size=window.innerWidth<=740 ? 30 : 40;
+      return this.life?.sill.spot() || this.freeSlots('.workspace-header',size)[0]
+        || {x:window.innerWidth/2,y:size/2+2,size};
     }
-    freeSlots(selector,size) {
+    freeSlots(selector,size,nearX) {
       const el=this.app.querySelector(selector), r=visible(el);
       if (!r || r.width<140) return [];
       const children=[...el.children].map(visible).filter(Boolean).sort((a,b)=>a.left-b.left);
@@ -443,7 +476,8 @@
       let left=r.left;
       for (const child of [...children,{left:r.right}]) {
         if (child.left-left>Math.min(size,r.height)+12)
-          slots.push({x:(child.left+left)/2,y:r.bottom-r.height*.48,size:Math.min(size,r.height*1.03)});
+          slots.push({x:nearX===undefined ? (child.left+left)/2 : clamp(nearX,left+size/2+3,child.left-size/2-3),
+            y:r.bottom-r.height*.48,size:Math.min(size,r.height*1.03)});
         left=Math.max(left,child.right);
       }
       return slots;
@@ -517,10 +551,10 @@
       else if (!this.drag) {
         const next=this.dock || this.perch?.read() || this.base();
         const trip=this.route;
-        // The new task can finish loading mid-flight, moving the composer to a different pane.
+        // The header can finish laying out while the welcome animation is in flight.
         if (trip?.sending && this.anchor && Math.hypot(this.anchor.x-next.x,this.anchor.y-next.y)>8) {
           const remaining=Math.max(.24,trip.duration-(this.clock-trip.start));
-          Object.assign(trip,{from:this.position,start:this.clock,duration:remaining,landing:next});
+          Object.assign(trip,{from:this.position,start:this.clock,duration:remaining});
         }
         this.anchor=next;
       }
@@ -591,9 +625,9 @@
           }
           this.anchor=point;
           this.large=false;
-          const leaveDoor=this.show.directive?.op==='unload' && window.innerWidth<=740;
+          const leaveDoor=this.show.directive?.op==='unload';
           this.endShow();
-          // The narrow header has no resting spot next to the door.
+          // Step away from the door so the house stays clickable.
           if (leaveDoor) this.travel(null,1.1);
           if (cue?.until>clock+.75) {this.cue=cue;this.nextPlay=clock+.75;}
         }
@@ -621,7 +655,8 @@
         } else if (act==='boot') {
           p.opacity=clamp(beat*5);p.light=beat<.4?0:.9;p.tilt-=.15*(1-u);
         } else if (act==='joy' || act==='startle') {
-          p.air=lift;point.y-=point.size*.28*lift;p.squash=.055*Math.sin(beat*12);
+          const room=Math.max(0,point.y-point.size*.5);
+          p.air=lift;point.y-=Math.min(point.size*.28,room)*lift;p.squash=.055*Math.sin(beat*12);
         } else if (act==='music') {
           p.tilt+=.18*Math.sin(7*clock);p.squash+=.04*Math.sin(14*clock);
         } else if (sleepy) {
@@ -648,6 +683,7 @@
       this.currentPose=p?.act;
       this.life?.habitat.tick();
       this.life?.shelf.tick(this.clock);
+      this.life?.sill.tick(this.clock);
       this.world.tick();
       if (p) this.drawPet(p);
       if (this.bubble && (layoutChanged || !this.bubble.matches(':hover') && !this.bubble.contains(document.activeElement))) this.placeNotice();
@@ -657,7 +693,7 @@
         if (this.prefs.until>Date.now()) this.timer=setTimeout(this.resume,Math.min(3600000,this.prefs.until-Date.now()));
         return;
       }
-      if (this.hidden && !this.world.active && !this.life?.habitat.enabled && !this.life?.shelf.buttons.size && !this.life?.shelf.reel) return;
+      if (this.hidden && !this.world.active && !this.life?.habitat.backgroundEnabled && !this.life?.shelf.buttons.size && !this.life?.shelf.reel) return;
       // Long stationary jobs can run for hours. Keep full frame rate for travel.
       const atBench=this.show?.directive?.op==='shift' &&
         (this.show.step?.id==='production' || this.show.step?.id==='pose');
@@ -684,6 +720,7 @@
       node.style.clipPath=p.behind?window.KakaPhysics.occlusion(p.behind,x,y,size):
         p.clip?'inset(-30% -30% '+(p.clip*130)+'% -30%)':'';
       this.shadow.style.opacity=String((1-p.air)*.4);
+      node.toggleAttribute('data-installing',this.perch?.kind==='trim');
       node.toggleAttribute('data-travel',Boolean(this.show || this.route || (this.perch?.pane && Date.now()<this.fileScrollUntil)) ||
         (entrances.includes(p.act) && p.beat<.7));
       if (node.dataset.pose!==p.act) node.dataset.pose=p.act;
@@ -757,26 +794,33 @@
       return this.action?.name==='sleep' || this.life?.resting;
     }
     placeNotice() {
-      const el=this.bubble, point=this.anchor || this.position;
-      const inHeader=this.hidden || !point || this.sleeping || this.life?.state?.away || this.node.hasAttribute('data-elsewhere');
-      const header=inHeader && (visible(this.headerButton) || visible(this.app.querySelector('.workspace-header')));
+      const el=this.bubble, point=this.position || this.anchor;
+      const header=visible(this.app.querySelector('.workspace-header')) || visible(this.headerButton);
       const gap=7, w=el.offsetWidth;
-      const x=inHeader ? (header?.right ?? window.innerWidth)-w : point.x-w*.5;
-      const left=clamp(x,gap,window.innerWidth-w-gap);
+      const top=(header?.bottom || 0)+gap;
+      // "Away" means visiting another city, which can still be the visible task.
+      const awake=point && !this.hidden && !this.sleeping && !this.node.hasAttribute('data-elsewhere');
+      const above=awake ? point.y-point.size*.5-gap : 0;
       const composer=visible(this.session.composer);
-      const overlaps=composer && left+w>composer.left-gap && left<composer.right+gap;
-      const bottom=(overlaps ? composer.top : window.innerHeight)-gap;
-      const top=header ? header.bottom+gap : gap;
-      // Reserve the whole composer, including attachments and actions, as a draft grows.
-      el.style.setProperty('--pet-notice-space',Math.max(0,bottom-top)+'px');
-      const h=el.offsetHeight;
-      let y=top;
-      if (!inHeader) {
-        const above=point.y-point.size*.5-h-gap;
-        y=above>=gap ? above : point.y+point.size*.5+gap;
+      const available=left=>{
+        const overlaps=composer && left+w>composer.left-gap && left<composer.right+gap;
+        return (overlaps ? composer.top : window.innerHeight)-gap;
+      };
+      let left=(window.innerWidth-w)/2, bottom=available(left), y=top;
+      if (above>top) {
+        const x=clamp(point.x-w/2,gap,window.innerWidth-w-gap);
+        const limit=available(x);
+        el.style.setProperty('--pet-notice-space',Math.max(0,limit-top)+'px');
+        const height=el.offsetHeight;
+        if (Math.min(above,limit)-top>=height) {
+          left=x;
+          bottom=limit;
+          y=Math.min(above,limit)-height;
+        }
       }
+      el.style.setProperty('--pet-notice-space',Math.max(0,bottom-top)+'px');
       el.style.left=Math.round(left)+'px';
-      el.style.top=Math.round(clamp(y,gap,bottom-h))+'px';
+      el.style.top=Math.round(y)+'px';
     }
     expireNotices() {
       clearTimeout(this.noticeTimer);
@@ -937,6 +981,7 @@
         const latest=this.effectWrites.get(kind)===write;
         if (latest) this.effectWrites.delete(kind);
         this.syncEffects(data?.prefs);
+        if (kind==='decorations' && latest) this.life.resume();
         if (latest && !data) {
           this.notices.set(null,{title:name+(last?'强度':'显示设置')+'保存失败，已恢复上次设置',label:'',lamp:'#f5bb64'});
           this.showNotices();
@@ -968,6 +1013,10 @@
       } else if (kind==='pieces') {
         this.life.shelf.refresh(true);
         this.life.terrain.dirty=true;
+      } else if (kind==='decorations') {
+        this.life.decorations.update();
+      } else if (kind==='routes') {
+        this.life.habitat.changed=true;
       } else if (kind==='weather') {
         if (value && !before) this.world.dismissed=undefined;
         this.world.lastDraw=undefined;
@@ -1008,13 +1057,10 @@
     }
     updateVisibilityMenu() {
       if (!this.menu) return;
-      this.menu.querySelector('[data-view="background"]')?.setAttribute('aria-pressed',String(this.effectValues.backgroundStrength>0));
-      const routes=this.menu.querySelector('[data-view="routes"]');
-      if (routes) routes.hidden=!this.life.habitat.enabled;
-      for (const button of this.menu.querySelectorAll('[data-hide]')) {
-        const {key,last}=effects[button.dataset.hide];
+      for (const button of this.menu.querySelectorAll('[data-show]')) {
+        const {key,inverted}=effects[button.dataset.show];
         const value=this.effectValues[key];
-        button.setAttribute('aria-pressed',String(last ? !value : value));
+        button.setAttribute('aria-pressed',String(inverted ? !value : !!value));
       }
     }
     settings(anchor,keepVisibility=false) {
@@ -1023,78 +1069,103 @@
       this.closeMenu();this.clearNotices();
       this.endShow();
       if (this.route) this.cancelTrip();
-      const menu=this.menu=make('section','pet-menu');
+      const menu=this.menu=make('section','pet-menu pet-controls');
       menu.setAttribute('aria-label','AgentBot 宠物设置');
       if (anchor) {
         this.menuAnchor=anchor;
         anchor.setAttribute('aria-expanded','true');
         menu.classList.add('pet-header-menu');
-        this.menuStatus=make('header','');
-        menu.append(this.menuStatus);
-        this.updateHeader();
       }
-      const item=(parent,text,fn,checked)=>{
+      const item=(parent,text,fn,checked,icon)=>{
         const btn=make('button','',text);btn.type='button';
+        if (icon) btn.prepend(this.app.createIcon(icon));
         if (checked!==undefined) btn.setAttribute('aria-pressed',String(checked));
         btn.onclick=()=>{this.closeMenu();fn();};
         parent.append(btn);return btn;
       };
-      const sub=label=>{
+      const sub=(parent,label,icon,value)=>{
         const details=make('details',''), summary=make('summary','',label);
-        details.append(summary);menu.append(details);
+        summary.prepend(this.app.createIcon(icon));
+        if (value) summary.append(make('span','pet-current',value));
+        details.append(summary);parent.append(details);
         details.ontoggle=()=>{
-          if (details.open) for (const other of menu.querySelectorAll('details')) if (other!==details) other.open=false;
+          if (!menu.isConnected) return;
+          if (details.open) for (const other of menu.querySelectorAll('details[open]')) if (other!==details) other.open=false;
+          if (parent.classList.contains('pet-activities')) menu.scrollTop=0;
           this.place(menu);
         };
         return details;
       };
       const change=values=>{Object.assign(this.prefs,values);this.save(settingsKey,this.prefs);this.resume();};
+      const available=!this.paused && !this.hidden && !this.reduced.matches;
+      const header=make('header','pet-status');
+      if (this.headerButton) {
+        this.menuStatus=make('div','pet-status-text');
+        header.append(this.menuStatus);
+        this.updateHeader();
+      }
+      if (!this.hidden && this.life?.visitor) item(header,'叫 kaka 过来',()=>this.life.summon());
+      else if (available && !this.large) item(header,this.onHome?'回到首页中央':'回家',()=>this.travel(null,.84));
+      if (header.childElementCount) menu.append(header);
+
+      const controls=make('div','pet-group');
+      menu.append(controls);
       if (this.life) {
-        item(menu,'宠物视角',()=>this.life.habitat.toggle(),this.life.habitat.enabled).dataset.view='background';
-        const visibility=sub('隐藏');
+        const visibility=sub(controls,'显示设置','preview');
         visibility.className='pet-visibility';
         visibility.open=keepVisibility;
-        for (const kind of ['pieces','pet','background','weather']) {
-          const button=make('button','','隐藏'+(kind==='weather'?'天气':effects[kind].name));
+        for (const kind of ['pieces','pet','background','weather','decorations','routes']) {
+          const button=make('button','','显示'+(kind==='weather'?'天气':effects[kind].name));
           button.type='button';
-          button.dataset.hide=kind;
+          button.dataset.show=kind;
           button.onclick=()=>this.toggleEffect(kind);
           visibility.append(button);
         }
-        if(!this.hidden && this.life.terrain) {
-          item(menu,'显示通行路线',()=>{
-            this.life.terrain.trails=!this.life.terrain.trails;this.life.habitat.key();this.invalidate()
-          },!!this.life.terrain.trails).dataset.view='routes';
-          if(this.life.visitor)item(menu,'叫 kaka 过来',()=>this.life.summon());
-          else if(!this.quiet&&!this.life.elsewhere){
-            const toys=sub('和 kaka 一起玩');
+        this.updateVisibilityMenu();
+      }
+      const modes={quiet:'安静',natural:'自然',lively:'调皮',super:'超级活跃'};
+      const mode=sub(controls,'活跃程度','activity',modes[this.prefs.mode]);
+      for (const [key,label] of Object.entries(modes))
+        item(mode,label,()=>change({mode:key}),this.prefs.mode===key);
+      if (this.paused) item(controls,'恢复活动',()=>{this.untilTask=null;change({until:0});},undefined,'sun');
+      else {
+        const pause=sub(controls,'安静一会儿','moon');
+        for (const [label,minutes] of [['15 分钟',15],['1 小时',60]])
+          item(pause,label,()=>change({until:Date.now()+60000*minutes}));
+        if (this.session.task && ['starting','running','tool_running','waiting_for_approval'].includes(this.session.headStatus))
+          item(pause,'直到当前任务结束',()=>{this.untilTask=this.session.task.id;this.resume();});
+      }
+
+      if (available && !this.life?.visitor) {
+        const play=make('div','pet-group pet-activities');
+        menu.append(play);
+        const together=sub(play,'和 kaka 一起玩','paw');
+        item(together,'随机互动',()=>this.explore(true));
+        if (this.life && !this.quiet && !this.life.elsewhere) {
+          if (!this.life.walking && !this.life.panel.visible && this.life.city) {
+            item(together,'一起去探险',()=>this.life.invite());
+            if(this.life.local?.next)item(together,'一起'+this.life.local.next.label,()=>this.life.invite('project'));
+            if(this.life.habitat.climb())item(together,'一起去登山',()=>this.life.invite('summit'));
+          }
+          if (this.life.terrain) {
+            const toys=make('div','pet-programs');
+            together.append(toys);
             const verbs={take:'收集材料',build:'动手组装',ride:'试开丰收货车',fish:'湖边钓鱼',plant:'种一朵花',water:'给小花浇水',mine:'敲文字',roll:'滚动图标',throw:'抛接道具',carry:'举起道具',surf:'借道具滑行',swing:'荡秋千',spell:'数字魔法',hide:'捉迷藏',bounce:'踩弹簧',glow:'点亮星光',help:'召唤分身'};
             for(const [v,title] of Object.entries(verbs)){
               if(!this.life.city&&['build','plant','water'].includes(v))continue;
               if(v==='water'&&!this.life.shop?.sites.some(p=>p.item==='bloom')||v==='take'&&!this.life.shop?.remaining.length)continue;
               if(v==='help'&&!this.life.shop?.helper||v==='ride'&&!this.life.shop?.made.includes('cart')||v==='build'&&this.life.shop?.remaining.length)continue;
-              item(toys,title,()=>this.life.playWith(v))
+              item(toys,title,()=>this.life.playWith(v));
             }
           }
         }
-        if(!this.hidden && !this.quiet && !this.life.visitor && !this.life.elsewhere && !this.life.walking && !this.life.panel.visible && this.life.city){
-          item(menu,'一起去探险',()=>this.life.invite());
-          if(this.life.local?.next)item(menu,'一起'+this.life.local.next.label,()=>this.life.invite('project'));
-          if(this.life.habitat.climb())item(menu,'一起去登山',()=>this.life.invite('summit'));
-        }
-        item(menu,'设置',()=>this.life.panel.open());
-        this.updateVisibilityMenu();
-      }
-      if (this.paused) item(menu,'恢复活动',()=>{this.untilTask=null;change({until:0});});
-      else if (!this.hidden && !this.reduced.matches) {
-        if(!this.life?.visitor)item(menu,'和我玩',()=>this.explore(true));
-        if (this.seconds===undefined && !this.life?.visitor) {
+        if (this.seconds===undefined) {
           const shows=make('div','pet-programs');
-          sub('点播表演').append(shows);
+          sub(play,'点播表演','video').append(shows);
           const stage=new window.AgentBotPetStage(this);
           for (const key of this.behavior.options('goal',stage))
             item(shows,window.AgentBotPetBehavior.get('goal',key).label,()=>this.startShow(key));
-          const season=sub('四季与圣诞');
+          const season=sub(play,'四季与圣诞','sun');
           season.append(this.effectControl('weather'));
           const scenes=make('div','pet-programs');
           season.append(scenes);
@@ -1103,23 +1174,16 @@
           item(season,'自动出现',()=>change({seasons:this.prefs.seasons===false}),this.prefs.seasons!==false);
           if (this.world.active) item(season,'收起场景',()=>this.world.dismiss());
         }
-        if (!this.large) item(menu,this.onHome?'回到首页中央':'回到输入框',()=>this.travel(null,.84));
       }
-      const mode=sub('活跃程度');
-      for (const [key,label] of [['quiet','安静'],['natural','自然'],['lively','调皮'],['super','超级活跃']])
-        item(mode,label,()=>change({mode:key}),this.prefs.mode===key);
-      if (!this.paused) {
-        const pause=sub('安静一会儿');
-        for (const [label,minutes] of [['15 分钟',15],['1 小时',60]])
-          item(pause,label,()=>change({until:Date.now()+60000*minutes}));
-        if (this.session.task && ['starting','running','tool_running','waiting_for_approval'].includes(this.session.headStatus))
-          item(pause,'直到当前任务结束',()=>{this.untilTask=this.session.task.id;this.resume();});
-      }
-      item(menu,'任务提醒',()=>change({alerts:!this.prefs.alerts}),this.prefs.alerts);
-      if (!this.life) item(menu,'隐藏宠物',()=>this.toggleEffect('pet'));
-      menu.append(make('small','',this.reduced.matches?'减少动态效果已开启':'Esc 停止表演 · 输入 “>宠物” 找回'));
+
+      const options=make('div','pet-group');
+      menu.append(options);
+      item(options,'任务提醒',()=>change({alerts:!this.prefs.alerts}),this.prefs.alerts,'bell');
+      if (this.life) item(options,'设置',()=>this.life.panel.open(),undefined,'file-config');
+      else item(options,'隐藏宠物',()=>this.toggleEffect('pet'),undefined,'preview');
+      if (this.reduced.matches) menu.append(make('small','','减少动态效果已开启'));
       document.body.append(menu);this.place(menu);
-      menu.querySelector(keepVisibility?'[data-hide="pet"]':'button,summary')?.focus({preventScroll:true});
+      menu.querySelector(keepVisibility?'[data-show="pet"]':'summary')?.focus({preventScroll:true});
     }
   }
   window.AgentBotWorkspacePet=WorkspacePet;

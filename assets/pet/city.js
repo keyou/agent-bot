@@ -151,7 +151,7 @@
     }
     draw(art, local, enabled, work, progress, front) {
       this.days = local.tree;
-      if (enabled) {
+      if (enabled && art.s.showRoutes) {
         const trail = this.plots.filter(
           (plot) =>
             plot.kind === local.next?.kind ||
@@ -178,6 +178,9 @@
         }
       }
       for (const plot of this.plots) {
+        if (['plant', 'grass', 'flowers'].includes(plot.kind) && window.AgentBotPetStage.coveredByPanel(
+          art.panels, plot.x, plot.y - 25 * this.unit, 60 * this.unit, 64 * this.unit,
+        )) continue;
         if (plot.kind === work && progress > 0)
           City.plot(front, plot, progress * (plot.kind === 'plant' ? 0.82 : 1), this.unit, this.days);
         else if (enabled && plot.kind === local.next?.kind) {

@@ -9,11 +9,59 @@ import { PetStore } from "../../src/pet/Store.js";
 import { enterCity } from "../../src/pet/World.js";
 
 const now = Date.UTC(2026, 11, 14, 10);
+test("同页切任务、后台刷新和重复心跳都不算旅行，只有跨页接管才记一次", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kaka-pages-"));
+  let at = now;
+  const pet = new Companion(dir, () => at);
+  const tick = (page: string, city: string, focus = true, claim = false) =>
+    pet.request({ op: "tick", page, active: focus, focus, enter: true, claim, pace: 0, zone: "UTC" }, { city });
+  try {
+    await tick("window-A", "a");
+    expect(await tick("window-A", "b")).toMatchObject({
+      life: { trips: 0, away: false, world: { home: "a", here: "b" } },
+    });
+    expect(await tick("window-B", "b", true, true)).toMatchObject({ presence: { resident: false } });
+    at += 900;
+    expect(await tick("window-B", "b")).toMatchObject({ presence: { resident: true }, life: { trips: 1 } });
+    await tick("window-A", "a", false);
+    await tick("window-B", "a");
+    await pet.request({ op: "release", page: "window-B" });
+    await tick("window-A", "a", false, true);
+    expect(await pet.request({ op: "achievements" })).toMatchObject({ rows: [{ activity: "跨页旅行", count: 1 }] });
+    expect(await tick("window-A", "b")).toMatchObject({ life: { trips: 2 } });
+  } finally {
+    pet.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("旧档中的旅程和异地定时器失效，历史记录和菜园仍然保留", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kaka-old-trip-"));
+  let store = new PetStore(dir, now);
+  try {
+    const s = store.profile.life;
+    Object.assign(s.world, { home: "a", here: "b", journey: { phase: "stay", until: now + 900000 }, nextTrip: now });
+    Object.assign(s, { action: "camp", trips: 3, away: true, paused: { action: "travel", remaining: 25 } });
+    store.save();
+    store.close();
+    store = new PetStore(dir, now);
+    const saved = store.profile.life;
+    expect(saved).toMatchObject({ action: "nap", trips: 3, away: false, yard: s.yard });
+    expect(saved.paused).toBeUndefined();
+    expect(saved.world).not.toHaveProperty("journey");
+    expect(saved.world).not.toHaveProperty("nextTrip");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("空闲的工作时段才安排清点，做满三十秒就结束，两小时内不重复", () => {
   const s = createLife(now, 5);
   s.zone = "UTC";
   s.world.here = "other";
-  s.world.journey = { destination: "other", phase: "stay", until: now + 180 * minute };
+  s.world.retrySearch = now + 180 * minute;
+  s.yard.beds[1].plant!.lastWater = now;
   s.forecastAt = now + 180 * minute;
   advance(s, now + 5 * minute, undefined, true);
   expect(s.action).toBe("duty");

@@ -68,6 +68,7 @@ const requiredFiles = [
   "assets/pet/pet.css",
   "assets/pet/physics.js",
   "assets/pet/windowsill.js",
+  "assets/pet/decorations.js",
   "assets/pet/piece.js",
   "assets/pet/blueprint.js",
   "assets/pet/program.js",

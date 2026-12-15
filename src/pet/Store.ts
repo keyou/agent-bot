@@ -11,6 +11,7 @@ import { blueprint, decode, type Blueprint } from "./Blueprint.js";
 import { recoverActivities } from "./ActivityHistory.js";
 import { preserve } from "./Decor.js";
 import { illustration, illustrationKey, redraw } from "./Illustrations.js";
+import { displayDecorations, workshopTask } from "./Christmas.js";
 
 const strength = z.number().int().min(0).max(150);
 const defaultBackground = 20;
@@ -21,6 +22,8 @@ const fields = z.object({
   awareness: z.boolean(),
   hidePet: z.boolean().optional(),
   hidePieces: z.boolean().optional(),
+  showRoutes: z.boolean().optional(),
+  showDecorations: z.boolean().optional(),
   weatherStrength: strength,
   backgroundStrength: strength,
 });
@@ -28,6 +31,8 @@ export const settingsPatch = fields.partial().strict().refine((patch) =>
   Object.values(patch).some((value) => value !== undefined),
 );
 const settings = fields.extend({
+  showRoutes: z.boolean().default(false),
+  showDecorations: z.boolean().default(true),
   weatherStrength: strength.default(40),
   backgroundStrength: strength.default(defaultBackground),
   previousWeatherStrength: strength.positive().default(40),
@@ -63,9 +68,22 @@ export class PetStore {
         life.world ??= newWorld();
         delete life.world.plan;
         delete life.world.thought;
+        // Task changes used to start multi-hour trips. Retire only that
+        // itinerary, retaining the collection, plots and local exploration.
+        for (const key of ["journey", "roads", "nextTrip", "proposal", "favorite", "considerAfter"])
+          delete life.world[key];
+        life.away = false;
+        const oldTrip = ["travel", "pack", "explore", "camp"];
+        if (oldTrip.includes(life.paused?.action)) delete life.paused;
+        const returning = oldTrip.includes(life.action);
+        if (returning) {
+          life.action = life.action === "camp" ? "nap" : "home";
+          life.until = life.at + 300000;
+          delete life.world.outing;
+        }
         // Old "work" was an interruptible 25-minute shift, not a stocktake.
         if (version < 5 && life.action === "work") life.action = "duty";
-        this.profile = { life, prefs: settings.parse(prefs), browserZone, running: running ?? timer(life, now) };
+        this.profile = { life, prefs: settings.parse(prefs), browserZone, running: returning ? timer(life, life.at) : running ?? timer(life, now) };
         // Earlier profiles wrote the initial 40% even before the first settings change.
         const saved = this.profile.prefs;
         if (saved.revision === 0 && saved.backgroundStrength === 40 && saved.previousBackgroundStrength === 40) {
@@ -137,6 +155,8 @@ export class PetStore {
     return metadata;
   }
   canvas(id: string) {
+    const task = workshopTask(this.profile.life, this.clock());
+    if (task && task.id === id) return illustration(task.kind);
     const piece = this.profile.life.world.cabinet?.pieces[id];
     const key = piece && illustrationKey(piece);
     if (key) return illustration(key);
@@ -168,9 +188,16 @@ export class PetStore {
     if (next.weatherStrength) next.previousWeatherStrength = next.weatherStrength;
     if (next.backgroundStrength) next.previousBackgroundStrength = next.backgroundStrength;
     this.profile.prefs = next;
+    const life = this.profile.life;
+    const before = patch.showDecorations === undefined ? undefined : {
+      decorations: life.decorations && { ...life.decorations }, christmas: life.christmas && { ...life.christmas },
+      action: life.action, until: life.until,
+    };
     try {
+      if (patch.showDecorations !== undefined) displayDecorations(life, patch.showDecorations, this.clock());
       this.save();
     } catch (error) {
+      if (before) Object.assign(life, before);
       this.profile.prefs = current;
       throw error;
     }

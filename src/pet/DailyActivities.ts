@@ -1,4 +1,5 @@
 import type { Fact, Life } from "./Life.js";
+import { workshopTask } from "./Christmas.js";
 import { day } from "./LocalTime.js";
 
 // Free play has no workshop ticket. Only accept known animation identifiers,
@@ -15,11 +16,12 @@ export const shows = {
 };
 
 const names: Record<Life["action"], string> = {
+  christmas: "准备圣诞节",
   work: "清点物资", duty: "巡视工作台", home: "整理背包", visit: "陪伴", nap: "睡觉", camp: "露营",
   shelter: "躲避坏天气", tea: "下午茶", music: "听音乐", meal: "吃饭", snowman: "堆雪人",
   make: "制作礼物", draw: "画画", craft: "制作手工", garden: "照料窗边的花", tend: "照料菜苗",
-  digits: "寻找数字拓印", icons: "寻找图标印章", travel: "旅行", pack: "打包行李",
-  play: "外出探险", explore: "外出探险",
+  digits: "寻找数字拓印", icons: "寻找图标印章",
+  play: "外出探险",
 };
 
 export interface ActivityTimer {
@@ -38,8 +40,7 @@ export interface ActivityRow {
 }
 
 export function timer(life: Life, since: number): ActivityTimer {
-  const phase = life.action === "travel" && life.world.journey?.phase;
-  const activity = phase === "back" ? "旅行归来" : phase === "moving" ? "搬家" : names[life.action];
+  const activity = workshopTask(life, since)?.activity ?? names[life.action];
   return { activity, since, zone: life.zone };
 }
 

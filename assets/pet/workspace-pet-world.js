@@ -42,17 +42,27 @@
   }
   function site(pet) {
     const {composer,left}=pet.session,files=pet.app.filesPanel;
+    const panels=window.AgentBotPetStage.floatingBounds(pet.app);
     let best=-1,landing;
     for (const el of [composer,left,files?.content,files?.navigation]) {
-      if (!el) continue;
+      if (!el || window.AgentBotPetStage.inFloatingPanel(el)) continue;
       for (const f of [.05,.95,.5]) {
         const ref=plot(el,el===composer,f,f<.5?1:-1),pt=ref.read();
-        if (!pt) continue;
+        if (!pt || behindPanel(panels,pt)) continue;
         const score=freeSpace(pt)+pet.behavior.random()*.22+pt.scale*.1;
         if (score>best) {best=score;landing=ref;}
       }
     }
+    if (!landing && panels.length) {
+      for (const f of [.9,.1,.5]) {
+        const ref=plot(null,false,f,f<.5?1:-1),pt=ref.read();
+        if (pt && !behindPanel(panels,pt)) return {landing:ref};
+      }
+    }
     return {landing:landing || plot(null,false,.9,-1)};
+  }
+  function behindPanel(panels,pt) {
+    return window.AgentBotPetStage.coveredByPanel(panels,pt.root,pt.base-75*pt.scale,150*pt.scale,160*pt.scale);
   }
   class World {
     constructor(pet) {this.pet=pet;this.dirty=true;}
@@ -63,9 +73,6 @@
       return sky.snow?'snow':sky.rain?'rain':sky.kind==='mist'?'fog':sky.kind;
     }
     get active() {return Boolean(this.sky || this.plant || this.visit);}
-    get dimScene() {
-      return !!this.pet.resizing || !!window.AgentBotPetStage.pageSelection();
-    }
     get moving() {return Boolean(((this.strength && this.sky && !this.sky.ambient) || this.visit?.flying) && !this.quiet);}
     schedule() {
       const {clock,prefs,behavior}=this.pet;
@@ -146,6 +153,12 @@
       if (this.sky?.ambient) this.dismissed=this.pet.life?.state?.forecastAt;
       this.clear();
     }
+    resetScene() {
+      if (!this.sky?.ambient) return this.clear();
+      this.plant=this.visit=null;
+      this.dirty=true;
+      this.lastDraw=undefined;
+    }
     clear() {
       if (!this.canvas) return;
       this.canvas.remove();
@@ -162,12 +175,12 @@
         if (layer && t-layer.start>=layer.duration) this[slot]=null;
       }
       if (!this.active) {this.clear();return;}
-      const dimScene=this.dimScene;
-      const typing=pet.typingUntil>Date.now();
       const hidden=!this.strength && !this.plant && !this.visit;
       if (this.canvas.hidden!==hidden) this.canvas.hidden=hidden;
       if (hidden) return;
-      const interval=typing || dimScene ? .12 : this.moving ? 1/32 : this.strength && (this.sky?.rain || this.sky?.snow || this.sky?.flurry) ? 1/25 : 1/12;
+      // Throttle redraws during interaction without changing the chosen effect strength.
+      const interacting=pet.typingUntil>Date.now() || !!pet.resizing || !!window.AgentBotPetStage.pageSelection();
+      const interval=interacting ? .12 : this.moving ? 1/32 : this.strength && (this.sky?.rain || this.sky?.snow || this.sky?.flurry) ? 1/25 : 1/12;
       if (t-this.lastDraw<interval && this.w===window.innerWidth && this.h===window.innerHeight) return;
       const dt=min(.2,t-(this.lastDraw??t));
       this.lastDraw=t;
@@ -189,27 +202,25 @@
         const inset=room ? Math.max(0,h-room.getBoundingClientRect().top) : 0;
         this.canvas.style.clipPath=inset ? 'inset(0 0 '+inset+'px)' : '';
       }
-      const dim=dimScene || !!document.querySelector('dialog[open]') || pet.notices.size>0;
-      this.quiet=typing || dim;
+      this.quiet=interacting || !!document.querySelector('dialog[open]') || pet.notices.size>0;
       c.clearRect(0,0,w,h);
-      c.globalAlpha=dim ? .17 : 1;
       for (const layer of [this.sky,this.plant,this.visit]) {
         if (!layer) continue;
         if (layer===this.sky && !this.strength) continue;
         const time=t-layer.start;
         c.save();
-        const incoming=ease(time,0,1.25);
+        const incoming=layer.ambient ? 1 : ease(time,0,1.25);
         const outgoing=layer.ambient ? 1 : ease(time,layer.duration,layer.duration-6);
         if (layer===this.sky) {
-          const strength=c.globalAlpha*this.strength*outgoing;
-          // The new sky fades in, but settled snow keeps its brightness across a change of weather.
+          const strength=this.strength*outgoing;
+          // Only temporary effects fade. Ambient weather uses the slider from the first frame.
           layer.snowAlpha=min(1,strength);
           const density=layer.ambient && layer.kind==='mist' ? pet.life.state.weather?.fogDensity ?? 1 : 1;
           const alpha=strength*incoming*(layer.ambient && !layer.snow ? .76 : 1)*density;
           layer.boost=max(1,alpha);
           c.globalAlpha=min(1,alpha);
         } else {
-          c.globalAlpha*=incoming*outgoing;
+          c.globalAlpha=incoming*outgoing;
           let point=layer.ref.read();
           if (!point && inspect) {
             const previous=layer.ref;
@@ -217,7 +228,9 @@
             if (this.visit?.ref===previous) this.visit.ref=layer.ref;
             point=layer.ref.read();
           }
-          if (!point) {c.restore();continue;}
+          if (!point || (layer===this.plant && behindPanel(window.AgentBotPetStage.floatingBounds(pet.app),point))) {
+            c.restore();continue;
+          }
           if (inspect) layer.room=freeSpace(point);
           layer.point=point;
           const mouse=pet.mouse;

@@ -8,29 +8,47 @@
 .pet-world{position:fixed;inset:0;z-index:8;width:100%;height:100%;pointer-events:none;user-select:none}
 .pet-filter-layer{position:fixed;inset:0 auto auto 0;z-index:9;pointer-events:none;contain:layout style;isolation:isolate}
 ::highlight(workspace-pet-letters){color:transparent;text-shadow:none;text-decoration-color:transparent}
-::highlight(kaka-imprint){color:light-dark(#34496661,#cfdef655);text-shadow:none;text-decoration-color:transparent}
+::highlight(kaka-imprint){color:var(--pet-imprint);text-shadow:none;text-decoration-color:transparent}
 [data-kaka-imprint]{opacity:.28!important;filter:grayscale(.85);transition:none!important}
 .pet-puppet{position:absolute;left:-30%;top:-30%;width:160%;height:160%;pointer-events:none}
-.pet-shadow{position:absolute;inset:90% 22% -1%;background:radial-gradient(ellipse,#0922337a,transparent 70%);pointer-events:none}
-[data-workspace-theme=dark] .pet-shadow{background:radial-gradient(ellipse,#000,transparent 70%)}
+.pet-shadow{position:absolute;inset:90% 22% -1%;background:radial-gradient(ellipse,var(--pet-shadow),transparent 70%);pointer-events:none}
+[data-workspace-theme=dark] .pet-shadow{background:radial-gradient(ellipse,var(--pet-shadow-dark),transparent 70%)}
 .pet-menu,.pet-bubble{position:fixed;z-index:23;box-sizing:border-box;display:grid;gap:2px;padding:5px;background:var(--panel);color:var(--text);
   width:min(206px,calc(100vw - 14px));max-height:calc(100dvh - 14px);overflow:auto;overscroll-behavior:contain;
-  border:1px solid var(--line);border-radius:12px;box-shadow:0 6px 25px #0d203926;font-size:13px}
+  border:1px solid var(--line);border-radius:12px;box-shadow:0 6px 25px var(--pet-menu-shadow);font-size:13px}
 .pet-menu :is(button,summary),.pet-bubble button{color:inherit;text-align:left;display:flex;align-items:center;gap:6px;cursor:pointer;
   background:transparent;border:none;padding:7px 10px;width:100%;font:inherit;line-height:1.4;border-radius:7px}
 .pet-menu small{font-size:11px;padding:6px 10px;color:var(--muted);border-top:1px solid var(--line)}
 .pet-header-menu{max-height:calc(100dvh - 54px)}
-.pet-header-menu header{display:grid;gap:3px;padding:7px 10px 9px;border-bottom:1px solid var(--line);font-weight:600}
-.pet-header-menu header span{font-size:12px;font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums}
-.pet-menu details button{padding-inline-start:24px}
-.pet-menu:has(details[open] .pet-programs){width:min(340px,calc(100vw - 14px))}
-.pet-programs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(98px,100%),1fr));gap:2px 5px;
-  padding:4px 6px;margin:2px 0;border-block:1px solid var(--line)}
-.pet-menu .pet-programs button{padding:6px 5px;justify-content:center;font-size:12px}
-@media(pointer:coarse){.pet-menu .pet-programs button{min-height:36px}}
-.pet-menu summary{list-style:none}
-.pet-menu summary::after{content:'›';color:var(--muted);margin-left:auto}
-.pet-menu details[open] summary::after{transform:rotate(90deg)}
+.pet-menu header{padding:7px 10px 9px;border-bottom:1px solid var(--line);font-weight:600}
+.pet-controls{width:min(268px,calc(100vw - 14px));display:block}
+.pet-controls .pet-status{display:flex;align-items:center;gap:8px}
+.pet-status-text{min-width:0;flex:1;overflow-wrap:anywhere;line-height:1.5}
+.pet-status-text span{display:block;margin-top:3px;font-size:12px;font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums}
+.pet-controls .pet-status button{width:auto;flex:none;color:var(--accent);font-size:12px;font-weight:500;padding:5px}
+.pet-controls small{display:block}
+.pet-group{padding-block:4px}
+.pet-group+.pet-group{border-top:1px solid var(--line)}
+.pet-group :is(summary,button){gap:10px;min-height:34px}
+.pet-group .workspace-icon{flex:none;width:16px;height:16px;color:var(--muted)}
+.pet-controls details button{padding-inline-start:36px}
+.pet-programs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 4px;padding:4px;margin:2px 0}
+.pet-controls .pet-programs button{padding:6px 8px;font-size:12px}
+.pet-activities details>button{padding-inline-start:12px}
+.pet-controls:has(.pet-activities details[open])>:not(.pet-activities),.pet-activities:has(details[open])>details:not([open]){display:none}
+.pet-group.pet-activities:has(details[open]){border:0;padding:0}
+.pet-controls .pet-activities details[open] summary{position:sticky;top:-5px;z-index:1;background:var(--panel);font-weight:600;color:var(--accent);padding-inline-start:13px}
+.pet-activities details[open] summary .workspace-icon{display:none}
+.pet-controls .pet-activities details[open] summary::after{order:-1;transform:rotate(135deg);margin:0 5px 0 0}
+.pet-activities .pet-programs{border-top:1px solid var(--line)}
+@media(pointer:coarse){.pet-group :is(summary,button),.pet-status button{min-height:40px}}
+.pet-group summary{list-style:none}
+.pet-group summary::-webkit-details-marker{display:none}
+.pet-group summary::after{content:'';width:6px;height:6px;margin:0 4px 0 auto;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+.pet-group details[open] summary::after{transform:rotate(45deg);margin-bottom:3px}
+.pet-group details[open] summary{background:var(--hover)}
+.pet-group .pet-current{margin-left:auto;font-size:12px;color:var(--muted)}
+.pet-group summary:has(.pet-current)::after{margin-left:0}
 .pet-menu button[aria-pressed=true]::after{content:'✓';margin-left:auto;color:var(--accent)}
 .pet-menu :is(button,summary):hover,.pet-bubble button:hover{background:var(--hover)}
 .pet-bubble{z-index:10;width:max-content;max-width:min(335px,calc(100vw - 14px));max-height:min(190px,40dvh,var(--pet-notice-space,100dvh));padding-right:30px}
@@ -40,7 +58,7 @@
 .pet-notice span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .pet-notice strong{font-weight:500;color:var(--muted);flex:none}
 
-.pet-room{background:var(--bg);color:var(--text);font:14px/1.55 system-ui,sans-serif;overflow:hidden;--pet-teal:light-dark(#147569,#7bd6c2);--wash:color-mix(in srgb,var(--pet-teal) 8%,var(--bg))}
+.pet-room{background:var(--bg);color:var(--text);font:14px/1.55 system-ui,sans-serif;overflow:hidden;--pet-teal:var(--pet-accent);--wash:color-mix(in srgb,var(--pet-teal) 8%,var(--bg))}
 .pet-room header,.pet-room .pet-line{display:flex;align-items:center;gap:8px}
 .pet-room{position:relative;z-index:11}
 .pet-room header,.pet-room .pet-line{justify-content:space-between}

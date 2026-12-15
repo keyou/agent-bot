@@ -1,5 +1,6 @@
 (() => {
   const {Layer,ease}=window.AgentBotPetWorld;
+  const {inFloatingPanel,sceneryElementAt}=window.AgentBotPetStage;
   const {sin,cos,min,max,PI,floor}=Math;
   const ice='#c6edff',white='#f6ffff',fadeStart=.69;
   class Weather extends Layer {
@@ -17,7 +18,7 @@
       if (prior?.snow && !this.snow) this.flurry=prior.drops;
       this.hasSnow=!!prior?.hasSnow;
       this.surfaces=this.hasSnow?prior.surfaces:[];
-      this.drops=[];this.splashes=[];this.boltAt=this.range(3.5,7);
+      this.drops=[];this.splashes=[];this.powder=[];this.boltAt=this.range(3.5,7);
     }
     get windingDown() {return this.world.pet.clock-this.start>=this.duration*fadeStart;}
     measure() {
@@ -34,7 +35,8 @@
         const phase=prior?.phase??this.range(0,30);
         // A stable, uneven wind line keeps even a long snowfall from forming a flat bar.
         const peaks=prior?.bins.length===n ? prior.peaks : Array.from({length:n},(_,i)=>
-          height*(.91+.16*sin(i*.36+phase)+.09*cos(i*.86+phase)+.07*sin(i*.14+phase*2)));
+          height*(.87+.17*sin(i*.36+phase)+.08*cos(i*.86+phase)+.10*sin(i*.14+phase*2)
+            +.08*Math.exp(-Math.abs(i-n*(this.wind<0 ? .18 : .82))*.15)));
         const bins=prior?.bins.length===n ? prior.bins : peaks.map((peak,i)=>
           prior ? prior.bins[floor(i*prior.bins.length/n)] : peak*cover);
         this.surfaces.push({el,l,r,y,height,bins,peaks,phase});
@@ -42,10 +44,11 @@
       const selectors='.session-search,.session-composer,.session-message.user,.workspace-terminal-header,.file-toolbar,.session-project>summary,.session-chat-header,.file-tab-strip,.session-task-header,.git-graph-header';
       const targets=[...pet.app.querySelectorAll(selectors)];
       for (const el of new Set(targets.slice(0,12).concat(targets.slice(-28)))) {
+        if (inFloatingPanel(el)) continue;
         const b=el.getBoundingClientRect();
         const left=max(0,b.left)+8,right=min(w,b.right)-8;
         if (b.top<10 || b.top>h || right<=left || !b.height) continue;
-        const hit=document.elementFromPoint?.((left+right)/2,b.top+2);
+        const hit=sceneryElementAt((left+right)/2,b.top+2);
         if (hit && !el.contains(hit) && !hit.contains(el)) continue;
         add(el,left,right,b.top+1,el===pet.session.composer?9:4.8);
       }
@@ -216,7 +219,8 @@
         const cap=peaks[k]*this.depth;
         if (cap<=bins[k]) continue;
         const distance=Math.abs(k-j);
-        const amount=mass*(distance===0?2.3:distance===1?1.1:.32);
+        const lee=1+Math.sign(k-j)*.36*this.breeze;
+        const amount=mass*(distance===0?2.3:distance===1?1.1:.32)*lee;
         // Fresh powder spreads to either side. A full patch catches less snow.
         bins[k]=min(cap,bins[k]+amount*(1-(bins[k]/cap)**3));
       }
@@ -235,8 +239,8 @@
       const alpha=c.globalAlpha;
       for (let i=0;i<drops.length;i++) {
         const d=drops[i],{z,phase}=d,prev=d.y;
-        d.x+=(wind*z+(rain?0:sin(t*1.13+phase)*19))*dt;
-        d.y+=speed*(.32+d.speed)*dt;
+        d.x+=(wind*z+(rain?0:sin(t*(.76+z*.57)+phase)*17+sin(t*.48+phase*2)*9))*dt;
+        d.y+=speed*(.32+d.speed)*(rain?1:1+.12*cos(t*1.65+phase))*dt;
         if (d.x<0) d.x+=w;
         if (d.x>w) d.x-=w;
         let caught=d.y>h;
@@ -249,7 +253,11 @@
           // Front flakes pass a ledge in parallax. Don't let the header catch the whole sky.
           if (edge.el && (z<.37 || this.brain.random()>(edge.y<85 ? .14 : .48))) continue;
           if (fade>0 && rain && this.splashes.length<48) this.splashes.push({x:d.x,y:surface,start:t,z});
-          if (buildup) this.deposit(edge,j,z*buildup);
+          if (buildup) {
+            if (d.crystal && n && edge.bins[j]>.8 && this.powder.length<12 && !this.world.quiet)
+              this.powder.push({x:d.x,y:surface,start:t,z,wind:this.breeze});
+            this.deposit(edge,j,z*buildup);
+          }
           caught=true;break;
         }
         if (caught) {
@@ -274,7 +282,18 @@
         } else this.dot(x,y,1.85*z,1.85*z,color);
       }
       c.globalAlpha=alpha;
-      if (!rain) return;
+      if (!rain) {
+        if (this.powder.length) {
+          this.powder=this.powder.filter(p=>t-p.start<.38);
+          for (const {x,y,start,z,wind} of this.powder) {
+            const f=(t-start)/.38;
+            c.globalAlpha=alpha*z*(1-f)*fade;
+            for (const d of [-1,1]) this.dot(x+(d*8+wind*5)*f,y-f*(1-f)*(16+d*5),1.1,.85,white);
+          }
+          c.globalAlpha=alpha;
+        }
+        return;
+      }
       this.splashes=this.splashes.filter(drop=>t-drop.start<.44);
       for (const {x,y,start,z} of this.splashes) {
         const f=(t-start)/.44;
@@ -292,7 +311,8 @@
         let peak=0,wet=false;
         for (let i=0;i<bins.length;i++) {
           if (melt && bins[i]>peaks[i]*cover) {
-            bins[i]=max(peaks[i]*cover,bins[i]-height*melt);
+            const exposure=this.rain ? 1.3 : 1.08+.16*sin(phase+i*.44);
+            bins[i]=max(peaks[i]*cover,bins[i]-height*melt*exposure);
             wet=true;
           }
           peak=max(peak,bins[i]);
@@ -309,6 +329,21 @@
         }
         c.quadraticCurveTo(r-dx*.5,y-prev,r,y);
         this.paint(this.gradient(y-peak,peak,white,ice,dark?'#88bde5':'#76abd9'));
+        if (peak>2) {
+          c.strokeStyle=dark?'#f9ffffad':'#ffffffd9';
+          c.lineWidth=.75;
+          c.stroke();
+          if (!wet && !this.world.quiet) {
+            for (let i=3;i<bins.length-2;i+=9) {
+              const glint=sin(t*1.65+phase+i*3.3);
+              if (glint>.91 && bins[i]>2.5) {
+                const x=l+(i+.5)*dx,v=y-bins[i]+1,r=(glint-.91)*17;
+                this.dot(x,v,r,.5,white);
+                this.dot(x,v,.5,r,white);
+              }
+            }
+          }
+        }
         if (wet && y<this.world.h) {
           for (let k=0;k<min(3,Math.ceil((r-l)/260));k++) {
             const time=t*.65+phase+k*.61,f=time%1;

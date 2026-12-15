@@ -22,7 +22,7 @@ const map = scene.parse({
 function setup() {
   const s = createLife(start, 3);
   s.zone = "UTC";
-  discover(s, { city, towns: [{ id: city, title: "山谷", score: 1 }] }, start, true);
+  discover(s, { city }, start);
   s.forecastAt = start + 1440 * minute;
   preserve(s);
   const c = s.world.cabinet!;

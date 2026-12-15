@@ -11,7 +11,6 @@ import { discover, enterCity } from "../../src/pet/World.js";
 const now = new Date(2026, 11, 13, 10).getTime();
 const a = "private-city-A",
   b = "private-city-B";
-const towns = [a, b].map((id) => ({ id, title: "相同任务名", score: 0 }));
 
 test("每个任务只勘测一次，地图坐标可投影，旧城市保留原有种植", () => {
   const maps = Array.from({ length: 64 }, (_, n) => survey("city" + n));
@@ -67,7 +66,7 @@ test("旧地图完成原先的两项建设后，会继续种树和种花，地�
 
 test("城市按动作完成施工，打断后沿旧路继续，跨城回执和重复动作无效", () => {
   const s = createLife(now, 10);
-  discover(s, { towns, city: a }, now, true);
+  discover(s, { city: a }, now);
   const [first] = s.world.places;
   const calls = program.parse(["scout", "flowers", "build", "magic", "grass", "plant", "return"]);
   expect(exploreNearby(s, now, calls)).toBe(true);
@@ -108,7 +107,7 @@ test("前台切换后端同步，重启后仍能找回原来的地图，后台�
     life: { world: { here: string }; outing: { until: number; calls: Project[] } };
   };
   const tick = async (city: string, enter = true) =>
-    (await pet.request({ op: "tick", active: false, enter }, { city, towns })) as Snapshot;
+    (await pet.request({ op: "tick", active: false, enter }, { city })) as Snapshot;
   try {
     const one = await tick(a);
     const trip = (await pet.request({ op: "explore", destination: "project" }, { city: a })) as Snapshot;
@@ -120,7 +119,7 @@ test("前台切换后端同步，重启后仍能找回原来的地图，后台�
     expect(two.local.map).not.toEqual(one.local.map);
     expect(two.local.works).toEqual([]);
     expect((await tick(a, false)).life.world.here).toBe(b);
-    expect(await pet.request({ op: "open" }, { city: a, towns })).not.toHaveProperty("places");
+    expect(await pet.request({ op: "open" }, { city: a })).not.toHaveProperty("places");
     pet.close();
     pet = new Companion(dir, () => at++);
     const back = await tick(a);

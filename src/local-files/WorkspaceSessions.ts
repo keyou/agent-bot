@@ -488,20 +488,10 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (route === "/pet" && request.method === "POST" && this.options.pet) {
       const input = await this.body(request, 16384);
       try {
-        const hint=z.object({op:z.string(),city:id.optional(),refresh:z.boolean().optional()}).safeParse(input);
-        const context:PetContext={};
-        if(hint.success){
-          const {op,city,refresh}=hint.data, store=this.options.store;
-          const current=city && store.getSession(city);
-          if(current && current.status!=="closed" && this.eligible(current))context.city=current.localSessionId;
-          if(op==="open" || op==="trip" || (op==="tick" && refresh)){
-            const end=Date.now(), scores=new Map<string,number>();
-            for(const row of store.listTaskMessageActivity(new Date(end-14*86400000).toISOString(),new Date(end).toISOString()))
-              scores.set(row.localSessionId,(scores.get(row.localSessionId)??0)+1);
-            context.towns=store.listAllSessions().filter(t=>t.status!=="closed" && this.eligible(t))
-              .map(t=>({id:t.localSessionId,title:t.title?.trim().slice(0,120)||"未命名任务",score:scores.get(t.localSessionId)??0}));
-          }
-        }
+        const hint = z.object({ city: id }).safeParse(input);
+        const context: PetContext = {};
+        const current = hint.success && this.options.store.getSession(hint.data.city);
+        if (current && current.status !== "closed" && this.eligible(current)) context.city = current.localSessionId;
         this.json(response, 200, await this.options.pet.request(input,context));
       } catch (error) {
         if (error instanceof PetError) throw new RequestError(400, error.message);

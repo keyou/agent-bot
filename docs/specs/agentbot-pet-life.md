@@ -1,6 +1,6 @@
 # kaka 的本地生活与存档
 
-kaka 在当前工作台生活。爪印菜单提供宠物视角、互动、活动强度、天气和设置。点击顶栏的新礼物可以收下它。种植、采摘和建造直接发生在工作台中。
+kaka 在当前工作台生活。爪印菜单提供显示设置、活跃程度、互动、表演和天气选项。点击顶栏的新礼物可以收下它。种植、采摘和建造直接发生在工作台中。
 
 ## 分工
 
@@ -9,13 +9,17 @@ kaka 在当前工作台生活。爪印菜单提供宠物视角、互动、活动
 | src/pet/Decor.ts | 跨任务作品清单。记录制作时间、展示起点、天气对长势的影响和相对落点。24 小时后自动回家，再次取出时重置年龄。移动请求带版本号，防止多窗口覆盖 |
 | src/integrations/pet/WorkspacePet.ts | 按需创建本地实例，接收活跃轮次计数和关闭通知 |
 | src/pet/Companion.ts | 校验结构化请求，维护页面归属和生活时钟 |
-| src/pet/Life.ts、World.ts、Expedition.ts | 作息、亲近感、跨任务行程和工程进度 |
+| src/pet/Life.ts、World.ts、Expedition.ts | 作息、亲近感、当前场景的路线和工程进度 |
 | src/pet/Backyard.ts、Cultivation.ts | 农作物、烹饪以及各处台面上的花 |
 | src/pet/Climate.ts、Weather.ts、LocalTime.ts | 当地时间、温度、预报缓存、降雪和融雪 |
 | src/pet/Scene.ts、assets/pet | [本地规划、舞台与动作执行](pet-world.md) |
 | src/pet/Store.ts | 独立的 pet/pet.sqlite 存档和版本升级 |
 
 日常行为由本地程序决定。开启[临时任务创作](../kaka/kaka-blueprint.md)后，模型只设计制品。升级时保留旧生活进度、浏览器时区和工作节奏感知开关，丢弃已废弃的模型计划和线程引用。旧日记与聊天表原样保留，不再读写。资料和图纸分别保存在 `profile` 和 `artwork`。
+
+## 圣诞准备
+
+当地 12 月 16 日至 25 日，`Christmas.ts` 安排制作、节日厨房和工作台装扮。`Store.ts` 将年度装扮进度与 `showDecorations` 偏好一起保存在宠物存档。关闭后不派工，恢复时扣除暂停时长。`decorations.js` 根据已完成段数和当前工序绘制，重新测量每个页面上可见的固定边界。装扮跨任务共享，在 12 月 26 日收起。
 
 ## 时间和气候
 
@@ -27,4 +31,4 @@ kaka 在当前工作台生活。爪印菜单提供宠物视角、互动、活动
 
 ## 验证
 
-用 `npm run pet:simulate -- 14 42` 观察 14 天作息。用 `npm run pet:test` 验证迁移、天气、时区、跨城进度、窗口归属、动作和物理。服务端模块可用 `npm run pet:typecheck` 独立检查。
+用 `npm run pet:simulate -- 14 42` 观察 14 天作息。用 `npm run pet:test` 验证迁移、天气、时区、同页切任务、跨页交接、窗口归属、动作和物理。服务端模块可用 `npm run pet:typecheck` 独立检查。

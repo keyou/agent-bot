@@ -14,7 +14,7 @@ test("整日经营会另种菜地，按日照和间隔劳作，降雨期间只�
   const dawn = start - 60 * minute;
   const s = createLife(dawn, 3);
   s.zone = "UTC";
-  discover(s, { city, towns: [{ id: city, title: "山谷", score: 1 }] }, dawn, true);
+  discover(s, { city }, dawn);
   enterCity(s, city, dawn);
   s.forecastAt = dawn + 1440 * minute;
   s.sky = "sun";

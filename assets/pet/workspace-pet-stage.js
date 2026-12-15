@@ -205,10 +205,39 @@
     return {text,art,buttons,ports,rails};
   }
   const surfaces=new Map();
+  // Temporary sidebars should not move the scenery attached to the underlying panes.
+  const floatingPanels='[data-task-overlay] workspace-task-list,[data-task-overlay] .workspace-separator[data-panel=sidebar],workspace-files[data-explorer-preview] .file-explorer';
   class PetStage {
     static textFloor = textFloor;
     static chatLine = chatLine;
     static chatRows = chatRows;
+    static inFloatingPanel(el) {
+      return !!el?.closest(floatingPanels);
+    }
+    static floatingBounds(app) {
+      const panels=[];
+      // Use the final footprint even while the panel is sliding into view.
+      const add=(el,rightAligned)=>{
+        if (!el?.isConnected) return;
+        const {top,bottom,width}=el.getBoundingClientRect();
+        if (!width || bottom<=top) return;
+        const host=el.parentElement.getBoundingClientRect();
+        const left=rightAligned ? host.right-width : host.left;
+        panels.push({el,left,right:left+width,top,bottom});
+      };
+      if (app.dataset?.taskSidebar==='preview') add(app.taskSidebar,false);
+      const files=app.filesPanel;
+      if (files?.hasAttribute?.('data-explorer-preview')) add(files.explorerPane,true);
+      return panels;
+    }
+    static coveredByPanel(panels,x,y,width,height) {
+      return panels.some(p=>x+width/2>p.left && x-width/2<p.right && y+height/2>p.top && y-height/2<p.bottom);
+    }
+    static sceneryElementAt(x,y) {
+      const hit=document.elementFromPoint?.(x,y);
+      if (!PetStage.inFloatingPanel(hit)) return hit;
+      return document.elementsFromPoint?.(x,y).find(el=>!PetStage.inFloatingPanel(el));
+    }
     static isEditor(el) {
       return el?.isContentEditable || el?.matches?.('textarea,input,[contenteditable=true]');
     }

@@ -44,6 +44,7 @@ interface Piece {
   kind: string;
   made: number;
   createdDay?: string;
+  recipe?: boolean;
   yard?: boolean;
   city: string;
   start?: number;
@@ -152,7 +153,7 @@ export function canProduce(s: Life, type: Family, at: number) {
   const hatchDay = new Date(at + incubation).setHours(0, 0, 0, 0);
   let eggs = 0, hatches = 0;
   for (const p of Object.values(s.world.cabinet?.pieces ?? {})) {
-    if (p.made < midnight - incubation || family(p) !== type) continue;
+    if (p.recipe || p.made < midnight - incubation || family(p) !== type) continue;
     if (type === "object") {
       if (p.made >= midnight) return false;
     } else {

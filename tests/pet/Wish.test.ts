@@ -6,7 +6,7 @@ import { complete, dream, revise, displayGift, idea, passTime } from "../../src/
 
 const start = new Date(2026, 11, 12, 8).getTime(),
   hour = 60 * minute;
-const ctx = { city: "private", towns: [{ id: "private", title: "confidential", score: 7 }] };
+const ctx = { city: "private" };
 const plan = idea.parse({
   title: "晚安电台",
   why: "想送你一束光。",
@@ -16,9 +16,8 @@ const plan = idea.parse({
 });
 function setup() {
   const s = createLife(start, 30);
-  discover(s, ctx, start, true);
-  s.world.nextTrip = start + 4 * 24 * hour;
-  s.forecastAt = s.world.nextTrip;
+  discover(s, ctx, start);
+  s.forecastAt = start + 4 * 24 * hour;
   return s;
 }
 test("本地跨日心愿，可以改未完成的部分，不会撤销做好的东西", () => {
@@ -77,7 +76,7 @@ test("离线写生能完成，不能捏造页面上的访问回执，等不到�
 test("一个月不打开页面也能持续生活，最近的礼物不会只在两种之间重复", () => {
   for (let seed = 1; seed <= 16; seed++) {
     const s = createLife(start, seed);
-    discover(s, ctx, start, true);
+    discover(s, ctx, start);
     let previous: string | undefined;
     const types = new Set<string>(),
       designs = new Set<string>();

@@ -59,7 +59,7 @@ test("非生命道具共用每天一件的制造额度，收纳仍计数，重�
 function setup() {
   const s = createLife(start, 1);
   for (const bed of s.yard.beds) delete bed.plant;
-  discover(s, { city: "one" }, start, true);
+  discover(s, { city: "one" }, start);
   const town = s.world.places[0];
   town.works = [{ kind: "build", at: start }];
   town.tree = { planted: start, days: 0, watered: start };
