@@ -26,6 +26,7 @@ import { localCardImage } from "./LocalCardImage.js";
 export interface StartupStatusView {
   startedAt: Date;
   restartReason: string;
+  workspaceUrl?: string;
   agentBotVersion: string;
   defaultAgentName: string;
   defaultAgentTitle: string;
@@ -1175,7 +1176,9 @@ export class CardRenderer {
       `**重启原因**：${inlineCode(view.restartReason)}`,
       "> 发送消息即可开始对话；发送 `/new` 创建新任务；发送 `/help` 查看帮助。",
     );
-    return sectionCard("Agent Bot 已启动", [markdown(lines.join("\n"))], "green");
+    const elements = [markdown(lines.join("\n"))];
+    if (view.workspaceUrl) elements.push({ tag: "hr" }, markdown(`打开 [Workspace](${view.workspaceUrl}) 有惊喜！`));
+    return sectionCard("Agent Bot 已启动", elements, "green");
   }
 
   renderInitializationWelcome(view: InitializationWelcomeView): Record<string, unknown> {
@@ -1545,14 +1548,20 @@ export class CardRenderer {
 
   renderHelpCard(
     title: string,
-    introLines: string[],
+    usageNotes: string[],
     sections: HelpCardSection[],
   ): Record<string, unknown> {
-    const elements: Record<string, unknown>[] = [markdown(introLines.join("\n"))];
+    const commands = sections.flatMap(section => section.commands);
+    const elements = helpShortcutRows(commands);
     for (const section of sections) {
-      elements.push({ tag: "hr" }, markdown(`**${section.title}**`));
-      elements.push(...section.commands.map(helpCommandRow));
+      elements.push(collapsiblePanel(`${section.title} · ${section.commands.length}`, section.commands.map(helpCommandRow)));
     }
+    const options = commands.filter(command => command.action && command.usage)
+      .map(command => `**${escapeCardHtml(command.text)}** ${command.usage}`);
+    elements.push(collapsiblePanel("参数与缩写", [
+      markdown(usageNotes.join("\n")),
+      ...(options.length ? [markdown(options.join("\n"))] : []),
+    ]));
     return sectionCard(title, elements);
   }
 
@@ -3244,21 +3253,51 @@ function escapeCardActionText(value: string): string {
   return escapeCardHtml(value).replaceAll("\\", "&#92;");
 }
 
+function helpShortcutRows(commands: HelpCardCommand[]): Record<string, unknown>[] {
+  const actions = new Map(commands.map(command => [command.text, command.action]));
+  const rows: Record<string, unknown>[] = [];
+  const shortcuts = [
+    [["/new", "新建任务"], ["/sessions", "任务列表"], ["/turns", "历史轮次"]],
+    [["/model", "运行设置"], ["/schedule", "定时任务"], ["/status", "任务状态"]],
+  ];
+  for (const row of shortcuts) {
+    const columns = row.flatMap(([command, text]) => {
+      const action = actions.get(command);
+      return action ? [{
+        tag: "column", width: "weighted", weight: 1,
+        elements: [taskActionElement({ ...action, text })],
+      }] : [];
+    });
+    if (columns.length) rows.push({ tag: "column_set", flex_mode: "none", horizontal_spacing: "8px", columns });
+  }
+  const workspace = actions.get("/workspace");
+  if (rows.length || workspace) {
+    rows.unshift({
+      tag: "column_set",
+      flex_mode: "none",
+      columns: [
+        { tag: "column", width: "weighted", weight: 1, elements: [markdown("**常用操作**")] },
+        ...(workspace ? [{
+          tag: "column", width: "auto", elements: [taskActionElement({ ...workspace, text: "工作台" })],
+        }] : []),
+      ],
+    });
+  }
+  return rows;
+}
+
 function helpCommandRow(command: HelpCardCommand): Record<string, unknown> {
-  const details = [
-    command.usage ? `**${command.usage}**` : undefined,
-    command.description,
-  ].filter((line): line is string => Boolean(line)).join("　");
+  const details = !command.action && command.usage
+    ? `${command.description}\n<font color='grey'>${command.usage}</font>`
+    : command.description;
   return {
     tag: "column_set",
     flex_mode: "none",
-    horizontal_spacing: "12px",
-    vertical_align: "top",
-    margin: "2px 0 0 0",
+    horizontal_spacing: "8px",
     columns: [
       {
         tag: "column",
-        width: "auto",
+        width: "104px",
         vertical_align: "top",
         elements: [
           command.action

@@ -6,6 +6,13 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Put common actions at the top of Feishu's `/help` card, group the command reference into collapsible sections and add a Workspace link to startup notifications.
+- Sync Workspace task title changes to the current Feishu group created by this bot. Keep the new task title and show a warning if Feishu denies the rename.
+- Open the current task through a single Workspace address, preserve older links and keep sidebar navigation history separate for each task.
+- Refresh Workspace and file preview themes, and let Escape dismiss quick file search without interfering with text composition.
+- Set one-time schedules in Workspace five hours ahead by default. Keep relative and fixed times in sync and preserve the original trigger when editing a pending schedule.
+- Add seasonal Workspace decorations and independent controls for routes and scenery. Keep kaka's home and daily routine in place when switching tasks.
+
 ## [0.1.28-alpha.9] - 2026-12-15
 
 - Show the safe restart reason in Workspace. Pause individual blocking tasks while keeping their queues, and check the original turn before continuing interrupted work after restart or cancellation.

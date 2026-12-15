@@ -78,7 +78,7 @@ agentbot task title "<title>"
 - `queue` creates a later turn instead of steering the active turn. `nosteer` is an alias.
 - `task status` lists pending Prompts from the same persistent task queue used by Workspace and Feishu. Workspace and CLI enqueues refresh open Feishu queue cards.
 - The Feishu `/status` card includes `Preview` for the active or latest Turn when a saved preview and the file viewer are available; opening it does not switch or control the task.
-- In Feishu, `/workspace` opens the current project's Workspace or the Workspace home page when there is no project. On the thinking card, `Workspace` appears to the right of `Preview` and opens the task's Git changes when it has a project.
+- In Feishu, `/workspace` and the startup card open the current task for the chat or topic, including projectless tasks. With no current task they open the new task page at `/workspace`. On the thinking card, `Workspace` appears to the right of `Preview` and opens the task's chat with Git changes selected in the project sidebar.
 - `stop` requests an Agent interrupt; it does not kill the Agent process.
 - `release` sends a Lark confirmation card for releasing the Agent's shared App Server. It never releases automatically; the user must click **Release** or **Release Now** on the card.
 - `dismiss --yes` irreversibly dissolves the task's current Feishu group and archives its current task. Use it only after the user explicitly confirms.
@@ -117,6 +117,8 @@ These commands export only user Prompts and final answers through the latest com
 Feishu `/sessions [keyword]` lists and searches tasks across projects and all Providers, not just the App Server's current Provider. Switching Provider does not hide existing tasks; listing still uses paged metadata and the latest Turn summary only.
 
 Feishu group renames update only the group's currently bound task title, not topic or historical tasks. Users may remove generated prefixes or use another format: recognized configured names or matching Agent prefixes yield the task title, otherwise the normalized complete group name is used. A renamed prefix does not change the task's Agent. New-group naming rules are unchanged.
+
+Renaming a task in Workspace also updates the names of verified Agent Bot-created groups where the task is current in the main chat. This requires `im:chat:update` or an equivalent permission. A group sync failure leaves the task title saved. The CLI and Feishu `/title` only change the task title.
 
 Fork creation stores source-task and branch-Turn references without synchronizing the full local Turn list. The Feishu Turn card reuses local records and loads only the summary pages needed for the requested page, not the entire history. `task turns` loads the first page if necessary and returns available local records. This does not change the Agent's inherited context. Retry listing Turns after a temporary history-read failure; unsupported summary pagination never falls back to downloading full history.
 

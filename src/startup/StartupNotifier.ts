@@ -13,6 +13,7 @@ export interface StartupNotificationOptions {
   cwd: string;
   workspaceKind?: "project" | "projectless";
   defaultUserOpenId?: string;
+  workspaceUrl?: (directory?: string, localSessionId?: string) => string | undefined;
 }
 
 export interface StartupTaskMetadataHydrator {
@@ -140,6 +141,7 @@ export class StartupNotifier {
         defaultAgentTitle: this.options.defaultAgentTitle,
         cwd,
         workspaceKind,
+        workspaceUrl: this.options.workspaceUrl?.(session?.cwd ?? context?.boundProjectCwd, session?.localSessionId),
         currentTask: session
           ? {
               id: session.remoteSessionId ?? session.localSessionId,

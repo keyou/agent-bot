@@ -148,6 +148,38 @@ describe("StartupNotifier", () => {
     expect(JSON.stringify(privateCard)).not.toContain("未指定项目");
   });
 
+  test("opens each recipient's Workspace using the local task, bound project or home", async () => {
+    const store = createStore();
+    const chat = "chat_id:private";
+    const topic = chat + ":thread_id:topic";
+    const group = "chat_id:group";
+    for (const key of [chat, topic, group]) store.getOrCreateUserContext(key, "codex");
+    markActive(store, chat);
+    markActive(store, group, "group");
+    store.setBoundProjectCwd(chat, "/parent");
+    store.createSession({
+      localSessionId: "local_task", contextKey: topic, agentName: "codex", cwd: "/topic", status: "running",
+    });
+    store.updateRuntimeSession("local_task", { runtimeKind: "codex", remoteSessionId: "remote_thread" });
+    store.setCurrentSession(topic, "local_task");
+    const send = vi.fn(async (_key: string, _card: Record<string, unknown>) => "om_startup");
+    const reply = vi.fn(async (_key: string, _target: unknown, _card: Record<string, unknown>) => "om_reply");
+    const notifier = new StartupNotifier(store, createOutbound(send, reply), new CardRenderer(), { warn: vi.fn() }, {
+      ...options,
+      workspaceUrl: (cwd, id) => `https://example.test/${cwd ? path.basename(cwd) : "home"}${id ? "?task=" + id : ""}`,
+    });
+
+    await notifier.notify(new Date("2026-07-15T05:45:00.000Z"), "restart", [
+      { contextKey: topic, replyMessageId: "om_topic" },
+    ]);
+
+    const privateCard = send.mock.calls.find(([key]) => key === chat)?.[1];
+    const groupCard = send.mock.calls.find(([key]) => key === group)?.[1];
+    expect(JSON.stringify(privateCard)).toContain("[Workspace](https://example.test/parent)");
+    expect(JSON.stringify(groupCard)).toContain("[Workspace](https://example.test/home)");
+    expect(JSON.stringify(reply.mock.calls[0]?.[2])).toContain("[Workspace](https://example.test/topic?task=local_task)");
+  });
+
   test("keeps a parent-group startup card when the parent also requested the restart", async () => {
     const store = createStore();
     markActive(store, "chat_id:parent", "group", "2026-07-15T05:44:59.000Z");

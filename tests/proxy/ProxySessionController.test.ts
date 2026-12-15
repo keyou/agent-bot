@@ -600,7 +600,7 @@ function fixture(
   const cancelSafeRestart = vi.fn(async () => true);
   const forceSafeRestart = vi.fn(async () => true);
   const terminalUrl = vi.fn((id: string) => `https://terminal.example/open/${id}/signature`);
-  const workspaceUrl = vi.fn((directory?: string) => directory ? "https://viewer.example/workspace/signed" : "https://viewer.example/workspace-app");
+  const workspaceUrl = vi.fn((_directory?: string, task?: string) => "https://viewer.example/workspace" + (task ? "?task=" + task : ""));
   const authorizeTerminal = vi.fn(async () => "已授权终端");
   const stopSafeRestartTerminal = vi.fn(async (_action: CardAction) => "已请求结束对应终端");
   const cancelAutomaticUpdate = vi.fn(async () => undefined);
@@ -14973,49 +14973,64 @@ describe("ProxySessionController", () => {
     expect(store.getOrCreateUserContext("chat_id:c1", "codex").currentSessionId).toBe(currentSessionId);
   });
 
-  test("opens the current project's Workspace and uses home in an unbound topic", async () => {
+  test("opens the current local task in Workspace and uses home in an unbound topic", async () => {
     const { controller, outbound, runtime, store, workspaceUrl } = fixture();
     const contextKey = "chat_id:c1";
     store.getOrCreateUserContext(contextKey, "codex");
     store.createSession({ localSessionId: "workspace-project", contextKey, agentName: "codex", cwd: process.cwd(), status: "ready" });
+    store.updateRuntimeSession("workspace-project", { remoteSessionId: "remote-thread" });
     store.setCurrentSession(contextKey, "workspace-project");
 
     await controller.onMessage(message("/workspace"));
     const topic = threadMessage("c1", "p2p", "workspace-topic", "root", "/workspace");
     await controller.onMessage(topic);
 
-    expect(workspaceUrl.mock.calls).toEqual([[process.cwd()], [undefined]]);
+    expect(workspaceUrl.mock.calls).toEqual([[process.cwd(), "workspace-project"], [undefined, undefined]]);
     const [projectContext, projectCard] = vi.mocked(outbound.sendInteractiveCard).mock.calls[0]!;
     const [topicContext, replyTarget, homeCard] = vi.mocked(outbound.replyInteractiveCard!).mock.calls[0]!;
     expect(projectContext).toBe(contextKey);
     expect(topicContext).toBe(topic.contextKey);
     expect(replyTarget).toMatchObject({ messageId: topic.messageId, replyInThread: true });
-    expect(JSON.stringify(projectCard)).toContain('"default_url":"https://viewer.example/workspace/signed"');
-    expect(JSON.stringify(homeCard)).toContain('"default_url":"https://viewer.example/workspace-app"');
+    expect(JSON.stringify(projectCard)).toContain('"default_url":"https://viewer.example/workspace?task=workspace-project"');
+    expect(JSON.stringify(homeCard)).toContain('"default_url":"https://viewer.example/workspace"');
     expect(runtime.createSession).not.toHaveBeenCalled();
     expect(runtime.startTurn).not.toHaveBeenCalled();
   });
 
-  test("renders grouped help without repeating command entries", async () => {
+  test("renders topic-scoped help shortcuts and lists each command once in the collapsed reference", async () => {
     const { controller, outbound } = fixture();
-
-    await controller.onMessage(message("/help"));
+    const contextKey = `chat_id:oc_${"a".repeat(32)}:thread_id:omt_${"b".repeat(32)}`;
+    await controller.onMessage({ ...message("/help"), contextKey });
 
     expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
     expect(outbound.sendMarkdown).not.toHaveBeenCalled();
     const card = (outbound.sendInteractiveCard as ReturnType<typeof vi.fn>).mock.calls[0]?.[1];
     const serialized = JSON.stringify(card);
-    const intro = String((card as { body?: { elements?: Array<{ content?: unknown }> } })
-      .body?.elements?.[0]?.content ?? "");
+    expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(30 * 1024);
     expect(card).toMatchObject({ header: { title: { content: "Agent Bot 使用帮助" } } });
-    expect(intro).toContain(
-      "> 命令前缀示例：/sess 等同于 /sessions。\n> 命令缩写示例：/fg 等同于 /forkgroup。",
-    );
-    expect(intro).toContain("点击命令按钮可执行默认形式；有必填参数的命令需要手动发送。");
-    expect(serialized).toContain("**任务管理**");
-    expect(serialized).toContain("**执行设置**");
-    expect(serialized).toContain("**Agent**");
-    expect(serialized).toContain("**系统**");
+    const { elements } = (card as { body: { elements: unknown[] } }).body;
+    const shortcut = (text: string, command: string) => ({
+      elements: [{
+        elements: [{ content: `<font color='blue'>${text}</font>` }],
+        behaviors: [{ type: "callback", value: { action: "help_command", command, contextKey } }],
+      }],
+    });
+    expect(elements.slice(0, 3)).toMatchObject([
+      { columns: [{ elements: [{ content: "**常用操作**" }] }, shortcut("工作台", "/workspace")] },
+      { columns: [shortcut("新建任务", "/new"), shortcut("任务列表", "/sessions"), shortcut("历史轮次", "/turns")] },
+      { columns: [shortcut("运行设置", "/model"), shortcut("定时任务", "/schedule"), shortcut("任务状态", "/status")] },
+    ]);
+    expect(elements.slice(3)).toMatchObject([
+      "任务管理 · 8", "分支与克隆 · 4", "文件与工作台 · 3", "执行与定时 · 6",
+      "模型与 Agent · 5", "系统与群管理 · 7", "参数与缩写",
+    ].map(content => ({ tag: "collapsible_panel", expanded: false, header: { title: { content } } })));
+    const reference = JSON.stringify(elements.slice(3, -1));
+    const usage = JSON.stringify(elements.at(-1));
+    expect(usage).toContain("/sess 代替 /sessions");
+    expect(usage).toContain("/fg 代替 /forkgroup");
+    expect(usage).toContain("**/restart** [--force]");
+    expect(usage).toContain("**/switch** [序号或任务 ID]");
+    expect(reference).not.toContain("[--agent");
     const clickableCommands = [
       "/new",
       "/newgroup",
@@ -15045,9 +15060,9 @@ describe("ProxySessionController", () => {
       "/mute",
       "/help",
     ];
-    expect(serialized.match(/"action":"help_command"/g)).toHaveLength(clickableCommands.length);
+    expect(reference.match(/"action":"help_command"/g)).toHaveLength(clickableCommands.length);
     for (const command of clickableCommands) {
-      expect(serialized.split(`"command":"${command}"`)).toHaveLength(2);
+      expect(reference.split(`"command":"${command}"`)).toHaveLength(2);
     }
     for (const command of ["!", "/file", "/title", "/queue", "/nosteer", "/goal"]) {
       expect(serialized).not.toContain(`"command":"${command}"`);
@@ -15059,10 +15074,8 @@ describe("ProxySessionController", () => {
     expect(serialized).toContain("设置执行工具前是否需要确认");
     expect(serialized).not.toContain("/model [name]");
     expect(serialized).not.toContain("/permissions [auto|confirm]");
-    expect(serialized).toContain("**[--force]**");
-    expect(serialized).toContain("**[序号或任务 ID]**");
     expect(serialized).not.toContain("/reset");
-    expect(serialized).toContain("Reset 对话上下文");
+    expect(serialized).toContain("重置对话上下文");
     expect(serialized).not.toContain("/attach");
     expect(serialized).not.toContain("/detach");
     expect(serialized).not.toContain("/cancel");

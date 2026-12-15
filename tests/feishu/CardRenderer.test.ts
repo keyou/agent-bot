@@ -833,9 +833,11 @@ describe("CardRenderer", () => {
   });
 
   test("renders a callback-free startup status card with resumable task state", () => {
+    const workspaceUrl = "https://preview.example.test/workspace/signed?task=sess_1&list=changes";
     const card = new CardRenderer().renderStartupStatus({
       startedAt: new Date("2026-07-15T05:45:00.000Z"),
       restartReason: "用户执行 /restart 命令",
+      workspaceUrl,
       agentBotVersion: "1.2.3",
       defaultAgentName: "codex",
       defaultAgentTitle: "Codex",
@@ -882,6 +884,12 @@ describe("CardRenderer", () => {
     expect(serialized).toContain("> 发送消息即可开始对话；发送 `/new` 创建新任务；发送 `/help` 查看帮助。");
     expect(serialized).not.toContain("发送 /status 查看详情");
     expect(objects.filter((item) => item.tag === "button" || item.tag === "action")).toHaveLength(0);
+    expect(objects.filter((item) => item.tag === "interactive_container")).toHaveLength(0);
+    expect(card).toMatchObject({ body: { elements: [
+      { tag: "markdown" },
+      { tag: "hr" },
+      { tag: "markdown", content: `打开 [Workspace](${workspaceUrl}) 有惊喜！` },
+    ] } });
     const content = String(objects.find((item) => item.tag === "markdown")?.content);
     expect(content.indexOf("当前任务")).toBeLessThan(content.indexOf("工作目录"));
     expect(content.indexOf("工作目录")).toBeLessThan(content.indexOf("模型 / 思考强度 / 权限"));
@@ -909,6 +917,10 @@ describe("CardRenderer", () => {
     expect(serialized).toContain("未指定项目");
     expect(serialized).not.toContain("D:\\\\dev\\\\agent-bot");
     expect(serialized).toContain("下一条普通消息会创建新任务");
+    expect(serialized).not.toContain("interactive_container");
+    expect(serialized).not.toContain("Workspace");
+    expect(serialized).not.toContain('"tag":"hr"');
+    expect(serialized).not.toContain("有惊喜");
   });
 
   test("renders a polished initialization welcome card with the project logo", () => {
@@ -3359,10 +3371,10 @@ describe("CardRenderer", () => {
     expect(bodyElements.at(-2)).toEqual({ tag: "hr" });
   });
 
-  test("renders each help command as a callback control beside its description", () => {
+  test("aligns help commands in collapsed sections and separates optional from required arguments", () => {
     const card = new CardRenderer().renderHelpCard(
       "Agent Bot 使用帮助",
-      ["点击命令按钮执行默认命令。"],
+      ["带参数时请手动发送完整命令。"],
       [{
         title: "任务管理",
         commands: [
@@ -3392,7 +3404,13 @@ describe("CardRenderer", () => {
       }],
     );
     const objects = collectObjects(card);
-    const controls = objects.filter((item) => item.tag === "interactive_container");
+    const panels = objects.filter((item) => item.tag === "collapsible_panel");
+    expect(panels).toMatchObject([
+      { expanded: false, header: { title: { content: "任务管理 · 3" } } },
+      { expanded: false, header: { title: { content: "参数与缩写" } } },
+    ]);
+    const commands = collectObjects(panels[0]);
+    const controls = commands.filter((item) => item.tag === "interactive_container");
 
     expect(controls).toHaveLength(2);
     expect(controls).toEqual(expect.arrayContaining([
@@ -3407,15 +3425,13 @@ describe("CardRenderer", () => {
         elements: [{ tag: "markdown", content: "<font color='blue'>/turns</font>" }],
       }),
     ]));
-    expect(objects).toContainEqual(expect.objectContaining({
-      tag: "markdown",
-      content: "**[关键词]**　查找本机任务",
-    }));
-    expect(objects).toContainEqual(expect.objectContaining({
-      tag: "markdown",
-      content: "**/title**",
-    }));
-    expect(objects.filter((item) => item.tag === "column_set" && item.flex_mode === "none")).toHaveLength(3);
+    expect(commands).toContainEqual({ tag: "markdown", content: "查找本机任务" });
+    expect(commands).toContainEqual({ tag: "markdown", content: "**/title**" });
+    expect(commands).toContainEqual({ tag: "markdown", content: "修改当前任务标题\n<font color='grey'>&#60;新标题&#62;</font>" });
+    expect(collectObjects(panels[1])).toContainEqual({ tag: "markdown", content: "**/sessions** [关键词]" });
+    expect(commands.filter(item => item.tag === "column_set")).toMatchObject(
+      Array.from({ length: 3 }, () => ({ flex_mode: "none", columns: [{ width: "104px" }, { width: "weighted" }] })),
+    );
   });
 
   test("renders destructive task actions as red callback links", () => {
