@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.28-alpha.9] - 2026-12-15
+
 - Show the safe restart reason in Workspace. Pause individual blocking tasks while keeping their queues, and check the original turn before continuing interrupted work after restart or cancellation.
 - Open several projects in one Workspace task and continue external Codex sessions without replaying drafts when another client holds the thread.
 - Edit sent messages with their attachments and annotations, copy whole drafts between chats, and schedule a draft for a delay or a specific time.
