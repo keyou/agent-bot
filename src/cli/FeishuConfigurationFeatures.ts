@@ -28,6 +28,10 @@ const FEATURE_DESCRIPTIONS: Readonly<Record<string, LocalizedFeatureDescription>
     en: "reading group information and synchronizing task titles after group renames",
     zh: "读取群信息，并在群重命名后同步任务标题",
   },
+  "im:chat:update": {
+    en: "renaming Agent Bot groups when task titles change in Workspace",
+    zh: "在 Workspace 修改任务标题时同步更新 Agent Bot 创建的群名",
+  },
   "im:message.group_msg": {
     en: "responding to ordinary group messages that do not mention the bot",
     zh: "响应未 @ 机器人的普通群消息",

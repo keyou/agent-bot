@@ -50,7 +50,7 @@ interface CreateGroupResponse {
   error?: unknown;
 }
 
-interface DeleteGroupResponse {
+interface GroupMutationResponse {
   code: number;
   msg: string;
   data?: Record<string, never>;
@@ -165,6 +165,46 @@ export class FeishuMessageClient implements FeishuOutbound {
     }
   }
 
+  // Older /newgroup and /forkgroup chats have no local creator flag. Only
+  // accept this app's own creation notice as the first non-system message.
+  async hasGroupWelcome(chatId: string): Promise<boolean> {
+    const token = await this.getTenantAccessToken();
+    const url = new URL("https://open.feishu.cn/open-apis/im/v1/messages");
+    url.search = new URLSearchParams({
+      container_id_type: "chat", container_id: chatId, sort_type: "ByCreateTimeAsc", page_size: "5",
+    }).toString();
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000),
+    });
+    const payload = recentMessagePageSchema.parse(await response.json());
+    if (!response.ok || payload.code !== 0) {
+      throw new Error(`Failed to verify Feishu group creation (${payload.code}).`);
+    }
+    const first = payload.data?.items?.find(item => item.msg_type !== "system");
+    if (first?.msg_type !== "text" || first.deleted || first.chat_id !== chatId || first.parent_id || first.root_id
+      || first.sender?.sender_type !== "app" || first.sender.id !== this.config.feishu.appId || !first.body) return false;
+    const text: unknown = JSON.parse(first.body.content)?.text;
+    return typeof text === "string" && /^(?:群和新任务已创建。|已从(?:当前任务|指定任务|当前话题任务|话题原始)(?:最近已完成|最新)?轮次创建分支。)\n当前任务：/u.test(text);
+  }
+
+  async renameGroup(chatId: string, name: string): Promise<void> {
+    try {
+      const token = await this.getTenantAccessToken();
+      const response = await fetch(`https://open.feishu.cn/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ name }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      const payload = await response.json() as GroupMutationResponse;
+      if (!response.ok || payload.code !== 0) {
+        throw new FeishuApiError(payload.msg || response.statusText, payload.code, payload, "rename group", response.status);
+      }
+    } catch (error) {
+      throw normalizeTransportError(error, "rename group");
+    }
+  }
+
   async deleteGroup(chatId: string): Promise<void> {
     try {
       const token = await this.getTenantAccessToken();
@@ -175,7 +215,7 @@ export class FeishuMessageClient implements FeishuOutbound {
           headers: { Authorization: `Bearer ${token}` },
         },
       );
-      const payload = (await response.json()) as DeleteGroupResponse;
+      const payload = (await response.json()) as GroupMutationResponse;
       if (!response.ok || payload.code !== 0) {
         throw new FeishuApiError(
           payload.msg || response.statusText,
@@ -995,7 +1035,7 @@ export class FeishuApiError extends Error {
     readonly payload:
       | SendMessageResponse
       | CreateGroupResponse
-      | DeleteGroupResponse
+      | GroupMutationResponse
       | UploadImageResponse
       | UploadFileResponse
       | ReactionResponse

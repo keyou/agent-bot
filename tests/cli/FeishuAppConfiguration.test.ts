@@ -614,6 +614,13 @@ describe("ensureFeishuGroupMessagePermission", () => {
 });
 
 describe("missingFeishuAppConfiguration", () => {
+  test("requests group updates unless an existing scope covers task group renames", () => {
+    const scopes = REQUIRED_FEISHU_SCOPES.filter(scope => scope !== "im:chat:update");
+    const config = { scopes, events: [...REQUIRED_FEISHU_EVENTS], callbacks: [...REQUIRED_FEISHU_CALLBACKS] };
+    expect(missingFeishuAppConfiguration(config).scopes).toEqual(["im:chat:update"]);
+    expect(missingFeishuAppConfiguration({ ...config, scopes: [...scopes, "im:chat:operate_as_owner"] }).scopes).toEqual([]);
+  });
+
   test("accepts broader legacy scopes that satisfy the required operations", () => {
     expect(
       missingFeishuAppConfiguration({

@@ -87,6 +87,7 @@ export class FeishuConnector {
           });
       },
       "im.chat.updated_v1": async (data: unknown) => {
+        if (botOpenId && getFeishuEvent(data)?.operator_id?.open_id === botOpenId) return;
         const update = toChatUpdatedEvent(data);
         if (!update) {
           this.logger.debug({ data }, "Ignored Feishu chat update without a name change.");

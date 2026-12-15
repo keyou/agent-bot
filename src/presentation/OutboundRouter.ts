@@ -255,6 +255,16 @@ export class OutboundRouter {
     return createGroup.call(outbound, input);
   }
 
+  async hasGroupWelcome(contextKey: string, chatId: string): Promise<boolean> {
+    return this.route(contextKey).outbound.hasGroupWelcome?.(chatId) ?? false;
+  }
+
+  async renameGroup(contextKey: string, chatId: string, name: string): Promise<void> {
+    const outbound = this.route(contextKey).outbound;
+    if (!outbound.renameGroup) throw new Error("当前消息通道不支持修改飞书群名。");
+    await outbound.renameGroup(chatId, name);
+  }
+
   async deleteGroup(contextKey: string, chatId: string): Promise<void> {
     const outbound = this.route(contextKey).outbound;
     const deleteGroup = outbound.deleteGroup;

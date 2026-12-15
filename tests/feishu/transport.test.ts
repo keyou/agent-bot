@@ -341,6 +341,19 @@ test("dispatches Feishu chat name changes", async () => {
   }));
 });
 
+test("ignores the bot's own group rename notifications", async () => {
+  const config = { feishu: { appId: "cli_app", appSecret: "secret", respondToAllGroupMessages: false } } as AppConfig;
+  const handler = { onMessage: vi.fn(), onCardAction: vi.fn(), onChatUpdated: vi.fn() };
+  const logger = { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Logger;
+  await new FeishuConnector(config, handler, logger, async () => "ou_bot").start();
+  for (const open_id of ["ou_bot", "ou_user"]) {
+    await larkSdkMock.handlers["im.chat.updated_v1"]({
+      chat_id: "oc_group", operator_id: { open_id }, after_change: { name: open_id },
+    });
+  }
+  await vi.waitFor(() => expect(handler.onChatUpdated).toHaveBeenCalledExactlyOnceWith({ chatId: "oc_group", afterName: "ou_user" }));
+});
+
 test("ignores chat update events that do not change the group name", async () => {
   const config = {
     feishu: {

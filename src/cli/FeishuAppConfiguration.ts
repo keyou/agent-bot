@@ -33,6 +33,10 @@ const REQUIRED_SCOPE_REQUIREMENTS: ScopeRequirement[] = [
     accepted: ["im:chat:read", "im:chat:readonly", "im:chat"],
   },
   {
+    requested: "im:chat:update",
+    accepted: ["im:chat:update", "im:chat:operate_as_owner", "im:chat"],
+  },
+  {
     requested: "im:message.group_msg",
     accepted: [
       "im:message.group_msg",

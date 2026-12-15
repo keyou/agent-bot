@@ -1767,10 +1767,12 @@
       if (title === edit.item.title) { this.finishTaskRename(edit); return; }
       edit.saving = true; edit.input.readOnly = true; edit.error.hidden = true;
       try {
-        const saved = await this.fetch('/task-title',{method:'POST',body:{task:edit.item.id,title}});
+        const saved = await this.fetch('/task-title',{body:{task:edit.item.id,title},timeout:60_000});
+        this.taskActionError.textContent = saved.warning || '';
         edit.item.title = saved.title;
         if (this.task?.id === edit.item.id) {
           this.task.title = saved.title;
+          if (saved.feishuGroup) this.task.feishuGroup = saved.feishuGroup;
           this.renderChatHeader();
         }
         this.finishTaskRename(edit);

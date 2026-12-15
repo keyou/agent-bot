@@ -71,6 +71,8 @@ export interface ChatUpdatedEvent {
 
 export interface FeishuOutbound {
   createGroup?(input: CreateGroupInput): Promise<CreatedGroup>;
+  hasGroupWelcome?(chatId: string): Promise<boolean>;
+  renameGroup?(chatId: string, name: string): Promise<void>;
   deleteGroup?(chatId: string): Promise<void>;
   addReaction?(messageId: string, emojiType: string): Promise<string | undefined>;
   deleteReaction?(messageId: string, reactionId: string): Promise<void>;

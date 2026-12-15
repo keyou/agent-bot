@@ -727,8 +727,10 @@ async function handleControlRequest(request: ControlRequest): Promise<ControlRes
       return { ok: true, data: await controller.controlArchiveTask(request.localSessionId) };
     case "task_dismiss":
       return { ok: true, data: await controller.controlDismissTask(request.localSessionId) };
-    case "task_title":
-      return { ok: true, message: await controller.controlSetTaskTitle(request.localSessionId, request.title) };
+    case "task_title": {
+      const { title } = await controller.controlSetTaskTitle(request.localSessionId, request.title);
+      return { ok: true, message: `Task title changed to: ${title}` };
+    }
     case "task_prompt":
       return { ok: true, message: await controller.controlSendTaskPrompt(request.localSessionId, request.text) };
     case "task_new":

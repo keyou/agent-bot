@@ -597,6 +597,8 @@ export class ProxySessionController {
   private readonly router = new CommandRouter();
   private readonly cardRenderer = new CardRenderer();
   private readonly messageQueues = new Map<string, Promise<void>>();
+  private readonly groupRenames = new SessionOperationQueue();
+  private readonly groupRenameEchoes = new Set<string>();
   private readonly workspacePromptDeliveries = new Map<string, Promise<boolean>>();
   private readonly switchGroupOperations = new Set<string>();
   private readonly sessionLoads = new Map<string, Promise<LoadedSession>>();
@@ -1536,6 +1538,7 @@ export class ProxySessionController {
 
   async onChatUpdated(event: ChatUpdatedEvent): Promise<void> {
     const contextKey = `chat_id:${event.chatId}`;
+    if (this.groupRenameEchoes.delete(`${contextKey}\n${event.afterName}`)) return;
     const previous = this.messageQueues.get(contextKey) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(() => {
       if (this.isFeishuGroupContext(contextKey)) this.store.recordChatContext(contextKey, "group", event.afterName);
@@ -1755,7 +1758,10 @@ export class ProxySessionController {
     return { session, snapshot, remote };
   }
 
-  async controlSetTaskTitle(localSessionId: string, title: string, source: "cli" | "workspace" = "cli"): Promise<string> {
+  async controlSetTaskTitle(localSessionId: string, title: string, source: "cli" | "workspace" = "cli"): Promise<{
+    title: string;
+    warning?: string;
+  }> {
     const normalizedTitle = normalizeTaskTitle(title);
     if (!normalizedTitle) throw new Error("The task title cannot be empty.");
     const record = this.store.getSession(localSessionId);
@@ -1772,7 +1778,19 @@ export class ProxySessionController {
       title: normalizedTitle,
       source,
     });
-    return `Task title changed to: ${normalizedTitle}`;
+    const result = { title: normalizedTitle };
+    if (source !== "workspace" || record.status === "closed") return result;
+
+    const groups = this.store.listSessionContextKeys(localSessionId).filter(key =>
+      key.startsWith("chat_id:") && !isThreadContextKey(key) && this.isFeishuGroupContext(key)
+      && this.store.getUserContext(key)?.currentSessionId === localSessionId);
+    const synced = await Promise.all(groups.map(contextKey =>
+      this.groupRenames.run(contextKey, () => this.syncGroupNameFromWorkspace(contextKey, localSessionId, normalizedTitle))
+        .catch((error: unknown) => {
+          this.logger.warn({ error, contextKey, localSessionId }, "Failed to sync the Workspace task title to Feishu.");
+          return false;
+        })));
+    return synced.includes(false) ? { ...result, warning: "任务标题已保存，飞书群名同步失败，请检查机器人权限或网络。" } : result;
   }
 
   async controlSendTaskPrompt(localSessionId: string, text: string, workspace?: WorkspacePromptSubmission): Promise<string> {
@@ -6044,7 +6062,7 @@ export class ProxySessionController {
       ),
     });
     const groupContextKey = `chat_id:${group.chatId}`;
-    this.store.recordChatContext(groupContextKey, "group", group.name);
+    this.store.recordChatContext(groupContextKey, "group", group.name, this.config.feishu.appId);
     this.store.getOrCreateUserContext(groupContextKey, agentName);
     if (boundProjectCwd) this.store.setBoundProjectCwd(groupContextKey, boundProjectCwd);
     return { chatId: group.chatId, contextKey: groupContextKey, name: group.name };
@@ -8079,6 +8097,43 @@ export class ProxySessionController {
     this.store.updateRuntimeSession(loaded.record.localSessionId, { title: normalizedTitle });
     this.outbound.updateSessionTitle(loaded.record.localSessionId, normalizedTitle);
     await this.outbound.sendText(contextKey, `已将当前任务标题修改为：${normalizedTitle}`);
+  }
+
+  private async syncGroupNameFromWorkspace(contextKey: string, localSessionId: string, title: string): Promise<void> {
+    const appId = this.config.feishu?.appId;
+    const chat = this.store.getChatContext(contextKey);
+    if (!appId || chat?.chatType !== "group") return;
+    const chatId = contextKey.slice("chat_id:".length);
+    if (chat.createdByAppId === undefined) {
+      if (!this.store.hasGroupCreationAudit(contextKey) && !await this.outbound.hasGroupWelcome(contextKey, chatId)) return;
+    } else if (chat.createdByAppId !== appId) return;
+
+    // A group may switch tasks while a legacy creation notice is being checked.
+    if (this.store.getUserContext(contextKey)?.currentSessionId !== localSessionId) return;
+    const task = this.store.getSessionForContext(localSessionId, contextKey);
+    if (!task || task.status === "closed" || task.title !== title) return;
+    const name = formatNewGroupName({
+      agentName: task.agentName,
+      projectCwd: detectProjectlessWorkspace(task.cwd) ? undefined : task.cwd,
+      taskName: title,
+      date: new Date(chat.createdAt),
+      format: this.config.feishu.groupNameFormat,
+    });
+    if (chat.name !== name) {
+      // Feishu may echo the shortened group name before the PUT returns.
+      const echo = `${contextKey}\n${name}`;
+      this.groupRenameEchoes.add(echo);
+      try {
+        await this.outbound.renameGroup(contextKey, chatId, name);
+      } catch (error) {
+        this.groupRenameEchoes.delete(echo);
+        throw error;
+      }
+      setTimeout(() => this.groupRenameEchoes.delete(echo), 60_000).unref();
+    }
+    if (this.store.getChatContext(contextKey)?.chatType === "group") {
+      this.store.recordChatContext(contextKey, "group", name, appId);
+    }
   }
 
   private async syncTaskTitleFromGroupName(

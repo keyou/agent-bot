@@ -119,6 +119,45 @@ describe("FeishuMessageClient", () => {
     });
   });
 
+  test("renames a group with a name-only update and surfaces missing permissions", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ code: 0, tenant_access_token: "token", expire: 7200 }))
+      .mockResolvedValueOnce(response({ code: 0, msg: "ok" }))
+      .mockResolvedValueOnce(response({ code: 99991672, msg: "permission denied" }));
+    globalThis.fetch = fetchMock;
+    const client = new FeishuMessageClient(config(), logger());
+    await client.renameGroup("oc_group/id", "New title");
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("https://open.feishu.cn/open-apis/im/v1/chats/oc_group%2Fid");
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
+      method: "PUT", body: JSON.stringify({ name: "New title" }),
+      headers: expect.objectContaining({ Authorization: "Bearer token" }),
+    });
+    await expect(client.renameGroup("oc_group/id", "Again")).rejects.toMatchObject({ code: 99991672 });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  test("only trusts the current app's initial group creation notice for older groups", async () => {
+    const system = { message_id: "sys", msg_type: "system", chat_id: "oc_old", create_time: "123" };
+    const welcome = { ...system, message_id: "notice", msg_type: "text", sender: { sender_type: "app", id: "cli_app" },
+      body: { content: JSON.stringify({ text: "群和新任务已创建。\n当前任务：Task" }) } };
+    const page = (...items: unknown[]) => response({ code: 0, data: { items: [system, ...items] } });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ code: 0, tenant_access_token: "token", expire: 7200 }))
+      .mockResolvedValueOnce(page(welcome))
+      .mockResolvedValueOnce(page({ ...welcome, body: { content: JSON.stringify({ text: "已从话题原始轮次创建分支。\n当前任务：Task" }) } }))
+      .mockResolvedValueOnce(page({ ...welcome, sender: { sender_type: "app", id: "cli_other" } }))
+      .mockResolvedValueOnce(page({ ...welcome, sender: { sender_type: "user", id: "ou_user" } }, welcome))
+      .mockResolvedValueOnce(page({ ...welcome, body: { content: JSON.stringify({ text: "普通消息" }) } }))
+      .mockResolvedValueOnce(page({ ...welcome, root_id: "reply" }));
+    globalThis.fetch = fetchMock;
+    const client = new FeishuMessageClient(config(), logger());
+    for (const expected of [true, true, false, false, false, false]) {
+      expect(await client.hasGroupWelcome("oc_old")).toBe(expected);
+    }
+    const url = new URL(String(fetchMock.mock.calls[1]?.[0]));
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({ sort_type: "ByCreateTimeAsc", container_id: "oc_old", page_size: "5" });
+  });
+
   test("dissolves a Feishu group by chat ID", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response({ code: 0, msg: "ok", tenant_access_token: "token", expire: 7200 }))

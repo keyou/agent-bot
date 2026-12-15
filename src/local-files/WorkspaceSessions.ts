@@ -657,8 +657,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
       const input = parse(z.object({ task: id, title: z.string().trim().min(1).max(120) }).strict(), await this.body(request));
       const task = this.task(input.task);
       await this.controlAction(grant, async () => {
-        await this.backend(task).controller.controlSetTaskTitle(task.localSessionId, input.title, "workspace");
-        this.json(response, 200, { title: this.task(task.localSessionId).title });
+        const result = await this.backend(task).controller.controlSetTaskTitle(task.localSessionId, input.title, "workspace");
+        const saved = this.task(task.localSessionId);
+        this.json(response, 200, { ...result, title: saved.title, feishuGroup: this.describeFeishuChat(saved) });
       });
       return;
     }

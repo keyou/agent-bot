@@ -134,6 +134,7 @@ Optional configuration:
 | ------------------------------------- | ---------------------------- |
 | `im:chat:create`                      | `/newgroup` and `/forkgroup` |
 | `im:chat:read`                        | Reading group metadata       |
+| `im:chat:update`                      | Syncing Workspace task titles to Agent Bot-created groups |
 | `im.chat.updated_v1`                  | Group-title synchronization  |
 | `im:message.reactions:write_only`     | Processing-status reactions  |
 | Message-read and resource permissions | Incoming and outgoing images |

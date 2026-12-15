@@ -518,6 +518,8 @@ function fixture(
   const acp = { ...runtime, kind: "acp" as const } as AgentRuntime;
   const outbound: FeishuOutbound = {
     createGroup: vi.fn(async (input) => ({ chatId: "oc_new_group", name: input.name })),
+    renameGroup: vi.fn(async () => undefined),
+    hasGroupWelcome: vi.fn(async () => false),
     deleteGroup: vi.fn(async () => undefined),
     addReaction: vi.fn(async () => undefined),
     deleteReaction: vi.fn(async () => undefined),
@@ -12661,7 +12663,7 @@ describe("ProxySessionController", () => {
     await controller.onMessage(message("start task for CLI"));
     const localSessionId = (runtime.startTurn as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
 
-    await expect(controller.controlSetTaskTitle(localSessionId, "CLI title")).resolves.toContain("CLI title");
+    await expect(controller.controlSetTaskTitle(localSessionId, "CLI title")).resolves.toEqual({ title: "CLI title" });
     expect(runtime.setTitle).toHaveBeenCalledWith(localSessionId, "CLI title");
     expect(store.getSession(localSessionId)?.title).toBe("CLI title");
 
@@ -12670,7 +12672,7 @@ describe("ProxySessionController", () => {
 
     store.archiveSession(localSessionId);
     await expect(controller.controlSetTaskTitle(localSessionId, "Archived title")).rejects.toThrow("Task not found");
-    await expect(controller.controlSetTaskTitle(localSessionId, "Archived title", "workspace")).resolves.toContain("Archived title");
+    await expect(controller.controlSetTaskTitle(localSessionId, "Archived title", "workspace")).resolves.toEqual({ title: "Archived title" });
     expect(store.getSession(localSessionId)).toMatchObject({ title: "Archived title", status: "closed" });
     expect(runtime.setTitle).toHaveBeenCalledTimes(1);
   });
@@ -13156,6 +13158,106 @@ describe("ProxySessionController", () => {
     expect(controller.controlWorkspaceFeishuContext(task)).toBe("chat_id:oc_new_group");
     expect(store.getSession(task.localSessionId)?.contextKey).toBe(task.contextKey);
     expect(runtime.createSession).not.toHaveBeenCalled();
+  });
+
+  test("renames the linked Agent Bot group from Workspace without echoing a truncated name back into the task", async () => {
+    const { controller, runtime, store, outbound, config } = fixture();
+    config.feishu.appId = "cli_bot";
+    config.feishu.groupNameFormat.project = "{agent} | {project} | {taskname}";
+    const task = controller.controlCreateWorkspaceTask("sess_rename", "ou_owner", "Original", "codex", process.cwd());
+    await controller.controlCreateWorkspaceTaskGroup(task.localSessionId, "ou_owner");
+    const context = "chat_id:oc_new_group";
+    const initial = store.getChatContext(context)!;
+    expect(initial.createdByAppId).toBe("cli_bot");
+    const title = "Long title ".repeat(9).trim();
+    vi.mocked(outbound.renameGroup!).mockImplementationOnce(async (chatId, name) => {
+      await controller.onChatUpdated({ chatId, beforeName: initial.name, afterName: name });
+    });
+    await controller.controlSetTaskTitle(task.localSessionId, title, "workspace");
+    const name = store.getChatContext(context)!.name!;
+    expect(name).toHaveLength(60);
+    expect(name.startsWith(initial.name!.replace("Original", "Long title"))).toBe(true);
+    expect(name.endsWith("...")).toBe(true);
+    expect(outbound.renameGroup).toHaveBeenCalledExactlyOnceWith("oc_new_group", name);
+    expect(outbound.hasGroupWelcome).not.toHaveBeenCalled();
+    expect(runtime.setTitle).toHaveBeenCalledExactlyOnceWith(task.localSessionId, title);
+    expect(store.getSession(task.localSessionId)?.title).toBe(title);
+    await controller.controlSetTaskTitle(task.localSessionId, "CLI title");
+    await controller.onChatUpdated({ chatId: "oc_new_group", afterName: "Manual title" });
+    expect(store.getSession(task.localSessionId)?.title).toBe("Manual title");
+    expect(outbound.renameGroup).toHaveBeenCalledTimes(1);
+  });
+
+  test("Workspace skips manual groups, other apps, private chats, topics and non-current tasks", async () => {
+    const { controller, store, outbound, config } = fixture();
+    config.feishu.appId = "cli_bot";
+    await controller.onMessage(groupMessage("oc_manual", "/new Task"));
+    const task = store.getUserContext("chat_id:oc_manual")!.currentSessionId!;
+    store.recordChatContext("chat_id:oc_manual", "group", "[codex] Task");
+    for (const key of ["oc_other", "oc_p2p", "oc_topic:thread_id:topic", "oc_switched"]) {
+      const context = "chat_id:" + key;
+      store.getOrCreateUserContext(context, "codex");
+      store.setCurrentSession(context, task);
+      store.recordChatContext(context.split(":thread_id:")[0]!, key === "oc_p2p" ? "p2p" : "group",
+        "[codex] Task", key === "oc_other" ? "cli_other" : "cli_bot");
+    }
+    store.setCurrentSession("chat_id:oc_switched", undefined);
+    await controller.controlSetTaskTitle(task, "Changed", "workspace");
+    expect(outbound.hasGroupWelcome).not.toHaveBeenCalled();
+    expect(outbound.renameGroup).not.toHaveBeenCalled();
+    expect(store.getChatContext("chat_id:oc_manual")?.name).toBe("[codex] Task");
+  });
+
+  test.each(["workspace_task_group_created", "session_switch_group", "welcome", "unknown", "switched"])(
+    "verifies old groups and rechecks the current task before renaming (%s)", async (evidence) => {
+      const { controller, store, config, outbound } = fixture();
+      config.feishu.appId = "cli_bot";
+      const key = "chat_id:oc_legacy";
+      await controller.onMessage(groupMessage("oc_legacy", "/new Original"));
+      const task = store.getUserContext(key)!.currentSessionId!;
+      const original = store.getChatContext.bind(store);
+      const lookup = vi.spyOn(store, "getChatContext").mockImplementation(context => {
+        const chat = original(context);
+        return chat?.contextKey === key && !chat.createdByAppId ? { ...chat, createdByAppId: undefined } : chat;
+      });
+      if (evidence === "welcome" || evidence === "switched") {
+        vi.mocked(outbound.hasGroupWelcome!).mockImplementationOnce(async () => {
+          if (evidence === "switched") store.setCurrentSession(key, undefined);
+          return true;
+        });
+      } else if (evidence !== "unknown") {
+        store.audit("workspace:task", evidence, { groupContextKey: key });
+      }
+      await controller.controlSetTaskTitle(task, "Updated", "workspace");
+      lookup.mockRestore();
+      if (evidence === "unknown" || evidence === "switched") {
+        expect(outbound.renameGroup).not.toHaveBeenCalled();
+        expect(store.getChatContext(key)?.createdByAppId).toBe("");
+        return;
+      }
+      expect(outbound.renameGroup).toHaveBeenCalledExactlyOnceWith("oc_legacy", expect.stringContaining("Updated"));
+      expect(store.getChatContext(key)?.createdByAppId).toBe("cli_bot");
+      await controller.controlSetTaskTitle(task, "Again", "workspace");
+      expect(outbound.hasGroupWelcome).toHaveBeenCalledTimes(evidence === "welcome" ? 1 : 0);
+    },
+  );
+
+  test("Workspace only updates the group after a successful task rename and reports partial failures", async () => {
+    const { controller, runtime, store, outbound, config } = fixture();
+    config.feishu.appId = "cli_bot";
+    const task = controller.controlCreateWorkspaceTask("sess_group_failure", "ou_owner", "Original", "codex");
+    await controller.controlCreateWorkspaceTaskGroup(task.localSessionId, "ou_owner");
+    vi.mocked(runtime.setTitle!).mockRejectedValueOnce(new Error("Task unavailable"));
+    await expect(controller.controlSetTaskTitle(task.localSessionId, "First", "workspace")).rejects.toThrow("Task unavailable");
+    expect(outbound.renameGroup).not.toHaveBeenCalled();
+    vi.mocked(outbound.renameGroup!).mockRejectedValueOnce(new Error("Permission denied"));
+    await expect(controller.controlSetTaskTitle(task.localSessionId, "Second", "workspace"))
+      .resolves.toMatchObject({ title: "Second", warning: expect.stringContaining("群名同步失败") });
+    expect(store.getSession(task.localSessionId)?.title).toBe("Second");
+    expect(store.getChatContext("chat_id:oc_new_group")?.name).toBe("[codex] Original");
+    await controller.controlSetTaskTitle(task.localSessionId, "Third", "workspace");
+    expect(outbound.renameGroup).toHaveBeenLastCalledWith("oc_new_group", "[codex] Third");
+    expect(store.getChatContext("chat_id:oc_new_group")?.name).toBe("[codex] Third");
   });
 
   test("loads a linked Workspace task from Feishu without retargeting its previous final answer", async () => {

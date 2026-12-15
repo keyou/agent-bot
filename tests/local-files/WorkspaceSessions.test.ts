@@ -108,9 +108,9 @@ async function fixture(options: {
       if (setting === "thinking") store.updateRuntimeSession(task, { reasoningEffort: value });
       return { session: store.getSession(task)!, models, reasoningOptions, providers, permissionModes: [] };
     }),
-    controlSetTaskTitle: vi.fn(async (task: string, title: string) => {
+    controlSetTaskTitle: vi.fn(async (task: string, title: string): Promise<{ title: string; warning?: string }> => {
       store.updateRuntimeSession(task, { title });
-      return title;
+      return { title };
     }),
     controlArchiveTask: vi.fn(async (task: string) => {
       const target = store.getSession(task)!;
@@ -2341,6 +2341,14 @@ test("renames Workspace tasks through the authenticated session controller", asy
   expect(await response.json()).toEqual({title:"Renamed task"});
   expect(f.controller.controlSetTaskTitle).toHaveBeenCalledWith("task-a","Renamed task","workspace");
   expect(f.store.getSession("task-a")?.title).toBe("Renamed task");
+  f.store.recordChatContext("chat_id:oc_created", "group", "Old group");
+  f.store.attachSessionToContext("chat_id:oc_created", "task-a");
+  f.controller.controlSetTaskTitle.mockImplementationOnce(async (task, title) => {
+    f.store.updateRuntimeSession(task, { title });
+    return { title, warning: "群名同步失败" };
+  });
+  expect(await (await f.post("/task-title", { task: "task-a", title: "Another" })).json())
+    .toMatchObject({ title: "Another", warning: "群名同步失败", feishuGroup: { id: "oc_created", name: "Old group" } });
 });
 
 test("archives only the designated task through the authenticated Workspace action", async () => {

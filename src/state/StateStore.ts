@@ -65,6 +65,8 @@ export interface ChatContextRecord {
   contextKey: string;
   chatType: "p2p" | "group";
   name?: string;
+  // Undefined for pre-tracking chats, empty for chats observed without a creation record.
+  createdByAppId?: string;
   requiresMention: boolean;
   lastActivityAt?: string;
   createdAt: string;
@@ -242,6 +244,7 @@ interface ChatContextRow {
   context_key: string;
   chat_type: "p2p" | "group";
   chat_name: string | null;
+  created_by_app_id: string | null;
   require_mention: number;
   last_activity_at: string | null;
   created_at: string;
@@ -544,16 +547,25 @@ export class StateStore {
     return rows.map(mapUserContext);
   }
 
-  recordChatContext(contextKey: string, chatType: "p2p" | "group", name?: string): void {
+  recordChatContext(contextKey: string, chatType: "p2p" | "group", name?: string, createdByAppId?: string): void {
     const now = new Date().toISOString();
     this.db.prepare(`
-      INSERT INTO chat_contexts (context_key, chat_type, chat_name, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO chat_contexts (context_key, chat_type, chat_name, created_by_app_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(context_key) DO UPDATE SET
         chat_type = excluded.chat_type,
         chat_name = coalesce(excluded.chat_name, chat_contexts.chat_name),
+        created_by_app_id = coalesce(nullif(excluded.created_by_app_id, ''), chat_contexts.created_by_app_id),
         updated_at = excluded.updated_at
-    `).run(contextKey, chatType, name?.trim() || null, now, now);
+    `).run(contextKey, chatType, name?.trim() || null, createdByAppId ?? "", now, now);
+  }
+
+  hasGroupCreationAudit(contextKey: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM audit_events
+      WHERE event_type IN ('workspace_task_group_created', 'session_switch_group')
+        AND json_extract(payload_json, '$.groupContextKey') = ? LIMIT 1
+    `).get(contextKey));
   }
 
   getChatContext(contextKey: string): ChatContextRecord | undefined {
@@ -2985,6 +2997,9 @@ export class StateStore {
     if (!existing.has("chat_name")) {
       this.db.exec("ALTER TABLE chat_contexts ADD COLUMN chat_name TEXT");
     }
+    if (!existing.has("created_by_app_id")) {
+      this.db.exec("ALTER TABLE chat_contexts ADD COLUMN created_by_app_id TEXT");
+    }
   }
 
   private ensureTurnAttemptColumns(): void {
@@ -3058,6 +3073,7 @@ function mapChatContext(row: ChatContextRow): ChatContextRecord {
     contextKey: row.context_key,
     chatType: row.chat_type,
     ...(row.chat_name ? { name: row.chat_name } : {}),
+    createdByAppId: row.created_by_app_id ?? undefined,
     requiresMention: row.require_mention === 1,
     lastActivityAt: row.last_activity_at ?? undefined,
     createdAt: row.created_at,

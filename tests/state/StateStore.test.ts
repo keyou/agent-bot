@@ -461,6 +461,25 @@ describe("StateStore runtime metadata", () => {
     ]);
   });
 
+  test("persists group creation identity across incoming messages, group renames and restarts", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-state-"));
+    tempDirectories.push(directory);
+    const dbPath = path.join(directory, "state.sqlite");
+    const first = new StateStore(dbPath);
+    first.recordChatContext("chat_id:bot", "group", "Original", "cli_bot");
+    first.recordChatContext("chat_id:bot", "group");
+    first.recordChatContext("chat_id:bot", "group", "Renamed");
+    first.recordChatContext("chat_id:manual", "group", "Renamed");
+    first.close();
+    const store = new StateStore(dbPath);
+    stores.push(store);
+    expect(store.getChatContext("chat_id:bot")).toMatchObject({ name: "Renamed", createdByAppId: "cli_bot" });
+    expect(store.getChatContext("chat_id:manual")?.createdByAppId).toBe("");
+    store.removeChatContext("chat_id:bot");
+    store.recordChatContext("chat_id:bot", "group");
+    expect(store.getChatContext("chat_id:bot")?.createdByAppId).toBe("");
+  });
+
   test("persists the group mention requirement across store restarts", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-state-"));
     tempDirectories.push(directory);
@@ -546,6 +565,14 @@ describe("StateStore runtime metadata", () => {
     const store = new StateStore(dbPath);
     stores.push(store);
     store.markChatActive("chat_id:private", new Date("2026-07-20T12:00:00.000Z"));
+    store.recordChatContext("chat_id:private", "p2p");
+    expect(store.getChatContext("chat_id:private")?.createdByAppId).toBeUndefined();
+    for (const kind of ["session_switch_group", "workspace_task_group_created"]) {
+      store.audit("workspace:task", kind, { groupContextKey: "chat_id:" + kind });
+      expect(store.hasGroupCreationAudit("chat_id:" + kind)).toBe(true);
+    }
+    store.audit("chat_id:other", "session_forked", { groupContextKey: "chat_id:other" });
+    expect(store.hasGroupCreationAudit("chat_id:other")).toBe(false);
 
     expect(store.listRecentlyActiveChatContexts(new Date("2026-07-20T00:00:00.000Z"))).toMatchObject([
       {

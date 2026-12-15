@@ -61,7 +61,7 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
   task restart [任务] [--force]     从任务会话请求安全或立即重启
 
   在 Agent Bot 启动的 Agent 中可省略任务，CLI 会自动使用当前任务；--task <任务> 可显式覆盖。
-  在飞书发送 /workspace 可打开项目工作台或默认工作台首页。
+  在飞书发送 /workspace 可打开当前任务，无当前任务时进入新建任务页。
 
 选项：
   --profile <目录>                  使用独立的 Profile 目录
@@ -167,7 +167,7 @@ Task commands:
   task restart [task] [--force]     Request a safe or immediate restart from a task
 
   Inside an Agent started by Agent Bot, omit task to use the current task; --task <task> overrides it.
-  Use /workspace in Lark to open the project Workspace or the Workspace home page.
+  Use /workspace in Lark to open the current task or, if there is none, the new task page.
 
 Options:
   --profile <directory>             Use an isolated profile directory

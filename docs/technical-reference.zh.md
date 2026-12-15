@@ -134,6 +134,7 @@ macOS LaunchAgent 明确使用 `ProcessType=Standard` 而非 `Background`，避�
 | --------------------------------- | --------------------------- |
 | `im:chat:create`                  | `/newgroup` 和 `/forkgroup` |
 | `im:chat:read`                    | 读取群元数据                |
+| `im:chat:update`                  | 将 Workspace 任务标题同步到 Agent Bot 创建的群 |
 | `im.chat.updated_v1`              | 同步群标题                  |
 | `im:message.reactions:write_only` | 消息处理状态表情            |
 | 消息读取和资源权限                | 接收与发送图片              |
