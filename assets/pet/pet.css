@@ -33,7 +33,7 @@
 .pet-menu details[open] summary::after{transform:rotate(90deg)}
 .pet-menu button[aria-pressed=true]::after{content:'✓';margin-left:auto;color:var(--accent)}
 .pet-menu :is(button,summary):hover,.pet-bubble button:hover{background:var(--hover)}
-.pet-bubble{z-index:10;width:max-content;max-width:min(335px,calc(100vw - 14px));max-height:min(190px,40dvh);padding-right:30px}
+.pet-bubble{z-index:10;width:max-content;max-width:min(335px,calc(100vw - 14px));max-height:min(190px,40dvh,var(--pet-notice-space,100dvh));padding-right:30px}
 .pet-bubble .pet-dismiss{position:absolute;top:6px;right:4px;width:24px;height:28px;justify-content:center;color:var(--muted);font-size:16px}
 .pet-bubble .pet-notice{min-width:0;white-space:nowrap;padding:6px 8px}
 .pet-notice::before{content:"";flex:none;width:7px;height:7px;border-radius:50%;background:var(--pet-lamp)}

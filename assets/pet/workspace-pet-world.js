@@ -63,7 +63,10 @@
       return sky.snow?'snow':sky.rain?'rain':sky.kind==='mist'?'fog':sky.kind;
     }
     get active() {return Boolean(this.sky || this.plant || this.visit);}
-    get moving() {return Boolean(((this.strength && this.sky && !this.sky.ambient) || this.visit?.flying) && !this.dim);}
+    get dimScene() {
+      return !!this.pet.resizing || !!window.AgentBotPetStage.pageSelection();
+    }
+    get moving() {return Boolean(((this.strength && this.sky && !this.sky.ambient) || this.visit?.flying) && !this.quiet);}
     schedule() {
       const {clock,prefs,behavior}=this.pet;
       this.mode=prefs.mode;
@@ -159,11 +162,12 @@
         if (layer && t-layer.start>=layer.duration) this[slot]=null;
       }
       if (!this.active) {this.clear();return;}
-      const quiet=pet.typingUntil>Date.now() || pet.resizing || window.getSelection()?.isCollapsed===false;
+      const dimScene=this.dimScene;
+      const typing=pet.typingUntil>Date.now();
       const hidden=!this.strength && !this.plant && !this.visit;
       if (this.canvas.hidden!==hidden) this.canvas.hidden=hidden;
       if (hidden) return;
-      const interval=quiet ? .12 : this.moving ? 1/32 : this.strength && (this.sky?.rain || this.sky?.snow || this.sky?.flurry) ? 1/25 : 1/12;
+      const interval=typing || dimScene ? .12 : this.moving ? 1/32 : this.strength && (this.sky?.rain || this.sky?.snow || this.sky?.flurry) ? 1/25 : 1/12;
       if (t-this.lastDraw<interval && this.w===window.innerWidth && this.h===window.innerHeight) return;
       const dt=min(.2,t-(this.lastDraw??t));
       this.lastDraw=t;
@@ -185,9 +189,10 @@
         const inset=room ? Math.max(0,h-room.getBoundingClientRect().top) : 0;
         this.canvas.style.clipPath=inset ? 'inset(0 0 '+inset+'px)' : '';
       }
-      this.dim=quiet || document.querySelector('dialog[open]') || pet.notices.size>0;
+      const dim=dimScene || !!document.querySelector('dialog[open]') || pet.notices.size>0;
+      this.quiet=typing || dim;
       c.clearRect(0,0,w,h);
-      c.globalAlpha=this.dim ? .17 : 1;
+      c.globalAlpha=dim ? .17 : 1;
       for (const layer of [this.sky,this.plant,this.visit]) {
         if (!layer) continue;
         if (layer===this.sky && !this.strength) continue;

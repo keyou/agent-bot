@@ -34,7 +34,7 @@
     };
     function borrow() {
       const rect=read();
-      if (!rect || window.getSelection()?.isCollapsed===false) return null;
+      if (!rect || window.AgentBotPetStage.pageSelection()) return null;
       const style=window.getComputedStyle(el);
       const font=style.fontWeight+' '+style.fontSize+' '+style.fontFamily;
       const glyphs=parts.map(({segment,index})=>{
@@ -47,7 +47,7 @@
         update(){
           const r=read();
           if (!r || abs(r.width-rect.width)>.5 || abs(r.height-rect.height)>.5 ||
-            registry.get(name)!==mask || window.getSelection()?.isCollapsed===false) return false;
+            registry.get(name)!==mask || window.AgentBotPetStage.pageSelection()) return false;
           this.x=r.left;this.y=r.top+r.height/2;this.rect=r;
           return true;
         },

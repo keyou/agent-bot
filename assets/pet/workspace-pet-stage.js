@@ -151,7 +151,7 @@
   }
   // Exclusions protect private or busy UI. New panels do not have to register
   // their controls or text. The inventory lives for one planning pass only.
-  const excluded='[hidden],[inert],[contenteditable],[disabled],[aria-disabled=true],input,textarea,select,dialog,script,style,template,iframe,canvas,[role=textbox],[role=dialog],[role=menu],[role=tooltip],.xterm,.workspace-pet,.pet-room,.pet-sill,.pet-menu,.pet-bubble,.session-pending-output,.line-number,.diff-sign';
+  const excluded='[hidden],[inert],[contenteditable],[disabled],[aria-disabled=true],input,textarea,select,dialog,script,style,template,iframe,canvas,[role=textbox],[role=dialog],[role=menu],[role=tooltip],.xterm,.workspace-pet,.pet-room,.pet-sill,.pet-piece,.pet-storage,.pet-menu,.pet-bubble,.session-pending-output,.line-number,.diff-sign';
   const control='button,a,summary,[role=button],[role=tab]';
   const glyph=/^(?:\p{Extended_Pictographic}|\p{Symbol}|[+×−])\uFE0F?$/u;
   function busy(el) {
@@ -209,6 +209,13 @@
     static textFloor = textFloor;
     static chatLine = chatLine;
     static chatRows = chatRows;
+    static isEditor(el) {
+      return el?.isContentEditable || el?.matches?.('textarea,input,[contenteditable=true]');
+    }
+    static pageSelection() {
+      const selection=window.getSelection();
+      return selection?.isCollapsed===false && !PetStage.isEditor(document.activeElement) ? selection : null;
+    }
     // Walkable space includes clearings and margins. Only a visible lip or
     // a character directly under the hook can take its weight.
     static supportsHook(ref,point) {

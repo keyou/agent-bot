@@ -172,18 +172,18 @@
       );
     }
     get enabled() {
-      return !!this.life.state && !this.life.pet.hidden && this.life.pet.effectValues.backgroundStrength > 0;
+      return !!this.life.state && this.life.pet.effectValues.backgroundStrength > 0;
     }
     update() {
       const { pet } = this.life;
-      if (pet.hidden || pet.paused || document.hidden) this.clear();
+      if (pet.paused || document.hidden) this.clear();
       this.dirty = true;
       this.updateButtons();
     }
     updateButtons() {
       const { pet, state } = this.life;
       for (const [kind, button] of this.buttons) {
-        button.hidden = pet.hidden || !state;
+        button.hidden = !state;
         if (button.hidden) {
           if (pet.menuAnchor === button) pet.closeMenu();
           continue;
@@ -230,7 +230,6 @@
     }
     toggle() {
       const pet = this.life.pet;
-      if (pet.hidden) return;
       pet.toggleEffect('background');
     }
     clear() {
@@ -317,12 +316,12 @@
     }
     tick() {
       const { state: s, pet, elsewhere } = this.life;
-      if (this.pickup && (pet.quiet || pet.clock - this.pickup.start >= 2 || this.life.visitor)) {
+      if (this.pickup && (pet.hidden || pet.quiet || pet.clock - this.pickup.start >= 2 || this.life.visitor)) {
         this.pickup = null;
         this.changed = true;
       }
       const hiking = pet.show?.name === 'summit' || pet.perch?.kind === 'summit';
-      const building = s?.action === 'snowman' && !elsewhere;
+      const building = s?.action === 'snowman' && !elsewhere && !pet.hidden;
       const local = this.life.local;
       const ambient = !pet.quiet && pet.prefs.seasons !== false;
       const snow = building && ambient;
@@ -338,7 +337,7 @@
         hiking ||
         this.pickup ||
         rainbow;
-      if (!active || pet.hidden || document.hidden || (pet.paused && !this.enabled)) {
+      if (!active || document.hidden || (pet.paused && !this.enabled)) {
         if (this.canvas) this.clear();
         return;
       }
@@ -366,8 +365,7 @@
         this.clear();
         return;
       }
-      const busy =
-        pet.typingUntil > Date.now() || pet.resizing || window.getSelection()?.isCollapsed === false;
+      const busy = pet.world.dimScene;
       if (
         building &&
         !pet.route &&

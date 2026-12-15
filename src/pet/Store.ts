@@ -19,6 +19,8 @@ const fields = z.object({
   creations: z.boolean().optional(),
   creation: z.object({ agent: catalogId, model: catalogId.optional() }).strict().nullable().optional(),
   awareness: z.boolean(),
+  hidePet: z.boolean().optional(),
+  hidePieces: z.boolean().optional(),
   weatherStrength: strength,
   backgroundStrength: strength,
 });

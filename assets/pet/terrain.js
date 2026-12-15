@@ -248,6 +248,7 @@
           read: () => {
             if (
               type === 'input' &&
+              pet.show?.plan.object !== object &&
               (pet.session.composing || pet.session.input?.value || el.contains(document.activeElement))
             )
               return null;
@@ -517,10 +518,9 @@
           if (!p || !Number.isFinite(p.x)) return null;
           return { left: p.x, top: p.y, width: 3, height: 3, right: p.x + 3, bottom: p.y + 3 };
         });
-      const selection = window.getSelection();
+      const selection = Stage.pageSelection();
       if (
         selection?.rangeCount &&
-        !selection.isCollapsed &&
         pet.app.contains(selection.anchorNode) &&
         !selection.anchorNode?.parentElement?.closest('input,textarea,[contenteditable],.xterm,.pet-room')
       )

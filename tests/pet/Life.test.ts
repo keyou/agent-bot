@@ -250,7 +250,10 @@ test("天气默认 40%，背景默认 20%，分项保存，关闭前的强度跨
       life: { daily: { chats: 1 } },
     });
     await save({ awareness: false });
-    for (const patch of [{}, { weatherStrength: -1 }, { backgroundStrength: 151 },
+    await save({ hidePet: true });
+    await save({ hidePieces: true });
+    await save({ hidePet: false });
+    for (const patch of [{}, { hidePet: 1 }, { hidePieces: "true" }, { weatherStrength: -1 }, { backgroundStrength: 151 },
       { weatherStrength: 12.5 }, { revision: 1 }, { backgroundStrength: "40" }])
       await expect(save(patch)).rejects.toThrow();
     pet.close();
@@ -258,7 +261,8 @@ test("天气默认 40%，背景默认 20%，分项保存，关闭前的强度跨
     expect(await pet.request({ op: "tick", active: false }, { city: "second" })).toMatchObject({
       prefs: {
         awareness: false, weatherStrength: 0, previousWeatherStrength: 150,
-        backgroundStrength: 65, previousBackgroundStrength: 65, revision: 4,
+        backgroundStrength: 65, previousBackgroundStrength: 65, revision: 7,
+        hidePet: false, hidePieces: true,
       },
     });
   } finally {

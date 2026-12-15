@@ -93,13 +93,13 @@ function artists(draw: DrawingSession["draw"]): Artist[] {
     },
   ];
 }
-test("三类首轮创作只使用自然配色美术要求、原生接口和对应的经营题目", () => {
+test("三类首轮创作允许自由选色，并使用原生接口和对应的经营题目", () => {
   const part = (file: string) => readFileSync(new URL("../../docs/kaka/canvas/" + file + ".md", import.meta.url), "utf8")
     .replaceAll("\r\n", "\n").trim();
   for (const type of kinds) {
     const prompt = brief(type);
     expect(prompt).toBe([part("farm/prompt"), part("trial/api"), part("farm/" + type)].join("\n\n"));
-    expect(prompt).toContain("自然配色");
+    expect(prompt).toContain("自由选色");
     expect(prompt).toContain("type 为 " + type);
     const source = readFileSync(new URL("../../docs/kaka/canvas/" + type + ".js", import.meta.url), "utf8").trim();
     expect(decode(source, type)).toMatchObject({ version: 3, type, source });

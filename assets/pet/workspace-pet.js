@@ -22,6 +22,8 @@
   };
   const settingsKey = 'agentbot-workspace-pet';
   const effects = {
+    pieces: {name:'咔咔的作品',key:'hidePieces',initial:false},
+    pet: {name:'咔咔',key:'hidePet',initial:false},
     weather: {name:'天气效果',key:'weatherStrength',last:'previousWeatherStrength',initial:40},
     background: {name:'背景',key:'backgroundStrength',last:'previousBackgroundStrength',initial:20},
   };
@@ -44,9 +46,14 @@
       for (const {key,last,initial} of Object.values(effects)) {
         // Old browser records also included implicit defaults. Never upload those as user choices.
         delete this.prefs[key];
-        delete this.prefs[last];
-        this.effectValues[key]=this.effectValues[last]=initial;
+        this.effectValues[key]=initial;
+        if (last) {
+          delete this.prefs[last];
+          this.effectValues[last]=initial;
+        }
       }
+      // Respect an older browser's choice until the profile has an explicit preference.
+      this.effectValues.hidePet=!!this.prefs.hidden;
       this.savedEffects={...this.effectValues,revision:-1};
       this.running=new Set();
       this.behavior=new window.AgentBotPetBehavior();
@@ -72,6 +79,8 @@
       node.hidden=true;
       document.body.append(node);
       const on=(target,event,fn,options={})=>target.addEventListener(event,fn,{...options,signal:this.abort.signal});
+      const {isEditor,pageSelection}=window.AgentBotPetStage;
+      const writingDraft=()=>document.activeElement===session.input && this.typingUntil>Date.now();
       const status=this.app.querySelector('.workspace-status');
       if (status) {
         const button=this.headerButton=make('button','icon-control workspace-pet-toggle');
@@ -95,6 +104,7 @@
         if (node.contains(e.target)) return;
         this.lastInput=Date.now();
         this.resizing=e.target.closest('.workspace-separator,.workspace-terminal-divider');
+        if (isEditor(e.target)) return;
         if (this.resizing || this.show?.letters || this.show?.copy || this.show?.plan.landing.pane?.contains(e.target)) this.endShow();
         if (this.resizing && !this.quiet && !this.large) this.play('push',2);
         this.attend(e.clientX,e.clientY,2600);
@@ -118,17 +128,18 @@
         if (r) this.attend(r.left+r.width*.5,r.top+r.height*.5,2400);
       });
       on(document,'selectionchange',()=>{
-        const selection=window.getSelection();
-        if (!selection?.rangeCount || selection.isCollapsed || this.quiet) return;
+        const selection=pageSelection();
+        if (!selection?.rangeCount || this.quiet) return;
         this.endShow();
         clearTimeout(this.selectionTimer);
         this.selectionTimer=setTimeout(()=>{
-          if (!selection.rangeCount || selection.isCollapsed) return;
+          if (!selection.rangeCount || pageSelection()!==selection) return;
           const r=selection.getRangeAt(0).getBoundingClientRect();
           this.attend(r.left+r.width*.5,r.top+r.height*.5,3000);
         },140);
       });
       on(document,'keydown',e=>{
+        if (e.isComposing) return;
         if (this.menu && e.key==='Escape') {
           const anchor=this.menuAnchor || node;
           e.preventDefault(); e.stopPropagation(); this.closeMenu(); anchor.focus({preventScroll:true}); return;
@@ -143,20 +154,19 @@
           this.nextPlay=Math.max(this.nextPlay,this.clock+15);
         }
         if (e.target.closest?.('.pet-strength')) return;
-        if (e.target===this.session.input || e.target.matches?.('textarea,input,[contenteditable=true]')) {
-          this.endShow();
-          this.typingUntil=Date.now()+2600;
-          if (this.action?.name==='sleep') this.play('wake',1.3);
-        }
+        if (isEditor(e.target)) this.typingUntil=Date.now()+2600;
       },{capture:true});
       on(document,'input',e=>{
         if (e.target.closest?.('.pet-strength')) return;
-        this.endShow();this.typingUntil=Date.now()+2600;
+        this.typingUntil=Date.now()+2600;
       },{capture:true});
       on(window,'resize',this.invalidate);
       on(window,'blur',up);
       on(document,'scroll',e=>{
+        if (isEditor(e.target)) return;
         this.world.dirty=true;
+        // A growing draft scrolls the transcript to preserve its reading position.
+        if (e.target===session.body && writingDraft()) return;
         if (this.perch?.pane?.contains(e.target)) this.fileScrollUntil=Date.now()+150;
         if (this.show?.letters || this.show?.copy) this.endShow();
         if (this.perch || this.home?.closest('.session-welcome')===e.target) this.invalidate();
@@ -165,14 +175,15 @@
       on(document,'visibilitychange',this.resume);
       on(this.reduced,'change',this.resume);
       this.observer=new ResizeObserver(()=>{
-        if (!this.route?.sending && !this.drag) this.dock=this.route=null;
+        if (!this.route?.sending && !this.drag && !writingDraft()) this.dock=this.route=null;
         this.invalidate();
       });
       this.observe();
       if (window.AgentBotPetLife && session.fetch) this.life=new window.AgentBotPetLife(this);
       this.resume();
     }
-    get hidden() { return Boolean(this.prefs.hidden); }
+    get hidden() { return this.effectValues.hidePet; }
+    get piecesHidden() { return this.effectValues.hidePieces; }
     get paused() { return this.prefs.until>Date.now() || Boolean(this.untilTask); }
     get quiet() { return this.reduced.matches || this.paused || this.prefs.mode==='quiet'; }
     observe() {
@@ -207,7 +218,7 @@
       this.endShow();
       this.stop();
       if (!this.node) return;
-      if (this.hidden || this.quiet) this.world.clear();
+      if ((this.hidden && !this.life) || this.quiet) this.world.clear();
       if (this.world.mode!==this.prefs.mode) this.world.schedule();
       this.action=this.route=this.dock=null;
       if (this.quiet || this.hidden) this.perch=null;
@@ -219,14 +230,14 @@
       if (this.prefs.until>Date.now()) this.pauseTimer=setTimeout(()=>this.updateHeader(),this.prefs.until-Date.now());
       this.life?.resume();
       this.syncArt();
-      if (this.hidden || document.hidden) {
+      if ((this.hidden && !this.life) || document.hidden) {
         this.closeMenu();this.clearNotices();return;
       }
       this.invalidate();
     };
     invalidate=()=>{
       this.dirty=true;
-      if (!this.node || this.hidden || document.hidden || this.frame || this.abort.signal.aborted) return;
+      if (!this.node || (this.hidden && !this.life) || document.hidden || this.frame || this.abort.signal.aborted) return;
       clearTimeout(this.timer);
       this.frame=window.requestAnimationFrame(this.tick);
     };
@@ -473,7 +484,7 @@
       if (this.life?.state?.action==='work') return;
       if (this.drag || this.route || this.show || this.reduced.matches || this.seconds!==undefined || !this.position) return;
       if (!forced && (this.quiet || this.menu || this.notices.size || this.typingUntil>Date.now()
-        || (window.getSelection()?.isCollapsed===false && this.life?.cue?.kind!=='selection') || document.querySelector('dialog[open]'))) return;
+        || (window.AgentBotPetStage.pageSelection() && this.life?.cue?.kind!=='selection') || document.querySelector('dialog[open]'))) return;
       if (!forced && this.life) return this.life.explore();
       if (!forced && !this.cue && this.world.due()) {this.startShow(this.world.choose(),false);return;}
       if (!forced && Date.now()-this.lastInput>180000) {this.play('sleep',45);return;}
@@ -631,13 +642,35 @@
       this.dt=this.lastFrame?clamp((timestamp-this.lastFrame)/1000,0,.18):.05;
       this.lastFrame=timestamp;
       this.clock+=this.dt;
-      if (this.dirty) this.layout();
-      const p=this.pose(), node=this.node, {x,y,size}=this.position;
-      p.load ??= this.life?.state?.pack?.used;
-      this.currentPose=p.act;
+      const layoutChanged=this.dirty;
+      if (layoutChanged && !this.hidden) this.layout();
+      const p=this.hidden ? null : this.pose();
+      this.currentPose=p?.act;
       this.life?.habitat.tick();
       this.life?.shelf.tick(this.clock);
       this.world.tick();
+      if (p) this.drawPet(p);
+      if (this.bubble && (layoutChanged || !this.bubble.matches(':hover') && !this.bubble.contains(document.activeElement))) this.placeNotice();
+      if (this.menu && !this.menuAnchor && !this.menu.matches(':hover')) this.place(this.menu);
+      if (this.frame) return;
+      if (this.reduced.matches || this.paused) {
+        if (this.prefs.until>Date.now()) this.timer=setTimeout(this.resume,Math.min(3600000,this.prefs.until-Date.now()));
+        return;
+      }
+      if (this.hidden && !this.world.active && !this.life?.habitat.enabled && !this.life?.shelf.buttons.size && !this.life?.shelf.reel) return;
+      // Long stationary jobs can run for hours. Keep full frame rate for travel.
+      const atBench=this.show?.directive?.op==='shift' &&
+        (this.show.step?.id==='production' || this.show.step?.id==='pose');
+      if (this.show && !atBench) {this.frame=window.requestAnimationFrame(this.tick);return;}
+      const fast=!this.hidden && (this.drag || this.route || this.action || Math.abs(this.blinkAt-this.clock)<.28
+        || this.mouse?.until>Date.now());
+      this.timer=setTimeout(()=>{
+        this.timer=undefined; this.frame=window.requestAnimationFrame(this.tick);
+      },atBench?24:fast || this.world.moving?16:55);
+    };
+    drawPet(p) {
+      const node=this.node, {x,y,size}=this.position;
+      p.load ??= this.life?.state?.pack?.used;
       this.world.react(p);
       this.life?.outfit(p);
       const px=window.devicePixelRatio || 1;
@@ -660,23 +693,7 @@
         node.toggleAttribute('data-below',y<size*.55+28);
       }
       this.rig.draw(p);
-      if (this.bubble && !this.bubble.matches(':hover') && !this.bubble.contains(document.activeElement)) this.place(this.bubble);
-      if (this.menu && !this.menuAnchor && !this.menu.matches(':hover')) this.place(this.menu);
-      if (this.frame) return;
-      if (this.reduced.matches || this.paused) {
-        if (this.prefs.until>Date.now()) this.timer=setTimeout(this.resume,Math.min(3600000,this.prefs.until-Date.now()));
-        return;
-      }
-      // Long stationary jobs can run for hours. Keep full frame rate for travel.
-      const atBench=this.show?.directive?.op==='shift' &&
-        (this.show.step?.id==='production' || this.show.step?.id==='pose');
-      if (this.show && !atBench) {this.frame=window.requestAnimationFrame(this.tick);return;}
-      const fast=this.drag || this.route || this.action || Math.abs(this.blinkAt-this.clock)<.28
-        || this.mouse?.until>Date.now();
-      this.timer=setTimeout(()=>{
-        this.timer=undefined; this.frame=window.requestAnimationFrame(this.tick);
-      },atBench?24:fast || this.world.moving?16:55);
-    };
+    }
     restart(status) {
       this.seconds=status?.phase==='countdown'?status.remainingSeconds:undefined;
       if (this.seconds!==undefined) {this.endShow();this.world?.clear();}
@@ -698,7 +715,7 @@
       this.endShow();
       const [label,act,lamp]=state;
       this.lamp=lamp;this.lampUntil=this.clock+3;
-      if (!this.quiet && !this.drag && !this.route) this.play(act,2.2);
+      if (!this.quiet && !this.drag && !this.route && !this.sleeping) this.play(act,2.2);
       else this.invalidate();
       if (this.session.task?.id===id && !this.session.newDraft && visible(this.session.chat)) return;
       this.notices.set(id,{title:data.title || '未命名任务',label,lamp});
@@ -733,8 +750,33 @@
         task.onclick=()=>{this.clearNotices();if(id!==null)void this.session.choose(id);};
         bubble.append(task);
       }
-      this.place(bubble);
+      this.placeNotice();
       this.expireNotices();
+    }
+    get sleeping() {
+      return this.action?.name==='sleep' || this.life?.resting;
+    }
+    placeNotice() {
+      const el=this.bubble, point=this.anchor || this.position;
+      const inHeader=this.hidden || !point || this.sleeping || this.life?.state?.away || this.node.hasAttribute('data-elsewhere');
+      const header=inHeader && (visible(this.headerButton) || visible(this.app.querySelector('.workspace-header')));
+      const gap=7, w=el.offsetWidth;
+      const x=inHeader ? (header?.right ?? window.innerWidth)-w : point.x-w*.5;
+      const left=clamp(x,gap,window.innerWidth-w-gap);
+      const composer=visible(this.session.composer);
+      const overlaps=composer && left+w>composer.left-gap && left<composer.right+gap;
+      const bottom=(overlaps ? composer.top : window.innerHeight)-gap;
+      const top=header ? header.bottom+gap : gap;
+      // Reserve the whole composer, including attachments and actions, as a draft grows.
+      el.style.setProperty('--pet-notice-space',Math.max(0,bottom-top)+'px');
+      const h=el.offsetHeight;
+      let y=top;
+      if (!inHeader) {
+        const above=point.y-point.size*.5-h-gap;
+        y=above>=gap ? above : point.y+point.size*.5+gap;
+      }
+      el.style.left=Math.round(left)+'px';
+      el.style.top=Math.round(clamp(y,gap,bottom-h))+'px';
     }
     expireNotices() {
       clearTimeout(this.noticeTimer);
@@ -748,17 +790,16 @@
       if (!button) return;
       const life=this.life?.state;
       this.life?.sill?.render();
-      if(this.hidden) this.life?.shelf.clear();
       const state=this.hidden?'hidden':this.paused?'paused':this.quiet?'quiet':life?.away?'away':'active';
       const label={hidden:'已隐藏',paused:'已暂停',quiet:'安静陪伴',away:'旅行中',active:'陪伴中'}[state];
       const trip=life?.outing;
       const cue=this.show?.directive;
       const progress=cue?.total>1?' · '+(cue.index+1)+'/'+cue.total:trip && trip.index<trip.calls.length?' · '+(trip.index+1)+'/'+trip.calls.length:'';
       const title='kaka · '+(['active','away'].includes(state) && life?.label ? this.life.activityLabel+progress : label);
-      const detail=life && !this.hidden ? '饱腹 '+Math.round(life.food)+' · 精力 '+Math.round(life.energy)+' · 体力 '+Math.round(life.stamina ?? 90) : '';
+      const detail=life ? '饱腹 '+Math.round(life.food)+' · 精力 '+Math.round(life.energy)+' · 体力 '+Math.round(life.stamina ?? 90) : '';
       button.dataset.state=state;
       button.dataset.tooltip=title;
-      button.dataset.tooltipDetail=detail;
+      button.dataset.tooltipDetail=this.hidden?'':detail;
       button.setAttribute('aria-label',title+'，打开宠物菜单');
       if (this.menuStatus) {
         this.menuStatus.textContent=title;
@@ -865,46 +906,69 @@
     }
     toggleEffect(kind) {
       const {key,last}=effects[kind];
-      this.setEffectStrength(kind,this.effectValues[key] ? 0 : this.effectValues[last]);
+      const value=this.effectValues[key];
+      this.applyEffect(kind,last ? (value ? 0 : this.effectValues[last]) : !value);
       this.saveEffect(kind);
     }
     syncEffects(prefs) {
-      if (prefs?.revision>this.savedEffects.revision) this.savedEffects=prefs;
+      if (prefs?.revision>this.savedEffects.revision) this.savedEffects={...this.savedEffects,...prefs};
       for (const [kind,{key,last}] of Object.entries(effects)) {
         if (this.effectWrites.has(kind) || this.effectInputs.get(kind)?.isConnected) continue;
-        this.effectValues[last]=this.savedEffects[last];
+        if (last) this.effectValues[last]=this.savedEffects[last];
         const value=this.savedEffects[key];
-        if (value!==this.effectValues[key]) this.setEffectStrength(kind,value);
+        if (value!==this.effectValues[key]) this.applyEffect(kind,value);
       }
     }
     saveEffect(kind) {
       this.effectInputs.delete(kind);
       const {key,last,name}=effects[kind];
       const value=this.effectValues[key];
-      if (value) this.effectValues[last]=value;
-      if (!this.life) return;
-      // Serialize changes to the same slider. A slow weather write needn't block the background.
+      if (last && value) this.effectValues[last]=value;
+      if (!this.life) {
+        if (kind==='pet') {this.prefs.hidden=value;this.save(settingsKey,this.prefs);}
+        return;
+      }
+      // Serialize changes to each setting without blocking the other switches.
       const send=()=>this.life.request({op:'save',prefs:{[key]:value}});
       const pending=this.effectWrites.get(kind);
       const request=pending ? pending.then(send) : send();
-      const write=request.then(data=>{
-        if (!this.abort.signal.aborted) this.syncEffects(data.prefs);
-      },()=>{
-        if (this.abort.signal.aborted || this.effectWrites.get(kind)!==write) return;
-        this.notices.set(null,{title:name+'强度保存失败，已恢复上次设置',label:'',lamp:'#f5bb64'});
-        this.showNotices();
-      }).then(()=>{
-        if (this.effectWrites.get(kind)!==write || this.abort.signal.aborted) return;
-        this.effectWrites.delete(kind);
-        this.syncEffects();
-      });
+      const finish=(data)=>{
+        if (this.abort.signal.aborted) return;
+        const latest=this.effectWrites.get(kind)===write;
+        if (latest) this.effectWrites.delete(kind);
+        this.syncEffects(data?.prefs);
+        if (latest && !data) {
+          this.notices.set(null,{title:name+(last?'强度':'显示设置')+'保存失败，已恢复上次设置',label:'',lamp:'#f5bb64'});
+          this.showNotices();
+        }
+      };
+      const write=request.then(finish,()=>finish());
       this.effectWrites.set(kind,write);
     }
-    setEffectStrength(kind,value) {
+    applyEffect(kind,value) {
       const {key}=effects[kind];
       const before=this.effectValues[key];
       this.effectValues[key]=value;
-      if (kind==='weather') {
+      if (kind==='pet') {
+        if (value) {
+          this.endShow();
+          this.clearNotices();
+          this.life?.imprints.clear();
+          this.drag=this.route=this.perch=this.dock=this.action=null;
+          if (!this.life) this.world.clear();
+        }
+        this.node.hidden=value;
+        this.syncArt();
+        this.updateHeader();
+        const visibility=this.menu?.querySelector('.pet-visibility');
+        if (visibility) {
+          if (this.menuAnchor) this.settings(this.menuAnchor,visibility.open);
+          else this.closeMenu();
+        }
+      } else if (kind==='pieces') {
+        this.life.shelf.refresh(true);
+        this.life.terrain.dirty=true;
+      } else if (kind==='weather') {
         if (value && !before) this.world.dismissed=undefined;
         this.world.lastDraw=undefined;
         this.life?.habitat.updateButtons();
@@ -913,6 +977,7 @@
         if (!!value!==!!before) this.updateHeader();
         else this.life.habitat.updateButtons();
       }
+      this.updateVisibilityMenu();
       for (const row of document.querySelectorAll('.pet-strength[data-effect="'+kind+'"]')) this.paintEffectControl(row);
       this.invalidate();
     }
@@ -936,13 +1001,24 @@
       this.paintEffectControl(row);
       input.oninput=()=>{
         this.effectInputs.set(kind,input);
-        this.setEffectStrength(kind,Number(input.value));
+        this.applyEffect(kind,Number(input.value));
       };
       input.onchange=()=>this.saveEffect(kind);
       return row;
     }
-    settings(anchor) {
-      if (this.hidden && !anchor) {this.prefs.hidden=false;this.save(settingsKey,this.prefs);this.resume();return;}
+    updateVisibilityMenu() {
+      if (!this.menu) return;
+      this.menu.querySelector('[data-view="background"]')?.setAttribute('aria-pressed',String(this.effectValues.backgroundStrength>0));
+      const routes=this.menu.querySelector('[data-view="routes"]');
+      if (routes) routes.hidden=!this.life.habitat.enabled;
+      for (const button of this.menu.querySelectorAll('[data-hide]')) {
+        const {key,last}=effects[button.dataset.hide];
+        const value=this.effectValues[key];
+        button.setAttribute('aria-pressed',String(last ? !value : value));
+      }
+    }
+    settings(anchor,keepVisibility=false) {
+      if (this.hidden && !anchor) {this.toggleEffect('pet');return;}
       if (!this.node) return;
       this.closeMenu();this.clearNotices();
       this.endShow();
@@ -973,13 +1049,22 @@
         return details;
       };
       const change=values=>{Object.assign(this.prefs,values);this.save(settingsKey,this.prefs);this.resume();};
-      if (this.hidden) item(menu,'显示宠物',()=>change({hidden:false}));
       if (this.life) {
-        if(!this.hidden) item(menu,'宠物视角',()=>this.life.habitat.toggle(),this.life.habitat.enabled);
+        item(menu,'宠物视角',()=>this.life.habitat.toggle(),this.life.habitat.enabled).dataset.view='background';
+        const visibility=sub('隐藏');
+        visibility.className='pet-visibility';
+        visibility.open=keepVisibility;
+        for (const kind of ['pieces','pet','background','weather']) {
+          const button=make('button','','隐藏'+(kind==='weather'?'天气':effects[kind].name));
+          button.type='button';
+          button.dataset.hide=kind;
+          button.onclick=()=>this.toggleEffect(kind);
+          visibility.append(button);
+        }
         if(!this.hidden && this.life.terrain) {
-          if(this.life.habitat.enabled)item(menu,'显示通行路线',()=>{
+          item(menu,'显示通行路线',()=>{
             this.life.terrain.trails=!this.life.terrain.trails;this.life.habitat.key();this.invalidate()
-          },!!this.life.terrain.trails);
+          },!!this.life.terrain.trails).dataset.view='routes';
           if(this.life.visitor)item(menu,'叫 kaka 过来',()=>this.life.summon());
           else if(!this.quiet&&!this.life.elsewhere){
             const toys=sub('和 kaka 一起玩');
@@ -998,6 +1083,7 @@
           if(this.life.habitat.climb())item(menu,'一起去登山',()=>this.life.invite('summit'));
         }
         item(menu,'设置',()=>this.life.panel.open());
+        this.updateVisibilityMenu();
       }
       if (this.paused) item(menu,'恢复活动',()=>{this.untilTask=null;change({until:0});});
       else if (!this.hidden && !this.reduced.matches) {
@@ -1030,10 +1116,10 @@
           item(pause,'直到当前任务结束',()=>{this.untilTask=this.session.task.id;this.resume();});
       }
       item(menu,'任务提醒',()=>change({alerts:!this.prefs.alerts}),this.prefs.alerts);
-      if (!this.hidden) item(menu,'隐藏宠物',()=>change({hidden:true}));
+      if (!this.life) item(menu,'隐藏宠物',()=>this.toggleEffect('pet'));
       menu.append(make('small','',this.reduced.matches?'减少动态效果已开启':'Esc 停止表演 · 输入 “>宠物” 找回'));
       document.body.append(menu);this.place(menu);
-      menu.querySelector('button,summary')?.focus({preventScroll:true});
+      menu.querySelector(keepVisibility?'[data-hide="pet"]':'button,summary')?.focus({preventScroll:true});
     }
   }
   window.AgentBotWorkspacePet=WorkspacePet;

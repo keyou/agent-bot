@@ -76,7 +76,7 @@
       if (!this.node) return;
       const newest = s?.gifts?.[0];
       const display = s?.kept || newest;
-      this.node.hidden = !!(pet.hidden || !s);
+      this.node.hidden = !s;
       if (this.node.hidden) return;
       const surprise = newest && newest.at > pet.read('agentbot-pet-read', 0);
       const idea = s.wish;

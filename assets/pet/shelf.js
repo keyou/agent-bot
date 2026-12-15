@@ -33,6 +33,30 @@
     if (kind === 'shelter') return details.build;
     return details[kind] || benefit(item);
   }
+  function remainingTime(ms) {
+    const minutes = Math.ceil(ms / 60000);
+    const h = Math.floor(minutes / 60), m = minutes % 60;
+    return [h && h + ' 小时', m && m + ' 分钟'].filter(Boolean).join(' ');
+  }
+  function condition(item, life, motion) {
+    if (!item.remaining) return '已收纳';
+    if (item.incubating && item.hatchIn > 0) return '孵化中 · ' + remainingTime(item.hatchIn) + '后破壳';
+    const phase = state(item, air(life), life.pet.clock);
+    if (item.type === 'animal') {
+      if (motion?.eating) return '进食中';
+      const age = item.progress < 1 ? '幼年' : item.wear > 0.18 ? '老年' : '成年';
+      const activity = phase === '幼年' || phase === '散步' ? (motion?.walking ? '散步' : '休息') : phase;
+      return age + ' · ' + activity;
+    }
+    if (item.type === 'plant') {
+      if (item.ready) return timber(item) ? '可采伐' : '可采收';
+      if (item.progress < 1 && !item.wear) {
+        const growth = (item.regrowing ? '再生中 ' : '生长中 ') + Math.floor(item.progress * 100) + '%';
+        return phase === '生长中' || phase === '再生中' ? growth : growth + ' · ' + phase;
+      }
+    }
+    return phase;
+  }
   const size = 36;
   const holdToDragMs = 350;
   const panes = {
@@ -58,7 +82,7 @@
     for (const c of s) n = Math.imul(n ^ c.charCodeAt(0), 16777619);
     return n & 2147483647;
   };
-  const overlays = '.workspace-pet,.pet-piece,.pet-effects,.pet-storage';
+  const overlays = '.workspace-pet,.pet-piece,.pet-effects,.pet-storage,.workspace-tooltip';
   function underneath(x, y) {
     const hit = document.elementFromPoint?.(x, y);
     return hit?.closest(overlays)
@@ -459,7 +483,7 @@
       this.free = new Set();
       const { signal } = this.pet.abort;
       const schedule = () => {
-        if (this.frame || signal.aborted) return;
+        if (this.frame || signal.aborted || this.pet.piecesHidden) return;
         this.frame = window.requestAnimationFrame(() => {
           this.frame = null;
           this.refresh();
@@ -533,22 +557,28 @@
       );
     }
     clear() {
-      this.cancel();
+      this.unmount();
       this.close();
+      this.bindings.clear();
+      this.seenPorts.clear();
+      this.items = [];
+      this.city = null;
+      this.all = null;
+      this.life.sill.node?.removeAttribute('data-count');
+    }
+    unmount() {
+      this.cancel();
+      this.resize.disconnect();
+      this.tracked = null;
       for (const button of this.buttons.values()) {
         window.KakaCanvas?.reset(button.firstChild);
         button.remove();
       }
       this.buttons.clear();
       this.placed.clear();
-      this.bindings.clear();
-      this.seenPorts.clear();
       this.free.clear();
       this.slots = [];
-      this.items = [];
-      this.city = null;
-      this.all = null;
-      this.life.sill.node?.removeAttribute('data-count');
+      this.follows = false;
     }
     receive(local) {
       if (this.city !== this.life.city) this.clear();
@@ -574,7 +604,12 @@
       }
     }
     refresh(survey = false) {
-      if (this.city === null || this.city !== this.life.city || this.pet.hidden) return this.clear();
+      if (this.city === null || this.city !== this.life.city) return this.clear();
+      if (this.pet.piecesHidden) {
+        this.unmount();
+        this.updateHome();
+        return;
+      }
       if (this.drag) return;
       const app = this.pet.app;
       const slots = vacancies(app);
@@ -659,9 +694,10 @@
         let b = this.buttons.get(item.id);
         const fresh = !b;
         if (!b) {
-          b = node('button', 'pet-piece', document.body);
+          b = node('button', 'pet-piece', app);
           b.type = 'button';
           b.dataset.piece = item.id;
+          this.pieceTooltip(b, item);
           b.setAttribute('aria-label', title(item) + '，拖到空位或咔咔的家，按回车收起');
           node('canvas', '', b).setAttribute('aria-hidden', 'true');
           b.onpointerdown = (e) => this.begin(e, item.id);
@@ -699,13 +735,16 @@
         if (this.redraw || fresh)
           paint(b.firstChild, this.life, item, this.pet.quiet ? 0 : this.pet.clock, b.motion);
       }
+      this.redraw = false;
+      this.updateHome();
+    }
+    updateHome() {
       const home = this.life.sill.node;
       if (home) {
         const count = this.items.filter((item) => !item.remaining).length;
         if (count) home.dataset.count = String(count);
         else home.removeAttribute('data-count');
       }
-      this.redraw = false;
       if (this.drawer) this.contents();
     }
     openSlot(slot) {
@@ -718,7 +757,7 @@
     toggle() {
       if (this.drawer) return this.close();
       this.refresh(true);
-      const panel = this.drawer = node('section', 'pet-storage', document.body);
+      const panel = this.drawer = node('section', 'pet-storage', this.pet.app);
       panel.setAttribute('aria-label', '咔咔的家');
       const head = node('header', '', panel);
       node('strong', '', head).textContent = '咔咔的家';
@@ -994,6 +1033,7 @@
           : this.free.size
             ? '作品 ' + stored.length + (coarse ? ' · 轻点摆放，长按拖动' : ' · 点击或拖到空白处摆放')
             : '作品 ' + stored.length + (coarse ? ' · 长按拖到工作台空白处摆放' : ' · 拖到工作台空白处摆放');
+      if (this.pet.piecesHidden) note.textContent = '工作台上的作品已隐藏，可在宠物菜单的「隐藏」中恢复。';
       if (stored.length && !coarse && !this.pet.reduced.matches && !this.pet.paused)
         note.textContent += ' · 悬停预览生命周期';
       if (!grid) {
@@ -1024,7 +1064,25 @@
         b.remove();
       }
     }
-    card(grid, index, { item, count, stored }, cards) {
+    pieceTooltip(button, source, group) {
+      const ai = source.kind === 'creation' || source.art?.key;
+      const label = title(source) + (ai ? ' · AI 创作' : '');
+      if (button.dataset.tooltip !== label) button.dataset.tooltip = label;
+      // The gallery animates a simulated lifecycle. Always describe the real piece.
+      const current = () => this.items.find(p => p.id === source.id) || source;
+      button.tooltipDetail = () => {
+        if (group?.count > 1)
+          return '摆放中 ' + (group.count - group.stored) + ' 件 · 已收纳 ' + group.stored + ' 件';
+        return condition(current(), this.life, this.buttons.get(source.id)?.motion);
+      };
+      button.tooltipNote = () => {
+        const item = current();
+        const time = item.remaining && !(group?.count > 1) && remainingTime(item.remaining) + '后收纳';
+        return [time, description(item)].filter(Boolean).join('\n');
+      };
+    }
+    card(grid, index, group, cards) {
+      const { item, count, stored } = group;
       const b = cards.get(item.id) || node('button', '', grid);
       cards.delete(item.id);
       if (grid.children[index] !== b) grid.insertBefore(b, grid.children[index]);
@@ -1044,6 +1102,7 @@
         }
       }
       b.dataset.stored = String(!item.remaining);
+      this.pieceTooltip(b, item, group);
       let badge = b.querySelector('.pet-piece-count');
       if (count > 1) {
         badge ||= node('strong', 'pet-piece-count', b);
@@ -1061,6 +1120,7 @@
       };
       b.onpointerdown = (e) => this.begin(e, item.id, true);
       b.onclick = () => {
+        if (this.pet.piecesHidden) return;
         this.refresh(true);
         const slot = availableSpot(this.free, this.placed, footprint(item), item) || this.placed.get(item.id);
         if (slot) this.save(item.id, slot.mount, true);
@@ -1081,16 +1141,14 @@
       } else paint(b.firstChild, this.life, item, 0, null, true);
       const stored = Number(b.querySelector('.pet-piece-count')?.dataset.storedCount);
       b.querySelector('small').textContent = stored ? '已收纳 ' + stored + ' 件' : state(item, air(this.life), this.pet.clock);
-      b.title = [title(item), (item.kind === 'creation' || item.art?.key) && 'AI 创作', item.remaining ? '重新放置' : '从家里取出']
-        .filter(Boolean).join(' · ');
     }
     startPreview(button, item) {
       if (this.drag || this.pet.reduced.matches || this.pet.paused || this.reel?.button === button) return;
       this.stopPreview();
       if (item.art?.version === 3) window.KakaCanvas.remember(button.firstChild);
-      button.title = description(item) ? '摆放后 · ' + description(item) : '';
       button.dataset.preview = 'true';
       this.reel = { button, item, label: button.querySelector('small'), start: this.pet.clock, painted: -Infinity };
+      this.pet.invalidate();
       this.playPreview(this.pet.clock);
     }
     playPreview(t) {
@@ -1112,7 +1170,7 @@
     }
     async grow(kind, ref) {
       const city = this.life.city;
-      if (this.life.visitor || this.pet.hidden) return;
+      if (this.life.visitor || this.pet.hidden || this.pet.piecesHidden) return;
       this.refresh();
       const near = ref?.read?.();
       const target =
@@ -1150,6 +1208,7 @@
       }
     }
     clearSpace(row) {
+      if (this.pet.piecesHidden) return;
       const port = this.scroll?.find((p) => !p.fixed && p.el.contains(row.el));
       if (!port) return;
       const x = round(row.b - 15),
@@ -1162,7 +1221,7 @@
         (!document.elementFromPoint || document.elementFromPoint(slot.x, slot.y) === b);
     }
     pasture(mounts) {
-      if (!this.city || this.drawer || this.drag || this.pending || this.version == null) return;
+      if (!this.city || this.pet.piecesHidden || this.drawer || this.drag || this.pending || this.version == null) return;
       const weather = air(this.life);
       const visible = [];
       for (const item of this.items) {
@@ -1272,7 +1331,7 @@
       return spot;
     }
     begin(e, id, fromStorage = false) {
-      if (e.button !== 0 || this.drag || this.pending || e.isPrimary === false) return;
+      if (this.pet.piecesHidden || e.button !== 0 || this.drag || this.pending || e.isPrimary === false) return;
       this.stopPreview();
       const touch = fromStorage && e.pointerType === 'touch';
       if (!touch) this.refresh();

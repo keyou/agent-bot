@@ -116,7 +116,7 @@
       return this.pet.session.newDraft ? undefined : this.pet.session.task?.id;
     }
     get pace() {
-      return this.pet.quiet
+      return this.pet.quiet || this.pet.hidden
         ? 0
         : this.pet.prefs.mode === 'super'
           ? 3
@@ -192,11 +192,11 @@
     }
     resume() {
       clearTimeout(this.timer);
-      if (document.hidden || this.pet.hidden) {
+      if (document.hidden) {
         this.vacate();
         return;
       }
-      if (!document.hidden && !this.pet.hidden && !this.pending) this.poll();
+      if (!this.pending) this.poll();
     }
     async poll() {
       const pet = this.pet;
@@ -237,7 +237,7 @@
         if (pet.abort.signal.aborted) return;
         if (!this.refreshed || Date.now() - this.refreshed > 900000) this.refreshed = Date.now();
         if (city !== this.city || revision !== this.revision || this.serial !== serial) return;
-        if (document.hidden || pet.hidden) {
+        if (document.hidden) {
           if (data.presence?.resident) this.request({ op: 'release' }).catch(() => {});
           return;
         }
@@ -253,6 +253,7 @@
         }
         if (
           data.greeting &&
+          !pet.hidden &&
           !pet.quiet &&
           !pet.notices.size &&
           !this.panel.visible &&
@@ -266,7 +267,7 @@
         /* Keep the last pose during a brief disconnect. Never invent replacement errands. */
       } finally {
         this.pending = false;
-        if (!pet.abort.signal.aborted && !document.hidden && !pet.hidden)
+        if (!pet.abort.signal.aborted && !document.hidden)
           this.timer = setTimeout(
             () => this.poll(),
             city !== this.city || revision !== this.revision || this.claim ||
@@ -335,7 +336,7 @@
       this.locationChanged();
       this.shelf.receive(data.local || data.shelf);
       this.pet.updateHeader();
-      if (this.habitat.enabled || this.pet.quiet) this.pet.invalidate();
+      if (this.habitat.enabled || this.pet.quiet || this.pet.hidden) this.pet.invalidate();
       this.pet.node.setAttribute('aria-label', 'kaka · ' + s.label + '，右键打开设置');
       this.pet.node.title = 'kaka · ' + this.activityLabel + ' · ' + (this.atelier?.busy ? this.creationDetail : s.reason);
       this.pet.node.dataset.routine = s.action;
@@ -354,6 +355,9 @@
     get walking() {
       const route = this.state?.outing;
       return !!route?.calls[route.index];
+    }
+    get resting() {
+      return resting.includes(this.state?.action);
     }
     get creationLabel() {
       const work = this.atelier;
@@ -600,7 +604,7 @@
         !pet.show &&
         !pet.route &&
         !p.outfit &&
-        !resting.includes(s.action) &&
+        !this.resting &&
         !s.night &&
         s.sky === 'sun' &&
         s.weather?.feels >= 30
@@ -624,7 +628,7 @@
     pose() {
       if (!this.state || this.pet.quiet || this.pet.route || this.pet.drag) return;
       if (this.atelier?.busy) return this.atelier.step > 2 ? 'work' : 'sketch';
-      if (resting.includes(this.state.action)) return 'sleep';
+      if (this.resting) return 'sleep';
       if (this.walking) return 'look';
       return (
         {
@@ -669,7 +673,7 @@
       )
         return this.enact();
       if (pet.clock < this.next) return;
-      if (this.habitat.settle() || this.sill.settle() || resting.includes(s.action)) return;
+      if (this.habitat.settle() || this.sill.settle() || this.resting) return;
       if (
         ['shelter', 'snowman'].includes(s.action) &&
         pet.perch?.kind !== 'bank' &&

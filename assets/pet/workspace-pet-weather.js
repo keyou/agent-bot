@@ -89,7 +89,7 @@
       } else if(this.kind!=='thaw') this.cloudbank(t);
       const fade=ease(u,.81,fadeStart);
       this.drizzle=fade>0;
-      if (this.kind==='storm' && fade>.5 && !this.world.dim) this.lightning(t);
+      if (this.kind==='storm' && fade>.5 && !this.world.quiet) this.lightning(t);
       if (this.snow || ground?.snow || this.hasSnow || this.flurry) {
         const alpha=c.globalAlpha;
         c.globalAlpha=this.snowAlpha;
@@ -228,8 +228,8 @@
       const rain=this.rain && !flurry,speed=rain?494:56,color=dark?(rain?'#8accff':white):(rain?'#4188cf':'#81b5dd');
       const wind=rain?this.breeze*95:this.breeze*34;
       const buildup=this.snow ? (1.05+.95*ease(t,1,38))*fade : 0;
-      const {x:px,y:py,size}=pet.position;
-      const umbrella=rain && !pet.life?.elsewhere && (pet.show?.step?.id==='watchSky' || ((!pet.action || pet.life?.state?.action==='shelter') && !pet.show && !pet.route && !pet.drag && py>size));
+      const {x:px,y:py,size}=pet.position || {};
+      const umbrella=rain && !pet.hidden && !pet.life?.visitor && !pet.life?.elsewhere && (pet.show?.step?.id==='watchSky' || ((!pet.action || pet.life?.state?.action==='shelter') && !pet.show && !pet.route && !pet.drag && py>size));
       const hitUmbrella=umbrella?{y:py-size*.68,l:px-size*.4,r:px+size*.4}:null;
       const edges=hitUmbrella?[hitUmbrella,...this.surfaces]:this.surfaces;
       const alpha=c.globalAlpha;

@@ -162,20 +162,21 @@ body > .pet-habitat { z-index:-1; }
 body > .pet-world:not(.pet-habitat) { z-index:8; }
 
 /* Leave floating menus and dialogs on their own opaque surfaces. */
-body:has(> .pet-habitat[data-view=pet]) :is(.workspace-header,.workspace-status-bar) {
+.pet-habitat[data-view=pet] ~ agentbot-workspace :is(.workspace-header,.workspace-status-bar) {
   background-color:transparent;
 }
-body:has(> .pet-habitat[data-view=pet]) .workspace-layout {
+.pet-habitat[data-view=pet] ~ agentbot-workspace .workspace-layout {
   --pet-panel:color-mix(in srgb,var(--panel) 32%,transparent);
   --pet-field:color-mix(in srgb,var(--bg) 42%,transparent);
   --pet-selected:color-mix(in srgb,var(--session-selection) 73%,transparent);
 
-  & :is(workspace-task-list,.file-tab-strip,.file-list-switch,.git-graph-header,.workspace-terminal-header,
+  & :is(.file-tab-strip,.file-list-switch,.git-graph-header,.workspace-terminal-header,
     .session-tool-texts,.session-turn-error,.session-waiting,.session-plan-sidebar,.session-prompt-queue,
     .workspace-preview-notice,.session-tool-patch-preview > pre,.project-search-chips,.search-results-bar) {
     background-color:var(--pet-panel);
   }
   & :is(.file-tabs,.workspace-git-graph,.content-empty) { background-color:transparent; }
+  & workspace-files[data-explorer-preview] .file-explorer { background-color:var(--pet-field); }
   & .workspace-code-layout pre.workspace-code-gutter .line > :is(.line-number,.diff-number) {
     background-color:var(--pet-field);
   }
@@ -194,8 +195,8 @@ body:has(> .pet-habitat[data-view=pet]) .workspace-layout {
   }
   & .session-message.user { background-color:color-mix(in srgb,var(--session-user) 65%,transparent); }
 }
-body:has(> .pet-habitat[data-view=pet]) agentbot-workspace[data-task-overlay] workspace-task-list {
-  background-color:color-mix(in srgb,var(--panel) 95%,transparent);
+.pet-habitat[data-view=pet] ~ agentbot-workspace:not([data-task-overlay]) .workspace-layout > workspace-task-list {
+  background-color:var(--pet-panel);
 }
 .workspace-header .pet-sill-slot:has(> .pet-sill:not([hidden])) + .workspace-status {
   margin-left: 0;
