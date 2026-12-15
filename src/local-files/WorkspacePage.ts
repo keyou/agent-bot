@@ -51,6 +51,7 @@ export const WORKSPACE_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + MARKDOWN_EXPORT_
   + fs.readFileSync(new URL("../../assets/pet/workspace-pet-winter.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/physics.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/windowsill.js", import.meta.url), "utf8")
+  + fs.readFileSync(new URL("../../assets/pet/decorations.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/blueprint.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/program.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/canvas.js", import.meta.url), "utf8")
@@ -74,7 +75,8 @@ const WORKSPACE_CSS = fs.readFileSync(new URL("../../assets/workspace.css", impo
   + FILE_PREVIEW_CSS
   + fs.readFileSync(new URL("../../assets/pet/pet.css", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/windowsill.css", import.meta.url), "utf8")
-  + GIT_DIFF_PREVIEW_CSS + MARKDOWN_SOURCE_SYNTAX_CSS + DIAGRAM_PREVIEW_CSS;
+  + GIT_DIFF_PREVIEW_CSS + MARKDOWN_SOURCE_SYNTAX_CSS + DIAGRAM_PREVIEW_CSS
+  + fs.readFileSync(new URL("../../assets/workspace-theme.css", import.meta.url), "utf8");
 export const WORKSPACE_REVISION_HEADER = "X-AgentBot-Workspace-Revision";
 export const WORKSPACE_INSTANCE_HEADER = "X-AgentBot-Workspace-Instance";
 export const WORKSPACE_INSTANCE = randomBytes(16).toString("hex");

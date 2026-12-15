@@ -1,0 +1,327 @@
+/* Workspace palette. light-dark() follows the active color-scheme.
+   Keep solid bases for floating UI. Use surface tokens for inline content. */
+:root {
+  color-scheme: light dark;
+  /* Workspace */
+  --bg: light-dark(#fff, #1a1b1d);
+  --panel: light-dark(#f6f8fa, #232428);
+  --line: light-dark(#d8dee4, #36373c);
+  --text: light-dark(#1f2328, #d0d3d8);
+  --muted: light-dark(#656d76, #9699a3);
+  --accent: light-dark(#0969da, #8eb0d6);
+  --hover: light-dark(#eaeef2, #2c2d32);
+  --tab-close-hover: light-dark(#dce2e8, #393b41);
+  --scrollbar: light-dark(rgba(110,119,129,.5), rgb(162 165 174 / 38%));
+  --workspace-focus-border: color-mix(in srgb,var(--line) 60%,var(--muted));
+
+  /* Surfaces */
+  --surface-header: var(--panel);
+  --surface-panel: var(--panel);
+  --surface-field: var(--bg);
+  --surface-tabs: var(--panel);
+  --surface-canvas: var(--bg);
+  --surface-selection: var(--session-selection);
+  --surface-composer: var(--composer-surface);
+  --surface-message: var(--session-user);
+  --surface-thumbnail: var(--bg);
+  --surface-code: var(--panel);
+  --surface-inline-code: light-dark(var(--panel), #2a2b2f);
+  --surface-preview: var(--bg);
+  --surface-hover: var(--hover);
+  --surface-active-tab: var(--panel);
+  --surface-draft-image: var(--panel);
+  --surface-floating: var(--panel);
+  --surface-floating-hover: var(--hover);
+
+  /* Controls and overlays */
+  --palette-field: var(--bg);
+  --palette-field-edge: light-dark(#bac3cd, var(--line));
+  --palette-shade: light-dark(rgb(13 17 23 / 9%), rgb(0 0 0 / 20%));
+  --palette-shadow: light-dark(rgb(13 17 23 / 12%), rgb(0 0 0 / 25%));
+  --dialog-shade: light-dark(#0d11174d, rgb(0 0 0 / 27%));
+  --shadow-soft: #0002;
+  --toggle-shadow: #1f232829;
+  --shadow-medium: #0003;
+  --options-shadow: #1f232824;
+  --connected-color: light-dark(#188249,#5ac98c);
+  --network-weak: light-dark(#bd630e,#ffad54);
+  --network-offline: light-dark(#c82e35,#ff777e);
+  --quota-low: light-dark(#b64713,#ffa56b);
+  --field-shadow: rgb(0 0 0 / 9%);
+  --shadow-strong: #0004;
+  --shadow-faint: #0001;
+  --annotation: light-dark(#138444,#67e58f);
+  --reference: light-dark(#2d69ad,#8dbbf2);
+  --video-bg: #101113;
+  --shadow-deep: #0005;
+  --media-shade: rgba(0,0,0,.62);
+
+  /* Tasks and chat */
+  --session-error: light-dark(#b42318, #ce9b9e);
+  --session-success: light-dark(#137341, #9dbba5);
+  --session-waiting: light-dark(#825600, #c4b287);
+  --session-selection: light-dark(#e8f1fe, #303843);
+  --session-action: light-dark(#0969da, #3e536d);
+  --session-action-hover: light-dark(#075bbb, #4b617b);
+  --session-action-pressed: light-dark(#064c9a, #364860);
+  --session-user: light-dark(#eef4fe, #26272b);
+  --composer-surface: light-dark(color-mix(in srgb,var(--panel) 98%,var(--text)), #222327);
+  --composer-send: light-dark(var(--session-action), #a1b5cc);
+  --composer-send-text: light-dark(#fff, #232a34);
+  --composer-send-hover: light-dark(var(--session-action-hover), #afc1d5);
+  --primary-text: light-dark(white, #e1e6ed);
+  --task-running: light-dark(var(--session-success), #76d29a);
+  --task-completed: light-dark(var(--accent),#90c3fb);
+  --task-failed: light-dark(var(--session-error),#f79da2);
+  --task-waiting: light-dark(var(--session-waiting),#eac16f);
+  --queued-text: color-mix(in srgb,var(--text) 58%,transparent);
+  --prompt-link: color-mix(in srgb,var(--accent) 70%,var(--text));
+  --tool-error-color: color-mix(in srgb,var(--muted) 70%,var(--session-error));
+  --tool-quiet: color-mix(in srgb,var(--muted) 74%,var(--text));
+  --tool-link: color-mix(in srgb,var(--accent) 85%,var(--text));
+  --restart-active: color-mix(in srgb,var(--accent) 10%,transparent);
+  --queue-bg: color-mix(in srgb,var(--bg) 65%,var(--panel));
+  --queue-selected: color-mix(in srgb,var(--accent) 15%,var(--panel));
+  --jump-bg: color-mix(in srgb,var(--panel) 88%,transparent);
+  --image-shade: color-mix(in srgb,var(--panel) 82%,transparent);
+  --schedule-failed: light-dark(var(--session-error),#f59da7);
+  --composer-control: color-mix(in srgb,var(--text) 6%,transparent);
+  --schedule-active-edge: color-mix(in srgb,var(--accent) 62%,var(--line));
+  --schedule-active: color-mix(in srgb,var(--accent) 12%,var(--bg));
+  --welcome-active: color-mix(in srgb,var(--accent) 10%,transparent);
+  --welcome-glow: #29b7ce;
+  --welcome-shadow: #10294130;
+  --welcome-orange: #eda63a;
+  --welcome-teal: #18bece;
+  --welcome-blue: #67aafa;
+  --attachment-edge: color-mix(in srgb,var(--accent) 55%,var(--line));
+  --attachment: color-mix(in srgb,var(--accent) 10%,var(--bg));
+  --attachment-hover: color-mix(in srgb,var(--accent) 18%,var(--bg));
+  --editor-surface: light-dark(var(--bg),var(--panel));
+  --editor-focus-edge: color-mix(in srgb,var(--accent) 45%,var(--line));
+  --annotation-active: color-mix(in srgb,var(--accent) 12%,transparent);
+  --reference-active: color-mix(in srgb,var(--accent) 22%,transparent);
+
+  /* Git and file navigation */
+  --tree-selected-bg: light-dark(#dbeafe, var(--session-selection));
+  --tree-selected-hover: light-dark(#cfe2ff, #394351);
+  --tree-selected-text: light-dark(#0754ad, var(--text));
+  --untracked: light-dark(#1a7f37, var(--session-success));
+  --range-start: light-dark(#9b5207,#ffbc67);
+  --range-end: light-dark(#175daf,#75baff);
+  --terminal-bg: #10141b;
+  --terminal-text: #dbe4f1;
+  --frame-mask: color-mix(in srgb,var(--bg) 94%,transparent);
+  --frame-shade: color-mix(in srgb,var(--bg) 68%,transparent);
+  --locator-mark: color-mix(in srgb,var(--muted) 65%,transparent);
+  --file-added: light-dark(#116329,#79d5a0);
+  --file-deleted: light-dark(#b42318,#f39aa4);
+  --graph-range: light-dark(#dcecff,#233d5c);
+  --graph-end: light-dark(#b6d8ff,#225382);
+  --graph-start: light-dark(#fff1d9,#443320);
+  --graph-text: light-dark(#182536,#f3f7ff);
+  --graph-muted: light-dark(#465767,#c6d5e7);
+  --graph-accent: light-dark(#2476ce,#68b4ff);
+  --branch-badge: color-mix(in srgb,var(--accent) 14%,var(--bg));
+  --tag-text: light-dark(#805705,#ebc76e);
+  --graph-main: light-dark(#1c66c0,#6aaff5);
+  --default-branch: light-dark(#966000,#ffcf65);
+  --graph-lane-1: light-dark(#865bc1,#bc9cf1);
+  --graph-lane-2: light-dark(#897019,#e1bd5a);
+  --graph-lane-3: light-dark(#157f73,#59ceba);
+  --graph-lane-4: light-dark(#ab527e,#e98fb5);
+  --graph-lane-5: light-dark(#ad5c27,#eea36d);
+  --folder-text: light-dark(var(--text),#f4f5f7);
+  --stat-added: light-dark(#116329, var(--git-diff-added-text));
+  --stat-deleted: light-dark(#b42318, var(--git-diff-removed-text));
+  --git-diff-added-bg: #dafbe1;
+  --git-diff-added-text: #116329;
+  --git-diff-removed-bg: #ffebe9;
+  --git-diff-removed-text: #a40e26;
+
+  /* Source and search */
+  --syntax-comment: light-dark(#5c5c5c, #b8b8b8);
+  --syntax-keyword: light-dark(#a626a4, #c5a0ff);
+  --syntax-string: light-dark(#087f5b, #93deaa);
+  --syntax-type: light-dark(#087f5b, #88d9ee);
+  --syntax-number: light-dark(#986801, #ecca72);
+  --syntax-literal: light-dark(#a626a4, var(--syntax-number));
+  --syntax-title: light-dark(#005cc5, #fab38a);
+  --syntax-link: light-dark(#a626a4, #8fc4ff);
+  --syntax-symbol: light-dark(#087f5b, var(--syntax-link));
+  --syntax-meta: light-dark(#986801, #ccb2f3);
+  --syntax-deletion: #b31d28;
+  --syntax-deletion-bg: #ffeef0;
+  --syntax-addition: #116329;
+  --syntax-addition-bg: #e6ffed;
+  --html-canvas: #fff;
+  --find-secondary: color-mix(in srgb,var(--accent) 18%,transparent);
+  --find-secondary-edge: color-mix(in srgb,var(--accent) 45%,transparent);
+  --find-match: light-dark(#ffcf73,#ffc471);
+  --find-text: #211b11;
+  --find-ring: light-dark(#c16a00,#ffcb76);
+  --bracket: light-dark(#e5a400,#ffe455);
+  --bracket-outline: light-dark(#805a00,transparent);
+  --preview-line-overlay: light-dark(#4d8ada,#8eb0d6);
+  --preview-selection-fill: light-dark(#93c5ff,#20558b);
+  --search-focus-ring-edge: color-mix(in srgb,var(--accent) 10%,transparent);
+  --filter-active: color-mix(in srgb,var(--accent) 13%,transparent);
+  --filter-ring-edge: color-mix(in srgb,var(--accent) 35%,transparent);
+  --search-hit: light-dark(#ffe395,#9e6a26);
+  --search-text: light-dark(#302408,#fff5dc);
+  --search-added: light-dark(#1a7f37,#7ed098);
+  --search-deleted: light-dark(#b42318,#ff938e);
+
+  /* File icons */
+  --icon-javascript: light-dark(#aa761d, #f1cb54);
+  --icon-typescript: light-dark(#2686e5, #62afff);
+  --icon-cpp: light-dark(#218fdb, #63b7fa);
+  --icon-cpp-header: light-dark(#359ed9, #8bd4fa);
+  --icon-python: light-dark(#197cc4, #50adf0);
+  --icon-python-secondary: light-dark(#f4b417, #ffd253);
+  --icon-go: light-dark(#07899f, #50cbdc);
+  --icon-rust: light-dark(#bd5c28, #f29b65);
+  --icon-markdown: light-dark(#2296c2, #6ac6e3);
+  --icon-json: light-dark(#a16b0a, #eac25d);
+  --icon-html: light-dark(#e56b37, #ff905c);
+  --icon-style: light-dark(#217bc2, #65b9fa);
+  --icon-config: light-dark(#8063ae, #bca2ed);
+  --icon-shell: light-dark(#26966e, #67d09d);
+  --icon-image: light-dark(#188564, #6dd2ad);
+  --icon-pdf: light-dark(#d34540, #ff8077);
+  --icon-archive: light-dark(#b27713, #e6b759);
+  --icon-database: light-dark(#8257c3, #bd98f6);
+  --icon-git: light-dark(#da512f, #ff8868);
+  --icon-package: light-dark(#b16d22, #e7b673);
+  --icon-docker: light-dark(#0a82cf, #49b7ff);
+  --icon-code: light-dark(#677f91, #aabccb);
+  --icon-file: light-dark(#7d8a9b, #9cacc0);
+  --icon-cmake: light-dark(#137dd1, #39a6ff);
+  --icon-cmake-secondary: light-dark(#e64136, #ff6359);
+  --icon-cmake-tertiary: light-dark(#12a65d, #43d687);
+  --icon-make: light-dark(#d79322, #f4c269);
+  --icon-make-secondary: light-dark(#f7d999, #765224);
+  --icon-gn: light-dark(#8a67d2, #bda0f3);
+  --icon-ninja: light-dark(#d95868, #ff7891);
+  --icon-bazel: light-dark(#33bc79, #6be49e);
+  --icon-bazel-secondary: light-dark(#07884e, #26b875);
+  --icon-license: light-dark(#bf8c25, #e9c474);
+  --icon-agents: light-dark(#9164da, #c49bff);
+  --icon-readme: light-dark(#298ecb, #65c3f6);
+  --icon-ignored: light-dark(#8c959f, #81838c);
+
+  /* Shared preview overrides */
+  --diff-add: light-dark(#1d864e, #82d99f);
+  --diff-edit: light-dark(#3174c5, #70aaf2);
+  --diff-remove: light-dark(#b83f48, #f18484);
+  --diff-add-bg: light-dark(#c7f2d6, #154535);
+  --diff-edit-bg: light-dark(#cfe4ff, #203c5c);
+  --diff-remove-bg: light-dark(#ffd6da, #552b31);
+  --diff-text: light-dark(#1f2328, #e0e3e8);
+  --diff-keyword: light-dark(#7040ad, #c6a6ff);
+  --diff-type: light-dark(#066378, #87d9ea);
+  --diff-title: light-dark(#963d19, #ffac8b);
+  --diff-string: light-dark(#176638, #8edfa4);
+  --diff-number: light-dark(#8e2e5b, #ffa7ce);
+  --diff-variable: light-dark(#775703, #ead484);
+  --diff-meta: light-dark(#586778, #acbec8);
+  --md-heading: light-dark(#2059a0,#94bfff);
+  --md-quote: light-dark(#556273,#adb8c8);
+  --md-string: light-dark(#6542a3,#c8b0fa);
+  --md-link: light-dark(#485e81,#a4b6d7);
+  --md-bullet: light-dark(#365f96,#8faee1);
+  --md-code: light-dark(#914818,#f1c38e);
+  --md-delimiter: light-dark(#5b6476,#99a3b7);
+  --diagram-focus: #4285d4;
+
+  /* Kaka */
+  --pet-imprint: light-dark(#34496661,#cfdef655);
+  --pet-shadow: #0922337a;
+  --pet-shadow-dark: #000;
+  --pet-menu-shadow: #0d203926;
+  --pet-accent: light-dark(#147569,#7bd6c2);
+  --pet-letter: light-dark(#995220, #ffce82);
+  --pet-holly: light-dark(#126446, #87dfb5);
+  --pet-lamp: #ffba3b;
+  --pet-lamp-glow: #ffb44b;
+  --pet-lamp-lit: #fffcc7;
+  --pet-home-glow: #ffbb42;
+  --pet-halo: #ffdf88;
+  --pet-drop-glow: #ffaf32;
+  --pet-window-lit: #fff;
+  --pet-piece-glow: #ffb534;
+  --pet-carry-glow: #ffbf4e;
+  --pet-badge: light-dark(#08665c,#8ae9d4);
+  --pet-passing-shadow: #38251faa;
+  --pet-window-warm: #ffffdb;
+  --pet-atelier: light-dark(#097466,#82e2cd);
+  --pet-creating: light-dark(#096557,#99e3d5);
+  --pet-progress-shadow: #12233315;
+}
+:root:not([data-workspace-theme]) { background:Canvas; }
+:root[data-workspace-theme=light] { color-scheme:light; }
+:root[data-workspace-theme=dark] {
+  color-scheme:dark;
+  --git-diff-gutter-text: var(--muted);
+  --git-diff-gutter-border: var(--line);
+  --git-diff-added-bg: #26342d;
+  --git-diff-added-text: #a4c4ae;
+  --git-diff-removed-bg: #382b2e;
+  --git-diff-removed-text: #d4aaae;
+}
+
+/* Dark-only details and contextual contrast. */
+:where([data-workspace-theme=dark]) ::selection{background:#414e61;color:var(--text)}
+:where([data-workspace-theme=dark]) :is(.workspace-nav,.file-list-switch) button[aria-pressed=true]{background:var(--surface-hover);box-shadow:0 1px 2px var(--shadow-strong)}
+:where([data-workspace-theme=dark]) .address-options{box-shadow:0 5px 12px #0005}
+:where([data-workspace-theme=dark]) :is(.code,.markdown-body pre,.session-tool-patch-preview>pre){
+  color:#e0e3e8;--git-diff-added-text:#bad7c2;--git-diff-removed-text:#e8bdc2;
+}
+:where([data-workspace-theme=dark]) .session-chat-pane{
+  --chat-emphasis:#e0e3ec;--session-turn-divider:#2e2f33;
+}
+:where([data-workspace-theme=dark]) .session-chat-pane .markdown-body :is(strong,b,h1,h2,h3,h4,h5,h6):not(a *){color:var(--chat-emphasis)}
+:where([data-workspace-theme=dark]) .session-chat-pane .markdown-body code:not(pre code,a code){color:var(--chat-emphasis)}
+[data-workspace-theme=dark] .session-welcome-art::after{background:radial-gradient(ellipse,#0007,transparent 70%)}
+:where([data-workspace-theme=dark]) .hljs-deletion{color:var(--git-diff-removed-text);background:var(--git-diff-removed-bg)}
+:where([data-workspace-theme=dark]) .hljs-addition{color:var(--git-diff-added-text);background:var(--git-diff-added-bg)}
+
+/* The scene uses the same roles as the solid theme. Keep overlays on solid bases. */
+.pet-habitat ~ agentbot-workspace {
+  --surface-header: transparent;
+  --surface-tabs: transparent;
+  --surface-canvas: transparent;
+  --surface-panel: color-mix(in srgb,var(--panel) 32%,transparent);
+  --surface-preview: var(--surface-panel);
+  --surface-field: color-mix(in srgb,var(--bg) 42%,transparent);
+  --surface-active-tab: var(--surface-field);
+  --surface-code: color-mix(in srgb,var(--panel) 48%,transparent);
+  --surface-selection: color-mix(in srgb,var(--session-selection) 73%,transparent);
+  --surface-message: color-mix(in srgb,var(--session-user) 65%,transparent);
+  --surface-composer: color-mix(in srgb,var(--composer-surface) 26%,transparent);
+  --surface-thumbnail: transparent;
+  --surface-draft-image: transparent;
+  --surface-floating: color-mix(in srgb,var(--panel) 88%,transparent);
+  --surface-floating-hover: color-mix(in srgb,var(--hover) 94%,transparent);
+  --surface-hover: color-mix(in srgb,var(--text) 10%,transparent);
+  --tree-selected-bg: color-mix(in srgb,var(--accent) 20%,transparent);
+  --tree-selected-hover: color-mix(in srgb,var(--accent) 28%,transparent);
+  --surface-inline-code: var(--surface-code);
+  --tab-close-hover: color-mix(in srgb,var(--text) 16%,transparent);
+  --branch-badge: color-mix(in srgb,var(--accent) 16%,transparent);
+  --graph-range: color-mix(in srgb,var(--diff-edit) 15%,transparent);
+  --graph-end: color-mix(in srgb,var(--diff-edit) 28%,transparent);
+  --graph-start: color-mix(in srgb,var(--range-start) 18%,transparent);
+  --queue-bg: color-mix(in srgb,var(--bg) 55%,transparent);
+  --queue-selected: var(--surface-selection);
+  --attachment: color-mix(in srgb,var(--accent) 10%,transparent);
+  --attachment-hover: color-mix(in srgb,var(--accent) 18%,transparent);
+  --diff-add-bg: color-mix(in srgb,var(--diff-add) 22%,transparent);
+  --diff-edit-bg: color-mix(in srgb,var(--diff-edit) 22%,transparent);
+  --diff-remove-bg: color-mix(in srgb,var(--diff-remove) 22%,transparent);
+
+  --git-diff-added-bg: var(--diff-add-bg);
+  --git-diff-removed-bg: var(--diff-remove-bg);
+  --syntax-addition-bg: var(--diff-add-bg);
+  --syntax-deletion-bg: var(--diff-remove-bg);
+}

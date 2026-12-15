@@ -431,11 +431,11 @@ test("renders Markdown and highlighted fences while local links and images remai
   expect(originalDocument.querySelector(".code #L19 .line-text")?.textContent).toBe("<script>window.unsafe=true</script>");
   expect(originalDocument.querySelector(".markdown-body, script")).toBeNull();
   const link = document.querySelector("a[data-workspace-entry]")!; expect(link.getAttribute("data-workspace-entry")).toBe("code.ts");
-  expect(link.getAttribute("href")).toMatch(/^\/workspace\//u);
+  expect(link.getAttribute("href")).toMatch(/^\/workspace\?scope=/u);
   const target = new URL(link.getAttribute("href")!, url); expect(target.pathname).toBe(url.pathname); expect(target.searchParams.get("api")).toBeNull(); expect(target.hash).toBe("#L1");
   expect((await fetch(target)).status).toBe(200);
   const src = document.querySelector("img[src]")!.getAttribute("src")!;
-  expect(src).toMatch(/^\/workspace\//u);
+  expect(src).toMatch(/^\/workspace\?scope=/u);
   const image = new URL(src, url); expect(image.pathname).toBe(url.pathname); expect(image.searchParams.get("api")).toBe("raw");
   expect((await fetch(image)).status).toBe(200); expect(data.rawUrl).toContain("api=raw");
   for (const name of ["constructor", "__proto__"]) { fs.writeFileSync(path.join(root, name), "plain text"); expect((await fetch(api(url, "file", name))).status).toBe(200); }
@@ -603,7 +603,7 @@ test("serves a scoped workspace linked from directory previews", async () => {
   expect(await (await fetch(new URL("/assets/workspace.js", url))).text()).toBe(WORKSPACE_SCRIPT);
   const directoryPage = parseHTML(await (await fetch(server.createFileUrl(root)!)).text()).document;
   expect(directoryPage.querySelector('a[href="' + url.toString() + '"]')!.textContent).toBe("打开项目工作台");
-  server.enableWorkspaceApp("/workspace-app");
+  server.enableWorkspaceApp("/workspace");
   const appPage = parseHTML(await (await fetch(url)).text()).document;
   const logo = await fetch(new URL(appPage.body.dataset.workspaceLogo!,url));
   expect(logo.headers.get("content-type")).toBe("image/png");
@@ -853,7 +853,7 @@ test("invalidates a PNG preview when the file finishes writing", async () => {
   const initial = await before.json();
   const imageSrc = (html: string) => {
     const src = parseHTML(html).document.querySelector(".workspace-media img")!.getAttribute("src")!;
-    expect(src).toMatch(/^\/workspace\//u);
+    expect(src).toMatch(/^\/workspace\?scope=/u);
     return new URL(src, url).href;
   };
   const previousSrc = imageSrc(initial.html);
@@ -1668,6 +1668,41 @@ test("Ctrl+P and Cmd+P open the file palette and recent visits survive closing a
     input.dispatchEvent(Object.assign(new reloaded.document.defaultView!.Event("keydown"), { key: "Enter" }));
     expect(reloaded.history.state?.route.tab?.path).toBe("one.ts");
   } finally { reloaded.document.body.replaceChildren(); }
+});
+
+test("Escape closes the active Ctrl+P palette and aborts file search while respecting IME composition", async () => {
+  let search: AbortSignal | null | undefined;
+  const f = client(null, "", undefined, async (url, init) => {
+    if (url.searchParams.get("query") === "pending") {
+      search = init?.signal;
+      return new Promise(resolve => search?.addEventListener("abort", () =>
+        resolve({ ok: true, json: async () => ({ entries: [] }) }), { once: true }));
+    }
+    return { ok: true, json: async () => ({ entries: [], total: 0, page: 0, totalPages: 1 }) };
+  });
+  try {
+    const {document} = f, window = document.defaultView!;
+    const dialog = document.querySelector<HTMLDialogElement>(".workspace-command-palette")!;
+    const input = dialog.querySelector("input")!;
+    const escape = (target: Element, isComposing = false) => {
+      const event = Object.assign(new window.Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape", isComposing });
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    openFilePalette(document);
+    input.value = "pending";
+    input.dispatchEvent(new window.Event("input"));
+    await vi.waitFor(() => expect(search).toBeTruthy());
+    expect(escape(input, true)).toBe(false);
+    expect(dialog.open).toBe(true);
+    expect(escape(input)).toBe(true);
+    expect(dialog.open).toBe(false);
+    expect(search?.aborted).toBe(true);
+    openFilePalette(document, "metaKey", true);
+    expect(escape(dialog.querySelector(".command-palette-close")!)).toBe(true);
+    expect(dialog.open).toBe(false);
+    expect(escape(document.body)).toBe(false);
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("keeps file search empty states and keyboard selection separate from the result rows", async () => {
@@ -2906,7 +2941,7 @@ test.each([
   {width:900,suffix:"?pane=chat#workspace="+encodeURIComponent(JSON.stringify({v:1,layout:{sidebar:351}}))},
   {width:1280,suffix:"#workspace="+encodeURIComponent(JSON.stringify({v:1,layout:{sidebar:351}}))},
 ])("Workspace home opens a draft without creating a task at $width pixels with $suffix", async ({width,suffix}) => {
-  const base = "/workspace-app", home = "http://localhost"+base;
+  const base = "/workspace", home = "http://localhost"+base;
   const storage = new Map([["agentbot-workspace-narrow-pane",JSON.stringify("files")]]);
   const drafts = new Map<string,string>();
   const requests: string[] = [];
@@ -2937,6 +2972,7 @@ test.each([
   } finally { first.document.body.replaceChildren(); }
   const reopened = open(first.location.href);
   try {
+    expect(drafts.has("agentbot-workspace-new-draft:/workspace-app")).toBe(true);
     await vi.waitFor(() => expect(reopened.document.querySelector<HTMLTextAreaElement>(".session-composer textarea")?.value).toBe("Keep this draft"));
   } finally { reopened.document.body.replaceChildren(); }
   const linked = open(home+"?task=existing&pane=chat");
@@ -2945,6 +2981,28 @@ test.each([
     expect(linked.document.querySelector("workspace-chat")?.hasAttribute("data-draft")).toBe(false);
   } finally { linked.document.body.replaceChildren(); }
 });
+
+test.each(["?path=/project&scope=old&pane=chat","?path=/project&scope=old","?task=removed&pane=chat"])(
+  "Workspace opens a usable draft and normalizes a taskless or stale entry %s", async suffix => {
+    const base = "/custom/workspace", home = "http://localhost"+base;
+    const signed = suffix.includes("scope");
+    const f = client(null,"",home+suffix,async url => {
+      if (url.pathname === base+"/task") return {ok:false,status:404,json:async()=>({error:"Task not found"})};
+      if (url.pathname === base+"/session") return {ok:true,json:async()=>({csrf:"test-grant"})};
+      if (url.pathname === base+"/task-agents") return {ok:true,json:async()=>({agents:[{name:"codex"}],defaultAgent:"codex"})};
+      return {ok:true,json:async()=>({groups:[],entries:[],total:0,totalPages:1})};
+    },signed ? "/project" : "",new Map([["agentbot-workspace-narrow-pane",JSON.stringify("files")]]),base,undefined,false,undefined,390);
+    try {
+      await vi.waitFor(() => expect(f.document.querySelector(".session-chat-header h2")?.textContent).toBe("新建任务"));
+      expect(f.document.querySelector<HTMLElement>("agentbot-workspace")!.dataset.pane).toBe("chat");
+      expect(f.document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!.disabled).toBe(false);
+      expect(f.document.querySelector<HTMLElement>(".session-chat-body")!.hidden).toBe(true);
+      if (signed) expect(f.document.querySelector<HTMLElement>(".session-draft-project")!.dataset.tooltip).toBe("/project");
+      expect(f.location.pathname).toBe(base);
+      expect(f.location.search).toBe("");
+      expect(f.history.length).toBe(1);
+    } finally { f.document.body.replaceChildren(); }
+  });
 
 test("new task welcome uses local calendar days, the next task number and actual conversation totals", async () => {
   const base = "/workspace-app", first = new Date();
@@ -3395,7 +3453,7 @@ test("references and renames project or recent tasks without offering task pinni
   const rename = vi.fn((body: {task:string;title:string}) => {
     const item = body.task === related.id ? related : current;
     item.title = body.title;
-    return {title:item.title};
+    return {title:item.title,feishuGroup:{ id:"oc_task", name:"[codex] "+item.title, url:"lark://applink.feishu.cn/client/chat/open?openChatId=oc_task" }};
   });
   let sent: unknown;
   const f = client(null,"",workspace+"&task=current",async (url,init) => {
@@ -3449,6 +3507,7 @@ test("references and renames project or recent tasks without offering task pinni
     press(input,"Enter");
     await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("新标题"));
     expect(rename).toHaveBeenCalledWith({task:"current",title:"新标题"});
+    expect(document.querySelector("a.session-chat-group")?.getAttribute("data-tooltip")).toBe("[codex] 新标题");
     await vi.waitFor(() => expect(row("current").querySelector(".session-task-title")?.textContent).toBe("新标题"));
     expect(document.title).toContain("新标题");
     expect(recentRow().querySelector(".session-task-title")?.textContent).toBe("新标题");
@@ -5497,8 +5556,8 @@ test("restores a queued prompt above the composer and schedules the current draf
     const dialog = document.querySelector<HTMLDialogElement>('dialog[open].session-form-dialog')!;
     await vi.waitFor(() => expect(dialog.querySelector(".session-schedule-row")?.textContent).toContain("Previous plan"));
     const initialDelay = Date.parse(dialog.querySelector<HTMLInputElement>("input[type=datetime-local]")!.value)-Date.now();
-    expect(initialDelay).toBeGreaterThan(29*60_000-1000);
-    expect(initialDelay).toBeLessThanOrEqual(30*60_000);
+    expect(initialDelay).toBeGreaterThan(299*60_000-1000);
+    expect(initialDelay).toBeLessThanOrEqual(300*60_000);
     expect(dialog.querySelector<HTMLSelectElement>("select")?.value).toBe("once");
     for (const option of dialog.querySelectorAll<HTMLOptionElement>("select option")) option.toggleAttribute("selected",option.value === "weekly");
     dialog.querySelector("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
@@ -5553,30 +5612,62 @@ test("offers relative times from submission, keeps retries stable and updates sa
     title.value = "😀".repeat(23); title.dispatchEvent(new window.Event("input"));
     expect(title.value).toBe("😀".repeat(20));
     const preset = (minutes: number) => form.querySelector<HTMLButtonElement>('[data-minutes="'+minutes+'"]')!;
-    expect(preset(30).getAttribute("aria-pressed")).toBe("true");
-    preset(60).click(); expect(preset(60).getAttribute("aria-pressed")).toBe("true");
+    const hours = form.querySelector<HTMLInputElement>('[aria-label="延迟小时数"]')!;
+    const less = form.querySelector<HTMLButtonElement>('[aria-label="减少 1 小时"]')!;
+    const more = form.querySelector<HTMLButtonElement>('[aria-label="增加 1 小时"]')!;
+    const date = form.querySelector<HTMLInputElement>('input[type="datetime-local"]')!;
+    expect(date.disabled).toBe(false);
+    expect(date.parentElement!.hidden).toBe(false);
+    expect(hours.value).toBe("5");
+    expect(hours.inputMode).toBe("numeric");
+    expect(hours.step).toBe("1");
+    expect(hours.parentElement!.textContent).toBe("小时后");
+    const initial = date.value;
+    more.click();
+    expect(hours.value).toBe("6");
+    expect(date.value).not.toBe(initial);
+    less.click();
+    expect(hours.value).toBe("5");
+    expect(date.value).toBe(initial);
+    hours.value = "1.25"; hours.dispatchEvent(new window.Event("input"));
+    expect(hours.value).toBe("5");
+    expect(date.value).toBe(initial);
+    hours.value = "1"; hours.dispatchEvent(new window.Event("input"));
+    expect(less.disabled).toBe(true);
+    expect(preset(60).getAttribute("aria-pressed")).toBe("true");
     preset(5).click();
-    expect(form.querySelector<HTMLInputElement>('input[type="datetime-local"]')!.disabled).toBe(true);
+    expect(hours.value).toBe("0");
+    expect(hours.parentElement!.textContent).toBe("小时 5 分钟后");
+    expect(preset(5).getAttribute("aria-pressed")).toBe("true");
+    more.click();
+    hours.dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key:"ArrowUp"}));
+    expect(hours.value).toBe("2");
+    expect(hours.parentElement!.textContent).toBe("小时 5 分钟后");
+    expect(posts).toHaveLength(0);
+    const before = date.value;
     await vi.advanceTimersByTimeAsync(63_000);
-    const time = Date.now()+5*60_000;
+    expect(date.value).not.toBe(before);
+    const time = Date.now()+125*60_000;
     const submit = () => form.dispatchEvent(new window.Event("submit",{cancelable:true}));
     submit();
     await vi.waitFor(() => expect(form.textContent).toContain("retry"));
     expect(posts[0]?.schedule).toMatchObject({name:"😀".repeat(20),prompt,at:new Date(time).toISOString()});
     await vi.advanceTimersByTimeAsync(1000);
     submit();
-    await vi.waitFor(() => expect(dialog.querySelector("time")?.textContent).toBe("还有 5 分钟"));
+    await vi.waitFor(() => expect(dialog.querySelector("time")?.textContent).toBe("还有 2 小时 5 分钟"));
     expect(posts[1]).toEqual(posts[0]);
     expect(icon.dataset.state).toBe("scheduled");
     expect(dialog.querySelectorAll("time")).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(dialog.querySelector("time")?.textContent).toBe("还有 4 分钟");
+    expect(dialog.querySelector("time")?.textContent).toBe("还有 2 小时 4 分钟");
     expect(reads).toBe(2);
     dialog.close();
   } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
 });
 
-test("edits a one-time schedule at a precise time in its configured time zone", async () => {
+test("keeps both schedule controls live and shifts a fixed time by whole hours across midnight", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2099-01-01T18:30:00Z"));
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const job = {id:"job",revision:1,status:"enabled",name:"检查",prompt:"构建",timeZone:"Asia/Singapore",at:"2099-01-01T23:00:00Z"};
   let edit: unknown;
@@ -5595,16 +5686,90 @@ test("edits a one-time schedule at a precise time in its configured time zone", 
     document.querySelector<HTMLButtonElement>(".session-schedule-row .session-schedule-actions button")!.click();
     const form = document.querySelector<HTMLFormElement>(".session-schedule-form")!;
     const date = form.querySelector<HTMLInputElement>('input[type="datetime-local"]')!;
+    const hours = form.querySelector<HTMLInputElement>(".session-schedule-stepper input")!;
     expect(date.value).toBe("2099-01-02T07:00");
+    expect(hours.disabled).toBe(false);
+    expect(hours.value).toBe("4");
+    expect(hours.parentElement!.textContent).toBe("小时 30 分钟后");
     expect(form.querySelector('[data-minutes="0"]')!.getAttribute("aria-pressed")).toBe("true");
     form.querySelector<HTMLButtonElement>('[data-minutes="15"]')!.click();
-    expect(date.parentElement!.hidden).toBe(true);
+    expect(date.parentElement!.hidden).toBe(false);
+    expect(hours.disabled).toBe(false);
+    expect(hours.value).toBe("0");
+    expect(date.value).toBe("2099-01-02T02:45");
+    form.querySelector<HTMLButtonElement>('[aria-label="增加 1 小时"]')!.click();
+    expect(hours.value).toBe("1");
+    expect(date.value).toBe("2099-01-02T03:45");
     form.querySelector<HTMLButtonElement>('[data-minutes="0"]')!.click();
     expect(date.parentElement!.hidden).toBe(false);
-    date.value = "2099-01-03T03:15";
+    expect(hours.disabled).toBe(false);
+    date.value = "2099-01-02T23:15"; date.dispatchEvent(new document.defaultView!.Event("input"));
+    expect(hours.value).toBe("20");
+    form.querySelector<HTMLButtonElement>('[aria-label="增加 1 小时"]')!.click();
+    expect(date.value).toBe("2099-01-03T00:15");
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(date.value).toBe("2099-01-03T00:15");
+    expect(hours.parentElement!.textContent).toBe("小时 44 分钟后");
     form.dispatchEvent(new document.defaultView!.Event("submit",{cancelable:true}));
-    await vi.waitFor(() => expect(edit).toMatchObject({action:"edit",schedule:{at:"2099-01-02T19:15:00.000Z",timeZone:"Asia/Singapore"}}));
-  } finally { f.document.body.replaceChildren(); }
+    await vi.waitFor(() => expect(edit).toMatchObject({action:"edit",schedule:{at:"2099-01-02T16:15:00.000Z",timeZone:"Asia/Singapore"}}));
+  } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
+});
+
+test("edits existing schedules without losing the draft, current trigger time or recurring rule", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2027-01-02T06:00:00Z"));
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const job = {revision:3,status:"enabled",name:"检查",prompt:"构建",timeZone:"UTC"};
+  const jobs = [
+    {...job,id:"past",at:"2027-01-01T09:00:00Z",status:"completed"},
+    {...job,id:"future",at:"2027-01-02T09:05:38.150Z"},
+    {...job,id:"daily",cron:"5 9 * * *",nextRunAt:Date.parse("2027-01-02T09:05Z")},
+    {...job,id:"custom",cron:"*/15 8-21 * * 1-5",startsAt:"2027-01-01T01:00:00Z"},
+  ] as const;
+  const edits: {job:string;schedule:Record<string,unknown>}[] = [];
+  const f = client(null,"",workspace+"&task=task-a",async (url,init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task:{id:"task-a",status:"ready",project:{name:"project",root:"/project"},workspace},turns:[]};
+    if (url.pathname === base+"/schedules") return {jobs};
+    if (url.pathname === base+"/schedules/action") {edits.push(JSON.parse(String(init?.body))); return {ok:true};}
+    return {groups:[],entries:[]};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelector(".session-schedule")).not.toBeNull());
+    const composer = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    composer.value = "新计划"; composer.dispatchEvent(new window.Event("input"));
+    document.querySelector<HTMLButtonElement>(".session-schedule")!.click();
+    const dialog = document.querySelector<HTMLDialogElement>(".session-schedule-dialog")!;
+    const form = () => dialog.querySelector<HTMLFormElement>("form")!;
+    const hours = () => form().querySelector<HTMLInputElement>(".session-schedule-stepper input")!;
+    const edit = async (index:number) => {
+      await vi.waitFor(() => expect(dialog.querySelectorAll(".session-schedule-row")).toHaveLength(4));
+      dialog.querySelectorAll<HTMLButtonElement>(".session-schedule-row .session-schedule-actions button:first-child")[index]!.click();
+      expect(dialog.querySelector("h2")!.textContent).toBe("编辑定时任务");
+      expect(dialog.querySelector<HTMLElement>(".session-schedule-history")!.hidden).toBe(true);
+    };
+    hours().value = "12"; hours().dispatchEvent(new window.Event("input"));
+    await edit(0);
+    expect(hours().value).toBe("5");
+    expect(form().querySelector(".session-primary")!.textContent).toBe("保存并启用");
+    form().querySelector<HTMLButtonElement>(".session-quiet")!.click();
+    expect(hours().value).toBe("12");
+    expect(dialog.querySelector<HTMLElement>(".session-schedule-history")!.hidden).toBe(false);
+    await edit(3);
+    expect(form().querySelector("select")!.value).toBe("cron");
+    form().querySelector<HTMLButtonElement>(".session-quiet")!.click();
+    await edit(1);
+    form().querySelector("textarea")!.value = "新内容";
+    form().dispatchEvent(new window.Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(edits[0]).toMatchObject({job:"future",schedule:{prompt:"新内容",at:jobs[1]!.at}}));
+    await edit(2);
+    expect(form().querySelector("select")!.value).toBe("daily");
+    expect(hours().disabled).toBe(true);
+    form().dispatchEvent(new window.Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(edits[1]).toMatchObject({job:"daily",schedule:{cron:"5 9 * * *"}}));
+    expect(edits[1]!.schedule).not.toHaveProperty("startsAt");
+  } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
 });
 
 test("clears the schedule icon failure state only after the failed runs are viewed", async () => {
@@ -8934,20 +9099,84 @@ test("navigation buttons disable known empty directions and update after closed 
   back.click(); expect(forward.disabled).toBe(false); (f.document.querySelector('.workspace-address input') as HTMLInputElement).value = '#L10'; submitAddress(f.document); expect(forward.disabled).toBe(true); expect(back.disabled).toBe(false); f.document.body.replaceChildren();
 });
 
-test("unknown historical entries and cross-origin frame history remain navigable without inventing boundaries", async () => {
-  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const files = f.files as typeof f.files & {openFile(path:string,kind:string):void};
-  files.openFile('first.ts','file'); files.openFile('last.ts','file'); await vi.waitFor(() => expect(files.controllers.size).toBe(0));
-  const state = f.history.state!, url = f.document.defaultView!.location.href; f.document.body.replaceChildren(); const restored = client(state,'',url); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
-  expect((restored.document.querySelector('.navigation-back') as HTMLButtonElement).disabled).toBe(false); expect((restored.document.querySelector('.navigation-forward') as HTMLButtonElement).disabled).toBe(true); restored.document.body.replaceChildren();
-  const web = client(null,'https://example.invalid/initial','http://localhost/workspace/token?path=/project&kind=web'); await vi.waitFor(() => expect(web.files.controllers.size).toBe(0));
-  expect((web.document.querySelector('.navigation-back') as HTMLButtonElement).disabled).toBe(false); expect((web.document.querySelector('.navigation-forward') as HTMLButtonElement).disabled).toBe(false); web.document.body.replaceChildren();
+test("sidebar buttons restore known visits on reload and ignore unknown browser and iframe history", async () => {
+  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  const files = f.files as typeof f.files & {openFile(path:string,kind:string):void};
+  files.openFile("first.ts","file"); files.openFile("last.ts","file");
+  await vi.waitFor(() => expect(files.controllers.size).toBe(0));
+  f.document.defaultView!.dispatchEvent(new f.document.defaultView!.Event("pagehide"));
+  const state = f.history.state!, url = f.location.href;
+  f.document.body.replaceChildren();
+  const restored = client(state,"",url);
+  try {
+    await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
+    const go = vi.spyOn(restored.history,"go");
+    const back = restored.files.querySelector<HTMLButtonElement>(".navigation-back")!;
+    const forward = restored.files.querySelector<HTMLButtonElement>(".navigation-forward")!;
+    expect(back.disabled).toBe(false); expect(forward.disabled).toBe(true);
+    back.click(); expect(restored.history.state!.route.tab?.path).toBe("first.ts");
+    expect(back.disabled).toBe(true); expect(forward.disabled).toBe(false);
+    forward.click(); expect(restored.history.state!.route.tab?.path).toBe("last.ts");
+    expect(go).not.toHaveBeenCalled();
+  } finally { restored.document.body.replaceChildren(); }
+  const web = client(null,"https://example.invalid/initial","http://localhost/workspace/token?path=/project&kind=web");
+  try {
+    await vi.waitFor(() => expect(web.files.controllers.size).toBe(0));
+    expect(web.history.length).toBe(1);
+    expect(web.files.querySelector<HTMLButtonElement>(".navigation-back")!.disabled).toBe(true);
+    expect(web.files.querySelector<HTMLButtonElement>(".navigation-forward")!.disabled).toBe(true);
+  } finally { web.document.body.replaceChildren(); }
 });
 
-test("child-only web traversals do not lock navigation while their parent history entry is unchanged", async () => {
-  const f = client(null,'https://example.invalid/initial','http://localhost/workspace/token?path=/project&kind=web'); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const go = vi.spyOn(f.history,'go').mockImplementation(() => {});
-  const back = f.document.querySelector('.navigation-back') as HTMLButtonElement, forward = f.document.querySelector('.navigation-forward') as HTMLButtonElement;
-  back.click(); expect(back.disabled).toBe(false); expect(forward.disabled).toBe(false); forward.click(); expect(go).toHaveBeenCalledTimes(2);
-  await vi.waitFor(() => expect((f.document.querySelector('agentbot-workspace') as HTMLElement & {historyTraversal?:unknown}).historyTraversal).toBeUndefined()); expect(back.disabled).toBe(false); expect(forward.disabled).toBe(false); go.mockRestore(); f.document.body.replaceChildren();
+test("sidebar navigation stays in the active task across pane changes, web tabs and rapid clicks", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const f = client(null,"",workspace+"&task=a&pane=chat",async url => {
+    const json = (data:unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/task") {
+      const id = url.searchParams.get("task");
+      return json({task:{id,title:id,status:"ready",project:{name:"project",root:"/project"},workspace},turns:[]});
+    }
+    if (url.searchParams.get("api") === "file") return json({html:"<pre>code</pre>"});
+    return json({groups:[],entries:[],total:0,totalPages:1,repository:true});
+  },"/project",undefined,base);
+  try {
+    const app = f.document.querySelector<HTMLElement & {
+      filesPanel: HTMLElement & {openFile(path:string,kind:string):void; navigationBack:HTMLButtonElement; navigationForward:HTMLButtonElement};
+      sessions:{choose(id:string):Promise<void>};
+    }>("agentbot-workspace")!;
+    await vi.waitFor(() => expect(app.querySelector(".session-chat-header h2")?.textContent).toBe("a"));
+    const first = app.filesPanel;
+    first.openFile("first.ts","file"); first.openFile("https://example.invalid/web","web");
+    await app.sessions.choose("b");
+    const second = app.filesPanel;
+    second.openFile("other.ts","file");
+    expect(second.navigationBack.disabled).toBe(true);
+    await app.sessions.choose("a");
+    expect(app.filesPanel).toBe(first);
+    expect(app.dataset.pane).toBe("chat");
+    const go = vi.spyOn(f.history,"go"), index = f.history.state!.index, length = f.history.length;
+    const chat = app.querySelector<HTMLElement>(".chat-body")!;
+    chat.scrollTop = 130;
+    for (let i=0; i<3; i++) {
+      first.navigationBack.click(); first.navigationBack.click();
+      expect(f.history.state!.route.tab?.path).toBe("first.ts");
+      expect(first.navigationBack.disabled).toBe(true);
+      first.navigationForward.click(); first.navigationForward.click();
+      expect(f.history.state!.route.tab?.path).toBe("https://example.invalid/web");
+      expect(first.navigationForward.disabled).toBe(true);
+    }
+    expect(app.filesPanel).toBe(first);
+    expect(f.history.state!.route).toMatchObject({pane:"chat",task:"a"});
+    expect(chat.scrollTop).toBe(130);
+    expect(f.history.state!.index).toBe(index);
+    expect(f.history.length).toBe(length);
+    expect(go).not.toHaveBeenCalled();
+    await app.sessions.choose("b");
+    expect(app.filesPanel).toBe(second);
+    expect(f.history.state!.route.tab?.path).toBe("other.ts");
+    expect(second.navigationBack.disabled).toBe(true);
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("a directly opened web tab stays in the workspace when Back reaches its initial boundary", async () => {
@@ -9258,7 +9487,7 @@ test("drags the real panes together, completes or resets the motion, and skips a
 });
 
 test("medium task links open a collapsible sidebar beside chat and never a standalone task pane", async () => {
-  const base = "/workspace-app";
+  const base = "/workspace";
   const hash = encodeURIComponent(JSON.stringify({v:1,layout:{sidebar:362.546875}}));
   const storage = new Map([["agentbot-workspace-medium-task-sidebar-width","306"]]);
   const f = client(null,"",`http://localhost${base}?pane=tasks#workspace=${hash}`,async url => ({
@@ -9276,7 +9505,7 @@ test("medium task links open a collapsible sidebar beside chat and never a stand
     expect(app.dataset.pane).toBe("chat");
     expect(app.dataset.taskSidebar).toBe("pinned");
     expect(app.querySelector<HTMLElement>("workspace-task-list")!.style.getPropertyValue("--task-sidebar-width")).toBe("306px");
-    expect(f.location.searchParams.get("pane")).toBe("chat");
+    expect(f.location.pathname + f.location.search).toBe("/workspace");
     expect(f.history.state?.route.pane).toBe("chat");
     expect(storage.get("agentbot-workspace-medium-task-sidebar")).toBe("true");
     await vi.waitFor(() => expect(app.querySelector(".session-new-task")).not.toBeNull());
@@ -9490,14 +9719,18 @@ test.each(["file","diff","new"])("a collapsed %s explorer previews on mouse hove
     expect(preview()).toBe(false);
     if (kind === "new") f.files.querySelector<HTMLButtonElement>(".new-tab")!.click();
     else button.click();
+    const main = f.files.querySelector<HTMLElement>(".file-main")!;
+    const reader = main.querySelector<HTMLElement>(".content-body")!;
+    const originalStyle = main.getAttribute("style");
+    reader.scrollTop = 125;
     const url = window.location.href, requests = f.fetcher.mock.calls.length;
     hover("touch");
     expect(preview()).toBe(false);
     hover();
     expect(preview()).toBe(true);
-    const main = f.files.querySelector<HTMLElement>(".file-main")!;
     expect(pane.style.width).toMatch(/px$/);
-    expect(main.style.getPropertyValue("--explorer-preview-width")).toBe(pane.style.width);
+    expect(main.getAttribute("style")).toBe(originalStyle);
+    expect(reader.scrollTop).toBe(125);
     expect(button.getAttribute("aria-expanded")).toBe("true");
     expect(button.getAttribute("aria-pressed")).toBe("false");
     button.onpointerleave!({pointerType:"mouse"} as PointerEvent);
@@ -9506,6 +9739,7 @@ test.each(["file","diff","new"])("a collapsed %s explorer previews on mouse hove
     expect(preview()).toBe(true);
     pane.onpointerleave!({pointerType:"mouse"} as PointerEvent);
     await vi.waitFor(() => expect(preview()).toBe(false));
+    expect(reader.scrollTop).toBe(125);
     expect(window.location.href).toBe(url);
     expect(f.fetcher.mock.calls).toHaveLength(requests);
     hover();

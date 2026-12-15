@@ -337,6 +337,8 @@
     file: '<path d="M14 2H5a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9Z M14 2v7h7M8 13h8M8 17h8"/>',
     code: '<path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-14-2 16"/>',
     preview: '<path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/>',
+    activity: '<path d="M2 12h5l3-9 4 18 3-9h5"/>',
+    bell: '<path d="M5 10a7 7 0 0 1 14 0c0 5 2 5 2 7H3c0-2 2-2 2-7Zm5 10a2.5 2.5 0 0 0 4 0"/>',
     openFile: '<path d="M9 11v9a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9l-6-6h-2M16 3v6h6"/><path d="M3 10V6a2 2 0 0 1 2-2h7m-3-3 3 3-3 3"/>',
     diff: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 8h6M10 5v6M11 16h6"/>',
     highlighter: '<path d="m6 11 8.5-8.5a1.5 1.5 0 0 1 2.1 0l4.9 4.9a1.5 1.5 0 0 1 0 2.1L13 18h-3l-4-4zM6 11l7 7"/><path d="m6 14-4 4 5 2 3-3z" fill="currentColor" stroke="none"/><path d="M3 21h18"/>',
@@ -402,7 +404,7 @@
     'file-typescript': '<g stroke="none"><g transform="matrix(0.46511627906976744 0 0 0.46511627906976744 2 -14.046511627906975)"><g><path fill="currentColor" stroke="none" d="M 21.425781 45.9375 L 13.378907 45.9375 L 13.378907 70 L 8.730469 70 L 8.730469 45.9375 L 0.70312494 45.9375 L 0.70312494 41.992188 L 21.425781 41.992188 L 21.425781 45.9375 Z M 24.238283 68.88672 L 24.238283 64.10156 Q 24.882813 64.6875 25.771484 65.15625 Q 26.660158 65.625 27.65625 65.947266 Q 28.652344 66.26953 29.648438 66.44531 Q 30.644531 66.62109 31.484375 66.62109 Q 34.414063 66.62109 35.84961 65.64453 Q 37.285156 64.66797 37.285156 62.812496 Q 37.285156 61.816406 36.80664 61.083984 Q 36.328125 60.351566 35.46875 59.746094 Q 34.609375 59.140625 33.447266 58.58398 Q 32.285156 58.027348 30.957031 57.421875 Q 29.531252 56.660156 28.300781 55.878906 Q 27.070313 55.097656 26.16211 54.15039 Q 25.253906 53.203125 24.736328 52.01172 Q 24.21875 50.820313 24.21875 49.21875 Q 24.21875 47.246094 25.107422 45.791016 Q 25.996094 44.335938 27.451172 43.38867 Q 28.90625 42.441406 30.761717 41.98242 Q 32.617188 41.523438 34.55078 41.523438 Q 38.945313 41.523438 40.95703 42.51953 L 40.95703 47.109375 Q 38.57422 45.39062 34.82422 45.39062 Q 33.789063 45.39062 32.76367 45.585934 Q 31.738281 45.781246 30.927734 46.230465 Q 30.117188 46.679684 29.609375 47.382816 Q 29.101563 48.085938 29.101563 49.08203 Q 29.101563 50.01953 29.492188 50.703125 Q 29.882813 51.386723 30.634766 51.953125 Q 31.386719 52.51953 32.470703 53.05664 Q 33.554688 53.59375 34.98047 54.218754 Q 36.445313 54.98047 37.74414 55.820313 Q 39.04297 56.660156 40.029297 57.67578 Q 41.015625 58.691406 41.591797 59.931644 Q 42.16797 61.171875 42.16797 62.753906 Q 42.16797 64.88281 41.308594 66.34766 Q 40.44922 67.8125 38.99414 68.73047 Q 37.539063 69.64844 35.64453 70.05859 Q 33.75 70.46875 31.640625 70.46875 Q 30.9375 70.46875 29.91211 70.36133 Q 28.88672 70.25391 27.8125 70.04883 Q 26.738281 69.84375 25.78125 69.55078 Q 24.824217 69.25781 24.238283 68.88672 Z" /></g></g></g>',
     'file-cpp': '<g stroke="none"><g transform="matrix(0.5333333333333333 0 0 0.5333333333333333 1.8000000000000007 -17.866666666666667)"><g><path fill="currentColor" stroke="none" d="M 22.988281 68.828125 Q 19.824219 70.46875 15.1171875 70.46875 Q 9.0234375 70.46875 5.3515625 66.62109 Q 1.6796875 62.773438 1.6796875 56.523438 Q 1.6796875 49.804688 5.8105464 45.664063 Q 9.941406 41.523438 16.25 41.523438 Q 20.3125 41.523438 22.988281 42.67578 L 22.988281 47.285156 Q 20.15625 45.60547 16.738281 45.60547 Q 12.187499 45.60547 9.365234 48.515625 Q 6.5429688 51.42578 6.5429688 56.289066 Q 6.5429688 60.91797 9.1796875 63.66211 Q 11.816405 66.40625 16.113281 66.40625 Q 20.078125 66.40625 22.988281 64.53125 L 22.988281 68.828125 Z" /></g></g><path d="M16.3 10.2v4.2m-1.45-2.1h2.9M21.3 10.2v4.2m-1.45-2.1h2.9" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
     'file-cpp-header': '<g stroke="none"><g transform="matrix(0.5172413793103449 0 0 0.5172413793103449 2.249999999999999 -16.70689655172414)"><g><path fill="currentColor" stroke="none" d="M 25.957031 70 L 21.289063 70 L 21.289063 57.851563 L 8.105469 57.851563 L 8.105469 70 L 3.4570313 70 L 3.4570313 41.992188 L 8.105469 41.992188 L 8.105469 53.769535 L 21.289063 53.769535 L 21.289063 41.992188 L 25.957031 41.992188 L 25.957031 70 Z" /></g></g><path d="M19 8h3M19 12h3" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" opacity="0.7" /></g>',
-    'file-python': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M11.85 2.25c-3.33 0-4.83 1.02-4.83 3.15v1.48h5.18v1.14H5.31C2.86 8.02 1.9 9.73 1.9 12.87c0 3.02 1.08 4.65 3.38 4.65h1.33v-2.65c0-2.49 1.71-4.02 4.23-4.02h3.31c2.28 0 3.67-1.14 3.67-3.41V5.47c0-2.15-1.81-3.22-5.97-3.22Z M10.28 4.76a.86.86 0 1 1-1.72 0 .86.86 0 0 1 1.72 0Z"/><path fill="var(--file-icon-secondary,#f2be3a)" fill-rule="evenodd" transform="rotate(180 12 12)" d="M11.85 2.25c-3.33 0-4.83 1.02-4.83 3.15v1.48h5.18v1.14H5.31C2.86 8.02 1.9 9.73 1.9 12.87c0 3.02 1.08 4.65 3.38 4.65h1.33v-2.65c0-2.49 1.71-4.02 4.23-4.02h3.31c2.28 0 3.67-1.14 3.67-3.41V5.47c0-2.15-1.81-3.22-5.97-3.22Z M10.28 4.76a.86.86 0 1 1-1.72 0 .86.86 0 0 1 1.72 0Z"/></g>',
+    'file-python': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M11.85 2.25c-3.33 0-4.83 1.02-4.83 3.15v1.48h5.18v1.14H5.31C2.86 8.02 1.9 9.73 1.9 12.87c0 3.02 1.08 4.65 3.38 4.65h1.33v-2.65c0-2.49 1.71-4.02 4.23-4.02h3.31c2.28 0 3.67-1.14 3.67-3.41V5.47c0-2.15-1.81-3.22-5.97-3.22Z M10.28 4.76a.86.86 0 1 1-1.72 0 .86.86 0 0 1 1.72 0Z"/><path fill="var(--file-icon-secondary,currentColor)" fill-rule="evenodd" transform="rotate(180 12 12)" d="M11.85 2.25c-3.33 0-4.83 1.02-4.83 3.15v1.48h5.18v1.14H5.31C2.86 8.02 1.9 9.73 1.9 12.87c0 3.02 1.08 4.65 3.38 4.65h1.33v-2.65c0-2.49 1.71-4.02 4.23-4.02h3.31c2.28 0 3.67-1.14 3.67-3.41V5.47c0-2.15-1.81-3.22-5.97-3.22Z M10.28 4.76a.86.86 0 1 1-1.72 0 .86.86 0 0 1 1.72 0Z"/></g>',
     'file-go': '<g stroke="none"><g transform="matrix(0.32142857142857145 0 0 0.32142857142857145 4.678571428571429 -6.000000000000001)"><g><path fill="currentColor" stroke="none" d="M 25.3125 68.08594 Q 20.9375 70.46875 15.566406 70.46875 Q 9.355469 70.46875 5.5078125 66.60156 Q 1.6601564 62.73438 1.6601564 56.367188 Q 1.6601564 49.86328 5.8691406 45.69336 Q 10.078125 41.523438 16.5625 41.523438 Q 21.230469 41.523438 24.414063 42.890625 L 24.414063 47.67578 Q 21.191406 45.527344 16.738281 45.527344 Q 12.265626 45.527344 9.404297 48.476566 Q 6.5429688 51.42578 6.5429688 56.11328 Q 6.5429688 60.937496 9.003906 63.70117 Q 11.464844 66.46484 15.683595 66.46484 Q 18.574219 66.46484 20.683594 65.35156 L 20.683594 58.691406 L 14.785156 58.691406 L 14.785156 54.785156 L 25.3125 54.785156 L 25.3125 68.08594 Z M 42.890625 70.46875 Q 36.835938 70.46875 33.19336 66.54297 Q 29.550781 62.617184 29.550781 56.328125 Q 29.550781 49.570313 33.26172 45.546875 Q 36.972656 41.523438 43.339844 41.523438 Q 49.23828 41.523438 52.841793 45.429688 Q 56.445313 49.335938 56.445313 55.644535 Q 56.445313 62.5 52.753906 66.484375 Q 49.062504 70.46875 42.890625 70.46875 Z M 43.10547 45.60547 Q 39.257813 45.60547 36.845703 48.476566 Q 34.433594 51.347656 34.433594 56.035152 Q 34.433594 60.703125 36.777344 63.554688 Q 39.121094 66.40625 42.910156 66.40625 Q 46.933598 66.40625 49.257816 63.691406 Q 51.582027 60.976563 51.582027 56.093754 Q 51.582027 51.07422 49.32617 48.339844 Q 47.07031 45.60547 43.10547 45.60547 Z" /></g></g><path d="M1.5 8h2M.5 12h2M1.5 16h2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
     'file-rust': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M20.18 9.34L21.88 9.90L21.88 14.10L20.18 14.66L19.66 15.90L20.47 17.50L17.50 20.47L15.90 19.66L14.66 20.18L14.10 21.88L9.90 21.88L9.34 20.18L8.10 19.66L6.50 20.47L3.53 17.50L4.34 15.90L3.82 14.66L2.12 14.10L2.12 9.90L3.82 9.34L4.34 8.10L3.53 6.50L6.50 3.53L8.10 4.34L9.34 3.82L9.90 2.12L14.10 2.12L14.66 3.82L15.90 4.34L17.50 3.53L20.47 6.50L19.66 8.10Z M18.8 12a6.8 6.8 0 1 0-13.6 0a6.8 6.8 0 1 0 13.6 0Z" /><g transform="matrix(0.3793103448275862 0 0 0.3793103448275862 6.5 -9.051724137931034)"><g><path fill="currentColor" stroke="none" d="M 25.097656 70 L 19.667969 70 L 15.1953125 62.5 Q 14.589843 61.464844 14.013672 60.73242 Q 13.4375 60 12.841797 59.53125 Q 12.246094 59.062504 11.542969 58.847656 Q 10.839844 58.632813 9.9609375 58.632813 L 8.0859375 58.632813 L 8.0859375 70 L 3.4570313 70 L 3.4570313 41.992188 L 12.675781 41.992188 Q 14.6484375 41.992188 16.308594 42.460938 Q 17.96875 42.929688 19.199219 43.87695 Q 20.429688 44.82422 21.123047 46.240234 Q 21.816406 47.65625 21.816406 49.55078 Q 21.816406 51.035156 21.376953 52.27539 Q 20.9375 53.51563 20.126953 54.48242 Q 19.316406 55.449223 18.173828 56.132813 Q 17.03125 56.816406 15.605468 57.187504 L 15.605468 57.26562 Q 16.367188 57.695313 16.933594 58.21289 Q 17.5 58.73047 18.007813 59.277344 Q 18.515625 59.82422 19.013672 60.517574 Q 19.511719 61.210938 20.117188 62.128906 L 25.097656 70 Z M 8.0859375 45.76172 L 8.0859375 54.863285 L 11.953125 54.863285 Q 13.027344 54.863285 13.935547 54.53125 Q 14.84375 54.19922 15.507813 53.574223 Q 16.171875 52.94922 16.542969 52.05078 Q 16.914063 51.152344 16.914063 50.03906 Q 16.914063 48.027348 15.644531 46.89453 Q 14.375 45.76172 11.992187 45.76172 L 8.0859375 45.76172 Z" /></g></g></g>',
     'file-markdown': '<g stroke="none"><g transform="matrix(0.41935483870967744 0 0 0.41935483870967744 0.24193548387096775 -11.2741935483871)"><g><path fill="currentColor" stroke="none" d="M 33.535156 70 L 28.925781 70 L 28.925781 51.875 Q 28.925781 49.648434 29.199219 46.425777 L 29.121094 46.425777 Q 28.691408 48.26172 28.359375 49.062504 L 20 70 L 16.796875 70 L 8.417969 49.21875 Q 8.066406 48.30078 7.6757813 46.425777 L 7.5976563 46.425777 Q 7.7539067 48.10547 7.7539067 51.914063 L 7.7539067 70 L 3.4570313 70 L 3.4570313 41.992188 L 10 41.992188 L 17.363281 60.64453 Q 18.203125 62.79297 18.457031 63.847656 L 18.554688 63.847656 Q 19.277344 61.64063 19.726563 60.566406 L 27.226563 41.992188 L 33.535156 41.992188 L 33.535156 70 Z" /></g></g><path d="M19.4 5v14m-2.8-2.8 2.8 2.8 2.8-2.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
@@ -420,11 +422,11 @@
     'file-docker': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M2 12.5h15.7c1-2.1 3-2.9 4.7-2.1-.2 2.2-1.8 3.9-3.6 4.2-1.4 4.8-6 6.3-10.4 5.8-3.3-.4-5.9-2.6-6.4-7.9Zm14.5 1.2a.7.7 0 1 0 0 1.4.7.7 0 0 0 0-1.4Z" /><rect x="5.2" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="8.3" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="11.4" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="14.5" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="8.3" y="5.5" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="11.4" y="5.5" width="2.4" height="2.4" rx=".25" fill="currentColor" /></g>',
     'file-code': '<g stroke="none"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
     'file-file': '<g stroke="none"><path d="M14.5 2.5H6A1.5 1.5 0 0 0 4.5 4v16A1.5 1.5 0 0 0 6 21.5h12A1.5 1.5 0 0 0 19.5 20V7.5l-5-5v5h5M8 12h8M8 16h6" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-cmake': '<g stroke="none"><path d="M11.65 2.7 2.3 21.1 10.05 17.15Z" fill="currentColor"/><path d="m12.75 2.7 9 18.4-7.4-5.35Z" fill="var(--file-icon-secondary,#e36357)"/><path d="m11.5 11.6-3.2 7.1 11.75 2.5-6.35-5.6Z" fill="var(--file-icon-tertiary,#53b783)"/></g>',
-    'file-make': '<g stroke="none"><g transform="rotate(-38 12 12)"><path d="M4.7 4.3h9.8l4.8 2.2-2.1 2.5-3.7-.7H9.6L7.5 9H4.7V4.3Z" fill="currentColor"/><rect x="9.5" y="8" width="3.5" height="13" rx=".8" fill="currentColor"/><path d="M10.5 16.8h1.5" fill="none" stroke="var(--file-icon-secondary,#f7d999)" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></g></g>',
+    'file-cmake': '<g stroke="none"><path d="M11.65 2.7 2.3 21.1 10.05 17.15Z" fill="currentColor"/><path d="m12.75 2.7 9 18.4-7.4-5.35Z" fill="var(--file-icon-secondary,currentColor)"/><path d="m11.5 11.6-3.2 7.1 11.75 2.5-6.35-5.6Z" fill="var(--file-icon-tertiary,currentColor)"/></g>',
+    'file-make': '<g stroke="none"><g transform="rotate(-38 12 12)"><path d="M4.7 4.3h9.8l4.8 2.2-2.1 2.5-3.7-.7H9.6L7.5 9H4.7V4.3Z" fill="currentColor"/><rect x="9.5" y="8" width="3.5" height="13" rx=".8" fill="currentColor"/><path d="M10.5 16.8h1.5" fill="none" stroke="var(--file-icon-secondary,currentColor)" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></g></g>',
     'file-gn': '<g stroke="none"><g transform="translate(0 -1.5)"><path d="M11.1 8.4v9.2c0 2.9-1.6 4.1-4.3 4.1-1.5 0-2.6-.4-3.4-1.1M11.1 11.7a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0M15 7.9v10.2M15 11.1c0-2 1.3-3.4 3.4-3.4 2.2 0 3.4 1.5 3.4 3.5v6.9" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/></g></g>',
     'file-ninja': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M12 2.5l2.1 6.25 7.4 3.25-6.25 2.1L12 21.5l-2.1-6.25L2.5 12l6.25-2.1L12 2.5Z M13.7 12a1.7 1.7 0 1 1-3.4 0 1.7 1.7 0 0 1 3.4 0Z"/></g>',
-    'file-bazel': '<g stroke="none"><path d="m12 2.8 9.2 4.85L12 12.5 2.8 7.65Z" fill="currentColor"/><path d="m12 2.8 9.2 4.85L12 12.5Z" fill="var(--file-icon-secondary,#31a776)"/><path d="m2.8 11.3 9.2 4.85 9.2-4.85v4.2L12 20.35 2.8 15.5Z" fill="var(--file-icon-secondary,#31a776)"/><path d="m2.8 11.3 9.2 4.85v4.2L2.8 15.5Z" fill="currentColor"/></g>',
+    'file-bazel': '<g stroke="none"><path d="m12 2.8 9.2 4.85L12 12.5 2.8 7.65Z" fill="currentColor"/><path d="m12 2.8 9.2 4.85L12 12.5Z" fill="var(--file-icon-secondary,currentColor)"/><path d="m2.8 11.3 9.2 4.85 9.2-4.85v4.2L12 20.35 2.8 15.5Z" fill="var(--file-icon-secondary,currentColor)"/><path d="m2.8 11.3 9.2 4.85v4.2L2.8 15.5Z" fill="currentColor"/></g>',
     'file-license': '<g stroke="none"><path d="M12 4v16M7 21h10M4.5 7.2h15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="3.6" r="1.5" fill="currentColor"/><path d="m5 7.2-3 6.7m3-6.7 3 6.7m11-6.7-3 6.7m3-6.7 3 6.7" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.7 13.7h6.6a3.3 3.3 0 0 1-6.6 0Zm14 0h6.6a3.3 3.3 0 0 1-6.6 0Z" fill="currentColor"/></g>',
     'file-agents': '<g stroke="none"><path d="M12 3.4v3.1M3.7 11.2H2v4.5h1.7m16.6-4.5H22v4.5h-1.7" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="2.9" r="1.25" fill="currentColor"/><rect x="4.2" y="6.6" width="15.6" height="13.2" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.65"/><rect x="7.5" y="10.4" width="2.3" height="3.2" rx="1.05" fill="currentColor"/><rect x="14.2" y="10.4" width="2.3" height="3.2" rx="1.05" fill="currentColor"/><path d="M9.2 16.7h5.6" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></g>',
     'file-readme': '<g stroke="none"><path d="M12 6.3C9.7 4.6 6.6 4.3 3.1 5v14.4c3.5-.7 6.6-.4 8.9 1.3 2.3-1.7 5.4-2 8.9-1.3V5c-3.5-.7-6.6-.4-8.9 1.3Zm0 0v14.4M6.1 9.1l3 .5m5.8 0 3-.5M6.1 12.6l3 .5m5.8 0 3-.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></g>',
@@ -2207,7 +2209,15 @@
       window.addEventListener('keydown',this.onShortcut,true);
     }
     onShortcut = event => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.isComposing || event.key?.toLowerCase() !== 'p') return;
+      if (event.isComposing || event.keyCode === 229) return;
+      if (this.dialog.open && event.key === 'Escape') {
+        const modal = event.target?.closest?.('dialog[open]');
+        if (modal && modal !== this.dialog) return;
+        event.preventDefault(); event.stopPropagation();
+        this.close();
+        return;
+      }
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key?.toLowerCase() !== 'p') return;
       event.preventDefault(); event.stopPropagation();
       if (!event.repeat) this.open(event.shiftKey ? 'commands' : 'files');
     };
@@ -2269,7 +2279,6 @@
         () => this.showFiles(panel => { void panel.revealCurrentFile(); },true));
       if (sessions?.csrf) add('new-task','新建任务','New Task',() => sessions.openNewTask(),true);
       if (sessions?.pet?.life) add('pet-settings','kaka 设置','Pet settings',()=>sessions.pet.life.panel.open());
-      if (sessions?.pet?.life && !sessions.pet.hidden) add('pet-view',sessions.pet.life.habitat.enabled?'退出宠物视角':'宠物视角','Pet view',()=>sessions.pet.life.habitat.toggle());
       if (sessions?.pet) add('workspace-pet',sessions.pet.hidden ? '显示 AgentBot 宠物' : 'AgentBot 宠物设置',
         sessions.pet.hidden ? 'Show AgentBot Pet' : 'AgentBot Pet Settings',() => sessions.pet.settings());
       if (sessions) {
@@ -3569,6 +3578,7 @@
       this.dataset.noProject = String(!this.fileApi && !appBase);
       this.dataset.noPrimary = String(!this.fileApi);
       this.controllers = new Set(); this.tabs = new Map(); this.pinnedTabs = new Set(); this.views = new Map(); this.resolvedDirectories = new Map(); this.activeKey = undefined; this.recentTabs = [];
+      this.visits = []; this.visitIndex = -1;
       this.chinese = /^zh(?:[-_]|$)/iu.test(navigator.language || document.documentElement.lang);
       this.renderedKey = undefined;
       this.dataset.view = 'list'; this.listScrollTop = 0;
@@ -3592,7 +3602,7 @@
         else this.closest('agentbot-workspace').togglePanel('explorer');
       };
       const mobileAdd = iconControl('button','plus','新标签','mobile-new-tab'); mobileAdd.onclick = () => this.openNew(); this.querySelector('.file-toolbar').append(mobileAdd);
-      const main = this.fileMain = this.querySelector('.file-main');
+      const main = this.querySelector('.file-main');
       this.installTerminalPanel(main);
       this.frameLayer = element('div',undefined,'workspace-frame-layer'); this.frameLayer.hidden = true;
       main.append(this.frameLayer);
@@ -3636,8 +3646,8 @@
       this.revealToast = element('div',undefined,'workspace-reveal-toast');
       this.revealToast.hidden = true; this.revealToast.setAttribute('role','status'); this.content.after(this.revealToast);
       this.previewMatches = new WorkspacePreviewMatches(this);
-      this.navigationBack = iconControl('button','back','后退','navigation-back mobile-back'); this.navigationBack.onclick = () => this.closest('agentbot-workspace').goBack();
-      this.navigationForward = iconControl('button','forward','前进','navigation-forward'); this.navigationForward.onclick = () => this.closest('agentbot-workspace').traverseHistory(1);
+      this.navigationBack = iconControl('button','back','后退','navigation-back mobile-back'); this.navigationBack.onclick = () => this.traverseVisits(-1);
+      this.navigationForward = iconControl('button','forward','前进','navigation-forward'); this.navigationForward.onclick = () => this.traverseVisits(1);
       this.content.addEventListener('scroll',event => {
         const vertical = event.target === this.content;
         if (!vertical && event.target !== this.previewScroll) return;
@@ -5812,7 +5822,7 @@
       if (controller.signal.aborted) return;
       const {url:address} = await this.request('terminal',{instance:terminal.path},controller,undefined,undefined,api);
       if (controller.signal.aborted) return;
-      const url = new URL(address), terminalBase = new URL(api).pathname.split('/workspace/')[0]+'/terminal/';
+      const url = new URL(address), terminalBase = new URL(api).pathname.replace(/\/workspace(?:\/[^/]*)?$/u,'/terminal/');
       if (url.origin !== window.location.origin || url.username || url.password || !url.pathname.startsWith(terminalBase)
         || !/^[A-Za-z0-9_-]{8}$/u.test(url.pathname.slice(terminalBase.length)) || url.search || url.hash) throw new Error('终端服务返回了无效地址。');
       const frame = element('iframe',undefined,'workspace-frame workspace-terminal-frame');
@@ -6399,16 +6409,73 @@
         this.saveScroll(); this.updateDiffNavigation();
       });
     }
+    rememberVisit(tab,push) {
+      if (!this.tabs.size) { this.visits.length = 0; this.visitIndex = -1; }
+      if (!tab) return;
+      const current = this.tabs.get(tab.id);
+      const visit = {tab,scrollTop:current.scrollTop,scrollLeft:current.scrollLeft,rangePreview:current.rangePreview};
+      if (this.visitIndex < 0 || push && !this.sameVisit(this.visitIndex,tab)) {
+        this.visitIndex++;
+        this.visits.length = this.visitIndex;
+      }
+      this.visits[this.visitIndex] = visit;
+    }
+    sameVisit(index,tab) {
+      const previous = this.visits[index]?.tab;
+      return previous?.id === tab.id && Object.keys(tab).every(key => tab[key] === previous[key]);
+    }
+    nextVisit(direction) {
+      const current = this.visits[this.visitIndex];
+      if (!current || !this.tabs.has(this.activeKey)) return -1;
+      for (let i = this.visitIndex+direction; i >= 0 && i < this.visits.length; i += direction) {
+        if (this.tabs.has(this.visits[i].tab.id) && !this.sameVisit(i,current.tab)) return i;
+      }
+      return -1;
+    }
+    updateNavigation() {
+      this.navigationBack.disabled = this.nextVisit(-1) < 0;
+      this.navigationForward.disabled = this.nextVisit(1) < 0;
+    }
+    traverseVisits(direction) {
+      // Browser history also contains other tasks and iframe navigations, including cross-origin pages.
+      const index = this.nextVisit(direction);
+      if (index < 0) return;
+      this.navigate(() => {
+        this.visitIndex = index;
+        const {tab,...position} = this.visits[index];
+        this.mergeTab({...tab,...position});
+        this.restoreTab(tab);
+        this.revealActiveTab();
+      },true);
+    }
+    mergeTab(tab) {
+      const {id,scrollTop,scrollLeft,requestedHash: _request,...target} = tab;
+      const previous = this.tabs.get(id);
+      const view = this.tabView(id,tab.path,tab.kind,tab.original,tab.source,tab.patch,tab.commit);
+      const scopeChanged = fileKind(tab.kind) && diffScrollKey(view) !== diffScrollKey(tab);
+      const sourceChanged = fileKind(tab.kind) && view.sourceView !== tab.sourceView;
+      const sameFile = this.activeKey === id && previous === view && fileKind(tab.kind);
+      const jump = sameFile && (scopeChanged || sourceChanged || previous.hash !== tab.hash) || !scopeChanged && !sourceChanged && view.requestedHash === tab.hash;
+      if (scopeChanged) [view.scrollTop,view.scrollLeft] = view.diffScroll?.get(diffScrollKey(tab)) ?? [scrollTop,scrollLeft];
+      if (sourceChanged) [view.scrollTop,view.scrollLeft] = view.fileScroll?.get(Boolean(tab.sourceView)) ?? [scrollTop,scrollLeft];
+      if (jump && !tab.hash && view.preview?.sourceRange) [view.scrollTop,view.scrollLeft] = [scrollTop,scrollLeft];
+      if (this.activeKey === id && (previous !== view || previous.mode !== tab.mode || sourceChanged
+        || previous.kind !== tab.kind || previous.original !== tab.original || previous.patch !== tab.patch)) this.renderedKey = undefined;
+      this.tabs.set(id,Object.assign(view,target,{sourceView:tab.sourceView,requestedHash:jump ? tab.hash : undefined}));
+    }
     restoreView(route, listScrollTop) {
       this.selectList(route.listMode); this.dataset.view = route.view;
-      this.deferredPreview = undefined;
       this.listScrollTop = listScrollTop;
-      if (route.tab) {
-        const key = route.tab.id, tab = this.tabs.get(key);
-        const retained = this.activeKey === key && tab?.mode === route.tab.mode && this.renderedKey === key
+      this.restoreTab(route.tab);
+    }
+    restoreTab(target) {
+      this.deferredPreview = undefined;
+      if (target) {
+        const key = target.id, tab = this.tabs.get(key);
+        const retained = this.activeKey === key && tab?.mode === target.mode && this.renderedKey === key
           && tab.preview?.baseline === this.previewBaseline(tab);
-        if (tab.mode !== route.tab.mode) this.renderedKey = undefined;
-        tab.mode = route.tab.mode; tab.hash = route.tab.hash;
+        if (tab.mode !== target.mode) this.renderedKey = undefined;
+        tab.mode = target.mode; tab.hash = target.hash;
         this.activateTab(key);
         this.renderTabs();
         this.restoreScroll();
@@ -7028,16 +7095,13 @@
       return glyph;
     }
     connectedCallback() {
-      this.positions = new Map(); this.historyRoutes = new Map(); this.paneScrollPositions = new Map(); this.navigating = this.restoring = false;
+      this.positions = new Map(); this.paneScrollPositions = new Map(); this.navigating = this.restoring = false;
       this.taskPanels = new Map(); this.guestPanel = undefined;
       this.directoryCache = new DirectoryCache(); this.fileRevision = 0;
       const initialHref = window.location.href, initialUrl = new URL(initialHref);
       const initialTask = appBase ? this.taskFromUrl(initialHref) : undefined;
       this.guestUrl = root ? apiBase : historyScope;
       const state = window.history.state; this.historyIndex = state?.workspace === historyScope ? state.index : 0;
-      this.historyMaximum = state?.workspace === historyScope ? state.maximum ?? state.index : 0;
-      this.historyMaximumKnown = state?.workspace !== historyScope || state.maximum !== undefined;
-      this.historyGuard = Boolean(state?.workspace === historyScope && state.guarded);
       this.layoutWidth = window.innerWidth;
       const params = initialUrl.searchParams, requestedPane = params.get('pane');
       const historyPane = state?.workspace === historyScope && state.route?.task === initialTask ? state.route?.pane : undefined;
@@ -7168,11 +7232,7 @@
       }
       this.addEventListener('scroll',this.queuePersist,true);
       window.addEventListener('hashchange',this.urlChanged);
-      if (state?.workspace === historyScope && state.boundary) { this.syncedUrl = window.location.href; this.stepHistory(1,false,true); return; }
-      if (state?.workspace !== historyScope && files.tabs.get(files.activeKey)?.kind === 'web') {
-        this.historyGuard = true; const initial = this.historyState();
-        window.history.replaceState({...initial,index:-1,boundary:true},'',initial.url); window.history.pushState(initial,'',initial.url);
-      }
+      if (state?.workspace === historyScope && state.boundary) { this.syncedUrl = window.location.href; this.stepHistory(1); return; }
       this.persistHistory();
       if (!this.savedTreeModes.has(files.listMode)) {
         files.revealCurrentFile(true);
@@ -7451,7 +7511,7 @@
     homePane(url = new URL(window.location.href)) {
       // History adds pane and layout state even when no task or file has been opened.
       const params = url.searchParams, pane = params.get('pane');
-      if (!appBase || url.pathname !== new URL(historyScope).pathname || params.has('task')
+      if (!appBase || this.taskFromUrl(url.href)
         || params.has('entry') || params.has('view') || params.has('list') || pane === 'files') return;
       return pane === 'tasks' ? 'tasks' : 'chat';
     }
@@ -7569,7 +7629,7 @@
     }
     restoreFilesPanel(position, href, pane) {
       const files = this.filesPanel;
-      this.restoreUrl(false,position,href,false,pane);
+      this.restoreUrl(false,position,href,pane);
       if (files.treeApi && files.listMode !== 'changes') void files.updateChangesCount();
     }
     activateTaskPanel(task, nav, render) {
@@ -7601,7 +7661,7 @@
           const list = nav.initial && previous.listMode === 'changes' ? 'changes' : undefined;
           this.restoreFilesPanel(nav.position,href || this.taskRouteUrl(task.id,list),pane);
           if (!this.savedTreeModes.has(files.listMode)) void files.revealCurrentFile(true);
-        } else if (!nav.initial && (!nav.history || !this.restoreUrl(true,nav.position,nav.href,false,pane))) this.selectPane(pane);
+        } else if (!nav.initial && (!nav.history || !this.restoreUrl(true,nav.position,nav.href,pane))) this.selectPane(pane);
         if (typeof nav.sentDraft?.filesCollapsed === 'boolean') this.layout.filesCollapsed = nav.sentDraft.filesCollapsed;
         this.updateProjectHeading(task.project.name,task.project.root);
         if (previous !== files) this.applyLayout();
@@ -8020,9 +8080,7 @@
       }
       const available = (fileWidth ?? files.clientWidth) || Math.max(400,width-sidebar-(chatCollapsed ? 0 : chat)-2), explorer = clamp(this.layout.explorer ?? available*.32,120,Math.max(120,Math.min(600,available-161)));
       const splitFiles = wide || window.innerWidth > 650 && window.innerHeight > 500;
-      const explorerWidth = splitFiles ? explorer+'px' : '';
-      files.explorerPane.style.width = explorerWidth;
-      files.fileMain.style.setProperty('--explorer-preview-width',explorerWidth);
+      files.explorerPane.style.width = splitFiles ? explorer+'px' : '';
       for (const [panel,splitter,size,min,max] of [['sidebar',this.taskSplitter,sidebar,140,400],['chat',this.chatSplitter,chat,200,Math.max(200,width-sidebar-402)],['explorer',files.explorerSplitter,explorer,120,Math.max(120,available-161)]]) {
         splitter.setAttribute('aria-valuenow',String(Math.round(size))); splitter.setAttribute('aria-valuemin',String(min)); splitter.setAttribute('aria-valuemax',String(Math.round(max)));
         if (this.layout[panel] !== undefined && (panel === 'explorer'?window.innerWidth>650:window.innerWidth>950) && !this.layout[panel+'Collapsed']) this.layout[panel] = size;
@@ -8044,10 +8102,11 @@
       const position = {listScrollTop:files.listScrollTop,treeDirectory:files.explorerDirectory || undefined,chat:this.taskId ? this.sessions?.position() : undefined};
       this.positions.set(this.historyIndex,position); return position;
     }
-    historyState() {
-      const route = this.route();
+    historyState(push = false) {
+      const route = this.route(), position = this.rememberPosition(), files = this.filesPanel;
+      files.rememberVisit(route.tab,push);
       if (appBase && window.innerWidth <= 950 && !document.hidden) put(lastPaneKey,route.pane);
-      return {workspace:historyScope,index:this.historyIndex,maximum:this.historyMaximumKnown?this.historyMaximum:undefined,guarded:this.historyGuard,route,position:this.rememberPosition(),url:this.stateUrl()};
+      return {workspace:historyScope,index:this.historyIndex,visitIndex:files.visitIndex,route,position,url:this.stateUrl()};
     }
     persistTrees() {
       const files = this.filesPanel;
@@ -8063,13 +8122,15 @@
       const files = this.filesPanel, route = this.route(), href = window.location.href;
       // A task URL without a signed file panel must wait for the authorized task response.
       if (!route.task && appBase && this.taskFromUrl(href)) return href;
-      const url = new URL(this.taskId ? historyScope : this.guestUrl), extra = {v:1}; files.saveScroll();
+      const landing = appBase && !route.task && !route.tab && route.listMode === 'files' && route.view === 'list';
+      const home = landing && route.pane === 'chat';
+      const url = new URL(this.taskId || home ? historyScope : this.guestUrl), extra = {v:1}; files.saveScroll();
       if (route.task) {
         url.searchParams.set('task',route.task);
         const chat = this.taskId ? this.sessions?.position() : this.chatPositionFromUrl(href);
         if (chat && !chat.bottom) url.searchParams.set('chat',JSON.stringify(chat));
       }
-      if (!this.taskId && route.pane !== 'files') url.searchParams.set('pane',route.pane);
+      if (!this.taskId && route.pane !== (landing ? 'chat' : 'files')) url.searchParams.set('pane',route.pane);
       if (route.listMode !== 'files') url.searchParams.set('list',route.listMode);
       if (route.tab) {
         url.searchParams.set('entry',route.tab.path);
@@ -8128,17 +8189,20 @@
       clearTimeout(this.persistTimer); this.persistTimer = setTimeout(() => { if (this.isConnected) this.persistHistory(); },200);
     };
     persistHistory = event => {
-      if (this.historyTraversal?.skipping || this.taskHistoryPending) return;
+      if (this.historyTraversal || this.taskHistoryPending) return;
       if (event && window.history.state?.workspace !== historyScope) return;
       clearTimeout(this.persistTimer); const state = this.historyState(), url = state.url;
       this.persistTrees();
       if (this.taskId && !this.sessions?.task?.ephemeral)
         put('agentbot-workspace-task:'+this.taskId,{root:this.filesPanel.projectRoot,href:url,chat:state.position.chat});
       const current = window.history.state;
-      if (current?.workspace !== historyScope || current.url !== url || current.index !== this.historyIndex || current.route?.pane !== state.route.pane) {
+      // Save the local trail for reload without copying the whole trail into every history entry.
+      if (event?.type === 'pagehide' || event?.type === 'beforeunload') state.visits = this.filesPanel.visits;
+      if (state.visits || current?.workspace !== historyScope || current.url !== url || current.index !== this.historyIndex
+        || current.visitIndex !== state.visitIndex || current.route?.pane !== state.route.pane) {
         window.history.replaceState(state,'',url);
       }
-      this.syncedUrl = url; this.historyRoutes.set(this.historyIndex,state.route); this.updateNavigation();
+      this.syncedUrl = url; this.filesPanel.updateNavigation();
     };
     navigate(action, replace = false) {
       this.cancelPaneSwipe();
@@ -8148,51 +8212,24 @@
       this.navigating = true; try { action(); } finally { this.navigating = false; }
       const changed = before !== JSON.stringify(this.route());
       if (changed && !replace) {
-        this.historyIndex++; this.historyMaximum = this.historyIndex; this.historyMaximumKnown = true;
-        for (const index of this.historyRoutes.keys()) if (index >= this.historyIndex) this.historyRoutes.delete(index);
-        const state = this.historyState(), url = state.url; window.history.pushState(state,'',url); this.syncedUrl = url;
-        this.historyRoutes.set(this.historyIndex,state.route); this.updateNavigation();
+        this.historyIndex++;
+        const state = this.historyState(true), url = state.url; window.history.pushState(state,'',url); this.syncedUrl = url;
+        this.filesPanel.updateNavigation();
       }
       else this.persistHistory();
     }
-    updateNavigation() {
-      const files = this.filesPanel, current = files.tabs.get(files.activeKey), task = files.taskId;
-      const available = direction => {
-        if (!current) return false;
-        if (direction < 0 && this.historyIndex === 0) return current.kind === 'web' && this.historyGuard;
-        // Cross-origin frames do not expose their own Back/Forward boundaries.
-        if (current.kind === 'web' || direction > 0 && !this.historyMaximumKnown) return true;
-        const count = direction < 0 ? this.historyIndex : this.historyMaximum-this.historyIndex;
-        let known = 0;
-        for (const [index,route] of this.historyRoutes) if (direction < 0 ? index >= 0 && index < this.historyIndex : index > this.historyIndex && index <= this.historyMaximum) {
-          known++;
-          if (route.task === task && (task || route.pane === 'files') && route.view === 'content' && route.tab && files.tabs.has(route.tab.id)) return true;
-        }
-        return known < count;
-      };
-      files.navigationBack.disabled = !available(-1); files.navigationForward.disabled = !available(1);
-    }
-    goBack() { this.traverseHistory(-1); }
-    traverseHistory(direction) {
-      const files = this.filesPanel, current = files.tabs.get(files.activeKey);
-      this.updateNavigation(); if (!current || (direction < 0 ? files.navigationBack : files.navigationForward).disabled) return;
-      files.revealActiveTab(); this.persistHistory();
-      if (direction < 0 && this.historyIndex === 0 && (!this.historyGuard || current?.kind !== 'web')) return;
-      this.stepHistory(direction,true,false);
-    }
-    finishHistoryTraversal() { clearTimeout(this.historyTimer); this.historyTraversal = undefined; this.updateNavigation(); }
-    stepHistory(direction, local, skipping) {
-      clearTimeout(this.historyTimer); const index = window.history.state?.index, traversal = this.historyTraversal = {direction,local,skipping};
-      this.updateNavigation();
-      // Native history has no completion event for a no-op or child-only traversal.
+    finishHistoryTraversal() { clearTimeout(this.historyTimer); this.historyTraversal = undefined; }
+    stepHistory(direction) {
+      clearTimeout(this.historyTimer); const index = window.history.state?.index, traversal = this.historyTraversal = {direction};
+      // Only native Back/Forward skips closed tabs in the browser's own history.
       this.historyTimer = setTimeout(() => {
         if (this.historyTraversal !== traversal) return;
-        if (skipping && window.history.state?.workspace === historyScope && window.history.state.index === index) this.stepHistory(-direction,local,true);
+        if (window.history.state?.workspace === historyScope && window.history.state.index === index) this.stepHistory(-direction);
         else this.finishHistoryTraversal();
       },250);
       window.history.go(direction);
     }
-    restoreUrl(merge, position, href, local = false, pane) {
+    restoreUrl(merge, position, href, pane) {
       this.restoring = true;
       try {
         const files = this.filesPanel;
@@ -8209,7 +8246,6 @@
           saved = {route:{pane:'files',listMode:'files',view:'list',tab:null},tabs:[],trees:{},scroll:{}};
         }
         if (pane) saved.route.pane = pane;
-        if (local && files.taskId) saved.route.pane = 'files';
         saved.route.task = files.taskId;
         if (!files.fileApi) {
           const allowed = tab => appBase && (['new','web'].includes(tab.kind)
@@ -8222,26 +8258,10 @@
           if (saved.route.tab?.source && !isLocalDirectory(saved.route.tab.source)) { saved.route.tab = null; saved.route.view = 'list'; }
         }
         const activeKey = saved.route.tab?.id;
-        if (merge) this.historyRoutes.set(window.history.state.index,{...saved.route});
-        if (merge && (saved.route.tab && !files.tabs.has(activeKey) || local && (!saved.route.tab || saved.route.pane !== 'files' || saved.route.view !== 'content'))) return false;
+        if (merge && saved.route.tab && !files.tabs.has(activeKey)) return false;
         if (merge) {
-          const tab = saved.tabs.find(tab => tab.id === activeKey), previous = files.tabs.get(activeKey);
-          if (tab) {
-            const {scrollTop,scrollLeft,requestedHash: _request,...target} = tab;
-            const view = files.tabView(activeKey,tab.path,tab.kind,tab.original,tab.source,tab.patch,tab.commit);
-            const scopeChanged = fileKind(tab.kind) && diffScrollKey(view) !== diffScrollKey(tab);
-            const sourceChanged = fileKind(tab.kind) && view.sourceView !== tab.sourceView;
-            const sameFile = files.activeKey === activeKey && previous === view && ['file','diff'].includes(tab.kind);
-            const jump = sameFile && (scopeChanged || sourceChanged || previous.hash !== tab.hash) || !scopeChanged && !sourceChanged && view.requestedHash === tab.hash;
-            if (scopeChanged) [view.scrollTop,view.scrollLeft] = view.diffScroll?.get(diffScrollKey(tab)) ?? [scrollTop,scrollLeft];
-            if (sourceChanged) [view.scrollTop,view.scrollLeft] = view.fileScroll?.get(Boolean(tab.sourceView)) ?? [scrollTop,scrollLeft];
-            if (jump && !tab.hash && view.preview?.sourceRange) [view.scrollTop,view.scrollLeft] = [scrollTop,scrollLeft];
-            if (files.activeKey === activeKey && (previous !== view || previous.mode !== tab.mode || sourceChanged
-              || previous.kind !== tab.kind
-              || previous.original !== tab.original || previous.patch !== tab.patch)) files.renderedKey = undefined;
-            files.tabs.set(activeKey,Object.assign(view,target,{sourceView:tab.sourceView,requestedHash:jump ? tab.hash : undefined}));
-          }
-          if (local) saved.route.listMode = files.listMode;
+          const tab = saved.tabs.find(tab => tab.id === activeKey);
+          if (tab) files.mergeTab(tab);
         } else {
           this.layout = {...(appBase ? this.globalLayout() : {}),...saved.layout};
           if (this.sessions?.homePaneOnLogin) this.layout.filesCollapsed = true;
@@ -8272,6 +8292,13 @@
         const tree = files.navigationView(saved.route.listMode);
         const listScrollTop = !merge && position?.treeDirectory === (files.explorerDirectory || undefined) ? position?.listScrollTop : undefined;
         files.restoreView(saved.route,listScrollTop ?? (tree.query?tree.filterScrollTop:tree.scrollTop) ?? 0);
+        const state = window.history.state;
+        if (state?.workspace === historyScope && state.route?.task === files.taskId && Number.isInteger(state.visitIndex)) {
+          const tab = this.route().tab;
+          if (!files.visits.length && tab && state.visits?.[state.visitIndex]?.tab?.id === tab.id
+            && Array.isArray(state.visits) && state.visits.every(entry => entry?.tab?.id)) files.visits = state.visits.slice();
+          if (tab && files.sameVisit(state.visitIndex,tab)) files.visitIndex = state.visitIndex;
+        }
         if (!merge) for (const [name,selector] of [['tasks','workspace-task-list'],['chat','.chat-body'],['composer','workspace-chat textarea'],['tabs','.file-tabs']]) {
           const node = name === 'tabs' ? files.tabBar : this.querySelector(selector), values = saved.scroll[name];
           if (node && values) { this.paneScrollPositions.set(node,{top:values[0],left:values[1]}); if (node === files.tabBar) files.scrollTabs(values[1]); if (node.clientHeight > 0) { node.scrollTop = values[0]; if (node !== files.tabBar) node.scrollLeft = values[1]; } }
@@ -8284,26 +8311,25 @@
     historyChanged = event => {
       this.cancelPaneSwipe();
       if (event.state?.workspace !== historyScope) { this.finishHistoryTraversal(); return; }
-      const traversal = this.historyTraversal, direction = traversal?.direction || Math.sign(event.state.index-this.historyIndex) || -1, local = Boolean(traversal?.local);
-      if (event.state.boundary) { this.stepHistory(local?-direction:direction,local,true); return; }
+      const direction = this.historyTraversal?.direction || Math.sign(event.state.index-this.historyIndex) || -1;
+      if (event.state.boundary) { this.stepHistory(direction); return; }
       if (event.state.index === this.historyIndex && window.location.href === this.syncedUrl) { this.finishHistoryTraversal(); this.filesPanel.revealActiveTab(); this.persistHistory(); return; }
       const sameIndex = event.state.index === this.historyIndex; this.rememberPosition();
       clearTimeout(this.persistTimer); this.taskHistoryPending = false;
       const targetTask = appBase ? this.taskFromUrl(window.location.href) : undefined;
-      if (appBase && this.sessions?.selecting && this.sessions.target !== targetTask && !local) this.sessions.cancelSelection();
+      if (appBase && this.sessions?.selecting && this.sessions.target !== targetTask) this.sessions.cancelSelection();
       const position = sameIndex ? undefined : this.positions.get(event.state.index) || event.state.position;
       const panelTask = this.filesPanel.taskId, pane = panelTask ? event.state.route?.pane : undefined;
-      if (appBase && !local && targetTask !== panelTask && this.sessions?.csrf) {
+      if (appBase && targetTask !== panelTask && this.sessions?.csrf) {
         const href = window.location.href, index = event.state.index;
         if (targetTask) { this.taskHistoryPending = true; void this.sessions.choose(targetTask,{history:true,href,index,position,pane:event.state.route?.pane}); }
         else { this.sessions.clearTask(); this.releaseSessionPanels(href); this.historyIndex = index; this.finishHistoryTraversal(); this.persistHistory(); }
         return;
       }
-      if ((!local || targetTask === panelTask) && this.restoreUrl(true,position,undefined,local,pane)) {
-        if (!local && this.taskId && targetTask === this.taskId) this.sessions?.restoreHistoryPosition(position?.chat || this.chatPositionFromUrl(window.location.href) || {bottom:true});
+      if (this.restoreUrl(true,position,undefined,pane)) {
+        if (this.taskId && targetTask === this.taskId) this.sessions?.restoreHistoryPosition(position?.chat || this.chatPositionFromUrl(window.location.href) || {bottom:true});
         this.historyIndex = event.state.index; this.finishHistoryTraversal(); this.persistHistory();
-      } else if (local && (direction < 0 && event.state.index <= 0 || direction > 0 && this.historyMaximumKnown && event.state.index >= this.historyMaximum)) this.stepHistory(-direction,local,true);
-      else this.stepHistory(direction,local,true);
+      } else this.stepHistory(direction);
     };
     urlChanged = () => { if (window.location.href !== this.syncedUrl && window.history.state?.workspace === historyScope) this.historyChanged({state:window.history.state}); };
     statusChanged = event => {

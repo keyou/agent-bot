@@ -94,6 +94,7 @@ const requiredFiles = [
   "assets/pet/panel.js",
   "assets/pet/life.js",
   "assets/workspace.css",
+  "assets/workspace-theme.css",
   "assets/roboto-mono-latin.woff2",
   "assets/roboto-mono-OFL.txt",
   "CHANGELOG.md",

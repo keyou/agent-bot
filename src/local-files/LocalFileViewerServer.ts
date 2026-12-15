@@ -53,7 +53,7 @@ const SECRET_FILE = "secret";
 const PORT_FILE = "port";
 const SHORT_TOKEN_BYTES = 12;
 const SHORT_TOKEN_LENGTH = 16;
-const workspaceRoute = new RegExp("^/workspace/([A-Za-z0-9_-]{" + SHORT_TOKEN_LENGTH + "})$", "u");
+const legacyWorkspaceRoute = new RegExp("^/workspace/([A-Za-z0-9_-]{" + SHORT_TOKEN_LENGTH + "})$", "u");
 const workspaceScriptBytes = Buffer.from(WORKSPACE_SCRIPT);
 const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
 const MAX_CONTENT_SAMPLE_BYTES = 64 * 1024;
@@ -518,9 +518,9 @@ export class LocalFileViewerServer {
     } };
   }
 
-  private serviceFor(request: IncomingMessage): LocalFileViewerService | undefined {
+  private serviceFor(request: IncomingMessage | URL): LocalFileViewerService | undefined {
     try {
-      const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+      const pathname = request instanceof URL ? request.pathname : new URL(request.url ?? "/", "http://127.0.0.1").pathname;
       return [...this.services].find(([base]) => pathname === base || pathname.startsWith(`${base}/`))?.[1];
     } catch { return undefined; }
   }
@@ -550,34 +550,41 @@ export class LocalFileViewerServer {
       const root = fs.realpathSync(directory);
       if (!fs.statSync(root).isDirectory()) return undefined;
       const url = new URL(origin ?? this.address.publicBaseUrl);
-      url.pathname = this.basePath + "/workspace/" + this.createShortToken("workspace:" + root);
+      url.pathname = this.basePath + "/workspace";
+      url.searchParams.set("scope", this.createShortToken("workspace:" + root));
       url.searchParams.set("path", root);
       return url.toString();
     } catch { return undefined; }
   }
 
   resolveSignedWorkspaceRoot(url: URL): string | undefined {
-    const match = workspaceRoute.exec(routeWithinBasePath(url.pathname, this.basePath));
+    const route = routeWithinBasePath(url.pathname, this.basePath);
+    const scope = route === "/workspace" ? url.searchParams.get("scope") : legacyWorkspaceRoute.exec(route)?.[1];
     const root = normalizeAbsolutePath(url.searchParams.get("path") ?? "");
-    if (!match || !root) return undefined;
+    if (!scope || Buffer.byteLength(scope) !== SHORT_TOKEN_LENGTH || !root) return undefined;
     const expected = this.createShortToken("workspace:" + root);
-    return timingSafeEqual(Buffer.from(expected), Buffer.from(match[1]!)) ? root : undefined;
+    return timingSafeEqual(Buffer.from(expected), Buffer.from(scope)) ? root : undefined;
   }
 
   createWorkspaceEntryUrl(directory?: string, taskId?: string): string | undefined {
     if (!this.address) return undefined;
-    const projectUrl = directory && !detectProjectlessWorkspace(directory) ? this.createWorkspaceUrl(directory) : undefined;
-    if (projectUrl) {
-      if (!taskId) return projectUrl;
-      const url = new URL(projectUrl);
-      url.searchParams.set("list", "changes");
-      if (this.workspaceAppBase) url.searchParams.set("task", taskId);
-      return url.toString();
+    const project = directory && !detectProjectlessWorkspace(directory);
+    if (!this.workspaceAppBase) {
+      const signed = project ? this.createWorkspaceUrl(directory) : undefined;
+      if (!signed || !taskId) return signed;
+      const files = new URL(signed);
+      files.searchParams.set("list", "changes");
+      return files.href;
     }
-    if (!this.workspaceAppBase) return undefined;
+    // The authenticated task response supplies the file scope, even if the project has moved.
     const url = new URL(this.address.publicBaseUrl);
     url.pathname = this.workspaceAppBase;
-    return url.toString();
+    if (taskId) {
+      url.searchParams.set("task", taskId);
+      url.searchParams.set("pane", "chat");
+      if (project) url.searchParams.set("list", "changes");
+    }
+    return url.href;
   }
 
   serveWorkspaceChatImage(request: IncomingMessage, response: ServerResponse, root: string, entry: string): void {
@@ -612,7 +619,23 @@ export class LocalFileViewerServer {
   }
 
   private async handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const service = this.serviceFor(request);
+    const requestUrl = new URL(request.url ?? "/", "http://127.0.0.1");
+    const route = routeWithinBasePath(requestUrl.pathname, this.basePath);
+    const params = requestUrl.searchParams;
+    const legacyScope = params.has("path") && legacyWorkspaceRoute.exec(route)?.[1];
+    // Open tabs also use the old session endpoint to detect a restart and save their drafts.
+    const legacyApp = this.workspaceAppBase && (route === "/workspace-app" || route.startsWith("/workspace-app/"));
+    if (legacyScope || legacyApp || (this.workspaceAppBase && route === "/workspace/")) {
+      if (legacyScope && this.workspaceAppBase && params.has("task") && !params.has("api")) params.delete("path");
+      else if (legacyScope) params.set("scope", legacyScope);
+      const suffix = legacyApp ? route.slice("/workspace-app".length) : "";
+      const location = this.basePath + "/workspace" + suffix + requestUrl.search;
+      response.writeHead(307, { Location: location, "Cache-Control": "no-store" });
+      response.end();
+      return;
+    }
+    const scoped = route === "/workspace" && (params.has("scope") || params.has("api"));
+    const service = scoped ? undefined : this.serviceFor(requestUrl);
     if (service) { service.handleRequest(request, response); return; }
     if (request.method !== "GET" && request.method !== "HEAD") {
       response.setHeader("Allow", "GET, HEAD");
@@ -620,8 +643,6 @@ export class LocalFileViewerServer {
       return;
     }
 
-    const requestUrl = new URL(request.url ?? "/", "http://127.0.0.1");
-    const route = routeWithinBasePath(requestUrl.pathname, this.basePath);
     const resource = workspaceAssets.get(route);
     if (resource) {
       const [asset, contentType] = resource;
@@ -660,7 +681,7 @@ export class LocalFileViewerServer {
       this.sendJavascript(response, request.method === "HEAD", WORKSPACE_FIND_WORKER_SCRIPT);
       return;
     }
-    if (workspaceRoute.test(route)) {
+    if (scoped) {
       const root = this.resolveSignedWorkspaceRoot(requestUrl);
       if (!root) {
         this.sendWorkspaceJson(response, 403, { error: "工作台链接无效，项目签名校验失败。" }, request.method === "HEAD");

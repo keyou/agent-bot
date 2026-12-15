@@ -45,6 +45,12 @@
   };
   const scheduleOptions = [['once','仅一次'],['hourly','每小时'],['daily','每天'],['weekdays','工作日'],
     ['weekly','每周'],['monthly','每月'],['yearly','每年'],['cron','自定义 Cron']];
+  const scheduleRule = (type,value) => {
+    const nominal = new Date(value+'Z'), minute = nominal.getUTCMinutes(), hour = nominal.getUTCHours(), day = nominal.getUTCDate();
+    const rules = {hourly:'* * * *',daily:`${hour} * * *`,weekdays:`${hour} * * 1-5`,weekly:`${hour} * * ${nominal.getUTCDay()}`,
+      monthly:`${hour} ${day} * *`,yearly:`${hour} ${day} ${nominal.getUTCMonth()+1} *`};
+    return rules[type] && `${minute} ${rules[type]}`;
+  };
   const scheduleTimes = [[5,'5 分钟后'],[15,'15 分钟后'],[30,'半小时后'],[60,'1 小时后'],[120,'2 小时后'],[0,'指定时间']];
   const scheduleTitle = value => Array.from(value).slice(0,20).join('');
   const scheduleRemaining = ms => {
@@ -442,26 +448,28 @@
   class SessionWorkspace {
     constructor(app, base) {
       this.app = app; this.base = base;
+      // Keep the pre-rename storage namespace, including IndexedDB attachments in open tabs.
+      this.storageBase = base.replace(/\/workspace$/u,'/workspace-app');
       this.left = app.querySelector('workspace-task-list'); this.chat = app.querySelector('workspace-chat');
       this.page = uuid(); this.generation = this.connectionEpoch = 0;
       const groups = read('agentbot-workspace-groups',[]);
       this.openGroups = new Set(Array.isArray(groups) ? groups.filter(item => typeof item === 'string') : []); this.projects = new Map();
-      this.recentTasksOpenKey = 'agentbot-workspace-recent-tasks-open:'+base;
+      this.recentTasksOpenKey = 'agentbot-workspace-recent-tasks-open:'+this.storageBase;
       this.creatingChatGroups = new Set();
       this.archivingTasks = new Set();
       this.drafts = new Map(); this.imageDrafts = new Map(); this.operations = new Map(); this.pendingSettings = new Set(); this.heading = make('h2','pane-heading','任务');
-      this.draftFiles = new window.AgentBotWorkspaceDraftFiles(base,uuid);
+      this.draftFiles = new window.AgentBotWorkspaceDraftFiles(this.storageBase,uuid);
       this.clipboardPastes = new Map();
       this.fileRecords = new Set(); this.fileLoads = new Map(); this.loadingDraftFiles = new Set();
       this.taskPages = new Map();
-      this.chatImageSizeKey = 'agentbot-workspace-chat-image-sizes:'+base;
+      this.chatImageSizeKey = 'agentbot-workspace-chat-image-sizes:'+this.storageBase;
       const imageSizes = read(this.chatImageSizeKey,[],'sessionStorage');
       this.chatImageSizes = new Map(Array.isArray(imageSizes) ? imageSizes.slice(-chatImageSizeLimit).filter(Array.isArray) : []);
       this.chatImageHandoffs = new Map();
       this.outputReveal = new WorkspaceOutputReveal();
       this.syncChatImageDpr();
       window.addEventListener('resize',this.syncChatImageDpr);
-      this.newDraftKey = 'agentbot-workspace-new-draft:'+base;
+      this.newDraftKey = 'agentbot-workspace-new-draft:'+this.storageBase;
       const savedDraft = read(this.newDraftKey,null,'sessionStorage');
       this.parkedDrafts = new Map();
       this.draftAttachmentPreviews = new Map();
@@ -772,7 +780,7 @@
       const filter = this.filter = make('select'); filter.setAttribute('aria-label','任务筛选');
       for (const [value,title] of [['open','未归档'],['archived','已归档']]) { const o = make('option',null,title); o.value = value; filter.append(o); }
       this.listNote = make('div','session-list-note'); this.listNote.setAttribute('role','status');
-      this.archiveError = make('div','session-list-note session-error session-archive-error'); this.archiveError.setAttribute('role','alert');
+      this.taskActionError = make('div','session-list-note session-error session-archive-error'); this.taskActionError.setAttribute('role','alert');
       this.groupList = make('div','session-groups');
       this.projectList = make('div','session-projects');
       const recent = make('section','session-recent-tasks'), recentRows = make('div','session-task-rows');
@@ -808,10 +816,10 @@
       field.addEventListener('compositionstart',() => clearTimeout(this.searchTimer));
       field.addEventListener('compositionend',scheduleSearch);
       filter.onchange = () => { clearTimeout(this.searchTimer); void this.loadGroups(); };
-      controls.append(field,filter); this.left.replaceChildren(bar,controls,this.archiveError,this.listNote,this.groupList);
+      controls.append(field,filter); this.left.replaceChildren(bar,controls,this.taskActionError,this.listNote,this.groupList);
     }
     recentTaskDivider(view,showAllRecent) {
-      const {rows} = view, key = 'agentbot-workspace-recent-size:'+this.base;
+      const {rows} = view, key = 'agentbot-workspace-recent-size:'+this.storageBase;
       const divider = make('div','session-recent-divider');
       divider.tabIndex = 0;
       divider.setAttribute('role','separator');
@@ -1015,15 +1023,22 @@
           updateTimes();
         } catch (error) { if (current() && version === loading) history.replaceChildren(make('p','session-error',error.message),button('重试',() => void load(),'session-more')); }
       };
-      let usedDraft = false;
+      let usedDraft = false, draftForm;
       const edit = job => {
         feedback.textContent = '';
         dialog.scrollTop = 0;
+        setText(dialog.querySelector('h2'),job ? '编辑定时任务' : '定时任务');
+        history.hidden = Boolean(job);
         if (!job && usedDraft) { area.replaceChildren(); return; }
         if (!job && !(prompt || attachments.length)) {
           area.replaceChildren(make('p','session-schedule-feedback','在聊天框输入消息或添加附件后可创建定时任务。')); return;
         }
-        area.replaceChildren(this.scheduleForm(job,prompt,attachments,current,async (schedule,request) => {
+        if (!job && draftForm) {
+          area.replaceChildren(draftForm);
+          draftForm.updateTimeHint();
+          return;
+        }
+        const form = this.scheduleForm(job,prompt,attachments,current,async (schedule,request) => {
           if (job) {
             await this.fetch('/schedules/action',{body:{task,job:job.id,revision:job.revision,action:'edit',schedule}});
           } else {
@@ -1036,7 +1051,9 @@
             }
           }
           if (current()) { edit(); feedback.textContent = job ? '定时任务已保存。' : '定时任务已创建。'; void load(); }
-        },() => edit()));
+        },() => edit());
+        if (!job) draftForm = form;
+        area.replaceChildren(form);
       };
       edit();
       dialog.showModal(); void load();
@@ -1129,9 +1146,12 @@
       const name = make('input'), frequency = make('select'), date = make('input'), cron = make('input'), timeZone = make('input'), end = make('input');
       timeZone.value = job?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone; timeZone.required = true;
       date.type = end.type = 'datetime-local';
-      const initialTime = job?.at ?? job?.startsAt;
+      const initialTime = job?.at ?? job?.startsAt ?? job?.nextRunAt;
       if (initialTime !== undefined) date.value = localDateTime(new Date(initialTime),timeZone.value);
       if (job?.endsAt) end.value = localDateTime(new Date(job.endsAt),timeZone.value);
+      const initialFrequency = !job?.cron ? 'once' :
+        scheduleOptions.find(([type]) => date.value && scheduleRule(type,date.value) === job.cron)?.[0] || 'cron';
+      if (initialFrequency === 'cron' && !job.startsAt) date.value = '';
       name.placeholder = '定时任务';
       name.value = scheduleTitle(job?.name || prompt.split('\n')[0] || (attachments[0] && attachmentName(attachments[0])) || '');
       name.oninput = name.oncompositionend = event => {
@@ -1141,19 +1161,62 @@
         }
       };
       for (const [value,label] of scheduleOptions) {
-        const option = make('option',null,label); option.value = value; option.selected = value === (job?.cron ? 'cron' : 'once'); frequency.append(option);
+        const option = make('option',null,label); option.value = value; option.selected = value === initialFrequency; frequency.append(option);
       }
       cron.value = job?.cron || ''; cron.maxLength = 120; cron.placeholder = '0 9 * * 1-5';
-      let message, delay = job ? 0 : 30;
+      if (job) {
+        const info = [scheduleStatuses[job.status] || job.status];
+        if (job.at) info.push('原执行时间 '+date.value.replace('T',' '));
+        else if (job.nextRunAt) info.push('下次执行 '+localDateTime(job.nextRunAt,timeZone.value).replace('T',' '));
+        form.append(make('div','session-muted',info.join(' · ')));
+      }
+      let message;
       fields.classList.add('session-schedule-basics');
       form.append(fields); this.dialogField(fields,'名称',name); this.dialogField(fields,'频率',frequency);
       const timing = make('div','session-schedule-timing'), caption = make('div','session-schedule-caption');
-      const hint = make('span','session-muted'), presets = make('div','session-schedule-presets');
+      const zoneLabel = make('span','session-muted'), presets = make('div','session-schedule-presets');
       presets.setAttribute('role','group'); presets.setAttribute('aria-label','执行时间');
-      caption.append(make('span',null,'执行时间'),hint); timing.append(caption,presets); form.append(timing);
-      this.dialogField(form,'指定时间',date); this.dialogField(form,'Cron 表达式（五段）',cron);
+      caption.append(make('span',null,'执行时间'),zoneLabel); timing.append(caption,presets); form.append(timing);
+      const timeRow = make('div','session-schedule-time'), stepper = make('div','session-schedule-stepper');
+      const hoursInput = make('input'), unit = make('span'), hint = make('span','session-error');
+      hoursInput.type = 'number'; hoursInput.inputMode = 'numeric'; hoursInput.step = '1';
+      hoursInput.setAttribute('aria-label','延迟小时数');
+      // A fixed date stays put as time passes. Relative delays start when the user saves.
+      let exact = Boolean(job?.cron || (job?.at && Date.parse(job.at) > Date.now())), delay = 5*60;
+      let fixedTime = initialTime;
+      const readTime = (field,original) => {
+        const zone = timeZone.value.trim();
+        if (original !== undefined && localDateTime(new Date(original),zone) === field.value) return new Date(original);
+        return scheduleDate(field.value,zone);
+      };
+      const executionTime = delay => {
+        if (!Number.isInteger(delay) || delay < 1) throw new Error('请输入正整数小时数。');
+        const time = new Date(Date.now()+delay*60_000);
+        if (!Number.isFinite(time.getTime()) || time.getUTCFullYear() > 9999) throw new Error('执行时间超出范围。');
+        return time;
+      };
+      const adjust = step => {
+        if (step < 0 && minus.disabled) return;
+        if (exact && date.value) {
+          try {
+            const shifted = new Date(readTime(date,fixedTime).getTime()+step*3_600_000);
+            if (shifted.getUTCFullYear() > 9999) throw new Error('执行时间超出范围。');
+            date.value = localDateTime(shifted,timeZone.value.trim());
+            fixedTime = shifted;
+          } catch (error) { setText(hint,error.message); return; }
+        } else {
+          exact = false;
+          delay += step*60;
+        }
+        form.updateTimeHint();
+      };
+      const minus = iconButton('减少 1 小时','M5 12h14',null,() => adjust(-1));
+      const plus = iconButton('增加 1 小时','M5 12h14M12 5v14',null,() => adjust(1));
+      const value = make('label'); value.append(hoursInput,unit);
+      stepper.append(minus,value,plus); timeRow.append(stepper); this.dialogField(timeRow,'指定时间',date);
+      form.append(timeRow,hint); this.dialogField(form,'Cron 表达式（五段）',cron);
       if (job) {
-        message = make('textarea'); message.rows = 3; message.maxLength = 24_000; message.value = job.prompt;
+        message = make('textarea'); message.rows = 3; message.maxLength = 24_000; message.value = job.prompt || '';
         this.dialogField(form,'Prompt',message);
       } else if (prompt) form.append(make('p','session-schedule-preview',prompt));
       const names = job ? [...(job.images ? [`${job.images} 张图片`] : []),...(job.files || []),...(job.quotes ? [`${job.quotes} 条引用或批注`] : [])]
@@ -1169,21 +1232,37 @@
       this.dialogField(settings,'最长等待（分钟）',maxDelay); this.dialogField(settings,'补跑窗口（分钟，0 为跳过）',catchUp);
       form.append(advanced);
       form.updateTimeHint = () => {
-        if (frequency.value !== 'once') return;
-        const zone = timeZone.value.trim();
-        if (!delay) { setText(hint,zone); return; }
+        setText(hint,'');
+        if (hoursInput.disabled) return;
         try {
-          const value = localDateTime(Date.now()+delay*60_000,zone);
-          setText(hint,value.slice(5).replace('-','/').replace('T',' ')+' · '+zone);
-          date.value = value;
-        } catch { setText(hint,'请检查时区'); }
+          if (exact) {
+            delay = date.value ? Math.ceil((readTime(date,fixedTime).getTime()-Date.now())/60_000) : 0;
+            if (date.value && delay <= 0) setText(hint,'请选择未来的执行时间。');
+          } else {
+            const next = delay ? localDateTime(executionTime(delay),timeZone.value.trim()) : '';
+            if (date.value !== next) date.value = next;
+          }
+        } catch (error) {
+          if (exact) delay = 0;
+          else date.value = '';
+          setText(hint,error instanceof RangeError ? '请检查时区' : error.message);
+        }
+        const hours = delay > 0 ? String(Math.floor(delay/60)) : '';
+        if (hoursInput.value !== hours) hoursInput.value = hours;
+        const minutes = delay > 0 ? delay%60 : 0;
+        hoursInput.min = minutes ? '0' : '1';
+        setText(unit,minutes ? `小时 ${minutes} 分钟后` : '小时后');
+        minus.disabled = delay <= 60;
+        for (const preset of presets.children) {
+          const minutes = Number(preset.dataset.minutes);
+          preset.setAttribute('aria-pressed',String(minutes ? !exact && minutes === delay : exact));
+        }
       };
       const syncFields = () => {
         const once = frequency.value === 'once', custom = frequency.value === 'cron';
-        timing.hidden = !once;
-        for (const preset of presets.children) preset.setAttribute('aria-pressed',String(Number(preset.dataset.minutes) === delay));
-        date.disabled = date.parentElement.hidden = once && !!delay;
-        date.required = !custom && !date.disabled;
+        timing.hidden = hoursInput.disabled = stepper.hidden = !once;
+        setText(zoneLabel,timeZone.value.trim());
+        date.required = !custom;
         const label = date.parentElement.firstElementChild;
         label.hidden = once;
         label.textContent = `${once ? '指定时间' : '开始时间'}（${timeZone.value.trim()}）`;
@@ -1193,14 +1272,30 @@
       };
       for (const [minutes,label] of scheduleTimes) {
         const preset = button(label,() => {
-          delay = minutes; syncFields();
-          if (!delay) date.focus();
+          exact = !minutes;
+          if (minutes) delay = minutes;
+          form.updateTimeHint();
+          if (exact) date.focus();
         });
         preset.dataset.minutes = String(minutes); presets.append(preset);
       }
+      hoursInput.oninput = () => {
+        if (hoursInput.value && !/^\d+$/u.test(hoursInput.value)) {
+          form.updateTimeHint();
+          return;
+        }
+        exact = false;
+        delay = Number(hoursInput.value)*60;
+        form.updateTimeHint();
+      };
+      hoursInput.onkeydown = event => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        event.preventDefault(); adjust(event.key === 'ArrowUp' ? 1 : -1);
+      };
+      date.oninput = date.onchange = () => { exact = true; form.updateTimeHint(); };
       frequency.onchange = timeZone.oninput = syncFields; syncFields();
       const actions = make('div','session-schedule-actions'), feedback = make('div','session-muted'); feedback.setAttribute('role','status');
-      const submit = button(job?.status === 'draft' ? '保存并启用' : job ? '保存设置' : '创建定时任务',undefined,'session-primary'); submit.type = 'submit';
+      const submit = button(job?.status === 'draft' || job?.status === 'completed' ? '保存并启用' : job ? '保存设置' : '创建定时任务',undefined,'session-primary'); submit.type = 'submit';
       if (job) actions.append(button('取消编辑',cancel,'session-quiet'));
       actions.append(submit); form.append(actions,feedback);
       let sent, request, relativeTime;
@@ -1209,31 +1304,25 @@
         const timeZoneName = timeZone.value.trim(), type = frequency.value;
         try {
           if (!timeZoneName) throw new Error('请输入时区。');
-          const relative = type === 'once' ? delay : 0;
-          const unchanged = job?.at && type === 'once' && date.value === localDateTime(new Date(job.at),timeZoneName);
-          const start = !relative && date.value ? (unchanged ? new Date(job.at) : scheduleDate(date.value,timeZoneName)) : undefined;
+          const relative = type === 'once' && !exact;
+          const start = !relative && date.value ? readTime(date,fixedTime) : undefined;
           const timing = {};
           if (type === 'once' && !relative) {
             if (!start || start.getTime() <= Date.now()) throw new Error('请选择未来的执行时间。');
             timing.at = start.toISOString();
           } else if (type !== 'once') {
-            if (type === 'cron') timing.cron = cron.value.trim();
-            else {
-              const nominal = new Date(date.value+'Z'), minute = nominal.getUTCMinutes(), hour = nominal.getUTCHours(), day = nominal.getUTCDate();
-              const rules = {hourly:'* * * *',daily:`${hour} * * *`,weekdays:`${hour} * * 1-5`,weekly:`${hour} * * ${nominal.getUTCDay()}`,
-                monthly:`${hour} ${day} * *`,yearly:`${hour} ${day} ${nominal.getUTCMonth()+1} *`};
-              timing.cron = `${minute} ${rules[type]}`;
-            }
-            if (start) timing.startsAt = start.toISOString();
-            if (end.value) timing.endsAt = scheduleDate(end.value,timeZoneName).toISOString();
+            timing.cron = type === 'cron' ? cron.value.trim() : scheduleRule(type,date.value);
+            const inferred = job?.cron && !job.startsAt && start?.getTime() === job.nextRunAt;
+            if (start && !inferred) timing.startsAt = start.toISOString();
+            if (end.value) timing.endsAt = readTime(end,job?.endsAt).toISOString();
           }
           const schedule = { name:scheduleTitle(name.value.trim()) || '定时任务',prompt:message ? message.value.trim() : prompt,timeZone:timeZoneName,
             maxDelayMinutes:Number(maxDelay.value),catchUpMinutes:Number(catchUp.value),...timing };
           // Retries of a relative schedule must reuse both the request ID and its absolute time.
-          const next = JSON.stringify([schedule,relative]);
+          const next = JSON.stringify([schedule,relative ? delay : 0]);
           if (sent !== next) {
+            if (relative) relativeTime = executionTime(delay).toISOString();
             sent = next; request = uuid();
-            if (relative) relativeTime = new Date(Date.now()+delay*60_000).toISOString();
           }
           if (relative) schedule.at = relativeTime;
           submit.disabled = true; feedback.textContent = '';
@@ -1251,7 +1340,7 @@
       if (this.selecting) this.cancelSelection();
       const task = this.task, resume = this.newDraft || restored || this.parkedDrafts.get(task?.id);
       this.newDraft = resume || {
-        id:uuid(),request:uuid(),text:'',sourceTask:task?.id,directory:task?.project.root,
+        id:uuid(),request:uuid(),text:'',sourceTask:task?.id,directory:task?.project.root || this.app.filesPanel?.projectRoot || undefined,
         agent:task?.agent,provider:task?.provider,model:task?.model,thinking:task?.thinking,
       };
       const draft = this.newDraft;
@@ -1714,7 +1803,7 @@
       const grant = this.csrf;
       if (!grant || this.archivingTasks.has(task)) return;
       this.archivingTasks.add(task);
-      this.archiveError.textContent = '';
+      this.taskActionError.textContent = '';
       try {
         await this.fetch('/task-archive',{body:{task},timeout:60_000});
         if (this.disposed || this.csrf !== grant) return;
@@ -1731,7 +1820,7 @@
       } catch (error) {
         if (!this.disposed && this.csrf === grant) {
           const message = error.status ? error.message : '无法确认归档结果，请重试。';
-          this.archiveError.textContent = message;
+          this.taskActionError.textContent = message;
         }
       } finally { this.archivingTasks.delete(task); }
     }
@@ -1878,14 +1967,14 @@
       } catch (error) {
         if (!controller.signal.aborted && this.csrf) {
           if (nav.sentDraft && this.newDraft === nav.sentDraft) this.leaveDraft(true);
-          if (temporaryTask(taskId) && error.status === 404 && (nav.initial || nav.history)) {
+          if (error.status === 404 && (nav.initial || nav.history)) {
             const home = new URL(this.base,window.location.href).href;
             this.clearTask();
             window.history.replaceState(null,'',home);
             this.app.releaseSessionPanels(home);
             if (nav.history) this.app.finishHistoryTraversal();
             this.app.persistHistory();
-            this.setChatError('临时任务已结束，对话记录已清除。');
+            this.setChatError(temporaryTask(taskId) ? '临时任务已结束，对话记录已清除。' : '原任务已不可用，已打开新建任务页。');
             return;
           }
           const message = `无法打开任务：${error.status ? error.message : '连接失败，请重试。'}`;

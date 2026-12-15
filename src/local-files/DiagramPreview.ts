@@ -27,7 +27,7 @@ export const DIAGRAM_PREVIEW_CSS = `
 .diagram-toolbar button { font:inherit; font-size:12px; color:inherit; background:transparent; border:1px solid transparent; border-radius:6px; padding:3px 10px; cursor:pointer; }
 .diagram-toolbar button[aria-pressed="true"] { border-color:currentColor; }
 .diagram-toolbar [data-diagram-size-toggle] { margin-left:auto; }
-.diagram-toolbar button:focus-visible { outline:2px solid #4285d4; outline-offset:1px; }
+.diagram-toolbar button:focus-visible { outline:2px solid var(--diagram-focus, #4285d4); outline-offset:1px; }
 .diagram-notice { font-size:12px; opacity:.75; margin:8px 12px!important; }
 .diagram-preview { padding:12px; overflow:auto; max-height:var(--diagram-max-height); }
 .diagram-preview svg { display:block; margin:auto; max-width:none!important; height:auto; width:min(100%, var(--diagram-width, 100%))!important; }

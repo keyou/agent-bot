@@ -264,26 +264,52 @@ async function fixture(options: {
     setPassword: (value?: string) => { password = value; }, setOwner: (value?: string) => { owner = value; } };
 }
 
-test("Workspace entries preserve the published prefix and open the project or home", async () => {
+test("Workspace entries use one published route and keep task identity independent of the directory", async () => {
   const f = await fixture({ publicBaseUrl: "https://workspace.example.test/custom" });
-  const home = `${f.origin}/custom/workspace-app`;
+  const home = `${f.origin}/custom/workspace`;
   const projectless = path.join(f.root, "Documents", "Codex", "2026-12-08", "test-task");
   fs.mkdirSync(projectless, { recursive: true });
   expect(f.viewer.createWorkspaceEntryUrl()).toBe(home);
-  expect(f.viewer.createWorkspaceEntryUrl(projectless, "task-a")).toBe(home);
+  expect(f.viewer.createWorkspaceEntryUrl(f.cwd)).toBe(home);
+  for (const directory of [undefined, projectless, path.join(f.root, "missing"), f.cwd]) {
+    const entry = new URL(f.viewer.createWorkspaceEntryUrl(directory, "task-a")!);
+    expect(entry.origin + entry.pathname).toBe(home);
+    expect(entry.searchParams.get("task")).toBe("task-a");
+    expect(entry.searchParams.get("pane")).toBe("chat");
+    expect(entry.searchParams.has("path")).toBe(false);
+    expect(entry.searchParams.has("scope")).toBe(false);
+  }
   expect((await f.get("", false)).status).toBe(200);
-
-  const project = f.viewer.createWorkspaceEntryUrl(f.cwd)!;
-  expect(project).toBe(f.viewer.createWorkspaceUrl(f.cwd));
-  expect(new URL(project).pathname).toMatch(/^\/custom\/workspace\//u);
   const turnEntry = new URL(f.viewer.createWorkspaceEntryUrl(f.cwd, "task-a")!);
-  expect(turnEntry.pathname).toBe(new URL(project).pathname);
-  expect(turnEntry.searchParams.get("task")).toBe("task-a");
   expect(turnEntry.searchParams.get("list")).toBe("changes");
   const response = await requestWithHost(new URL(turnEntry.pathname + turnEntry.search, f.base).href, "GET", {
     Host: turnEntry.host, "X-Forwarded-Proto": "https",
   });
   expect(response.status).toBe(200);
+});
+
+test("legacy Workspace pages redirect under the same prefix without losing task or signed file access", async () => {
+  const f = await fixture({ publicBaseUrl: "https://workspace.example.test/custom" });
+  const scoped = new URL(f.viewer.createWorkspaceUrl(f.cwd)!);
+  const token = scoped.searchParams.get("scope")!;
+  const old = new URL(f.base + "/" + token);
+  old.searchParams.set("path", f.cwd);
+  const direct = new URL(f.base);
+  const home = await fetch(f.base + "-app?task=task-a&pane=chat");
+  expect(home.url).toBe(f.base + "?task=task-a&pane=chat");
+  expect(home.status).toBe(200);
+  const session = await fetch(f.base + "-app/session");
+  expect(session.url).toBe(f.base + "/session");
+  expect(session.headers.get(WORKSPACE_REVISION_HEADER)).toBe(WORKSPACE_REVISION);
+  const task = await fetch(old.href + "&task=task-b");
+  expect(task.url).toBe(f.base + "?task=task-b");
+  const file = await fetch(old.href + "&entry=file.txt");
+  expect(new URL(file.url).pathname).toBe(direct.pathname);
+  expect(new URL(file.url).searchParams.get("entry")).toBe("file.txt");
+  expect(f.viewer.resolveSignedWorkspaceRoot(new URL(file.url))).toBe(fs.realpathSync(f.cwd));
+  expect((await fetch(old.href + "&api=tree")).status).toBe(200);
+  old.searchParams.set("path", f.root);
+  expect((await fetch(old.href + "&api=tree")).status).toBe(403);
 });
 
 test("Workspace merges all App Server pages by Agent and thread, opens external history without importing it", async () => {
@@ -532,14 +558,14 @@ test("reveals only entries of a signed project or an authorized directory on the
   fs.symlinkSync(extra, path.join(f.cwd, "outside"), "junction");
   expect((await f.post("/reveal", { ...body, entry: "outside/file.txt" })).status).toBe(403);
   const local = await (await f.post("/directory", { address: extra })).json();
-  const scoped = { ...body, workspace: "/custom/workspace-app/directory?local=" + local.id };
+  const scoped = { ...body, workspace: "/custom/workspace/directory?local=" + local.id };
   expect((await f.post("/reveal", scoped)).status).toBe(200);
   expect(show).toHaveBeenLastCalledWith(path.join(extra, body.entry), true);
   await f.login();
   expect((await f.post("/reveal", scoped)).status).toBe(404);
   const panel = await (await f.post("/directory-panel", { task: "task-a", action: "open-path", address: extra })).json();
   const fromTask = (task: string) => f.post("/reveal", {
-    ...body, workspace: "/custom/workspace-app/directory?task=" + task + "&directory=" + panel.active,
+    ...body, workspace: "/custom/workspace/directory?task=" + task + "&directory=" + panel.active,
   });
   expect((await fromTask("task-b")).status).toBe(404);
   expect((await fromTask("task-a")).status).toBe(200);
@@ -977,8 +1003,8 @@ test("keeps direct listener access on its own origin when a public origin is con
   const task = await (await requestWithHost(f.base + "/task?task=task-a", "GET", { Cookie: cookie })).json();
   const project = new URL(task.task.workspace);
   expect(project.origin).toBe(direct);
-  expect(project.pathname).toMatch(/^\/custom\/workspace\//u);
-  expect(await (await requestWithHost(project.href, "GET", {})).text()).toContain(`data-workspace-url="${project.toString()}"`);
+  expect(project.pathname).toBe("/custom/workspace");
+  expect(await (await requestWithHost(project.href, "GET", {})).text()).toContain(`data-workspace-url="${project.href.replaceAll("&","&amp;")}"`);
   expect((await f.get("/tasks", false, { Cookie: cookie })).status).toBe(401);
   expect((await requestWithHost(f.base + "/session", "GET", { Host: "unrecognized.example.test" })).status).toBe(403);
 });

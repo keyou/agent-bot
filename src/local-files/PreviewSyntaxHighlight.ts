@@ -182,13 +182,13 @@ function escapeHtml(value: string): string {
 }
 
 export const MARKDOWN_SOURCE_SYNTAX_CSS = `
-.code :is(.hljs-md-prose .hljs-section,.hljs-md-table-heading) { color:light-dark(#2059a0,#94bfff); font-weight:600; }
-.code .hljs-md-prose .hljs-quote { color:light-dark(#556273,#adb8c8); }
-.code .hljs-md-prose .hljs-string { color:light-dark(#6542a3,#c8b0fa); }
-.code .hljs-md-prose :is(.hljs-link,.hljs-symbol) { color:light-dark(#485e81,#a4b6d7); }
-.code .hljs-md-prose .hljs-bullet { color:light-dark(#365f96,#8faee1); }
-.code .hljs-md-prose .hljs-code { color:light-dark(#914818,#f1c38e); }
-.code .hljs-md-delimiter { color:light-dark(#5b6476,#99a3b7); }
+.code :is(.hljs-md-prose .hljs-section,.hljs-md-table-heading) { color:var(--md-heading, light-dark(#2059a0,#94bfff)); font-weight:600; }
+.code .hljs-md-prose .hljs-quote { color:var(--md-quote, light-dark(#556273,#adb8c8)); }
+.code .hljs-md-prose .hljs-string { color:var(--md-string, light-dark(#6542a3,#c8b0fa)); }
+.code .hljs-md-prose :is(.hljs-link,.hljs-symbol) { color:var(--md-link, light-dark(#485e81,#a4b6d7)); }
+.code .hljs-md-prose .hljs-bullet { color:var(--md-bullet, light-dark(#365f96,#8faee1)); }
+.code .hljs-md-prose .hljs-code { color:var(--md-code, light-dark(#914818,#f1c38e)); }
+.code .hljs-md-delimiter { color:var(--md-delimiter, light-dark(#5b6476,#99a3b7)); }
 `;
 
 export const PREVIEW_SYNTAX_CSS = `

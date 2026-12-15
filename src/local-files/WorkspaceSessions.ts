@@ -332,7 +332,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     return this.lastSubmissionAt === undefined ? undefined : new Date(this.lastSubmissionAt).toISOString();
   }
   start(): string {
-    this.base = new URL(this.viewer.mountService("workspace-app", this).publicBaseUrl);
+    this.base = new URL(this.viewer.mountService("workspace", this).publicBaseUrl);
     this.timer = setInterval(() => void this.poll(), 400);
     this.timer.unref();
     const removers = this.stores.map(store => store.previews.onEventRecorded(({ type, sessionId, turnId }) => {
