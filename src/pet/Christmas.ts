@@ -1,4 +1,5 @@
 import { canProduce, pieceKey } from "./Decor.js";
+import { dailyReserve, issueMaterials, type Requisition } from "./ActivityPlan.js";
 import type { Fact, Life } from "./Life.js";
 import { localTime } from "./LocalTime.js";
 
@@ -23,6 +24,9 @@ const kitchen = [
   ["roast", "香草烤鸡", "准备圣诞烤鸡", "铺香草和小土豆", "刷蜂蜜烤至金黄", "享用圣诞晚餐", "把烤鸡端上桌", "分好烤鸡和配菜"],
 ] as const;
 const serveAt = [10, 15, 18];
+// Minutes for cocoa, cake and the roast. Serving dinner replaces the evening meal.
+const cooking = [15, 40, 50];
+const chores = [25, 30, 35, 30, 20, 15, 40, 35, 20, 25];
 export const christmasFoods = kitchen.map(([kind]) => kind);
 // Only store completed sections. Their geometry depends on the visible panes
 // in each window, so a collapsed pane never loses its place in the design.
@@ -79,8 +83,13 @@ export function christmasDay(date: string) {
   return date.slice(5, 7) === "12" && date.slice(8) >= "16" && date.slice(8) <= "25";
 }
 export interface Christmas {
+  order?: Requisition;
+  reserve?: number;
+  parcels?: number;
+  settled?: boolean;
   date: string;
   count: number;
+  chores?: number;
   started: number;
   index: number;
   making: boolean;
@@ -92,20 +101,25 @@ export interface Christmas {
 }
 export function prepareChristmas(s: Life, at: number) {
   const { date, hour } = localTime(at, s.zone);
-  if (hour < 7 || hour >= 21 || !christmasDay(date) || s.paused) return;
+  if (hour < 7 || hour >= 21 || !christmasDay(date)) return;
   const previous = s.christmas?.date === date ? s.christmas : undefined;
   if (previous && at < previous.resumeAt) return;
   const count = previous?.count ?? 0;
   const first = Number(date.slice(8)) - 16;
   const making = !count && !s.world.cabinet?.pieces[pieceKey("", "christmas-" + date)] && canProduce(s, "object", at);
-  // A stride coprime to the number of projects visits every station once.
-  const index = (first + count * 3) % projects.length;
+  // Meals and installation steps must not skip stations in the household rotation.
+  const index = (first + (previous?.chores ?? 0) * 3) % projects.length;
   const cooked = previous?.cooked ?? [];
   const dish = serveAt.findIndex((meal, i) => hour >= meal - 2 && hour < meal && !cooked.includes(i));
-  s.christmas = { date, count, index, making, started: at, resumeAt: at, cooked, served: previous?.served ?? [] };
+  s.christmas = {
+    date, count, index, making, started: at, resumeAt: at,
+    reserve: previous?.reserve ?? dailyReserve, parcels: previous?.parcels ?? 0,
+    cooked, served: previous?.served ?? [], chores: previous?.chores ?? 0,
+  };
   if (!making && dish >= 0) {
     s.christmas.dish = dish;
     s.christmas.making = true;
+    return cooking[dish];
   } else if (!making) {
     const install = nextSection(s, at, date.slice(0, 4));
     if (install !== undefined) {
@@ -114,7 +128,7 @@ export function prepareChristmas(s: Life, at: number) {
       return 25;
     }
   }
-  return making ? 25 : 20;
+  return making ? 25 : chores[index];
 }
 
 export function serveChristmas(s: Life, date: string, hour: number, at: number) {
@@ -122,6 +136,8 @@ export function serveChristmas(s: Life, date: string, hour: number, at: number) 
   const dish = serveAt.indexOf(hour);
   if (!job || job.date !== date || !job.cooked?.includes(dish) || job.served?.includes(dish)) return false;
   job.dish = dish;
+  delete job.order;
+  delete job.settled;
   delete job.install;
   job.started = at;
   job.making = false;
@@ -168,18 +184,23 @@ export function christmasStatus(s: Life, now: number, date: string) {
 export function finishChristmas(s: Life, at: number): Fact | undefined {
   const job = s.christmas;
   const task = workshopTask(s, at);
-  if (!task || !job) return;
+  if (!task || !job || job.settled || at < s.until) return;
+  if (!issueMaterials(s, task, at)) return;
+  job.settled = true;
   job.count++;
-  // Leave a regular work block after each pair for the garden, feeding and errands.
-  job.resumeAt = at + (job.count % 2 ? 0 : 15 * minute);
+  // A short break for the garden and animals after a run of workshop jobs.
+  job.resumeAt = at + (job.count % 3 ? 0 : 15 * minute);
   s.stamina = Math.max(0, (s.stamina ?? 90) - (job.making ? 5 : 2));
   if (job.install !== undefined) {
     const trim = s.decorations;
     if (!trim || trim.paused !== undefined || trim.done !== job.install) return;
     trim.done++;
-    trim.next = at + 35 * minute;
+    trim.next = at + 25 * minute;
     return { at, kind: "christmas", text: task.activity + " · " + trim.done + "/" + sections.length, activity: task.activity };
   }
+  if (!job.making && !task.dish) job.chores = (job.chores ?? 0) + 1;
+  if (task.kind === "parcel") job.parcels = (job.parcels ?? 0) + 1;
+  if (!task.making && task.kind === "sleigh") job.parcels = Math.max(0, (job.parcels ?? 0) - 1);
   if (!job.making && task.kind === "gingerbread") s.food = Math.min(100, s.food + 4);
   if (!job.making && task.kind === "chimes") s.energy = Math.min(100, s.energy + 3);
   let text = task.step + "，小屋又多了一点圣诞气息。";
@@ -187,8 +208,8 @@ export function finishChristmas(s: Life, at: number): Fact | undefined {
     if (!task.making) {
       (job.served ??= []).push(job.dish);
       const dinner = task.kind === "roast";
-      s.food = Math.min(100, s.food + (dinner ? 30 : 8));
-      s.energy = Math.min(100, s.energy + 8);
+      s.food = Math.min(100, s.food + (dinner ? 58 : 12));
+      s.energy = Math.min(100, s.energy + (dinner ? 18 : 10));
       s.stamina = Math.min(100, s.stamina + (dinner ? 26 : 12));
       return { at, kind: "christmas", text: task.step + "。", activity: task.activity };
     }

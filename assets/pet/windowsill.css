@@ -10,9 +10,9 @@
 }
 .pet-trimmings *, .workspace-pet[data-installing] { pointer-events: none; }
 @media (prefers-reduced-motion: no-preference) {
-  .pet-trimmings .pet-wick { animation: kaka-wick 4.8s ease-in-out infinite alternate; }
+  .pet-trimmings .pet-wick { animation: kaka-wick var(--kaka-period) ease-in-out infinite; }
 }
-@keyframes kaka-wick { from { opacity: .05; } to { opacity: .28; } }
+@keyframes kaka-wick { 0%, 100% { opacity: .16; } 50% { opacity: .88; } }
 @media print { .pet-trimmings { display: none; } }
 .workspace-pet[data-elsewhere] {
   display: none;
@@ -51,7 +51,7 @@
   display: none;
 }
 .pet-sill,.pet-piece {
-  --hover: transparent;
+  --surface-hover: transparent;
   -webkit-tap-highlight-color: transparent;
 }
 /* Reserve the widest label outside the button so the house stays put as activities change. */

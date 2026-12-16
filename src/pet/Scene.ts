@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { fieldSteps } from "./ActivityPlan.js";
 import { z } from "zod";
 import type { Life, Fact } from "./Life.js";
 import type { Growth } from "./Cultivation.js";
@@ -547,8 +548,8 @@ export class StageManager {
   get waiting() {
     return !!this.claim;
   }
-  get busy() {
-    return !!this.plan;
+  busyAt(at: number) {
+    return !!this.plan && this.plan.startedAt <= at && at <= this.plan.until;
   }
   free(now: number) {
     return !this.plan && !this.claim && now >= this.next;
@@ -600,6 +601,7 @@ export class StageManager {
       const work = finishedWork(job);
       const activity = job.op === "shift" ? orders[job.kind].phases[job.phase] : Array.isArray(work) ? work.at(-1) : work;
       return { id, job, index: 0, total: 1, source: "local", op: job.op, label: job.label, activity,
+        steps: fieldSteps(job.op),
         targets: "trail" in job && job.trail !== undefined ? [job.trail] : [] };
     }
     if (!this.available(s, city, now)) {
@@ -625,6 +627,7 @@ export class StageManager {
       design,
       source,
       placed: occupied?.item,
+      steps: op === "plant" ? fieldSteps("sow") : op === "water" ? fieldSteps("water") : undefined,
       plant: op === "water" && occupied?.item === "bloom" && city ? pieceKey(city, siteId(occupied)) : undefined,
       gap: op === "plant" ? original.shelves?.find(([key]) => key === target)?.[1] : undefined,
       targets: calls.slice(index).map((call) => call[1]),
@@ -650,6 +653,7 @@ export class StageManager {
     pace: number,
     struck?: number,
     durationMs?: number,
+    pickupMs?: number,
   ): Fact[] {
     const ticket = this.plan;
     if (
@@ -676,6 +680,7 @@ export class StageManager {
         w.last = probe ? (probe.found ? "发现矿脉" : "没有矿石，换个地方找找") : job.label;
         const activity = finishedWork(job);
         return [{ at, startedAt, kind: "pasture-" + job.op, text: w.last, activity,
+          splitAt: Array.isArray(activity) && pickupMs !== undefined ? startedAt + pickupMs : undefined,
           phase: job.op === "shift" ? orders[job.kind].phases[job.phase] : undefined,
           progress: job.op === "shift" && !activity ? orders[job.kind].name : undefined }];
       }

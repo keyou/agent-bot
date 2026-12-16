@@ -64,8 +64,8 @@ test("空闲的工作时段才安排清点，做满三十秒就结束，两小�
   s.yard.beds[1].plant!.lastWater = now;
   s.forecastAt = now + 180 * minute;
   advance(s, now + 5 * minute, undefined, true);
-  expect(s.action).toBe("duty");
-  const first = now + 30 * minute;
+  expect(s.inventoryAt).toBeUndefined();
+  const first = now + 10 * minute;
   advance(s, first);
   expect(s).toMatchObject({ action: "work", until: first + 30000, inventoryAt: first });
   enterCity(s, "another", first + 8000);
@@ -74,8 +74,11 @@ test("空闲的工作时段才安排清点，做满三十秒就结束，两小�
   expect(s.action).toBe("work");
   advance(s, first + 30000);
   expect(s.action).toBe("duty");
-  advance(s, first + 25 * minute);
-  expect(s).toMatchObject({ action: "duty", inventoryAt: first });
+  expect(s.until).toBe(first + 5 * minute);
+  advance(s, first + 5 * minute);
+  expect(s.action).not.toBe("duty");
+  advance(s, first + 115 * minute);
+  expect(s.inventoryAt).toBe(first);
 });
 
 test("清点跨重启按真实截止时间结算一次，不从查询或回执次数推算", async () => {
@@ -106,7 +109,7 @@ test("清点跨重启按真实截止时间结算一次，不从查询或回执�
   }
 });
 
-test("采石把各步用时累加，只有交付才计一次，间隔不计入工作时间", () => {
+test("工序用时只计入具体步骤，批次只计交付次数，间隔留给巡视", () => {
   const s = createLife(now, 1);
   s.action = "duty";
   const a = measureActivities(timer(s, now), [timer(s, now + 11000)], [
@@ -115,11 +118,34 @@ test("采石把各步用时累加，只有交付才计一次，间隔不计入�
   ]);
   expect(a.rows).toMatchObject([
     { activity: "开凿矿石", count: 1, durationMs: 3000 },
-    { activity: "采石", count: 0, durationMs: 3000 },
-    { activity: "采石", count: 1, durationMs: 3000 },
     { activity: "分拣石料", count: 1, durationMs: 3000 },
+    { activity: "采石", count: 1, durationMs: 0 },
   ]);
   expect(currentActivity(a.clock, now + 11000)).toMatchObject({ activity: "巡视工作台", durationMs: 5000 });
+});
+
+test("探险最后一步和结束一起上报，连续回执只占用一次时长", () => {
+  const first = measureActivities({ activity:"外出探险", since:now }, [], [
+    { startedAt:now+1000, at:now+5000, activity:"登山" },
+  ]);
+  const last = measureActivities(first.clock, [{activity:"整理背包", since:now+10000}], [
+    {startedAt:now+4000, at:now+10000, activity:"种树"},
+    {at:now+10000, activity:"外出探险"},
+  ]);
+  expect([...first.rows,...last.rows].reduce((sum,v) => sum+v.durationMs, 0)).toBe(10000);
+  expect(last.rows.find(r => r.activity==="外出探险")).toMatchObject({ count:1, durationMs:1000 });
+});
+
+test("按交接时刻拆分采收和喂养，跨日也不把同一段时间计入巡视", () => {
+  const midnight = Date.UTC(2026,11,17);
+  const a = measureActivities({ activity:"巡视工作台", zone:"UTC", since:midnight-8000 },
+    [{activity:"巡视工作台", zone:"UTC", since:midnight+9000}], [
+      { startedAt:midnight-7000, splitAt:midnight-1000, at:midnight+7000, activity:["采收","喂养动物"] },
+    ]);
+  const rows = [...a.rows, currentActivity(a.clock,midnight+9000)];
+  expect(rows.filter(r => r.activity==="采收").map(r=>r.durationMs)).toEqual([6000]);
+  expect(rows.filter(r => r.activity==="喂养动物").map(r=>r.durationMs)).toEqual([1000,7000]);
+  expect(rows.reduce((sum,r)=>sum+r.durationMs,0)).toBe(17000);
 });
 
 test("夏令时结束日睡眠跨过当地午夜，不把回拨的一小时丢掉", () => {

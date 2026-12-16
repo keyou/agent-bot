@@ -2,6 +2,7 @@ import { z } from "zod";
 import { canProduce, equipped, exhibits, mount, picked, pieceKey, standingTree, timber, type Cabinet } from "./Decor.js";
 import type { Life } from "./Life.js";
 import { day as localDay } from "./LocalTime.js";
+import { christmasDay } from "./Christmas.js";
 import type { Scene } from "./Scene.js";
 import { backpack, deposit, gather, load, materials, rested, spend, stock, unload, withdraw, type Material, type Work } from "./Supplies.js";
 import { conditions } from "./Weather.js";
@@ -100,8 +101,11 @@ export function projectReady(s: Life, project: string, at: number, commit = fals
   return true;
 }
 
+function occupied(s: Life) {
+  return ["work", "nap", "camp", "cook", "meal", "christmas", "tend", "garden", "make", "craft", "draw"].includes(s.action);
+}
 export function canTend(s: Life, city: string, at: number, job?: Chore) {
-  if (s.action === "work") return false;
+  if (occupied(s)) return false;
   if (job?.op === "unload") return s.world.here === city && load(s) > 0;
   if (job?.op === "shift") return s.world.here === city && onDuty(s, at) &&
     (job.kind === "wood" ? outside(s, at) && !!standingTree(s, job.plant, at) :
@@ -109,7 +113,7 @@ export function canTend(s: Life, city: string, at: number, job?: Chore) {
   if (
     s.world.here !== city ||
     (s.paused && s.action !== "shelter") ||
-    !["home", "duty", "visit", "garden", "tend", "icons", "digits", "play", "shelter"].includes(s.action) ||
+    !["home", "duty", "visit", "icons", "digits", "play", "shelter"].includes(s.action) ||
     conditions(s, at).night
   )
     return false;
@@ -149,7 +153,7 @@ function canPlace(c: Cabinet, kind: string, at: number) {
 
 export function chore(s: Life, city: string, at: number, view: View, map?: Scene, artisticNeed?: Material, lastStrike?: number): Chore | undefined {
   const c = s.world.cabinet;
-  if (s.action === "work" || !c || view.revision !== c.revision || city !== s.world.here) return;
+  if (occupied(s) || !c || view.revision !== c.revision || city !== s.world.here) return;
   if (view.shifts && view.home) s.world.pack ??= [];
   if (load(s)) {
     if (!view.home || !view.shifts) return;
@@ -272,7 +276,7 @@ function errand(s: Life, city: string, at: number, view: View, map?: Scene, arti
   const spare = ripe
     .filter((p) => have(yieldOf(p)) < reserve)
     .sort((a, b) => have(yieldOf(a)) - have(yieldOf(b)) || a.at - b.at)[0];
-  const design = canProduce(s, "object", at) &&
+  const design = !christmasDay(localDay(at, s.zone)) && canProduce(s, "object", at) &&
     (view.shifts ? nextFacility(s) : (["build", "mill"] as const).find(k => canPlace(c, k, at)));
   const recipe = design && blueprints[design];
   const missing = design && shortfall(s, at, design)[0];
@@ -290,7 +294,7 @@ function errand(s: Life, city: string, at: number, view: View, map?: Scene, arti
   if (!view.shifts && visible.some((p) => p.incubating)) return;
   if (spare && !have(yieldOf(spare))) return collect();
   if (
-    missing && missing !== "board" && missing !== "gear" &&
+    missing && missing !== "board" &&
     !pieces.some((p) => p.type === "plant" && yieldOf(p) === missing && !p.ready && !p.wear)
   ) {
     const job = forage(missing);

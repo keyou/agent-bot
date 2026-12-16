@@ -66,6 +66,7 @@ const command = z.discriminatedUnion("op", [
     id: ticket,
     index: z.number().int().min(0).max(11),
     ok: z.boolean(),
+    pickupMs: z.number().int().min(0).max(240000).optional(),
     durationMs: z.number().int().min(0).max(240000).optional(),
     struck: z.number().int().min(0).max(2147483647).optional(),
     pace,
@@ -97,7 +98,7 @@ export class Companion {
     this.atelier = new Atelier(this.store, clock, artists);
   }
   private get busy() {
-    return this.stage.busy || this.atelier.busy;
+    return this.stage.busyAt(this.clock()) || this.atelier.busy;
   }
   private setZone() {
     const { life, browserZone } = this.store.profile;
@@ -135,7 +136,11 @@ export class Companion {
     const { life } = this.store.profile;
     preserve(life);
     const changes: Change[] = [];
-    const events = advance(life, now, (at, reset) => changes.push({ ...timer(life, at), reset }), this.busy);
+    const events = advance(
+      life, now,
+      (at, reset) => changes.push({ ...timer(life, at), reset }),
+      at => this.stage.busyAt(at) || this.atelier.busy,
+    );
     changes.push(timer(life, now));
     this.store.save(events, changes);
   }
@@ -329,7 +334,8 @@ export class Companion {
       case "played": {
         const before = life.world.shop?.count ?? 0;
         if (master) {
-          const completed = this.stage.finish(life, context.city, now, cmd.id, cmd.index, cmd.ok, cmd.pace, cmd.struck, cmd.durationMs);
+          const completed = this.stage.finish(life, context.city, now, cmd.id, cmd.index, cmd.ok, cmd.pace,
+            cmd.struck, cmd.durationMs, cmd.pickupMs);
           this.store.save(completed);
         }
         return {

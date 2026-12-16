@@ -266,6 +266,7 @@
       }
     }
     switchTask() {
+      if (this.perch?.kind==='trim' && this.life?.decorations.target) return;
       const moving=this.show || this.route || this.drag;
       const point=moving ? this.position : this.anchor || this.position;
       const area=this.sharedArea(point);
@@ -573,7 +574,13 @@
       const clock=this.clock, now=Date.now(), still=this.reduced.matches || this.paused;
       if (this.action && clock>=this.action.start+this.action.duration) this.action=null;
       const scrolling=this.perch?.pane && now<this.fileScrollUntil;
-      if (!scrolling && !this.quiet && !this.show && !this.action && !this.route && clock>=this.nextPlay) this.explore();
+      if (!this.quiet && !this.show && !this.action && !this.route && !this.drag && this.seconds===undefined) {
+        // Installation is scheduled work, independent of the idle/typing timer.
+        if (this.life?.decorations.target) {
+          if (this.perch?.kind!=='trim') this.life.decorations.settle();
+        } else if (this.life?.routine.active) this.life.routine.settle();
+        else if (!scrolling && clock>=this.nextPlay) this.explore();
+      }
       if (this.perch && !this.show && !this.drag) {
         const next=this.perch.read();
         if (next) this.anchor=next;
@@ -720,7 +727,7 @@
       node.style.clipPath=p.behind?window.KakaPhysics.occlusion(p.behind,x,y,size):
         p.clip?'inset(-30% -30% '+(p.clip*130)+'% -30%)':'';
       this.shadow.style.opacity=String((1-p.air)*.4);
-      node.toggleAttribute('data-installing',this.perch?.kind==='trim');
+      node.toggleAttribute('data-installing',this.perch?.kind==='trim' || this.perch?.kind==='routine');
       node.toggleAttribute('data-travel',Boolean(this.show || this.route || (this.perch?.pane && Date.now()<this.fileScrollUntil)) ||
         (entrances.includes(p.act) && p.beat<.7));
       if (node.dataset.pose!==p.act) node.dataset.pose=p.act;

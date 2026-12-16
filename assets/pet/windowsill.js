@@ -104,12 +104,15 @@
         : display
           ? '窗台上的「' + display.title + '」'
           : idea?.why || s.reason;
-      this.words.textContent = label;
+      this.words.textContent = s.plan && !pet.show && !this.life.visitor && !this.life.atelier?.busy
+        ? s.plan.label + (s.plan.unit ? ' ' + s.plan.unit + '/' + s.plan.units : '') : label;
       this.node.dataset.tooltip = '咔咔的家 · ' + label;
       const kit = this.life.shop;
       const next = kit?.remaining?.length ? '还缺' + kit.remaining.join('、') : '材料已备齐';
       this.node.dataset.tooltipDetail = [
-        job && job.step + ' · ' + job.half + '/2',
+        s.plan && !pet.show?.directive ? s.plan.label + (s.plan.unit ? ' · 第 ' + s.plan.unit + ' 组' : '') +
+          ' · 工序 ' + s.plan.stage + '/' + s.plan.total : job && job.step + ' · ' + job.half + '/2',
+        s.plan?.needs?.length && '用料 · ' + s.plan.needs.join('、') + ' · 今日备用材料剩余 ' + s.plan.reserve + ' 份',
         this.life.atelier?.enabled && this.life.creationDetail,
         surprise ? detail : '拖到这里收起作品，点击查看收纳',
         kit?.facility && '下一项工程 · ' + kit.facility +
@@ -189,7 +192,7 @@
         return;
       if (
         !this.node || (state.action === 'shelter' && state.sky === 'rain') ||
-        !['nap', 'make', 'garden', 'tend', 'draw', 'home', 'camp', 'meal', 'music', 'tea', 'shelter', 'christmas'].includes(
+        !['nap', 'make', 'garden', 'tend', 'draw', 'home', 'camp', 'cook', 'meal', 'music', 'tea', 'shelter', 'christmas'].includes(
           state.action,
         )
       )

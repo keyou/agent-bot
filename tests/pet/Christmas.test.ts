@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { christmasDay, christmasFoods, christmasKinds } from "../../src/pet/Christmas.js";
-import { timer } from "../../src/pet/DailyActivities.js";
+import { currentActivity, measureActivities, timer, type Change } from "../../src/pet/DailyActivities.js";
 import { canProduce, exhibits, preserve } from "../../src/pet/Decor.js";
 import { illustration, illustrationKey } from "../../src/pet/Illustrations.js";
 import { advance, createLife, describe, minute } from "../../src/pet/Life.js";
@@ -31,15 +31,15 @@ test("连续十天以备节为主，仍然吃饭、午休、照料菜园和正�
   s.world.pack = [];
   const minutes = new Map<string, number>();
   const jobs = new Set<string>();
-  for (let i = 0; i < 10 * 288; i++) {
-    minutes.set(s.action, (minutes.get(s.action) ?? 0) + 5);
+  for (let i = 0; i < 10 * 1440; i++) {
+    minutes.set(s.action, (minutes.get(s.action) ?? 0) + 1);
     if (s.action === "christmas") {
       const clock = new Date(s.at).getHours();
       expect(clock).toBeGreaterThanOrEqual(7);
       expect(clock).toBeLessThan(22);
       jobs.add(timer(s, s.at).activity);
     }
-    advance(s, s.at + 5 * minute);
+    advance(s, start + (i + 1) * minute);
   }
   expect(jobs.size).toBe(32);
   for (const name of ["煮热可可", "分享热可可", "烘焙树桩蛋糕", "分享树桩蛋糕", "准备圣诞烤鸡", "享用圣诞晚餐"])
@@ -58,6 +58,36 @@ test("连续十天以备节为主，仍然吃饭、午休、照料菜园和正�
     expect(drawing.name).toBe(piece.title);
     expect(drawing.type).toBe("object");
   }
+});
+
+test.each(["sun", "snow", "pack"] as const)("圣诞日程按真实活动计时，备节优先且不被等候占满 · %s", mode => {
+  const s = createLife(start, 3);
+  s.world.here = s.world.home = "town";
+  s.world.pack = mode === "pack" ? [{ type: "mark", kind: "digits", count: 1, at: start }] : [];
+  s.sky = mode === "snow" ? "snow" : "sun";
+  s.forecastAt = start + 2 * day;
+  preserve(s);
+  advance(s, start);
+  const changes: Change[] = [];
+  const initial = timer(s, start);
+  const busy = start + (7 * 60 + 20) * minute;
+  const events = advance(s, start + day, at => changes.push(timer(s, at)), at => at >= busy && at < busy + minute);
+  const { rows, clock } = measureActivities(initial, [...changes, timer(s, start + day)], events);
+  rows.push(currentActivity(clock, start + day));
+  const elapsed = (name: string) => rows.filter(r => r.activity === name).reduce((n, r) => n + r.durationMs, 0) / minute;
+  expect(elapsed("巡视工作台")).toBeLessThanOrEqual(7 * 4.5);
+  expect(elapsed("吃饭")).toBe(45);
+  expect(elapsed("享用圣诞晚餐")).toBe(30);
+  expect(elapsed("睡觉")).toBeGreaterThanOrEqual(8 * 60);
+  expect(elapsed("准备圣诞烤鸡")).toBe(50);
+  expect(elapsed("烘焙树桩蛋糕")).toBe(40);
+  expect(elapsed("陪伴")).toBeLessThan(2.5 * 60);
+  const festive = new Set(events.filter(ev => ev.kind === "christmas").map(ev => ev.activity));
+  const preparation = rows.filter(r => festive.has(r.activity) && !/分享|享用/.test(r.activity));
+  expect(preparation.reduce((n, r) => n + r.durationMs, 0)).toBeGreaterThan(8 * 60 * minute);
+  expect(rows.reduce((n, r) => n + r.durationMs, 0)).toBe(day);
+  expect(rows.some(r => /齿轮|拓印|印章|探险/.test(r.activity))).toBe(false);
+  if (mode === "pack") expect(s.world.pack).toHaveLength(1);
 });
 
 test("工作台工程分两天完成，休息时不赶工，节后自动收起", () => {

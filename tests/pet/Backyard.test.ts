@@ -42,14 +42,14 @@ test("按自然日浇水，同日不能重复，断一天暂停，断两天枯�
 test("宠物在家会自己浇水、播种、收获和做饭", () => {
   const life = createLife(now, 8);
   life.forecastAt = now + 3 * day;
-  advance(life, now + 10 * minute);
+  advance(life, now + 15 * minute);
   expect(life.yard.beds[1].plant?.drinks).toBe(1);
   advance(life, now + day);
   expect(life.yard.beds[2].plant).toBeUndefined();
   deposit(life,"seed",1,now+day);
   for (const bed of life.yard.beds) if (bed.plant) bed.plant.lastWater = now + day;
   Object.assign(life,{action:"home",away:false,paused:undefined,food:80,energy:90,sky:"sun",until:now+day+10*minute});
-  advance(life, now+day+15*minute);
+  advance(life, now+day+25*minute);
   expect(life.yard.beds[2].plant).toBeDefined();
   const bed = life.yard.beds[0];
   bed.plant!.readyAt = now + day - 3 * hour;
@@ -59,10 +59,10 @@ test("宠物在家会自己浇水、播种、收获和做饭", () => {
     paused: undefined,
     food: 80,
     energy: 90,
-    until: now + day + 21*minute,
+    until: now + day + 35*minute,
     icons: 0,
   });
-  advance(life, now + day + 30 * minute);
+  advance(life, now + day + 50 * minute);
   expect(life.yard.pantry.radish).toBe(1);
   expect(cook(life)).toContain("萝卜清汤");
   expect(life.yard.pantry.radish).toBe(0);

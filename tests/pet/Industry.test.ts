@@ -7,7 +7,7 @@ import { scene, StageManager } from "../../src/pet/Scene.js";
 import { backpack, deposit, expire, load, stock, stow, withdraw } from "../../src/pet/Supplies.js";
 import { discover, enterCity } from "../../src/pet/World.js";
 
-const start = Date.UTC(2026, 11, 14, 7);
+const start = Date.UTC(2026, 11, 9, 7);
 const city = "hill";
 const map = scene.parse({
   size: [1200, 800],
@@ -288,17 +288,18 @@ test("加工厂有产量加成，最后一道工序才扣料，缺料不发货",
   const { s, c, next } = setup();
   const station = "a".repeat(24);
   c.pieces[station] = { city, made: start, start, kind: "factory" };
-  c.batches = { gear: 17 };
-  deposit(s, "stone", 1, start);
+  c.batches = { board: 14 };
+  deposit(s, "wood", 2, start);
   const last = next(start)!;
-  expect(last).toMatchObject({ kind: "gear", station, step: 18, total: 18 });
-  withdraw(s, start, "stone");
+  expect(last).toMatchObject({ kind: "board", station, step: 15, total: 15 });
+  withdraw(s, start, "wood", "wood");
   expect(finishChore(s, last, start)).toBe(false);
-  expect(c.batches.gear).toBe(17);
-  deposit(s, "stone", 1, start);
+  expect(c.batches.board).toBe(14);
+  deposit(s, "wood", 2, start);
   expect(finishChore(s, last, start)).toBe(true);
-  expect(stock(s, start)).toMatchObject([{ kind: "gear", count: 2 }]);
-  expect(c.batches.gear).toBe(0);
+  expect(stock(s, start)).toMatchObject([{ kind: "wood", count: 1 }, { kind: "board", count: 2 }]);
+  expect(c.batches.board).toBe(0);
+  expect(next(start + minute)).toBeUndefined();
 });
 
 test("每天一项工程，轮流建造并消耗对应材料，水车促进白天生长", () => {
@@ -323,7 +324,25 @@ test("每天一项工程，轮流建造并消耗对应材料，水车促进白�
   }
 });
 
-test("晴天工作台从早到晚，扣除吃睡后主要在生产，有三餐、午休，入夜停止户外采集", () => {
+test("节前即使仓库满料也不抢建造名额，手上有工作时不派新活", () => {
+  const { s, c, view } = setup();
+  const at = Date.UTC(2026, 11, 16, 9);
+  s.forecastAt = at + 24 * 60 * minute;
+  c.lastSown = at;
+  for (const kind of facilities.build.needs) deposit(s, kind, 1, at);
+  deposit(s, "seed", 2, at);
+  expect(chore(s, city, at, { ...view(at), gap: ["top", 50] }, map)).toBeUndefined();
+  expect(shift(s, at, { stone: () => ({ id: 1, type: "icon" }) })).toBeUndefined();
+  stow(s, { type: "mark", kind: "digits", at, count: 1 });
+  for (const action of ["meal", "nap", "christmas"] as const) {
+    s.action = action;
+    expect(chore(s, city, at, view(at), map)).toBeUndefined();
+  }
+  s.action = "visit";
+  expect(chore(s, city, at, view(at), map)?.op).toBe("unload");
+});
+
+test("晴天按需生产，完成工程后留出休闲时间，有三餐、午休，入夜停止户外采集", () => {
   const { s, view } = setup();
   let end = 0,
     working = 0,
@@ -354,10 +373,12 @@ test("晴天工作台从早到晚，扣除吃睡后主要在生产，有三餐�
     available++;
     if (job) working++;
   }
-  expect(working / available).toBeGreaterThan(0.55);
+  expect(working * 5).toBeGreaterThan(60 * 60);
+  expect(working / available).toBeLessThan(0.5);
   for (const hour of [7, 12, 18]) expect(meals.has(hour)).toBe(true);
-  for (const task of ["wood", "stone", "gear", "board", "sow", "water", "harvest", "feed", "build", "service"])
+  for (const task of ["wood", "stone", "board", "sow", "water", "harvest", "feed", "build"])
     expect(completed.has(task), task).toBe(true);
+  expect(completed.has("gear") || completed.has("service")).toBe(false);
   advance(s, start + 16 * 3600 * 1000);
   expect(s.action).toBe("nap");
 });

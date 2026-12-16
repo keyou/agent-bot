@@ -4,10 +4,11 @@ import { parseHTML } from "linkedom";
 import { expect, test, vi } from "vitest";
 import { survey } from "../../src/pet/City.js";
 import { scene } from "../../src/pet/Scene.js";
+import { fieldSteps } from "../../src/pet/ActivityPlan.js";
 
 const script = ["workspace-pet-rig", "workspace-pet-stage", "workspace-pet-behavior", "workspace-pet-wardrobe", "workspace-pet-shows",
   "workspace-pet-effects", "workspace-pet-letters", "workspace-pet-games", "workspace-pet-world",
-  "workspace-pet-weather", "workspace-pet-garden", "workspace-pet-winter", "physics", "windowsill", "decorations", "blueprint", "program", "piece", "shelf", "landscape", "city", "habitat", "terrain", "workshop", "panel", "life", "workspace-pet"]
+  "workspace-pet-weather", "workspace-pet-garden", "workspace-pet-winter", "physics", "windowsill", "decorations", "routine", "blueprint", "program", "piece", "shelf", "landscape", "city", "habitat", "terrain", "workshop", "panel", "life", "workspace-pet"]
   .map(name => fs.readFileSync(new URL(`../../assets/pet/${name}.js`, import.meta.url), "utf8")).join("\n");
 
 type Position = {x:number;y:number;size:number};
@@ -581,6 +582,103 @@ test("the header reports the pet routine and keeps its menu available while the 
   expect(toggle.isConnected).toBe(false);
 });
 
+test("工序随目标切换，不在路上挥扫帚，重发状态不重复启程", () => {
+  const {pet,document,session,paint,sample}=seasons(true);
+  const bar=document.createElement("header");
+  bar.className="workspace-header";
+  session.app.append(bar);
+  bar.getBoundingClientRect=()=>({left:0,right:800,width:800,height:42,top:0,bottom:42} as DOMRect);
+  const task=document.createElement("button");
+  task.className="session-new-task";
+  session.app.append(task);
+  task.getBoundingClientRect=()=>({left:150,right:250,width:100,height:32,top:120,bottom:152} as DOMRect);
+  const receive=(station:string, op:string)=>pet.life.receive({ life:{
+    action:"christmas", sky:"sun", food:80, energy:85, until:500000,
+    plan:{station,op,unit:1,stage:3,total:12,spanMs:30000,progress:.3,label:"检查按钮"},
+    christmas:{ day:18, job:{kind:"broom", activity:"打扫", id:"tool"} },
+  }});
+  try {
+    pet.typingUntil=Date.now()+90000;
+    receive("edge","inspect");
+    sample(1);
+    sample(4);
+    sample(4.1);
+    expect(pet.perch?.el).toBe(bar);
+    receive("controls","sweep");
+    sample(5);
+    expect(pet.route).toBeTruthy();
+    expect(paint.mock.calls.at(-1)?.[0].act).not.toBe("broom");
+    sample(8);
+    sample(8.1);
+    expect(pet.perch?.el).toBe(task);
+    expect(pet.position.x).toBe(200);
+    expect(pet.position.y).toBeLessThan(120);
+    expect(paint.mock.calls.at(-1)?.[0].act).toBe("broom");
+    receive("controls","inspect");
+    sample(9);
+    expect(pet.route).toBeFalsy();
+    expect(paint.mock.calls.at(-1)?.[0].act).toBe("lens");
+  } finally { pet.dispose(); }
+});
+
+test("挂灯跟随实际线头，顶栏没有空位、输入和切换任务都不会让咔咔回家", () => {
+  const {pet,document,session,composer,paint,sample}=seasons(true);
+  const bar=document.createElement("header");
+  bar.className="workspace-header";
+  session.app.append(bar);
+  let width=800;
+  bar.getBoundingClientRect=()=>({left:0,right:width,width,height:42,top:0,bottom:42} as DOMRect);
+  const control=document.createElement("button");
+  control.getBoundingClientRect=bar.getBoundingClientRect;
+  bar.append(control);
+  const base={action:"christmas",sky:"cloud",food:72,energy:81,until:4000};
+  const hang=(index:number,progress:number)=>pet.life.receive({life:{...base,christmas:{
+    day:18,decorations:{done:index,total:20,parts:{lights:index/8}},
+    job:{kind:"bauble",activity:"悬挂顶栏彩灯",id:"lamp",install:{area:"lights",index,progress,total:8}},
+  }}});
+  const check=(fraction:number)=>{
+    expect(pet.perch?.kind).toBe("trim");
+    const pose=paint.mock.calls.at(-1)?.[0];
+    expect(pose).toMatchObject({act:"festive",bulb:true});
+    const {x,y,size}=pet.position;
+    const t=fraction*Math.ceil((width-12)/62)%1;
+    expect(Math.abs(x+size*pose.grip.x-(6+(width-12)*fraction))).toBeLessThan(1);
+    expect(Math.abs(y+size*pose.grip.y-(39+26*t*(1-t)))).toBeLessThan(.5);
+  };
+  try {
+    Object.defineProperty(document,"activeElement",{value:composer,configurable:true});
+    pet.typingUntil=Date.now()+90000;
+    hang(2,.5);
+    sample(10);
+    expect(pet.route).toBeTruthy();
+    expect(paint.mock.calls.at(-1)?.[0].act).not.toBe("festive");
+    sample(13);
+    sample(13.1);
+    check(2.5/8);
+    session.task.id="another";
+    pet.life.locationChanged();
+    hang(2,.75);
+    sample(14);
+    check(2.75/8);
+    width=390;
+    hang(2,.75);
+    sample(15);
+    check(2.75/8);
+    pet.life.receive({life:{...base,christmas:{day:18,decorations:{done:3,total:20,parts:{lights:3/8}},
+      job:{kind:"wreath",activity:"装点输入框",install:{area:"composer",index:0,progress:.5,total:4}}}}});
+    sample(16);
+    expect(pet.route).toBeTruthy();
+    sample(19);
+    sample(19.1);
+    expect(pet.position.x).toBeCloseTo(60+19+(680-38)/8-28*.35,0);
+    expect(pet.position.y).toBeGreaterThan(450);
+    expect(paint.mock.calls.at(-1)?.[0]).toMatchObject({act:"festive",bulb:true});
+    pet.life.receive({life:{...base,action:"home"}});
+    sample(20);
+    expect(pet.perch?.kind).not.toBe("trim");
+  } finally { pet.dispose(); }
+});
+
 test("工作台装扮只依附固定边界，换任务复用，关闭、节后与退出时移除", () => {
   const {pet,document,session}=fixture(false,true);
   const bar=document.createElement("header");
@@ -609,6 +707,50 @@ test("工作台装扮只依附固定边界，换任务复用，关闭、节后�
     pet.life.receive({life});
   } finally { pet.dispose(); }
   expect(layer()).toBeNull();
+});
+
+test("装修沿用圣诞奇遇的三灯短弧和错峰光晕，续装不挪灯，奇遇不重复挂灯",()=>{
+  const {pet,document,session,launch}=seasons(true);
+  const bar=document.createElement("header");
+  bar.className="workspace-header";
+  session.app.append(bar);
+  bar.getBoundingClientRect=()=>({left:0,right:800,width:800,height:42,top:0,bottom:42} as DOMRect);
+  const install=(lights:number,composer=0,prefs?:{revision:number;showDecorations:boolean})=>pet.life.receive({prefs,life:{
+    action:"home",sky:"cloud",food:72,energy:81,until:4000,
+    christmas:{day:18,decorations:{done:8*lights+4*composer,total:20,parts:{lights,composer}}},
+  }});
+  const lamps=()=>[...document.querySelectorAll(".pet-garland ellipse")].map(n=>
+    ["cx","cy","rx","ry","fill"].map(k=>k==="fill"?n.getAttribute(k):Number(n.getAttribute(k))));
+  try {
+    launch("christmas");
+    const dot=vi.fn();
+    const sky=pet.world.sky as Season & {aurora(t:number):void};
+    Object.assign(sky,{surfaces:[{l:6,r:794,y:42}],dot,glow:vi.fn()});
+    sky.aurora(0);
+    const original=dot.mock.calls.slice();
+    expect(original).toHaveLength(3*Math.ceil(788/62));
+    install(.5);
+    expect(lamps()).toEqual(original.slice(0,20));
+    dot.mockClear();
+    sky.aurora(1);
+    expect(dot.mock.calls.length).toBeGreaterThan(0);
+    expect(dot.mock.calls.every(([x])=>x>400)).toBe(true);
+    install(1,1);
+    const rows=document.querySelectorAll(".pet-garland");
+    expect(rows).toHaveLength(2);
+    expect(lamps().slice(0,original.length)).toEqual(original);
+    for(const row of rows) {
+      const glows=row.querySelectorAll<SVGElement>(".pet-wick");
+      expect(glows.length).toBe(row.querySelectorAll("ellipse").length);
+      expect(new Set([...glows].map(n=>n.style.animationDelay)).size).toBeGreaterThan(2);
+    }
+    dot.mockClear();
+    sky.aurora(2);
+    expect(dot).not.toHaveBeenCalled();
+    install(1,1,{showDecorations:false,revision:2});
+    sky.aurora(3);
+    expect(dot.mock.calls).toEqual(original);
+  }finally{pet.dispose();}
 });
 
 test("显示设置独立控制各层显示，跨页面同步且恢复原作品和效果强度",async()=>{
@@ -2466,6 +2608,66 @@ test("咔咔的家允许直接滑动，长按才能拖走作品，取消手势�
   } finally { pet.dispose();vi.useRealTimers(); }
 });
 
+test("拖放立即停在落点，刷新和旧快照不回跳，保存失败时恢复，收纳立即生效",async()=>{
+  const {document,session,pet}=fixture(false,true);
+  const bar=document.createElement("header");
+  bar.className="workspace-header";
+  session.app.append(bar);
+  Object.defineProperties(bar,{clientWidth:{value:800},clientHeight:{value:42}});
+  bar.getBoundingClientRect=()=>({left:0,right:800,width:800,height:42,top:0,bottom:42} as DOMRect);
+  Object.assign(document,{elementFromPoint:()=>bar});
+  const api=pet.life as typeof pet.life & {
+    request(cmd:unknown):Promise<unknown>; resume():void;
+    shelf:{refresh():void;placed:Map<string,Position>};
+  };
+  const snapshot=(revision:number,mount?:unknown)=>({
+    life:{action:"home",sky:"sun",food:63,energy:64,until:1234,label:"小屋"},
+    local:{id:"here",revision,exhibits:mount?[{id:"tree",kind:"yuleTree",type:"object",at:1,remaining:3600000,mount,moved:true}]:[]},
+  });
+  try {
+    const original=snapshot(1,["top",250000,500000]);
+    api.receive(original);
+    const request=vi.spyOn(api,"request");
+    vi.spyOn(api,"resume").mockImplementation(()=>{});
+    const tree=document.querySelector<HTMLButtonElement>(".pet-piece")!;
+    const drag=(from:number,to:number)=>{
+      tree.onpointerdown!({button:0,pointerId:1,clientX:from,clientY:21,
+        preventDefault:vi.fn(),stopPropagation:vi.fn()} as unknown as PointerEvent);
+      for(const type of ["pointermove","pointerup"])
+        tree.dispatchEvent(Object.assign(new document.defaultView!.Event(type),{pointerId:1,clientX:to,clientY:21}));
+    };
+    const check=(x:number)=>{
+      expect(tree.isConnected).toBe(true);
+      expect(tree.style.left).toBe(x+"px");
+      expect(api.shelf.placed.get("tree")?.x).toBe(x);
+    };
+    const settle=()=>new Promise<void>(resolve=>setImmediate(resolve));
+    request.mockResolvedValueOnce(snapshot(2,["top",600000,500000]));
+    drag(200,480);
+    check(480);
+    api.receive(original);
+    api.shelf.refresh();
+    check(480);
+    await settle();
+    check(480);
+    request.mockRejectedValueOnce(new Error("作品发生了变化"));
+    drag(480,610);
+    check(610);
+    await settle();
+    check(480);
+    drag(480,1);
+    check(480);
+    expect(request).toHaveBeenCalledTimes(2);
+    document.querySelector<HTMLElement>(".pet-sill")!.getBoundingClientRect=()=>
+      ({left:640,right:720,width:80,height:42,top:0,bottom:42} as DOMRect);
+    request.mockResolvedValueOnce(snapshot(3));
+    drag(480,690);
+    expect(tree.isConnected).toBe(false);
+    await settle();
+    expect(document.querySelector(".pet-piece")).toBeNull();
+  } finally {pet.dispose()}
+});
+
 test("手动摆放不吸附到工具栏格子，保留相对坐标并避开控件和其他作品",()=>{
   const {document,session,pet}=fixture(false,true);
   try {
@@ -2826,6 +3028,44 @@ test.each(["trail", "fruit", "young", "removed", "covered", "stored", "receipt"]
     } finally { pet.dispose(); }
   },
 );
+
+test("工序脚本在同一株幼苗分三次浇水，目标消失时收工也不能提交成功", async () => {
+  const {pet,document,session}=fixture(false,true);
+  try {
+    await Promise.resolve();
+    const bar=document.createElement("header");
+    bar.className="workspace-header";
+    session.app.append(bar);
+    Object.defineProperties(bar,{clientWidth:{value:800},clientHeight:{value:42}});
+    bar.getBoundingClientRect=()=>({left:0,right:800,width:800,height:42,top:0,bottom:42} as DOMRect);
+    const plant="c".repeat(24);
+    const life={action:"home",sky:"sun",food:72,energy:81,until:4000};
+    const local={id:"here",revision:4,exhibits:[{id:plant,type:"plant",kind:"bloom",progress:.6,wear:0,at:1,remaining:7200000,mount:["top",650]}]};
+    const cue={id:"water",index:0,op:"water",label:"给花浇水",steps:fieldSteps("water"),
+      job:{plant,op:"water",kind:"bloom",city:"here",revision:4}};
+    pet.tick(100);
+    pet.life.receive({life,local,cue});
+    const button=document.querySelector(".pet-piece")!;
+    Object.assign(button,{matches:()=>false});
+    pet.explore();
+    const show=pet.show!;
+    expect(show.duration).toBeGreaterThan(20);
+    expect(show.duration).toBeLessThan(90);
+    const work=show.script.steps.filter(x=>x.id==="fieldWork");
+    expect(work).toHaveLength(7);
+    for (const step of work.slice(2,5)) {
+      const pose={clock:show.start+step.start+step.duration*.5};
+      expect(show.sample(pose)).toBeTruthy();
+      expect(pose).toMatchObject({act:"watering"});
+    }
+    button.remove();
+    pet.clock=show.start+show.duration;
+    pet.tick(140);
+    expect(session.fetch).toHaveBeenCalledWith("/pet", expect.objectContaining({
+      body:expect.objectContaining({op:"played",id:"water",ok:false}),
+    }));
+  } finally {pet.dispose();}
+});
 
 test.each(["removed","covered","moved","missing","faded"])("咔咔只朝任务指定的可见花盆浇水，失去目标时不结算 · %s", async (change) => {
   const {pet,document,session}=fixture(false,true);

@@ -3,12 +3,13 @@ import { equipped, picked, standingTree } from "./Decor.js";
 import { deposit, gather, type Material, stock, withdraw } from "./Supplies.js";
 import { conditions } from "./Weather.js";
 import { localTime } from "./LocalTime.js";
+import { christmasDay } from "./Christmas.js";
 
 export const facilities = {
   build: { name: "林间木屋", needs: ["wood", "wood", "stone"] },
   farm: { name: "丰收农场", needs: ["board", "wood", "stone"] },
-  factory: { name: "齿轮加工厂", needs: ["board", "gear", "stone"] },
-  pump: { name: "灌溉水车", needs: ["gear", "gear", "board"] },
+  factory: { name: "农场加工坊", needs: ["board", "board", "stone"] },
+  pump: { name: "灌溉水车", needs: ["wood", "board", "board"] },
   mill: { name: "田边风车", needs: ["wood", "stone", "herb"] },
 } satisfies Record<string, { name: string; needs: Material[] }>;
 export type Facility = keyof typeof facilities;
@@ -19,14 +20,7 @@ export const orders = {
   stone: { name: "采石", steps: 18, input: [], phases: ["寻找矿脉", "开凿矿石", "分拣石料"] },
   wood: { name: "伐木", steps: 15, input: [], phases: ["锯开树皮", "锯切树干", "伐倒取材"] },
   board: { name: "制板", steps: 15, input: ["wood"], phases: ["量取尺寸", "刨平木板", "打磨边角"] },
-  gear: { name: "制齿轮", steps: 18, input: ["stone"], phases: ["打磨轮坯", "切削轮齿", "校准齿轮"] },
   fodder: { name: "制饲料", steps: 9, input: ["grass"], phases: ["挑选牧草", "切碎拌匀", "分装饲料"] },
-  service: {
-    name: "检修工具",
-    steps: 12,
-    input: ["board", "gear"],
-    phases: ["更换木柄", "安装传动轮", "校准工具"],
-  },
 } satisfies Record<string, { name: string; steps: number; input: Material[]; phases: string[] }>;
 export type Product = keyof typeof orders;
 const surveys = orders.stone.steps / orders.stone.phases.length;
@@ -61,6 +55,7 @@ export function onDuty(s: Life, at: number) {
   return (
     clock.hour >= 7 &&
     clock.hour < 21 &&
+    !christmasDay(clock.date) &&
     !shelter &&
     !s.paused &&
     s.energy >= 24 &&
@@ -92,9 +87,7 @@ export function shift(
   const order = (kind: Product) => {
     const recipe = orders[kind];
     const raw = kind === "stone" || kind === "wood";
-    if (kind === "service") {
-      if ((c.servicedUntil ?? 0) > at || recipe.input.some((k) => spare(k) < 1)) return;
-    } else if (recipe.input.some((k) => !have(k)) || have(kind) >= (kind === "fodder" ? 4 : 6)) return;
+    if (recipe.input.some((k) => !have(k)) || have(kind) >= (kind === "fodder" ? 4 : 6)) return;
     const step = done(kind) + 1;
     const total = recipe.steps;
     const searching = kind === "stone" && step <= surveys;
@@ -115,7 +108,7 @@ export function shift(
       const samples = equipped(s, "magic", at) ? 2 : 1;
       prospect = { type: source.type, found: Math.random() < samples / (surveys - step + 1) };
     }
-    const purpose = kind !== "service" && needed.includes(kind) ? facilities[design].name : recipe.name;
+    const purpose = needed.includes(kind) ? facilities[design].name : recipe.name;
     const progress = kind === "stone" ? ((step - 1) % surveys + 1) + "/" + surveys : step + "/" + total;
     return {
       op: "shift" as const,
@@ -130,16 +123,14 @@ export function shift(
       label: purpose + " · " + recipe.phases[phase] + " " + progress,
     };
   };
-  const queue: (Material | Product)[] = [...(priority ? [priority] : []), ...needed];
-  if (!have("fodder") && have("grass") > 1) queue.push("fodder");
-  queue.push("service");
-  const all = (Object.keys(orders) as Product[]).filter((k) => k !== "service");
-  queue.push(...all.sort((a, b) => done(b) - done(a) || have(a) - have(b)));
+  const queue: Material[] = [...(priority ? [priority] : []), ...needed];
+  if (needed.includes("board") && spare("wood") <= 0) queue.unshift("wood");
+  if (!have("fodder") && have("grass") > 1) queue.unshift("fodder");
   for (const k of new Set(queue)) {
     if (!Object.hasOwn(orders, k)) continue;
     const kind = k as Product;
     const input = orders[kind].input[0];
-    if (input && spare(input) <= 0 && k !== "service" && !needed.includes(k)) continue;
+    if (input && spare(input) <= 0) continue;
     const job = order(kind);
     if (job) return job;
   }
@@ -161,11 +152,8 @@ export function finishShift(s: Life, job: Shift, at: number) {
       c.lastGather = at;
     } else {
       if (!withdraw(s, at, ...recipe.input)) return false;
-      if (job.kind === "service") c.servicedUntil = at + 90 * 60000;
-      else {
-        const dried = job.kind === "fodder" && equipped(s, "swing", at);
-        deposit(s, job.kind, 1 + Number(!!job.station) + Number(dried), at);
-      }
+      const dried = job.kind === "fodder" && equipped(s, "swing", at);
+      deposit(s, job.kind, 1 + Number(!!job.station) + Number(dried), at);
     }
   } else if (recipe.input.some((k) => !stock(s, at).some((p) => p.kind === k))) return false;
   if (tree) {
@@ -173,7 +161,7 @@ export function finishShift(s: Life, job: Shift, at: number) {
   } else (c.batches ??= {})[job.kind] = job.step === recipe.steps ? 0 : job.prospect?.found ? surveys : job.step;
   c.lastBatch = at;
   const lit = conditions(s, at).night && (equipped(s, "lantern", at) || equipped(s, "yuleTree", at));
-  s.stamina = (s.stamina ?? 90) - ((c.servicedUntil ?? 0) > at || lit ? 0.25 : 0.5);
+  s.stamina = (s.stamina ?? 90) - (lit ? 0.25 : 0.5);
   if (job.step === recipe.steps && equipped(s, "tent", at)) s.stamina = Math.min(100, s.stamina + 1);
   if (job.step % 8 === 0) s.energy--;
   if (job.step % 6 === 0) s.food--;

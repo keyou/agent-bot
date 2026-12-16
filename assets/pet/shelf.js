@@ -23,8 +23,8 @@
   const details = {
     swing: '每批饲料多做 1 份', bridge: '每次浇水额外推进 4 分钟的生长',
     pump: '白天不寒冷时加快生长', snowman: '每次浇水额外推进 2 分钟的生长',
-    cart: '采收、伐木或采矿时每趟多带 1 份物资', factory: '在厂里加工时每批多产 1 份',
-    lantern: '夜间加工的体力消耗减半，与工具检修取其一', magic: '每次勘探发现矿脉的概率翻倍',
+    cart: '采收、伐木或采矿时每趟多带 1 份物资', factory: '在加工坊里每批多产 1 份',
+    lantern: '夜间加工的体力消耗减半', magic: '每次勘探发现矿脉的概率翻倍',
     tent: '每完成一批采集或加工恢复 1 点体力', letter: '每次采收水果或蔬菜时留 1 颗种子入库',
     build: '坏天气下喂食，动物多饱 30 分钟', mill: '采收多 1 份，同类增产效果不叠加',
   };
@@ -567,6 +567,7 @@
       this.close();
       this.bindings.clear();
       this.seenPorts.clear();
+      this.pending = null;
       this.items = [];
       this.city = null;
       this.all = null;
@@ -609,6 +610,18 @@
         else this.reloadWorks = true;
       }
     }
+    // Keep an unconfirmed drop above the last server snapshot, including during
+    // scroll, resize and a poll started before the pointer was released.
+    layoutItems() {
+      const move = this.pending;
+      if (!move || move.version !== this.version) return this.items;
+      const items = this.items.filter(item => item.id !== move.id);
+      if (move.target) {
+        const item = this.items.find(item => item.id === move.id) || move.source;
+        items.push({ ...item, mount: move.target, moved: true, nearby: false, remaining: item.remaining || 3600000 });
+      }
+      return items;
+    }
     refresh(survey = false) {
       if (this.city === null || this.city !== this.life.city) return this.clear();
       if (this.pet.piecesHidden) {
@@ -617,6 +630,7 @@
         return;
       }
       if (this.drag) return;
+      const items = this.layoutItems();
       const app = this.pet.app;
       const panels = floatingBounds(app);
       const slots = vacancies(app, panels);
@@ -637,7 +651,7 @@
         survey = true;
       }
       const anchored = new Map();
-      for (const item of this.items) {
+      for (const item of items) {
         const mark =
           item.remaining &&
           !item.moved &&
@@ -663,14 +677,14 @@
         );
       }
       if (survey) {
-        const occupied = this.items.flatMap(i => {
+        const occupied = items.flatMap(i => {
           const p = this.placed.get(i.id);
           return p && (i.mount || this.bindings.has('auto:' + i.id)) ? [p] : [];
         });
         slots.unshift(...openings(scroll, occupied));
       }
-      const { placed, free } = layout(this.items, slots, scroll, anchored, this.placed, this.bindings);
-      this.follows = anchored.size > 0 || this.items.some((item) => {
+      const { placed, free } = layout(items, slots, scroll, anchored, this.placed, this.bindings);
+      this.follows = anchored.size > 0 || items.some((item) => {
         const mount = item.mount || this.bindings.get('auto:' + item.id);
         return item.remaining && mount?.length > 2 && mount[0] !== 'top';
       });
@@ -696,7 +710,7 @@
           button.remove();
           this.buttons.delete(id);
         }
-      for (const item of this.items) {
+      for (const item of items) {
         const slot = placed.get(item.id);
         if (!slot) continue;
         let b = this.buttons.get(item.id);
@@ -721,7 +735,7 @@
             { passive: false },
           );
           b.onclick = (e) => {
-            if (!e.detail) this.save(item.id, null);
+            if (!e.detail) this.save(item, null);
           };
           this.buttons.set(item.id, b);
         }
@@ -948,7 +962,7 @@
             this.updateElapsed();
           } else {
             time.textContent = durationMs == null || (untimed && untimed === count && !durationMs)
-              ? '未计时' : prefix + elapsed(durationMs);
+              ? '未计时' : durationMs === 0 ? '仅计次数' : prefix + elapsed(durationMs);
           }
         }
       }
@@ -986,7 +1000,10 @@
         banner.querySelector('canvas').hidden = !job;
         banner.querySelector('svg').toggleAttribute('hidden', !!job);
         banner.querySelector('strong').textContent = title;
-        banner.querySelector('span').textContent = job ? job.activity + ' · ' + job.step + ' (' + job.half + '/2)'
+        const plan = this.life.state.plan;
+        banner.querySelector('span').textContent = job && plan
+          ? job.activity + ' · ' + plan.label + ' (' + plan.stage + '/' + plan.total + ')'
+          : job ? job.activity + ' · ' + job.step + ' (' + job.half + '/2)'
           : day < 25 ? '距离圣诞节还有 ' + (25 - day) + ' 天' : '窗台上的灯，今晚为你亮着';
         const trim = season.decorations;
         banner.querySelector('small').textContent = trim && this.life.pet.effectValues.showDecorations
@@ -1158,7 +1175,7 @@
         if (this.pet.piecesHidden) return;
         this.refresh(true);
         const slot = availableSpot(this.free, this.placed, footprint(item), item) || this.placed.get(item.id);
-        if (slot) this.save(item.id, slot.mount, true);
+        if (slot) this.save(item, slot.mount, true);
       };
     }
     thumbnail(b, item, defer = false) {
@@ -1220,26 +1237,33 @@
         if (!this.pet.abort.signal.aborted) this.life.resume();
       }
     }
-    async save(id, target, restart = false) {
+    async save(source, target, restart = false) {
       if (this.pending || this.city !== this.life.city) return;
-      this.pending = true;
+      const { id } = source;
+      const move = this.pending = { id, source, target, version: this.version };
       const city = this.city;
       try {
+        const button = this.buttons.get(id);
+        if (button?.motion) button.motion.dx = 0;
+        this.refresh();
         const slot = target && target.length > 2 && resolve(this.scroll, target);
         const point = slot ? [round(slot.x * precision / window.innerWidth), round(slot.y * precision / window.innerHeight)] : undefined;
         const data = await this.life.request({ op: 'arrange', id, target, point, restart, version: this.version });
-        if (this.pet.abort.signal.aborted || this.life.city !== city || data.local?.id !== city) return;
+        if (this.pending !== move || this.pet.abort.signal.aborted || this.life.city !== city || data.local?.id !== city) return;
         this.life.receive(data);
         this.life.terrain.invalidate();
         this.close();
       } catch (err) {
-        if (!this.pet.abort.signal.aborted && this.life.city === city) {
+        if (this.pending === move && !this.pet.abort.signal.aborted && this.life.city === city) {
           this.pet.notices.set(null, { title: err.message, label: '', lamp: '#f5bb64' });
           this.pet.showNotices();
           this.life.resume();
         }
       } finally {
-        this.pending = false;
+        if (this.pending === move) {
+          this.pending = null;
+          if (this.version === move.version) this.refresh();
+        }
       }
     }
     clearSpace(row) {
@@ -1425,7 +1449,7 @@
         drag.home = box?.width > 0 && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
         home?.classList.toggle('is-drop', !!drag.home);
         // Hit-test the live DOM on every move, remeasure the panes on release.
-        drag.target = drag.home ? null : this.dropAt(round(x), round(y), id, this.scroll);
+        drag.target = drag.home ? null : this.dropAt(round(x), round(y), id, p.type === 'pointerup' ? undefined : this.scroll);
         center(drag.b, drag.target || { x, y, height: size, width: footprint(item) });
         drag.b.classList.toggle('is-blocked', !drag.home && !drag.target);
       };
@@ -1433,14 +1457,11 @@
       on('pointerup', (p) => {
         move(p);
         if (this.drag !== drag) return;
-        const { active, home: store } = drag;
+        const { home: store, target } = drag;
         this.cancel(true);
-        this.refresh();
-        if (store && !fromStorage) this.save(id, null);
-        else if (active && !store) {
-          const spot = this.dropAt(round(p.clientX), round(p.clientY), id, this.scroll);
-          if (spot) this.save(id, spot.mount, fromStorage);
-        }
+        if (store && !fromStorage) this.save(item, null);
+        else if (target) this.save(item, target.mount, fromStorage);
+        else this.refresh();
       });
       on('pointercancel', () => {
         this.cancel();
@@ -1473,7 +1494,7 @@
       d.b.classList.remove('is-carrying', 'is-blocked');
       this.life.sill.node?.classList.remove('is-receiving', 'is-drop');
       const origin = this.placed.get(d.b.dataset.piece);
-      if (origin) center(d.b, origin);
+      if (!released && origin) center(d.b, origin);
     }
     // An animal can pass in front of a creation, but can't settle on top of it.
     passing(slot, dx, id) {
@@ -1552,7 +1573,7 @@
         const b = this.buttons.get(item.id);
         if (!b) continue;
         const show = this.pet.show, job = show?.directive?.job;
-        if (b.motion) {
+        if (b.motion && this.pending?.id !== item.id) {
           this.walk(item, b, weather, t, dt);
           const step = show?.step;
           const bite = job?.animal === item.id && step?.id === 'offerFood'

@@ -16,7 +16,7 @@ export const shows = {
 };
 
 const names: Record<Life["action"], string> = {
-  christmas: "准备圣诞节",
+  christmas: "准备圣诞节", cook: "备餐",
   work: "清点物资", duty: "巡视工作台", home: "整理背包", visit: "陪伴", nap: "睡觉", camp: "露营",
   shelter: "躲避坏天气", tea: "下午茶", music: "听音乐", meal: "吃饭", snowman: "堆雪人",
   make: "制作礼物", draw: "画画", craft: "制作手工", garden: "照料窗边的花", tend: "照料菜苗",
@@ -29,9 +29,10 @@ export interface ActivityTimer {
   since: number;
   zone?: string;
   busyMs?: number;
+  busyUntil?: number;
 }
 export type Change = ActivityTimer & { reset?: boolean };
-export type Receipt = Pick<Fact, "at" | "activity" | "startedAt" | "progress" | "phase">;
+export type Receipt = Pick<Fact, "at" | "activity" | "startedAt" | "progress" | "phase" | "splitAt">;
 export interface ActivityRow {
   date: string;
   activity: string;
@@ -69,9 +70,26 @@ export function measureActivities(initial: ActivityTimer, changes: Change[], rec
   let clock = initial;
   const rows: ActivityRow[] = [];
   const settled = new Set<Receipt>();
+  // Allocate the foreground once, before closing any interval it crosses.
+  // Earlier saves have already settled everything before initial.since.
+  let through = Math.max(initial.since, initial.busyUntil ?? 0);
+  const spans = receipts.filter(r => r.startedAt !== undefined && (r.activity || r.phase))
+    .sort((a, b) => a.at - b.at).map(receipt => {
+      const start = Math.min(receipt.at, Math.max(through, receipt.startedAt!));
+      through = Math.max(through, receipt.at);
+      return { start, end: receipt.at, receipt };
+    });
+  const occupy = (until: number) => {
+    for (const { start, end } of spans) {
+      const from = Math.max(start, clock.since, clock.busyUntil ?? 0);
+      const to = Math.min(until, end);
+      if (to > from) clock = { ...clock, busyUntil: to, busyMs: (clock.busyMs ?? 0) + to - from };
+    }
+  };
   const finish = (at: number, activity = clock.activity) => {
+    occupy(at);
     const row = currentActivity(clock, at);
-    if (row.durationMs) rows.push({ ...row, activity });
+    if (row.durationMs || activity === "外出探险") rows.push({ ...row, activity });
   };
   for (const next of changes) {
     const at = next.since;
@@ -99,24 +117,30 @@ export function measureActivities(initial: ActivityTimer, changes: Change[], rec
       clock = next;
     }
   }
-  for (const r of receipts) {
-    if (settled.has(r) || (!r.activity && !r.progress)) continue;
-    const labels = Array.isArray(r.activity) ? [...r.activity] : r.activity ? [r.activity] : [];
-    if (r.phase) labels.push(r.phase);
-    const end = r.at;
-    let start = Math.min(end, r.startedAt ?? end);
-    // Work on a page takes the place of the underlying idle pose.
-    if (start < end && end > clock.since && clock.activity !== "外出探险" && clock.activity !== "旅行") {
-      clock = { ...clock, busyMs: (clock.busyMs ?? 0) + end - Math.max(start, clock.since) };
-    }
+  occupy(Infinity);
+  const record = (activity: string, start: number, end: number) => {
     do {
       const date = day(start, clock.zone);
       const stop = date === day(end, clock.zone) ? end : nextDay(start, end, clock.zone);
-      const durationMs = stop - start;
-      for (const activity of labels) rows.push({ date, activity, count: 1, durationMs });
-      if (r.progress && durationMs) rows.push({ date, activity: r.progress, count: 0, durationMs });
+      rows.push({ date, activity, count: 1, durationMs: stop - start });
       start = stop;
     } while (start < end);
+  };
+  for (const r of receipts) {
+    if (settled.has(r) || (!r.activity && !r.phase)) continue;
+    const labels = Array.isArray(r.activity) ? r.activity : r.activity ? [r.activity] : [];
+    let start = spans.find(s => s.receipt === r)?.start ?? r.at;
+    // Batches are counted on delivery. Only their operations own elapsed time.
+    if (r.phase) {
+      record(r.phase, start, r.at);
+      start = r.at;
+    }
+    for (const [i, label] of labels.entries()) {
+      const stop = i === labels.length - 1 ? r.at :
+        Math.max(start, Math.min(r.at, r.splitAt ?? start + Math.floor((r.at - start) / (labels.length - i))));
+      record(label, start, stop);
+      start = stop;
+    }
   }
   return { clock, rows };
 }

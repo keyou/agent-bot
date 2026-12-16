@@ -369,7 +369,7 @@
       scene.path([[-4,-6],[4,-6],[3,-3],[9,6,-9,6,-3,-3],[-4,-6]], '#975b2c', 1, '#ffca71');
       scene.path([[-3,-3],[3,-3]], '#bc632c', 1.6);
       scene.dot(0,1,1.7,2.2,'#599648');
-    } else if (kind === 'gear' || kind === 'service') {
+    } else if (kind === 'gear') {
       cog(c,0,0,0,7);
     } else if (kind === 'fodder') {
       scene.path([[-5,-4],[5,-4],[6,5],[-6,5],[-5,-4]],wood,1,'#f4bd64');
@@ -397,6 +397,52 @@
     }
     c.restore();
   }
+  // Replay the completed furrows while working the next one. The live target
+  // must still exist, including on the last frame before the server receipt.
+  atom('fieldWork', (scene, { a, p, u, step }) => {
+    const { plot, cue } = scene.plan, soil = plot.target();
+    if (!soil) return null;
+    const { op, unit } = step, d = plot.dir, bed = cue.job.op === 'sow';
+    const stride = bed ? min(17, (soil.width || 30) / 3) : 4;
+    const row = unit || (op === 'tidy' || step.review ? 4 : 0);
+    const x = soil.x + (row-2)*stride*d, y = soil.y + 10;
+    const hand = a.x+d*13;
+    p.act = op === 'inspect' ? 'lens' : 'carry';
+    p.faceLeft = d < 0;
+    p.lookX = d;
+    p.lookY = .75;
+    p.lean = d * (.06 + .11*arc(u));
+    if (bed) for (let i=1; i<=3; i++) {
+      const xx = soil.x+(i-2)*stride*d;
+      if (i>row) break;
+      const dug = i===row && op==='dig' ? ramp(u,0,.8) : 1;
+      scene.dot(xx,y,stride*.61*dug,3*dug,i<row?'#794833':'#b87147');
+      if (i<row || op==='water') for (const side of [-1,1]) {
+        const height = i<row ? 1 : ramp(u,.5,1);
+        scene.path([[xx,y],[xx,y-5*height,xx+side*4*height,y-6*height]],'#97dc70',2.2);
+      }
+    }
+    if (op==='dig') {
+      const tip = y-9+10*abs(sin(u*PI*3));
+      scene.path([[hand,a.y+2],[x,tip]],wood,2.5);
+      scene.path([[x-3,tip-1],[x+3,tip+1]],'#e4f8fe',3);
+    } else if (op==='sow') {
+      for (let i=0; i<3; i++) {
+        const t = ramp(u,.18*i,.52+.18*i);
+        scene.dot(mix(hand,x+i*2-2,t),mix(a.y+4,y,t)-10*arc(t),1.5,1.1,cream);
+      }
+    } else if (op==='water') return scene.water(a,p,x,y,u);
+    else if (op==='pick') {
+      const t=ramp(u,.16,.85);
+      produce(scene,mix(x,hand,t),mix(y-10,a.y+4,t)-14*arc(t),min(1,u*6,6*(1-u)));
+    } else if (op==='tidy' || op==='fetch') {
+      const t=op==='tidy' ? u : 1-u;
+      scene.path([[hand,a.y+8],[hand+d*6,a.y-8+15*t]],cream,2);
+      scene.dot(hand+d*6,a.y-8+15*t,3,2,'#83caea');
+      scene.path([[hand-5,a.y+8],[hand+5,a.y+8]],wood,6);
+    }
+    return a;
+  });
   atom('sowPlot', (scene, { a, p, u }) => {
     const { plot } = scene.plan, soil = plot.target();
     if (!soil) return null;
@@ -655,8 +701,6 @@
       scene.path([[x-6,y-4],[x+6,y-4]],wood,7);
       scene.dot(x+6,y-4,3.1,3.5,cream,'#9e582d',.8);
       scene.dot(x+6,y-4,1.4,1.6,wood);
-    } else if (kind==='gear'||kind==='service') {
-      cog(c,x,y-6,step.strokes*u*PI/4,7);
     } else {
       for (let i=-3;i<=3;i++) scene.path([[x,y-2],[x+i*2,y-10-abs(i)]],i%2?'#62b647':'#cce672',2);
       scene.path([[x-8,y-7],[x+8,y-7],[x+5,y],[x-5,y]],wood,1,'#de965a');
@@ -687,6 +731,15 @@
     compose(s) {
       const { plot, destination, cue } = s.plan;
       s.suit.hat = ['shift','build'].includes(cue.op) ? 'builder' : 'explorer';
+      if (cue.steps?.length) {
+        const home = s.stage.pet.life.shelf.farmTarget(cue.job, 'home');
+        for (const part of cue.steps) {
+          s.move(part.op === 'fetch' && home ? home : plot);
+          if (s.cancelled) return;
+          s.add('fieldWork', part.seconds, { ...part, review: part === cue.steps.at(-2) });
+        }
+        return;
+      }
       s.move(plot);
       if (s.cancelled) return;
       if (cue.op === 'unload') {
@@ -718,14 +771,15 @@
         s.add('pose',2.4,{act:'lens'});
         return s.add(cue.op === 'water' ? 'waterPlot' : 'sowPlot', cue.op === 'water' ? 5 : 8);
       }
-      s.add('pickFood', 1.6);
+      s.add('pose', 2.5, {act:'lens'});
+      s.add('pickFood', cue.op === 'feed' ? 5 : 2.5);
       const first = s.steps.length;
       s.move(destination);
       if (s.cancelled) return;
       for (const step of s.steps.slice(first)) {
         step.cargo = (scene, pos, { dir }) => produce(scene, pos.x + dir * 15, pos.y + 6, 1);
       }
-      if (cue.job.op === 'feed') s.add('offerFood', 2.6);
+      if (cue.job.op === 'feed') s.add('offerFood', 8);
       else s.add('putAway', cue.op === 'build' ? 16 : 1.5);
     },
   });

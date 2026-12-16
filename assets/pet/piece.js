@@ -7,7 +7,7 @@
     plant: '果树',
     build: '林间木屋',
     farm: '丰收农场',
-    factory: '齿轮加工厂',
+    factory: '农场加工坊',
     pump: '灌溉水车',
     magic: '探矿晶簇',
     bloom: '小花',

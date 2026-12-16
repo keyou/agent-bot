@@ -73,7 +73,6 @@ export interface Cabinet {
   lastBuild?: number;
   batches?: Partial<Record<import("./Industry.js").Product, number>>;
   lastBatch?: number;
-  servicedUntil?: number;
 }
 export const arrange = z.object({
   op: z.literal("arrange"),

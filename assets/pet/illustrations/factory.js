@@ -1,5 +1,5 @@
 Kaka.define({
-  name: "齿轮加工厂",
+  name: "农场加工坊",
   type: "object",
   use: "harvest",
   draw: (() => {

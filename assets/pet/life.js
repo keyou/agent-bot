@@ -62,6 +62,7 @@
       this.panel = new window.AgentBotPetPanel(this);
       this.sill = new window.AgentBotPetWindowsill(this);
       this.decorations = new window.KakaDecorations(this);
+      this.routine = new window.KakaRoutine(this);
       this.shelf = new window.KakaShelf(this);
       this.habitat = new window.AgentBotHabitat(this);
       this.terrain = new window.KakaTerrain(this);
@@ -336,6 +337,7 @@
         this.pet.invalidate();
       }
       this.state = s;
+      this.routine.sync();
       this.imprints.reconcile(s.pack);
       this.pet.syncEffects(data.prefs);
       this.decorations.update();
@@ -409,7 +411,7 @@
         this.pet.showNotices();
       }
     }
-    async report(cue, ok, imprint, struck, durationMs) {
+    async report(cue, ok, imprint, struck, durationMs, pickupMs) {
       if (
         this.visitor ||
         this.pet.abort.signal.aborted ||
@@ -438,6 +440,7 @@
           ok,
           struck: ok ? struck : undefined,
           durationMs: ok ? durationMs : undefined,
+          pickupMs,
           pace: this.pace,
         }));
         if (this.serial === serial && revision === this.revision && !this.pet.abort.signal.aborted) {
@@ -484,7 +487,7 @@
         const destination = !stationary && this.shelf.farmTarget(job, dest);
         if (!plot || (!stationary && !destination)) return this.report(cue, false);
         const stage = new window.AgentBotPetStage(pet);
-        Object.assign(stage, { call: 'pasture', intent: 'pasture', plot, destination, cue });
+        Object.assign(stage, { call: 'pasture', intent: 'pasture', plot, destination, cue: { ...cue, job } });
         return this.perform(stage);
       }
       const object = this.terrain.find(cue.target);
@@ -550,7 +553,9 @@
       const durationMs = Math.min(240000, Math.round(show.duration * 1000));
       if (show.directive) {
         const imprint = show.directive.op === 'take' ? this.imprints.take(show) : undefined;
-        if (!(await this.report(show.directive, true, imprint, show.struck, durationMs))) imprint?.undo();
+        const pickup = show.directive.job?.op === 'feed' && show.script.steps.find(s => s.id === 'pickFood');
+        const pickupMs = pickup ? Math.round((pickup.start + pickup.duration) * 1000) : undefined;
+        if (!(await this.report(show.directive, true, imprint, show.struck, durationMs, pickupMs))) imprint?.undo();
         return;
       }
       if (show.journeyStep) {
@@ -618,11 +623,25 @@
       )
         p.outfit = 'explorer';
       if (!pet.action && !pet.show && !pet.route) p.beat = (pet.clock / 5) % 1;
+      if (this.routine.active && !pet.show && !pet.action && pet.perch?.kind === 'routine' &&
+          (!pet.route || s.plan.op === 'carry'))
+        return this.routine.dress(p);
       const job = s.christmas?.job;
       if (s.christmas && !this.resting && !pet.show && !pet.route && (job || s.christmas.day >= 24)) {
         p.outfit = job?.dish && job.making ? 'chef' : 'yuletide';
         p.body = 'padded';
         if (p.act === 'festive' && job) {
+          const tip = this.decorations.target?.tip;
+          if (job.install && tip) {
+            const { x, y, size } = pet.position;
+            const side = Math.sign(tip.x - x);
+            p.grip = { side, x: (tip.x - x) / size, y: (tip.y - y) / size };
+            p.bulb = (!s.plan || s.plan.op === 'hang') && ['lights','composer'].includes(job.install.area);
+            p.lookX = side * .9;
+            p.lookY = 1;
+            p.lean = side * (.12 + .08 * Math.sin(pet.clock * 3));
+            return;
+          }
           p.craft = this.sill.canvas;
           p.tasting = job.dish && !job.making;
           p.lookX = .6;
@@ -650,10 +669,15 @@
       if (!this.state || this.pet.quiet || this.pet.route || this.pet.drag) return;
       if (this.atelier?.busy) return this.atelier.step > 2 ? 'work' : 'sketch';
       if (this.resting) return 'sleep';
+      if (this.routine.active) return this.routine.pose();
       const job = this.state.christmas?.job;
       if (job) {
+        if (job.install) {
+          if (this.pet.perch?.kind !== 'trim') return 'idle';
+          return this.state.plan?.op === 'inspect' ? 'lens' : this.state.plan?.op === 'measure' ? 'sketch' : 'festive';
+        }
         if (!job.making && job.kind === 'broom') return 'broom';
-        if (!job.install && !job.making && job.kind === 'chimes') return 'music';
+        if (!job.making && job.kind === 'chimes') return 'music';
         if (!job.making && job.kind === 'coat') return 'joy';
         return 'festive';
       }
@@ -665,6 +689,7 @@
           duty: 'look',
           draw: 'sketch',
           craft: 'work',
+          cook: 'work',
           shelter: this.state.weather?.shelter === 'heat' ? 'eat' : 'coffee',
           tea: this.state.weather?.feels >= 30 ? 'eat' : 'coffee',
           music: 'music',
@@ -684,6 +709,7 @@
       const pet = this.pet,
         s = this.state;
       if (!s || s.action === 'work' || this.elsewhere || this.visitor || this.submitting || this.atelier?.busy) return;
+      if (this.routine.active) return this.routine.settle();
       if (s.action === 'christmas') {
         this.next = pet.clock + 2;
         pet.nextPlay = this.next;
@@ -758,6 +784,7 @@
         draw: ['sketch'],
         craft: ['laptop', 'work'],
         home: ['box', 'broom'],
+        cook: ['work'],
         meal: ['eat'],
         icons: ['lens'],
         digits: ['lens'],

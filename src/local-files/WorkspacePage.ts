@@ -52,6 +52,7 @@ export const WORKSPACE_SCRIPT = DIAGRAM_PREVIEW_CLIENT_SCRIPT + MARKDOWN_EXPORT_
   + fs.readFileSync(new URL("../../assets/pet/physics.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/windowsill.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/decorations.js", import.meta.url), "utf8")
+  + fs.readFileSync(new URL("../../assets/pet/routine.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/blueprint.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/program.js", import.meta.url), "utf8")
   + fs.readFileSync(new URL("../../assets/pet/canvas.js", import.meta.url), "utf8")

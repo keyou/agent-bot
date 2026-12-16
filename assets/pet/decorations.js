@@ -14,7 +14,7 @@
   const path = (parent, d, fill, stroke, width=1) =>
     el(parent,'path', {d, fill, ...(stroke && {stroke,'stroke-width':width,'stroke-linecap':'round'})});
   const dot = (parent,cx,cy,r,fill,opacity=1) => el(parent,'circle',{cx,cy,r,fill,opacity});
-  const colors = ['#ff786d','#ffe08b','#66dab2','#ffc874','#81c9ff','#fff1b2'];
+  const {garland}=window.AgentBotPetWeather;
   function holly(g) {
     for (const sign of [-1,1]) {
       const leaf = el(g,'g',{transform:'scale('+sign+' 1)'});
@@ -68,49 +68,44 @@
     path(g,'M-5 1Q0 4 5 1','none','#ffe191',1.4);
     dot(g,-2,-1.6,1.15,'#fff2c1');
   }
-  // Each run of wire has a slightly different drape, bulb spacing and
-  // ornament. Use a stable sequence so measuring it again never reshuffles it.
-  function lights(g,left,right,y,fraction,leaves,stars,night) {
-    const n=Math.max(2,Math.round((right-left)/142));
-    const end=left+(right-left)*fraction;
-    const anchor=i=>left+(right-left)/n*(i+(i>0 && i<n ? .14*Math.sin(4.1*i) : 0));
+  function gradients(svg) {
+    const defs=el(svg,'defs',{});
+    for (const color of garland.colors) {
+      const glow=el(defs,'radialGradient',{id:'kaka-light-'+color.slice(1)});
+      el(glow,'stop',{offset:0,'stop-color':'#fffbe4'});
+      el(glow,'stop',{offset:.25,'stop-color':color,'stop-opacity':.75});
+      el(glow,'stop',{offset:1,'stop-color':color,'stop-opacity':0});
+    }
+  }
+  function lights(g,left,right,y,fraction,anchor) {
+    // Keep each light in phase when the layout changes or a new section is hung.
+    const period=2*Math.PI/garland.speed;
+    const time=(document.timeline?.currentTime??0)/1000;
+    const row=el(g,'g',{class:'pet-garland'});
+    row.style.setProperty('--kaka-period',period+'s');
+    let tip={x:left,y};
+    garland.trace(left,right,y,fraction,(x,y,w,h,dy,i)=>{
+      path(row,'M'+x+' '+y+' q'+w/2+' '+h+' '+w+' '+dy,'none',garland.wire);
+      tip={x:x+w,y:y+dy};
+      if (i && i%2===0) anchor(x,i/2);
+    },(cx,cy,color,phase)=>{
+      el(row,'ellipse',{cx,cy,rx:garland.rx,ry:garland.ry,fill:color});
+      const glow=dot(row,cx,cy,garland.radius,'url(#kaka-light-'+color.slice(1)+')',.46);
+      glow.setAttribute('class','pet-wick');
+      glow.style.animationDelay=-((time+phase/garland.speed)%period)+'s';
+    });
+    return tip;
+  }
+  function header(g,left,right,y,fraction,leaves,stars) {
     const motifs=[4,1,2,5,3,0,1,3,5,2,0,4];
-    for(let i=0;i<n;i++) {
-      const x=anchor(i), span=anchor(i+1)-x;
-      const t=Math.min(1,(end-x)/span);
-      if(t<=0) break;
-      const sag=3.7+1.3*Math.sin(2.17*i);
-      path(g,'M'+x+' '+y+' q'+span*t/2+' '+(2*sag*t)+' '+span*t+' '+(4*sag*t*(1-t)),'none','#38725e',1.15);
-      const count=Math.max(3,Math.round(span/25));
-      for(let j=0;j<count;j++) {
-        const u=(j+.5+.085*Math.sin(7*i+4*j))/count;
-        if(u>t) break;
-        const lamp=at(g,x+u*span,y+4*sag*u*(1-u),14*Math.sin(i+3.4*j));
-        const color=colors[(i*5+j+(i%3)*2)%colors.length];
-        if ((i+j)%4===1) {
-          dot(lamp,0,1.4,4.8,'#ffd57d',.19);
-          dot(lamp,0,1.4,1.6,'#ffcb67');
-          dot(lamp,0,1,.95,'#fff5cb');
-          continue;
-        }
-        el(lamp,'rect',{x:-1.45,y:-.7,width:2.9,height:3,rx:.65,fill:'#365449'});
-        const light=at(lamp,0,3.8);
-        const glow=dot(light,0,0,night?8:6,color,night ? .18 : .11);
-        if((i*3+j)%5===0) {
-          glow.setAttribute('class','pet-wick');
-          glow.style.animationDelay=(-i*.87-j*.39)+'s';
-        }
-        dot(light,0,0,4.2,color,.24);
-        el(light,'ellipse',{rx:2.22,ry:2.8,fill:color,stroke:'#8f6427','stroke-opacity':.4,'stroke-width':.65});
-        dot(light,-.55,-.85,.85,'#fff7d7');
-      }
-      if(i && leaves) {
+    return lights(g,left,right,y,fraction,(x,i)=>{
+      if(x<=left+(right-left)*leaves) {
         if(i%3===1) holly(at(g,x,y-1,-4,.84));
         if(i%3===0) bow(at(g,x,y-1,6,.82));
         if(i%3===2) dot(g,x,y,2.2,'#bd9348');
         if(stars) ornament(at(g,x,y+(i%3===2?4:5.9),i%2?9:-7,.73),motifs[i%motifs.length]);
       }
-    }
+    });
   }
   function bough(parent,x,y,flip,length) {
     const g=at(parent,x,y);
@@ -125,21 +120,10 @@
   }
   function pine(g,x,y,w,progress) {
     const end=w*progress;
-    const count=Math.max(2,Math.round(w/110));
-    const span=w/count;
-    for(let i=0;i<count && i*span<end;i++) {
-      const t=Math.min(1,(end-i*span)/span);
-      const a=x+i*span;
-      path(g,'M'+a+' '+y+' q'+span*t/2+' '+9*t+' '+span*t+' '+18*t*(1-t),'none','#bc9358',.9);
-      for(let j=1;j<=7*t;j++) {
-        const u=j/8;
-        dot(g,a+span*u,y+18*u*(1-u),j%2===0?1.9:1.16,j%2?'#efbc60':j===4?'#d24a41':'#278663');
-      }
-      if(i) {
-        if(i%2===1) holly(at(g,a,y,-3,.8));
-        else ornament(at(g,a,y+1,0,.7),i===2?0:4);
-      }
-    }
+    const tip=lights(g,x,x+w,y-3,progress,(a,i)=>{
+      if(i%2===1) holly(at(g,a,y,-3,.8));
+      else ornament(at(g,a,y+1,0,.7),i===2?0:4);
+    });
     const len=Math.min(w*.24,58);
     bough(g,x,y,false,Math.min(len,end));
     bow(at(g,x,y,0,.9));
@@ -147,6 +131,20 @@
       bough(g,x+w,y,true,len);
       bow(at(g,x+w,y,0,.9));
     }
+    return tip;
+  }
+  // The hand follows the cut end of the actual curve, including its sag.
+  function mount(tip,bar) {
+    // Stay on the same wire even over a packed toolbar. Approach from the
+    // nearest gap between icons without covering the centre of a button.
+    const controls=bar ? [...bar.querySelectorAll('button')].map(visible).filter(r=>
+      r && r.top<tip.y && r.bottom>tip.y-28 && r.left<tip.x+22 && r.right>tip.x-22) : [];
+    const size=controls.length ? 18 : 28;
+    const offset=controls.length ? 10 : size*.35;
+    const left=tip.x-offset,right=tip.x+offset;
+    const clearance=x=>Math.min(x,window.innerWidth-x,...controls.map(r=>Math.abs(x-r.left-r.width/2)));
+    const x=left<size/2 || (right<=window.innerWidth-size/2 && controls.length && clearance(right)>clearance(left)) ? right : left;
+    return {x,y:tip.y-size*.43,size,tip};
   }
   const visible = node => {
     const r=node?.getBoundingClientRect();
@@ -173,7 +171,7 @@
       if (this.frame) window.cancelAnimationFrame(this.frame);
       this.frame=0;
       this.svg?.remove();
-      this.svg=this.key=this.target=null;
+      this.svg=this.key=this.target=this.headerLights=null;
       if (this.pet.perch?.kind==='trim') {
         this.pet.perch=null;
         if (!this.pet.abort.signal.aborted) this.pet.invalidate();
@@ -195,10 +193,14 @@
       const [bar,draft,create,send,...dividers]=elements.map(visible);
       if (!bar) return this.clear();
       const parts={...trim.parts};
-      if (doing) parts[doing.area]=(doing.index+Math.floor(doing.progress*8)/8)/doing.total;
+      if (doing) {
+        const width=doing.area==='composer' ? draft?.width : bar.width;
+        const steps=['lights','sprigs','composer'].includes(doing.area) ? Math.ceil((width||8)/doing.total) : 8;
+        parts[doing.area]=(doing.index+Math.floor(doing.progress*steps)/steps)/doing.total;
+      }
       // Ignore live text updates and scroll events. Only re-draw when a fixed
       // edge moves or the next group of bulbs has actually been attached.
-      const key=JSON.stringify([parts,this.life.state.night,doing?.area,bar,draft,dividers,create,send]);
+      const key=JSON.stringify([parts,doing?.area,bar,draft,dividers,create,send]);
       if (this.key===key) return;
       this.key=key;
       if (!this.svg) {
@@ -211,22 +213,21 @@
         for (const node of pet.app.querySelectorAll('.session-task-pane,.session-chat-pane')) this.observer.observe(node);
       }
       const g=el(this.svg,'g',{'data-installed':trim.done});
+      gradients(g);
       const y=Math.round(bar.bottom)-3;
       const begin=Math.max(6,bar.left+6), end=Math.min(window.innerWidth-6,bar.right-6);
-      lights(g,begin,end,y,parts.lights,parts.sprigs,parts.star,this.life.state.night);
+      this.headerLights={y,end:begin+parts.lights*(end-begin)};
+      const tip=header(g,begin,end,y,parts.lights,parts.sprigs,parts.star);
       let target;
       if (doing && ['lights','sprigs','star'].includes(doing.area)) {
-        const x=begin+parts.lights*(end-begin);
-        const free=pet.freeSlots('.workspace-header',28,x);
-        target=free.sort((a,b)=>Math.abs(a.x-x)-Math.abs(b.x-x))[0];
-        if(target) target.y=y-12;
+        const site=doing.area==='lights' ? tip : {x:doing.area==='star' ? end-3 : begin+parts.sprigs*(end-begin),y};
+        target=mount(site,elements[0]);
       }
       if (draft && (parts.composer || doing?.area==='composer')) {
         const x=draft.left+19,w=draft.width-38;
         if(w>0) {
-          if (parts.composer) pine(g,x,draft.top,w,parts.composer);
-          if(doing?.area==='composer' && !draftIsBusy(pet.session))
-            target={x:x+w*parts.composer,y:draft.top-15,size:28};
+          const site=parts.composer ? pine(g,x,draft.top,w,parts.composer) : {x,y:draft.top-3};
+          if(doing?.area==='composer') target=mount(site);
         }
       }
       const rails=dividers.filter(r=>r && r.height>120 && r.width<12);
@@ -266,23 +267,25 @@
       this.svg.replaceChildren(g);
       this.target=target;
       if(pet.perch?.kind==='trim') {
-        if (!target) pet.perch=null;
+        // A new work site needs a trip. Progress along the same wire does not.
+        if (!target || pet.perch.area!==doing?.area) pet.perch=null;
         pet.invalidate();
       }
     }
     settle() {
       const {pet}=this;
-      if (!this.target || !this.svg || pet.quiet || pet.large || pet.hidden || this.life.visitor ||
-          !this.life.state?.christmas?.job?.install || draftIsBusy(pet.session)) return false;
+      if (!this.target || !this.svg || pet.quiet || pet.hidden || this.life.visitor || this.life.elsewhere ||
+          this.life.submitting || this.life.atelier?.busy ||
+          !this.life.state?.christmas?.job?.install) return false;
       if (pet.perch?.kind!=='trim') {
         this.life.sill.flyTo(this.svg,()=>this.target);
-        if (pet.perch?.el===this.svg) pet.perch.kind='trim';
+        if (pet.perch?.el===this.svg) {
+          pet.perch.kind='trim';
+          pet.perch.area=this.life.state.christmas.job.install.area;
+        }
       }
       return true;
     }
-  }
-  function draftIsBusy(session) {
-    return session.composer?.contains(document.activeElement);
   }
   window.KakaDecorations=Decorations;
 })();

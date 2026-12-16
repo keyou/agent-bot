@@ -4,6 +4,28 @@
   const {sin,cos,min,max,PI,floor}=Math;
   const ice='#c6edff',white='#f6ffff',fadeStart=.69;
   class Weather extends Layer {
+    // The temporary Canvas display and the installed SVG trim trace the same cable.
+    static garland = {
+      wire:'#357067', colors:['#ffc538','#ff6072','#51ffd6','#80b6ff'],
+      radius:8, rx:1.55, ry:2.2, speed:3,
+      trace(left,right,y,fraction,arc,bulb) {
+        const count=Math.ceil((right-left)/62);
+        if (count<=0 || !fraction) return;
+        const span=(right-left)/count;
+        for (let i=0;i<count;i++) {
+          const t=min(1,fraction*count-i);
+          if (t<=0) break;
+          const x=left+i*span;
+          // Shorten the quadratic without moving previously installed bulbs.
+          arc(x,y,span*t,13*t,26*t*(1-t),i);
+          for (let j=0;j<3;j++) {
+            const v=(j+.5)/3;
+            if (v>t) break;
+            bulb(x+span*v,y+2+26*v*(1-v),this.colors[(3*i+j)%this.colors.length],i+j);
+          }
+        }
+      },
+    };
     constructor(...args) {
       super(...args);
       this.snow=['snow','christmas'].includes(this.kind);
@@ -167,20 +189,18 @@
         }
         c.restore();
       }
+      const {garland}=Weather;
       for (const edge of this.surfaces) {
         if (edge.y<14 || edge.y>75 || edge.r-edge.l<100) continue;
-        const count=Math.ceil((edge.r-edge.l)/62);
-        let x=edge.l;
-        for (let i=0;i<count;i++) {
-          const end=edge.l+(i+1)*(edge.r-edge.l)/count;
-          this.path([[x,edge.y-3],[(x+end)/2,edge.y+10,end,edge.y-3]],'#357067',1);
-          for (let j=0;j<3;j++) {
-            const v=(j+.5)/3,bx=x+(end-x)*v,by=edge.y-1+26*v*(1-v);
-            const color=['#ffc538','#ff6072','#51ffd6','#80b6ff'][(3*i+j)%4];
-            this.glow(bx,by,8,color,.46+.25*sin(3*t+i+j));this.dot(bx,by,1.55,2.2,color);
-          }
-          x=end;
-        }
+        const installed=this.world.pet.life?.decorations?.headerLights;
+        const left=installed && Math.abs(edge.y-3-installed.y)<10 ? max(edge.l,installed.end) : edge.l;
+        if (edge.r-left<20) continue;
+        garland.trace(left,edge.r,edge.y-3,1,
+          (x,y,w,h,dy)=>this.path([[x,y],[x+w/2,y+h,x+w,y+dy]],garland.wire,1),
+          (x,y,color,phase)=>{
+            this.glow(x,y,garland.radius,color,.46+.25*sin(garland.speed*t+phase));
+            this.dot(x,y,garland.rx,garland.ry,color);
+          });
       }
     }
     lightning(t) {

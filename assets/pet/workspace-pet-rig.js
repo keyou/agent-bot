@@ -198,6 +198,13 @@
       const c = this.ctx, {clock:t,act,beat:b} = p;
       const gold = '#ffb334', paper = '#f2ffff';
       if (p.accessory) p.accessory.call(this,p);
+      if (p.bulb) {
+        const x=100+p.grip.x*200, y=100+p.grip.y*200;
+        this.path([[x,y],[x,y+14]],navy,5);
+        this.glow(x,y+17,38,gold,.7+.25*sin(t*3));
+        this.dot(x,y+17,10,13,gold,navy,2);
+        this.dot(x-2,y+14,4,5,paper);
+      }
       if (p.craft) {
         const taste=p.tasting ? Math.pow((1-cos(t*2))*.5,2) : 0;
         const lift=sin(t*3)*5-36*taste;
