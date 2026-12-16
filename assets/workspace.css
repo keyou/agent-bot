@@ -124,8 +124,12 @@ span.workspace-file-find-pulse{position:absolute;z-index:2;pointer-events:none;u
   55%{outline-offset:0;outline-color:var(--find-ring)}
   100%{outline-offset:0;outline-color:transparent}
 }
-::highlight(workspace-preview-match),::highlight(workspace-preview-search-match){background-color:color-mix(in srgb,var(--preview-line-overlay) 32%,transparent)}
+.content-body,.content-body pre.code .line{--preview-word-fill:color-mix(in srgb,var(--preview-line-overlay) 32%,transparent)}
+::highlight(workspace-preview-match),::highlight(workspace-preview-search-match){background-color:var(--preview-word-fill)}
 ::highlight(workspace-preview-current){background-color:var(--preview-selection-fill)}
+.content-body pre.code :is(.preview-words,.preview-held-word){position:relative;isolation:isolate}
+.content-body pre.code :is(.preview-words,.preview-held-word)::before{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
+  background:var(--preview-held-word,none),var(--preview-words,none)}
 ::highlight(workspace-preview-bracket-pair){color:transparent}
 .workspace-preview-bracket-marks{position:absolute;z-index:1;overflow:clip;pointer-events:none;user-select:none}
 .workspace-preview-bracket-mark{position:absolute;translate:-50% -50%;color:var(--bracket);font-weight:700;white-space:nowrap}

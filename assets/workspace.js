@@ -553,6 +553,36 @@
     const codeRow = root.matches(codeText);
     if (range && [...range.getClientRects()].some(rect => x >= rect.left && x <= rect.right && (codeRow || y >= rect.top && y <= rect.bottom))) return word;
   };
+  // CSS Highlights follow font metrics, whereas native code selections fill the line box.
+  // Measure text fragments before updating any rows, including soft-wrapped matches.
+  const addCodeWord = (rows,text,range,current) => {
+    const host = text.matches('.diff-text') ? text : text.parentElement;
+    let row = rows.get(host);
+    if (!row) {
+      const bounds = host.getBoundingClientRect();
+      if (!bounds.height) return;
+      const height = parseFloat(getComputedStyle(host).lineHeight) || bounds.height;
+      row = {host,bounds,height,layers:[]};
+      rows.set(host,row);
+    }
+    const {bounds,height,layers} = row;
+    const fill = current ? 'var(--preview-selection-fill)' : 'var(--preview-word-fill)';
+    const snap = Math.round;
+    for (const rect of range.getClientRects()) {
+      if (!rect.width || !rect.height) continue;
+      const line = Math.max(0,Math.floor((rect.top+rect.height/2-bounds.top)/height));
+      // Snap both edges independently, as the browser does for a native selection.
+      const left = snap(rect.left), top = snap(bounds.top+line*height);
+      const width = snap(rect.left+rect.width)-left, size = snap(bounds.top+(line+1)*height)-top;
+      layers.push(`linear-gradient(${fill},${fill}) ${left-snap(bounds.left)}px ${top-snap(bounds.top)}px / ${width}px ${size}px no-repeat`);
+    }
+    return row;
+  };
+  const setCodeWords = (host,name,background) => {
+    host.classList.toggle(name,Boolean(background));
+    if (background) host.style.setProperty('--'+name,background);
+    else host.style.removeProperty('--'+name);
+  };
   function* nearbyPreviewBlocks(children,top,bottom) {
     // Folded rows have zero rectangles and would break the binary search.
     if (children[0]?.matches('.line,.workspace-code-page')) children = [...children].filter(row => !row.hidden);
@@ -573,15 +603,28 @@
   class WorkspacePreviewMatches {
     constructor(files) {
       this.files = files;
+      this.rows = new Map();
       this.resize = new ResizeObserver(this.queue);
       this.resize.observe(files.content);
     }
     queue = () => {
       if (!window.CSS?.highlights || typeof Highlight !== 'function' || this.frame !== undefined) return;
-      if (!this.word && !this.highlight && !this.files.fileFind.nearbySearch && !this.files.hasPreviewSelection()) return;
+      if (!this.word && !this.highlight && !this.rows.size && !this.files.fileFind.nearbySearch && !this.files.hasPreviewSelection()) return;
       this.frame = window.requestAnimationFrame(() => { this.frame = undefined; this.paint(); });
     };
     clear() {
+      this.paintRows(new Map());
+      this.clearHighlights();
+    }
+    paintRows(rows) {
+      for (const host of this.rows.keys()) if (!rows.has(host)) setCodeWords(host,'preview-words','');
+      for (const [host,row] of rows) {
+        row.background = row.layers.join(',');
+        if (this.rows.get(host)?.background !== row.background) setCodeWords(host,'preview-words',row.background);
+      }
+      this.rows = rows;
+    }
+    clearHighlights() {
       if (this.highlight && CSS.highlights.get(this.highlightName) === this.highlight) CSS.highlights.delete(this.highlightName);
       this.highlight = undefined;
       this.setCurrent();
@@ -609,7 +652,7 @@
       if (!['file','diff'].includes(tab?.kind) || files.renderedKey !== tab.key || !content.clientHeight
         || (!search && content.classList.contains('workspace-line-selection'))) { this.clear(); return; }
       const selection = window.getSelection();
-      const selected = files.hasPreviewSelection() ? selection.toString().replace(/\r\n?/gu,'\n') : '';
+      const selected = files.hasPreviewSelection() ? (files.previewWordRange() ?? selection).toString().replace(/\r\n?/gu,'\n') : '';
       const word = search || selected ? undefined : this.word;
       const query = search?.query || selected || word;
       if (!query || !search && !query.trim()) { this.clear(); return; }
@@ -626,7 +669,7 @@
         segments.push({node,text,offset:length}); length += text.length+1;
       }
       const text = segments.map(segment => segment.text).join('\n');
-      const highlight = new Highlight(); highlight.priority = -1;
+      const bands = new Map(), highlight = new Highlight(); highlight.priority = -1;
       const caret = word && files.previewCaret?.range;
       let current;
       let matches;
@@ -661,12 +704,14 @@
             const rect = range.getBoundingClientRect();
             if (rect.bottom <= top || rect.top >= bottom) continue;
           }
-          highlight.add(range);
           if (caret && !current && node.contains(caret.startContainer) && range.isPointInRange(caret.startContainer,caret.startOffset)) current = range;
+          if (rows && !search) addCodeWord(bands,node,range,current === range);
+          else highlight.add(range);
         }
       }
       const name = search ? nearbySearchHighlight : previewMatchHighlight;
-      if (!highlight.size || name !== this.highlightName) this.clear();
+      this.paintRows(bands);
+      if (!highlight.size || name !== this.highlightName) this.clearHighlights();
       if (!highlight.size) return;
       this.highlight = highlight; this.highlightName = name;
       CSS.highlights.set(name,highlight);
@@ -1034,13 +1079,8 @@
         // Paint a trimmed copy before the first frame and commit it on release.
         window.requestAnimationFrame(() => {
           if (this.wordClick !== click) return;
-          const preview = window.CSS?.highlights && typeof Highlight === 'function';
-          const word = trimDoubleClickSelection(scope,preview);
-          if (!preview || !word) { this.wordClick = undefined; return; }
-          const {root,range} = word;
-          click.mask = root.nodeType === 3 ? root.parentElement : root;
-          this.highlight('workspace-word-click',[range]);
-          click.mask.classList.add('workspace-word-held');
+          if (!window.CSS?.highlights || typeof Highlight !== 'function') this.commitWordClick();
+          else this.paintWordClick(click);
         });
       },{signal});
       document.addEventListener('copy',this.commitWordClick,{signal});
@@ -1090,15 +1130,36 @@
     wordDrag(event) {
       return Math.hypot(event.clientX-this.pointer.clientX,event.clientY-this.pointer.clientY) >= 3;
     }
+    wordPreview(scope) {
+      const click = this.wordClick;
+      if (click?.scope !== scope) return;
+      // selectionchange can run before the frame that paints the word.
+      return click.preview ??= trimDoubleClickSelection(scope,true);
+    }
+    paintWordClick(click) {
+      const word = this.wordPreview(click.scope);
+      if (!word) return;
+      const mask = selectionElement(word.root);
+      const text = mask.closest('.content-body pre.code :is(.line-text,.diff-text)');
+      const row = text && addCodeWord(new Map(),text,word.range,true);
+      if (row?.layers.length) {
+        click.host = row.host;
+        setCodeWords(row.host,'preview-held-word',row.layers.join(','));
+      } else this.highlight('workspace-word-click',[word.range]);
+      click.mask = mask;
+      mask.classList.add('workspace-word-held');
+    }
     commitWordClick = () => {
       if (!this.wordClick) return;
       trimDoubleClickSelection(this.wordClick.scope);
       this.clearWordClick();
     };
     clearWordClick() {
-      if (this.wordClick?.mask) {
-        this.wordClick.mask.classList.remove('workspace-word-held');
-        this.highlight('workspace-word-click',[]);
+      const click = this.wordClick;
+      if (click?.mask) {
+        click.mask.classList.remove('workspace-word-held');
+        if (click.host) setCodeWords(click.host,'preview-held-word','');
+        else this.highlight('workspace-word-click',[]);
       }
       this.wordClick = undefined;
     }
@@ -3750,6 +3811,7 @@
         if (selected || wasSelected) this.previewMatches.queue();
       };
       document.addEventListener('selectionchange',this.previewSelectionChanged);
+      document.addEventListener('copy',this.copyPreviewWord);
       this.content.addEventListener('pointerdown',this.beginPreviewLineSelection);
       this.content.onclick = event => {
         if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -3763,7 +3825,16 @@
           return;
         }
         const link = event.target.closest('a');
-        if (!link) { this.placePreviewCaret(event); return; }
+        if (!link) {
+          // Chromium collapses an existing selection after dispatching a click inside it.
+          if (event.detail === 1 && this.hasPreviewSelection()) {
+            window.requestAnimationFrame(() => {
+              if (this.content.contains(event.target) && document.activeElement === this.content
+                  && window.getSelection()?.isCollapsed && !this.previewCaret) this.placePreviewCaret(event);
+            });
+          } else this.placePreviewCaret(event);
+          return;
+        }
         this.clearPreviewCaret();
         if (link.dataset.workspaceEntry !== undefined) {
           event.preventDefault();
@@ -3813,12 +3884,23 @@
         this.notice(this.navigation,'在新标签中输入路径或选择任务目录。');
       }
     }
+    copyPreviewWord = event => {
+      const word = this.previewMatches.word, caret = this.previewCaret;
+      if (!word || !caret?.text || event.defaultPrevented || !event.clipboardData
+          || document.activeElement !== this.content || !this.content.contains(caret.line)
+          || this.fileFind.nearbySearch || !window.getSelection()?.isCollapsed) return;
+      event.clipboardData.setData('text/plain',word);
+      event.preventDefault();
+    };
     hasPreviewSelection() {
       const selection = window.getSelection?.();
       return Boolean(selection?.rangeCount && !selection.isCollapsed && this.content.contains(selection.getRangeAt(0).commonAncestorContainer));
     }
+    previewWordRange() {
+      return this.closest('agentbot-workspace')?.annotations?.wordPreview(this.content)?.range;
+    }
     paintPreviewSelection() {
-      const range = window.getSelection().getRangeAt(0);
+      const range = this.previewWordRange() ?? window.getSelection().getRangeAt(0);
       const row = previewCodeLine(selectionElement(range.commonAncestorContainer));
       const whole = row && range.toString() === row.querySelector(codeText)?.textContent;
       this.paintPreviewLine(whole ? row : undefined);
@@ -4346,6 +4428,7 @@
       this.cancelSourceWindow();
       this.fileFind.close();
       document.removeEventListener('selectionchange',this.previewSelectionChanged);
+      document.removeEventListener('copy',this.copyPreviewWord);
       this.endPreviewLineSelection();
       this.clearPreviewCaret();
       this.previewMatches.disconnect();

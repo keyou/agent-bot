@@ -8936,37 +8936,120 @@ test("highlights words in padded Diff rows, distinguishes the caret occurrence a
     const {document} = f, highlights = new Map<string,Set<Range>>();
     await vi.waitFor(() => expect(document.querySelector(".workspace-comparison")).not.toBeNull());
     Object.defineProperty(document.defaultView!,"CSS",{value:{highlights}});
-    Object.defineProperty(document.querySelector(".content-body")!,"clientHeight",{value:300});
+    const content = document.querySelector<HTMLElement>(".content-body")!;
+    Object.defineProperty(content,"clientHeight",{value:300});
+    const window = document.defaultView!, matches:Range[] = [];
+    window.getComputedStyle = () => ({lineHeight:"23px"}) as CSSStyleDeclaration;
+    for (const node of content.querySelectorAll(".diff-text")) {
+      Object.defineProperty(node,"getBoundingClientRect",{value:() => ({left:30,top:10,height:23})});
+    }
     vi.spyOn(document,"createRange").mockImplementation(() => {
       const range = {
         startContainer:document as Node, startOffset:0, endOffset:0,
         setStart(node:Node,offset:number) { this.startContainer = node; this.startOffset = offset; },
         setEnd(_node:Node,offset:number) { this.endOffset = offset; },
+        getClientRects() {
+          matches.push(this as unknown as Range);
+          return [{left:42+this.startOffset*8,top:14,width:48,height:15}];
+        },
         isPointInRange(node:Node,offset:number) { return node === this.startContainer && offset >= this.startOffset && offset <= this.endOffset; },
       };
       return range as unknown as Range;
     });
-    const files = f.files as typeof f.files & {previewMatches:{word:string;paint():void};previewCaret?:{range:Pick<Range,"startContainer"|"startOffset">}};
+    const files = f.files as typeof f.files & {previewMatches:{word:string;paint():Promise<void>};previewCaret?:{line:Element;text:Element;range:Pick<Range,"startContainer"|"startOffset">}};
     const {previewMatches} = files;
     previewMatches.word = "commit";
-    previewMatches.paint();
-    const matches = [...highlights.get("workspace-preview-match")!];
+    await previewMatches.paint();
     expect(matches.map(range => [
       range.startContainer.parentElement?.closest(".line")?.id,
       range.startContainer.textContent?.slice(range.startOffset,range.endOffset),
     ])).toEqual([["L1","commit"],["L1","commit"],["L2","commit"]]);
-    expect(highlights.has("workspace-preview-current")).toBe(false);
+    const backgrounds = () => [...content.querySelectorAll<HTMLElement>(".preview-words")].map(node => node.style.getPropertyValue("--preview-words"));
+    expect(backgrounds().join().match(/48px 23px no-repeat/gu)).toHaveLength(3);
+    expect(backgrounds().join()).not.toContain("--preview-selection-fill");
     for (const index of [1,2]) {
       const {startContainer,startOffset} = matches[index]!;
-      files.previewCaret = {range:{startContainer,startOffset:startOffset+1}};
-      previewMatches.paint();
-      const current = [...highlights.get("workspace-preview-current")!];
-      expect(current).toHaveLength(1);
-      expect(current[0]).toBe([...highlights.get("workspace-preview-match")!][index]);
+      const text = startContainer.parentElement!.closest(".diff-text")!;
+      files.previewCaret = {line:text.parentElement!,text,range:{startContainer,startOffset:startOffset+1}};
+      await previewMatches.paint();
+      expect(backgrounds()[index-1]).toContain("--preview-selection-fill");
+      expect(backgrounds().join().match(/48px 23px no-repeat/gu)).toHaveLength(3);
     }
+    const copy = () => {
+      const setData = vi.fn();
+      const event = Object.assign(new window.Event("copy",{bubbles:true,cancelable:true}),{clipboardData:{setData}});
+      content.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(setData.mock.calls.length > 0);
+      return setData;
+    };
+    window.getSelection = () => ({isCollapsed:true}) as Selection;
+    expect(copy()).not.toHaveBeenCalled();
+    Object.defineProperty(document,"activeElement",{value:content,configurable:true});
+    expect(copy()).toHaveBeenCalledWith("text/plain","commit");
+    window.getSelection = () => ({isCollapsed:false}) as Selection;
+    expect(copy()).not.toHaveBeenCalled();
+    window.getSelection = () => ({isCollapsed:true}) as Selection;
     delete files.previewCaret;
-    previewMatches.paint();
-    expect(highlights.has("workspace-preview-current")).toBe(false);
+    expect(copy()).not.toHaveBeenCalled();
+    previewMatches.word = "";
+    await previewMatches.paint();
+    expect(backgrounds()).toEqual([]);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("keeps code matches and line styling stable while a double-click with trailing spaces is held", async () => {
+  const html = '<pre class="code"><code><span class="line" id="L1"><span class="line-text">item   </span></span>'
+    + '<span class="line" id="L2"><span class="line-text">item;</span></span></code></pre>';
+  const f = client(null,"file.ts",undefined,async url => ({ok:true,json:async () =>
+    url.searchParams.get("api") === "file" ? {html} : {entries:[],total:0,totalPages:1}}));
+  try {
+    const {document} = f, window = document.defaultView!, highlights = new Map<string,Set<Range>>();
+    await vi.waitFor(() => expect(document.querySelector("#L1 .line-text")).not.toBeNull());
+    const target = document.querySelector("#L1 .line-text")!, content = target.closest(".content-body")!;
+    Object.defineProperty(window,"CSS",{value:{highlights}});
+    Object.defineProperty(content,"clientHeight",{value:300});
+    window.getComputedStyle = () => ({lineHeight:"23px"}) as CSSStyleDeclaration;
+    for (const node of content.querySelectorAll(".line")) {
+      Object.defineProperty(node,"getBoundingClientRect",{value:() => ({left:0,top:0,bottom:46,height:46})});
+    }
+    const makeRange = () => ({
+      commonAncestorContainer:target.firstChild as Node,startOffset:0,endOffset:7,
+      setStart(node:Node,offset:number) { this.commonAncestorContainer = node; this.startOffset = offset; },
+      setEnd(_node:Node,offset:number) { this.endOffset = offset; },
+      getClientRects() { return [{left:12,top:27,width:this.endOffset*8,height:15}]; },
+      toString() { return this.commonAncestorContainer.textContent!.slice(this.startOffset,this.endOffset); },
+      cloneRange() { return {...this}; },
+    });
+    vi.spyOn(document,"createRange").mockImplementation(() => makeRange() as unknown as Range);
+    const range = makeRange();
+    window.getSelection = () => ({rangeCount:1,isCollapsed:false,getRangeAt:() => range,toString:() => range.toString()} as unknown as Selection);
+    const files = f.files as typeof f.files & {paintPreviewSelection():void;previewMatches:{paint():Promise<void>}};
+    const down = {button:0,clientX:20,clientY:10,pointerId:1,pointerType:"mouse"};
+    target.dispatchEvent(Object.assign(new window.Event("pointerdown",{bubbles:true}),down));
+    target.dispatchEvent(Object.assign(new window.Event("mousedown",{bubbles:true}),down,{detail:2}));
+    const check = async () => {
+      files.paintPreviewSelection();
+      expect(content.classList.contains("workspace-line-selection")).toBe(false);
+      await files.previewMatches.paint();
+      const rows = content.querySelectorAll<HTMLElement>(".preview-words");
+      expect(rows).toHaveLength(2);
+      for (const row of rows) expect(row.style.getPropertyValue("--preview-words")).toContain("12px 23px / 32px 23px");
+    };
+    await check();
+    await new Promise(resolve => window.requestAnimationFrame(resolve));
+    expect(range.toString()).toBe("item   ");
+    await check();
+    expect(target.parentElement!.style.getPropertyValue("--preview-held-word")).toContain("12px 23px / 32px 23px");
+    expect(target.classList.contains("workspace-word-held")).toBe(true);
+    window.dispatchEvent(Object.assign(new window.Event("pointerup"),down));
+    expect(range.toString()).toBe("item");
+    await check();
+    expect(target.parentElement!.classList.contains("preview-held-word")).toBe(false);
+    expect(target.classList.contains("workspace-word-held")).toBe(false);
+    window.getSelection = () => null;
+    document.dispatchEvent(new window.Event("selectionchange"));
+    expect(highlights.has("workspace-word-click")).toBe(false);
+    expect(target.classList.contains("workspace-word-held")).toBe(false);
   } finally { f.document.body.replaceChildren(); }
 });
 
