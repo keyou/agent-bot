@@ -6,6 +6,13 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Bring the `0.1.28` Alpha series to stable: temporary and multi-project Workspace tasks, external session search, draft scheduling, a tabbed terminal, and richer file and Git previews.
+- Keep scheduled jobs running while a safe restart waits. Preserve task queues, show restart reasons, and only resume work when the saved turn still matches.
+- Send Feishu help in two preloaded cards with command examples. Show configured Agent versions at startup and keep private chats linked without replaying earlier messages into new groups.
+- Add kaka's shared Workshop, seasonal decorations and daily routines.
+- Stash a Workspace draft with its attachments without sending it. Restore an individual stash from the task's composer.
+- Keep search controls and matching text visible in narrow lists. Speed up inline comparisons for large diffs and move the preview caret directly to its new position.
+
 ## [0.1.28-alpha.12] - 2026-12-16
 
 - Switch between Workspace search results and the file tree without losing the query, filters, expanded groups or scroll position.
