@@ -118,7 +118,7 @@ Feishu `/sessions [keyword]` lists and searches tasks across projects and all Pr
 
 Feishu group renames update only the group's currently bound task title, not topic or historical tasks. Users may remove generated prefixes or use another format: recognized configured names or matching Agent prefixes yield the task title, otherwise the normalized complete group name is used. A renamed prefix does not change the task's Agent. New-group naming rules are unchanged.
 
-Renaming a task in Workspace also updates the names of verified Agent Bot-created groups where the task is current in the main chat. This requires `im:chat:update` or an equivalent permission. A group sync failure leaves the task title saved. The CLI and Feishu `/title` only change the task title.
+Renaming a task in Workspace updates verified Agent Bot-created groups in the background where the task is current in the main chat. This requires `im:chat:update` or an equivalent permission. Group sync failures are logged without blocking or undoing the task rename. The CLI and Feishu `/title` only change the task title.
 
 Fork creation stores source-task and branch-Turn references without synchronizing the full local Turn list. The Feishu Turn card reuses local records and loads only the summary pages needed for the requested page, not the entire history. `task turns` loads the first page if necessary and returns available local records. This does not change the Agent's inherited context. Retry listing Turns after a temporary history-read failure; unsupported summary pagination never falls back to downloading full history.
 

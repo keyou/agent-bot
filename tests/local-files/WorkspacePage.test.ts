@@ -3453,7 +3453,7 @@ test("references and renames project or recent tasks without offering task pinni
   const rename = vi.fn((body: {task:string;title:string}) => {
     const item = body.task === related.id ? related : current;
     item.title = body.title;
-    return {title:item.title,feishuGroup:{ id:"oc_task", name:"[codex] "+item.title, url:"lark://applink.feishu.cn/client/chat/open?openChatId=oc_task" }};
+    return {title:item.title};
   });
   let sent: unknown;
   const f = client(null,"",workspace+"&task=current",async (url,init) => {
@@ -3507,6 +3507,9 @@ test("references and renames project or recent tasks without offering task pinni
     press(input,"Enter");
     await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("新标题"));
     expect(rename).toHaveBeenCalledWith({task:"current",title:"新标题"});
+    expect(document.querySelector(".session-archive-error")?.textContent).toBe("");
+    const app = document.querySelector("agentbot-workspace") as HTMLElement & { sessions: { applyTail(value: unknown): void } };
+    app.sessions.applyTail({task:{...current,feishuGroup:{ id:"oc_task", name:"[codex] 新标题", url:"lark://applink.feishu.cn/client/chat/open?openChatId=oc_task" }}});
     expect(document.querySelector("a.session-chat-group")?.getAttribute("data-tooltip")).toBe("[codex] 新标题");
     await vi.waitFor(() => expect(row("current").querySelector(".session-task-title")?.textContent).toBe("新标题"));
     expect(document.title).toContain("新标题");

@@ -1609,10 +1609,7 @@ export class ProxySessionController {
     return { session, snapshot, remote };
   }
 
-  async controlSetTaskTitle(localSessionId: string, title: string, source: "cli" | "workspace" = "cli"): Promise<{
-    title: string;
-    warning?: string;
-  }> {
+  async controlSetTaskTitle(localSessionId: string, title: string, source: "cli" | "workspace" = "cli"): Promise<{ title: string }> {
     const normalizedTitle = normalizeTaskTitle(title);
     if (!normalizedTitle) throw new Error("The task title cannot be empty.");
     const record = this.store.getSession(localSessionId);
@@ -1629,19 +1626,12 @@ export class ProxySessionController {
       title: normalizedTitle,
       source,
     });
-    const result = { title: normalizedTitle };
-    if (source !== "workspace" || record.status === "closed") return result;
-
-    const groups = this.store.listSessionContextKeys(localSessionId).filter(key =>
-      key.startsWith("chat_id:") && !isThreadContextKey(key) && this.isFeishuGroupContext(key)
-      && this.store.getUserContext(key)?.currentSessionId === localSessionId);
-    const synced = await Promise.all(groups.map(contextKey =>
-      this.groupRenames.run(contextKey, () => this.syncGroupNameFromWorkspace(contextKey, localSessionId, normalizedTitle))
-        .catch((error: unknown) => {
-          this.logger.warn({ error, contextKey, localSessionId }, "Failed to sync the Workspace task title to Feishu.");
-          return false;
-        })));
-    return synced.includes(false) ? { ...result, warning: "任务标题已保存，飞书群名同步失败，请检查机器人权限或网络。" } : result;
+    if (source === "workspace" && record.status !== "closed") {
+      void this.syncWorkspaceGroupNames(localSessionId, normalizedTitle).catch((error: unknown) => {
+        this.logger.warn({ error, localSessionId }, "Failed to sync the Workspace task title to Feishu.");
+      });
+    }
+    return { title: normalizedTitle };
   }
 
   async controlSendTaskPrompt(localSessionId: string, text: string, workspace?: WorkspacePromptSubmission): Promise<string> {
@@ -7950,7 +7940,16 @@ export class ProxySessionController {
     await this.outbound.sendText(contextKey, `已将当前任务标题修改为：${normalizedTitle}`);
   }
 
+  private async syncWorkspaceGroupNames(localSessionId: string, title: string): Promise<void> {
+    const groups = this.store.listSessionContextKeys(localSessionId).filter(key =>
+      key.startsWith("chat_id:") && !isThreadContextKey(key) && this.isFeishuGroupContext(key)
+      && this.store.getUserContext(key)?.currentSessionId === localSessionId);
+    await Promise.all(groups.map(contextKey =>
+      this.groupRenames.run(contextKey, () => this.syncGroupNameFromWorkspace(contextKey, localSessionId, title))));
+  }
+
   private async syncGroupNameFromWorkspace(contextKey: string, localSessionId: string, title: string): Promise<void> {
+    if (this.recoveryClosed) return;
     const appId = this.config.feishu?.appId;
     const chat = this.store.getChatContext(contextKey);
     if (!appId || chat?.chatType !== "group") return;
@@ -7960,7 +7959,7 @@ export class ProxySessionController {
     } else if (chat.createdByAppId !== appId) return;
 
     // A group may switch tasks while a legacy creation notice is being checked.
-    if (this.store.getUserContext(contextKey)?.currentSessionId !== localSessionId) return;
+    if (this.recoveryClosed || this.store.getUserContext(contextKey)?.currentSessionId !== localSessionId) return;
     const task = this.store.getSessionForContext(localSessionId, contextKey);
     if (!task || task.status === "closed" || task.title !== title) return;
     const name = formatNewGroupName({
@@ -7971,18 +7970,13 @@ export class ProxySessionController {
       format: this.config.feishu.groupNameFormat,
     });
     if (chat.name !== name) {
-      // Feishu may echo the shortened group name before the PUT returns.
+      // A timed-out PUT may still trigger an echo of the shortened group name.
       const echo = `${contextKey}\n${name}`;
       this.groupRenameEchoes.add(echo);
-      try {
-        await this.outbound.renameGroup(contextKey, chatId, name);
-      } catch (error) {
-        this.groupRenameEchoes.delete(echo);
-        throw error;
-      }
       setTimeout(() => this.groupRenameEchoes.delete(echo), 60_000).unref();
+      await this.outbound.renameGroup(contextKey, chatId, name);
     }
-    if (this.store.getChatContext(contextKey)?.chatType === "group") {
+    if (!this.recoveryClosed && this.store.getChatContext(contextKey)?.chatType === "group") {
       this.store.recordChatContext(contextKey, "group", name, appId);
     }
   }
