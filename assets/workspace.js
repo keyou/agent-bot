@@ -3987,21 +3987,7 @@
       const backward = Boolean(anchor.compareDocumentPosition(focus) & window.Node.DOCUMENT_POSITION_PRECEDING);
       selection.setBaseAndExtent(first,backward ? first.childNodes.length : 0,last,backward ? 0 : last.childNodes.length);
     }
-    previewCaretOrigin() {
-      const line = this.previewCaret?.line;
-      if (!line?.isConnected || !window.KeyframeEffect || !('pseudoElement' in window.KeyframeEffect.prototype)
-        || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || !this.content.matches(':focus-within')) return;
-      const box = line.getBoundingClientRect(), style = getComputedStyle(line,'::after');
-      // Sample the visible position if another click interrupts a slide.
-      const offset = style.transform === 'none' ? undefined : new DOMMatrixReadOnly(style.transform);
-      return {
-        x:box.left+line.clientLeft-line.scrollLeft+parseFloat(style.left)+(offset?.e ?? 0),
-        y:box.top+line.clientTop-line.scrollTop+parseFloat(style.top)+parseFloat(style.height)/2+(offset?.f ?? 0),
-        page:line.closest('.workspace-code-page'),
-      };
-    }
     placePreviewCaret(event) {
-      const origin = this.previewCaretOrigin();
       this.clearPreviewCaret();
       const selection = window.getSelection();
       if (!selection?.isCollapsed || event.detail > 1 || this.renderedKey !== this.activeKey
@@ -4049,10 +4035,10 @@
       this.paintPreviewLine(codeLine);
       this.previewMatches.queue();
       line.classList.add('preview-caret-line');
-      this.positionPreviewCaret(origin);
+      this.positionPreviewCaret();
       this.caretResize.observe(line);
     }
-    positionPreviewCaret(origin) {
+    positionPreviewCaret() {
       const caret = this.previewCaret;
       if (!caret) return;
       const {line,range,text} = caret, bounds = line.getBoundingClientRect();
@@ -4074,15 +4060,6 @@
         line.style.setProperty('--preview-band-height',`${height}px`);
       }
       this.positionPreviewBrackets();
-      if (origin) {
-        const dx = origin.x-left, dy = origin.y-center, distance = Math.hypot(dx,dy);
-        if (!(distance >= 1)) return;
-        const slide = distance <= Math.min(240,height*10) && origin.page === line.closest('.workspace-code-page');
-        const start = slide ? {transform:`translate(${dx}px,${dy}px)`} : {transform:'scaleY(.65)',opacity:.4};
-        caret.motion = line.animate([start,{transform:'none',opacity:1}],{
-          pseudoElement:'::after',duration:slide ? Math.min(145,75+distance*.35) : 115,easing:'cubic-bezier(.22,.75,.25,1)',
-        });
-      }
     }
     queuePreviewBracketPosition() {
       if (!this.bracketHighlight || this.bracketFrame !== undefined) return;
@@ -4128,7 +4105,6 @@
       this.previewMatches.queue();
       const caret = this.previewCaret;
       if (!caret) return;
-      caret.motion?.cancel();
       this.previewCaret = undefined;
       this.caretResize.disconnect();
       caret.line.classList.remove('preview-caret-line');

@@ -90,6 +90,8 @@ function coordinates(blocks: Block[], row: number): Omit<DiffLine,"text"> {
 }
 
 export class WorkspaceDiffPreview {
+  private inlineChanges = new Map<number, ReturnType<typeof inlineDiff>>();
+
   private constructor(readonly revision: string, private before: Lines, private after: Lines, private edits: Edit[]) {}
 
   static async create(root: string, previous: string, current: string) {
@@ -168,11 +170,13 @@ export class WorkspaceDiffPreview {
     const highlight = (kind: "deletion" | "addition") =>
       highlightTextLines(rows.filter(row => row.kind !== kind).map(row => row.text).join("\n"),file);
     const after = highlight("deletion"), before = rows.some(row => row.kind === "deletion") ? highlight("addition") : [];
-    // Compare complete edits even if the old lines are folded or outside this window.
+    // Edits are immutable for this revision. Retain only the current window for overlapping pages and fold changes.
+    const currentChanges = new Map<number, ReturnType<typeof inlineDiff>>();
     for (const [old, removed, line, added, row, visible] of blocks) {
       if (row > last) break;
-      if (row + visible + added <= first) continue;
-      const pairs = inlineDiff(removed, added, i => this.before.at(old + i), j => this.after.at(line + j));
+      if (!removed || !added || row + visible + added <= first) continue;
+      const pairs = this.inlineChanges.get(old) ?? inlineDiff(removed, added, i => this.before.at(old + i), j => this.after.at(line + j));
+      currentChanges.set(old, pairs);
       for (const pair of pairs) {
         const left = visible && rows[row - first + pair.left];
         const right = rows[row - first + visible + pair.right];
@@ -180,6 +184,7 @@ export class WorkspaceDiffPreview {
         if (right) right.changes = pair.added;
       }
     }
+    this.inlineChanges = currentChanges;
     let l = 0, r = 0;
     const html = renderDiffRows(rows,Math.max(2,String(this.before.length).length),Math.max(2,String(this.after.length).length),"Git diff",row => {
       const left = row.oldNumber ? before[l++] : undefined;

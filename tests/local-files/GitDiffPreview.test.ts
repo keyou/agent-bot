@@ -7,6 +7,7 @@ import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
 import { highlightRecordedPatch, readGitFileDiff, renderGitFileDiff, renderRecordedDiff } from "../../src/local-files/GitDiffPreview.js";
 import * as gitDiffPreview from "../../src/local-files/GitDiffPreview.js";
+import * as inlineChanges from "../../src/local-files/InlineDiff.js";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
 import { WorkspaceDiffPreview } from "../../src/local-files/WorkspaceDiffPreview.js";
 import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
@@ -322,12 +323,52 @@ test("keeps entities, Unicode graphemes and text intact when marking both sides 
   expect(document.querySelector("#L1 .diff-text")?.textContent).toBe(after);
 });
 
+test("marks distant edits on both sides of a long wrapped description without marking the shared text", async () => {
+  const shared = " browser pages in a persistent JavaScript session. ".repeat(10);
+  const tail = ". Discover apps and verify outcomes.".repeat(20);
+  const before = '    "description": "Operate built-in' + shared +
+    "apps or existing local browser sessions; browser-operator/SKILL.md for the built-in browser" + tail + '",';
+  const after = '    "description": "Operate configured' + shared +
+    "apps or browser windows outside the configured browsers; browser-operator/SKILL.md for configured browsers" + tail + '",';
+  const preview = await WorkspaceDiffPreview.create(directory(), before + "\n", after + "\n");
+  const html = preview.render("tools.json", { diffOpen: "1" }).html;
+  expect(marked(html, "#D1")).toEqual(["built-in", "existing local ", "session", "the built-in"]);
+  expect(marked(html, "#L1")).toEqual(["configured", "windows outside the configured browser", "configured", "s"]);
+  const { document } = parseHTML(html);
+  expect(document.querySelector("#D1 .diff-text")?.textContent).toBe(before);
+  expect(document.querySelector("#L1 .diff-text")?.textContent).toBe(after);
+});
+
+test("counts changed text independently of a long common prefix in recorded and chat diffs", () => {
+  const prefix = "前缀".repeat(600);
+  const patch = ["@@ -1 +1 @@", "-" + prefix + "👩‍💻", "+" + prefix + "👩‍🎨"].join("\n");
+  expect(marked(renderRecordedDiff(patch, "file.txt", "file.txt"))).toEqual(["👩‍💻", "👩‍🎨"]);
+  expect(marked(highlightRecordedPatch(patch, "file.txt", "file.txt")!)).toEqual(["👩‍💻", "👩‍🎨"]);
+});
+
+test("aligns long replacements around inserted rows and skips large blocks before reading text", () => {
+  const label = "shared ".repeat(160);
+  const before = [label + "old", "port: 120"], after = ["extra", label + "new", "port: 320"];
+  const paired = inlineChanges.inlineDiff(2, 3, i => before[i], i => after[i]);
+  expect(paired.map(({ left, right }) => [left, right])).toEqual([[0, 1], [1, 2]]);
+  const read = vi.fn(() => label);
+  expect(inlineChanges.inlineDiff(1, 16, read, read)).toEqual([]);
+  expect(inlineChanges.inlineDiff(17, 17, read, read)).toEqual([]);
+  expect(read).not.toHaveBeenCalled();
+});
+
+test("preserves markup and escaped characters inside a changed range across syntax tokens", () => {
+  const html = inlineChanges.markInlineChanges('one<span>two&amp;</span>&lt;three&gt;four', [[2, 10], [13, 14]]);
+  expect(marked(html)).toEqual(["e", "two&", "<th", ">"]);
+  expect(parseHTML(html).document.querySelector("span:not(.diff-inline-change)")?.textContent).toBe("two&");
+});
+
 test("does not mark large rewrites, dissimilar lines, or changes separated by context or hunk boundaries", () => {
   const patch = [
     "@@ -1,2 +1,2 @@", "-value = 123", " context", "+value = 456",
     "@@ -5 +4,0 @@", "-name = first", "@@ -9,0 +9 @@", "+name = last",
     "@@ -12 +12 @@", "-            aaaaa", "+            bbbbb",
-    "@@ -15 +15 @@", "-" + "a".repeat(1000) + "1", "+" + "a".repeat(1000) + "2",
+    "@@ -15 +15 @@", "-" + "a".repeat(1000) + "1".repeat(500), "+" + "a".repeat(1000) + "2".repeat(500),
     "@@ -22,30 +22,30 @@", ...Array(30).fill("-const a = 1;"), ...Array(30).fill("+const a = 2;"),
   ].join("\n");
   const html = renderRecordedDiff(patch, "file.txt", "file.txt");
@@ -336,6 +377,7 @@ test("does not mark large rewrites, dissimilar lines, or changes separated by co
 });
 
 test("compares the whole replacement when a paged preview hides or clips one side", async () => {
+  const compare = vi.spyOn(inlineChanges, "inlineDiff");
   const prefix = "context\n".repeat(600);
   const preview = await WorkspaceDiffPreview.create(directory(), prefix + "const size = 123;\n", prefix + "const size = 723;\n");
   const clipped = preview.render("file.ts", { diffRow: 89 }).html;
@@ -346,6 +388,7 @@ test("compares the whole replacement when a paged preview hides or clips one sid
   expect(marked(folded, "#L601")).toEqual(["7"]);
   const open = preview.render("file.ts", { diffOpen: "1" }).html;
   expect(marked(open, ".diff-text")).toEqual(["1", "7"]);
+  expect(compare).toHaveBeenCalledTimes(1);
 });
 
 test("retains unchanged leading, trailing and inter-hunk context and reconstructs both file versions", async () => {
