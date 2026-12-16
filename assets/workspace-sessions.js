@@ -271,6 +271,8 @@
     ? {annotation:{...source,quote,note}} : {reference:{...source,quote}})});
   const attachmentName = item => item.file?.name || item.name || sourceTitle(item.annotation || item.reference || {});
   const packDraftAttachment = ({id,file,src,annotation,reference}) => ({id,file,preview:Boolean(src),annotation,reference});
+  const unpackDraftAttachments = attachments => (attachments || []).map(({id,file,preview,annotation,reference}) => annotation || reference
+    ? {id,annotation,reference} : preview ? draftAttachment(file,{id}) : {id,file});
   const draftPreview = text => {
     if (typeof text !== 'string') return '';
     const compact = text.replace(/\s+/gu,' ').trim();
@@ -459,6 +461,7 @@
       this.archivingTasks = new Set();
       this.drafts = new Map(); this.imageDrafts = new Map(); this.operations = new Map(); this.pendingSettings = new Set(); this.heading = make('h2','pane-heading','任务');
       this.draftFiles = new window.AgentBotWorkspaceDraftFiles(this.storageBase,uuid);
+      this.stashes = new Map(); this.stashRecords = new Map();
       this.clipboardPastes = new Map();
       this.fileRecords = new Set(); this.fileLoads = new Map(); this.loadingDraftFiles = new Set();
       this.taskPages = new Map();
@@ -1368,7 +1371,7 @@
       if (!draft) return;
       this.app.annotations?.cancel();
       draft.text = this.input.value; this.newDraft = undefined;
-      if (discard) { this.clipboardPastes.delete(draft.id); this.replaceImages(draft.id,[]); }
+      if (discard) { this.clipboardPastes.delete(draft.id); this.stashes.delete(draft.id); this.replaceImages(draft.id,[]); }
       else this.parkedDrafts.set(draft.sourceTask,draft);
       this.closeSettingsMenu();
       this.input.value = this.task ? this.draft(this.task.id) : '';
@@ -2361,6 +2364,11 @@
       const picker = make('input'); picker.type = 'file'; picker.multiple = true; picker.hidden = true;
       picker.onchange = () => { this.addAttachments(picker.files); picker.value = ''; };
       this.attach = iconButton('添加附件','M12 5v14M5 12h14','session-attach',() => picker.click());
+      this.stash = iconButton('暂存草稿','M12 3v10m-4-4 4 4 4-4M6 7H5L2.5 14v5a1.5 1.5 0 0 0 1.5 1.5h16a1.5 1.5 0 0 0 1.5-1.5v-5L19 7h-1M3 14h5l1.5 3h5l1.5-3h5',
+        'session-stash',() => this.stashDraft());
+      this.stashBadge = make('span','session-stash-count');
+      this.stashBadge.setAttribute('aria-hidden','true');
+      this.stash.append(this.stashBadge);
       form.append(picker);
       form.addEventListener('paste',event => {
         if (event.defaultPrevented || this.attach.disabled) return;
@@ -2430,9 +2438,11 @@
         control.append(make('span')); control.setAttribute('aria-haspopup','dialog');
         control.setAttribute('aria-controls',menu.id); control.setAttribute('aria-expanded','false');
       }
+      this.stash.setAttribute('aria-controls',menu.id);
+      this.stash.setAttribute('aria-expanded','false');
       settings.append(this.modelButton,this.thinkingButton);
       const trailing = make('div','session-composer-trailing'), controls = make('div','session-composer-controls');
-      controls.append(this.stop,this.schedule,this.send); trailing.append(settings,controls); actions.append(this.attach,trailing);
+      controls.append(this.stop,this.schedule,this.send); trailing.append(settings,controls); actions.append(this.attach,this.stash,trailing);
       form.append(this.attachments,field,actions,menu);
       this.draftTools = make('div','session-new-draft-tools'); this.draftTools.hidden = true;
       this.executionBar = make('div','session-run-status'); this.executionBar.hidden = true; this.executionBar.tabIndex = 0;
@@ -2525,8 +2535,12 @@
       }));
     }
     openSettingsMenu(preferred,task,draft) {
-      const grant = this.csrf;
       const anchor = preferred === 'thinking' ? this.thinkingButton : this.modelButton;
+      const title = preferred === 'thinking' ? '选择思考强度' : draft ? '模型设置' : '选择模型';
+      return this.openComposerMenu(anchor,title,task,draft);
+    }
+    openComposerMenu(anchor,title,task,draft) {
+      const grant = this.csrf;
       if (this.settingsMenuState?.anchor === anchor) { this.closeSettingsMenu(true,true); return; }
       this.closeSettingsMenu();
       const menu = this.settingsMenu, choices = make('div','session-settings-options');
@@ -2535,10 +2549,12 @@
       const current = () => this.settingsMenuState === view && menu.isConnected && this.csrf === grant
         && (draft ? this.newDraft === draft : this.task?.id === task);
       menu.replaceChildren(choices,note);
-      menu.setAttribute('aria-label',preferred === 'thinking' ? '选择思考强度' : draft ? '模型设置' : '选择模型');
+      menu.classList.toggle('session-stash-picker',anchor === this.stash);
+      menu.setAttribute('aria-label',title);
       menu.hidden = false; anchor.setAttribute('aria-expanded','true'); menu.focus({preventScroll:true});
       const outside = event => {
-        if (!menu.contains(event.target) && !this.modelButton.contains(event.target) && !this.thinkingButton.contains(event.target)) this.closeSettingsMenu(false,true);
+        if (anchor !== this.stash && (this.modelButton.contains(event.target) || this.thinkingButton.contains(event.target))) return;
+        if (!menu.contains(event.target) && !anchor.contains(event.target)) this.closeSettingsMenu(false,true);
       };
       const {signal} = view.events;
       document.addEventListener('pointerdown',outside,{signal}); document.addEventListener('focusin',outside,{signal});
@@ -4318,17 +4334,20 @@
       if (temporaryTask(task)) return Promise.resolve();
       const loading = this.fileLoads.get(task);
       if (loading) return loading;
-      const unpack = attachments => (attachments || []).map(({id,file,preview,annotation,reference}) => annotation || reference
-        ? {id,annotation,reference} : preview ? draftAttachment(file,{id}) : {id,file});
       this.loadingDraftFiles.add(task);
-      const load = this.draftFiles.read(task).then(record => {
-        if (!record || this.disposed || this.fileLoads.get(task) !== load) return;
+      const load = Promise.all([this.draftFiles.read(task),this.draftFiles.readStashes(task)]).then(([record,stashes]) => {
+        if (this.disposed || this.fileLoads.get(task) !== load) return;
+        if (stashes?.length && !this.stashes.has(task)) {
+          this.stashes.set(task,stashes);
+          this.stashRecords.set(task,stashes);
+        }
+        if (!record) return;
         this.fileRecords.add(task);
-        if (record.draft?.length && !this.imageDrafts.has(task)) this.imageDrafts.set(task,unpack(record.draft));
+        if (record.draft?.length && !this.imageDrafts.has(task)) this.imageDrafts.set(task,unpackDraftAttachments(record.draft));
         this.updateDraftAttachmentPreview(task,this.images(task));
         const messages = this.messages(task);
         for (const [payload,error,attachments,startedAt] of record.outbox || []) {
-          if (!messages.has(payload.request)) messages.set(payload.request,{payload,error,startedAt,images:unpack(attachments),restored:true});
+          if (!messages.has(payload.request)) messages.set(payload.request,{payload,error,startedAt,images:unpackDraftAttachments(attachments),restored:true});
         }
         if (messages.size) this.outboxes.set(task,messages);
       }).catch(() => {}).finally(() => {
@@ -4343,7 +4362,15 @@
       const records = [];
       for (const task of new Set(tasks)) {
         this.updateDraftAttachmentPreview(task,this.images(task));
-        if (temporaryTask(task) || (this.newDraft?.id === task && this.newDraft.ephemeral)) {
+        const temporary = temporaryTask(task) || (this.newDraft?.id === task && this.newDraft.ephemeral);
+        // Move attachments atomically, without rewriting the stash on every send.
+        const stashes = temporary ? undefined : this.stashes.get(task), key = this.draftFiles.stashKey(task);
+        if (stashes !== this.stashRecords.get(task) || this.draftFiles.failed.has(key)) {
+          records.push([key,stashes ?? null]);
+          if (stashes) this.stashRecords.set(task,stashes);
+          else this.stashRecords.delete(task);
+        }
+        if (temporary) {
           if (this.fileRecords.delete(task)) records.push([task,null]);
           continue;
         }
@@ -4361,9 +4388,13 @@
     }
     updateDraftStorageNotice() {
       const task = this.newDraft?.id ?? this.task?.id;
-      this.draftStorageNote.hidden = !this.draftFiles.failed.has(task);
+      const stashFailed = this.draftFiles.failed.has(this.draftFiles.stashKey(task));
+      this.draftStorageNote.hidden = !stashFailed && !this.draftFiles.failed.has(task);
+      if (!this.draftStorageNote.hidden) setText(this.draftStorageNote,stashFailed
+        ? '暂存区尚未保存到本地，刷新可能会丢失。' : '草稿附件暂未保存，刷新可能会丢失。');
     }
     resetImageDrafts() {
+      this.stashes.clear(); this.stashRecords.clear();
       for (const images of this.imageDrafts.values()) for (const image of images) revokeAttachment(image);
       this.imageDrafts.clear();
       this.draftAttachmentPreviews.clear();
@@ -4845,6 +4876,94 @@
       if (!temporaryTask(id)) save('agentbot-workspace-draft:'+id,text,'sessionStorage');
       this.updateTaskSubtitle(id);
     }
+    updateStash(task,blocked) {
+      const count = this.stashes.get(task)?.length ?? 0;
+      const hasDraft = Boolean(this.input.value.trim() || this.images(task).length);
+      this.stash.disabled = blocked || (!hasDraft && !count);
+      const browse = !hasDraft && count > 0;
+      if (this.settingsMenuState?.anchor === this.stash && (!browse || blocked)) this.closeSettingsMenu();
+      if (this.stash.count === count && this.stash.browse === browse) return;
+      this.stash.count = count; this.stash.browse = browse;
+      this.stashBadge.hidden = !count;
+      setText(this.stashBadge,count ? String(count) : '');
+      if (browse) this.stash.setAttribute('aria-haspopup','dialog');
+      else this.stash.removeAttribute('aria-haspopup');
+      const label = (browse ? '取回暂存草稿' : '暂存草稿')+(count ? ' · 已暂存 '+count+' 条' : '');
+      labelButton(this.stash,label);
+      this.stash.dataset.tooltip = label;
+    }
+    stashDraft() {
+      const task = this.annotationTask();
+      if (!task || this.stash.disabled || this.composing) return;
+      const text = this.input.value, images = this.images(task);
+      const entries = this.stashes.get(task) || [];
+      if (!text.trim() && !images.length) {
+        this.stashMotion?.cancel();
+        const view = this.openComposerMenu(this.stash,'暂存区',task,this.newDraft);
+        if (!view) return;
+        view.showNote('');
+        view.onClose = () => view.menu.replaceChildren();
+        const header = make('div','session-stash-heading');
+        header.append(make('strong',null,'暂存区'),make('span',null,'点击取回'));
+        view.menu.prepend(header);
+        for (const entry of entries) {
+          const option = button('',() => {
+            if (!view.current() || this.stash.disabled || this.input.value.trim() || this.images(task).length) return;
+            const restored = unpackDraftAttachments(entry.attachments);
+            const remaining = entries.filter(item => item !== entry);
+            if (remaining.length) this.stashes.set(task,remaining);
+            else this.stashes.delete(task);
+            this.closeSettingsMenu();
+            this.replaceComposerDraft(task,entry.text,restored);
+          },'session-settings-option session-stash-option');
+          if (entry.text.trim()) option.append(make('span',null,draftPreview(entry.text)));
+          if (entry.attachments.length) option.append(make('span','session-stash-files',attachmentDraftPreview(entry.attachments)));
+          view.choices.append(option);
+        }
+        view.choices.firstElementChild?.focus({preventScroll:true});
+        return;
+      }
+      const source = this.stash.animate && !document.hidden && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+        ? (images.length ? this.attachments : this.input).getBoundingClientRect() : undefined;
+      const entry = {text,attachments:images.map(packDraftAttachment)};
+      this.stashes.set(task,[entry,...entries]);
+      this.replaceComposerDraft(task,'',[]);
+      if (source?.width) this.animateStash(source,entry);
+    }
+    replaceComposerDraft(task,text,images) {
+      const position = this.position(true);
+      this.input.value = text;
+      if (this.newDraft) { this.newDraft.text = text; this.saveNewTaskDraft(); }
+      else this.setDraft(task,text);
+      this.replaceImages(task,images);
+      this.noticeImages(''); this.updateComposer(); this.keepComposerPosition(position);
+      this.input.focus({preventScroll:true});
+    }
+    animateStash(source,entry) {
+      this.stashMotion?.cancel();
+      const ghost = make('span','session-stash-flight',draftPreview(entry.text) || attachmentDraftPreview(entry.attachments));
+      ghost.setAttribute('aria-hidden','true');
+      this.composer.append(ghost);
+      const target = this.stash.getBoundingClientRect(), bounds = ghost.getBoundingClientRect();
+      const x = target.left + target.width/2 - bounds.left - bounds.width/2;
+      const y = target.top + target.height/2 - bounds.top - bounds.height/2;
+      const from = source.top + 6 - bounds.top;
+      const motion = this.stashMotion = ghost.animate([
+        {transform:'translateY('+from+'px) scale(1)',opacity:.9},
+        {transform:'translate('+x*.25+'px,'+(from-9)+'px) scale(.82) rotate(-3deg)',opacity:1,offset:.32},
+        {transform:'translate('+x*.8+'px,'+((from-9)*.4+y*.6)+'px) scale(.3) rotate(-2deg)',opacity:.95,offset:.77},
+        {transform:'translate('+x+'px,'+y+'px) scale(.06)',opacity:0},
+      ],{duration:390,easing:'cubic-bezier(.32,.04,.43,1)'});
+      motion.onfinish = motion.oncancel = () => {
+        ghost.remove();
+        if (this.stashMotion === motion) this.stashMotion = undefined;
+      };
+      this.stash.firstElementChild.animate([
+        {transform:'none'},{transform:'translateY(2px) scale(.88)'},{transform:'translateY(-1px) scale(1.08)'},{transform:'none'},
+      ],{delay:225,duration:260,easing:'ease-out'});
+      this.stashBadge.animate([{transform:'scale(.55)',opacity:0},{transform:'scale(1.18)',opacity:1},{transform:'scale(1)',opacity:1}],
+        {delay:260,duration:230,easing:'ease-out',fill:'backwards'});
+    }
     hasUnstoredDraft() {
       const drafts = [...this.parkedDrafts.values(),this.newDraft].filter(Boolean);
       const queueEdit = this.queueEdit;
@@ -5101,6 +5220,7 @@
       this.thinkingButton.firstElementChild.textContent = effortLabel(task?.thinking) || '思考强度';
       const queuedText = queueCommandText(this.input.value);
       const pastingAttachments = this.clipboardPastes.has(task?.id);
+      this.updateStash(task?.id,this.attach.disabled || pastingAttachments || Boolean(restoring));
       this.send.disabled = this.attach.disabled || pastingAttachments || Boolean(restoring) || savingSettings || Boolean(draft && !draft.agent)
         || !((queuedText ?? this.input.value).trim() || this.images(task?.id).length);
       this.schedule.hidden = Boolean(draft || task?.ephemeral || task?.external);
@@ -5126,6 +5246,7 @@
       }
     }
     clearChatMotion() {
+      this.stashMotion?.cancel();
       this.finishSendMotion?.();
       this.outputReveal.clear();
     }
@@ -5296,6 +5417,11 @@
         const messages = this.messages(result.id);
         messages.set(draft.request,message); this.outboxes.set(result.id,messages);
         this.imageDrafts.delete(draft.id);
+        const stashes = this.stashes.get(draft.id);
+        if (stashes) {
+          this.stashes.set(result.id,[...stashes,...(this.stashes.get(result.id) || [])]);
+          this.stashes.delete(draft.id);
+        }
         await this.persistDraftFiles(result.id,draft.id);
         const visible = this.newDraft === draft;
         if (this.parkedDrafts.get(draft.sourceTask) === draft) this.parkedDrafts.delete(draft.sourceTask);

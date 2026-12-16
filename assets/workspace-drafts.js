@@ -31,6 +31,8 @@
     }
     key(task) { return this.prefix+JSON.stringify(task)+']'; }
     read(task) { return this.readKey(this.key(task)); }
+    stashKey(task) { return 'stash:'+task; }
+    readStashes(task) { return this.readKey(this.key(this.stashKey(task))); }
     async readKey(key) {
       const database = this.database ?? await this.open();
       if (!database) return;

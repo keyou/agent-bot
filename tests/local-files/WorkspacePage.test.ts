@@ -2360,6 +2360,10 @@ test.each([false, true])("a new Workspace draft inherits the current project and
     expect(f.document.querySelector(toggle)?.getAttribute("aria-pressed")).toBe(String(ephemeral));
     expect(mutations).toEqual([]);
     const input = f.document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    input.value = "Save this for later";
+    input.dispatchEvent(new f.document.defaultView!.Event("input"));
+    click(".session-stash");
+    expect(input.value).toBe("");
     input.value = "First Prompt";
     input.dispatchEvent(new f.document.defaultView!.Event("input"));
     const picker = f.document.querySelector<HTMLInputElement>('.session-composer input[type="file"]')!;
@@ -2388,6 +2392,11 @@ test.each([false, true])("a new Workspace draft inherits the current project and
       files: [{ name: "example.bin", data: "AP8=" }] });
     await vi.waitFor(() => expect(f.location.searchParams.get("task")).toBe("task-new"));
     expect(panel.dataset.filesCollapsed).toBe("false");
+    expect(f.document.querySelector(".session-stash-count")?.textContent).toBe("1");
+    click(".session-stash");
+    click(".session-stash-option");
+    expect(input.value).toBe("Save this for later");
+    expect(f.document.querySelector<HTMLElement>(".session-stash-count")?.hidden).toBe(true);
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -4569,6 +4578,63 @@ test("reuses prompt and Markdown images at their DPI-adjusted size without fetch
     expect(current.isConnected).toBe(false);
     expect(dialog.querySelector("img")).toBeNull();
   } finally { document.body.replaceChildren(); }
+});
+
+test("stashes complete drafts per task and takes back only the chosen draft without sending", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") {
+      const id = url.searchParams.get("task");
+      return {task:{id,title:id,agent:"codex",project:{name:"project",root:"/project"},workspace},turns:[]};
+    }
+    return {groups:[],entries:[],total:0};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f, Event = document.defaultView!.Event;
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("task-a"));
+    const {sessions} = document.querySelector<HTMLElement & {sessions:{
+      choose(id:string):Promise<void>; addReference(item:object,task:string):void; addAnnotation(item:object,task:string):void;
+      images(task:string):object[];
+    }}>("agentbot-workspace")!;
+    const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const type = (text:string) => { input.value = text; input.dispatchEvent(new Event("input")); };
+    const stash = document.querySelector<HTMLButtonElement>(".session-attach + .session-stash")!;
+    const badge = stash.querySelector<HTMLElement>(".session-stash-count")!;
+    const options = () => [...document.querySelectorAll<HTMLButtonElement>(".session-stash-option")];
+    expect(stash.disabled).toBe(true);
+    const source = {path:"/project/main.ts",line:"5",quote:"const x = 1;"};
+    sessions.addReference({url:"https://example.test",label:"Docs"},"task-a");
+    sessions.addAnnotation({...source,note:"Check this"},"task-a");
+    const text = "  First draft\nwith attachments  ";
+    type(text);
+    stash.click();
+    expect(input.value).toBe("");
+    expect(sessions.images("task-a")).toEqual([]);
+    expect(badge.textContent).toBe("1");
+    const file = new File(["notes"],"notes.md",{type:"text/markdown"});
+    input.dispatchEvent(Object.assign(new Event("paste",{bubbles:true,cancelable:true}),{clipboardData:{files:[file]}}));
+    stash.click();
+    expect(badge.textContent).toBe("2");
+    stash.click();
+    expect(options().map(node=>node.textContent)).toEqual([file.name,expect.stringContaining("First draft")]);
+    await sessions.choose("task-b");
+    expect(stash.getAttribute("aria-expanded")).toBe("false");
+    expect(badge.hidden).toBe(true);
+    expect(stash.disabled).toBe(true);
+    await sessions.choose("task-a");
+    stash.click();
+    options()[1].click();
+    expect(input.value).toBe(text);
+    expect(sessions.images("task-a")).toMatchObject([{reference:{label:"Docs"}},{annotation:{note:"Check this"}}]);
+    expect(badge.textContent).toBe("1");
+    stash.click();
+    stash.click();
+    options()[1].click();
+    expect(sessions.images("task-a")).toMatchObject([{file}]);
+    expect(input.value).toBe("");
+    expect(f.fetcher.mock.calls.some(([url])=>url.pathname === base+"/operation")).toBe(false);
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("keeps the composer editor, attachments and controls in one panel and preserves chat scroll", async () => {

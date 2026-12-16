@@ -1019,12 +1019,26 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 @supports(field-sizing:content){.session-composer textarea{field-sizing:content}}
 .session-composer textarea::placeholder{color:var(--muted);opacity:1;white-space:nowrap;text-overflow:ellipsis}
 @supports not (field-sizing:content){.session-composer-field::after{content:attr(data-value) ' ';display:block;box-sizing:border-box;visibility:hidden;overflow:hidden}.session-composer textarea{position:absolute;inset:0;height:100%}}
-.session-composer-actions{display:flex;align-items:center;justify-content:space-between;gap:4px;padding:0 6px 6px}
+.session-composer-actions{display:flex;align-items:center;gap:3px;padding:0 6px 6px}
+.session-composer-trailing{margin-inline-start:auto}
 .session-composer-trailing,.session-composer-controls{display:flex;align-items:center;gap:3px;min-width:0}.session-composer-controls{flex:none}
-.session-composer-controls button,.session-composer-actions>.session-attach{
+.session-composer-controls button,.session-composer-actions>:is(.session-attach,.session-stash){
   position:relative;display:grid;place-items:center;flex:none;width:var(--composer-button);height:var(--composer-button);min-width:0;padding:0;border:0;border-radius:50%;
 }
-.session-composer-controls button:not(.session-primary),.session-composer-actions>.session-attach{background:transparent;color:var(--muted)}
+.session-composer-controls button:not(.session-primary),.session-composer-actions>:is(.session-attach,.session-stash){background:transparent;color:var(--muted)}
+.session-stash:has(.session-stash-count:not([hidden])) .workspace-icon{color:var(--accent)}
+.session-composer-actions>.session-stash[aria-expanded=true]{background:var(--surface-hover)}
+.session-stash-count{
+  position:absolute;inset-inline-start:calc(50% + 3px);inset-block-end:calc(50% + 3px);pointer-events:none;
+  min-width:14px;padding-inline:3px;border-radius:10px;background:var(--accent);color:var(--composer-send-text);
+  font-size:10px;line-height:14px;font-weight:650;font-variant-numeric:tabular-nums;box-shadow:0 0 0 1.5px var(--composer-surface)
+}
+.session-stash-flight{
+  position:absolute;z-index:25;inset-block-start:6px;inset-inline-start:8px;max-width:min(290px,calc(100% - 16px));
+  padding:4px 10px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;pointer-events:none;user-select:none;
+  background:color-mix(in srgb,var(--accent) 12%,var(--panel));color:var(--text);
+  border:1px solid color-mix(in srgb,var(--accent) 45%,transparent);border-radius:9px;box-shadow:0 3px 10px var(--shadow-soft)
+}
 .session-composer-controls .session-stop:not(:disabled){color:var(--session-error)}
 .session-schedule[data-state=scheduled] .workspace-icon{color:var(--accent)}
 .session-schedule[data-state=failed] .workspace-icon{color:var(--schedule-failed)}
@@ -1039,6 +1053,12 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .session-compose-settings button:not(:disabled):is(:hover,[aria-expanded=true]){background:var(--surface-hover);color:var(--text)}
 .session-settings-picker{position:absolute;z-index:24;inset-inline-end:8px;inset-block-end:calc(var(--composer-button) + 12px);width:min(272px,calc(100% - 16px));padding:4px;border:1px solid var(--line);border-radius:12px;background:var(--panel);box-shadow:0 3px 10px var(--shadow-soft);font-size:13px;line-height:1.4}
 .session-settings-options{max-height:min(300px,40dvh);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--scrollbar) transparent}
+.session-settings-picker.session-stash-picker{inset-inline:8px auto;width:min(328px,calc(100% - 16px))}
+.session-stash-heading{display:flex;align-items:center;justify-content:space-between;padding:5px 8px 7px;color:var(--muted);font-size:12px}
+.session-stash-heading strong{font-size:13px;color:var(--text)}
+.session-settings-option.session-stash-option{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;padding-block:7px}
+.session-stash-option span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.session-stash-files{color:var(--muted);font-size:12px}
 .session-settings-option{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:32px;padding:5px 8px;border:0;border-radius:6px;background:transparent;color:var(--text);text-align:start;overflow-wrap:anywhere}
 .session-settings-option[aria-pressed=true]{background:var(--hover);color:var(--text)}.session-settings-check{flex:none;color:var(--accent)}
 .session-settings-navigation{margin-block-end:3px;border-bottom:1px solid var(--line);padding-block-end:3px}
@@ -1077,7 +1097,7 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .session-agent-clone-confirm>.session-dialog-status{grid-column:1/-1}
 .session-prompt-queue:not([hidden])~.session-agent-clone-confirm{border-start-start-radius:0;border-start-end-radius:0}
 @container (max-width:440px){.session-agent-clone-confirm{grid-template-columns:minmax(0,1fr)}}
-@media(hover:hover){.session-composer-controls .session-primary:not(:disabled):hover{background:var(--composer-send-hover)}.session-composer-controls button:not(.session-primary):not(:disabled):hover,.session-composer-actions>.session-attach:not(:disabled):hover{background:var(--surface-hover)}}
+@media(hover:hover){.session-composer-controls .session-primary:not(:disabled):hover{background:var(--composer-send-hover)}.session-composer-controls button:not(.session-primary):not(:disabled):hover,.session-composer-actions>:is(.session-attach,.session-stash):not(:disabled):hover,.session-stash-option:hover{background:var(--surface-hover)}}
 .session-primary{color:var(--primary-text);border-color:transparent;background:var(--session-action);font-weight:650;transition:none}@media(hover:hover){.session-primary:not(:disabled):hover{background:var(--session-action-hover)}}.session-primary:not(:disabled):active{background:var(--session-action-pressed)}.session-composer-actions .session-primary:disabled{opacity:1;background:var(--surface-hover);color:var(--muted)}.session-quiet,.session-more{border:0;background:transparent;color:var(--muted);font-size:12px}.session-more{color:var(--accent);min-height:30px}.session-older{display:block;margin:0 auto 9px}.session-stop,.session-error{color:var(--session-error)}.session-chat-error,.session-operation{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:5px 10px;max-height:25vh;overflow:auto;font-size:12px;overflow-wrap:anywhere}.session-chat-error{background:var(--surface-panel);border-bottom:1px solid var(--line)}.session-operation button,.session-chat-error button{padding:3px 6px;color:var(--accent)}
 .session-operation{width:calc(100% - 18px);max-width:760px;margin-inline:auto;padding-inline:0}
 workspace-files[data-no-project=true] :is(.file-tab-strip,.file-explorer,.content-toolbar,.workspace-separator){display:none!important}workspace-files[data-no-project=true] .file-layout{grid-template-columns:minmax(0,1fr)!important}
@@ -1123,6 +1143,13 @@ workspace-files[data-directory-chooser=true] .explorer-directory-tabs{min-width:
 @media(hover:hover) and (pointer:fine){
   .session-compose-settings{padding:1px}
   .session-composer-actions .session-compose-settings button{min-height:24px;gap:4px;padding-inline:5px;font-size:11px;line-height:16px}
+}
+@container (max-width:360px){
+  .session-composer-actions,.session-composer-trailing,.session-composer-controls{gap:1px}
+  .session-composer-controls button,.session-composer-actions>:is(.session-attach,.session-stash){width:32px}
+  .session-composer-actions>.session-stash{margin-inline-end:6px}
+  .session-composer-actions .session-compose-settings button{padding-inline:4px}
+  .session-compose-settings .session-compose-thinking{flex-shrink:0}
 }
 .session-chat-body:not(.session-empty){place-items:normal}.session-timeline{width:100%}
 .session-chat-pane .markdown-body pre{padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface-code)}
