@@ -18,6 +18,7 @@ import {
   type AgentExecutionDefaults,
   type AppConfig,
 } from "../config/schema.js";
+import { HELP_CARDS, HELP_DEFAULT_COMMANDS, renderPlainHelp } from "../commands/CommandHelp.js";
 import { CommandRouter } from "../commands/CommandRouter.js";
 import type { Command } from "../commands/commandTypes.js";
 import { baseChatContextKey, isThreadContextKey } from "../feishu/contextKey.js";
@@ -35,7 +36,6 @@ import {
   type CardSection,
   type DirectoryBrowserCardEntry,
   type ExecutionSettingsTab,
-  type HelpCardSection,
   type ResetHistoryCardEntry,
   type SessionTaskCardEntry,
   type SessionTaskCardGroup,
@@ -275,157 +275,6 @@ const WINDOWS_DRIVES_DIRECTORY = "agentbot://windows-drives";
 const IMAGE_FILE_EXTENSIONS = new Set([
   ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".tif", ".tiff", ".webp",
 ]);
-
-interface HelpCommandDefinition {
-  command: string;
-  usage?: string;
-  description: string;
-  requiresArgument?: boolean;
-}
-
-const HELP_COMMAND_SECTIONS: Array<{
-  title: string;
-  commands: HelpCommandDefinition[];
-}> = [
-  {
-    title: "任务管理",
-    commands: [
-      {
-        command: "/new",
-        usage: "[title] [--agent &#60;name&#62;] [--dir &#60;cwd&#62; | --nodir]",
-        description: "创建新任务",
-      },
-      {
-        command: "/newgroup",
-        usage: "[title] [--agent &#60;name&#62;] [--dir &#60;cwd&#62; | --nodir]",
-        description: "创建新任务和飞书群",
-      },
-      { command: "/sessions", usage: "[关键词]", description: "查找本机任务" },
-      {
-        command: "/switch",
-        usage: "[序号或任务 ID]",
-        description: "切换任务，默认切回上一个",
-      },
-      { command: "/status", usage: "[序号或任务 ID]", description: "查看任务状态" },
-      { command: "/turns", usage: "[Turn ID 或序号]", description: "查看轮次详情或重置对话上下文" },
-      {
-        command: "/title",
-        usage: "&#60;新标题&#62;",
-        description: "修改当前任务标题",
-        requiresArgument: true,
-      },
-      { command: "/archive", usage: "[序号或任务 ID]", description: "归档任务" },
-    ],
-  },
-  {
-    title: "分支与克隆",
-    commands: [
-      {
-        command: "/fork",
-        usage: "[序号或任务 ID]",
-        description: "从最近完成的轮次创建分支",
-      },
-      {
-        command: "/forkgroup",
-        usage: "[title]",
-        description: "创建分支并新建飞书群",
-      },
-      { command: "/clone", usage: "[title] [--agent &#60;name&#62;]", description: "将历史问答交给新任务" },
-      { command: "/clonegroup", usage: "[title] [--agent &#60;name&#62;]", description: "将历史问答交给新群中的任务" },
-    ],
-  },
-  {
-    title: "文件与工作台",
-    commands: [
-      { command: "/workspace", description: "打开当前任务，无当前任务时进入新建任务页" },
-      {
-        command: "/dir",
-        usage: "[目录]",
-        description: "浏览文件或从目录创建任务、群",
-      },
-      {
-        command: "/file",
-        usage: "&#60;文件路径&#62;",
-        description: "将指定文件发送到当前飞书会话",
-        requiresArgument: true,
-      },
-    ],
-  },
-  {
-    title: "执行与定时",
-    commands: [
-      { command: "/stop", description: "停止当前执行" },
-      { command: "/schedule", description: "创建和管理定时任务" },
-      {
-        command: "!",
-        usage: "&#60;命令&#62;",
-        description: "在当前任务目录执行本地命令",
-        requiresArgument: true,
-      },
-      {
-        command: "/queue",
-        usage: "&#60;prompt&#62;",
-        description: "排队到下一轮执行",
-        requiresArgument: true,
-      },
-      {
-        command: "/nosteer",
-        usage: "&#60;prompt&#62;",
-        description: "与 /queue 相同",
-        requiresArgument: true,
-      },
-      {
-        command: "/goal",
-        usage: "&#60;目标或操作&#62;",
-        description: "查看或创建长任务 Goal；支持 pause、resume、edit、clear",
-        requiresArgument: true,
-      },
-    ],
-  },
-  {
-    title: "模型与 Agent",
-    commands: [
-      {
-        command: "/agent",
-        usage: "[name]",
-        description: "选择新任务使用的默认 Agent",
-      },
-      { command: "/provider", description: "选择 AI 服务提供商" },
-      { command: "/model", description: "选择当前任务使用的模型" },
-      { command: "/thinking", description: "设置模型的思考强度" },
-      { command: "/permissions", description: "设置执行工具前是否需要确认" },
-    ],
-  },
-  {
-    title: "系统与群管理",
-    commands: [
-      { command: "/settings", description: "配置全局默认值（仅所有者）" },
-      {
-        command: "/restart",
-        usage: "[--force]",
-        description: "安全重启 Agent Bot",
-      },
-      { command: "/update", description: "查看正式版和 Alpha 版更新，选择版本安全更新" },
-      {
-        command: "/release",
-        description: "释放 Agent Bot 占用的 App Server 任务",
-      },
-      {
-        command: "/mute",
-        usage: "[on|off]",
-        description: "开启或关闭当前群的仅 @ 响应模式",
-      },
-      { command: "/dismiss", description: "归档当前任务并解散当前群" },
-      { command: "/help", description: "显示本帮助" },
-    ],
-  },
-];
-
-const HELP_DEFAULT_COMMANDS = new Set(
-  HELP_COMMAND_SECTIONS.flatMap((section) => section.commands)
-    .filter((command) => !command.requiresArgument)
-    .map((command) => command.command),
-);
 
 interface AgentRemoteSession {
   agentName: string;
@@ -9798,45 +9647,19 @@ export class ProxySessionController {
   }
 
   private async help(contextKey: string): Promise<void> {
-    const sections: HelpCardSection[] = HELP_COMMAND_SECTIONS.map((section) => ({
-      title: section.title,
-      commands: section.commands.map((command) => ({
-        text: command.command,
-        ...(command.requiresArgument
-          ? {}
-          : {
-              action: {
-                text: command.command,
-                value: {
-                  action: "help_command",
-                  command: command.command,
-                  contextKey,
-                },
-              },
-            }),
-        ...(command.usage ? { usage: command.usage } : {}),
-        description: command.description,
-      })),
-    }));
-    const usageNotes = [
-      "直接发送消息可继续当前任务；执行中发送会追加到本轮。",
-      "**[参数]** 可选，**&#60;参数&#62;** 必填。带参数时请手动发送完整命令。",
-      "可用前缀 /sess 代替 /sessions，或用缩写 /fg 代替 /forkgroup。匹配多条时请多输入几个字母。",
-      "--nodir 创建无项目任务；/restart --force 立即重启。",
-    ];
+    let sent = 0;
     try {
-      await this.outbound.sendInteractiveCard(contextKey, this.cardRenderer.renderHelpCard(
-        "Agent Bot 使用帮助",
-        usageNotes,
-        sections,
-      ));
+      for (const card of HELP_CARDS) {
+        await this.outbound.sendInteractiveCard(contextKey, this.cardRenderer.renderHelpCard(contextKey, card));
+        sent++;
+      }
     } catch (cardError) {
       this.logger.warn(
         { error: cardError, contextKey, command: "help", phase: "help_card_send" },
         "Failed to send the help card; falling back to plain text.",
       );
       try {
-        await this.outbound.sendText(contextKey, renderPlainHelp(usageNotes, sections));
+        await this.outbound.sendText(contextKey, renderPlainHelp(sent));
       } catch (textError) {
         throw new AggregateError(
           [cardError, textError],
@@ -10562,31 +10385,6 @@ function threadWriterMatches(
 
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-function renderPlainHelp(usageNotes: string[], sections: HelpCardSection[]): string {
-  return [
-    "Agent Bot 使用帮助",
-    ...sections.flatMap((section) => [
-      "",
-      section.title,
-      ...section.commands.map((command) => [
-        command.text,
-        command.usage ? decodeHelpEntities(command.usage) : "",
-        `- ${command.description}`,
-      ].filter(Boolean).join(" ")),
-    ]),
-    "",
-    "参数与缩写",
-    ...usageNotes.map(line => decodeHelpEntities(line.replaceAll("**", ""))),
-  ].join("\n");
-}
-
-function decodeHelpEntities(value: string): string {
-  return value
-    .replaceAll("&#60;", "<")
-    .replaceAll("&#62;", ">")
-    .replaceAll("&amp;", "&");
 }
 
 function threadForkAnchorMessageIds(message: IncomingMessage): string[] {

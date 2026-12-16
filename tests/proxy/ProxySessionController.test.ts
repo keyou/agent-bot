@@ -4003,7 +4003,10 @@ describe("ProxySessionController", () => {
     expect(outbound.sendInteractiveCard).toHaveBeenCalledTimes(interactiveCardCount);
     releaseReset();
     await Promise.all([resetAction, queuedHelp]);
-    expect(outbound.sendInteractiveCard).toHaveBeenCalledTimes(interactiveCardCount + 1);
+    expect(vi.mocked(outbound.sendInteractiveCard).mock.calls.slice(interactiveCardCount)).toMatchObject([
+      ["chat_id:c1", { header: { title: { content: "Agent Bot 使用帮助 · 1/2" } } }],
+      ["chat_id:c1", { header: { title: { content: "Agent Bot 使用帮助 · 2/2" } } }],
+    ]);
     expect(runtime.forkSession).toHaveBeenLastCalledWith(expect.objectContaining({
       localSessionId: task.localSessionId,
       lastTurnId: "history_turn_1",
@@ -9040,7 +9043,7 @@ describe("ProxySessionController", () => {
 
     expect(outbound.sendInteractiveCard).toHaveBeenCalledWith(
       "chat_id:c1",
-      expect.objectContaining({ header: expect.objectContaining({ title: expect.objectContaining({ content: "Agent Bot 使用帮助" }) }) }),
+      expect.objectContaining({ header: expect.objectContaining({ title: expect.objectContaining({ content: "Agent Bot 使用帮助 · 1/2" }) }) }),
     );
     releaseSteer();
     await blockedPrompt;
@@ -14997,96 +15000,30 @@ describe("ProxySessionController", () => {
     expect(runtime.startTurn).not.toHaveBeenCalled();
   });
 
-  test("renders topic-scoped help shortcuts and lists each command once in the collapsed reference", async () => {
-    const { controller, outbound } = fixture();
+  test("sends both help cards in order to the same topic without running commands", async () => {
+    const { controller, outbound, runtime } = fixture();
     const contextKey = `chat_id:oc_${"a".repeat(32)}:thread_id:omt_${"b".repeat(32)}`;
     await controller.onMessage({ ...message("/help"), contextKey });
-
-    expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
-    expect(outbound.sendMarkdown).not.toHaveBeenCalled();
-    const card = (outbound.sendInteractiveCard as ReturnType<typeof vi.fn>).mock.calls[0]?.[1];
-    const serialized = JSON.stringify(card);
-    expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(30 * 1024);
-    expect(card).toMatchObject({ header: { title: { content: "Agent Bot 使用帮助" } } });
-    const { elements } = (card as { body: { elements: unknown[] } }).body;
-    const shortcut = (text: string, command: string) => ({
-      elements: [{
-        elements: [{ content: `<font color='blue'>${text}</font>` }],
-        behaviors: [{ type: "callback", value: { action: "help_command", command, contextKey } }],
-      }],
-    });
-    expect(elements.slice(0, 3)).toMatchObject([
-      { columns: [{ elements: [{ content: "**常用操作**" }] }, shortcut("工作台", "/workspace")] },
-      { columns: [shortcut("新建任务", "/new"), shortcut("任务列表", "/sessions"), shortcut("历史轮次", "/turns")] },
-      { columns: [shortcut("运行设置", "/model"), shortcut("定时任务", "/schedule"), shortcut("任务状态", "/status")] },
+    expect(vi.mocked(outbound.sendInteractiveCard).mock.calls).toMatchObject([
+      [contextKey, { header: { title: { content: "Agent Bot 使用帮助 · 1/2" } } }],
+      [contextKey, { header: { title: { content: "Agent Bot 使用帮助 · 2/2" } } }],
     ]);
-    expect(elements.slice(3)).toMatchObject([
-      "任务管理 · 8", "分支与克隆 · 4", "文件与工作台 · 3", "执行与定时 · 6",
-      "模型与 Agent · 5", "系统与群管理 · 7", "参数与缩写",
-    ].map(content => ({ tag: "collapsible_panel", expanded: false, header: { title: { content } } })));
-    const reference = JSON.stringify(elements.slice(3, -1));
-    const usage = JSON.stringify(elements.at(-1));
-    expect(usage).toContain("/sess 代替 /sessions");
-    expect(usage).toContain("/fg 代替 /forkgroup");
-    expect(usage).toContain("**/restart** [--force]");
-    expect(usage).toContain("**/switch** [序号或任务 ID]");
-    expect(reference).not.toContain("[--agent");
-    const clickableCommands = [
-      "/new",
-      "/newgroup",
-      "/dir",
-      "/workspace",
-      "/forkgroup",
-      "/fork",
-      "/clone",
-      "/clonegroup",
-      "/turns",
-      "/sessions",
-      "/schedule",
-      "/settings",
-      "/archive",
-      "/dismiss",
-      "/switch",
-      "/stop",
-      "/provider",
-      "/model",
-      "/thinking",
-      "/permissions",
-      "/agent",
-      "/status",
-      "/restart",
-      "/release",
-      "/update",
-      "/mute",
-      "/help",
-    ];
-    expect(reference.match(/"action":"help_command"/g)).toHaveLength(clickableCommands.length);
-    for (const command of clickableCommands) {
-      expect(reference.split(`"command":"${command}"`)).toHaveLength(2);
-    }
-    for (const command of ["!", "/file", "/title", "/queue", "/nosteer", "/goal"]) {
-      expect(serialized).not.toContain(`"command":"${command}"`);
-      expect(serialized).toContain(`**${command}**`);
-    }
-    expect(serialized).toContain("选择 AI 服务提供商");
-    expect(serialized).toContain("选择当前任务使用的模型");
-    expect(serialized).toContain("设置模型的思考强度");
-    expect(serialized).toContain("设置执行工具前是否需要确认");
-    expect(serialized).not.toContain("/model [name]");
-    expect(serialized).not.toContain("/permissions [auto|confirm]");
-    expect(serialized).not.toContain("/reset");
-    expect(serialized).toContain("重置对话上下文");
-    expect(serialized).not.toContain("/attach");
-    expect(serialized).not.toContain("/detach");
-    expect(serialized).not.toContain("/cancel");
-    expect(serialized).not.toContain("/close");
-    expect(serialized).not.toContain("/agents");
-    expect(serialized).not.toContain("/ask");
-    expect(serialized).not.toContain("/use");
-    expect(serialized).not.toContain("<id>");
-    expect(serialized).not.toContain("<name>");
-    expect(serialized).not.toContain("###");
-    expect(serialized).not.toContain("`");
+    expect(outbound.updateInteractiveCard).not.toHaveBeenCalled();
+    expect(outbound.sendText).not.toHaveBeenCalled();
+    expect(runtime.createSession).not.toHaveBeenCalled();
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+  });
+
+  test("only falls back to text for missing sections when the second help card fails", async () => {
+    const { controller, outbound } = fixture();
+    vi.mocked(outbound.sendInteractiveCard).mockResolvedValueOnce("om_first").mockRejectedValueOnce(new Error("card rejected"));
+    await controller.onMessage(message("/help"));
+    expect(outbound.sendInteractiveCard).toHaveBeenCalledTimes(2);
+    expect(outbound.sendText).toHaveBeenCalledOnce();
+    const text = vi.mocked(outbound.sendText).mock.calls[0]![1];
+    expect(text).toContain("/schedule");
+    expect(text).not.toContain("/sessions");
+    expect(text).not.toContain("/file");
   });
 
   test("falls back to plain text when the help card cannot be sent", async () => {
@@ -15103,8 +15040,12 @@ describe("ProxySessionController", () => {
     );
     expect(outbound.sendText).toHaveBeenCalledWith(
       "chat_id:c1",
-      expect.stringContaining("/file <文件路径> - 将指定文件发送到当前飞书会话"),
+      expect.stringContaining("/file <文件路径>"),
     );
+    const fallback = vi.mocked(outbound.sendText).mock.calls[0]![1];
+    expect(fallback).toContain("新建 /new　任务列表 /sessions　工作台 /workspace");
+    expect(fallback).not.toContain("--agent");
+    expect(fallback.length).toBeLessThan(600);
     expect(logger.warn).toHaveBeenCalledWith(
       expect.objectContaining({ error: cardError, command: "help", phase: "help_card_send" }),
       "Failed to send the help card; falling back to plain text.",
@@ -15173,12 +15114,12 @@ describe("ProxySessionController", () => {
     );
 
     await controller.onCardAction({
-      actionId: "help-required-goal",
+      actionId: "help-required-file",
       contextKey: "chat_id:c1",
       messageId: "om_help",
       value: {
         action: "help_command",
-        command: "/goal",
+        command: "/file",
         contextKey: "chat_id:c1",
       },
     });

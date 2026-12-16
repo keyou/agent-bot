@@ -3,6 +3,8 @@ import path from "node:path";
 import { parseHTML } from "linkedom";
 import MarkdownIt from "markdown-it";
 import type { RuntimeSession } from "../../src/acp/AcpSessionManager.js";
+import { HELP_CARDS } from "../../src/commands/CommandHelp.js";
+import { COMMAND_NAMES, CommandRouter } from "../../src/commands/CommandRouter.js";
 import { CardRenderer } from "../../src/feishu/CardRenderer.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
 
@@ -3371,67 +3373,65 @@ describe("CardRenderer", () => {
     expect(bodyElements.at(-2)).toEqual({ tag: "hr" });
   });
 
-  test("aligns help commands in collapsed sections and separates optional from required arguments", () => {
-    const card = new CardRenderer().renderHelpCard(
-      "Agent Bot 使用帮助",
-      ["带参数时请手动发送完整命令。"],
-      [{
-        title: "任务管理",
-        commands: [
-          {
-            text: "/sessions",
-            action: {
-              text: "/sessions",
-              value: { action: "help_command", command: "/sessions", contextKey: "chat_id:c1" },
-            },
-            usage: "[关键词]",
-            description: "查找本机任务",
-          },
-          {
-            text: "/turns",
-            action: {
-              text: "/turns",
-              value: { action: "help_command", command: "/turns", contextKey: "chat_id:c1" },
-            },
-            description: "浏览历史轮次",
-          },
-          {
-            text: "/title",
-            usage: "&#60;新标题&#62;",
-            description: "修改当前任务标题",
-          },
-        ],
-      }],
-    );
-    const objects = collectObjects(card);
-    const panels = objects.filter((item) => item.tag === "collapsible_panel");
+  test("preloads all six bordered help panels within Feishu limits and keeps topic shortcuts", () => {
+    const renderer = new CardRenderer();
+    const contextKey = `chat_id:oc_${"a".repeat(32)}:thread_id:omt_${"b".repeat(32)}`;
+    const cards = HELP_CARDS.map(card => renderer.renderHelpCard(contextKey, card));
+    expect(cards).toHaveLength(2);
+    const commands = (value: unknown) => collectObjects(value)
+      .filter(item => item.action === "help_command").map(item => item.command);
+    const panels = cards.flatMap((card, index) => {
+      const serialized = JSON.stringify(card);
+      expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(30 * 1024);
+      expect(serialized.match(/"tag":"/g)!.length).toBeLessThanOrEqual(200);
+      for (const action of collectObjects(card).filter(item => item.action)) {
+        expect(action).toMatchObject({ action: "help_command", contextKey });
+      }
+      const { elements } = card.body as { elements: Record<string, unknown>[] };
+      expect(commands(elements.filter(item => item.tag !== "collapsible_panel"))).toEqual(index === 0 ? [
+        "/workspace", "/new", "/sessions", "/turns", "/model", "/schedule", "/status",
+      ] : []);
+      return elements.filter(item => item.tag === "collapsible_panel");
+    });
     expect(panels).toMatchObject([
-      { expanded: false, header: { title: { content: "任务管理 · 3" } } },
-      { expanded: false, header: { title: { content: "参数与缩写" } } },
+      "任务管理 · 8", "分支与克隆 · 4", "文件与工作台 · 3",
+      "执行与定时 · 6", "模型与 Agent · 5", "系统与群管理 · 7",
+    ].map((content, index) => ({
+      expanded: index === 0,
+      border: { color: "grey", corner_radius: "5px" },
+      header: { title: { content } },
+    })));
+    expect(panels.map(commands)).toEqual([
+      ["/new", "/newgroup", "/sessions", "/switch", "/status", "/turns", "/archive"],
+      ["/fork", "/forkgroup", "/clone", "/clonegroup"],
+      ["/workspace", "/dir"],
+      ["/stop", "/schedule", "/goal"],
+      ["/agent", "/provider", "/model", "/thinking", "/permissions"],
+      ["/settings", "/restart", "/update", "/release", "/mute", "/dismiss", "/help"],
     ]);
-    const commands = collectObjects(panels[0]);
-    const controls = commands.filter((item) => item.tag === "interactive_container");
+    const tasks = JSON.stringify(panels[0]);
+    expect(tasks).toContain("**/title**");
+    expect(tasks).toContain("&#60;新标题&#62;");
+    expect(tasks).toContain("[任务序号或任务 ID]");
+    expect(tasks).toContain("--nodir 不关联项目");
+    const execution = JSON.stringify(panels[3]);
+    expect(execution).toContain("--cron");
+    expect(execution).toContain("history");
+    expect(execution).toContain("/goal edit");
+  });
 
-    expect(controls).toHaveLength(2);
-    expect(controls).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        elements: [{ tag: "markdown", content: "<font color='blue'>/sessions</font>" }],
-        behaviors: [{
-          type: "callback",
-          value: { action: "help_command", command: "/sessions", contextKey: "chat_id:c1" },
-        }],
-      }),
-      expect.objectContaining({
-        elements: [{ tag: "markdown", content: "<font color='blue'>/turns</font>" }],
-      }),
-    ]));
-    expect(commands).toContainEqual({ tag: "markdown", content: "查找本机任务" });
-    expect(commands).toContainEqual({ tag: "markdown", content: "**/title**" });
-    expect(commands).toContainEqual({ tag: "markdown", content: "修改当前任务标题\n<font color='grey'>&#60;新标题&#62;</font>" });
-    expect(collectObjects(panels[1])).toContainEqual({ tag: "markdown", content: "**/sessions** [关键词]" });
-    expect(commands.filter(item => item.tag === "column_set")).toMatchObject(
-      Array.from({ length: 3 }, () => ({ flex_mode: "none", columns: [{ width: "104px" }, { width: "weighted" }] })),
-    );
+  test("help covers every command and its examples parse without executing them", () => {
+    const router = new CommandRouter();
+    const commands = HELP_CARDS.flatMap(card => card.sections).flatMap(section => section.commands);
+    expect(commands.map(item => item.command).sort()).toEqual(["!", ...COMMAND_NAMES.map(name => "/" + name)].sort());
+    for (const item of commands) {
+      if (item.requiresArgument) expect(() => router.parse(item.command)).toThrow();
+      else expect(() => router.parse(item.command)).not.toThrow();
+      if (item.usage) {
+        expect(item.example).toBeTruthy();
+        expect(router.parse(item.example!).type).not.toBe("prompt");
+      }
+    }
   });
 
   test("renders destructive task actions as red callback links", () => {

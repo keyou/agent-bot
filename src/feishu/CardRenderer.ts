@@ -4,6 +4,7 @@ import { modelQueueLabel } from "../presentation/turnStatus.js";
 import path from "node:path";
 import type { JsonValue } from "../acp/acpTypes.js";
 import type { RuntimeSession } from "../acp/AcpSessionManager.js";
+import type { HelpCard, HelpCommand } from "../commands/CommandHelp.js";
 import type {
   ApprovalDecision,
   ApprovalRequest,
@@ -191,18 +192,6 @@ export interface TaskListCardAction {
   type?: "default" | "primary" | "danger";
   value: Record<string, string>;
   url?: string;
-}
-
-export interface HelpCardCommand {
-  text: string;
-  action?: TaskListCardAction;
-  usage?: string;
-  description: string;
-}
-
-export interface HelpCardSection {
-  title: string;
-  commands: HelpCardCommand[];
 }
 
 export interface TaskListCardEntry {
@@ -1546,23 +1535,17 @@ export class CardRenderer {
     return sectionCard(title, elements);
   }
 
-  renderHelpCard(
-    title: string,
-    usageNotes: string[],
-    sections: HelpCardSection[],
-  ): Record<string, unknown> {
-    const commands = sections.flatMap(section => section.commands);
-    const elements = helpShortcutRows(commands);
-    for (const section of sections) {
-      elements.push(collapsiblePanel(`${section.title} · ${section.commands.length}`, section.commands.map(helpCommandRow)));
+  renderHelpCard(contextKey: string, card: HelpCard): Record<string, unknown> {
+    const elements = card.shortcuts ? helpShortcutRows(contextKey) : [];
+    elements.push(helpNote("蓝色命令可点击，带参数请手动发送。\n[ ] 可选，&#60; &#62; 必填，| 二选一。"));
+    for (const section of card.sections) {
+      elements.push(collapsiblePanel(
+        `${section.title} · ${section.commands.length}`,
+        section.commands.flatMap(command => helpCommandRows(command, contextKey)),
+        { expanded: section.expanded },
+      ));
     }
-    const options = commands.filter(command => command.action && command.usage)
-      .map(command => `**${escapeCardHtml(command.text)}** ${command.usage}`);
-    elements.push(collapsiblePanel("参数与缩写", [
-      markdown(usageNotes.join("\n")),
-      ...(options.length ? [markdown(options.join("\n"))] : []),
-    ]));
-    return sectionCard(title, elements);
+    return sectionCard(card.title, elements);
   }
 
   renderTaskListCard(
@@ -3253,67 +3236,60 @@ function escapeCardActionText(value: string): string {
   return escapeCardHtml(value).replaceAll("\\", "&#92;");
 }
 
-function helpShortcutRows(commands: HelpCardCommand[]): Record<string, unknown>[] {
-  const actions = new Map(commands.map(command => [command.text, command.action]));
-  const rows: Record<string, unknown>[] = [];
+function helpAction(contextKey: string, command: string, text = command): TaskListCardAction {
+  return { text, value: { action: "help_command", command, contextKey } };
+}
+
+function helpShortcutRows(contextKey: string): Record<string, unknown>[] {
   const shortcuts = [
     [["/new", "新建任务"], ["/sessions", "任务列表"], ["/turns", "历史轮次"]],
     [["/model", "运行设置"], ["/schedule", "定时任务"], ["/status", "任务状态"]],
-  ];
-  for (const row of shortcuts) {
-    const columns = row.flatMap(([command, text]) => {
-      const action = actions.get(command);
-      return action ? [{
-        tag: "column", width: "weighted", weight: 1,
-        elements: [taskActionElement({ ...action, text })],
-      }] : [];
-    });
-    if (columns.length) rows.push({ tag: "column_set", flex_mode: "none", horizontal_spacing: "8px", columns });
-  }
-  const workspace = actions.get("/workspace");
-  if (rows.length || workspace) {
-    rows.unshift({
+  ] as const;
+  return [
+    {
       tag: "column_set",
       flex_mode: "none",
+      vertical_align: "center",
       columns: [
-        { tag: "column", width: "weighted", weight: 1, elements: [markdown("**常用操作**")] },
-        ...(workspace ? [{
-          tag: "column", width: "auto", elements: [taskActionElement({ ...workspace, text: "工作台" })],
-        }] : []),
+        { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [markdown("**常用操作**")] },
+        { tag: "column", width: "auto", elements: [{
+          ...sessionActionButton(helpAction(contextKey, "/workspace", "打开工作台")), type: "primary", size: "small",
+        }] },
       ],
-    });
-  }
-  return rows;
+    },
+    ...shortcuts.map(row => ({
+      tag: "column_set", flex_mode: "none", horizontal_spacing: "8px",
+      columns: row.map(([command, text]) => ({
+        tag: "column", width: "weighted", weight: 1,
+        elements: [taskActionElement(helpAction(contextKey, command, text))],
+      })),
+    })),
+  ];
 }
 
-function helpCommandRow(command: HelpCardCommand): Record<string, unknown> {
-  const details = !command.action && command.usage
-    ? `${command.description}\n<font color='grey'>${command.usage}</font>`
-    : command.description;
-  return {
-    tag: "column_set",
-    flex_mode: "none",
-    horizontal_spacing: "8px",
+function helpNote(content: string): Record<string, unknown> {
+  return { ...markdown(`<font color='grey'>${content}</font>`), text_size: "notation" };
+}
+
+function helpCommandRows(command: HelpCommand, contextKey: string): Record<string, unknown>[] {
+  const label = command.requiresArgument
+    ? markdown(`**${command.command}**`)
+    : taskActionElement(helpAction(contextKey, command.command));
+  const rows: Record<string, unknown>[] = [{
+    tag: "column_set", flex_mode: "none", horizontal_spacing: "12px",
     columns: [
-      {
-        tag: "column",
-        width: "104px",
-        vertical_align: "top",
-        elements: [
-          command.action
-            ? taskActionElement(command.action)
-            : markdown(`**${escapeCardHtml(command.text)}**`),
-        ],
-      },
-      {
-        tag: "column",
-        width: "weighted",
-        weight: 1,
-        vertical_align: "top",
-        elements: [markdown(details)],
-      },
+      { tag: "column", width: "auto", elements: [label] },
+      { tag: "column", width: "weighted", weight: 1, elements: [markdown(command.description)] },
     ],
-  };
+  }];
+  if (command.usage) {
+    const usage = [command.usage, command.details].filter(Boolean).join("\n")
+      .replaceAll("<", "&#60;").replaceAll(">", "&#62;");
+    const example = command.example ? `例：\`${command.example}\`` : "";
+    const separator = command.details || command.usage.length > 18 ? "\n" : "　";
+    rows.push(helpNote([usage, example].filter(Boolean).join(separator)));
+  }
+  return rows;
 }
 
 function turnCard(

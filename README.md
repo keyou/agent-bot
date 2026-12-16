@@ -268,7 +268,7 @@ The target uses the conversation's default Agent unless `--agent` is supplied, e
 
 ## Feishu Commands
 
-Send a message beginning with `/` to run a command. The Feishu `/help` card opens with shortcuts and a Workspace link. Expand a category to browse commands and click a blue command to run its default action. Required arguments appear beside the command. See “参数与缩写” at the bottom for optional arguments and abbreviations.
+Send a message beginning with `/` to run a command. Feishu `/help` sends two cards with all commands, arguments and examples already included. The first keeps shortcuts and the Workspace button at the top, with task management open by default. Expand or collapse any category directly in Feishu. Click a blue command to run its default action, or send the full command to pass arguments.
 
 | Command                                       | Purpose                              |
 | --------------------------------------------- | ------------------------------------ |
