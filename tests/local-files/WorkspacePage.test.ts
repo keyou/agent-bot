@@ -31,6 +31,9 @@ function api(url: URL, kind: string, entry?: string, extra: Record<string, strin
   for (const [name, value] of Object.entries(extra)) target.searchParams.set(name, value);
   return target;
 }
+function diffText(html: string) {
+  return [...parseHTML(html).document.querySelectorAll(".diff-text")].map(row => row.textContent).join("\n");
+}
 function git(root: string, ...args: string[]) {
   return execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, "absent-global-config") } });
@@ -196,10 +199,11 @@ test("a commit baseline compares the scoped working tree, including committed re
   const tree = await (await fetch(api(scoped,"tree","",{baseline}))).json();
   expect(tree.entries).toContainEqual(expect.objectContaining({path:"new.txt",originalPath:"old.txt",worktree:"R"}));
   expect(compare.original).toBe("old.txt");
-  expect(compare.html).toContain("baseline content");
-  expect(compare.html).toContain("working content");
-  expect(compare.html).not.toContain("committed content");
-  expect((await (await fetch(api(scoped,"diff","new.txt",{baseline:"HEAD"}))).json()).html).toContain("committed content");
+  const compared = diffText(compare.html);
+  expect(compared).toContain("baseline content");
+  expect(compared).toContain("working content");
+  expect(compared).not.toContain("committed content");
+  expect(diffText((await (await fetch(api(scoped,"diff","new.txt",{baseline:"HEAD"}))).json()).html)).toContain("committed content");
   expect((await (await fetch(api(scoped,"changes-summary","",{baseline:"HEAD"}))).json()).totalChanges).toBe(2);
   expect((await fetch(api(scoped,"changes","",{baseline:"HEAD~1"}))).status).toBe(400);
   expect((await fetch(api(scoped,"diff","new.txt",{baseline,mode:"staged"}))).status).toBe(400);
@@ -241,7 +245,7 @@ test("a commit range compares only the two scoped snapshots, excluding the start
   ]));
   expect((await (await fetch(api(url,"changes-summary","",{baseline}))).json()).totalChanges).toBe(3);
   const diff = async (entry:string) => (await (await fetch(api(url,"diff",entry,{baseline}))).json()).html;
-  const renamed = await diff("new.txt");
+  const renamed = diffText(await diff("new.txt"));
   expect(renamed).toContain("start version");
   expect(renamed).toContain("end version");
   expect(renamed).not.toMatch(/middle version|later version|uncommitted/u);
@@ -298,11 +302,11 @@ test("the Index baseline compares the scoped working tree against staged content
   ]));
   expect((await (await fetch(api(scoped,"changes-summary","",{baseline}))).json()).totalChanges).toBe(4);
   const diff = async (entry:string) => (await (await fetch(api(scoped,"diff",entry,{baseline}))).json()).html as string;
-  const mixed = await diff("changed.txt");
+  const mixed = diffText(await diff("changed.txt"));
   expect(mixed).toContain("staged content");
   expect(mixed).toContain("working content");
   expect(mixed).not.toContain("committed content");
-  expect(await diff("renamed.txt")).toContain("staged rename source");
+  expect(diffText(await diff("renamed.txt"))).toContain("staged rename source");
   expect(await diff("removed.txt")).toContain("staged deletion source");
   expect(await diff("untracked.txt")).toContain("untracked note");
   expect(await diff("staged-only.txt")).toContain("此文件与所选基线没有文本差异");

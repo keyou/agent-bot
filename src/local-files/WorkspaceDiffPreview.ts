@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { type DiffLine, renderDiffRows } from "./GitDiffPreview.js";
+import { inlineDiff } from "./InlineDiff.js";
 import { highlightTextLines } from "./PreviewSyntaxHighlight.js";
 import { createWorkspaceDiff, WorkspaceError } from "./WorkspaceFiles.js";
 import type { WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
@@ -167,6 +168,18 @@ export class WorkspaceDiffPreview {
     const highlight = (kind: "deletion" | "addition") =>
       highlightTextLines(rows.filter(row => row.kind !== kind).map(row => row.text).join("\n"),file);
     const after = highlight("deletion"), before = rows.some(row => row.kind === "deletion") ? highlight("addition") : [];
+    // Compare complete edits even if the old lines are folded or outside this window.
+    for (const [old, removed, line, added, row, visible] of blocks) {
+      if (row > last) break;
+      if (row + visible + added <= first) continue;
+      const pairs = inlineDiff(removed, added, i => this.before.at(old + i), j => this.after.at(line + j));
+      for (const pair of pairs) {
+        const left = visible && rows[row - first + pair.left];
+        const right = rows[row - first + visible + pair.right];
+        if (left) left.changes = pair.removed;
+        if (right) right.changes = pair.added;
+      }
+    }
     let l = 0, r = 0;
     const html = renderDiffRows(rows,Math.max(2,String(this.before.length).length),Math.max(2,String(this.after.length).length),"Git diff",row => {
       const left = row.oldNumber ? before[l++] : undefined;

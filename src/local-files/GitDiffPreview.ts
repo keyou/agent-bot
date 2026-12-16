@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { inlineDiff, type InlineSpan, markInlineChanges } from "./InlineDiff.js";
 import { highlightPreviewCode, highlightTextLines, MAX_PREVIEW_HIGHLIGHT_BYTES, syntaxLanguageFor } from "./PreviewSyntaxHighlight.js";
 
 const runFile = promisify(execFile);
@@ -56,7 +57,32 @@ export async function readGitFileDiff(filePath: string): Promise<string | undefi
   }
 }
 
-export type DiffLine = { kind: "context" | "addition" | "deletion"; text: string; oldNumber?: number; newNumber?: number; hunk?: string; replacement?: boolean };
+export type DiffLine = {
+  kind: "context" | "addition" | "deletion"; text: string; oldNumber?: number; newNumber?: number;
+  hunk?: string; replacement?: boolean; changes?: InlineSpan[];
+};
+
+function annotateChanges(rows: DiffLine[]): void {
+  for (let start = 0; start < rows.length;) {
+    if (rows[start].kind === "context") { start++; continue; }
+    const before: DiffLine[] = [], after: DiffLine[] = [];
+    let end = start;
+    do {
+      const row = rows[end++];
+      (row.kind === "deletion" ? before : after).push(row);
+    } while (end < rows.length && rows[end].kind !== "context" && !rows[end].hunk);
+    // Paged rows already know their full block, which can extend beyond the visible slice.
+    if (before.length && after.length && after[0].replacement === undefined) {
+      for (const row of after) row.replacement = true;
+      const pairs = inlineDiff(before.length, after.length, i => before[i].text, j => after[j].text);
+      for (const pair of pairs) {
+        before[pair.left].changes = pair.removed;
+        after[pair.right].changes = pair.added;
+      }
+    }
+    start = end;
+  }
+}
 
 const PATCH_HUNK_START = /(?=^@@(?:[ \t]|$))/mu;
 export const PATCH_HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)$/u;
@@ -74,12 +100,16 @@ export function highlightRecordedPatch(patch: string, filePath: string, original
     // Each side gets its own syntax state, including context shared by both sides of the hunk.
     const before = highlightTextLines(lines.filter((line) => /^[ -]/u.test(line)).map((line) => line.slice(1)).join("\n"), originalPath);
     const after = highlightTextLines(lines.filter((line) => /^[ +]/u.test(line)).map((line) => line.slice(1)).join("\n"), filePath);
+    const changes: DiffLine[] = lines.map(line => ({
+      kind: line[0] === "-" ? "deletion" : line[0] === "+" ? "addition" : "context", text: line.slice(1),
+    }));
+    annotateChanges(changes.filter((_, i) => lines[i] !== "\\ No newline at end of file"));
     let oldLine = 0;
     let newLine = 0;
-    const rows = lines.map((line) => {
+    const rows = lines.map((line, index) => {
       switch (line[0]) {
-        case "-": return `<span class="hljs-deletion">-${before[oldLine++]}</span>`;
-        case "+": return `<span class="hljs-addition">+${after[newLine++]}</span>`;
+        case "-": return `<span class="hljs-deletion">-${markInlineChanges(before[oldLine++], changes[index].changes)}</span>`;
+        case "+": return `<span class="hljs-addition">+${markInlineChanges(after[newLine++], changes[index].changes)}</span>`;
         case " ": oldLine++; return ` ${after[newLine++]}`;
         default: return escapeHtml(line);
       }
@@ -201,28 +231,19 @@ export function renderDiffRows(
   rows: DiffLine[], oldNumberWidth: number, newNumberWidth: number, label: string,
   highlight: (row: DiffLine, index: number) => string | undefined,
 ): string {
-  let blockEnd = 0;
-  let hasDeletion = false;
+  annotateChanges(rows);
   const content = rows.map((row, index) => {
-    if (row.kind !== "context" && index >= blockEnd) {
-      hasDeletion = row.kind === "deletion";
-      for (blockEnd = index + 1; blockEnd < rows.length; blockEnd++) {
-        const next = rows[blockEnd]!;
-        if (next.kind === "context" || next.hunk) break;
-        hasDeletion ||= next.kind === "deletion";
-      }
-    }
     const id = row.newNumber !== undefined ? `L${row.newNumber}` : `D${row.oldNumber}`;
     const oldNumber = `<span class="diff-number" aria-hidden="true">${row.oldNumber ?? ""}</span>`;
     const newNumber = row.newNumber !== undefined
       ? `<a class="diff-number" href="#${id}" aria-label="Line ${row.newNumber}">${row.newNumber}</a>`
       : '<span class="diff-number" aria-hidden="true"></span>';
     const marker = row.kind === "addition" ? "+" : row.kind === "deletion" ? "-" : " ";
-    const replacement = row.kind === "addition" && (row.replacement ?? hasDeletion) ? " diff-replacement" : "";
-    const text = highlight(row, index);
+    const replacement = row.kind === "addition" && row.replacement ? " diff-replacement" : "";
+    const text = markInlineChanges(highlight(row, index) ?? escapeHtml(row.text), row.changes);
     const header = row.hunk ? `<span class="line diff-hunk">${escapeHtml(row.hunk)}</span>` : "";
     const oldLine = row.oldNumber === undefined ? "" : ` data-old-line="${row.oldNumber}"`;
-    return `${header}<span class="line diff-${row.kind}${replacement}" id="${id}"${oldLine}>${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${text ?? escapeHtml(row.text)}</span></span>`;
+    return `${header}<span class="line diff-${row.kind}${replacement}" id="${id}"${oldLine}>${oldNumber}${newNumber}<span class="diff-marker" aria-hidden="true">${marker}</span><span class="diff-text">${text}</span></span>`;
   }).join("");
   return `<pre class="code git-diff" aria-label="${label}" style="--old-line-number-width:${oldNumberWidth}ch;--new-line-number-width:${newNumberWidth}ch"><code>${content}</code></pre>`;
 }
@@ -258,6 +279,13 @@ export const GIT_DIFF_PREVIEW_CSS = `
 .git-diff .diff-addition { --change-stripe:var(--comparison-add); --diff-code-background:var(--comparison-add-bg); }
 .git-diff .diff-replacement { --change-stripe:var(--comparison-edit); --diff-code-background:var(--comparison-edit-bg); }
 .git-diff .diff-deletion { --change-stripe:var(--comparison-remove); --diff-code-background:var(--comparison-remove-bg); }
+.git-diff .diff-inline-change, .session-code-line .diff-inline-change {
+  padding-block:0.08em;
+  background-color:color-mix(in srgb, var(--change-stripe) 36%, transparent);
+  color:color-mix(in srgb, currentColor 74%, light-dark(black, white));
+}
+.session-code-deleted .diff-inline-change { --change-stripe:var(--diff-remove); }
+.session-code-added .diff-inline-change { --change-stripe:var(--diff-add); }
 .git-diff :is(.diff-addition, .diff-deletion) {
   --preview-line-overlay:var(--change-stripe);
 }

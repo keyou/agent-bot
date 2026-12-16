@@ -634,7 +634,10 @@ test("recorded directories use the file and Git preview APIs within the authenti
   const changes = await (await f.get(route + "&api=changes")).json();
   expect(changes.entries).toMatchObject([{ path: "code.txt", worktree: "M" }]);
   const diff = await (await f.get(route + "&api=diff&entry=code.txt")).json();
-  expect(diff.html).toContain("new line");
+  const { document } = parseHTML(diff.html);
+  expect(document.querySelector(".diff-replacement .diff-text")?.textContent).toBe("new line");
+  expect(document.querySelector(".diff-deletion .diff-inline-change")?.textContent).toBe("old");
+  expect(document.querySelector(".diff-replacement .diff-inline-change")?.textContent).toBe("new");
   const { rawUrl } = await (await f.get(route + "&api=file&entry=code.txt")).json();
   expect(new URL(rawUrl).searchParams.get("directory")).toBe(directory);
   expect((await fetch(rawUrl)).status).toBe(401);

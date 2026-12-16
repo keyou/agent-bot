@@ -5,9 +5,10 @@ import path from "node:path";
 import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
-import { readGitFileDiff, renderGitFileDiff } from "../../src/local-files/GitDiffPreview.js";
+import { highlightRecordedPatch, readGitFileDiff, renderGitFileDiff, renderRecordedDiff } from "../../src/local-files/GitDiffPreview.js";
 import * as gitDiffPreview from "../../src/local-files/GitDiffPreview.js";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
+import { WorkspaceDiffPreview } from "../../src/local-files/WorkspaceDiffPreview.js";
 import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
 
 const directories: string[] = [];
@@ -287,6 +288,64 @@ test("merges highlighted edits into the entire file with correct numbers, anchor
   expect(document.querySelector("#L1 .diff-text")?.textContent).toBe(prefix[0]);
   expect(document.querySelector("#L10 .diff-text")?.textContent).toBe("tail");
   expect(document.querySelectorAll(".diff-hunk, .diff-meta")).toHaveLength(0);
+});
+
+function marked(html: string, selector = "") {
+  const { document } = parseHTML(html);
+  return [...document.querySelectorAll(selector + " .diff-inline-change")].map(node => node.textContent);
+}
+
+test("pairs consecutive removed and modified lines around insertions, retaining syntax and source text", () => {
+  const before = ['const name = "safe";', "if (count < 120) return oldValue;"];
+  const after = ["log();", 'const name = "fast";', "if (count > 340) return newValue;"];
+  const patch = ["@@ -1,2 +1,3 @@", ...before.map(s => "-" + s), ...after.map(s => "+" + s)].join("\n");
+  const html = renderRecordedDiff(patch, "file.ts", "file.ts");
+  expect(marked(html, "#D1 .hljs-string")).toEqual(["safe"]);
+  expect(marked(html, "#L2 .hljs-string")).toEqual(["fast"]);
+  expect(marked(html, "#L1")).toEqual([]);
+  expect(marked(html, "#D2")).toEqual(["<", "12", "old"]);
+  expect(marked(html, "#L3")).toEqual([">", "34", "new"]);
+  expect([...parseHTML(html).document.querySelectorAll(".diff-text")].map(node => node.textContent)).toEqual([...before, ...after]);
+  const chat = highlightRecordedPatch(patch, "file.ts", "file.ts")!;
+  expect(marked(chat, ".hljs-deletion")).toEqual(["safe", "<", "12", "old"]);
+  expect(marked(chat, ".hljs-addition")).toEqual(["fast", ">", "34", "new"]);
+});
+
+test("keeps entities, Unicode graphemes and text intact when marking both sides of a Git diff", () => {
+  const before = "文本 <tag> & '👩‍💻' 颜色：红色", after = "文本 <tag> & '👩‍🎨' 颜色：蓝色";
+  const html = renderGitFileDiff(["diff --git a/file b/file", "@@ -1 +1 @@", "-" + before, "+" + after].join("\n"), after)!;
+  expect(marked(html, ".diff-deletion")).toEqual(["👩‍💻", "红"]);
+  expect(marked(html, ".diff-replacement")).toEqual(["👩‍🎨", "蓝"]);
+  const { document } = parseHTML(html);
+  expect(document.querySelector("tag")).toBeNull();
+  expect(document.querySelector("#D1 .diff-text")?.textContent).toBe(before);
+  expect(document.querySelector("#L1 .diff-text")?.textContent).toBe(after);
+});
+
+test("does not mark large rewrites, dissimilar lines, or changes separated by context or hunk boundaries", () => {
+  const patch = [
+    "@@ -1,2 +1,2 @@", "-value = 123", " context", "+value = 456",
+    "@@ -5 +4,0 @@", "-name = first", "@@ -9,0 +9 @@", "+name = last",
+    "@@ -12 +12 @@", "-            aaaaa", "+            bbbbb",
+    "@@ -15 +15 @@", "-" + "a".repeat(1000) + "1", "+" + "a".repeat(1000) + "2",
+    "@@ -22,30 +22,30 @@", ...Array(30).fill("-const a = 1;"), ...Array(30).fill("+const a = 2;"),
+  ].join("\n");
+  const html = renderRecordedDiff(patch, "file.txt", "file.txt");
+  expect(html).toContain("diff-replacement");
+  expect(html).not.toContain("diff-inline-change");
+});
+
+test("compares the whole replacement when a paged preview hides or clips one side", async () => {
+  const prefix = "context\n".repeat(600);
+  const preview = await WorkspaceDiffPreview.create(directory(), prefix + "const size = 123;\n", prefix + "const size = 723;\n");
+  const clipped = preview.render("file.ts", { diffRow: 89 }).html;
+  expect(clipped).not.toContain('id="L601"');
+  expect(marked(clipped, "#D601")).toEqual(["1"]);
+  const folded = preview.render("file.ts", { diffStyle: "file" }).html;
+  expect(folded).not.toContain('id="D601"');
+  expect(marked(folded, "#L601")).toEqual(["7"]);
+  const open = preview.render("file.ts", { diffOpen: "1" }).html;
+  expect(marked(open, ".diff-text")).toEqual(["1", "7"]);
 });
 
 test("retains unchanged leading, trailing and inter-hunk context and reconstructs both file versions", async () => {
