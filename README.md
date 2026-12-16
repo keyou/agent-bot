@@ -463,7 +463,7 @@ Choose **Workspace** next to **Preview** at the bottom of the Feishu progress ca
 
 The Feishu `/workspace` command opens the current task for that chat or topic, including tasks without a project. If there is no current task, the linked task is unavailable, or you visit `/workspace` directly, Workspace opens the new task page and restores any existing draft. The task is created when you send the first message. Opening a page never starts an Agent or Shell.
 
-When Workspace is available, the Feishu “Agent Bot 已启动” card includes a **Workspace** link after startup or restart. It follows the same rules as the `/workspace` command.
+The Feishu startup card shows the current task without its ID, or the default Agent when there is no task. It lists the Agent Bot version, configured Codex and TraeX versions, startup time and restart reason. When available, the **Workspace** link follows the same rules as the `/workspace` command.
 
 The new task page greets you based on your local date and time. It counts days from the earliest retained Workspace task, with the first day counted as day one. It also shows conversation turns, Agents you’ve chatted with, projects, and the number of your next task. Totals include archived tasks and count shared turns across forks only once. The AgentBot logo stays still when reduced motion is enabled.
 

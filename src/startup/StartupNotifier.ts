@@ -1,19 +1,62 @@
 import type { Logger } from "pino";
+import { commandVersion, runAgentCommand, type AgentCommandRunner } from "../cli/AgentPrerequisites.js";
 import { detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
+import type { AppConfig } from "../config/schema.js";
 import { CardRenderer } from "../feishu/CardRenderer.js";
 import { baseChatContextKey, isThreadContextKey } from "../feishu/contextKey.js";
 import type { FeishuOutbound } from "../feishu/types.js";
+import type { AgentRuntimeRegistry } from "../runtime/AgentRuntimeRegistry.js";
 import type { SessionRecord, StateStore, UserContextRecord } from "../state/StateStore.js";
 import type { RestartNotificationTarget } from "../supervision/SafeRestartScheduler.js";
 
+interface StartupAgent {
+  title: string;
+  version?: Promise<string | undefined>;
+}
+
 export interface StartupNotificationOptions {
   agentBotVersion: string;
-  defaultAgentName: string;
   defaultAgentTitle: string;
-  cwd: string;
-  workspaceKind?: "project" | "projectless";
+  agents?: Record<string, StartupAgent>;
   defaultUserOpenId?: string;
   workspaceUrl?: (directory?: string, localSessionId?: string) => string | undefined;
+}
+
+// Start local checks alongside Feishu connection setup. Never launch an App Server just for its version.
+export function startupAgents(
+  agents: AppConfig["agents"],
+  runtimes: AgentRuntimeRegistry,
+  run: AgentCommandRunner = runAgentCommand,
+): Record<string, StartupAgent> {
+  const timeoutMs = 2_000;
+  const deadline = new Promise<undefined>(resolve => {
+    setTimeout(() => resolve(undefined), timeoutMs).unref();
+  });
+  return Object.fromEntries(Object.entries(agents).map(([name, agent]) => {
+    const runtime = runtimes.forAgent(name);
+    if (!runtime.getAgentFamily?.()) return [name, { title: agent.title }];
+    const current = runtime.getProcessInfo?.().version;
+    const version = current ? Promise.resolve(current) : Promise.race([
+      localAgentVersion(agent, run, timeoutMs).catch(() => undefined),
+      deadline,
+    ]);
+    return [name, { title: agent.title, version }];
+  }));
+}
+
+async function localAgentVersion(
+  { title, command, args, env }: AppConfig["agents"][string],
+  run: AgentCommandRunner,
+  timeoutMs: number,
+): Promise<string | undefined> {
+  // A configured alias alone does not make an arbitrary wrapper safe to invoke with --version.
+  const executable = command.replaceAll("\\", "/").split("/").at(-1)!;
+  const nodeScript = /^node(?:\.exe)?$/iu.test(executable) && /(?:^|[\\/])(?:codex|traex|traecli)\.m?js$/iu.test(args[0] ?? "");
+  if (!nodeScript && !/^(?:codex|traex|traecli)(?:\.(?:exe|cmd|bat|m?js))?$/iu.test(executable)) return undefined;
+  return commandVersion(await run({
+    command, args: nodeScript ? [args[0]!, "--version"] : ["--version"],
+    display: `${title} --version`, env: { ...process.env, ...env }, timeoutMs,
+  }));
 }
 
 export interface StartupTaskMetadataHydrator {
@@ -117,6 +160,9 @@ export class StartupNotifier {
       targets = [{ contextKey: `open_id:${defaultUserOpenId}` }];
     }
 
+    const agentVersions = await Promise.all(Object.values(this.options.agents ?? {})
+      .filter(agent => agent.version)
+      .map(async agent => ({ title: agent.title, version: await agent.version })));
     const deliveries = await Promise.all(targets.map(async ({ contextKey, replyMessageId, context }) => {
       let session = context?.currentSessionId ? this.store.getSession(context.currentSessionId) : undefined;
       if (session && this.metadataHydrator) {
@@ -129,28 +175,22 @@ export class StartupNotifier {
           );
         }
       }
-      const cwd = session?.cwd ?? this.options.cwd;
-      const workspaceKind = session
-        ? (detectProjectlessWorkspace(session.cwd) ? "projectless" : "project")
-        : this.options.workspaceKind;
       const card = this.renderer.renderStartupStatus({
         startedAt,
         restartReason,
         agentBotVersion: this.options.agentBotVersion,
-        defaultAgentName: this.options.defaultAgentName,
+        agentVersions,
         defaultAgentTitle: this.options.defaultAgentTitle,
-        cwd,
-        workspaceKind,
         workspaceUrl: this.options.workspaceUrl?.(session?.cwd ?? context?.boundProjectCwd, session?.localSessionId),
         currentTask: session
           ? {
-              id: session.remoteSessionId ?? session.localSessionId,
+              cwd: detectProjectlessWorkspace(session.cwd) ? undefined : session.cwd,
               title: session.title,
               modelProvider: session.modelProvider,
               model: session.model,
               reasoningEffort: session.reasoningEffort,
               permissionMode: session.permissionMode,
-              agentName: session.agentName,
+              agentName: this.options.agents?.[session.agentName]?.title ?? session.agentName,
               sessionStatus: session.status,
               lastTurnStatus: session.lastTurnStatus,
             }

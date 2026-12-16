@@ -29,13 +29,11 @@ export interface StartupStatusView {
   restartReason: string;
   workspaceUrl?: string;
   agentBotVersion: string;
-  defaultAgentName: string;
+  agentVersions?: { title: string; version?: string }[];
   defaultAgentTitle: string;
-  cwd: string;
-  workspaceKind?: "project" | "projectless";
   currentTask?: {
-    id: string;
     title?: string;
+    cwd?: string;
     modelProvider?: string;
     model?: string;
     reasoningEffort?: string;
@@ -1142,27 +1140,25 @@ export class CardRenderer {
   }
 
   renderStartupStatus(view: StartupStatusView): Record<string, unknown> {
-    const workspaceLine = view.workspaceKind === "projectless"
-      ? "**任务范围**：未指定项目"
-      : `**工作目录**：${inlineCode(view.cwd)}`;
-    const lines = view.currentTask
+    const task = view.currentTask;
+    const lines = task
       ? [
-        `**当前任务**：${inlineCode(view.currentTask.title ?? view.currentTask.id)}`,
-        workspaceLine,
-        `**Provider / 模型 / 思考强度 / 权限**：${inlineCode(view.currentTask.modelProvider ?? "Agent 默认")} / ${inlineCode(view.currentTask.model ?? "默认")} / ${inlineCode(view.currentTask.reasoningEffort ?? "自动")} / ${inlineCode(permissionModeLabel(view.currentTask.permissionMode))}`,
-        `**任务状态 / Agent**：${persistedTaskStatus(view.currentTask.sessionStatus, view.currentTask.lastTurnStatus)} / ${inlineCode(view.currentTask.agentName)}`,
-        `**任务 ID**：${inlineCode(view.currentTask.id)}`,
+        `**任务**：${escapeCardMarkdownText(task.title?.trim() || "未命名任务")} · ${persistedTaskStatus(task.sessionStatus, task.lastTurnStatus)}`,
+        `**目录**：${task.cwd ? inlineCode(task.cwd) : "未指定项目"}`,
+        `**Agent**：${escapeCardMarkdownText(task.agentName)}${task.modelProvider ? " · " + escapeCardMarkdownText(task.modelProvider) : ""}`,
+        `**模型**：${escapeCardMarkdownText(task.model ?? "默认")} · ${escapeCardMarkdownText(task.reasoningEffort ?? "自动")}`,
+        `**权限**：${permissionModeLabel(task.permissionMode)}`,
       ]
-      : [
-        "**当前任务**：无，下一条普通消息会创建新任务",
-        workspaceLine,
-        `**Provider / 模型 / 思考强度 / 权限**：${inlineCode("Agent 默认")} / ${inlineCode("默认")} / ${inlineCode("自动")} / ${inlineCode(permissionModeLabel())}`,
-        `**默认 Agent**：${view.defaultAgentTitle} (${inlineCode(view.defaultAgentName)})`,
-      ];
+      : [`**默认 Agent**：${escapeCardMarkdownText(view.defaultAgentTitle)}`];
     lines.push(
-      `**Agent Bot 版本**：${inlineCode(view.agentBotVersion)}`,
-      `**服务状态 / 启动时间**：🟢 在线 / ${formatStartupTime(view.startedAt)}`,
-      `**重启原因**：${inlineCode(view.restartReason)}`,
+      "",
+      `**Agent Bot**：${inlineCode(view.agentBotVersion)}`,
+      ...(view.agentVersions ?? []).map(({ title, version }) =>
+        `**${escapeCardMarkdownText(title)}**：${version ? inlineCode(version) : "未获取"}`),
+      "",
+      `**启动时间**：${formatStartupTime(view.startedAt)}`,
+      `**重启原因**：${escapeCardMarkdownText(view.restartReason)}`,
+      "",
       "> 发送消息即可开始对话；发送 `/new` 创建新任务；发送 `/help` 查看帮助。",
     );
     const elements = [markdown(lines.join("\n"))];
@@ -2803,7 +2799,7 @@ function permissionModeLabel(mode?: PermissionMode): string {
 
 function persistedTaskStatus(sessionStatus: string, lastTurnStatus?: string): string {
   if (sessionStatus === "running" || lastTurnStatus === "running") {
-    return "上次运行中，可在下一条消息时恢复";
+    return "重启前运行中";
   }
   const labels: Record<string, string> = {
     starting: "上次正在启动",

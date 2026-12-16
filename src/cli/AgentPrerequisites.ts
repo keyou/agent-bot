@@ -284,8 +284,8 @@ function commandSpec(
   };
 }
 
-function commandVersion(result: AgentCommandResult): string | undefined {
-  if (result.status !== 0) return undefined;
+export function commandVersion(result: AgentCommandResult): string | undefined {
+  if (result.status !== 0 || result.error) return undefined;
   return versionInText(commandOutput(result));
 }
 

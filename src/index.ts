@@ -41,7 +41,7 @@ import { DailyUpdateMonitor } from "./updates/DailyUpdateMonitor.js";
 import { TaskScheduler } from "./scheduling/TaskScheduler.js";
 import { readLatestStableVersion, readReleaseNotes, readPublishedReleases } from "./updates/PublishedRelease.js";
 import { checkAutomaticUpdateSupport, prepareAutomaticUpdate, prepareSelectedUpdate } from "./updates/AutomaticUpdatePreparer.js";
-import { StartupNotifier } from "./startup/StartupNotifier.js";
+import { startupAgents, StartupNotifier } from "./startup/StartupNotifier.js";
 import { SessionMetadataHydrator } from "./startup/SessionMetadataHydrator.js";
 import { startFeishu } from "./startup/startFeishu.js";
 import { STOP_EXIT_CODE } from "./supervision/restartPolicy.js";
@@ -162,10 +162,8 @@ if (feishuOutbound) {
   const metadataHydrator = new SessionMetadataHydrator(store, runtimes);
   startupNotifier = new StartupNotifier(store, feishuOutbound, renderer, logger, {
     agentBotVersion,
-    defaultAgentName,
+    agents: startupAgents(config.agents, runtimes),
     defaultAgentTitle: defaultAgent?.title ?? defaultAgentName,
-    cwd: path.resolve(config.defaults.cwd),
-    workspaceKind: defaultAgent?.kind === "app-server" ? "projectless" : "project",
     defaultUserOpenId: config.feishu.userOpenId,
     workspaceUrl,
   }, metadataHydrator);

@@ -834,23 +834,23 @@ describe("CardRenderer", () => {
     expect(serialized).not.toContain("Cancel");
   });
 
-  test("renders a callback-free startup status card with resumable task state", () => {
+  test("groups startup task, versions and restart details with just one Workspace divider", () => {
     const workspaceUrl = "https://preview.example.test/workspace/signed?task=sess_1&list=changes";
     const card = new CardRenderer().renderStartupStatus({
       startedAt: new Date("2026-07-15T05:45:00.000Z"),
       restartReason: "用户执行 /restart 命令",
       workspaceUrl,
       agentBotVersion: "1.2.3",
-      defaultAgentName: "codex",
       defaultAgentTitle: "Codex",
-      cwd: "D:\\dev\\agent-bot",
+      agentVersions: [{ title: "Codex", version: "0.177.3" }, { title: "TraeX", version: "0.222.0-alpha.5" }],
       currentTask: {
-        id: "sess_1",
+        cwd: "D:\\dev\\agent-bot",
         title: "Startup task metadata",
+        modelProvider: "openai",
         model: "gpt-test",
         reasoningEffort: "high",
         permissionMode: "confirm",
-        agentName: "codex",
+        agentName: "Codex",
         sessionStatus: "running",
         lastTurnStatus: "running",
       },
@@ -866,23 +866,8 @@ describe("CardRenderer", () => {
     });
     expect(card).not.toHaveProperty("elements");
     expect(serialized).toContain("Agent Bot 已启动");
-    expect(serialized).toContain("Agent Bot 版本");
-    expect(serialized).toContain("1.2.3");
-    expect(serialized).toContain("在线");
-    expect(serialized).toContain("重启原因");
-    expect(serialized).toContain("用户执行 /restart 命令");
-    expect(serialized).toContain("codex");
-    expect(serialized).toContain("D:\\\\dev\\\\agent-bot");
-    expect(serialized).toContain("sess_1");
-    expect(serialized).toContain("模型 / 思考强度 / 权限");
-    expect(serialized).toContain("gpt-test");
-    expect(serialized).toContain("high");
-    expect(serialized).toContain("执行前确认");
-    expect(serialized).toContain("Startup task metadata");
-    expect(serialized).toContain("任务 ID");
-    expect(serialized).toContain("任务状态 / Agent");
-    expect(serialized).toContain("服务状态 / 启动时间");
-    expect(serialized).toContain("下一条消息时恢复");
+    expect(serialized).not.toContain("在线");
+    expect(serialized).not.toContain("任务 ID");
     expect(serialized).toContain("> 发送消息即可开始对话；发送 `/new` 创建新任务；发送 `/help` 查看帮助。");
     expect(serialized).not.toContain("发送 /status 查看详情");
     expect(objects.filter((item) => item.tag === "button" || item.tag === "action")).toHaveLength(0);
@@ -893,32 +878,28 @@ describe("CardRenderer", () => {
       { tag: "markdown", content: `打开 [Workspace](${workspaceUrl}) 有惊喜！` },
     ] } });
     const content = String(objects.find((item) => item.tag === "markdown")?.content);
-    expect(content.indexOf("当前任务")).toBeLessThan(content.indexOf("工作目录"));
-    expect(content.indexOf("工作目录")).toBeLessThan(content.indexOf("模型 / 思考强度 / 权限"));
-    expect(content.indexOf("模型 / 思考强度 / 权限")).toBeLessThan(content.indexOf("Agent Bot 版本"));
-    expect(content.indexOf("Agent Bot 版本")).toBeLessThan(content.indexOf("服务状态 / 启动时间"));
+    expect(content.split("\n\n")).toEqual([
+      "**任务**：Startup task metadata · 重启前运行中\n**目录**：`D:\\dev\\agent-bot`\n**Agent**：Codex · openai\n**模型**：gpt-test · high\n**权限**：执行前确认",
+      "**Agent Bot**：`1.2.3`\n**Codex**：`0.177.3`\n**TraeX**：`0.222.0-alpha.5`",
+      expect.stringMatching(/^\*\*启动时间\*\*：.+\n\*\*重启原因\*\*：用户执行 \/restart 命令$/),
+      expect.stringContaining("> 发送消息即可开始对话"),
+    ]);
   });
 
-  test("renders default model and automatic effort when there is no current task", () => {
+  test("omits task details and unconfigured agents at startup without a current task", () => {
     const card = new CardRenderer().renderStartupStatus({
       startedAt: new Date("2026-07-15T05:45:00.000Z"),
       restartReason: "Supervisor 启动",
       agentBotVersion: "1.2.3",
-      defaultAgentName: "codex",
       defaultAgentTitle: "Codex",
-      cwd: "D:\\dev\\agent-bot",
-      workspaceKind: "projectless",
+      agentVersions: [{ title: "Codex", version: "0.177.3" }],
     });
     const serialized = JSON.stringify(card);
 
-    expect(serialized).toContain("模型 / 思考强度 / 权限");
-    expect(serialized).toContain("默认");
-    expect(serialized).toContain("自动");
-    expect(serialized).toContain("自动执行");
-    expect(serialized).toContain("任务范围");
-    expect(serialized).toContain("未指定项目");
-    expect(serialized).not.toContain("D:\\\\dev\\\\agent-bot");
-    expect(serialized).toContain("下一条普通消息会创建新任务");
+    expect(serialized).toContain("**默认 Agent**：Codex");
+    expect(serialized).toContain("**Codex**：`0.177.3`");
+    expect(serialized).not.toContain("TraeX");
+    expect(serialized).not.toMatch(/目录|模型|权限|任务范围|\*\*任务\*\*/);
     expect(serialized).not.toContain("interactive_container");
     expect(serialized).not.toContain("Workspace");
     expect(serialized).not.toContain('"tag":"hr"');

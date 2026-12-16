@@ -1,10 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import pino from "pino";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import type { AgentCommandSpec } from "../../src/cli/AgentPrerequisites.js";
+import { appConfigSchema } from "../../src/config/schema.js";
 import { CardRenderer } from "../../src/feishu/CardRenderer.js";
 import type { FeishuOutbound } from "../../src/feishu/types.js";
-import { StartupNotifier } from "../../src/startup/StartupNotifier.js";
+import { createAgentRuntimeRegistry } from "../../src/runtime/createAgentRuntimeRegistry.js";
+import { startupAgents, StartupNotifier } from "../../src/startup/StartupNotifier.js";
 import { StateStore } from "../../src/state/StateStore.js";
 
 const directories: string[] = [];
@@ -48,13 +52,75 @@ function markActive(
 
 const options = {
   agentBotVersion: "1.2.3",
-  defaultAgentName: "codex",
   defaultAgentTitle: "Codex",
-  cwd: "D:\\dev\\agent-bot",
   defaultUserOpenId: "ou_initializer",
 };
 
 describe("StartupNotifier", () => {
+  test("bounds startup even when a CLI never closes its output streams", async () => {
+    const config = appConfigSchema.parse({ feishu: {}, agents: {
+      traex: { kind: "app-server", title: "TraeX", command: "traex", args: ["app-server"] },
+    } });
+    const registry = createAgentRuntimeRegistry(config, pino({ level: "silent" }));
+    vi.useFakeTimers();
+    try {
+      const run = vi.fn(() => new Promise<never>(() => {}));
+      const agents = startupAgents(config.agents, registry, run);
+      expect(Object.keys(agents)).toEqual(["traex"]);
+      expect(run).toHaveBeenCalledOnce();
+      const resolved = vi.fn();
+      void agents.traex!.version!.then(resolved);
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(resolved).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(resolved).toHaveBeenCalledOnce();
+      await expect(agents.traex!.version).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      registry.close();
+    }
+  });
+
+  test("checks only configured CLI versions once for all chats and isolates a failed probe", async () => {
+    const store = createStore();
+    markActive(store, "chat_id:c1");
+    markActive(store, "chat_id:c2");
+    const config = appConfigSchema.parse({ feishu: {}, agents: {
+      work: { kind: "app-server", title: "Codex", command: "/opt/bin/codex", args: ["app-server"], env: { CODEX_HOME: os.tmpdir() } },
+      traex: { kind: "app-server", title: "TraeX", command: "traex", args: ["app-server", "--disable", "feature"] },
+      other: { kind: "acp", title: "Other", command: "other" },
+    } });
+    const registry = createAgentRuntimeRegistry(config, pino({ level: "silent" }));
+    const run = vi.fn(async ({ command }: AgentCommandSpec) => {
+      if (command === "traex") throw new Error("not installed");
+      return { status: 0, stdout: "codex-cli 0.177.3", stderr: "" };
+    });
+    const send = vi.fn(async (_key: string, _card: Record<string, unknown>) => "om_startup");
+    try {
+      const notifier = new StartupNotifier(store, createOutbound(send), new CardRenderer(), { warn: vi.fn() }, {
+        ...options, agents: startupAgents(config.agents, registry, run),
+      });
+      await notifier.notify(new Date(), "restart");
+      expect(run.mock.calls.map(([spec]) => [spec.command, spec.args])).toEqual([
+        ["/opt/bin/codex", ["--version"]], ["traex", ["--version"]],
+      ]);
+      expect(send).toHaveBeenCalledTimes(2);
+      for (const [, card] of send.mock.calls) {
+        const text = JSON.stringify(card);
+        expect(text).toContain("**Codex**：`0.177.3`");
+        expect(text).toContain("**TraeX**：未获取");
+        expect(text).not.toContain("Other");
+      }
+      registry.forAgent("traex").getProcessInfo = () => ({ pid: 42, version: "0.222.0-alpha.5" });
+      run.mockClear();
+      const agents = startupAgents(config.agents, registry, run);
+      expect(await agents.traex?.version).toBe("0.222.0-alpha.5");
+      expect(run).toHaveBeenCalledOnce();
+    } finally {
+      registry.close();
+    }
+  });
+
   test("sends startup cards to every private chat, recent groups, and all safe-restart groups", async () => {
     const store = createStore();
     store.getOrCreateUserContext("chat_id:private", "codex");
@@ -136,7 +202,7 @@ describe("StartupNotifier", () => {
       header: { template: "green" },
       body: { elements: expect.any(Array) },
     });
-    expect(JSON.stringify(privateCard)).toContain("thread_1");
+    expect(JSON.stringify(privateCard)).not.toContain("thread_1");
     expect(JSON.stringify(privateCard)).not.toContain("sess_1");
     expect(JSON.stringify(privateCard)).toContain("Current task title");
     expect(JSON.stringify(privateCard)).toContain("1.2.3");
@@ -271,6 +337,8 @@ describe("StartupNotifier", () => {
 
     const serialized = JSON.stringify(sendInteractiveCard.mock.calls[0]?.[1]);
     expect(serialized).toContain("未指定项目");
+    expect(serialized).toContain("未命名任务");
+    expect(serialized).not.toContain("sess_1");
     expect(serialized).not.toContain("D:\\\\dev\\\\agent-bot");
   });
 
@@ -282,7 +350,7 @@ describe("StartupNotifier", () => {
       localSessionId: "sess_1",
       contextKey: "chat_id:c1",
       agentName: "codex",
-      cwd: options.cwd,
+      cwd: "D:\\dev\\agent-bot",
       status: "ready",
     });
     store.updateRuntimeSession("sess_1", { runtimeKind: "codex", remoteSessionId: "thread_1" });
@@ -390,9 +458,7 @@ describe("StartupNotifier", () => {
       { warn: vi.fn() },
       {
         agentBotVersion: options.agentBotVersion,
-        defaultAgentName: options.defaultAgentName,
         defaultAgentTitle: options.defaultAgentTitle,
-        cwd: options.cwd,
       },
     );
 
