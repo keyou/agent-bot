@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.28-alpha.11] - 2026-12-16
+
 - Open Feishu `/help` categories instantly in two preloaded, bordered cards. Keep common shortcuts and show arguments and examples alongside each command.
 - Simplify the startup card and show versions for configured Codex and TraeX agents without displaying the current task ID.
 - Save Workspace task titles immediately and sync verified Feishu group names in the background.
