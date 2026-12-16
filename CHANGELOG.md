@@ -6,6 +6,12 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Open Feishu `/help` categories instantly in two preloaded, bordered cards. Keep common shortcuts and show arguments and examples alongside each command.
+- Simplify the startup card and show versions for configured Codex and TraeX agents without displaying the current task ID.
+- Save Workspace task titles immediately and sync verified Feishu group names in the background.
+- Exclude trailing spaces from words selected by double-clicking in Workspace chats and previews, while preserving word-wise dragging.
+- Show kaka's workshop steps and material gathering in Workspace, with seasonal decorations, gift making and holiday routines.
+
 ## [0.1.28-alpha.10] - 2026-12-15
 
 - Put common actions at the top of Feishu's `/help` card, group the command reference into collapsible sections and add a Workspace link to startup notifications.
