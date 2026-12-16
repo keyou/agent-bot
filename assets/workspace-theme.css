@@ -26,7 +26,6 @@
   --surface-thumbnail: var(--bg);
   --surface-code: var(--panel);
   --surface-inline-code: light-dark(var(--panel), #2a2b2f);
-  --surface-preview: var(--bg);
   --surface-hover: var(--hover);
   --surface-active-tab: var(--panel);
   --surface-draft-image: var(--panel);
@@ -293,7 +292,6 @@
   --surface-tabs: transparent;
   --surface-canvas: transparent;
   --surface-panel: color-mix(in srgb,var(--panel) 32%,transparent);
-  --surface-preview: var(--surface-panel);
   --surface-field: color-mix(in srgb,var(--bg) 42%,transparent);
   --surface-active-tab: var(--surface-field);
   --surface-code: color-mix(in srgb,var(--panel) 48%,transparent);

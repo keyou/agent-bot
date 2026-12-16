@@ -10290,7 +10290,10 @@ test("chat resize updates the column while dragging and saves the final width on
 test("project search streams grouped matches, tracks scope options and reuses one preview", async () => {
   const f = client(null, "", undefined, async url => {
     if (url.searchParams.get("api") === "search") {
-      const rows = ["src/a.ts","src/b.ts"].map(path => ({ type:"row", row:{ path, line:3, text:"foo foo", ranges:[[0,3],[4,7]], offset:0 } }));
+      const rows = [
+        {type:"row",row:{path:"src/a.ts",line:3,text:"foo foo",ranges:[[0,3],[4,7]],offset:0}},
+        {type:"row",row:{path:"src/b.ts",line:3,text:"const\titem = foo + foo;",ranges:[[83,86],[89,92]],offset:70}},
+      ];
       return new Response([...rows,{type:"done"}].map(row => JSON.stringify(row)+"\n").join(""));
     }
     return {ok:true,json:async()=>({entries:[],total:0,page:0,totalPages:1,html:'<p>preview</p>'})};
@@ -10315,6 +10318,10 @@ test("project search streams grouped matches, tracks scope options and reuses on
     expect(init?.credentials).toBe("same-origin");
     expect(Object.fromEntries(url.searchParams)).toMatchObject({kind:"content",query:"foo",include:"src/",matchCase:"1"});
     const buttons = f.document.querySelectorAll<HTMLElement>(".search-hit");
+    const snippet = buttons[1]!.querySelector("code")!;
+    expect([...snippet.children].map(part => part.textContent)).toEqual(["…const  item = ","foo"," + foo;"]);
+    expect(buttons[1]!.dataset.tooltip).toBe("const\titem = foo + foo;");
+    expect([...snippet.querySelectorAll("mark")].map(mark => mark.dataset.column)).toEqual(["83","89"]);
     buttons[0]!.click(); buttons[1]!.click();
     expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
     expect(get(".file-tab .tab-name").textContent).toBe("b.ts");
@@ -10359,6 +10366,7 @@ test.each(["files","changes"])("temporarily browses the %s tree without losing s
     group.open = false;
     Object.defineProperty(results,"clientHeight",{value:150,configurable:true});
     results.scrollTop = 83;
+    expect(get(".search-results-bar").lastElementChild).toBe(get(".project-search-browse"));
     expect(get(".project-search-browse").textContent).toBe(mode === "files" ? "文件列表" : "改动列表");
     get(".project-search-browse").click();
     expect(get(".file-navigation")).toBe(tree);
@@ -10396,7 +10404,9 @@ test("a pending path search can finish behind the tree without displacing it or 
     const tree = get(".file-navigation");
     const input = get(".file-search input") as HTMLInputElement;
     input.value = "main"; input.dispatchEvent(new f.document.defaultView!.Event("input"));
+    expect(get(".search-results-bar").lastElementChild).toBe(get(".project-search-browse"));
     await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(get(".search-results-bar").lastElementChild).toBe(get(".project-search-browse"));
     get('[data-list="files"]').click();
     expect(get(".file-navigation")).toBe(tree);
     finish({ok:true,json:async()=>({entries:[{name:"main.ts",path:"src/main.ts",directory:false}]})});

@@ -146,7 +146,7 @@ class WorkspaceProjectSearchUI {
     files.queuePersist();
     if (focus) (showTree ? this.resume : files.search).focus({preventScroll:true});
   }
-  resultBar(mode,status) {
+  resultBar(mode,status,...actions) {
     const {element,icon} = this.ui;
     const bar = element('div',undefined,'search-results-bar');
     const changes = mode === 'changes', label = changes ? '改动列表' : '文件列表';
@@ -157,7 +157,7 @@ class WorkspaceProjectSearchUI {
     browse.append(icon(changes ? 'diff' : 'tree'),element('span',label));
     browse.onclick = event => this.browse(true,event.detail === 0);
     status.setAttribute('role','status');
-    bar.append(status,browse);
+    bar.append(status,...actions,browse);
     return bar;
   }
   updateScope() {
@@ -281,11 +281,11 @@ class WorkspaceProjectSearchUI {
     const node = view.filterNode ??= view.node.cloneNode(false);
     if (files.navigation !== node) { files.navigation.replaceWith(node); files.navigation = node; }
     const {element,iconControl} = this.ui;
-    const status = element('span','正在搜索…'), bar = this.resultBar(mode,status);
+    const status = element('span','正在搜索…');
     const list = element('div',undefined,'project-results');
     const options = this.options, content = options.content, groups = new Map(), dirty = new Set();
     let hits = 0, truncated = false, timer, finished = false;
-    const stop = iconControl('button','searchStop','停止搜索');
+    const stop = iconControl('button','searchStop','停止搜索','project-search-stop');
     const fold = iconControl('button','fold','全部折叠');
     fold.hidden = true;
     fold.onclick = () => {
@@ -294,7 +294,7 @@ class WorkspaceProjectSearchUI {
       fold.replaceChildren(this.ui.icon(expanded?'unfold':'fold'));
       fold.dataset.tooltip = expanded?'全部展开':'全部折叠'; fold.setAttribute('aria-label',fold.dataset.tooltip);
     };
-    bar.append(fold,stop); node.replaceChildren(bar,list);
+    node.replaceChildren(this.resultBar(mode,status,fold,stop),list);
     const info = () => content ? groups.size+' 个文件，'+hits+' 处匹配' : hits+' 个文件';
     const flush = () => {
       clearTimeout(timer); timer = undefined;
@@ -433,20 +433,28 @@ class WorkspaceProjectSearchUI {
         const number = (mode === 'changes'?(row.deletion?'−':'+'):'')+row.line;
         const snippet = element('code');
         if (mode === 'changes') button.classList.add(row.deletion?'search-deleted':'search-added');
+        const after = element('span',undefined,'search-hit-suffix');
         let from = 0;
-        if (row.offset) snippet.append('…');
         for (const [a,b] of row.ranges) {
           if (a-row.offset >= row.text.length) break;
           const mark = element('mark',row.text.slice(a-row.offset,b-row.offset));
           mark.dataset.column = String(a);
-          snippet.append(row.text.slice(from,a-row.offset),mark); from = b-row.offset;
+          const gap = row.text.slice(from,a-row.offset);
+          if (from === 0) {
+            const prefix = element('span',undefined,'search-hit-prefix');
+            // A literal tab splits the bidi run used for left-side truncation.
+            const before = element('bdi',(row.offset?'…':'')+gap.replaceAll('\t','  '));
+            before.dir = 'ltr';
+            prefix.append(before);
+            snippet.append(prefix,mark,after);
+          } else after.append(gap,mark);
+          from = b-row.offset;
         }
-        snippet.append(row.text.slice(from));
+        after.append(row.text.slice(from));
         button.append(element('span',number),snippet);
         button.dataset.tooltip = row.text;
         this.bind(button,path,mode,row,row.original);
         body.append(button);
-        if (typeof snippet.scrollLeft === 'number') snippet.scrollLeft = Math.max(0,(snippet.querySelector('mark')?.offsetLeft || 0)-32);
       }
       if (group.rows.length > group.rendered) {
         more.textContent = '查看其他 '+(group.rows.length-group.rendered)+' 行'; body.append(more);

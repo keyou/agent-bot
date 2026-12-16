@@ -320,10 +320,13 @@ workspace-markdown-rail button.comparison-fold:is(:hover,:focus-visible)::after{
 .project-search-chips .project-search-chip{max-width:100%;padding:3px 5px;gap:3px;background:var(--surface-panel);border:1px solid var(--line);font-size:11px;color:var(--text)}
 .project-search-chip span,.search-group-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .project-search-chips .project-search-reset{padding:0 4px;color:var(--accent);font-size:11px}
-.search-results-bar{container:results / inline-size;display:flex;align-items:center;min-height:25px;gap:3px;padding:0 6px 3px 10px;color:var(--muted);font-size:11px;position:sticky;top:-5px;background:var(--surface-preview);z-index:3}
+.file-navigation:has(> .search-results-bar){--search-bar-height:32px;padding-top:0;scroll-padding-top:var(--search-bar-height)}
+.search-results-bar{container:results / inline-size;display:flex;align-items:center;min-height:var(--search-bar-height);gap:3px;padding:0 6px 0 10px;color:var(--muted);font-size:11px;position:sticky;top:0;background:var(--bg);z-index:3}
 .search-results-bar>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .search-results-bar button{width:23px;height:23px;flex:none}
 .search-results-bar .workspace-icon{width:14px;height:14px}
+.search-results-bar .project-search-stop{color:var(--session-error)}
+.project-search-stop .workspace-icon{width:17px;height:17px}
 .search-results-bar .project-search-browse{gap:4px;width:auto;padding:0 5px;white-space:nowrap;font-size:11px;color:var(--accent)}
 @container results (max-width:220px){
   .search-results-bar .project-search-browse span{display:none}
@@ -337,14 +340,21 @@ workspace-markdown-rail button.comparison-fold:is(:hover,:focus-visible)::after{
 .project-results mark{border-radius:2px;background-color:var(--search-hit);color:var(--search-text)}
 .file-navigation .search-group>summary{grid-template-columns:11px 15px minmax(0,1fr) auto;padding:4px 8px;gap:4px}
 .search-group-name{direction:rtl;text-align:left}
-.search-added span{color:var(--search-added)}
-.search-deleted span{color:var(--search-deleted)}
+.search-added>span{color:var(--search-added)}
+.search-deleted>span{color:var(--search-deleted)}
 .search-group-count{font-variant-numeric:tabular-nums;font-size:11px;min-width:18px;text-align:center;color:var(--muted);border:1px solid var(--line);border-radius:9px;line-height:16px;padding-inline:4px}
 .file-navigation details.search-group>div{padding-left:0}
 .file-navigation details.search-group>div::before{display:none}
 .project-results .search-hit,.search-more{display:flex;align-items:center;gap:8px;text-align:left;min-height:25px;width:100%;padding:3px 8px;border:0;border-radius:3px;background:transparent;font-size:12px}
-.search-hit span{min-width:3ch;font-size:11px;font-variant-numeric:tabular-nums;text-align:right;color:var(--muted)}
-.search-hit code{position:relative;flex:1;min-width:0;overflow:hidden;white-space:pre;font:12px/18px 'Cascadia Mono',Consolas,monospace}
+.search-hit>span{min-width:3ch;font-size:11px;font-variant-numeric:tabular-nums;text-align:right;color:var(--muted)}
+.search-hit code{display:flex;flex:1;min-width:0;overflow:hidden;white-space:pre;tab-size:2;font:12px/18px 'Cascadia Mono',Consolas,monospace}
+.search-hit code>*{overflow:hidden;text-overflow:ellipsis}
+.search-hit-prefix{direction:rtl}
+/* Keep spaces immediately before the match on the code side of the left ellipsis. */
+.search-hit-prefix bdi::after{content:"";display:inline-block}
+.search-hit mark{display:inline-block;vertical-align:top}
+.search-hit code>mark{flex:none;max-width:100%}
+.search-hit-suffix{flex:1}
 .search-more{padding-left:34px;font-size:11px;color:var(--accent)}
 .project-results .search-focus{background:var(--tree-selected-bg);color:var(--tree-selected-text)}
 .search-preview .tab-name{font-style:italic}
