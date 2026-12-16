@@ -6,6 +6,10 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Switch between Workspace search results and the file tree without losing the query, filters, expanded groups or scroll position.
+- Highlight changed text within corresponding lines in Git and recorded diffs, including when the old lines are folded or outside the visible page.
+- Align word highlights with code rows and keep copying the current word consistent with what the Workspace preview shows.
+
 ## [0.1.28-alpha.11] - 2026-12-16
 
 - Open Feishu `/help` categories instantly in two preloaded, bordered cards. Keep common shortcuts and show arguments and examples alongside each command.
