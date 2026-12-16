@@ -6886,6 +6886,96 @@ test("delegates one tooltip to disabled controls and updates or dismisses it wit
   expect(tip.isConnected).toBe(false);
 });
 
+test("mouse double-click drops only trailing word spacing in chat and file previews", () => {
+  const {document} = client(), window = document.defaultView!;
+  try {
+    const chat = document.createElement("div");
+    chat.className = "session-turn-content";
+    document.querySelector("workspace-chat")!.append(chat);
+    const preview = document.querySelector<HTMLElement>(".content-body")!;
+    const highlights = new Map<string,Set<Range>>();
+    Object.defineProperty(window,"CSS",{value:{highlights},configurable:true});
+    const setEnd = vi.fn(), copy = {startOffset:2,setEnd:vi.fn()};
+    const press = (target: HTMLElement, text: string, clicks = 2, pointerType = "mouse") => {
+      setEnd.mockClear();
+      copy.setEnd.mockClear();
+      target.textContent = "x " + text + "next";
+      const range = {commonAncestorContainer:target.firstChild, startOffset:2, toString:() => text, setEnd, cloneRange:() => copy};
+      window.getSelection = () => ({rangeCount:1,isCollapsed:false,getRangeAt:() => range} as unknown as Selection);
+      const down = {button:0,clientX:20,clientY:10,pointerId:1,pointerType};
+      target.dispatchEvent(Object.assign(new window.Event("pointerdown",{bubbles:true}),down));
+      target.dispatchEvent(Object.assign(new window.Event("mousedown",{bubbles:true}),down,{detail:clicks}));
+      return down;
+    };
+    const select = (target: HTMLElement, text: string, clicks = 2, dx = 0, pointerType = "mouse") => {
+      const down = press(target,text,clicks,pointerType);
+      window.dispatchEvent(Object.assign(new window.Event("pointerup"),down,{clientX:20+dx}));
+    };
+    const frames: FrameRequestCallback[] = [];
+    window.requestAnimationFrame = callback => frames.push(callback);
+    const paint = () => frames.splice(0).forEach(callback => callback(0));
+    for (const target of [chat,preview]) {
+      const down = press(target,"hello   ");
+      paint(); // The second press is still held when the selection is first painted.
+      expect(target.classList.contains("workspace-word-held")).toBe(true);
+      expect(highlights.get("workspace-word-click")).toContain(copy);
+      expect(copy.setEnd.mock.calls[0]?.[0]).toBe(target.firstChild);
+      expect(copy.setEnd.mock.calls[0]?.[1]).toBe(7);
+      expect(setEnd).not.toHaveBeenCalled();
+      window.dispatchEvent(Object.assign(new window.Event("pointerup"),down));
+      expect(setEnd.mock.calls[0]?.[0]).toBe(target.firstChild);
+      expect(setEnd.mock.calls[0]?.[1]).toBe(7);
+      expect(target.classList.contains("workspace-word-held")).toBe(false);
+      expect(highlights.has("workspace-word-click")).toBe(false);
+      select(target,"变量名\t");
+      expect(setEnd.mock.calls[0]?.[1]).toBe(5);
+      paint();
+      expect(setEnd).toHaveBeenCalledTimes(1);
+      expect(copy.setEnd).not.toHaveBeenCalled();
+    }
+    const drag = press(chat,"hello ");
+    paint();
+    chat.dispatchEvent(Object.assign(new window.Event("pointermove",{bubbles:true}),drag,{buttons:1,clientX:40}));
+    expect(chat.classList.contains("workspace-word-held")).toBe(false);
+    expect(highlights.has("workspace-word-click")).toBe(false);
+    window.dispatchEvent(Object.assign(new window.Event("pointerup"),drag));
+    expect(setEnd).not.toHaveBeenCalled();
+    const held = press(chat,"hello ");
+    paint();
+    chat.dispatchEvent(new window.Event("copy",{bubbles:true}));
+    expect(setEnd.mock.calls[0]?.[1]).toBe(7);
+    expect(highlights.has("workspace-word-click")).toBe(false);
+    window.dispatchEvent(Object.assign(new window.Event("pointerup"),held));
+    expect(setEnd).toHaveBeenCalledTimes(1);
+    const touch = press(preview,"hello ",2,"touch");
+    paint();
+    window.dispatchEvent(Object.assign(new window.Event("pointerup"),touch));
+    expect(setEnd).not.toHaveBeenCalled();
+    expect(copy.setEnd).not.toHaveBeenCalled();
+    Object.defineProperty(window,"CSS",{value:undefined});
+    const fallback = press(preview,"hello ");
+    paint();
+    expect(setEnd.mock.calls[0]?.[1]).toBe(7);
+    window.dispatchEvent(Object.assign(new window.Event("pointerup"),fallback));
+    expect(setEnd).toHaveBeenCalledTimes(1);
+    for (const text of ["hello","    ","hello world ","hello\n"]) {
+      select(preview,text);
+      expect(setEnd).not.toHaveBeenCalled();
+    }
+    for (const [clicks,dx,type] of [[1,0,"mouse"],[3,0,"mouse"],[2,20,"mouse"],[2,0,"touch"]] as const) {
+      select(chat,"hello ",clicks,dx,type);
+      expect(setEnd).not.toHaveBeenCalled();
+    }
+    for (const name of ["textarea","span"]) {
+      const control = document.createElement(name);
+      if (name === "span") control.className = "line-number";
+      preview.append(control);
+      select(control,"hello ");
+      expect(setEnd).not.toHaveBeenCalled();
+    }
+  } finally { document.body.replaceChildren(); }
+});
+
 test("brings selection actions back on hover and opens annotations with Enter even after they hide", async () => {
   vi.useFakeTimers();
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";

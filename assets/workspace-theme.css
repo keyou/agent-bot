@@ -163,6 +163,7 @@
   --bracket: light-dark(#e5a400,#ffe455);
   --bracket-outline: light-dark(#805a00,transparent);
   --preview-line-overlay: light-dark(#4d8ada,#8eb0d6);
+  --selection-fill: light-dark(#b4d7ff,#414e61);
   --preview-selection-fill: light-dark(#93c5ff,#20558b);
   --search-focus-ring-edge: color-mix(in srgb,var(--accent) 10%,transparent);
   --filter-active: color-mix(in srgb,var(--accent) 13%,transparent);
@@ -271,7 +272,7 @@
 }
 
 /* Dark-only details and contextual contrast. */
-:where([data-workspace-theme=dark]) ::selection{background:#414e61;color:var(--text)}
+:where([data-workspace-theme=dark]) ::selection{background:var(--selection-fill);color:var(--text)}
 :where([data-workspace-theme=dark]) :is(.workspace-nav,.file-list-switch) button[aria-pressed=true]{background:var(--surface-hover);box-shadow:0 1px 2px var(--shadow-strong)}
 :where([data-workspace-theme=dark]) .address-options{box-shadow:0 5px 12px #0005}
 :where([data-workspace-theme=dark]) :is(.code,.markdown-body pre,.session-tool-patch-preview>pre){

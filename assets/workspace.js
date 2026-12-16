@@ -484,6 +484,25 @@
   const lineSpan = (first,last) => first === last ? String(first) : `${first}–${last}`;
   const codeText = '.line-text,.diff-text';
   const codeGutter = '.line-number,.diff-number';
+  const trimDoubleClickSelection = (scope,preview = false) => {
+    const selection = window.getSelection();
+    if (selection?.rangeCount !== 1 || selection.isCollapsed) return;
+    const selected = selection.getRangeAt(0), root = selected.commonAncestorContainer;
+    if (!scope.contains(root)) return;
+    const text = selected.toString();
+    if (!/^\S+[\t\p{Zs}]+$/u.test(text)) return;
+    const range = preview ? selected.cloneRange() : selected;
+    const length = text.trimEnd().length;
+    // Syntax highlighting can put the word and its trailing spaces in different spans.
+    if (root.nodeType === 3) range.setEnd(root,range.startOffset+length);
+    else {
+      const {start} = annotationAnchor(range,root);
+      const word = textRange(root,start,start+length);
+      if (!word) return;
+      range.setEnd(word.endContainer,word.endOffset);
+    }
+    return {range,root};
+  };
   const codeScrollRegion = '.workspace-code-layout,.workspace-code-scroll';
   const narrowFileLayout = () => window.innerWidth <= 650 || window.innerWidth <= 950 && window.innerHeight <= 500;
   const workspacePanePanels = {tasks:'workspace-task-list',chat:'workspace-chat',files:'workspace-files'};
@@ -1004,6 +1023,27 @@
       this.listeners = new AbortController(); const {signal} = this.listeners;
       document.addEventListener('selectionchange',this.selectionChanged,{signal});
       document.addEventListener('pointerdown',this.beginSelection,{capture:true,signal});
+      app.addEventListener('mousedown',event => {
+        if (this.pointer?.pointerType !== 'mouse' || event.detail !== 2 || event.button !== 0
+            || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        const {target} = event;
+        const scope = target.closest('.session-turn-content,.session-outbox,.content-body');
+        if (!scope || target.closest('input,textarea,select,button,[contenteditable],'+codeGutter)) return;
+        const click = this.wordClick = {scope};
+        // Changing the native range while held breaks word-wise dragging in Chromium.
+        // Paint a trimmed copy before the first frame and commit it on release.
+        window.requestAnimationFrame(() => {
+          if (this.wordClick !== click) return;
+          const preview = window.CSS?.highlights && typeof Highlight === 'function';
+          const word = trimDoubleClickSelection(scope,preview);
+          if (!preview || !word) { this.wordClick = undefined; return; }
+          const {root,range} = word;
+          click.mask = root.nodeType === 3 ? root.parentElement : root;
+          this.highlight('workspace-word-click',[range]);
+          click.mask.classList.add('workspace-word-held');
+        });
+      },{signal});
+      document.addEventListener('copy',this.commitWordClick,{signal});
       window.addEventListener('pointerup',this.endSelection,{signal});
       window.addEventListener('pointercancel',this.endSelection,{signal});
       window.addEventListener('blur',this.endSelection,{signal});
@@ -1040,14 +1080,32 @@
       this.offerHovered = false; this.selectionActions.hidden = true;
     }
     beginSelection = event => {
+      this.clearWordClick();
       if (this.referenceMenu.contains(event.target) || this.app.tooltips?.tip.contains(event.target)) return;
       this.closeReferenceMenu();
       if (event.button !== 0 || this.selectionActions.contains(event.target) || this.markActions.contains(event.target) || this.form.contains(event.target)) return;
       clearTimeout(this.settleTimer); this.touchSettling = event.pointerType === 'touch'; this.offerPointer = undefined;
-      this.pointer = event.pointerId; this.dismissedRange = undefined; this.hideOffer(); this.hideMarkActions();
+      this.pointer = event; this.dismissedRange = undefined; this.hideOffer(); this.hideMarkActions();
     };
+    wordDrag(event) {
+      return Math.hypot(event.clientX-this.pointer.clientX,event.clientY-this.pointer.clientY) >= 3;
+    }
+    commitWordClick = () => {
+      if (!this.wordClick) return;
+      trimDoubleClickSelection(this.wordClick.scope);
+      this.clearWordClick();
+    };
+    clearWordClick() {
+      if (this.wordClick?.mask) {
+        this.wordClick.mask.classList.remove('workspace-word-held');
+        this.highlight('workspace-word-click',[]);
+      }
+      this.wordClick = undefined;
+    }
     endSelection = event => {
-      if (event.type !== 'blur' && this.pointer !== event.pointerId) return;
+      if (event.type !== 'blur' && this.pointer?.pointerId !== event.pointerId) return;
+      if (this.wordClick && event.type === 'pointerup' && !this.wordDrag(event)) this.commitWordClick();
+      else this.clearWordClick();
       this.pointer = undefined;
       if (event.type === 'blur') {
         clearTimeout(this.settleTimer); this.keyboard = this.touchSettling = false;
@@ -1149,6 +1207,7 @@
         || this.pointerInSelection(point,this.offer.range,this.offer.content));
     }
     inspectOffer = event => {
+      if (this.wordClick && event.pointerId === this.pointer.pointerId && this.wordDrag(event)) this.clearWordClick();
       if (event.pointerType !== 'mouse' || event.buttons) return;
       this.offerPointer = event;
       if (!this.entry && this.pointer === undefined && !this.keyboard && !this.touchSettling && this.referenceMenu.hidden) {
@@ -1593,6 +1652,7 @@
       node.style.top = `${Math.max(minTop,Math.min(top,maxBottom-height))}px`;
     }
     disconnect() {
+      this.clearWordClick();
       this.listeners.abort(); this.observer?.disconnect(); clearTimeout(this.settleTimer); this.cancel();
       this.highlight('workspace-annotation-draft',[]);
       this.highlight('workspace-reference-draft',[]);

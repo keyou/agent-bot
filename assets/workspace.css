@@ -263,7 +263,9 @@ workspace-markdown-rail button.comparison-fold:is(:hover,:focus-visible)::after{
 .content-body{--preview-line-highlight:color-mix(in srgb,var(--preview-line-overlay) 22%,var(--surface-canvas))}
 .content-body pre.code:not(.workspace-code-gutter,.git-diff) .workspace-anchor{background-color:var(--preview-line-highlight)}
 .content-body pre.code .workspace-anchor > :is(.line-number,.diff-number){color:var(--change-stripe,var(--text))}
-.content-body :is(pre.code,.markdown-body) ::selection{background-color:var(--preview-selection-fill);color:currentColor}
+:where(.session-turn-content,.session-outbox,.content-body) ::selection,::highlight(workspace-word-click){background-color:var(--selection-fill)}
+.content-body :is(pre.code,.markdown-body) ::selection,.content-body :is(pre.code,.markdown-body) ::highlight(workspace-word-click){background-color:var(--preview-selection-fill);color:currentColor}
+.workspace-word-held::selection,.workspace-word-held ::selection{background-color:transparent!important}
 .content-body.workspace-line-selection pre.code ::selection,.content-body .git-diff .diff-marker::selection{background-color:transparent}
 .content-body .preview-caret-line{position:relative}
 .content-body .preview-caret-line:not(.line){background-image:linear-gradient(var(--preview-line-highlight),var(--preview-line-highlight));
