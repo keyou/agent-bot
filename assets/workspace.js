@@ -227,7 +227,7 @@
       });
       if (value.query !== undefined && (typeof value.query !== 'string' || value.query.length > 160)) throw new Error('本地过滤状态无效。');
       const searchOptions = {};
-      for (const key of ['content','expanded','matchCase','wholeWord','regex']) if (value.searchOptions?.[key] === true) searchOptions[key] = true;
+      for (const key of ['content','expanded','matchCase','wholeWord','regex','browsing']) if (value.searchOptions?.[key] === true) searchOptions[key] = true;
       for (const key of ['include','exclude']) if (typeof value.searchOptions?.[key] === 'string') searchOptions[key] = value.searchOptions[key].slice(0,1024);
       trees[mode] = {searchOptions,expanded:(value.expanded || []).map(item => relativePath(item)),pages,scrollTop:offset(value.scrollTop),query:value.query || '',filterScrollTop:offset(value.filterScrollTop),filterCollapsed:(value.filterCollapsed || []).map(item => relativePath(item))};
     }
@@ -3802,7 +3802,10 @@
       this.revealMessage = element('div',undefined,'reveal-message'); this.revealMessage.hidden = true; this.revealMessage.setAttribute('role','status'); this.navigation.before(this.revealMessage);
       if (this.taskId && appBase) this.createDirectoryPanel();
       for (const button of this.querySelectorAll('[data-list]')) {
-        button.onclick = () => this.selectList(button.dataset.list);
+        button.onclick = event => {
+          if (button.dataset.list === this.listMode && this.navigationView(this.listMode).activeQuery) this.projectSearch.browse(true,event.detail === 0);
+          else this.selectList(button.dataset.list);
+        };
       }
       this.renderTabs();
       if (!this.fileApi) {
@@ -4326,7 +4329,7 @@
       app.initTreeStorage(this.treeRoot,this.taskId);
       this.restoreTrees(app.treeStates);
       const view = this.navigationView(mode);
-      this.listScrollTop = (view.query?view.filterScrollTop:view.scrollTop) || 0;
+      this.listScrollTop = view.listScrollTop;
       this.selectList(mode,false);
       if (this.treeApi && mode !== 'changes') void this.updateChangesCount();
       this.updateCurrentFile();
@@ -4396,7 +4399,11 @@
       if (tree) tree.style.minHeight = top > 0 ? 'calc(100% + '+top+'px)' : '';
     }
     createNavigationView(node) {
-      return {node,scrollTop:0,pending:0,ready:false,expanded:new Set(),pages:new Map(),restorePages:new Map(),observers:new Set(),directories:new Map()};
+      return {
+        node,scrollTop:0,pending:0,ready:false,expanded:new Set(),pages:new Map(),restorePages:new Map(),observers:new Set(),directories:new Map(),
+        get activeQuery() { return this.searchOptions?.browsing ? '' : this.query; },
+        get listScrollTop() { return (this.activeQuery ? this.filterScrollTop : this.scrollTop) || 0; }
+      };
     }
     navigationView(mode) {
       let view = this.navigationViews.get(mode);
@@ -4423,22 +4430,22 @@
         if (mode === this.listMode) {
           this.gitGraph.sync();
           this.syncDiffRange();
-          const view = this.navigationView(mode), node = view.query?view.filterNode:view.node;
+          const view = this.navigationView(mode), node = view.activeQuery ? view.filterNode : view.node;
           if (this.navigation !== node) { this.navigation.replaceWith(node); this.navigation = node; }
-          this.projectSearch.sync(); this.search.value = view.query || ''; if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
+          this.projectSearch.sync(); this.search.value = view.query || ''; if (view.activeQuery && view.filterQuery !== view.query) this.filterNavigation(mode);
           if (this.treeApi && !view.ready && !view.pending) this.loadNavigation(mode);
           return;
         }
         this.saveScroll(); const previous = this.navigationViews.get(this.listMode);
-        if (!previous.query) previous.scrollTop = this.listScrollTop;
+        if (!previous.activeQuery) previous.scrollTop = this.listScrollTop;
         this.projectSearch.cancel();
         const view = this.navigationView(mode);
-        const node = view.query ? view.filterNode : view.node;
+        const node = view.activeQuery ? view.filterNode : view.node;
         this.navigation.replaceWith(node); this.navigation = node; this.listMode = mode; this.projectSearch.sync(); this.search.value = view.query || '';
         this.gitGraph.sync();
         this.syncDiffRange();
-        if (view.query && view.filterQuery !== view.query) this.filterNavigation(mode);
-        this.navigationGeneration = view.generation; this.listScrollTop = view.query ? view.filterScrollTop || 0 : view.scrollTop;
+        if (view.activeQuery && view.filterQuery !== view.query) this.filterNavigation(mode);
+        this.navigationGeneration = view.generation; this.listScrollTop = view.listScrollTop;
         if (!this.hasAttribute('data-explorer-preview')) this.dataset.view = 'list';
         for (const button of this.querySelectorAll('[data-list]')) button.setAttribute('aria-pressed',String(button.dataset.list === mode));
         if (this.treeApi && !view.ready && !view.pending) this.loadNavigation(); this.restoreScroll(); this.syncFrames();
@@ -4629,13 +4636,13 @@
         if (keepView) this.navigate(() => this.prepareAddressFile(),true);
       }
       let mode = this.listMode;
-      if (keepView && this.navigationView(mode).query) { this.pendingFilterTarget = {key:tab.key,mode,path:tab.path,query:this.navigationView(mode).query}; this.revealFilteredFile(); return; }
+      if (keepView && this.navigationView(mode).activeQuery) { this.pendingFilterTarget = {key:tab.key,mode,path:tab.path,query:this.navigationView(mode).query}; this.revealFilteredFile(); return; }
       const reveal = this.revealing = {}, directory = this.explorerDirectory, app = this.closest('agentbot-workspace');
-      const pane = app.dataset.pane, presentation = this.dataset.view, filter = this.navigationView(mode).query;
+      const pane = app.dataset.pane, presentation = this.dataset.view, filter = this.navigationView(mode).activeQuery;
       this.locateButton.setAttribute('aria-busy','true'); this.updateCurrentFile();
       const current = () => this.isConnected && this.revealing === reveal && this.tabs.get(this.activeKey) === tab
         && this.explorerDirectory === directory && this.listMode === mode && app.dataset.pane === pane
-        && this.dataset.view === presentation && this.navigationView(mode).query === filter;
+        && this.dataset.view === presentation && this.navigationView(mode).activeQuery === filter;
       try {
         const modes = keepView ? [mode] : [mode,mode === 'files'?'changes':'files'];
         let failure;
@@ -4723,8 +4730,7 @@
       this.navigate(() => {
         const presentation = this.dataset.view;
         this.selectList(mode,false);
-        if (this.navigationView(mode).query) this.setFilter('');
-        this.search.value = '';
+        this.projectSearch.browse(true,false);
         this.dataset.view = narrowFileLayout() || this.dataset.specialTab === 'true' ? 'list' : presentation;
         app.selectPane('files');
         if (app.panelCollapsed('explorer')) { app.setPanelCollapsed('explorer',false); app.applyLayout(); }
@@ -4772,9 +4778,10 @@
     }
     setFilter(query,immediate = false,scope = false) {
       const view = this.navigationView(this.listMode);
-      if (!view.query) this.saveScroll();
+      if (!view.activeQuery) this.saveScroll();
       this.projectSearch.cancel();
-      const content = this.projectSearch.options.content;
+      const options = this.projectSearch.options, content = options.content;
+      if (options.browsing) { options.browsing = false; this.projectSearch.sync(); }
       view.query = content && query.trim() ? query : query.trim();
       view.filterQuery = undefined;
       view.filterScrollTop = 0; view.filterCollapsed = new Set();
@@ -4787,9 +4794,10 @@
         if (this.navigation !== view.filterNode) { this.navigation.replaceWith(view.filterNode); this.navigation = view.filterNode; }
         view.filterNode.scrollTop = this.listScrollTop = 0;
         const wait = content && view.query.length === 1 && !immediate;
-        this.notice(view.filterNode,wait?'按 Enter 开始搜索':'正在搜索…');
-        if (immediate) void this.filterNavigation(this.listMode);
-        else if (!wait) this.searchTimer = setTimeout(() => this.filterNavigation(this.listMode),content || scope ? 400 : 120);
+        view.filterNode.replaceChildren(this.projectSearch.resultBar(this.listMode,element('span',wait?'按 Enter 开始搜索':'正在搜索…')));
+        if (wait) view.filterQuery = view.query;
+        else if (immediate) void this.filterNavigation(this.listMode);
+        else this.searchTimer = setTimeout(() => this.filterNavigation(this.listMode),content || scope ? 400 : 120);
       }
       this.queuePersist();
     }
@@ -4817,7 +4825,7 @@
       view.loading = this.loadDirectory(list,'',0,generation,mode,false,refresh); await view.loading;
       if (this.isConnected && generation === view.generation) {
         view.ready = true;
-        if (view.query && view.filterQuery !== view.query && !this.searchController) this.filterNavigation(mode);
+        if (view.activeQuery && view.filterQuery !== view.query && !this.searchController) this.filterNavigation(mode);
         if (this.navigation === view.node) { this.listScrollTop = view.scrollTop; this.restoreScroll(); }
         this.warmDirectories();
       }
@@ -5123,7 +5131,7 @@
         }));
         if (!current()) return;
         view.needsSync = false;
-        if (view.query) { view.searchRefresh = manual; void this.filterNavigation(mode,!manual); }
+        if (view.activeQuery) { view.searchRefresh = manual; void this.filterNavigation(mode,!manual); }
         this.updateCurrentFile(); this.queuePersist();
       };
       view.refreshing = work();
@@ -5299,7 +5307,7 @@
     prepareAddressFile() {
       if (this.choosingDirectory && this.treeApi) this.showDirectoryChooser(false);
       this.selectList('files');
-      if (this.navigationView('files').query) { this.search.value = ''; this.setFilter(''); }
+      this.projectSearch.browse(true,false);
     }
     addressSource(tab) { return tab?.kind === 'new' ? this.explorerDirectory || undefined : tab?.source; }
     navigateAddress(path, kind, tabKey, hash, source) {
@@ -6282,7 +6290,7 @@
     saveTreeScroll() {
       const view = this.navigationViews.get(this.listMode);
       if (view.ready && this.navigation.clientHeight > 0) {
-        if (view.query) this.listScrollTop = view.filterScrollTop = this.navigation.scrollTop;
+        if (view.activeQuery) this.listScrollTop = view.filterScrollTop = this.navigation.scrollTop;
         else this.listScrollTop = view.scrollTop = this.navigation.scrollTop;
       }
     }
@@ -8343,15 +8351,16 @@
           for (const mode of ['files','changes']) {
             const value = this.treeStates[mode] || {};
             const query = saved.treeDirectory === (files.explorerDirectory || undefined) && saved.trees[mode] ? saved.trees[mode].query : value.query || '';
-            trees[mode] = {...value,query,...(query !== (value.query || '')?{filterCollapsed:[],filterScrollTop:0}:{})};
+            trees[mode] = {...value,query,...(query !== (value.query || '') ?
+              {filterCollapsed:[],filterScrollTop:0,searchOptions:{...value.searchOptions,browsing:false}} : {})};
           }
-          files.restoreTrees(trees); const view = files.navigationView(files.listMode); files.listScrollTop = (view.query?view.filterScrollTop:view.scrollTop) || 0;
+          files.restoreTrees(trees); files.listScrollTop = files.navigationView(files.listMode).listScrollTop;
         }
         if (merge) for (const node of this.paneScrollers()) if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
         this.selectPane(saved.route.pane);
         const tree = files.navigationView(saved.route.listMode);
         const listScrollTop = !merge && position?.treeDirectory === (files.explorerDirectory || undefined) ? position?.listScrollTop : undefined;
-        files.restoreView(saved.route,listScrollTop ?? (tree.query?tree.filterScrollTop:tree.scrollTop) ?? 0);
+        files.restoreView(saved.route,listScrollTop ?? tree.listScrollTop);
         const state = window.history.state;
         if (state?.workspace === historyScope && state.route?.task === files.taskId && Number.isInteger(state.visitIndex)) {
           const tab = this.route().tab;

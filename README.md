@@ -447,6 +447,8 @@ Desktop task/chat/workspace dividers and the reader/tree divider support draggin
 
 Type in the file list to find names and relative paths in the active directory tab. Up to 300 results appear as single paths, with file names ranked first and long paths shortened around the match. Use the arrow keys and Enter to open a result. Clearing the query restores the tree, expanded folders and scroll position.
 
+Use **Files** or **Changes** next to the result count to browse the tree temporarily. Select **Back to results** in the compact search bar to restore your query, filters, expanded groups and scroll position. **×** clears the query. In the search field, **Esc** stops a running search or shows the tree when the search has finished.
+
 Click the icon inside the field or press **Ctrl+Shift+F** (**⌘+Shift+F** on macOS) to search contents. In the changes list this searches added and deleted lines in the current comparison. Search starts after a pause. Press Enter to search immediately or to search for a single character. **Aa**, **ab** and `.*` toggle case sensitivity, whole words and regular expressions. **Advanced** accepts comma-separated include and exclude patterns relative to the directory tab, such as `src/, **/*.gn`. Exclusions take precedence. Right-click or long-press a directory to search inside it or exclude it. Clearing the query keeps the scope.
 
 Expand a file to browse matching lines. Select a highlighted occurrence to jump to its column. Results share one italic preview tab until you double-click a result or tab, or pin the tab. Existing regular tabs stay open. Escape or Stop keeps the results found so far. Content searches show partial results on timeout or at the limit of 500 files or 5,000 matches.

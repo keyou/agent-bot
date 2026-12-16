@@ -9939,7 +9939,7 @@ test("locate is the last file-list control, is disabled for non-file tabs and ke
   (f.document.querySelector(".new-tab") as HTMLElement).click(); expect(locate.disabled).toBe(true); expect(f.document.querySelector('[aria-current="true"]')).toBeNull(); f.document.body.replaceChildren();
 });
 
-test("locate follows paginated parent directories and leaves, centers only the tree and persists the expanded path", async () => {
+test("locate follows paginated parent directories and leaves, centers only the tree and persists the expanded path", async ({onTestFinished}) => {
   const target = "outer/inner/target.ts";
   const response = async (url: URL): Promise<WorkspaceResponse> => ({ ok: true, json: async () => {
     if (url.searchParams.get("api") === "file") return { html: "preview" };
@@ -9954,7 +9954,10 @@ test("locate follows paginated parent directories and leaves, centers only the t
   const navigation = f.document.querySelector(".file-navigation") as HTMLElement, content = f.document.querySelector(".content-body") as HTMLElement;
   Object.defineProperty(navigation,"clientHeight",{value:600});
   content.scrollTop = 410; const preview = content.firstElementChild;
-  f.document.defaultView!.HTMLElement.prototype.getBoundingClientRect = function(this: HTMLElement) { return { top: this === navigation ? 20 : this.dataset.filePath === target ? 1000 : 0, height: 40 } as DOMRect; };
+  const bounds = vi.spyOn(f.document.defaultView!.HTMLElement.prototype,"getBoundingClientRect").mockImplementation(function(this: HTMLElement) {
+    return { top: this === navigation ? 20 : this.dataset.filePath === target ? 1000 : 0, height: 40 } as DOMRect;
+  });
+  onTestFinished(() => { bounds.mockRestore(); });
   const locate = f.document.querySelector(".locate-current-file") as HTMLButtonElement; locate.click();
   await vi.waitFor(() => expect(locate.hasAttribute("aria-busy")).toBe(false));
   expect(f.document.querySelector('.tree-file[data-file-path="' + target + '"]')!.getAttribute("aria-current")).toBe("true");
@@ -9966,14 +9969,17 @@ test("locate follows paginated parent directories and leaves, centers only the t
   const saved = JSON.parse(f.storage.get('agentbot-workspace-tree:/project')!); expect(saved.trees.files).toMatchObject({ expanded: ["outer", "outer/inner"], scrollTop: 700 }); expect(decodeURIComponent(f.document.defaultView!.location.hash)).not.toContain('"expanded"'); f.document.body.replaceChildren();
 });
 
-test("locate clears a hiding filter and reuses small-tree metadata, including case-insensitive Windows paths", async () => {
+test("locate temporarily shows the tree without losing the filter or refetching Windows paths", async () => {
   const nodes = [{ name: "Src", path: "Src", directory: true }, { name: "Target.ts", path: "Src/Target.ts", directory: false }];
   const f = client(null, "SRC/TARGET.ts", undefined, async url => ({ ok: true, json: async () => url.searchParams.get("api") === "tree" ? { entries: nodes.slice(0, 1), preloaded: nodes, total: 1, page: 0, totalPages: 1 } : url.searchParams.get("api") === "changes" ? { entries: [], total: 0, totalChanges: 0, page: 0, totalPages: 1 } : { html: "preview" } }), String.fromCharCode(68, 58, 92) + "project");
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const input = f.document.querySelector(".file-search input") as HTMLInputElement; input.value = "no-match"; input.dispatchEvent(new f.document.defaultView!.Event("input"));
   await vi.waitFor(() => expect(f.document.querySelector(".file-navigation")!.textContent).toContain("没有匹配"));
   const count = f.fetcher.mock.calls.length, locate = f.document.querySelector(".locate-current-file") as HTMLButtonElement; locate.click();
-  await vi.waitFor(() => expect(locate.hasAttribute("aria-busy")).toBe(false)); expect(input.value).toBe(""); expect(f.fetcher.mock.calls).toHaveLength(count);
+  await vi.waitFor(() => expect(locate.hasAttribute("aria-busy")).toBe(false));
+  expect(input.value).toBe("no-match");
+  expect(f.document.querySelector<HTMLElement>(".project-search-resume")!.hidden).toBe(false);
+  expect(f.fetcher.mock.calls).toHaveLength(count);
   expect(f.document.querySelector('.tree-file[data-file-path="Src/Target.ts"]')!.getAttribute("aria-current")).toBe("true"); expect(f.document.querySelector('.reveal-message')!.hasAttribute("hidden")).toBe(true);
   await vi.waitFor(() => expect([...f.storage.values()].join('')).toContain('"expanded":["Src"]')); expect(decodeURIComponent(f.document.defaultView!.location.hash)).not.toContain('"expanded"'); f.document.body.replaceChildren();
 });
@@ -10167,6 +10173,89 @@ test("project search streams grouped matches, tracks scope options and reuses on
     expect(f.document.querySelector(".search-results-bar")).toBeNull();
     expect(get(".project-search-mode").getAttribute("aria-pressed")).toBe("true");
     expect(get(".project-search-chip").textContent).toContain("src/");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each(["files","changes"])("temporarily browses the %s tree without losing search options, groups or scroll positions", async mode => {
+  const f = client(null,"","http://localhost/workspace/token?path=/project&list="+mode,async url => {
+    if (url.searchParams.get("api") === "search") {
+      const row = {path:"src/main.ts",line:2,text:"foo",ranges:[[0,3]],offset:0};
+      return new Response(JSON.stringify({type:"row",row})+"\n"+JSON.stringify({type:"done"})+"\n");
+    }
+    return {ok:true,json:async()=>({entries:[{name:"src",path:"src",directory:true}],total:1,totalChanges:1,page:0,totalPages:1})};
+  });
+  try {
+    const {document} = f, window = document.defaultView!;
+    const get = (selector:string) => document.querySelector<HTMLElement>(selector)!;
+    const setInput = (selector:string,value:string) => {
+      const input = get(selector) as HTMLInputElement;
+      input.value = value; input.dispatchEvent(new window.Event("input")); return input;
+    };
+    await vi.waitFor(() => expect(get(".file-navigation details[data-directory]")).not.toBeNull());
+    const tree = get(".file-navigation");
+    Object.defineProperty(tree,"clientHeight",{value:150,configurable:true});
+    tree.scrollTop = 60;
+    get(".project-search-mode").click();
+    get(".project-search-options button").click();
+    get(".project-search-advanced").click();
+    setInput(".project-search-filters input","src/");
+    const input = setInput(".project-search-field input","foo");
+    input.dispatchEvent(Object.assign(new window.Event("keydown"),{key:"Enter"}));
+    await vi.waitFor(() => expect(get(".search-results-bar")?.textContent).toContain("1 个文件"));
+    const results = get(".file-navigation"), group = get(".search-group") as HTMLDetailsElement;
+    group.open = false;
+    Object.defineProperty(results,"clientHeight",{value:150,configurable:true});
+    results.scrollTop = 83;
+    expect(get(".project-search-browse").textContent).toBe(mode === "files" ? "文件列表" : "改动列表");
+    get(".project-search-browse").click();
+    expect(get(".file-navigation")).toBe(tree);
+    expect(tree.scrollTop).toBe(60);
+    expect(get(".project-search-resume").textContent).toContain("foo");
+    expect(get(".project-search-filters").hidden).toBe(true);
+    tree.scrollTop = 120;
+    get(".project-search-resume").click();
+    expect(get(".file-navigation")).toBe(results);
+    expect(results.scrollTop).toBe(83);
+    expect(get(".search-group")).toBe(group);
+    expect(group.open).toBe(false);
+    expect(input.value).toBe("foo");
+    expect(get(".project-search-filters").hidden).toBe(false);
+    expect((get(".project-search-filters input") as HTMLInputElement).value).toBe("src/");
+    expect(get(".project-search-options button").getAttribute("aria-pressed")).toBe("true");
+    input.dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key:"Escape"}));
+    expect(get(".file-navigation")).toBe(tree);
+    expect(tree.scrollTop).toBe(120);
+    get(".project-search-clear").click();
+    expect(input.value).toBe("");
+    expect(input.hidden).toBe(false);
+    expect(get(".project-search-resume").hidden).toBe(true);
+    expect(f.fetcher.mock.calls.filter(([url])=>url.searchParams.get("api")==="search")).toHaveLength(1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("a pending path search can finish behind the tree without displacing it or repeating the request", async () => {
+  const f = client();
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    let finish!: (value: WorkspaceResponse) => void;
+    f.fetcher.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const get = (selector:string) => f.document.querySelector<HTMLElement>(selector)!;
+    const tree = get(".file-navigation");
+    const input = get(".file-search input") as HTMLInputElement;
+    input.value = "main"; input.dispatchEvent(new f.document.defaultView!.Event("input"));
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    get('[data-list="files"]').click();
+    expect(get(".file-navigation")).toBe(tree);
+    finish({ok:true,json:async()=>({entries:[{name:"main.ts",path:"src/main.ts",directory:false}]})});
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    expect(get(".file-navigation")).toBe(tree);
+    get('[data-list="changes"]').click();
+    expect(get(".project-search-resume").hidden).toBe(true);
+    get('[data-list="files"]').click();
+    expect(get(".project-search-resume").hidden).toBe(false);
+    get(".project-search-resume").click();
+    expect(get(".search-path mark").textContent).toBe("main");
+    expect(f.fetcher.mock.calls.filter(([url])=>url.searchParams.get("api")==="search")).toHaveLength(1);
   } finally { f.document.body.replaceChildren(); }
 });
 

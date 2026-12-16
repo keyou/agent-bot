@@ -283,6 +283,10 @@ workspace-markdown-rail button.comparison-fold:is(:hover,:focus-visible)::after{
 .project-search-controls :is(.project-search-mode,.project-search-clear){flex:none;width:24px;height:24px}
 .project-search-field input:placeholder-shown+.project-search-clear{display:none}
 .project-search-clear .workspace-icon{width:14px;height:14px}
+.project-search-field .project-search-resume{flex:1;gap:6px;padding:0 5px;height:24px;font-size:12px;white-space:nowrap;color:var(--text)}
+.project-search-resume .workspace-icon{width:14px;height:14px;flex:none;color:var(--muted)}
+.project-search-resume span:first-of-type{flex:1;overflow:hidden;text-overflow:ellipsis;text-align:left}
+.project-search-resume span:last-child{font-size:11px;color:var(--accent)}
 @media(hover:hover){.project-search-field .project-search-clear:enabled:hover{background:var(--tab-close-hover);color:var(--text)}}
 .project-search-controls button[aria-pressed=true],.project-search-advanced[aria-expanded=true]{background:var(--filter-active);color:var(--accent)}
 .project-search-options{display:flex;gap:1px;align-items:center;flex:none}
@@ -312,10 +316,17 @@ workspace-markdown-rail button.comparison-fold:is(:hover,:focus-visible)::after{
 .project-search-chips .project-search-chip{max-width:100%;padding:3px 5px;gap:3px;background:var(--surface-panel);border:1px solid var(--line);font-size:11px;color:var(--text)}
 .project-search-chip span,.search-group-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .project-search-chips .project-search-reset{padding:0 4px;color:var(--accent);font-size:11px}
-.search-results-bar{display:flex;align-items:center;min-height:25px;gap:3px;padding:0 6px 3px 10px;color:var(--muted);font-size:11px;position:sticky;top:-5px;background:var(--surface-preview);z-index:3}
-.search-results-bar span{flex:1;min-width:0;overflow-wrap:anywhere}
+.search-results-bar{container:results / inline-size;display:flex;align-items:center;min-height:25px;gap:3px;padding:0 6px 3px 10px;color:var(--muted);font-size:11px;position:sticky;top:-5px;background:var(--surface-preview);z-index:3}
+.search-results-bar>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .search-results-bar button{width:23px;height:23px;flex:none}
 .search-results-bar .workspace-icon{width:14px;height:14px}
+.search-results-bar .project-search-browse{gap:4px;width:auto;padding:0 5px;white-space:nowrap;font-size:11px;color:var(--accent)}
+@container results (max-width:220px){
+  .search-results-bar .project-search-browse span{display:none}
+}
+@media(hover:hover){
+  .project-search-field .project-search-resume:hover,.search-results-bar .project-search-browse:hover{background:var(--filter-active)}
+}
 .file-navigation .search-path{gap:4px;padding-inline:8px}
 .search-path .tree-file-name{text-overflow:clip}
 ::highlight(workspace-project-hit){background-color:var(--search-hit);color:var(--search-text)}
@@ -335,6 +346,7 @@ workspace-markdown-rail button.comparison-fold:is(:hover,:focus-visible)::after{
 .search-preview .tab-name{font-style:italic}
 @media(pointer:coarse){
   .project-search-controls button,.project-search-controls .project-search-advanced{min-width:28px;min-height:28px}
+  .search-results-bar button{min-width:28px;min-height:28px}
   .project-results .search-hit,.search-more,.file-navigation .search-group>summary{min-height:34px}
 }
 .git-diff-range{display:grid;grid-template-columns:minmax(0,max-content) auto minmax(0,max-content) minmax(21px,1fr);align-items:center;gap:5px;container:diff-range / inline-size;color:var(--muted);font-size:11px}

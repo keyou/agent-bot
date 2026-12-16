@@ -3,7 +3,7 @@ class WorkspaceProjectSearchUI {
     this.files = files;
     this.box = box;
     this.ui = ui;
-    const {element,iconControl} = ui;
+    const {element,icon,iconControl} = ui;
     const field = element('div',undefined,'project-search-field');
     const input = files.search;
     input.enterKeyHint = 'search';
@@ -25,7 +25,12 @@ class WorkspaceProjectSearchUI {
       };
       modes.append(button);
     }
-    field.append(toggle,input,clear,modes);
+    const resume = this.resume = element('button',undefined,'project-search-resume');
+    resume.type = 'button';
+    this.savedQuery = element('span');
+    resume.append(icon('search'),this.savedQuery,element('span','返回结果'));
+    resume.onclick = event => this.browse(false,event.detail === 0);
+    field.append(resume,toggle,input,clear,modes);
     this.advanced = element('button',undefined,'project-search-advanced');
     this.advanced.onclick = () => {
       this.options.expanded = !this.options.expanded;
@@ -70,7 +75,8 @@ class WorkspaceProjectSearchUI {
         if (files.choosingDirectory) files.showDirectoryChooser(false);
         files.dataset.view = 'list'; files.syncFrames(); app.applyLayout();
       });
-      this.mode(true);
+      if (this.options.browsing && this.options.content) this.browse(false);
+      else this.mode(true);
     };
     document.addEventListener('keydown',this.shortcut);
     const clearHold = () => { clearTimeout(this.hold); this.start = undefined; };
@@ -102,6 +108,11 @@ class WorkspaceProjectSearchUI {
   get options() { return this.view.searchOptions ??= {}; }
   sync() {
     const options = this.options, content = !!options.content, input = this.files.search;
+    const browsing = !!(options.browsing && this.view.query);
+    this.resume.hidden = !browsing;
+    this.savedQuery.textContent = browsing ? this.view.query : '';
+    this.resume.dataset.tooltip = '返回搜索结果 · '+this.savedQuery.textContent;
+    this.toggle.hidden = input.hidden = browsing;
     this.box.dataset.content = String(content);
     input.placeholder = content ? (this.files.listMode === 'changes'?'搜索增删行':'搜索文件内容') : '搜索文件名或路径';
     input.setAttribute('aria-label',input.placeholder);
@@ -109,11 +120,45 @@ class WorkspaceProjectSearchUI {
     this.toggle.setAttribute('aria-label',this.toggle.dataset.tooltip);
     this.toggle.setAttribute('aria-pressed',String(content));
     this.toggle.replaceChildren(this.ui.icon(content?'searchText':'searchFile'));
-    this.modes.hidden = this.advanced.hidden = !content;
+    this.modes.hidden = this.advanced.hidden = browsing || !content;
     for (const button of this.modes.children) button.setAttribute('aria-pressed',String(!!options[button.dataset.key]));
     this.include.value = options.include || ''; this.exclude.value = options.exclude || '';
-    this.filters.hidden = !content || !options.expanded;
+    this.filters.hidden = browsing || !content || !options.expanded;
     this.updateScope();
+  }
+  browse(showTree,focus = true) {
+    const {files,view,options} = this;
+    if (!view.query || !!options.browsing === showTree) return;
+    files.saveTreeScroll();
+    options.browsing = showTree;
+    files.pendingFilterTarget = files.pendingTreeTarget = undefined;
+    const node = showTree ? view.node : view.filterNode;
+    files.navigation.replaceWith(node);
+    files.navigation = node;
+    this.sync();
+    files.listScrollTop = view.listScrollTop;
+    files.restoreTreeScroll();
+    if (!showTree) {
+      if (view.filterQuery !== view.query && !files.searchController) void this.run(files.listMode);
+      else this.fitPaths();
+    }
+    files.updateCurrentFile();
+    files.queuePersist();
+    if (focus) (showTree ? this.resume : files.search).focus({preventScroll:true});
+  }
+  resultBar(mode,status) {
+    const {element,icon} = this.ui;
+    const bar = element('div',undefined,'search-results-bar');
+    const changes = mode === 'changes', label = changes ? '改动列表' : '文件列表';
+    const browse = element('button',undefined,'project-search-browse');
+    browse.type = 'button';
+    browse.dataset.tooltip = '暂时查看'+label+'，保留搜索结果';
+    browse.setAttribute('aria-label',label);
+    browse.append(icon(changes ? 'diff' : 'tree'),element('span',label));
+    browse.onclick = event => this.browse(true,event.detail === 0);
+    status.setAttribute('role','status');
+    bar.append(status,browse);
+    return bar;
   }
   updateScope() {
     const {element,icon} = this.ui, options = this.options;
@@ -141,7 +186,7 @@ class WorkspaceProjectSearchUI {
     }
     this.advanced.replaceChildren(element('span','高级'+(count?' · '+count:'')),icon(options.expanded?'chevronUp':'chevronDown'));
     this.advanced.setAttribute('aria-expanded',String(!!options.expanded));
-    this.chips.hidden = !options.content || !!options.expanded || !count;
+    this.chips.hidden = !!options.browsing || !options.content || !!options.expanded || !count;
   }
   scope(directory,exclude) {
     const path = directory + '/', options = this.options;
@@ -183,6 +228,7 @@ class WorkspaceProjectSearchUI {
       if (!files.search.value && !this.view.query && files.hasAttribute('data-explorer-preview')) return;
       event.preventDefault(); event.stopPropagation();
       if (this.stop && files.searchController) this.stop();
+      else if (this.view.query) this.browse(true);
       else this.clearQuery();
       return;
     }
@@ -227,7 +273,7 @@ class WorkspaceProjectSearchUI {
   }
   async run(mode,background = false) {
     const files = this.files, view = this.view, query = view.query;
-    if (!query || files.listMode !== mode || !files.treeApi || !files.isConnected) return;
+    if (!view.activeQuery || files.listMode !== mode || !files.treeApi || !files.isConnected) return;
     if (background && (this.options.content || files.searchController)) return;
     this.cancel();
     const controller = files.searchController = new AbortController();
@@ -235,8 +281,7 @@ class WorkspaceProjectSearchUI {
     const node = view.filterNode ??= view.node.cloneNode(false);
     if (files.navigation !== node) { files.navigation.replaceWith(node); files.navigation = node; }
     const {element,iconControl} = this.ui;
-    const bar = element('div',undefined,'search-results-bar'), status = element('span','正在搜索…');
-    status.setAttribute('role','status');
+    const status = element('span','正在搜索…'), bar = this.resultBar(mode,status);
     const list = element('div',undefined,'project-results');
     const options = this.options, content = options.content, groups = new Map(), dirty = new Set();
     let hits = 0, truncated = false, timer, finished = false;
@@ -249,7 +294,7 @@ class WorkspaceProjectSearchUI {
       fold.replaceChildren(this.ui.icon(expanded?'unfold':'fold'));
       fold.dataset.tooltip = expanded?'全部展开':'全部折叠'; fold.setAttribute('aria-label',fold.dataset.tooltip);
     };
-    bar.append(status,fold,stop); node.replaceChildren(bar,list);
+    bar.append(fold,stop); node.replaceChildren(bar,list);
     const info = () => content ? groups.size+' 个文件，'+hits+' 处匹配' : hits+' 个文件';
     const flush = () => {
       clearTimeout(timer); timer = undefined;
@@ -313,7 +358,7 @@ class WorkspaceProjectSearchUI {
         if (view.searchRefresh) { params.refresh = '1'; view.searchRefresh = false; }
         await this.stream(params,controller,receive);
       }
-      if (current() && view.filterScrollTop) node.scrollTop = files.listScrollTop = view.filterScrollTop;
+      if (current() && files.navigation === node && view.filterScrollTop) node.scrollTop = files.listScrollTop = view.filterScrollTop;
     } catch (error) {
       if (current()) complete(undefined,error.message);
     } finally {
