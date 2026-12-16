@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.28-alpha.12] - 2026-12-16
+
 - Switch between Workspace search results and the file tree without losing the query, filters, expanded groups or scroll position.
 - Highlight changed text within corresponding lines in Git and recorded diffs, including when the old lines are folded or outside the visible page.
 - Align word highlights with code rows and keep copying the current word consistent with what the Workspace preview shows.
