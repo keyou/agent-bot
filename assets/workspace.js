@@ -508,6 +508,16 @@
   const workspacePanePanels = {tasks:'workspace-task-list',chat:'workspace-chat',files:'workspace-files'};
   const paneSwipeControls = 'input,textarea,select,[contenteditable]:not([contenteditable=false]),[draggable=true],dialog,[role=menu],[role=listbox],'
     +'.session-composer,.session-prompt-queue,.workspace-separator,.workspace-terminal-divider,.git-graph-divider,.session-recent-divider,'+codeGutter;
+  const paneSwipeMaxSlope = Math.tan(50 * Math.PI / 180);
+  const withinPaneSwipeAngle = (dx,dy) => Math.abs(dy) <= Math.abs(dx)*paneSwipeMaxSlope;
+  const canScrollWithSwipe = (node,direction) => {
+    const width = node.clientWidth, max = node.scrollWidth-width;
+    if (!width || max <= 1) return false;
+    const style = window.getComputedStyle(node);
+    if (!['auto','scroll'].includes(style.overflowX)) return false;
+    const left = style.direction === 'rtl' ? max+node.scrollLeft : node.scrollLeft;
+    return direction > 0 ? left > 1 : left < max-1;
+  };
   const filePreviewScroll = content => {
     const layout = content.querySelector(':scope > .workspace-code-layout');
     if (narrowFileLayout() && layout?.classList.contains('workspace-paged-comparison')) return content;
@@ -7499,16 +7509,19 @@
       this.scrollbars.queue();
     };
     startPaneSwipe = event => {
-      if (this.paneSwipe?.animations) return;
-      this.cancelPaneSwipe();
+      const settle = this.paneSwipe?.finish;
+      if (settle) settle();
+      else this.cancelPaneSwipe();
       if (!narrowFileLayout() || event.touches.length !== 1 || event.defaultPrevented || window.visualViewport?.scale > 1
         || this.querySelector('dialog[open],.workspace-reference-menu:not([hidden])') || window.getSelection?.()?.isCollapsed === false) return;
       const {identifier,clientX:x,clientY:y} = event.touches[0];
       // Leave the screen edges to the browser and system navigation gestures.
       if (x < 24 || x > window.innerWidth-24) return;
-      const target = event.target, pane = this.dataset.pane, panel = target.closest?.(workspacePanePanels[pane]);
+      // Moving panes ignore pointer events. Hit-test again after completing the previous swipe.
+      const target = settle ? document.elementFromPoint?.(x,y) ?? event.target : event.target;
+      const pane = this.dataset.pane, panel = target.closest?.(workspacePanePanels[pane]);
       if (!panel || target.closest(paneSwipeControls) || (this.mediumLayout() && (this.taskSidebarPinned || this.dataset.taskSidebar === 'preview'))) return;
-      this.paneSwipe = {identifier,x,y,target,pane,panel};
+      this.paneSwipe = {identifier,x,y,target,pane,panel,startedAt:event.timeStamp};
     };
     movePaneSwipe = event => {
       const swipe = this.paneSwipe;
@@ -7519,14 +7532,13 @@
         || this.dataset.pane !== swipe.pane || window.getSelection?.()?.isCollapsed === false) { this.cancelPaneSwipe(); return; }
       if (!swipe.direction) {
         const dx = touch.clientX-swipe.x, dy = touch.clientY-swipe.y;
-        if (Math.max(Math.abs(dx),Math.abs(dy)) < 10) return;
-        if (!event.cancelable || Math.abs(dx) < Math.abs(dy)*1.5) { this.cancelPaneSwipe(); return; }
+        if (Math.max(Math.abs(dx),Math.abs(dy)) < 6) return;
+        if (!event.cancelable || !withinPaneSwipeAngle(dx,dy)) { this.cancelPaneSwipe(); return; }
         const direction = Math.sign(dx), next = workspacePanes[workspacePanes.indexOf(swipe.pane)-direction];
         if (!next) { this.cancelPaneSwipe(); return; }
-        // Code, tables and tab strips keep their native horizontal scrolling, even at their edges.
+        // Decide once so reaching a scroll boundary mid-gesture never switches panes.
         for (let node = swipe.target; node && node !== swipe.panel.parentElement; node = node.parentElement) {
-          if (node.clientWidth > 0 && node.scrollWidth > node.clientWidth+1
-            && ['auto','scroll'].includes(window.getComputedStyle(node).overflowX)) { this.cancelPaneSwipe(); return; }
+          if (canScrollWithSwipe(node,direction)) { this.cancelPaneSwipe(); return; }
         }
         Object.assign(swipe,{direction,next});
         this.previewPaneSwipe(swipe,touch.clientX);
@@ -7572,7 +7584,9 @@
         this.cancelPaneSwipe(); return;
       }
       const dx = swipe.direction*(touch.clientX-swipe.x), dy = Math.abs(touch.clientY-swipe.y);
-      const commit = dx >= Math.max(56,Math.min(96,window.innerWidth*.16)) && dx >= dy*1.5;
+      const elapsed = event.timeStamp-swipe.startedAt;
+      const flick = dx >= 40 && elapsed > 0 && dx/elapsed >= .4;
+      const commit = withinPaneSwipeAngle(dx,dy) && (flick || dx >= Math.max(48,Math.min(78,window.innerWidth*.13)));
       if (commit && event.cancelable) event.preventDefault();
       const finish = () => {
         if (this.paneSwipe !== swipe) return;
@@ -7586,6 +7600,7 @@
       const end = commit ? swipe.direction*swipe.width : 0, distance = Math.abs(end-swipe.offset);
       if (distance < 1) { finish(); return; }
       this.dataset.paneSwipe = 'settling';
+      swipe.finish = finish;
       const timing = {duration:Math.round(120+140*distance/swipe.width),easing:'cubic-bezier(.22,.72,.25,1)',fill:'forwards'};
       swipe.animations = [swipe.panel,swipe.incoming].map((panel,index) => {
         const start = index ? swipe.direction*swipe.width : 0;
@@ -7979,9 +7994,9 @@
         : window.innerWidth > 950 && Boolean(this.layout.sidebarCollapsed);
     }
     layoutResize = () => {
-      this.cancelPaneSwipe();
       const previousWidth = this.layoutWidth, pane = this.dataset.pane;
       this.layoutWidth = window.innerWidth;
+      if (previousWidth !== this.layoutWidth || !narrowFileLayout()) this.cancelPaneSwipe();
       const widening = previousWidth > 650 && previousWidth <= 950 && this.layoutWidth > 950;
       const reveal = widening && (pane === 'chat' || pane === 'files') && this.panelCollapsed(pane);
       if (reveal) this.setPanelCollapsed(pane,false);

@@ -9571,11 +9571,12 @@ test.each([[390,800],[850,430]])("swipes between adjacent panes while keeping th
     await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
     const preview = f.files.querySelector<HTMLElement>(".content-body pre")!;
     const chat = app.querySelector("workspace-chat")!, tasks = app.querySelector("workspace-task-list")!;
-    const touch = (target:Element,type:string,x:number,y:number,count = 1) => {
+    const touch = (target:Element,type:string,x:number,y:number,count = 1,timeStamp?:number) => {
       const point = {identifier:1,clientX:x,clientY:y};
       const event = Object.assign(new window.Event(type,{bubbles:true,cancelable:true}),{
         touches:type === "touchend" || type === "touchcancel" ? [] : Array(count).fill(point),changedTouches:[point],
       });
+      if (timeStamp !== undefined) Object.defineProperty(event,"timeStamp",{value:timeStamp});
       target.dispatchEvent(event);
       return event.defaultPrevented;
     };
@@ -9586,15 +9587,21 @@ test.each([[390,800],[850,430]])("swipes between adjacent panes while keeping th
       return [claimed,switched];
     };
     expect(swipe(preview,-115)).toEqual([false,false]);
-    expect(swipe(preview,115,110)).toEqual([false,false]);
+    expect(swipe(preview,90,112)).toEqual([false,false]);
+    expect(swipe(preview,0,-115)).toEqual([false,false]);
     expect(swipe(preview,115,0,5)).toEqual([false,false]);
     expect(swipe(preview,36)).toEqual([true,false]);
     expect(app.dataset.pane).toBe("files");
 
-    Object.defineProperties(preview,{clientWidth:{value:200},scrollWidth:{value:400,configurable:true}});
+    Object.defineProperties(preview,{clientWidth:{value:200},scrollWidth:{value:400}});
     window.getComputedStyle = node => ({overflowX:node === preview ? "auto" : "visible"} as CSSStyleDeclaration);
+    preview.scrollLeft = 80;
     expect(swipe(preview,115)).toEqual([false,false]);
-    Object.defineProperty(preview,"scrollWidth",{value:200});
+    touch(preview,"touchstart",100,200);
+    expect(touch(preview,"touchmove",125,200)).toBe(false);
+    preview.scrollLeft = 0;
+    expect(touch(preview,"touchmove",190,200)).toBe(false);
+    expect(touch(preview,"touchend",215,200)).toBe(false);
     touch(preview,"touchstart",100,200);
     touch(preview,"touchmove",155,200);
     touch(preview,"touchcancel",155,200);
@@ -9604,7 +9611,7 @@ test.each([[390,800],[850,430]])("swipes between adjacent panes while keeping th
     expect(touch(preview,"touchend",215,200)).toBe(false);
     expect(app.dataset.pane).toBe("files");
 
-    expect(swipe(preview,115)).toEqual([true,true]);
+    expect(swipe(preview,90,105)).toEqual([true,true]);
     expect(app.dataset.pane).toBe("chat");
     expect(f.history.state?.route).toMatchObject({pane:"chat",tab:{path:"file.ts"}});
     const input = document.createElement("textarea"); chat.append(input);
@@ -9619,7 +9626,14 @@ test.each([[390,800],[850,430]])("swipes between adjacent panes while keeping th
       expect(app.dataset.taskSidebar).toBe("pinned");
       app.querySelector<HTMLButtonElement>(".toggle-sidebar")!.click();
     }
-    expect(swipe(chat,-115)).toEqual([true,true]);
+    const shortSwipe = (duration:number) => {
+      touch(chat,"touchstart",200,200,1,1000);
+      expect(touch(chat,"touchmove",180,177)).toBe(true);
+      return touch(chat,"touchend",156,150,1,1000+duration);
+    };
+    expect(shortSwipe(350)).toBe(false);
+    expect(app.dataset.pane).toBe("chat");
+    expect(shortSwipe(60)).toBe(true);
     expect(app.dataset.pane).toBe("files");
     expect(f.files.querySelector(".content-body pre")).toBe(preview);
     f.history.back();
@@ -9685,7 +9699,11 @@ test("drags the real panes together, completes or resets the motion, and skips a
       ["translate3d(100px,0,0)","translate3d(390px,0,0)"],
       ["translate3d(-290px,0,0)","translate3d(0px,0,0)"],
     ]);
-    finish(); await frame();
+    // A second gesture starts on the layout while both moving panes ignore pointer events.
+    const layout = app.querySelector(".workspace-layout")!;
+    Object.defineProperty(document,"elementFromPoint",{value:() => chat,configurable:true});
+    touch(layout,"touchstart",200);
+    await frame();
     expect(app.dataset.pane).toBe("chat");
     expect(f.history.length).toBe(history+1);
     expect(app.dataset.paneSwipe).toBeUndefined();
@@ -9693,8 +9711,8 @@ test("drags the real panes together, completes or resets the motion, and skips a
     expect(transform(files)).toBeFalsy();
     expect(transform(chat)).toBeFalsy();
 
-    touch(chat,"touchstart",200); move(chat,176);
-    touch(chat,"touchend",170);
+    expect(move(layout,176)).toBe(true);
+    touch(layout,"touchend",170);
     expect(app.dataset.paneSwipe).toBe("settling");
     expect(animations.slice(-2).map(animation => animation.frames.at(-1)?.transform)).toEqual([
       "translate3d(0px,0,0)","translate3d(390px,0,0)",
@@ -9706,6 +9724,10 @@ test("drags the real panes together, completes or resets the motion, and skips a
 
     touch(chat,"touchstart",200); move(chat,290); touch(chat,"touchend",300);
     const cancelled = animations.slice(-2);
+    Object.defineProperty(window,"innerHeight",{value:735,configurable:true});
+    window.dispatchEvent(new window.Event("resize")); await frame();
+    expect(app.dataset.paneSwipe).toBe("settling");
+    Object.defineProperty(window,"innerWidth",{value:400,configurable:true});
     window.dispatchEvent(new window.Event("resize")); await frame();
     expect(cancelled.every(animation => animation.cancel.mock.calls.length === 1)).toBe(true);
     expect(app.dataset.paneSwipe).toBeUndefined();
