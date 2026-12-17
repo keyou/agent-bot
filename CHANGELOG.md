@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.0] - 2026-12-17
+
 - Start preparing an Agent Bot update immediately from the Feishu reminder card without interrupting active tasks or bypassing safe restart.
 - Store Workspace draft stashes on the server so they can be restored from another browser. Keep temporary-task stashes in memory.
 - Mark unread replies with a brighter task status dot until the reply appears in the foreground chat.
