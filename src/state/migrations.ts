@@ -297,4 +297,11 @@ export const migrations = [
   CREATE INDEX IF NOT EXISTS idx_task_message_audits_created_at ON audit_events(created_at)
     WHERE event_type IN ('task_prompt_sent', 'queued_prompt_added', 'inbound_prompt_queued');
   `,
+  `CREATE TABLE IF NOT EXISTS workspace_stashes (
+    scope TEXT NOT NULL,
+    id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    content TEXT NOT NULL,
+    UNIQUE(scope, id)
+  );`,
 ] as const;

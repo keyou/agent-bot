@@ -3756,6 +3756,55 @@ test("shows task update times in the collapsible recently used section without r
   } finally { restored.document.body.replaceChildren(); }
 });
 
+test("brightens the existing task dot until an unread reply is visible in the foreground", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const key = "agentbot-workspace-reply-read:" + base;
+  const storage = new Map([[key, "100"]]);
+  const latestReply = { id: "reply", completedAt: 200 };
+  const project = { id: "p", name: "Project", root: "/project", count: 2 };
+  const task = { id: "demo", title: "Demo", project, workspace, status: "completed", latestReply };
+  const oldTask = { ...task, id: "old", latestReply: { id: "past", completedAt: 50 } };
+  const load = () => client(null,"",workspace+"&task=demo&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/tasks") return url.searchParams.has("project") ? {items:[task,oldTask]} : {groups:[project],recent:[task,oldTask]};
+    if (url.pathname === base+"/task") return {task,head:latestReply.id,turns:[{...latestReply,status:"completed",final:true,answer:{html:"<p>New reply</p>"},timeline:[]}]};
+    return {};
+  }}),"/project",storage,base);
+  const f = load(), {document} = f, window = document.defaultView!;
+  try {
+    const dots = '[data-session-task="demo"] .session-dot';
+    await vi.waitFor(() => expect(document.querySelectorAll(dots)).toHaveLength(2));
+    expect(document.querySelectorAll(dots+'[data-unread][data-status=completed]')).toHaveLength(2);
+    expect(document.querySelector('[data-session-task="demo"]')?.getAttribute("aria-label")).toContain("有未读回复");
+    expect(document.querySelector('[data-session-task="old"] .session-dot')?.hasAttribute("data-unread")).toBe(false);
+
+    const body = document.querySelector<HTMLElement>(".session-chat-body")!;
+    const answer = body.querySelector<HTMLElement>('[aria-label="Agent 回答"]')!;
+    const rect = (top: number, bottom: number) => ({ top,bottom,left:0,right:300,height:bottom-top,width:300 }) as DOMRect;
+    let hidden = false, top = 400;
+    Object.defineProperty(document,"hidden",{get:()=>hidden});
+    Object.defineProperty(window,"innerHeight",{value:800,configurable:true});
+    Object.defineProperty(body,"clientHeight",{value:300,configurable:true});
+    body.getBoundingClientRect = () => rect(50,350);
+    answer.getBoundingClientRect = () => rect(top,top+80);
+    const scroll = () => body.dispatchEvent(new window.Event("scroll"));
+    scroll();
+    expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(2);
+    hidden = true; top = 200; scroll();
+    expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(2);
+    hidden = false;
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(0);
+    expect(document.querySelectorAll(dots+'[data-status=completed]')).toHaveLength(2);
+    expect(storage.get(key+":demo")).toBe("200");
+  } finally { document.body.replaceChildren(); }
+
+  const restored = load();
+  try {
+    await vi.waitFor(() => expect(restored.document.querySelector('[data-session-task="demo"] .session-dot')?.hasAttribute("data-unread")).toBe(false));
+  } finally { restored.document.body.replaceChildren(); }
+});
+
 test("resizes recent tasks live, cancels an interrupted drag and restores the height after reload", async () => {
   const base = "/workspace-app", href = "http://localhost/workspace/token?path=/project&pane=tasks";
   const project = {id:"p",name:"Project",root:"/project",count:9}, storage = new Map<string,string>();
@@ -4776,6 +4825,71 @@ test("stashes complete drafts per task and takes back only the chosen draft with
     expect(input.value).toBe("");
     expect(f.fetcher.mock.calls.some(([url])=>url.pathname === base+"/operation")).toBe(false);
   } finally { f.document.body.replaceChildren(); }
+});
+
+test("uploads stashes separately from sends, retries failed saves and never overwrites typing while fetching a stash", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const saved = new Map<string, {text:string;files:string;attachments:unknown[]}>();
+  let fail = true, delay = true, release: (() => void) | undefined;
+  const load = () => client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => {
+    const ok = (data:unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return ok({csrf:"test-grant",serverStashes:true});
+    if (url.pathname === base+"/task") return ok({task:{id:"task-a",title:"Example",agent:"codex",project:{name:"project",root:"/project"},workspace},turns:[]});
+    if (url.pathname === base+"/stashes") {
+      expect(url.searchParams.get("task")).toBe("task-a");
+      if (init?.body) {
+        const item = JSON.parse(String(init.body));
+        if (fail && item.text === text) return {ok:false,status:503,json:async()=>({error:"offline"})};
+        if (item.action === "save") saved.set(item.id,item);
+        else if (item.action === "remove") saved.delete(item.id);
+        return ok({ok:true});
+      }
+      const id = url.searchParams.get("id");
+      if (!id) return ok({entries:[...saved].map(([id,{text,files}])=>({id,text,files}))});
+      if (delay) await new Promise<void>(resolve => { release = resolve; });
+      return ok(saved.get(id));
+    }
+    return ok({groups:[],entries:[],total:0});
+  },"/project",undefined,base);
+  const first = load(), text = "  保留格式\n下一行 ";
+  const open = async ({document}:ReturnType<typeof client>) => {
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Example"));
+    const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const type = (value:string) => { input.value = value; input.dispatchEvent(new document.defaultView!.Event("input")); };
+    return { input,type,stash:document.querySelector<HTMLButtonElement>(".session-stash")! };
+  };
+  try {
+    const {input,type,stash} = await open(first);
+    type(text);
+    input.dispatchEvent(Object.assign(new first.document.defaultView!.Event("paste",{bubbles:true,cancelable:true}),
+      {clipboardData:{files:[new File(["notes"],"notes.md",{type:"text/markdown"})]}}));
+    stash.click();
+    expect(input.value).toBe("");
+    await vi.waitFor(()=>expect(first.document.querySelector(".session-image-notice:not([hidden])")?.textContent).toContain("offline"));
+    type("second draft"); stash.click();
+    await vi.waitFor(()=>expect([...saved.values()].map(entry=>entry.text)).toEqual(["second draft"]));
+    fail = false;
+    first.document.dispatchEvent(new first.document.defaultView!.Event("visibilitychange"));
+    await vi.waitFor(()=>expect(saved.size).toBe(2));
+    expect([...saved.values()][1]).toMatchObject({text,attachments:[{name:"notes.md",type:"text/markdown",data:"bm90ZXM="}]});
+  } finally { first.document.body.replaceChildren(); }
+  const second = load();
+  try {
+    const {input,type,stash} = await open(second);
+    const pick = () => { stash.click(); second.document.querySelectorAll<HTMLButtonElement>(".session-stash-option")[1].click(); };
+    await vi.waitFor(()=>expect(stash.disabled).toBe(false));
+    pick();
+    await vi.waitFor(()=>expect(release).toBeDefined());
+    type("new text"); delay = false; release!();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    expect(input.value).toBe("new text");
+    expect(saved.size).toBe(2);
+    type(""); pick();
+    await vi.waitFor(()=>expect(input.value).toBe(text));
+    expect(second.document.querySelector(".session-file-label")?.textContent).toBe("notes.md");
+    expect([...saved.values()].map(entry=>entry.text)).toEqual(["second draft"]);
+    expect(second.fetcher.mock.calls.some(([url])=>url.pathname === base+"/operation")).toBe(false);
+  } finally { second.document.body.replaceChildren(); }
 });
 
 test("keeps the composer editor, attachments and controls in one panel and preserves chat scroll", async () => {

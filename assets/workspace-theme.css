@@ -71,6 +71,7 @@
   --primary-text: light-dark(white, #e1e6ed);
   --task-running: light-dark(var(--session-success), #76d29a);
   --task-completed: light-dark(var(--accent),#90c3fb);
+  --task-unread: light-dark(#007cf0,#a7daff);
   --task-failed: light-dark(var(--session-error),#f79da2);
   --task-waiting: light-dark(var(--session-waiting),#eac16f);
   --queued-text: color-mix(in srgb,var(--text) 58%,transparent);

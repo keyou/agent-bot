@@ -663,6 +663,60 @@ test("subscription quota requires a grant, follows the stored task or draft and 
   expect(f.controller.controlWorkspaceQuota).toHaveBeenLastCalledWith("test-agent", undefined, "local");
 });
 
+test("stashes survive a fresh login and database reopen, expose summaries only and isolate task and owner", async () => {
+  const f = await fixture(), route = "/stashes?task=task-a";
+  const item = { action: "save", id: randomUUID(), text: "  first\nsecond  ", files: "test.bin、main.ts",
+    attachments: [
+      { name: "test.bin", type: "application/octet-stream", preview: false, data: "AP8=" },
+      { quote: { kind: "annotation", source: { path: "main.ts", line: "4" }, quote: "run()", note: "why?" },
+        anchor: { start: 2, text: "run()" } },
+    ] };
+  const detail = route + "&id=" + item.id;
+  expect((await f.get(route)).status).toBe(401);
+  expect((await f.login()).session.serverStashes).toBe(true);
+  expect((await f.post(route, item, { "x-workspace-csrf": "expired" })).status).toBe(403);
+  expect((await f.post("/stashes?task=hidden-acp", item)).status).toBe(404);
+  expect((await f.post(route, { ...item, attachments: [{ ...item.attachments[0], data: "not-base64" }] })).status).toBe(415);
+  expect((await f.post(route, item)).status).toBe(200);
+  expect((await f.post(route, item)).status).toBe(200);
+  expect((await f.post(route, { ...item, text: "conflict" })).status).toBe(409);
+  const other = { ...item, id: randomUUID(), text: "", files: "a.png", attachments: [
+    { name: "a.png", type: "image/png", data: "iVBORw0KGgo=", preview: true },
+  ] };
+  expect((await f.post(route, other)).status).toBe(200);
+  const reopened = new StateStore(path.join(f.root, "store.sqlite"));
+  try {
+    expect(reopened.listWorkspaceStashes(JSON.stringify(["owner", "task", "task-a"])).map(row => row.id)).toEqual([other.id, item.id]);
+  } finally { reopened.close(); }
+  await f.login();
+  expect(await (await f.get(route)).json()).toEqual({ entries: [
+    { id: other.id, text: "", files: "a.png" }, { id: item.id, text: item.text.trim(), files: item.files },
+  ] });
+  expect(await (await f.get(detail)).json()).toEqual({ text: item.text, attachments: item.attachments });
+  expect((await f.get(detail.replace("task-a", "task-b"))).status).toBe(404);
+  expect((await f.post(route, { action: "remove", id: item.id })).status).toBe(200);
+  expect((await f.get(detail)).status).toBe(404);
+  expect((await (await f.get(route)).json()).entries).toHaveLength(1);
+  f.setOwner("another-owner");
+  await f.login();
+  expect(await (await f.get(route)).json()).toEqual({ entries: [] });
+});
+
+test.each([false,true])("moves the selected stashes into a created task, ephemeral=%s", async ephemeral => {
+  const temporary = new StateStore(":memory:"), f = await fixture({ temporary });
+  await f.login();
+  const draft = "/stashes?draft=1&task=task-a" + (ephemeral ? "&ephemeral=1" : "");
+  const item = { action: "save", id: randomUUID(), text: "keep", files: "", attachments: [] };
+  expect((await f.post(draft, item)).status).toBe(200);
+  expect((await f.post(draft, { ...item, id: randomUUID() })).status).toBe(200);
+  const input = { request: randomUUID(), agent: "test-agent", sourceTask: "task-a", directory: f.cwd, ephemeral, stashIds: [item.id] };
+  const { id } = await (await f.post("/tasks", input)).json();
+  expect(await (await f.post("/tasks", input)).json()).toEqual({ id });
+  expect((await (await f.get(draft)).json()).entries).toHaveLength(1);
+  expect(await (await f.get("/stashes?task=" + id + "&id=" + item.id)).json()).toEqual({ text: "keep", attachments: [] });
+  expect(f.store.listWorkspaceStashes(JSON.stringify(["owner","task",id]))).toHaveLength(ephemeral ? 0 : 1);
+});
+
 test("temporary Workspace tasks and history are visible across requests but never reach the persistent store", async () => {
   const temporary = new StateStore(":memory:");
   const f = await fixture({ temporary });
@@ -2483,6 +2537,29 @@ test("ranks recently used tasks by actual messages and returns more on request w
     expect(await recent()).toEqual(ranked.slice(0, -1));
     expect((await catalog()).recentMore).toBe(false);
   } finally { vi.useRealTimers(); }
+});
+
+test("reports the latest reply on the current branch to the task list and chat", async () => {
+  const f = await fixture();
+  await f.login();
+  const completedAt = Date.now() - 200;
+  const answer = f.turn("task-a", "answer", undefined, "completed", completedAt - 100);
+  f.store.saveTurnSnapshot(answer.turnId, "task-a", { ...answer, completedAt });
+  f.turn("task-a", "unanswered", answer.turnId, "running", completedAt + 10);
+  const current = async () => (await (await f.get("/task?task=task-a")).json()).task;
+  const latestReply = { id: answer.turnId, completedAt };
+  const project = (await current()).project.id;
+  const list = async () => (await (await f.get("/tasks?project=" + encodeURIComponent(project))).json()).items;
+  expect(await current()).toMatchObject({ latestReply });
+  expect(await list()).toEqual(expect.arrayContaining([expect.objectContaining({ id: "task-a", latestReply })]));
+
+  f.store.recordSessionReset("task-a", "chat_id:private", {
+    localSessionId: "task-a", runtimeKind: "codex", remoteSessionId: "after-reset", agentName: "test-agent", cwd: f.cwd, permissionMode: "auto",
+  }, {
+    previousRemoteSessionId: "task-a-remote", sourceRemoteSessionId: "task-a-remote", resetTurnId: null,
+  });
+  expect(await current()).toMatchObject({ latestReply: null });
+  expect(await list()).toEqual(expect.arrayContaining([expect.objectContaining({ id: "task-a", latestReply: null })]));
 });
 
 test("refreshes Recently used in an open Workspace after a message without a task metadata change", async () => {

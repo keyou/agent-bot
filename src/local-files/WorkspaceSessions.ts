@@ -109,6 +109,7 @@ const directoryPanelCommand = z.discriminatedUnion("action", [
 const imageQuery = z.object({ task: id.optional(), entry: imageEntry, proof: z.string().regex(/^[A-Za-z0-9_-]{43}$/u) });
 const selection = z.object({ page: key, task: id.optional(), generation: z.int().nonnegative(), anchor: id.optional(), initial: z.boolean().optional() }).strict();
 const newTask = z.object({ request: key, title: z.string().trim().max(200).optional(), directoryPrompt: z.string().trim().max(200).optional(), agent: id,
+  stashIds: z.array(key).optional(),
   ephemeral: z.boolean().optional(), sourceTask: id.optional(), directory: imageEntry.optional(), additionalDirectories: z.array(imageEntry).optional(),
   provider: id.optional(), model: id.optional(), thinking: id.optional() }).strict().refine((task) => !task.additionalDirectories?.length || !!task.directory);
 const taskSetting = z.object({ task: id, setting: z.enum(["provider", "model", "thinking"]), value: id }).strict();
@@ -125,6 +126,16 @@ const uploadFields = {
   images: z.array(attachmentData.min(1)).optional(),
   files: z.array(z.object({ name: attachmentEntry.shape.name, data: attachmentData }).strict()).optional(),
   quotes: promptQuotesSchema.optional() };
+const stashScope = (owner: string, task?: string, draft = false) => JSON.stringify([owner, draft ? "draft" : "task", task]);
+const stashAttachment = z.union([
+  z.object({ name: attachmentEntry.shape.name, type: z.string().max(255), preview: z.boolean(), data: attachmentData }).strict(),
+  z.object({ quote: promptQuotesSchema.element, anchor: z.record(z.string(), z.unknown()).optional() }).strict(),
+]);
+const stashAction = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("save"), id: key, text: z.string().max(24_000), files: z.string().max(128),
+    attachments: z.array(stashAttachment) }).strict(),
+  z.object({ action: z.literal("remove"), id: key }).strict(),
+]);
 const attachmentIndices = z.array(z.int().nonnegative()).refine(indices => new Set(indices).size === indices.length);
 const promptEdit = z.object({
   task: id, turn: id, message: id.optional(), head: id, request: key, text: z.string().trim().max(24_000),
@@ -303,7 +314,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     this.external = new WorkspaceAppServerSessions(options.appServers ?? new Map(), options.logger, () => this.catalogue++);
   }
   private sessionInfo(csrf?: string) {
-    return { csrf, fileManager: csrf ? this.fileManager?.label : undefined };
+    return { csrf, fileManager: csrf ? this.fileManager?.label : undefined, serverStashes: csrf ? true : undefined };
   }
   private get stores() {
     return this.options.temporary ? [this.options.store, this.options.temporary.store] : [this.options.store];
@@ -600,13 +611,52 @@ export class WorkspaceSessions implements LocalFileViewerService {
       });
       return;
     }
+    if (route === "/stashes") {
+      const draft = url.searchParams.get("draft") === "1";
+      const task = url.searchParams.get("task") ?? undefined;
+      const target = draft ? (url.searchParams.get("ephemeral") === "1" ? TEMPORARY_TASK_PREFIX : "") : await this.viewTask(parse(id, task));
+      const { store } = this.backend(target);
+      const scope = stashScope(grant.owner, draft ? parse(id.optional(), task) : task, draft);
+      if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+      if (request.method === "GET") {
+        const entry = parse(key.optional(), url.searchParams.get("id") ?? undefined);
+        if (entry) {
+          const content = store.workspaceStash(scope, entry);
+          if (!content) throw new RequestError(404, "这条暂存草稿已被取回。");
+          this.json(response, 200, JSON.parse(content));
+        } else {
+          this.json(response, 200, { entries: store.listWorkspaceStashes(scope).map(({ id, summary }) => ({ id, ...JSON.parse(summary) })) });
+        }
+        return;
+      }
+      await this.controlAction(grant, async () => {
+        const input = parse(stashAction, await this.body(request, MAX_OPERATION_BYTES));
+        if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+        if (input.action === "remove") {
+          store.removeWorkspaceStash(scope, input.id);
+        } else {
+          if (!input.text.trim() && !input.attachments.length) throw new RequestError(400, "暂存草稿不能为空。");
+          assertPromptQuoteTextLimit(input.attachments.flatMap(item => "quote" in item ? [item.quote] : []));
+          this.decodeAttachments([], input.attachments.flatMap(item => "data" in item ? [item] : []));
+          const summary = JSON.stringify({ text: input.text.trim().slice(0, 160), files: input.files });
+          const content = JSON.stringify({ text: input.text, attachments: input.attachments });
+          if (!store.saveWorkspaceStash(scope, input.id, summary, content)) throw new RequestError(409, "暂存草稿标识冲突。");
+        }
+        this.json(response, 200, { ok: true });
+      });
+      return;
+    }
     if (route === "/tasks" && request.method === "POST") {
-      const input = parse(newTask, await this.body(request));
+      const { stashIds, ...input } = parse(newTask, await this.body(request));
       await this.controlAction(grant, async () => {
         const suffix = input.request.replaceAll("-", "");
         const localId = (input.ephemeral ? TEMPORARY_TASK_PREFIX : "sess_") + suffix;
         const fingerprint = hash(JSON.stringify([grant.owner, input]));
         const { store, controller } = this.backend(localId);
+        const created = () => {
+          if (stashIds?.length) store.moveWorkspaceStashes(stashScope(grant.owner, input.sourceTask, true), stashScope(grant.owner, localId), stashIds);
+          this.json(response, 201, { id: localId });
+        };
         const alreadyCreated = () => {
           if (input.ephemeral ? this.options.store.getSession("sess_" + suffix)
             : this.options.temporary?.store.getSession(TEMPORARY_TASK_PREFIX + suffix)) {
@@ -614,7 +664,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
           }
           if (!store.getSession(localId)) return false;
           if (store.getTaskMetadata(localId, "workspace-create", "request") !== fingerprint) throw new RequestError(409, "该请求标识已用于另一个新任务。");
-          this.json(response, 201, { id: localId }); return true;
+          created(); return true;
         };
         if (alreadyCreated()) return;
         const projects = new Map<string, string>();
@@ -649,7 +699,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
           input.directoryPrompt);
         saveAdditionalProjects(store, localId, additional);
         store.setTaskMetadata(localId, "workspace-create", "request", fingerprint);
-        this.json(response, 201, { id: localId });
+        created();
       });
       return;
     }
@@ -1496,7 +1546,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     }
     const liveStatus = executing && summary?.status && activeTaskStatuses.has(summary.status) ? summary.status : undefined;
     const subtitleTurn = executing && !liveStatus && !summary?.taskNotification ? undefined : summary;
-    return { ...row, status: liveStatus ?? row.status,
+    return { ...row, status: liveStatus ?? row.status, latestReply: store.workspaceLatestReply(task.localSessionId, this.head(task)),
       ...this.describeTaskPrompt(task, head, subtitleTurn) };
   }
   private describeTaskPrompt(task: SessionRecord, head: string | undefined, turn?: { prompt?: string; taskNotification?: boolean }) {
@@ -1553,6 +1603,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (abandoned()) return undefined;
     const summary = head ? store.getTurnPromptSummary(head) : undefined;
     return { task: { ...describedTask, ...this.describeTaskPrompt(task, head, summary),
+      latestReply: store.workspaceLatestReply(task.localSessionId, head),
       scheduleSummary: store.schedules.workspaceSummary(task.localSessionId, owner),
       metrics: this.conversationMetrics(task, head) }, head, headStatus: summary?.status,
       execution: this.activeExecution(task, head, summary?.status),
@@ -2040,6 +2091,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
               const turn = head ? await this.turn(task, head, true) : null;
               if (!this.timer) return;
               const value = { task: { ...this.describe(task), ...this.describeTaskPrompt(task, head, turn ?? undefined),
+                latestReply: this.backend(task).store.workspaceLatestReply(taskId, head),
                 feishuGroup: this.describeFeishuChat(task) ?? null,
                 scheduleSummary: this.backend(task).store.schedules.workspaceSummary(taskId, owner),
                 metrics: this.conversationMetrics(task, head),

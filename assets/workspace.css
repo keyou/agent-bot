@@ -773,6 +773,7 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .session-dot[data-status=completed]{background:var(--task-completed)}
 .session-dot[data-status=failed]{background:var(--task-failed)}
 .session-dot:is([data-status=waiting_for_approval],[data-status=unknown]){background:var(--task-waiting)}
+.session-dot[data-unread]{background:var(--task-unread)}
 @media(prefers-reduced-motion:no-preference){
   .session-dot:is([data-status=running],[data-status=starting],[data-status=tool_running]){
     position:relative;animation:session-task-breathe 2.4s ease-in-out infinite

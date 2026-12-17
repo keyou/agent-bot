@@ -282,6 +282,28 @@
     return prefix === compact ? compact : prefix.trimEnd()+'…';
   };
   const attachmentDraftPreview = items => draftPreview(items.map(item => attachmentName(item) || '附件').join('、'));
+  const stashParams = (task,draft) => draft ? {draft:1,task:draft.sourceTask,ephemeral:draft.ephemeral ? 1 : undefined} : {task};
+  const encodeStash = async entry => ({
+    action:'save',id:entry.id,text:entry.text,files:attachmentDraftPreview(entry.attachments),
+    attachments:await Promise.all(entry.attachments.map(async item => item.file
+      ? {name:item.file.name || 'file',type:item.file.type || '',preview:item.preview,data:await readAttachment(item.file)}
+      : {quote:promptQuotes([item])[0],anchor:(item.annotation || item.reference).anchor})),
+  });
+  const decodeStash = entry => entry.attachments.map(item => {
+    if (item.quote) {
+      const attachment = draftQuote(item.quote);
+      if (item.anchor) (attachment.annotation || attachment.reference).anchor = item.anchor;
+      return attachment;
+    }
+    let bytes;
+    if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(item.data);
+    else {
+      const data = atob(item.data);
+      bytes = new Uint8Array(data.length);
+      for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i);
+    }
+    return {id:uuid(),preview:item.preview,file:new File([bytes],item.name,{type:item.type})};
+  });
   const attachmentBytes = item => item.file?.size ?? 0;
   const validFileSource = item => typeof item.path === 'string' && Boolean(item.path) && item.path.length <= 4096
     && [item.line,item.originalLine].every(line => line === undefined || typeof line === 'string' && /^\d{1,10}(?:–\d{1,10})?$/u.test(line))
@@ -454,6 +476,8 @@
       this.app = app; this.base = base;
       // Keep the pre-rename storage namespace, including IndexedDB attachments in open tabs.
       this.storageBase = base.replace(/\/workspace$/u,'/workspace-app');
+      this.replyReadKey = 'agentbot-workspace-reply-read:'+this.storageBase;
+      this.seenReplies = new Map();
       this.left = app.querySelector('workspace-task-list'); this.chat = app.querySelector('workspace-chat');
       this.page = uuid(); this.generation = this.connectionEpoch = 0;
       const groups = read('agentbot-workspace-groups',[]);
@@ -464,6 +488,7 @@
       this.drafts = new Map(); this.imageDrafts = new Map(); this.operations = new Map(); this.pendingSettings = new Set(); this.heading = make('h2','pane-heading','任务');
       this.draftFiles = new window.AgentBotWorkspaceDraftFiles(this.storageBase,uuid);
       this.stashes = new Map(); this.stashRecords = new Map();
+      this.stashJobs = new Map(); this.stashErrors = new Map();
       this.clipboardPastes = new Map();
       this.fileRecords = new Set(); this.fileLoads = new Map(); this.loadingDraftFiles = new Set();
       this.taskPages = new Map();
@@ -493,11 +518,17 @@
       this.left.classList.add('session-task-pane'); this.chat.classList.add('session-chat-pane');
       this.locked('正在检查工作台会话…','checking'); void this.session();
       this.offline = () => { if (this.csrf) this.disconnected('网络已断开'); };
-      this.online = () => { if (this.csrf) this.connect(); };
+      this.online = () => { if (this.csrf) { this.connect(); this.refreshStashes(); } };
       this.visibility = () => {
         if (this.csrf && (this.suspended || document.hidden && this.app.conserveData())) this.connect();
+        if (!document.hidden) { this.refreshStashes(); this.readVisibleReply(); }
       };
       document.addEventListener('visibilitychange',this.visibility);
+      this.replyStorageChanged = event => {
+        const prefix = this.replyReadKey+':';
+        if (event.key?.startsWith(prefix)) this.updateTaskSubtitle(event.key.slice(prefix.length));
+      };
+      window.addEventListener('storage',this.replyStorageChanged);
       window.addEventListener('offline',this.offline); window.addEventListener('online',this.online);
     }
     async fetch(route, options = {}) {
@@ -590,8 +621,11 @@
       };
       view.append(button('前往任务栏登录',() => this.app.navigate(() => { this.app.selectPane('tasks'); input.focus({preventScroll:true}); }), 'session-mobile-login'));
     }
-    unlock({csrf,fileManager}) {
+    unlock({csrf,fileManager,serverStashes}) {
       this.csrf = csrf;
+      this.unreadStartedAt ??= read(this.replyReadKey,0) || Date.now();
+      save(this.replyReadKey,this.unreadStartedAt);
+      this.serverStashes = serverStashes;
       this.fileManager = fileManager;
       this.quota ??= new window.AgentBotWorkspaceQuota(this);
       this.renderSidebar(); this.renderChat(Boolean(this.app.taskFromUrl(window.location.href))); this.connect();
@@ -674,6 +708,7 @@
       this.disposed = true; this.stream?.close(); this.selection?.abort(); this.groupRequest?.abort(); this.resetNewer(); clearTimeout(this.searchTimer); clearTimeout(this.watchdog);
       clearTimeout(this.executionTimer); clearTimeout(this.safeRestartHoverTimer); clearTimeout(this.slowHeartbeat);
       window.removeEventListener('offline',this.offline); window.removeEventListener('online',this.online);
+      window.removeEventListener('storage',this.replyStorageChanged);
       document.removeEventListener('visibilitychange',this.visibility);
     }
     disconnected(label) {
@@ -1360,6 +1395,7 @@
       const draft = this.newDraft;
       this.parkedDrafts.delete(draft.sourceTask);
       if (resume) void this.restoreDraftFiles(draft.id);
+      this.refreshStashes();
       this.setChatError('');
       this.input.value = draft.text; this.noticeImages(''); this.updateDraftView();
       if (showChat) {
@@ -1459,11 +1495,19 @@
           clear.disabled = project.disabled; this.draftTools.append(clear);
         }
         const temporary = iconButton('临时任务','M5 12l4 4L19 6','session-draft-temporary',() => {
+          if (this.serverStashes) {
+            if (this.stashes.get(draft.id)?.some(entry => !entry.saved)) {
+              this.noticeImages('请等待暂存草稿保存完成，或先取回草稿。'); return;
+            }
+            this.stashes.delete(draft.id);
+          }
           draft.ephemeral = !draft.ephemeral;
           draft.request = uuid();
           temporary.setAttribute('aria-pressed',String(draft.ephemeral));
           this.saveNewTaskDraft();
           void this.persistDraftFiles(draft.id);
+          this.refreshStashes();
+          this.updateComposer();
           this.renderChatHeader();
         });
         temporary.append('临时任务');
@@ -1757,6 +1801,9 @@
       node.updateTaskSubtitle = () => {
         const current = this.task?.id === item.id ? this.task : undefined;
         const state = current?.status ?? item.status;
+        const reply = current?.latestReply !== undefined ? current.latestReply : item.latestReply;
+        const unread = this.hasUnreadReply(item.id,reply);
+        dot.toggleAttribute('data-unread',unread);
         const progressState = taskProgress[state] ? state : current && state !== 'closed' ? this.headStatus : undefined;
         const prompt = current?.promptPreview === undefined ? item.promptPreview : current.promptPreview;
         const progress = (current ?? item).taskNotification && prompt ? undefined : taskProgress[progressState];
@@ -1785,6 +1832,24 @@
         annotations.showReferenceMenu(event,node,actions);
       };
       if (item.id === this.task?.id) node.setAttribute('aria-current','true'); return node;
+    }
+    hasUnreadReply(task,reply) {
+      return Boolean(reply && reply.completedAt > Math.max(this.unreadStartedAt ?? 0,this.seenReplies.get(task) ?? 0,
+        read(this.replyReadKey+':'+task,0)));
+    }
+    readVisibleReply() {
+      const task = this.task, reply = task?.latestReply, body = this.body;
+      if (!this.csrf || this.newDraft || document.hidden || this.chat.hasAttribute('inert') || !body?.clientHeight
+        || !this.hasUnreadReply(task?.id,reply)) return;
+      const turn = this.turnNodes.get(reply.id), answer = turn?.rows.get('answer')?.node;
+      if (!answer?.isConnected || turn.node.parentElement !== this.timeline || turn.node.hasAttribute('hidden')) return;
+      const bounds = answer.getBoundingClientRect(), viewport = body.getBoundingClientRect();
+      const height = Math.min(bounds.bottom,viewport.bottom,window.innerHeight) - Math.max(bounds.top,viewport.top,0);
+      const width = Math.min(bounds.right,viewport.right,window.innerWidth) - Math.max(bounds.left,viewport.left,0);
+      if (width <= 0 || bounds.height <= 0 || height < Math.min(24,bounds.height,body.clientHeight)) return;
+      this.seenReplies.set(task.id,reply.completedAt);
+      save(this.replyReadKey+':'+task.id,reply.completedAt);
+      this.updateTaskSubtitle(task.id);
     }
     updateTaskSubtitle(id) {
       for (const row of this.groupList?.querySelectorAll('[data-session-task]') || []) {
@@ -1927,6 +1992,7 @@
         if (current() && this.selecting) this.taskLoading.hidden = false;
       },300);
       const draftFiles = this.restoreDraftFiles(taskId);
+      this.syncStashes(taskId,undefined,{refresh:true});
       this.updateComposer();
       const show = data => {
         this.app.activateTaskPanel(data.task,nav,() => {
@@ -2344,6 +2410,7 @@
         if (this.body !== body || !this.task || this.newDraft || !body.clientHeight) return;
         const upward = body.scrollTop < this.readingScrollTop;
         this.captureReadingScroll();
+        this.readVisibleReply();
         const atBottom = this.atBottom();
         if (this.jump.hidden !== atBottom) this.jump.hidden = atBottom;
         if (upward && !atBottom && body.scrollTop < body.clientHeight / 2 && this.app.conserveData()) void this.loadOlder(true);
@@ -4317,6 +4384,7 @@
       if (!this.pendingPosition) {
         this.readingScrollTop ??= this.body.scrollTop;
         this.jump.hidden = this.atBottom();
+        this.readVisibleReply();
         return;
       }
       const position = this.pendingPosition; this.pendingPosition = undefined;
@@ -4342,6 +4410,7 @@
       this.lastPosition = node || position.top !== undefined ? position : {bottom:true};
       this.restoredPosition = {top:this.readingScrollTop,anchor:this.lastPosition};
       this.jump.hidden = this.atBottom();
+      this.readVisibleReply();
     }
     images(id) { return this.imageDrafts.get(id) || noImages; }
     restoreDraftFiles(task) {
@@ -4352,6 +4421,11 @@
       const load = Promise.all([this.draftFiles.read(task),this.draftFiles.readStashes(task)]).then(([record,stashes]) => {
         if (this.disposed || this.fileLoads.get(task) !== load) return;
         if (stashes?.length && !this.stashes.has(task)) {
+          if (stashes.some(entry => !entry.id)) {
+            // Keep legacy entries idempotent if the page reloads before the server acknowledges them.
+            for (const entry of stashes) entry.id ??= uuid();
+            void this.draftFiles.write([[this.draftFiles.stashKey(task),stashes]]);
+          }
           this.stashes.set(task,stashes);
           this.stashRecords.set(task,stashes);
         }
@@ -4376,11 +4450,13 @@
       const records = [];
       for (const task of new Set(tasks)) {
         this.updateDraftAttachmentPreview(task,this.images(task));
-        const temporary = temporaryTask(task) || (this.newDraft?.id === task && this.newDraft.ephemeral);
-        // Move attachments atomically, without rewriting the stash on every send.
+        const temporary = temporaryTask(task) || (this.newDraft?.id === task && this.newDraft.ephemeral)
+          || [...this.parkedDrafts.values()].some(draft => draft.id === task && draft.ephemeral);
+        // Keep only uploads awaiting server acknowledgement in this tab.
         const stashes = temporary ? undefined : this.stashes.get(task), key = this.draftFiles.stashKey(task);
         if (stashes !== this.stashRecords.get(task) || this.draftFiles.failed.has(key)) {
-          records.push([key,stashes ?? null]);
+          const pending = stashes?.filter(entry => !entry.saved);
+          records.push([key,pending?.length ? pending : null]);
           if (stashes) this.stashRecords.set(task,stashes);
           else this.stashRecords.delete(task);
         }
@@ -4403,12 +4479,15 @@
     updateDraftStorageNotice() {
       const task = this.newDraft?.id ?? this.task?.id;
       const stashFailed = this.draftFiles.failed.has(this.draftFiles.stashKey(task));
-      this.draftStorageNote.hidden = !stashFailed && !this.draftFiles.failed.has(task);
-      if (!this.draftStorageNote.hidden) setText(this.draftStorageNote,stashFailed
+      const error = this.stashErrors.get(task);
+      this.draftStorageNote.hidden = !error && !stashFailed && !this.draftFiles.failed.has(task);
+      if (error) setText(this.draftStorageNote,error);
+      else if (!this.draftStorageNote.hidden) setText(this.draftStorageNote,stashFailed
         ? '暂存区尚未保存到本地，刷新可能会丢失。' : '草稿附件暂未保存，刷新可能会丢失。');
     }
     resetImageDrafts() {
       this.stashes.clear(); this.stashRecords.clear();
+      this.stashJobs.clear(); this.stashErrors.clear();
       for (const images of this.imageDrafts.values()) for (const image of images) revokeAttachment(image);
       this.imageDrafts.clear();
       this.draftAttachmentPreviews.clear();
@@ -4897,6 +4976,91 @@
       if (!temporaryTask(id)) save('agentbot-workspace-draft:'+id,text,'sessionStorage');
       this.updateTaskSubtitle(id);
     }
+    refreshStashes() {
+      const draft = this.newDraft, task = draft?.id ?? this.task?.id;
+      if (task && this.csrf && !draft?.sending) this.syncStashes(task,draft,{refresh:true});
+    }
+    syncStashes(task,draft,{refresh = false,remove} = {}) {
+      if (!this.serverStashes) return;
+      const grant = this.csrf, params = stashParams(task,draft);
+      const current = () => !this.disposed && grant === this.csrf && (!draft || Boolean(params.ephemeral) === Boolean(draft.ephemeral));
+      // Serialize mutations for one task. Sending messages and opening other tasks never wait for this list.
+      const previous = this.stashJobs.get(task);
+      const job = Promise.resolve(previous).then(async () => {
+        await this.fileLoads.get(task);
+        if (!current()) return;
+        if (remove) await this.fetch('/stashes',{params,body:{action:'remove',id:remove}});
+        const pending = (this.stashes.get(task) || []).filter(entry => !entry.saved).reverse();
+        let saveError;
+        for (const entry of pending) {
+          if (!current() || !this.stashes.get(task)?.includes(entry)) continue;
+          let body;
+          try {
+            body = await encodeStash(entry);
+            if (!current()) return;
+            await this.fetch('/stashes',{params,body,timeout:60_000});
+          } catch (error) {
+            saveError = error;
+            continue;
+          }
+          if (!current()) return;
+          entry.saved = true;
+          if (this.stashes.get(task)?.includes(entry)) {
+            this.stashes.set(task,this.stashes.get(task).map(item => item === entry
+              ? {id:entry.id,text:draftPreview(entry.text),files:body.files,saved:true} : item));
+            void this.persistDraftFiles(task);
+          }
+        }
+        if ((refresh || previous) && current() && this.stashJobs.get(task) === job) {
+          const {entries} = await this.fetch('/stashes',{params});
+          if (!current() || this.stashJobs.get(task) !== job) return;
+          const local = (this.stashes.get(task) || []).filter(entry => !entry.saved);
+          const pendingIds = new Set(local.map(entry => entry.id));
+          const list = [...local,...entries.filter(entry => !pendingIds.has(entry.id)).map(entry => ({...entry,saved:true}))];
+          if (list.length) this.stashes.set(task,list);
+          else this.stashes.delete(task);
+        }
+        if (saveError) throw saveError;
+        if (current()) this.stashErrors.delete(task);
+      }).catch(error => {
+        if (!current()) return;
+        const action = remove ? '草稿已取回，服务端暂存记录未能移除' :
+          this.stashes.get(task)?.some(entry => !entry.saved) ? '草稿尚未保存到服务端' : '无法读取暂存区';
+        this.stashErrors.set(task,action+'。'+error.message);
+      }).finally(() => {
+        if (this.stashJobs.get(task) !== job) return;
+        this.stashJobs.delete(task);
+        if (current() && task === this.annotationTask() && this.composer?.isConnected) this.updateComposer();
+      });
+      this.stashJobs.set(task,job);
+    }
+    async takeStash(task,id,view) {
+      const ready = () => view.current() && !this.stash.disabled && !this.input.value.trim() && !this.images(task).length;
+      const entry = this.stashes.get(task)?.find(item => item.id === id);
+      if (!entry || !ready() || view.restoring) return;
+      view.restoring = true;
+      try {
+        let {text,attachments} = entry;
+        if (!attachments) {
+          view.showNote('正在取回草稿…');
+          const data = await this.fetch('/stashes',{params:{...stashParams(task,this.newDraft),id},timeout:60_000});
+          if (!ready()) return;
+          text = data.text;
+          attachments = decodeStash(data);
+        }
+        const restored = unpackDraftAttachments(attachments);
+        const remaining = (this.stashes.get(task) || []).filter(item => item.id !== id);
+        if (remaining.length) this.stashes.set(task,remaining);
+        else this.stashes.delete(task);
+        this.closeSettingsMenu();
+        this.replaceComposerDraft(task,text,restored);
+        this.syncStashes(task,this.newDraft,{remove:id});
+      } catch (error) {
+        if (!view.current()) return;
+        if (error.status === 404) { this.closeSettingsMenu(); this.noticeImages(error.message); this.refreshStashes(); }
+        else view.showNote(error.message);
+      } finally { view.restoring = false; }
+    }
     updateStash(task,blocked) {
       const count = this.stashes.get(task)?.length ?? 0;
       const hasDraft = Boolean(this.input.value.trim() || this.images(task).length);
@@ -4928,17 +5092,10 @@
         header.append(make('strong',null,'暂存区'),make('span',null,'点击取回'));
         view.menu.prepend(header);
         for (const entry of entries) {
-          const option = button('',() => {
-            if (!view.current() || this.stash.disabled || this.input.value.trim() || this.images(task).length) return;
-            const restored = unpackDraftAttachments(entry.attachments);
-            const remaining = entries.filter(item => item !== entry);
-            if (remaining.length) this.stashes.set(task,remaining);
-            else this.stashes.delete(task);
-            this.closeSettingsMenu();
-            this.replaceComposerDraft(task,entry.text,restored);
-          },'session-settings-option session-stash-option');
+          const option = button('',() => this.takeStash(task,entry.id,view),'session-settings-option session-stash-option');
           if (entry.text.trim()) option.append(make('span',null,draftPreview(entry.text)));
-          if (entry.attachments.length) option.append(make('span','session-stash-files',attachmentDraftPreview(entry.attachments)));
+          const files = entry.files ?? attachmentDraftPreview(entry.attachments);
+          if (files) option.append(make('span','session-stash-files',files));
           view.choices.append(option);
         }
         view.choices.firstElementChild?.focus({preventScroll:true});
@@ -4946,9 +5103,10 @@
       }
       const source = this.stash.animate && !document.hidden && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
         ? (images.length ? this.attachments : this.input).getBoundingClientRect() : undefined;
-      const entry = {text,attachments:images.map(packDraftAttachment)};
+      const entry = {id:uuid(),text,attachments:images.map(packDraftAttachment)};
       this.stashes.set(task,[entry,...entries]);
       this.replaceComposerDraft(task,'',[]);
+      this.syncStashes(task,this.newDraft);
       if (source?.width) this.animateStash(source,entry);
     }
     replaceComposerDraft(task,text,images) {
@@ -5219,7 +5377,7 @@
       this.composer.hidden = Boolean(readOnly || lock || cloning || draft?.sending);
       this.agentClonePanel.hidden = !cloning;
       const active = this.task;
-      const rowSignature = active && JSON.stringify([active.id,active.status,this.headStatus,active.promptPreview,active.taskNotification,
+      const rowSignature = active && JSON.stringify([active.id,active.status,this.headStatus,active.promptPreview,active.taskNotification,active.latestReply,
         this.taskHasQueuedPrompts(active.id,active)]);
       if (rowSignature !== this.taskRowSignature) {
         this.taskRowSignature = rowSignature;
@@ -5422,11 +5580,13 @@
       this.setChatError(''); this.updateDraftView(); this.setChatScrollTop(this.body.scrollHeight);
       try {
         const encoded = await encodeAttachments(images);
+        if (this.stashes.get(draft.id)?.some(entry => !entry.saved)) await this.stashJobs.get(draft.id);
         if (this.csrf !== grant) return;
         // Reuse the original request when retrying a draft created by an older page.
         const directoryPrompt = draft.ephemeral || draft.directory || draft.creationTitle !== undefined
           ? undefined : (draft.directoryPrompt ??= attachmentPrompt(text,images).slice(0,200));
         const result = await this.fetch('/tasks',{body:{request:draft.request,title:draft.creationTitle,directoryPrompt,
+          stashIds:this.serverStashes ? this.stashes.get(draft.id)?.filter(entry => entry.saved).map(entry => entry.id) : undefined,
           ...(draft.ephemeral ? {ephemeral:true} : {}),
           sourceTask:draft.sourceTask,agent:draft.agent,directory:draft.directory,additionalDirectories:draft.additionalDirectories,
           provider:draft.provider,model:draft.model,thinking:draft.thinking},timeout:60_000});

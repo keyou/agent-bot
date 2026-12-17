@@ -1415,6 +1415,31 @@ export class StateStore {
     return readTaskMessageActivity(this.db, since, through);
   }
 
+  listWorkspaceStashes(scope: string): {id: string; summary: string}[] {
+    return this.db.prepare("SELECT id, summary FROM workspace_stashes WHERE scope = ? ORDER BY rowid DESC")
+      .all(scope) as {id: string; summary: string}[];
+  }
+
+  workspaceStash(scope: string, id: string): string | undefined {
+    return this.db.prepare("SELECT content FROM workspace_stashes WHERE scope = ? AND id = ?")
+      .pluck().get(scope, id) as string | undefined;
+  }
+
+  saveWorkspaceStash(scope: string, id: string, summary: string, content: string): boolean {
+    const result = this.db.prepare("INSERT INTO workspace_stashes(scope, id, summary, content) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING")
+      .run(scope, id, summary, content);
+    return result.changes > 0 || this.workspaceStash(scope, id) === content;
+  }
+
+  removeWorkspaceStash(scope: string, id: string): void {
+    this.db.prepare("DELETE FROM workspace_stashes WHERE scope = ? AND id = ?").run(scope, id);
+  }
+
+  moveWorkspaceStashes(source: string, target: string, ids: string[]): void {
+    this.db.prepare("UPDATE workspace_stashes SET scope = ? WHERE scope = ? AND id IN (SELECT value FROM json_each(?))")
+      .run(target, source, JSON.stringify(ids));
+  }
+
   listTaskMetadata(localSessionId: string, kind: string): { key: string; value: string }[] {
     return this.db.prepare("SELECT key, value FROM task_metadata WHERE local_session_id = ? AND kind = ? ORDER BY value")
       .all(localSessionId, kind) as { key: string; value: string }[];
@@ -1513,6 +1538,24 @@ export class StateStore {
       if (!turn?.taskNotification) return turn?.prompt;
     }
     return undefined;
+  }
+
+  workspaceLatestReply(localSessionId: string, head: string | undefined): { id: string; completedAt: number } | null {
+    if (!head) return null;
+    const read = this.db.prepare(`SELECT local_session_id AS owner,
+      CASE WHEN json_extract(snapshot_json, '$.status') = 'completed'
+        AND coalesce(json_array_length(snapshot_json, '$.taskNotificationCard'), 0) = 0
+        AND json_extract(snapshot_json, '$.continuedToTurnId') IS NULL
+        AND coalesce(nullif(json_extract(snapshot_json, '$.finalResponse'), ''),
+          nullif(json_extract(snapshot_json, '$.assistantText'), '')) IS NOT NULL
+        THEN json_extract(snapshot_json, '$.completedAt') END AS completedAt
+      FROM turn_snapshots WHERE turn_id = ?`);
+    for (const id of this.workspaceTurnChain(localSessionId, head)) {
+      const row = read.get(id) as { owner: string; completedAt: number | null } | undefined;
+      if (row?.owner !== localSessionId) break;
+      if (typeof row.completedAt === "number" && row.completedAt > 0) return { id, completedAt: row.completedAt };
+    }
+    return null;
   }
 
   workspaceTurnsAfter(localSessionId: string, head: string | undefined, after: string, limit: number): {
