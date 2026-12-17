@@ -6,6 +6,13 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Start preparing an Agent Bot update immediately from the Feishu reminder card without interrupting active tasks or bypassing safe restart.
+- Store Workspace draft stashes on the server so they can be restored from another browser. Keep temporary-task stashes in memory.
+- Mark unread replies with a brighter task status dot until the reply appears in the foreground chat.
+- Keep the search query and options in sync between Files and Git changes, and show initial matches without clearing the current results.
+- Reference or annotate multiple selected files in one attachment. Add annotations directly from file, task, web and commit menus.
+- Improve mobile pane swipes and desktop resizing, fix selection and tab closing in file previews, and show exact reasoning levels in chat.
+
 ## [0.1.28] - 2026-12-16
 
 - Bring the `0.1.28` Alpha series to stable: temporary and multi-project Workspace tasks, external session search, draft scheduling, a tabbed terminal, and richer file and Git previews.
