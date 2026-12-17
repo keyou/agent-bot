@@ -72,13 +72,7 @@ export class DailyUpdateMonitor {
   }
 
   async cancel(action: CardAction): Promise<void> {
-    if (this.stopped) throw new Error("自动更新已停止。");
-    const notice = this.options.store.getUpdateNotice(String(action.value.version ?? ""));
-    if (!notice || !action.messageId || action.userId !== notice.userOpenId
-      || action.userId !== this.options.userOpenId() || action.value.token !== notice.token
-      || (notice.messageId && notice.messageId !== action.messageId)) {
-      throw new Error("更新卡片已失效或无权操作。");
-    }
+    const notice = this.requireActionNotice(action);
     if (notice.status === "cancelled") return;
     if ((notice.status !== "countdown" && notice.status !== "announcing")
       || (notice.deadline !== undefined && this.now() >= notice.deadline)) {
@@ -87,6 +81,31 @@ export class DailyUpdateMonitor {
     this.options.store.saveUpdateNotice({ ...notice, messageId: action.messageId, status: "cancelled" });
     this.options.logger.info({ version: notice.version }, "Cancelled automatic Agent Bot update.");
     await this.refreshCard(notice.version);
+  }
+
+  updateNow(action: CardAction): void {
+    const notice = this.requireActionNotice(action);
+    if (notice.status === "preparing" || notice.status === "scheduled" || notice.status === "completed") return;
+    if (notice.status !== "countdown" || !notice.messageId) {
+      throw new Error("本次更新已结束或尚未就绪。");
+    }
+    const now = this.now();
+    if (notice.deadline !== undefined && now < notice.deadline) {
+      this.options.store.saveUpdateNotice({ ...notice, deadline: now });
+      this.options.logger.info({ version: notice.version }, "Owner requested immediate Agent Bot update preparation.");
+    }
+    this.poll();
+  }
+
+  private requireActionNotice(action: CardAction): UpdateNotice {
+    if (this.stopped) throw new Error("自动更新已停止。");
+    const notice = this.options.store.getUpdateNotice(String(action.value.version ?? ""));
+    if (!notice || !action.messageId || action.userId !== notice.userOpenId
+      || action.userId !== this.options.userOpenId() || action.value.token !== notice.token
+      || (notice.messageId && notice.messageId !== action.messageId)) {
+      throw new Error("更新卡片已失效或无权操作。");
+    }
+    return notice;
   }
 
   async cancelPreparedUpdate(version: string): Promise<void> {

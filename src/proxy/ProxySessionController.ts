@@ -426,6 +426,7 @@ export interface ProxyLifecycle {
   cancelSafeRestart?(scheduleId: number): Promise<boolean>;
   forceSafeRestart?(scheduleId: number): Promise<boolean>;
   cancelAutomaticUpdate?(action: CardAction): Promise<void>;
+  startAutomaticUpdateNow?(action: CardAction): void;
   showUpdates?(contextKey: string, userId?: string): Promise<void>;
   selectUpdate?(action: CardAction, replyTarget?: MessageReplyTarget): Promise<void>;
   rememberFeishuUserOpenId?(userOpenId: string): Promise<void> | void;
@@ -1055,6 +1056,9 @@ export class ProxySessionController {
         } else if (kind === "agentbot_update_cancel") {
           if (!this.lifecycle?.cancelAutomaticUpdate) throw new Error("自动更新功能未启用。");
           await this.lifecycle.cancelAutomaticUpdate(scopedAction);
+        } else if (kind === "agentbot_update_now") {
+          if (!this.lifecycle?.startAutomaticUpdateNow) throw new Error("自动更新功能未启用。");
+          this.lifecycle.startAutomaticUpdateNow(scopedAction);
         } else if (kind === "agentbot_update_select") {
           if (!this.lifecycle?.selectUpdate) throw new Error("当前运行方式不支持在线更新。");
           await this.lifecycle.selectUpdate(scopedAction, replyTarget);

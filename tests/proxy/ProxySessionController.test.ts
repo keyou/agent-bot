@@ -604,6 +604,7 @@ function fixture(
   const authorizeTerminal = vi.fn(async () => "已授权终端");
   const stopSafeRestartTerminal = vi.fn(async (_action: CardAction) => "已请求结束对应终端");
   const cancelAutomaticUpdate = vi.fn(async () => undefined);
+  const startAutomaticUpdateNow = vi.fn();
   const showUpdates = vi.fn(async () => undefined);
   const selectUpdate = vi.fn(async () => undefined);
   const rememberFeishuUserOpenId = vi.fn(async () => undefined);
@@ -641,6 +642,7 @@ function fixture(
       authorizeTerminal,
       stopSafeRestartTerminal,
       cancelAutomaticUpdate,
+      startAutomaticUpdateNow,
       showUpdates,
       selectUpdate,
       rememberFeishuUserOpenId,
@@ -677,6 +679,7 @@ function fixture(
     authorizeTerminal,
     stopSafeRestartTerminal,
     cancelAutomaticUpdate,
+    startAutomaticUpdateNow,
     showUpdates,
     selectUpdate,
     rememberFeishuUserOpenId,
@@ -3349,19 +3352,20 @@ describe("ProxySessionController", () => {
     );
   });
 
-  test("routes automatic update cancellation once without creating an Agent turn", async () => {
-    const { controller, cancelAutomaticUpdate, config, runtime } = fixture();
+  test.each(["cancel", "now"] as const)("routes automatic update %s once without creating an Agent turn", async (operation) => {
+    const { controller, cancelAutomaticUpdate, startAutomaticUpdateNow, config, runtime } = fixture();
+    const handler = operation === "now" ? startAutomaticUpdateNow : cancelAutomaticUpdate;
     config.feishu.userOpenId = "ou_owner";
     config.feishu.respondToOwnerOnly = true;
     const action = {
       actionId: "cancel-auto-update", contextKey: "chat_id:private", messageId: "om_update", userId: "ou_owner",
-      value: { action: "agentbot_update_cancel", version: "0.1.23", token: "update-token" },
+      value: { action: `agentbot_update_${operation}`, version: "0.1.23", token: "update-token" },
     };
     await controller.onCardAction({ ...action, actionId: "not-owner", userId: "ou_other" });
-    expect(cancelAutomaticUpdate).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
     await controller.onCardAction(action);
     await controller.onCardAction(action);
-    expect(cancelAutomaticUpdate).toHaveBeenCalledExactlyOnceWith(action);
+    expect(handler).toHaveBeenCalledExactlyOnceWith(action);
     expect(runtime.startTurn).not.toHaveBeenCalled();
   });
 

@@ -1002,10 +1002,17 @@ export class CardRenderer {
     if (view.error) elements.push(markdown(inlineCode(truncateText(view.error, 600))));
     if (cancellable) {
       elements.push(markdown("> 1 分钟内未取消将自动更新；不会中断正在执行的任务。"));
-      elements.push(taskActionRow([{
-        text: "取消本次更新",
-        value: { action: "agentbot_update_cancel", version: view.version, token: view.token },
-      }]));
+      const target = { version: view.version, token: view.token };
+      elements.push(taskActionRow([
+        ...(view.status === "countdown" && view.messageId ? [{
+          text: "立即更新",
+          value: { action: "agentbot_update_now", ...target },
+        }] : []),
+        {
+          text: "取消本次更新",
+          value: { action: "agentbot_update_cancel", ...target },
+        },
+      ], undefined, true));
     }
     return sectionCard("Agent Bot 更新提醒", elements,
       view.status === "completed" ? "green" : view.status === "cancelled" ? "grey" : "blue");

@@ -49,9 +49,9 @@ function fixture() {
   return {
     monitor, options, store, database,
     start: async () => { await monitor.start(); await vi.advanceTimersByTimeAsync(0); },
-    action: (): CardAction => ({
-      actionId: "cancel", contextKey: "chat_id:private", userId: "ou_owner", messageId: "om_update",
-      value: { action: "agentbot_update_cancel", version: "0.1.23", token: store.getUpdateNotice("0.1.23")!.token },
+    action: (operation: "cancel" | "now" = "cancel"): CardAction => ({
+      actionId: operation, contextKey: "chat_id:private", userId: "ou_owner", messageId: "om_update",
+      value: { action: `agentbot_update_${operation}`, version: "0.1.23", token: store.getUpdateNotice("0.1.23")!.token },
     }),
     restart: async () => {
       await monitor.stop();
@@ -147,6 +147,7 @@ describe("update notification and countdown", () => {
     expect(card).toContain("New HTML preview");
     expect(card).toContain("update manually");
     expect(card).not.toContain("自动更新倒计时");
+    expect(card).not.toContain("立即更新");
     expect(f.options.applyUpdate).not.toHaveBeenCalled();
     expect(f.store.getUpdateNotice("0.1.23")?.status).toBe("failed");
   });
@@ -160,6 +161,8 @@ describe("update notification and countdown", () => {
     expect(card).toContain("New HTML preview");
     expect(card).toContain("60 秒");
     expect(card).toContain("取消本次更新");
+    expect(card).not.toContain("立即更新");
+    expect(JSON.stringify(f.options.outbound.updateInteractiveCard.mock.lastCall)).toContain("立即更新");
     await vi.advanceTimersByTimeAsync(59_999);
     expect(f.options.applyUpdate).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
@@ -212,7 +215,37 @@ describe("update notification and countdown", () => {
     else if (field === "userId") action.userId = "forged";
     else action.messageId = "forged";
     await expect(f.monitor.cancel(action)).rejects.toThrow("无权操作");
+    expect(() => f.monitor.updateNow(action)).toThrow("无权操作");
     expect(f.store.getUpdateNotice("0.1.23")?.status).toBe("countdown");
+  });
+
+  test("skips the countdown once and replaces the buttons with update status", async () => {
+    const f = fixture();
+    await f.start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    const click = f.action("now");
+    const card = JSON.stringify(f.options.outbound.updateInteractiveCard.mock.lastCall);
+    expect(card).toContain(JSON.stringify(click.value));
+    expect(f.options.applyUpdate).not.toHaveBeenCalled();
+    f.monitor.updateNow(click);
+    f.monitor.updateNow(click);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.options.applyUpdate).toHaveBeenCalledExactlyOnceWith("0.1.23");
+    expect(f.store.getUpdateNotice("0.1.23")?.status).toBe("scheduled");
+    const updated = JSON.stringify(f.options.outbound.updateInteractiveCard.mock.lastCall);
+    expect(updated).toContain("更新已就绪");
+    expect(updated).not.toContain("立即更新");
+    expect(updated).not.toContain("取消本次更新");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.options.applyUpdate).toHaveBeenCalledOnce();
+  });
+
+  test("does not start an immediate update after the notice is cancelled", async () => {
+    const f = fixture();
+    await f.start();
+    await f.monitor.cancel(f.action());
+    expect(() => f.monitor.updateNow(f.action("now"))).toThrow("本次更新已结束");
+    expect(f.options.applyUpdate).not.toHaveBeenCalled();
   });
 
   test("late cancellation cannot race update preparation", async () => {
@@ -318,7 +351,7 @@ describe("update notification and countdown", () => {
     expect(f.options.applyUpdate).not.toHaveBeenCalled();
   });
 
-  test("reuses the safe restart gate for active tasks, deliveries, and new inbound messages", async () => {
+  test.each(["countdown", "now"] as const)("reuses the safe restart gate after %s", async (trigger) => {
     const f = fixture();
     let activity = { runningSessions: 1, pendingFinalDeliveries: 0, latestInboundAt: "initial" };
     const activate = vi.fn();
@@ -328,7 +361,8 @@ describe("update notification and countdown", () => {
     });
     try {
       await f.start();
-      await vi.advanceTimersByTimeAsync(65_000);
+      if (trigger === "now") f.monitor.updateNow(f.action("now"));
+      await vi.advanceTimersByTimeAsync(trigger === "now" ? 0 : 65_000);
       expect(f.options.applyUpdate).toHaveBeenCalledOnce();
       expect(activate).not.toHaveBeenCalled();
       activity = { ...activity, runningSessions: 0, pendingFinalDeliveries: 1 };

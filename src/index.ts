@@ -334,6 +334,10 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
     if (!dailyUpdateMonitor) throw new Error("自动更新功能未启用。");
     await dailyUpdateMonitor.cancel(action);
   },
+  startAutomaticUpdateNow: (action) => {
+    if (!dailyUpdateMonitor) throw new Error("自动更新功能未启用。");
+    dailyUpdateMonitor.updateNow(action);
+  },
   cancelSafeRestart: async (scheduleId) => {
     const cancelled = await safeRestart.cancelScheduled(scheduleId);
     if (cancelled) await resumeRestartPauses();
