@@ -2320,7 +2320,7 @@ test.each([false, true])("a new Workspace draft inherits the current project and
     if (ephemeral) click(toggle);
     expect(panel.dataset.filesCollapsed).toBe("true");
     expect(f.document.querySelector(".session-compose-model")?.textContent).toContain("source-model");
-    expect(f.document.querySelector(".session-compose-thinking")?.textContent).toContain("高");
+    expect(f.document.querySelector(".session-compose-thinking")?.textContent).toBe("high");
     await vi.waitFor(() => expect(f.document.querySelector<HTMLButtonElement>(".session-compose-model")?.disabled).toBe(false));
     click(".session-compose-model");
     const settings = () => f.document.querySelector<HTMLElement>(".session-settings-picker")!;
@@ -2333,13 +2333,13 @@ test.each([false, true])("a new Workspace draft inherits the current project and
     click('[data-settings-submenu="thinking"]');
     expect(settings().querySelector('[data-setting="model"]')).toBeNull();
     expect(settings().querySelector(".session-settings-back")?.textContent).toBe("思考强度");
-    expect(settings().querySelector('[data-setting="thinking"] [aria-pressed=true]')?.textContent).toBe("高✓");
+    expect(settings().querySelector('[data-setting="thinking"] [aria-pressed=true]')?.textContent).toBe("高 · high✓");
     click('.session-settings-picker [data-setting="thinking"] button:nth-child(2)');
     expect(settings().hidden).toBe(true);
-    expect(f.document.querySelector(".session-compose-thinking")?.textContent).toBe("低");
+    expect(f.document.querySelector(".session-compose-thinking")?.textContent).toBe("low");
     click(".session-compose-thinking");
     await vi.waitFor(() => expect(settings().querySelectorAll('[data-setting="thinking"] button')).toHaveLength(3));
-    expect(settings().querySelector('[data-setting="thinking"] [aria-pressed=true]')?.textContent).toBe("低✓");
+    expect(settings().querySelector('[data-setting="thinking"] [aria-pressed=true]')?.textContent).toBe("低 · low✓");
     expect([...settings().querySelectorAll<HTMLElement>("[data-setting]")].map(node=>node.dataset.setting)).toEqual(["thinking"]);
     click('.session-settings-picker [data-setting="thinking"] button:last-child');
     expect(settings().hidden).toBe(true);
@@ -2555,7 +2555,7 @@ test("keeps the model menu open when choosing a clone target and confirms from t
     expect(panel().hidden).toBe(false);
     expect(panel().textContent).toContain("Cloud · cloud-alternate");
     expect(panel().textContent).toContain("继承当前任务的对话上下文");
-    expect(panel().querySelector(".session-agent-clone-thinking")?.textContent).toBe("思考强度 · 低");
+    expect(panel().querySelector(".session-agent-clone-thinking")?.textContent).toBe("思考强度 · 低 - low");
     expect(panel().querySelector("select")).toBeNull();
     expect(clones).toEqual([]);
     click(".session-agent-clone-actions .session-quiet");
@@ -2565,9 +2565,9 @@ test("keeps the model menu open when choosing a clone target and confirms from t
     await selectTarget();
     click('[data-settings-submenu="thinking"]');
     click('[data-setting="thinking"] button:last-child');
-    expect(picker().querySelector('[data-settings-submenu="thinking"] .session-settings-submenu-value')?.textContent).toBe("高");
+    expect(picker().querySelector('[data-settings-submenu="thinking"] .session-settings-submenu-value')?.textContent).toBe("高 · high");
     click(".session-compose-model");
-    expect(panel().querySelector(".session-agent-clone-thinking")?.textContent).toBe("思考强度 · 高");
+    expect(panel().querySelector(".session-agent-clone-thinking")?.textContent).toBe("思考强度 · 高 - high");
     click(".session-agent-clone-actions .session-confirm-submit");
     await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("cloned"));
     expect(clones).toEqual([expect.objectContaining({task:"source",agent:"traex",provider:"primary",model:"primary-default",thinking:"high"})]);
@@ -3377,7 +3377,7 @@ test("shows the current execution's settings, elapsed time and reported token us
     const model = running.querySelector<HTMLElement>(".session-run-model")!;
     const thinking = running.querySelector<HTMLElement>(".session-run-thinking")!;
     expect(model.textContent).toBe("active-model");
-    expect(thinking.textContent).toBe("极高");
+    expect(thinking.textContent).toBe("xhigh");
     const tokenUsage = running.querySelector<HTMLElement>(".session-run-tokens")!;
     expect(tokenUsage.hidden).toBe(true);
     const elapsed = running.querySelector("time")!;
@@ -5018,7 +5018,8 @@ test("holds an offscreen turn's space and reveals it for scrolling or browser Fi
 test("opens toolbar model and thinking menus, saves to the task and dismisses outside", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const changes: Array<{task:string;setting:string;value:string}> = [];
-  const settings = {model:"compact",thinking:"high",models:[{id:"compact",displayName:"Compact"},{id:"balanced",displayName:"Balanced"}],reasoningOptions:[{value:"high"},{value:"medium"}]};
+  const settings = {model:"compact",thinking:"high",models:[{id:"compact",displayName:"Compact"},{id:"balanced",displayName:"Balanced"}],
+    reasoningOptions:[{value:"high"},{value:"medium"},{value:"ultra"},{value:"custom-effort"}]};
   const f = client(null, "", workspace+"&task=chat-task&pane=chat", async (url,init) => ({ok:true,json:async () => {
     if (url.pathname === base+"/session") return {csrf:"test-grant"};
     if (url.pathname === base+"/tasks") return {groups:[]};
@@ -5062,16 +5063,18 @@ test("opens toolbar model and thinking menus, saves to the task and dismisses ou
     expect(menu.querySelector('[data-setting="model"]')).toBeNull();
     expect(menu.querySelector(".session-settings-back")?.textContent).toBe("思考强度");
     const selectedEffort = menu.querySelector('[data-setting="thinking"] [aria-pressed="true"]')!;
-    expect(selectedEffort.textContent).toBe("高✓");
+    expect(selectedEffort.textContent).toBe("高 · high✓");
+    expect([...menu.querySelectorAll('[data-setting="thinking"] button > span:first-child')].map(option => option.textContent))
+      .toEqual(["高 · high","中 · medium","超高 · ultra","custom-effort"]);
     selectedEffort.dispatchEvent(key("ArrowLeft"));
     expect(menu.hidden).toBe(false);
     menu.querySelector<HTMLButtonElement>(effortEntry)!.click();
-    menu.querySelector<HTMLButtonElement>('[data-setting="thinking"] button:last-child')!.click();
+    menu.querySelector<HTMLButtonElement>('[data-setting="thinking"] button:nth-child(2)')!.click();
     await vi.waitFor(() => expect(menu.hidden).toBe(true));
     expect(changes.at(-1)).toEqual({task:"chat-task",setting:"thinking",value:"medium"});
-    expect(thinking.textContent).toBe("中");
+    expect(thinking.textContent).toBe("medium");
     thinking.click();
-    await vi.waitFor(() => expect(menu.querySelector('[aria-pressed="true"] span')?.textContent).toBe("中"));
+    await vi.waitFor(() => expect(menu.querySelector('[aria-pressed="true"] span')?.textContent).toBe("中 · medium"));
     expect(menu.getAttribute("aria-label")).toBe("选择思考强度");
     document.querySelector(".session-composer textarea")!.dispatchEvent(new document.defaultView!.Event("pointerdown",{bubbles:true}));
     expect(menu.hidden).toBe(true);

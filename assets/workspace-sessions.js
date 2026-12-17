@@ -212,7 +212,8 @@
     reader.onerror = reader.onabort = () => reject(new Error('无法读取附件，请移除后重新添加。'));
     reader.readAsDataURL(file);
   });
-  const effortLabel = value => ({none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'})[value] ?? value;
+  const effortNames = {none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高',ultra:'超高'};
+  const effortLabel = (value,separator = ' - ') => Object.hasOwn(effortNames,value) ? effortNames[value]+separator+value : value;
   const cloneReasoningEffort = (model,thinking) => {
     const levels = model?.supportedReasoningEfforts ?? [];
     return [thinking,model?.defaultReasoningEffort].find(value => levels.some(item=>item.value === value)) ?? levels[0]?.value;
@@ -2624,7 +2625,7 @@
         const cloneModel = target?.models.find(item=>item.id === target.model);
         const effort = target ? cloneReasoningEffort(cloneModel,target.thinking) : data.thinking;
         const levels = target ? cloneModel?.supportedReasoningEfforts : data.reasoningOptions;
-        const efforts = (levels ?? []).map(item=>[item.value,effortLabel(item.value)]);
+        const efforts = (levels ?? []).map(item=>[item.value,effortLabel(item.value,' · ')]);
         const sections = models ? [
           {key:'agent',label:'Agent',items:agents,selected:data.agent},
           {key:'provider',label:'Provider',items:providers,selected:data.provider},
@@ -2844,8 +2845,8 @@
         const levels = selected?.supportedReasoningEfforts ?? [];
         const defaultEffort = levels.some(item=>item.value === catalog?.thinking) ? catalog.thinking : selected?.defaultReasoningEffort;
         const efforts = levels.length ? [
-          ['',defaultEffort ? `默认 · ${effortLabel(defaultEffort)}` : '使用模型默认值'],
-          ...levels.map(item=>[item.value,effortLabel(item.value)]),
+          ['',defaultEffort ? `默认（${effortLabel(defaultEffort,' · ')}）` : '使用模型默认值'],
+          ...levels.map(item=>[item.value,effortLabel(item.value,' · ')]),
         ] : [];
         if (!thinkingOnly && efforts.length) sections.push({setting:'thinking',label:'思考强度',items:efforts,selected:draft.thinking || ''});
         const section = sections.find(item=>item.setting === submenu);
@@ -5133,7 +5134,7 @@
       }
       this.executionStart = execution?.startedAt;
       this.executionBar.hidden = !execution;
-      const model = execution?.model || '', thinking = effortLabel(execution?.thinking) || '';
+      const model = execution?.model || '', thinking = execution?.thinking || '';
       const tokens = execution?.tokenUsage?.replace(' tokens · ',' · ') || '';
       this.executionModel.hidden = !model;
       this.executionThinking.hidden = !thinking;
@@ -5237,7 +5238,7 @@
       if (settings && (blocked || settings.draft !== draft || settings.task !== task?.id)) this.closeSettingsMenu();
       this.modelButton.disabled = this.thinkingButton.disabled = blocked || savingSettings || Boolean(draft && !draft.agents?.length);
       this.modelButton.firstElementChild.textContent = task?.model || draft?.defaultModel || '模型';
-      this.thinkingButton.firstElementChild.textContent = effortLabel(task?.thinking) || '思考强度';
+      this.thinkingButton.firstElementChild.textContent = task?.thinking || 'Thinking';
       const queuedText = queueCommandText(this.input.value);
       const pastingAttachments = this.clipboardPastes.has(task?.id);
       this.updateStash(task?.id,this.attach.disabled || pastingAttachments || Boolean(restoring));

@@ -1065,6 +1065,7 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .session-compose-settings{display:flex;align-items:center;min-width:0;gap:1px;padding:2px;border-radius:20px;background:var(--composer-control)}
 .session-compose-settings button{display:flex;align-items:center;gap:5px;min-width:0;max-width:180px;min-height:26px;padding:2px 6px;border:0;border-radius:14px;background:transparent;color:var(--muted);white-space:nowrap;font-size:12px}
 .session-compose-settings .session-compose-model{color:var(--text)}
+.session-compose-settings .session-compose-thinking{flex-shrink:0}
 .session-compose-settings button span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .session-compose-settings button::after{content:'';flex:none;width:4px;height:4px;border:solid currentColor;border-width:0 1px 1px 0;transform:translateY(-1px) rotate(45deg);opacity:.65}
 .session-compose-settings button:not(:disabled):is(:hover,[aria-expanded=true]){background:var(--surface-hover);color:var(--text)}
@@ -1166,7 +1167,6 @@ workspace-files[data-directory-chooser=true] .explorer-directory-tabs{min-width:
   .session-composer-controls button,.session-composer-actions>:is(.session-attach,.session-stash){width:32px}
   .session-composer-actions>.session-stash{margin-inline-end:6px}
   .session-composer-actions .session-compose-settings button{padding-inline:4px}
-  .session-compose-settings .session-compose-thinking{flex-shrink:0}
 }
 .session-chat-body:not(.session-empty){place-items:normal}.session-timeline{width:100%}
 .session-chat-pane .markdown-body pre{padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface-code)}
