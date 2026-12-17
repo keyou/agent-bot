@@ -6,6 +6,9 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Keep each Workspace Reset's removed turns in its own group, with independent paging and links that open the correct history.
+- Refresh the Workspace task list when a reply completes even if task metadata hasn't changed. Clear the unread marker only after the reply is visible in the focused chat.
+
 ## [0.1.29-alpha.0] - 2026-12-17
 
 - Start preparing an Agent Bot update immediately from the Feishu reminder card without interrupting active tasks or bypassing safe restart.
