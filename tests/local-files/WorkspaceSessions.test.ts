@@ -2519,12 +2519,19 @@ test("stores inline quotes for chat history, queue edits, and scheduled prompts 
   const task = "task-a", quotes: PromptQuote[] = [
     {kind:"annotation",source:{path:"/project/file.txt",line:"1",wholeLines:true},quote:"old line",note:"Explain this line"},
     {kind:"annotation",source:{path:"/project/file.txt",line:"2",wholeLines:true},quote:"",note:"Keep this separator"},
+    {kind:"annotation",source:{path:"/project/file.txt"},note:"Review this file"},
+    {kind:"annotation",source:{path:"/project/src",directory:true},note:"Check this folder"},
+    {kind:"annotation",source:{label:"Docs",url:"https://example.test/docs"},note:"Read this page"},
+    {kind:"annotation",source:{sessionId:"task-b",title:"Related task"},note:"Compare this task"},
+    {kind:"annotation",source:{commitId:"e".repeat(40),repository:"/project",title:"Baseline commit"},note:"Review this change"},
     {kind:"reference",source:{path:"/project/file.txt",line:"2",wholeLines:true}},
     {kind:"reference",source:{label:"Documentation",url:"https://example.test/docs"}},
     {kind:"reference",source:{path:"/project/src",directory:true}},
     {kind:"reference",source:{sessionId:"task-b",title:"Related task"}},
     {kind:"reference",source:{commitId:"e".repeat(40),repository:"/project",title:"Baseline commit",author:"Test Author",committedAt:"2026-12-09T00:00:00.000Z",refs:"main"}},
     {kind:"reference",source:{label:"Snippet"},quote:"additional excerpt"},
+    {kind:"reference",source:{files:[{path:"/project/a.ts"},{path:"/project/b.ts"}]}},
+    {kind:"annotation",source:{files:[{path:"/project/a.ts"},{path:"/project/b.ts",originalPath:"/project/old.ts"}]},note:"Review both files"},
   ];
   const request = randomUUID();
   const sent = await f.post("/operation",{task,request,action:"send",text:"Review this",quotes});
@@ -2556,6 +2563,9 @@ test("stores inline quotes for chat history, queue edits, and scheduled prompts 
   expect((await f.post("/queue/edit",{task,prompt:queuedId,revision:queued.revision,text:"Read later"})).status).toBe(200);
   expect(f.store.getQueuedPrompt(task,queuedId)?.text).toBe(appendPromptQuotes("Read later",quotes));
   expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("/project/file.txt · 第 2 行\n用户批注：\n    Keep this separator");
+  expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("目录路径：/project/src\n用户批注：\n    Check this folder");
+  expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("会话 ID：task-b\n用户批注：\n    Compare this task");
+  expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("仓库路径：/project\n用户批注：\n    Review this change");
   expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("目录路径：/project/src");
   expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("会话标题：Related task\n    会话 ID：task-b");
   expect(f.store.getQueuedPrompt(task,queuedId)?.text).toContain("Git 提交：Baseline commit\n    提交 ID："+"e".repeat(40)+"\n    仓库路径：/project");

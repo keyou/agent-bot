@@ -3,11 +3,13 @@ class WorkspaceProjectSearchUI {
     this.files = files;
     this.box = box;
     this.ui = ui;
+    this.query = '';
+    this.options = {};
     const {element,icon,iconControl} = ui;
     const field = element('div',undefined,'project-search-field');
     const input = files.search;
     input.enterKeyHint = 'search';
-    const toggle = this.toggle = iconControl('button','searchFile','切换到搜索内容','project-search-mode');
+    const toggle = this.toggle = iconControl('button','searchFile','切换到内容搜索','project-search-mode');
     toggle.onclick = () => this.mode(!this.options.content);
     const clear = iconControl('button','close','清除搜索','project-search-clear');
     clear.type = 'button';
@@ -105,18 +107,17 @@ class WorkspaceProjectSearchUI {
     this.sync();
   }
   get view() { return this.files.navigationView(this.files.listMode); }
-  get options() { return this.view.searchOptions ??= {}; }
   sync() {
     const options = this.options, content = !!options.content, input = this.files.search;
-    const browsing = !!(options.browsing && this.view.query);
+    const browsing = !!(options.browsing && this.query);
     this.resume.hidden = !browsing;
-    this.savedQuery.textContent = browsing ? this.view.query : '';
+    this.savedQuery.textContent = browsing ? this.query : '';
     this.resume.dataset.tooltip = '返回搜索结果 · '+this.savedQuery.textContent;
     this.toggle.hidden = input.hidden = browsing;
     this.box.dataset.content = String(content);
     input.placeholder = content ? (this.files.listMode === 'changes'?'搜索增删行':'搜索文件内容') : '搜索文件名或路径';
     input.setAttribute('aria-label',input.placeholder);
-    this.toggle.dataset.tooltip = content ? '切换到搜索文件' : '切换到搜索内容';
+    this.toggle.dataset.tooltip = content ? '切换到文件搜索' : '切换到内容搜索';
     this.toggle.setAttribute('aria-label',this.toggle.dataset.tooltip);
     this.toggle.setAttribute('aria-pressed',String(content));
     this.toggle.replaceChildren(this.ui.icon(content?'searchText':'searchFile'));
@@ -130,17 +131,17 @@ class WorkspaceProjectSearchUI {
     const {files,view,options} = this;
     if (!view.query || !!options.browsing === showTree) return;
     files.saveTreeScroll();
+    this.releaseResults();
     options.browsing = showTree;
     files.pendingFilterTarget = files.pendingTreeTarget = undefined;
-    const node = showTree ? view.node : view.filterNode;
-    files.navigation.replaceWith(node);
-    files.navigation = node;
+    const node = showTree ? view.node : view.resultsNode;
+    files.showNavigation(node);
     this.sync();
     files.listScrollTop = view.listScrollTop;
     files.restoreTreeScroll();
     if (!showTree) {
       if (view.filterQuery !== view.query && !files.searchController) void this.run(files.listMode);
-      else this.fitPaths();
+      else this.restorePaths(node);
     }
     files.updateCurrentFile();
     files.queuePersist();
@@ -204,6 +205,7 @@ class WorkspaceProjectSearchUI {
   }
   cancel() {
     clearTimeout(this.files.searchTimer);
+    this.releaseResults(true);
     this.files.searchController?.abort();
     this.files.searchController = undefined;
     this.stop = undefined;
@@ -271,36 +273,71 @@ class WorkspaceProjectSearchUI {
     }
     if (!finished && !controller.signal.aborted) throw new Error('搜索连接中断，结果可能不完整');
   }
-  async run(mode,background = false) {
+  // Keep the outgoing rows live until the next list has a batch to display.
+  retainResults(previous,node,bar,list,status,stop) {
+    const rows = previous?.filterNode?.querySelector('.project-results');
+    if (!rows) { node.replaceChildren(bar,list); return; }
+    const oldBar = previous.filterNode.querySelector('.search-results-bar');
+    status.textContent = oldBar.firstElementChild.textContent;
+    stop.hidden = true;
+    node.replaceChildren(bar,rows);
+    node.scrollTop = previous.filterScrollTop || 0;
+    const timer = setTimeout(() => { stop.hidden = false; },300);
+    this.pendingResults = {previous,node,rows,list,timer,oldBar};
+  }
+  releaseResults(cancelled = false) {
+    if (!this.pendingResults) return;
+    const {previous,node,rows,list,timer,oldBar} = this.pendingResults;
+    this.pendingResults = undefined;
+    clearTimeout(timer);
+    if (node.clientHeight) previous.filterScrollTop = node.scrollTop;
+    if (this.files.fileSelection?.scope === rows) this.files.clearFileSelection();
+    if (cancelled && previous.filterNode === node) {
+      node.replaceChildren(oldBar,rows);
+      return;
+    }
+    rows.replaceWith(list);
+    if (previous.filterNode !== node) previous.filterNode.append(rows);
+    node.scrollTop = this.view.filterScrollTop || 0;
+    return rows;
+  }
+  async run(mode,background = false,previous) {
     const files = this.files, view = this.view, query = view.query;
     if (!view.activeQuery || files.listMode !== mode || !files.treeApi || !files.isConnected) return;
     if (background && (this.options.content || files.searchController)) return;
     this.cancel();
+    const node = view.resultsNode;
+    if (this.waitForEnter) {
+      node.replaceChildren(this.resultBar(mode,this.ui.element('span','按 Enter 开始搜索')));
+      view.filterQuery = query;
+      return;
+    }
     const controller = files.searchController = new AbortController();
     const current = () => !controller.signal.aborted && files.isConnected && files.searchController === controller && view === this.view && view.query === query;
-    const node = view.filterNode ??= view.node.cloneNode(false);
-    if (files.navigation !== node) { files.navigation.replaceWith(node); files.navigation = node; }
+    if (files.navigation !== node) files.showNavigation(node);
     const {element,iconControl} = this.ui;
     const status = element('span','正在搜索…');
     const list = element('div',undefined,'project-results');
     const options = this.options, content = options.content, groups = new Map(), dirty = new Set();
-    let hits = 0, truncated = false, timer, finished = false;
+    let hits = 0, truncated = false, timer, finished = false, collapseIncomingGroups = false;
     const stop = iconControl('button','searchStop','停止搜索','project-search-stop');
     const fold = iconControl('button','fold','全部折叠');
     fold.hidden = true;
     fold.onclick = () => {
-      const expanded = [...groups.values()].some(group => group.node.open);
-      for (const group of groups.values()) { group.node.open = !expanded; if (!expanded) group.draw(); }
-      fold.replaceChildren(this.ui.icon(expanded?'unfold':'fold'));
-      fold.dataset.tooltip = expanded?'全部展开':'全部折叠'; fold.setAttribute('aria-label',fold.dataset.tooltip);
+      collapseIncomingGroups = [...groups.values()].some(group => group.node.open);
+      for (const group of groups.values()) { group.node.open = !collapseIncomingGroups; if (group.node.open) group.draw(); }
+      fold.replaceChildren(this.ui.icon(collapseIncomingGroups?'unfold':'fold'));
+      fold.dataset.tooltip = collapseIncomingGroups?'全部展开':'全部折叠'; fold.setAttribute('aria-label',fold.dataset.tooltip);
     };
-    node.replaceChildren(this.resultBar(mode,status,fold,stop),list);
+    this.retainResults(background ? view : previous,node,this.resultBar(mode,status,fold,stop),list,status,stop);
     const info = () => content ? groups.size+' 个文件，'+hits+' 处匹配' : hits+' 个文件';
     const flush = () => {
       clearTimeout(timer); timer = undefined;
       if (!current()) return;
       for (const group of dirty) group.draw();
       dirty.clear();
+      this.releaseResults();
+      stop.hidden = false;
       if (!finished) status.textContent = hits ? '搜索中 · '+info() : '正在搜索…';
       fold.hidden = !groups.size;
     };
@@ -324,14 +361,14 @@ class WorkspaceProjectSearchUI {
       if (event.type === 'done') { complete(event.partial,event.error); return; }
       if (event.type === 'paths') {
         const entries = (event.entries || []).filter(entry => !entry.directory && !entry.blocked && !entry.ignored);
-        this.paths(list,entries,query,mode); hits = entries.length; truncated = event.truncated;
+        this.paths(list,entries,query,mode,this.releaseResults()); hits = entries.length; truncated = event.truncated;
         files.updateCurrentFile();
       }
       if (event.type === 'row') {
         const row = event.row;
         let group = groups.get(row.path);
         if (!group) {
-          group = this.group(row.path,groups.size < 3,mode,view);
+          group = this.group(row.path,!collapseIncomingGroups,mode,view,row.original);
           groups.set(row.path,group); list.append(group.node);
         }
         group.rows.push(row); group.count += row.ranges.length;
@@ -366,15 +403,30 @@ class WorkspaceProjectSearchUI {
       if (files.searchController === controller) { files.searchController = undefined; this.stop = undefined; }
     }
   }
-  paths(list,entries,query,mode) {
+  restorePaths(node,previous) {
+    const list = node.querySelector('.project-results');
+    if (!list?.pathEntries) return;
+    if (list.childElementCount === list.pathEntries.length) { this.fitPaths(); return; }
+    this.paths(list,list.pathEntries,this.query,this.files.listMode,previous?.filterNode?.querySelector('.project-results'));
+  }
+  paths(list,entries,query,mode,previous) {
     const q = query.toLowerCase().replaceAll('\\','/');
     const rank = entry => {
       const path = entry.path.toLowerCase(), name = path.split('/').pop();
       return name === q || path === q ? 0 : name.startsWith(q) ? 1 : name.includes(q) ? 2 : 3;
     };
-    entries.sort((a,b) => rank(a)-rank(b) || a.path.length-b.path.length || a.path.localeCompare(b.path));
+    if (entries !== list.pathEntries) entries.sort((a,b) => rank(a)-rank(b) || a.path.length-b.path.length || a.path.localeCompare(b.path));
+    // Shared rows move between lists. Each list keeps its own data for the next visit.
+    list.pathEntries = entries;
+    const rows = new Map();
+    for (const source of [list,previous]) {
+      if (source?.pathEntries) for (const row of source.children) rows.set(row.dataset.filePath,row);
+    }
     const buttons = entries.map(item => {
-      const button = this.files.createFileButton(item,mode);
+      const row = rows.get(item.path);
+      if (row?.parentElement === list && row.pathEntry === item) return row;
+      const button = this.files.createFileButton(item,mode,row);
+      button.pathEntry = item;
       button.classList.add('search-path'); delete button.dataset.tooltipOverflow;
       const name = button.querySelector('.tree-file-name');
       name.searchPath = {path:item.path,q};
@@ -382,7 +434,13 @@ class WorkspaceProjectSearchUI {
       this.bind(button,item.path,mode,undefined,item.originalPath);
       return button;
     });
-    list.replaceChildren(...buttons);
+    const keep = new Set(buttons);
+    for (const child of [...list.children]) if (!keep.has(child)) child.remove();
+    let next = list.firstElementChild;
+    for (const button of buttons) {
+      if (button !== next) list.insertBefore(button,next);
+      next = button.nextElementSibling;
+    }
     this.fitPaths();
   }
   fitPaths() {
@@ -413,12 +471,15 @@ class WorkspaceProjectSearchUI {
       label.replaceChildren((start?'…':'')+path.slice(start,at),mark,path.slice(at+q.length,end)+(end<path.length?'…':''));
     }
   }
-  group(path,open,mode,view) {
+  group(path,open,mode,view,original) {
     const {element,fileIcon} = this.ui;
     const node = element('details',undefined,'search-group'), title = element('summary'), body = element('div');
     const name = element('span',undefined,'search-group-name'), count = element('span',undefined,'search-group-count');
     name.append(element('bdi',path));
     title.append(fileIcon(path),name,count); title.dataset.tooltip = path;
+    title.dataset.filePath = path;
+    if (original) title.dataset.originalPath = original;
+    title.onclick = event => { this.files.selectFileRow(title,event); };
     node.open = open && !view.filterCollapsed?.has(path);
     node.append(title,body);
     const more = element('button',undefined,'search-more');
@@ -472,7 +533,11 @@ class WorkspaceProjectSearchUI {
   bind(button,path,mode,row,original) {
     button.onclick = event => {
       const files = this.files;
-      if (event.detail > 0 && !window.getSelection()?.isCollapsed && window.getSelection()?.containsNode(button,true)) return;
+      if (row) {
+        const selection = window.getSelection();
+        if (event.detail > 0 && selection && !selection.isCollapsed && selection.containsNode(button,true)) return;
+        files.clearFileSelection();
+      } else if (files.selectFileRow(button,event)) return;
       const column = Number(event.target.closest('mark')?.dataset.column);
       const range = row?.ranges.find(([at]) => at === column) || row?.ranges[0];
       const match = row && {line:row.line,deletion:row.deletion,column:range[0],end:range[1],text:row.text,offset:row.offset};

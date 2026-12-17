@@ -296,7 +296,7 @@ workspace-markdown-rail button.comparison-fold:is(:hover,:focus-visible)::after{
 .project-search-resume span:first-of-type{flex:1;overflow:hidden;text-overflow:ellipsis;text-align:left}
 .project-search-resume span:last-child{font-size:11px;color:var(--accent)}
 @media(hover:hover){.project-search-field .project-search-clear:enabled:hover{background:var(--tab-close-hover);color:var(--text)}}
-.project-search-controls button[aria-pressed=true],.project-search-advanced[aria-expanded=true]{background:var(--filter-active);color:var(--accent)}
+.project-search-options button[aria-pressed=true],.project-search-advanced[aria-expanded=true]{background:var(--filter-active);color:var(--accent)}
 .project-search-options{display:flex;gap:1px;align-items:center;flex:none}
 .project-search-options button{font-size:11px;width:23px;height:23px;font-weight:600;line-height:1}
 .project-search-options button:last-child{font-size:14px}
@@ -492,6 +492,9 @@ agentbot-workspace[data-task-overlay][data-task-sidebar=preview] .workspace-layo
 @media(pointer:coarse){.file-tab .close-tab{width:26px;min-width:26px;height:28px;min-height:28px}}
 @media(prefers-reduced-motion:reduce){.workspace-separator,.workspace-separator::before{transition:none}}
 .file-toolbar{flex-wrap:wrap}.file-toolbar .locate-current-file{margin-left:auto;border:0;background:transparent}.file-navigation .is-current-file{--tree-row-bg:var(--tree-selected-bg);color:var(--tree-selected-text);background:transparent}.reveal-message{flex-shrink:0;border-bottom:1px solid var(--line)}
+.file-navigation .has-file-selection [data-file-path].is-current-file:not([aria-pressed=true]){--tree-row-bg:transparent;color:var(--text)}
+.file-navigation .has-file-selection [data-file-path][aria-pressed=true]::after{background:var(--tree-selected-bg);border-inline-start:2px solid var(--accent)}
+@media(hover:hover){.file-navigation .has-file-selection [data-file-path][aria-pressed=true]:hover::after{background:var(--tree-selected-hover)}}
 workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-explorer=true]) .file-layout{grid-template-columns:minmax(0,1fr) 0 0}
 workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-explorer=true],[data-explorer-preview]) .file-explorer,
 workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-explorer=true]) .file-layout>.workspace-separator{display:none}

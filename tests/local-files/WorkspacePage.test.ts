@@ -1113,6 +1113,23 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   return { document, files, fetcher, history, location, observers, resizeObservers, storage, get eventSources() { return eventSources.filter(source => !source.url.searchParams.has('api')); }, fileEvents: eventSources };
 }
 
+function submitMenuAnnotation(document: Document, note: string) {
+  const menu = document.querySelector<HTMLElement>(".workspace-reference-menu")!;
+  const editor = document.querySelector<HTMLFormElement>(".workspace-annotation-editor")!;
+  const input = editor.querySelector("textarea")!;
+  const Event = document.defaultView!.Event;
+  const app = document.querySelector("agentbot-workspace")!;
+  Object.defineProperty(app,"clientHeight",{configurable:true,value:600});
+  Object.defineProperty(app,"clientWidth",{configurable:true,value:900});
+  [...menu.querySelectorAll("button")].find(button => button.textContent === "添加批注")!.click();
+  expect(menu.hidden).toBe(true);
+  expect(editor.hidden).toBe(false);
+  input.value = note;
+  input.dispatchEvent(new Event("input"));
+  input.dispatchEvent(Object.assign(new Event("keydown",{bubbles:true,cancelable:true}),{key:"Enter"}));
+  expect(editor.hidden).toBe(true);
+}
+
 function openFilePalette(document: Document, modifier: "ctrlKey" | "metaKey" = "ctrlKey", shiftKey = false) {
   const window = document.defaultView!;
   const event = Object.assign(new window.Event("keydown", { cancelable: true }), { key: shiftKey ? "P" : "p", [modifier]: true, shiftKey });
@@ -1486,7 +1503,7 @@ test("Graph marks a commit range in either order, updates the change list and ac
     for (const node of [menu,summary,recent,head]) Object.defineProperty(node,"getBoundingClientRect",{value:bounds});
     const context = (node: HTMLElement) => node.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
     context(recent);
-    expect([...menu.children].map(item => item.textContent)).toEqual(["设为 Diff 起点","设为 Diff 终点","引用该提交"]);
+    expect([...menu.children].map(item => item.textContent)).toEqual(["设为 Diff 起点","设为 Diff 终点","引用该提交","添加批注"]);
     (menu.children[1] as HTMLElement).click();
     expect(recent.dataset.diffSide).toBe("end");
     expect(JSON.parse(storage.get(rangeKey)!)).toEqual({end:commits[0]});
@@ -1515,14 +1532,19 @@ test("Graph marks a commit range in either order, updates the change list and ac
     expect(head.dataset.diffSide).toBe("end");
     context(summary);
     expect(menu.firstElementChild?.textContent).toContain("取消 Diff 起点");
-    (menu.lastElementChild as HTMLElement).click();
+    (menu.children[2] as HTMLElement).click();
     expect(select(".session-file-label").textContent).toBe("Older change");
+    context(summary);
+    submitMenuAnnotation(document,"Review this change");
     const commitDetails = [project.root,older.slice(0,8),"Older author",new Date(1700000000*1000).toISOString()].join(" · ");
     expect(select<HTMLElement & {tooltipDetail():string}>(".session-file-label").tooltipDetail()).toBe(commitDetails);
     select(".session-composer textarea").dispatchEvent(Object.assign(new window.Event("keydown",{bubbles:true,cancelable:true}),{key:"Enter"}));
-    await vi.waitFor(() => expect(sent).toMatchObject({quotes:[{kind:"reference",source:{
+    const source = {
       commitId:older,repository:project.root,title:"Older change",author:"Older author",committedAt:new Date(1700000000*1000).toISOString(),
-    }}]}));
+    };
+    await vi.waitFor(() => expect(sent).toMatchObject({quotes:[
+      {kind:"reference",source},{kind:"annotation",source,note:"Review this change"},
+    ]}));
     expect(select(".session-quote-title").dataset.tooltipDetail).toBe(commitDetails);
     select(".git-diff-range-clear").click();
     expect(JSON.parse(storage.get(rangeKey)!)).toBeNull();
@@ -3491,7 +3513,7 @@ test("references and renames project or recent tasks without offering task pinni
       Object.defineProperty(target,"getBoundingClientRect",{value:bounds,configurable:true});
       target.querySelector(".session-task-title")!.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
       expect(menu.hidden).toBe(false);
-      expect([...menu.children].map(item => item.textContent)).toEqual(["引用该会话","重命名","归档"]);
+      expect([...menu.children].map(item => item.textContent)).toEqual(["引用该会话","添加批注","重命名","归档"]);
       return [...menu.children] as HTMLButtonElement[];
     };
     const editor = () => document.querySelector<HTMLInputElement>(".session-task-rename")!;
@@ -3503,7 +3525,9 @@ test("references and renames project or recent tasks without offering task pinni
     expect(document.querySelector(".session-file-label")?.textContent).toBe("Related task");
     expect(row("current").getAttribute("aria-current")).toBe("true");
 
-    context(row("related"))[1]!.click();
+    context(row("related"));
+    submitMenuAnnotation(document,"Compare the findings");
+    context(row("related"))[2]!.click();
     expect(editor().value).toBe("Related task");
     editor().value = "Changed";
     press(editor(),"Escape");
@@ -3512,7 +3536,7 @@ test("references and renames project or recent tasks without offering task pinni
 
     expect(document.querySelector(".session-pinned-tasks")).toBeNull();
     await vi.waitFor(() => expect(recentRow()?.getAttribute("aria-current")).toBe("true"));
-    context(recentRow())[1]!.click();
+    context(recentRow())[2]!.click();
     const input = editor();
     input.value = "新标题";
     press(input,"Enter",{isComposing:true});
@@ -3530,7 +3554,10 @@ test("references and renames project or recent tasks without offering task pinni
     expect(row("current").getAttribute("aria-current")).toBe("true");
     press(composer(),"Enter");
     await vi.waitFor(() => expect(sent).toMatchObject({
-      task:"current",quotes:[{kind:"reference",source:{sessionId:"related",title:"Related task"}}],
+      task:"current",quotes:[
+        {kind:"reference",source:{sessionId:"related",title:"Related task"}},
+        {kind:"annotation",source:{sessionId:"related",title:"Related task"},note:"Compare the findings"},
+      ],
     }));
     expect(document.querySelector(".session-quote-title")?.getAttribute("data-tooltip-detail")).toBe("会话 ID related");
   } finally { document.body.replaceChildren(); }
@@ -4369,11 +4396,112 @@ test.each([
     const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
     for (const node of [row,menu]) Object.defineProperty(node,"getBoundingClientRect",{value:bounds});
     row.dispatchEvent(new document.defaultView!.Event("contextmenu",{bubbles:true,cancelable:true}));
-    expect([...menu.children].map(item => item.textContent)).toEqual(["引用该文件",fileManager]);
+    expect([...menu.children].map(item => item.textContent)).toEqual(["引用该文件","添加批注",fileManager]);
     expect(requests).toEqual([]);
     (menu.lastElementChild as HTMLButtonElement).click();
     expect(menu.hidden).toBe(true);
     await vi.waitFor(() => expect(requests).toEqual([{workspace:"/workspace/token?path=/project",entry:"new file.ts"}]));
+  } finally { document.body.replaceChildren(); }
+});
+
+test.each(["files","changes"])("keeps a multi-file selection in %s as one attachment per action", async mode => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};
+  let payload: {text:string;quotes:unknown[]} | undefined;
+  const {document} = client(null,"",workspace+"&task=task-a&pane=files&list="+mode,async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/task") return json({task,turns:[]});
+    if (url.pathname === base+"/operation" && init?.body) { payload = JSON.parse(String(init.body)); return json({status:"accepted"}); }
+    if (["tree","changes"].includes(url.searchParams.get("api") ?? "")) {
+      const entries = ["a.ts","b.ts","c.ts","d.ts"].map(name => ({name,path:name,directory:false,
+        ...(mode === "changes" && name === "c.ts" ? {originalPath:"old.ts",worktree:"R"} : {})}));
+      return json({entries,total:4,totalChanges:4,page:0,totalPages:1,repository:true});
+    }
+    return json({groups:[]});
+  },"/project",undefined,base);
+  try {
+    const window = document.defaultView!, get = (selector:string) => document.querySelector<HTMLElement>(selector)!;
+    const row = (name:string) => get('.file-navigation [data-file-path="'+name+'.ts"]');
+    const selected = () => [...document.querySelectorAll<HTMLElement>("[data-file-path][aria-pressed=true]")].map(el => el.dataset.filePath);
+    const select = (name:string, modifiers:object) =>
+      row(name).dispatchEvent(Object.assign(new window.Event("click",{bubbles:true,cancelable:true}),modifiers));
+    await vi.waitFor(() => expect(row("d")).toBeTruthy());
+    select("a",{ctrlKey:true});
+    select("c",{shiftKey:true});
+    expect(selected()).toEqual(["a.ts","b.ts","c.ts"]);
+    select("b",{metaKey:true});
+    expect(selected()).toEqual(["a.ts","c.ts"]);
+    const menu = get(".workspace-reference-menu");
+    const context = (name:string) => {
+      row(name).dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
+      expect(menu.hidden).toBe(false);
+      return menu.firstElementChild as HTMLButtonElement;
+    };
+    const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
+    Object.defineProperty(menu,"getBoundingClientRect",{value:bounds});
+    const add = context("a");
+    expect(add.textContent).toBe("引用 2 个文件");
+    add.click();
+    expect(context("c").textContent).toBe("引用 2 个文件");
+    submitMenuAnnotation(document,"Review both");
+    const labels = [...document.querySelectorAll<HTMLElement & {tooltipDetail?():string}>(".session-file-label")];
+    expect(labels.map(label => label.textContent)).toEqual(["a.ts 等 2 个文件","a.ts 等 2 个文件"]);
+    for (const label of labels) expect(label.tooltipDetail?.()).toContain("/project/a.ts\n/project/c.ts");
+    expect(context("d").textContent).toBe("引用该文件");
+    expect(selected()).toEqual([]);
+    const openQuoteFile = vi.fn();
+    Object.assign(get("agentbot-workspace"),{openQuoteFile});
+    for (const item of labels) {
+      item.click();
+      expect(openQuoteFile).toHaveBeenLastCalledWith({path:"/project/a.ts"});
+      expect(get(".workspace-annotation-editor").hidden).toBe(true);
+    }
+    expect(openQuoteFile).toHaveBeenCalledTimes(2);
+    openQuoteFile.mockClear();
+    const label = get(".session-annotation-label");
+    Object.defineProperty(label,"getBoundingClientRect",{value:bounds});
+    label.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
+    expect(menu.textContent).toBe("编辑批注");
+    (menu.firstElementChild as HTMLButtonElement).click();
+    const editor = document.querySelector<HTMLTextAreaElement>(".workspace-annotation-editor textarea")!;
+    expect(editor.value).toBe("Review both");
+    editor.value = "Review together";
+    editor.dispatchEvent(Object.assign(new window.Event("keydown",{bubbles:true,cancelable:true}),{key:"Enter"}));
+    get(".session-composer").dispatchEvent(new window.Event("submit",{cancelable:true}));
+    await vi.waitFor(() => expect(payload?.text).toBe(""));
+    const source = {files:[{path:"/project/a.ts"},{path:"/project/c.ts",...(mode === "changes" ? {originalPath:"/project/old.ts"} : {})}]};
+    expect(payload!.quotes).toEqual([{kind:"reference",source},{kind:"annotation",source,note:"Review together"}]);
+    const titles = document.querySelectorAll<HTMLButtonElement>(".session-quote-title");
+    expect(titles).toHaveLength(4);
+    titles[2]!.click(); titles[3]!.click();
+    expect(openQuoteFile.mock.calls.map(([file]) => file)).toEqual(source.files);
+    expect(document.querySelectorAll(".session-prompt-quote")).toHaveLength(2);
+    expect(document.querySelectorAll(".session-quote-note")).toHaveLength(1);
+  } finally { document.body.replaceChildren(); }
+});
+
+test("multi-file ranges use the last plain click, skip collapsed and disabled files and clear with Escape", async () => {
+  const names = ["a.ts","b.ts","c.ts","d.ts","e.ts"];
+  const entries = names.map(name => ({name,path:name,directory:false,blocked:name === "d.ts"}));
+  const {document,files} = client(null,"",undefined,async () => ({ok:true,json:async () => ({entries,total:5,page:0,totalPages:1,repository:true})}));
+  try {
+    const Event = document.defaultView!.Event;
+    const open = vi.fn();
+    Object.assign(files,{openListFile:open});
+    const rows = () => [...document.querySelectorAll<HTMLButtonElement>(".navigation-tree [data-file-path]")];
+    await vi.waitFor(() => expect(rows()).toHaveLength(5));
+    const [a,b,c,,e] = rows();
+    const closed = document.createElement("details");
+    closed.dataset.directory = "closed";
+    b!.replaceWith(closed); closed.append(b!);
+    e!.click();
+    a!.dispatchEvent(Object.assign(new Event("click",{bubbles:true,cancelable:true}),{shiftKey:true}));
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(rows().filter(row => row.getAttribute("aria-pressed") === "true")).toEqual([a,c,e]);
+    a!.dispatchEvent(Object.assign(new Event("keydown",{bubbles:true,cancelable:true}),{key:"Escape"}));
+    expect(document.querySelector(".has-file-selection")).toBeNull();
+    expect(document.querySelector("[data-file-path][aria-pressed]")).toBeNull();
   } finally { document.body.replaceChildren(); }
 });
 
@@ -4412,7 +4540,7 @@ test("offers one contextual reference and sends structured directory, file, sele
       Object.defineProperty(trigger,"getBoundingClientRect",{value:bounds,configurable:true});
       target.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
       expect(menu.hidden).toBe(false);
-      expect([...menu.children].map(item => item.textContent)).toEqual([label,...otherLabels]);
+      expect([...menu.children].map(item => item.textContent)).toEqual([label,"添加批注",...otherLabels]);
       return menu.firstElementChild as HTMLButtonElement;
     };
     await vi.waitFor(() => expect(app.querySelector(".tree-file")).not.toBeNull());
@@ -4424,31 +4552,40 @@ test("offers one contextual reference and sends structured directory, file, sele
     const preview = app.querySelector<HTMLElement>(".content-body .markdown-body p")!;
     const copyOptions = ["复制文件路径","复制文件路径和行号"];
     context(preview,"引用该文件",...copyOptions);
-    (menu.children[1] as HTMLButtonElement).click();
+    (menu.children[2] as HTMLButtonElement).click();
     expect(copy).toHaveBeenLastCalledWith("/project/example.ts");
     context(preview,"引用该文件",...copyOptions);
-    (menu.children[2] as HTMLButtonElement).click();
+    (menu.children[3] as HTMLButtonElement).click();
     expect(copy).toHaveBeenLastCalledWith("/project/example.ts:7");
     context(preview,"引用该文件",...copyOptions).click();
     const textNode = preview.firstChild!;
     vi.spyOn(document,"createRange").mockReturnValue({selectNodeContents() {},setEnd() {},toString:() => ""} as unknown as Range);
-    const range = {commonAncestorContainer:textNode,startContainer:textNode,endContainer:textNode,startOffset:0,endOffset:quote.length,
+    const range = {commonAncestorContainer:textNode,startContainer:textNode,endContainer:textNode,startOffset:0,endOffset:quote.length,getBoundingClientRect:bounds,
       cloneRange: () => ({selectNodeContents() {},setStart() {},setEnd() {},toString: () => ""}),toString: () => quote};
-    window.getSelection = () => ({rangeCount:1,isCollapsed:false,getRangeAt:() => range,toString:() => quote} as unknown as Selection);
+    window.getSelection = () => ({rangeCount:1,isCollapsed:false,getRangeAt:() => range,toString:() => quote,removeAllRanges() {}} as unknown as Selection);
     const tabActions = ["固定","关闭右侧标签页","关闭其他标签页"];
     context(app.querySelector<HTMLElement>(".file-tab [role=tab]")!,"引用该文件",...tabActions);
     context(preview,"引用该选区",...copyOptions).click();
     expect(app.sessions.images(task.id)[2]?.reference?.anchor).toEqual({kind:"file",start:0,text:quote});
+    context(preview,"引用该选区",...copyOptions);
+    submitMenuAnnotation(document,"Explain this selection");
     window.getSelection = () => null;
+    context(directory,"引用该路径","在此目录中搜索","排除此目录");
+    submitMenuAnnotation(document,"Check the folder");
+    context(file,"引用该文件");
+    submitMenuAnnotation(document,"Review this file");
     app.querySelector<HTMLButtonElement>(".new-tab")!.click();
     app.querySelector<HTMLInputElement>(".workspace-address input")!.value = page;
     submitAddress(document);
     await vi.waitFor(() => expect(app.querySelector('.file-tab[data-kind="web"]')?.textContent).toContain("Example page"));
     context(app.querySelector<HTMLElement>('.file-tab[data-kind="web"] [role=tab]')!,"引用该网页",...tabActions).click();
+    context(app.querySelector<HTMLElement>('.file-tab[data-kind="web"] [role=tab]')!,"引用该网页",...tabActions);
+    submitMenuAnnotation(document,"Read this page");
     expect(add({label:"Chat",quote:"字".repeat(20_000)})).toBe("文字附件合计不能超过 20,000 字符。");
     expect(add({label:"Chat",quote:"Fifth reference"})).toBeUndefined();
     const labels = [...app.querySelectorAll<HTMLElement & {tooltipDetail?():string}>(".session-file-label")];
-    expect(labels.map(label => label.textContent)).toEqual(["src","example.ts","example.ts:7–8","Example page","Chat"]);
+    expect(labels.map(label => label.textContent)).toEqual(["src","example.ts","example.ts:7–8","example.ts:7–8","src","example.ts","Example page","Example page","Chat"]);
+    expect(labels[4]?.tooltipDetail?.()).toBe("/project/src\n批注 · Check the folder");
     expect(labels.every(label => label.querySelector("svg.workspace-icon[aria-hidden=true]"))).toBe(true);
     expect(labels[1]?.getAttribute("aria-label")).toBe("引用 · example.ts");
     expect(labels[2]?.tooltipDetail?.()).toBe("/project/example.ts · 第 7–8 行");
@@ -4460,11 +4597,15 @@ test("offers one contextual reference and sends structured directory, file, sele
       {kind:"reference",source:{path:"/project/src",directory:true}},
       {kind:"reference",source:{path:"/project/example.ts"}},
       {kind:"reference",source:{path:"/project/example.ts",line:"7–8",wholeLines:true},quote},
+      {kind:"annotation",source:{path:"/project/example.ts",line:"7–8",wholeLines:true},quote,note:"Explain this selection"},
+      {kind:"annotation",source:{path:"/project/src",directory:true},note:"Check the folder"},
+      {kind:"annotation",source:{path:"/project/example.ts"},note:"Review this file"},
       {kind:"reference",source:{label:"Example page",url:page}},
+      {kind:"annotation",source:{label:"Example page",url:page},note:"Read this page"},
       {kind:"reference",source:{label:"Chat"},quote:"Fifth reference"},
     ]);
     expect([...app.querySelectorAll(".session-quote-title")].map(title => title.textContent))
-      .toEqual(["/project/src","example.ts","example.ts:7–8","Example page","Chat"]);
+      .toEqual(["/project/src","example.ts","example.ts:7–8","example.ts:7–8","/project/src","example.ts","Example page","Example page","Chat"]);
     expect(app.querySelector(".session-prompt-quote .session-quote-text")?.textContent).toBe("Fifth reference");
   } finally { document.body.replaceChildren(); }
 });
@@ -7396,7 +7537,15 @@ test("file and change trees use type icons, changed-file badges and directory co
   const search=f.document.querySelector('.file-search input') as HTMLInputElement; search.value='src/main'; search.dispatchEvent(new f.document.defaultView!.Event('input')); await vi.waitFor(()=>expect(f.document.querySelector('.search-path mark')!.textContent).toBe('src/main')); expect(f.document.querySelector('.tree-file .change-status')!.textContent).toBe('M');
   expect(f.document.querySelector('.search-path .tree-file-name')?.textContent).toBe('src/main.ts');
   expect(f.document.querySelector('.tree-file .tree-file-name')?.getAttribute('data-git-status')).toBe('M');
-  (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0)); const changedFolder=f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!; changedFolder.setAttribute('open',''); changedFolder.dispatchEvent(new f.document.defaultView!.Event('toggle')); await vi.waitFor(()=>expect(f.document.querySelector('.change-file[data-tooltip="src/main.ts"]')).not.toBeNull()); expect(f.document.querySelector('.change-file[data-tooltip="src/main.ts"] .file-icon')!.getAttribute('data-type')).toBe('typescript'); f.document.body.replaceChildren();
+  (f.document.querySelector('[data-list="changes"]') as HTMLElement).click();
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
+  expect(search.value).toBe('src/main');
+  f.document.querySelector<HTMLElement>('.project-search-browse')!.click();
+  const changedFolder=f.document.querySelector('summary[data-tooltip="src"]')!.parentElement!;
+  changedFolder.setAttribute('open',''); changedFolder.dispatchEvent(new f.document.defaultView!.Event('toggle'));
+  await vi.waitFor(()=>expect(f.document.querySelector('.change-file[data-tooltip="src/main.ts"]')).not.toBeNull());
+  expect(f.document.querySelector('.change-file[data-tooltip="src/main.ts"] .file-icon')!.getAttribute('data-type')).toBe('typescript');
+  f.document.body.replaceChildren();
 });
 
 test.each(['files','changes'])("%s tree renders right-side line counts and preserves file stats in flat results", async mode => {
@@ -8206,6 +8355,35 @@ test("chat file previews keep the reverse proxy origin, prefix, signature and sa
     expect(url.searchParams.get("entry")).toBe(entry);
     expect(init?.credentials).toBe("same-origin");
     expect(f.fileEvents.find(stream => stream.url.searchParams.get("api") === "events")?.url.origin).toBe(origin);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("closing the last file opened from an answer clears the tab even with a paged comparison", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};
+  const html = '<a href="#L2" data-chat-file="assets/workspace.css">任务状态样式</a>';
+  const preview = {
+    html:renderGitFileDiff("diff --git a/assets/workspace.css b/assets/workspace.css\n@@ -1,2 +1,3 @@\n first\n+new\n last\n","first\nnew\nlast\n"),
+    sourceRange:{start:1,end:3,contextStart:1,contextEnd:3,total:3},
+    diffWindow:{revision:"v1",blocks:[[2,0,2,1,2,0]],center:2},
+  };
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,turns:[{id:"turn-a",status:"completed",startedAt:1,timeline:[],answer:{html}}]};
+    if (url.pathname === base+"/tasks") return {groups:[]};
+    if (url.searchParams.get("api") === "file") return preview;
+    return {entries:[],total:0,page:0,totalPages:1};
+  }}),"/project",undefined,base);
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector("a[data-chat-file]")).not.toBeNull());
+    f.document.querySelector("a[data-chat-file]")!.dispatchEvent(Object.assign(new f.document.defaultView!.Event("click",{bubbles:true,cancelable:true}),{button:0}));
+    await vi.waitFor(() => expect(f.document.querySelector(".workspace-paged-comparison")).not.toBeNull());
+    // On desktop the preview still has height while the file list is visible.
+    Object.defineProperty(f.document.querySelector(".content-body")!,"clientHeight",{value:600});
+    f.document.querySelector<HTMLElement>(".file-tab.is-active .close-tab")!.click();
+    expect(f.document.querySelector(".file-tab")).toBeNull();
+    expect(f.document.querySelector(".file-tabs-placeholder")).not.toBeNull();
+    expect(f.history.state?.route.tab).toBeNull();
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -9033,6 +9211,11 @@ test("highlights words in padded Diff rows, distinguishes the caret occurrence a
     const backgrounds = () => [...content.querySelectorAll<HTMLElement>(".preview-words")].map(node => node.style.getPropertyValue("--preview-words"));
     expect(backgrounds().join().match(/48px 23px no-repeat/gu)).toHaveLength(3);
     expect(backgrounds().join()).not.toContain("--preview-selection-fill");
+    window.getSelection = () => ({
+      isCollapsed:false,rangeCount:1,
+      getRangeAt:() => ({commonAncestorContainer:content}),
+      toString:() => "file",
+    } as unknown as Selection);
     for (const index of [1,2]) {
       const {startContainer,startOffset} = matches[index]!;
       const text = startContainer.parentElement!.closest(".diff-text")!;
@@ -9041,6 +9224,12 @@ test("highlights words in padded Diff rows, distinguishes the caret occurrence a
       expect(backgrounds()[index-1]).toContain("--preview-selection-fill");
       expect(backgrounds().join().match(/48px 23px no-repeat/gu)).toHaveLength(3);
     }
+    const caret = files.previewCaret;
+    delete files.previewCaret;
+    await previewMatches.paint();
+    expect(backgrounds()).toHaveLength(1);
+    expect(backgrounds()[0]).not.toContain("--preview-selection-fill");
+    files.previewCaret = caret;
     const copy = () => {
       const setData = vi.fn();
       const event = Object.assign(new window.Event("copy",{bubbles:true,cancelable:true}),{clipboardData:{setData}});
@@ -9158,28 +9347,27 @@ test("pairs brackets within the same preview string without matching across synt
       } as unknown as Range;
     };
     vi.spyOn(document,"createRange").mockImplementation(createRange);
-    const files = f.files as typeof f.files & { placePreviewCaret(event:MouseEvent):void };
-    const clickAt = (target:HTMLElement,node:Text,offset:number) => {
+    const pressAt = (target:HTMLElement,node:Text,offset:number) => {
       Object.defineProperty(document,"caretPositionFromPoint",{configurable:true,value:() => ({offsetNode:node,offset})});
-      files.placePreviewCaret({target,detail:1,clientX:12,clientY:10} as unknown as MouseEvent);
+      target.dispatchEvent(Object.assign(new window.Event("mousedown",{bubbles:true}),{button:0,detail:1,clientX:12,clientY:10}));
       return [...(highlights.get("workspace-preview-bracket-pair") ?? [])];
     };
     const help = content.querySelector<HTMLElement>("#L2 .hljs-string")!;
     const text = help.firstChild as Text, opening = text.data.indexOf("[--force]"), closing = text.data.indexOf("]",opening);
-    const pair = clickAt(help,text,closing+1);
+    const pair = pressAt(help,text,closing+1);
     expect(pair.map(range => [range.toString(),range.startOffset])).toEqual([["]",closing],["[",opening]]);
     const caret = help.closest<HTMLElement>(".line")!.style;
     expect(caret.getPropertyValue("--preview-caret-height")).toBe("20px");
     expect(caret.getPropertyValue("--preview-caret-y")).toBe("1.5px");
     expect(f.files.querySelector<HTMLElement>(".workspace-preview-bracket-mark")!.style.top).toBe("34.5px");
-    expect(clickAt(help,text,opening).map(range => range.toString())).toEqual(["[","]"]);
+    expect(pressAt(help,text,opening).map(range => range.toString())).toEqual(["[","]"]);
     expect([...f.files.querySelectorAll<HTMLElement>(".workspace-preview-bracket-mark")].map(mark => mark.dataset.bracket)).toEqual(["[","]"]);
 
     const split = content.querySelector<HTMLElement>("#L4 .hljs-string")!;
-    expect(clickAt(split,split.firstChild as Text,2)).toEqual([]);
+    expect(pressAt(split,split.firstChild as Text,2)).toEqual([]);
     const code = content.querySelector<HTMLElement>("#L5 .line-text")!;
     const callEnd = code.lastChild as Text;
-    const codePair = clickAt(code,callEnd,callEnd.length);
+    const codePair = pressAt(code,callEnd,callEnd.length);
     expect(codePair.map(range => [range.toString(),range.startContainer.parentElement?.closest(".line")?.id])).toEqual([["(","L5"],[")","L7"]]);
   } finally { f.document.body.replaceChildren(); }
 });
@@ -10343,12 +10531,193 @@ test("updates scoped CSS rules for panel widths and releases the sheet when the 
   expect(document.adoptedStyleSheets).toHaveLength(0);
 });
 
+test("keeps the outgoing file tree interactive until the change tree is ready", async () => {
+  let finish!: (value: WorkspaceResponse) => void;
+  const f = client(null,"",undefined,async url => {
+    if (url.searchParams.get("api") === "changes" && url.searchParams.has("page")) {
+      return new Promise<WorkspaceResponse>(resolve => { finish = resolve; });
+    }
+    return {ok:true,json:async()=>({entries:[{name:"main.ts",path:"main.ts",directory:false}],total:1,page:0,totalPages:1})};
+  });
+  try {
+    const get = (selector:string) => f.document.querySelector<HTMLElement>(selector)!;
+    await vi.waitFor(() => expect(get(".tree-file")).not.toBeNull());
+    const row = get(".tree-file"), open = vi.fn();
+    Object.assign(f.files,{openListFile:open});
+    get('[data-list="changes"]').click();
+    expect(get(".tree-file")).toBe(row);
+    row.click();
+    expect(open.mock.calls[0]?.slice(0,2)).toEqual(["main.ts","files"]);
+    finish({ok:true,json:async()=>({entries:[],total:0,totalChanges:0,repository:true,page:0,totalPages:1})});
+    await vi.waitFor(() => expect(get(".file-navigation").textContent).toContain("没有尚未提交的改动"));
+    get('[data-list="files"]').click();
+    expect(get(".tree-file")).toBe(row);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("project search keeps visible paths clickable and updates matching rows in place on list switches", async () => {
+  const rows = ["main.ts","main.test.ts"].map(name => ({name,path:name,directory:false}));
+  const pending: ((value: WorkspaceResponse) => void)[] = [];
+  const f = client(null,"",undefined,async url => {
+    const changes = url.searchParams.get("api") === "changes";
+    if (changes && url.searchParams.has("query")) return new Promise<WorkspaceResponse>(resolve => pending.push(resolve));
+    return {ok:true,json:async()=>({entries:changes ? [] : rows,total:changes ? 0 : 2,totalChanges:1,repository:true,page:0,totalPages:1})};
+  });
+  const get = (selector:string) => f.document.querySelector<HTMLElement>(selector)!;
+  const result = {ok:true,json:async()=>({entries:[{...rows[0],worktree:"M"}]})};
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const input = get(".project-search-field input") as HTMLInputElement;
+    input.value = "main"; input.dispatchEvent(new f.document.defaultView!.Event("input"));
+    await vi.waitFor(() => expect(f.document.querySelectorAll(".search-path")).toHaveLength(2));
+    const row = get('.search-path[data-file-path="main.ts"]'), open = vi.fn();
+    Object.assign(f.files,{openListFile:open});
+    const Event = f.document.defaultView!.Event;
+    row.dispatchEvent(Object.assign(new Event("click",{bubbles:true,cancelable:true}),{ctrlKey:true}));
+    get('.search-path[data-file-path="main.test.ts"]').dispatchEvent(Object.assign(new Event("click",{bubbles:true,cancelable:true}),{shiftKey:true}));
+    expect(f.document.querySelectorAll(".search-path[aria-pressed=true]")).toHaveLength(2);
+    expect(open).not.toHaveBeenCalled();
+    get('[data-list="changes"]').click();
+    expect(get(".search-path")).toBe(row);
+    expect(get(".search-results-bar").textContent).toContain("2 个文件");
+    row.click();
+    expect(open.mock.calls[0]?.slice(0,2)).toEqual(["main.ts","files"]);
+    get('[data-list="files"]').click();
+    pending.shift()!(result);
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    expect(f.document.querySelectorAll(".search-path")).toHaveLength(2);
+    get('[data-list="changes"]').click();
+    pending.shift()!(result);
+    await vi.waitFor(() => expect(get(".change-file.search-path")).toBe(row));
+    expect(f.document.querySelectorAll(".search-path")).toHaveLength(1);
+    row.click();
+    expect(open.mock.calls[1]?.slice(0,2)).toEqual(["main.ts","changes"]);
+    get('[data-list="files"]').click();
+    expect(get(".tree-file.search-path")).toBe(row);
+    expect(f.document.querySelectorAll(".search-path")).toHaveLength(2);
+    get(".project-search-browse").click();
+    get('[data-list="changes"]').click();
+    get(".project-search-resume").click();
+    expect(get(".change-file.search-path").dataset.filePath).toBe("main.ts");
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("project search displays the first batch of changed lines without an empty intermediate list", async () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const batch = (path:string) => JSON.stringify({type:"row",row:{path,line:1,text:"foo",ranges:[[0,3]],offset:0}})+"\n";
+  const f = client(null,"",undefined,async url => {
+    if (url.searchParams.get("api") === "search") return url.searchParams.get("kind") === "changes"
+      ? new Response(new ReadableStream<Uint8Array>({start(controller) { stream = controller; }}))
+      : new Response(batch("file.ts")+'{"type":"done"}\n');
+    return {ok:true,json:async()=>({entries:[],total:0,totalChanges:0,page:0,totalPages:1,repository:true})};
+  });
+  try {
+    const get = (selector:string) => f.document.querySelector<HTMLElement>(selector)!;
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    get(".project-search-mode").click();
+    const input = get(".project-search-field input") as HTMLInputElement;
+    input.value = "foo"; input.dispatchEvent(new f.document.defaultView!.Event("input"));
+    input.dispatchEvent(Object.assign(new f.document.defaultView!.Event("keydown"),{key:"Enter"}));
+    await vi.waitFor(() => expect(get(".search-hit")).not.toBeNull());
+    const hit = get(".search-hit");
+    get('[data-list="changes"]').click();
+    expect(get(".search-hit")).toBe(hit);
+    stream.enqueue(new TextEncoder().encode(batch("diff.ts")));
+    await vi.waitFor(() => expect(get(".search-added")?.textContent).toContain("foo"));
+    const first = get(".search-hit");
+    stream.enqueue(new TextEncoder().encode(batch("more.ts")+'{"type":"done"}\n'));
+    stream.close();
+    await vi.waitFor(() => expect(f.document.querySelectorAll(".search-added")).toHaveLength(2));
+    expect(get(".search-hit")).toBe(first);
+    get('[data-list="files"]').click();
+    expect(get(".search-hit")).toBe(hit);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("shares path searches between files and changes even when switching before debounce", async () => {
+  const f = client(null,"",undefined,async url => {
+    const changes = url.searchParams.get("api") === "changes";
+    const entry = {name:"monitor.ts",path:changes ? "changed/monitor.ts" : "all/monitor.ts",directory:false};
+    return {ok:true,json:async()=>({entries:[entry],preloaded:[entry],total:1,totalChanges:1,page:0,totalPages:1,repository:true})};
+  });
+  const get = (selector:string) => f.document.querySelector<HTMLElement>(selector)!;
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const input = get(".project-search-field input") as HTMLInputElement;
+    input.value = "monitor"; input.dispatchEvent(new f.document.defaultView!.Event("input"));
+    get('[data-list="changes"]').click();
+    expect(input.value).toBe("monitor");
+    await vi.waitFor(() => expect(get(".search-path")?.textContent).toContain("changed/monitor.ts"));
+    get('[data-list="files"]').click();
+    await vi.waitFor(() => expect(get(".search-path")?.textContent).toContain("all/monitor.ts"));
+    get(".project-search-browse").click();
+    get('[data-list="changes"]').click();
+    expect(get(".project-search-resume").textContent).toContain("monitor");
+    get(".project-search-resume").click();
+    expect(get(".search-path").textContent).toContain("changed/monitor.ts");
+    get(".project-search-clear").click();
+    get('[data-list="files"]').click();
+    expect(input.value).toBe("");
+    expect(get(".search-results-bar")).toBeNull();
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("project search shares content options in both directions but keeps results scoped to each list", async () => {
+  const f = client(null,"",undefined,async url => {
+    if (url.searchParams.get("api") === "search") {
+      const row = {path:url.searchParams.get("kind")+".ts",line:2,text:"foo",ranges:[[0,3]],offset:0};
+      return new Response(JSON.stringify({type:"row",row})+"\n"+JSON.stringify({type:"done"})+"\n");
+    }
+    return {ok:true,json:async()=>({entries:[],total:0,totalChanges:0,page:0,totalPages:1,repository:true})};
+  });
+  const get = (selector:string) => f.document.querySelector<HTMLElement>(selector)!;
+  const fill = (selector:string,value:string) => {
+    const input = get(selector) as HTMLInputElement;
+    input.value = value; input.dispatchEvent(new f.document.defaultView!.Event("input")); return input;
+  };
+  const searches = () => f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "search")
+    .map(([url]) => Object.fromEntries(url.searchParams));
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    get(".project-search-mode").click();
+    for (const key of ["matchCase","wholeWord","regex"]) get('.project-search-options [data-key="'+key+'"]').click();
+    get(".project-search-advanced").click();
+    const include = fill('[aria-label="包含路径"]',"**/*.ts"), exclude = fill('[aria-label="排除路径"]',"tests/");
+    fill(".project-search-field input","f");
+    get('[data-list="changes"]').click();
+    expect(get(".search-results-bar").textContent).toContain("按 Enter");
+    expect(searches()).toHaveLength(0);
+    const input = fill(".project-search-field input","foo");
+    input.dispatchEvent(Object.assign(new f.document.defaultView!.Event("keydown"),{key:"Enter"}));
+    await vi.waitFor(() => expect(get(".search-group")?.textContent).toContain("changes.ts"));
+    const changes = get(".search-group");
+    get('[data-list="files"]').click();
+    expect(input.placeholder).toBe("搜索文件内容");
+    expect(input.value).toBe("foo");
+    expect(get(".project-search-filters").hidden).toBe(false);
+    expect([include.value,exclude.value]).toEqual(["**/*.ts","tests/"]);
+    await vi.waitFor(() => expect(get(".search-group")?.textContent).toContain("content.ts"));
+    get('[data-list="changes"]').click();
+    expect(input.placeholder).toBe("搜索增删行");
+    expect(get(".search-group")).toBe(changes);
+    const options = {query:"foo",matchCase:"1",wholeWord:"1",regex:"1",include:"**/*.ts",exclude:"tests/"};
+    expect(searches()).toMatchObject([{...options,kind:"changes"},{...options,kind:"content"}]);
+    get('.project-search-options [data-key="regex"]').click();
+    get('[data-list="files"]').click();
+    await vi.waitFor(() => expect(get(".search-group")?.textContent).toContain("content.ts"));
+    expect(searches().at(-1)).toMatchObject({kind:"content",query:"foo",wholeWord:"1"});
+    expect(searches().at(-1)).not.toHaveProperty("regex");
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("project search streams grouped matches, tracks scope options and reuses one preview", async () => {
   const f = client(null, "", undefined, async url => {
     if (url.searchParams.get("api") === "search") {
       const rows = [
         {type:"row",row:{path:"src/a.ts",line:3,text:"foo foo",ranges:[[0,3],[4,7]],offset:0}},
         {type:"row",row:{path:"src/b.ts",line:3,text:"const\titem = foo + foo;",ranges:[[83,86],[89,92]],offset:70}},
+        {type:"row",row:{path:"src/c.ts",line:4,text:"foo",ranges:[[0,3]],offset:0}},
+        {type:"row",row:{path:"src/d.ts",line:5,text:"foo",ranges:[[0,3]],offset:0}},
       ];
       return new Response([...rows,{type:"done"}].map(row => JSON.stringify(row)+"\n").join(""));
     }
@@ -10358,7 +10727,12 @@ test("project search streams grouped matches, tracks scope options and reuses on
   try {
     await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
     expect(get(".project-search-options").hidden).toBe(true);
-    get(".project-search-mode").click();
+    const modeButton = get(".project-search-mode");
+    expect(modeButton.dataset.tooltip).toBe("切换到内容搜索");
+    expect(modeButton.getAttribute("aria-label")).toBe("切换到内容搜索");
+    modeButton.click();
+    expect(modeButton.dataset.tooltip).toBe("切换到文件搜索");
+    expect(modeButton.getAttribute("aria-label")).toBe("切换到文件搜索");
     get(".project-search-advanced").click();
     const include = get(".project-search-filters input") as HTMLInputElement;
     include.value = "src/"; include.dispatchEvent(new f.document.defaultView!.Event("input"));
@@ -10368,8 +10742,14 @@ test("project search streams grouped matches, tracks scope options and reuses on
     const input = get(".file-search input") as HTMLInputElement;
     input.value = "foo"; input.dispatchEvent(new f.document.defaultView!.Event("input"));
     input.dispatchEvent(Object.assign(new f.document.defaultView!.Event("keydown"),{key:"Enter"}));
-    await vi.waitFor(() => expect(get(".search-results-bar")?.textContent).toContain("2 个文件，4 处匹配"));
-    expect(f.document.querySelectorAll(".search-hit mark")).toHaveLength(4);
+    await vi.waitFor(() => expect(get(".search-results-bar")?.textContent).toContain("4 个文件，6 处匹配"));
+    expect(f.document.querySelectorAll(".search-group[open]")).toHaveLength(4);
+    expect(f.document.querySelectorAll(".search-hit mark")).toHaveLength(6);
+    const select = (name:string,mods:object) => get('.search-group summary[data-file-path="src/'+name+'.ts"]')
+      .dispatchEvent(Object.assign(new f.document.defaultView!.Event("click",{bubbles:true,cancelable:true}),mods));
+    expect(select("a",{ctrlKey:true})).toBe(false);
+    expect(select("c",{shiftKey:true})).toBe(false);
+    expect(f.document.querySelectorAll(".search-group summary[aria-pressed=true]")).toHaveLength(3);
     const [url, init] = f.fetcher.mock.calls.find(([url]) => url.searchParams.get("api") === "search")!;
     expect(init?.credentials).toBe("same-origin");
     expect(Object.fromEntries(url.searchParams)).toMatchObject({kind:"content",query:"foo",include:"src/",matchCase:"1"});
@@ -10469,7 +10849,8 @@ test("a pending path search can finish behind the tree without displacing it or 
     await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
     expect(get(".file-navigation")).toBe(tree);
     get('[data-list="changes"]').click();
-    expect(get(".project-search-resume").hidden).toBe(true);
+    expect(get(".project-search-resume").hidden).toBe(false);
+    expect(get(".project-search-resume").textContent).toContain("main");
     get('[data-list="files"]').click();
     expect(get(".project-search-resume").hidden).toBe(false);
     get(".project-search-resume").click();

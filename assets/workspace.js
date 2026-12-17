@@ -664,7 +664,9 @@
       if (!['file','diff'].includes(tab?.kind) || files.renderedKey !== tab.key || !content.clientHeight
         || (!search && content.classList.contains('workspace-line-selection'))) { this.clear(); return; }
       const selection = window.getSelection();
-      const selected = files.hasPreviewSelection() ? (files.previewWordRange() ?? selection).toString().replace(/\r\n?/gu,'\n') : '';
+      // A press inside an existing selection moves the caret before the browser clears the old range.
+      const selected = !files.previewCaret && files.hasPreviewSelection()
+        ? (files.previewWordRange() ?? selection).toString().replace(/\r\n?/gu,'\n') : '';
       const word = search || selected ? undefined : this.word;
       const query = search?.query || selected || word;
       if (!query || !search && !query.trim()) { this.clear(); return; }
@@ -1387,6 +1389,18 @@
         this.showReferenceStatus(undefined,line ? '已复制文件路径和行号' : '已复制文件路径');
       } catch { this.showReferenceStatus('复制失败。'); }
     }
+    referenceActions(reference,task,selection) {
+      const label = reference.files ? '引用 '+reference.files.length+' 个文件'
+        : reference.sessionId ? '引用该会话' : reference.commitId ? '引用该提交' : reference.url ? '引用该网页'
+        : selection ? '引用该选区' : reference.directory ? '引用该路径' : '引用该文件';
+      return [
+        ['quote',label,() => this.addReference(reference,task)],
+        ['annotation','添加批注',point => {
+          if (!task || task !== this.app.sessions?.annotationTask()) { this.showReferenceStatus('当前任务已切换或无法输入消息。'); return; }
+          this.openEditor({...(selection ?? {content:this.app,point}),task,annotation:reference});
+        }],
+      ];
+    }
     referenceContext = event => {
       const task = this.app.sessions?.annotationTask();
       const files = this.app.filesPanel, target = event.target;
@@ -1397,10 +1411,12 @@
       const directoryControl = target.closest('[data-reference-directory]');
       const inPreview = !files.hidden && files.renderedKey === files.activeKey && files.content.contains(target);
       if (!task && !inPreview && !contextTab && !directoryRow && !fileRow) return;
-      let reference, trigger, location, revealEntry;
+      let reference, trigger, location, revealEntry, selection;
       if (fileRow && !fileRow.disabled) {
         revealEntry = fileRow.dataset.filePath;
-        reference = fileReference(files.previewRoot(files.explorerDirectory),fileRow.dataset.filePath,fileRow.dataset.originalPath);
+        const root = files.previewRoot(files.explorerDirectory);
+        const sources = files.contextFileRows(fileRow).map(row => fileReference(root,row.dataset.filePath,row.dataset.originalPath));
+        if (sources.length && sources.every(Boolean)) reference = sources.length === 1 ? sources[0] : {files:sources};
         trigger = fileRow;
       } else if (directoryRow) {
         const {directory,filterDirectory} = directoryRow.parentElement.dataset;
@@ -1419,17 +1435,14 @@
           if (reference) reference.anchor = draftDiffSource(tab,directory);
           if (inPreview && reference) {
             location = previewFileLocation(target,reference);
-            const selection = this.selection();
-            if (selection?.tab === tab) reference = this.selectionReference(selection) ?? reference;
+            const selected = this.selection();
+            const excerpt = selected?.tab === tab && this.selectionReference(selected);
+            if (excerpt) { reference = excerpt; selection = selected; }
           }
         }
         trigger = tabRow?.querySelector('[role=tab]') ?? files.content;
       }
-      const items = [];
-      if (task && reference) {
-        const label = reference.url ? '引用该网页' : reference.quote ? '引用该选区' : reference.directory ? '引用该路径' : '引用该文件';
-        items.push(['quote',label,() => this.addReference(reference,task)]);
-      }
+      const items = task && reference ? this.referenceActions(reference,task,selection) : [];
       const sessions = this.app.sessions;
       if (revealEntry && sessions?.csrf && sessions.fileManager && files.treeApi) {
         const url = new URL(files.treeApi), workspace = url.pathname + url.search;
@@ -1473,7 +1486,7 @@
         const button = element('button'); button.type = 'button'; button.setAttribute('role','menuitem');
         button.append(typeof name === 'string' ? icon(name) : name,element('span',label));
         if (shortcut) button.append(element('kbd',shortcut));
-        if (action) button.onclick = () => { this.closeReferenceMenu(true); action(); };
+        if (action) button.onclick = () => { this.closeReferenceMenu(true); action(point); };
         else button.disabled = true;
         return button;
       });
@@ -1548,11 +1561,12 @@
       this.entry = entry;
       this.editorWidth = 220;
       this.input.value = entry.note ?? '';
+      this.input.placeholder = entry.annotation?.files ? '给 '+entry.annotation.files.length+' 个文件添加批注…' : '写批注…';
       this.form.setAttribute('aria-label',entry.id ? '编辑批注' : '添加批注');
       const action = entry.id ? '保存批注' : '添加到聊天';
       this.submit.setAttribute('aria-label',action); this.submit.dataset.tooltip = action;
       if (entry.codeRows) this.app.filesPanel.renderPreviewLine();
-      this.highlight('workspace-annotation-selection',entry.codeRows?.map(row => row.range) ?? [entry.range]);
+      this.highlight('workspace-annotation-selection',entry.codeRows?.map(row => row.range) ?? (entry.range ? [entry.range] : []));
       this.hideMarkActions();
       this.hideOffer(); this.form.hidden = false;
       this.grow(); this.input.focus({preventScroll:true});
@@ -1572,7 +1586,7 @@
       const note = this.input.value.trim(), entry = this.entry;
       if (!entry || !note) return;
       const annotation = entry.id ? undefined : {...entry.annotation,note};
-      if (annotation?.quote.length > 100_000) { this.finish('选中的文字过长，请缩小选区后再添加批注。'); return; }
+      if (annotation?.quote?.length > 100_000) { this.finish('选中的文字过长，请缩小选区后再添加批注。'); return; }
       const sessions = this.app.sessions;
       const error = entry.id ? sessions.editAnnotation(entry.id,note,entry.task) : sessions.addAnnotation(annotation,entry.task);
       this.finish(error);
@@ -1586,7 +1600,7 @@
     finish(error) {
       if (!error) {
         const selection = window.getSelection();
-        if (selection?.rangeCount && this.entry && sameRange(selection.getRangeAt(0),this.entry.range)) selection.removeAllRanges();
+        if (selection?.rangeCount && this.entry?.range && sameRange(selection.getRangeAt(0),this.entry.range)) selection.removeAllRanges();
         this.cancel(); return;
       }
       this.status.textContent = error; this.grow();
@@ -1607,7 +1621,7 @@
       if (task !== this.draftTask) this.hideMarkActions();
       this.draftTask = task;
       this.draftMarks = attachments.flatMap(({id,annotation,reference}) => {
-        if (annotation?.anchor) return [{...annotation,id}];
+        if (annotation?.anchor && annotation.quote !== undefined) return [{...annotation,id}];
         if (reference?.quote && (reference.anchor?.text || reference.path || reference.turn)) return [{...reference,id,isReference:true}];
         return [];
       });
@@ -1672,12 +1686,13 @@
     position(node,selection,editing,anchor) {
       const {content,range,codeRows,gutterRow} = selection, bounds = content.getBoundingClientRect();
       const viewport = window.visualViewport, gap = 5;
+      const margin = selection.point ? gap : 0;
       const leftEdge = viewport?.offsetLeft || 0, topEdge = viewport?.offsetTop || 0;
       const rightEdge = leftEdge+(viewport?.width || document.documentElement.clientWidth);
       const bottomEdge = topEdge+(viewport?.height || document.documentElement.clientHeight);
       const first = codeRows?.[0], last = codeRows?.at(-1);
       const contentLeft = bounds.left+content.clientLeft, contentTop = bounds.top+content.clientTop;
-      let minLeft = Math.max(contentLeft,leftEdge), maxRight = Math.min(contentLeft+content.clientWidth,rightEdge);
+      let minLeft = Math.max(contentLeft,leftEdge+margin), maxRight = Math.min(contentLeft+content.clientWidth,rightEdge-margin);
       if (editing && first) {
         const scroll = first.source.closest('.workspace-code-scroll');
         const padding = parseFloat(window.getComputedStyle?.(first.source)?.paddingInlineStart) || 0;
@@ -1685,11 +1700,14 @@
         minLeft = Math.max(minLeft+gap,gutterEdge+gap,first.source.getBoundingClientRect().left+padding);
         maxRight -= gap;
       }
-      const minTop = Math.max(contentTop,topEdge), maxBottom = Math.min(contentTop+content.clientHeight,bottomEdge);
+      const minTop = Math.max(contentTop,topEdge+margin), maxBottom = Math.min(contentTop+content.clientHeight,bottomEdge-margin);
       if (maxRight <= minLeft || maxBottom <= minTop) { node.hidden = true; return; }
       const lineStart = !editing && last && coversCodeRows(codeRows);
       let rect;
-      if (gutterRow) {
+      if (selection.point) {
+        const {x,y} = selection.point;
+        rect = {left:x,top:y,bottom:y};
+      } else if (gutterRow) {
         const {left} = last.source.getBoundingClientRect(), {top,bottom} = gutterRow.getBoundingClientRect();
         rect = {left,top,bottom};
         if (!editing && (bottom <= minTop || top >= maxBottom)) { node.hidden = true; return; }
@@ -3615,11 +3633,11 @@
           const selected = title.dataset.diffSide === side;
           return [marker,(selected?'取消':'设为')+' Diff '+label,() => this.files.markDiffCommit(side,selected?undefined:title.commit)];
         });
-        if (task) actions.push(['quote','引用该提交',() => {
+        if (task) {
           const entry = title.commit, timestamp = commitTime(entry);
-          app.annotations.addReference({commitId:entry.id,repository:this.files.treeRoot,title:commitTitle(entry),
-            author:entry.author,committedAt:timestamp === undefined ? undefined : new Date(timestamp).toISOString(),refs:commitRefs(entry)},task);
-        }]);
+          actions.push(...app.annotations.referenceActions({commitId:entry.id,repository:this.files.treeRoot,title:commitTitle(entry),
+            author:entry.author,committedAt:timestamp === undefined ? undefined : new Date(timestamp).toISOString(),refs:commitRefs(entry)},task));
+        }
         app.annotations.showReferenceMenu(event,title,actions);
       };
       const content = element('div',undefined,'git-graph-files');
@@ -3826,6 +3844,10 @@
       document.addEventListener('selectionchange',this.previewSelectionChanged);
       document.addEventListener('copy',this.copyPreviewWord);
       this.content.addEventListener('pointerdown',this.beginPreviewLineSelection);
+      this.content.addEventListener('mousedown',event => {
+        if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (!event.target.closest('a,'+codeGutter)) this.placePreviewCaret(event,true);
+      });
       this.content.onclick = event => {
         if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
         const gutter = event.target.closest(codeGutter), row = gutter && previewCodeLine(gutter);
@@ -3839,6 +3861,7 @@
         }
         const link = event.target.closest('a');
         if (!link) {
+          if (event.detail === 1 && this.previewCaret) return;
           // Chromium collapses an existing selection after dispatching a click inside it.
           if (event.detail === 1 && this.hasPreviewSelection()) {
             window.requestAnimationFrame(() => {
@@ -3867,8 +3890,8 @@
         this.selectPreviewLines(row,row);
         this.closest('agentbot-workspace').annotations?.selectionChanged();
       };
-      this.navigationViews = new Map([['files',this.createNavigationView(this.navigation)]]);
       this.projectSearch = new WorkspaceProjectSearchUI(this,searchBox,{element,icon,iconControl,fileIcon,textRange});
+      this.navigationViews = new Map([['files',this.createNavigationView(this.navigation)]]);
       this.addEventListener('click',this.keepTreeRow,true);
       this.addEventListener('mousedown',this.startTreeToggle,true);
       this.addEventListener('keydown',this.clearTreePointerFocus,true);
@@ -3928,7 +3951,7 @@
       const editing = rows && this.content.contains(rows[0].source);
       let line = this.previewLine;
       if (editing) line = rows.length === 1 && coversCodeRows(rows) ? rows[0].source.parentElement : undefined;
-      this.content.classList.toggle('workspace-line-selection',Boolean(line && (editing || this.hasPreviewSelection())));
+      this.content.classList.toggle('workspace-line-selection',Boolean(line && (editing || !this.previewCaret && this.hasPreviewSelection())));
       if (this.highlightedPreviewLine === line) return;
       this.highlightedPreviewLine?.classList.remove('workspace-anchor');
       this.highlightedPreviewLine?.gutterLine?.classList.remove('workspace-anchor');
@@ -4000,10 +4023,10 @@
       const backward = Boolean(anchor.compareDocumentPosition(focus) & window.Node.DOCUMENT_POSITION_PRECEDING);
       selection.setBaseAndExtent(first,backward ? first.childNodes.length : 0,last,backward ? 0 : last.childNodes.length);
     }
-    placePreviewCaret(event) {
+    placePreviewCaret(event, onPress = false) {
       this.clearPreviewCaret();
       const selection = window.getSelection();
-      if (!selection?.isCollapsed || event.detail > 1 || this.renderedKey !== this.activeKey
+      if (!selection || (!onPress && !selection.isCollapsed) || event.detail > 1 || this.renderedKey !== this.activeKey
         || event.target.closest('button,input,select,textarea,summary,img,svg,.diff-number')) return;
       const codeLine = event.target.closest('.code .line'), pre = event.target.closest('pre.code'), markdown = event.target.closest('.markdown-body');
       if (!pre && !markdown) return;
@@ -4024,8 +4047,11 @@
       if (!line || (!text && (!(pre ?? markdown)?.contains(line) || !line.contains(event.target)))) return;
       const tab = this.tabs.get(this.activeKey);
       if (tab) tab.focusedLine = codeLine?.id ? '#'+codeLine.id : '';
-      this.content.focus({preventScroll:true});
-      selection.removeAllRanges(); selection.addRange(range);
+      // Let the browser position the native selection on mousedown so dragging and double-clicking still work.
+      if (!onPress) {
+        this.content.focus({preventScroll:true});
+        selection.removeAllRanges(); selection.addRange(range);
+      }
       this.previewCaret = {line,range,text};
       const root = text ?? event.target.closest('code') ?? line;
       const offset = previewCaretOffset(root,range);
@@ -4392,7 +4418,7 @@
         view.generation = ++this.navigationSequence;
         for (const observer of view.observers) observer.disconnect();
       }
-      const node = this.navigation.cloneNode(false); this.navigation.replaceWith(node); this.navigation = node;
+      const node = this.navigation.cloneNode(false); this.showNavigation(node);
       this.navigationViews = new Map([[mode,this.createNavigationView(node)]]);
       this.listScrollTop = 0; this.search.value = ''; this.applyChangesMetadata({totalChanges:0});
       if (!this.activeKey && this.directoryPanel) this.showExplorerEmpty();
@@ -4446,17 +4472,90 @@
     }
     queuePersist() { const app = this.closest('agentbot-workspace'); if (app?.filesPanel === this) app.queuePersist(); }
     pathKey(value) { return projectPath(value,this.treeRoot); }
+    visibleFileRows(scope) {
+      return [...scope.querySelectorAll('[data-file-path]')].filter(row => !row.disabled &&
+        !row.closest('details[data-directory]:not([open]),details[data-filter-directory]:not([open])'));
+    }
+    clearFileSelection() {
+      const scope = this.fileSelection?.scope;
+      if (!scope) return;
+      if (scope.classList.contains('has-file-selection')) {
+        for (const row of scope.querySelectorAll('[data-file-path][aria-pressed]')) row.removeAttribute('aria-pressed');
+        scope.classList.remove('has-file-selection');
+      }
+      this.fileSelection = undefined;
+    }
+    selectFileRow(row,event) {
+      const scope = row.closest('.navigation-tree,.project-results');
+      if (!scope) return false;
+      const path = row.dataset.filePath, toggle = event.ctrlKey || event.metaKey;
+      if (!toggle && !event.shiftKey) {
+        const text = window.getSelection();
+        if (event.detail > 0 && text && !text.isCollapsed && text.containsNode(row,true)) return true;
+        this.clearFileSelection();
+        this.fileSelection = {scope,anchor:path,paths:new Set([path])};
+        return false;
+      }
+      event.preventDefault();
+      if (scope !== this.fileSelection?.scope) this.clearFileSelection();
+      const selection = this.fileSelection ??= {scope,paths:new Set()};
+      if (event.shiftKey) {
+        const rows = this.visibleFileRows(scope);
+        const to = rows.indexOf(row);
+        if (to < 0) return true;
+        const anchor = rows.find(item => item.dataset.filePath === selection.anchor)
+          || rows.find(item => item.classList.contains('is-current-file')) || row;
+        selection.anchor = anchor.dataset.filePath;
+        const from = rows.indexOf(anchor);
+        if (!toggle) selection.paths.clear();
+        for (let i = Math.min(from,to); i <= Math.max(from,to); i++) selection.paths.add(rows[i].dataset.filePath);
+      } else {
+        selection.anchor = path;
+        if (!selection.paths.delete(path)) selection.paths.add(path);
+      }
+      this.paintFileSelection();
+      row.focus({preventScroll:true});
+      return true;
+    }
+    paintFileSelection() {
+      const {scope,paths} = this.fileSelection;
+      if (!scope.isConnected) { this.clearFileSelection(); return; }
+      scope.classList.toggle('has-file-selection',paths.size > 0);
+      for (const row of scope.querySelectorAll('[data-file-path]')) {
+        if (paths.has(row.dataset.filePath)) row.setAttribute('aria-pressed','true');
+        else row.removeAttribute('aria-pressed');
+      }
+    }
+    contextFileRows(row) {
+      const selection = this.fileSelection;
+      if (!selection?.scope.contains(row) || !selection.paths.has(row.dataset.filePath)) {
+        this.clearFileSelection();
+        return [row];
+      }
+      if (selection.paths.size === 1) return [row];
+      return this.visibleFileRows(selection.scope).filter(item => selection.paths.has(item.dataset.filePath));
+    }
     startTreeToggle = event => {
       if (event.button !== 0) return;
+      if ((event.shiftKey || event.ctrlKey || event.metaKey) && event.target.closest('.file-navigation [data-file-path]')) {
+        event.preventDefault();
+        return;
+      }
       const summary = event.target.closest('summary'); if (!summary || !this.navigation.contains(summary)) return;
       this.clearTreePointerFocus(); summary.classList.add('is-pointer-focused');
       summary.focus({preventScroll:true}); event.preventDefault();
     };
     clearTreePointerFocus = event => {
+      if (event?.key === 'Escape' && event.target.closest('.file-navigation') && this.fileSelection) {
+        this.clearFileSelection();
+        event.preventDefault(); event.stopPropagation();
+        return;
+      }
       if (event && !['Tab','Enter',' ','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
       for (const summary of this.navigation.querySelectorAll('summary.is-pointer-focused')) summary.classList.remove('is-pointer-focused');
     };
     keepTreeRow = event => {
+      if (event.target.matches('.file-navigation,.navigation-tree,.project-results')) this.clearFileSelection();
       const summary = event.target.closest('summary'); if (!summary || !this.navigation.contains(summary)) return;
       this.reserveTreeScroll(this.navigation.scrollTop);
     };
@@ -4471,9 +4570,12 @@
       if (tree) tree.style.minHeight = top > 0 ? 'calc(100% + '+top+'px)' : '';
     }
     createNavigationView(node) {
+      const search = this.projectSearch;
       return {
         node,scrollTop:0,pending:0,ready:false,expanded:new Set(),pages:new Map(),restorePages:new Map(),observers:new Set(),directories:new Map(),
-        get activeQuery() { return this.searchOptions?.browsing ? '' : this.query; },
+        get query() { return search.query; },
+        get activeQuery() { return search.options.browsing ? '' : search.query; },
+        get resultsNode() { return this.filterNode ??= this.node.cloneNode(false); },
         get listScrollTop() { return (this.activeQuery ? this.filterScrollTop : this.scrollTop) || 0; }
       };
     }
@@ -4482,28 +4584,38 @@
       if (!view) { view = this.createNavigationView(this.navigation.cloneNode(false)); this.navigationViews.set(mode,view); }
       return view;
     }
-    restoreTrees(trees) {
+    restoreTrees(trees,selectedMode = this.listMode) {
+      const selected = trees[selectedMode];
+      this.projectSearch.query = selected?.query || '';
+      this.projectSearch.options = {...selected?.searchOptions};
+      this.projectSearch.waitForEnter = false;
       for (const mode of ['files','changes']) {
         const saved = trees[mode], view = this.navigationViews.get(mode) || (saved ? this.navigationView(mode) : undefined); if (!view) continue;
         const expanded = new Set(saved?.expanded || []);
         const changed = [...view.expanded].some(path => !expanded.has(path)) || [...expanded].some(path => !view.expanded.has(path));
         const pages = new Map(conserveData() ? [] : saved?.pages || []), needsPages = [...pages].some(([entry,count]) => count > (view.pages.get(entry) || 0));
         view.expanded = expanded; view.restorePages = pages; view.scrollTop = saved?.scrollTop || 0;
-        view.searchOptions = {...saved?.searchOptions};
-        view.filterScrollTop = saved?.filterScrollTop || 0; view.filterCollapsed = new Set(saved?.filterCollapsed || []);
+        const results = saved?.query === view.query ? saved : undefined;
+        view.filterQuery = undefined;
+        view.filterScrollTop = results?.filterScrollTop || 0; view.filterCollapsed = new Set(results?.filterCollapsed || []);
         for (const details of view.node.querySelectorAll('details[data-directory]')) details.open = expanded.has(details.dataset.directory);
         for (const details of view.filterNode?.querySelectorAll('details[data-filter-directory]') || []) details.open = !view.filterCollapsed.has(details.dataset.filterDirectory);
         if (view.ready && (changed || needsPages)) this.loadNavigation(mode);
-        if ((view.query || '') !== (saved?.query || '')) { view.query = saved?.query || ''; if (view.query && !view.filterNode) view.filterNode = view.node.cloneNode(false); }
       }
+    }
+    showNavigation(node) {
+      const visible = this.outgoingTree?.node || this.navigation;
+      if (visible !== node) { this.clearFileSelection(); visible.replaceWith(node); }
+      this.outgoingTree = undefined;
+      this.navigation = node;
     }
     selectList(mode, record = true) {
       const apply = () => {
         if (mode === this.listMode) {
           this.gitGraph.sync();
           this.syncDiffRange();
-          const view = this.navigationView(mode), node = view.activeQuery ? view.filterNode : view.node;
-          if (this.navigation !== node) { this.navigation.replaceWith(node); this.navigation = node; }
+          const view = this.navigationView(mode), node = view.activeQuery ? view.resultsNode : view.node;
+          if (this.navigation !== node) this.showNavigation(node);
           this.projectSearch.sync(); this.search.value = view.query || ''; if (view.activeQuery && view.filterQuery !== view.query) this.filterNavigation(mode);
           if (this.treeApi && !view.ready && !view.pending) this.loadNavigation(mode);
           return;
@@ -4512,11 +4624,16 @@
         if (!previous.activeQuery) previous.scrollTop = this.listScrollTop;
         this.projectSearch.cancel();
         const view = this.navigationView(mode);
-        const node = view.activeQuery ? view.filterNode : view.node;
-        this.navigation.replaceWith(node); this.navigation = node; this.listMode = mode; this.projectSearch.sync(); this.search.value = view.query || '';
+        const node = view.activeQuery ? view.resultsNode : view.node;
+        if (this.treeApi && !view.activeQuery && !view.ready && previous.ready && this.navigation === previous.node) {
+          this.outgoingTree = previous;
+          this.navigation = node;
+        } else this.showNavigation(node);
+        this.listMode = mode; this.projectSearch.sync(); this.search.value = view.query || '';
         this.gitGraph.sync();
         this.syncDiffRange();
-        if (view.activeQuery && view.filterQuery !== view.query) this.filterNavigation(mode);
+        if (view.activeQuery && view.filterQuery !== view.query) void this.projectSearch.run(mode,false,previous);
+        else if (view.activeQuery) this.projectSearch.restorePaths(node,previous);
         this.navigationGeneration = view.generation; this.listScrollTop = view.listScrollTop;
         if (!this.hasAttribute('data-explorer-preview')) this.dataset.view = 'list';
         for (const button of this.querySelectorAll('[data-list]')) button.setAttribute('aria-pressed',String(button.dataset.list === mode));
@@ -4647,12 +4764,14 @@
       }
       for (const [entry,items] of view.directoryCache) view.directoryCache.set(entry,{...data,preloaded:undefined,entries:items.sort((a,b) => Number(b.directory)-Number(a.directory) || a.name.localeCompare(b.name,undefined,{numeric:true})),total:items.length,page:0,totalPages:1});
     }
-    createFileButton(item, mode) {
-      const changed = mode === 'changes', button = element('button',undefined,changed?'change-file':'tree-file');
+    createFileButton(item, mode, button = element('button')) {
+      const changed = mode === 'changes';
+      button.className = changed ? 'change-file' : 'tree-file';
       button.dataset.filePath = item.path;
       if (item.originalPath) button.dataset.originalPath = item.originalPath;
+      else delete button.dataset.originalPath;
       const name = element('span',item.name,changed?'tree-file-name change-name':'tree-file-name');
-      button.append(fileIcon(item.path),name);
+      button.replaceChildren(button.firstElementChild || fileIcon(item.path),name);
       const title = item.originalPath ? item.originalPath+' → '+item.path : item.path;
       button.dataset.tooltip = item.error || title; button.disabled = item.blocked;
       if (!item.error && !item.originalPath) button.dataset.tooltipOverflow = ':scope > span:first-of-type';
@@ -4664,12 +4783,12 @@
         metadata.append(stats,status); button.setAttribute('aria-label',title+' · '+status.dataset.tooltip+' · '+stats.dataset.tooltip); button.append(metadata);
       }
       button.onclick = event => {
-        const selection = window.getSelection();
-        if (event.detail > 0 && selection && !selection.isCollapsed && selection.containsNode(button,true)) return;
+        if (this.selectFileRow(button,event)) return;
         this.openListFile(item.path,mode,item.originalPath,undefined,this.activeKey);
       }; return button;
     }
     updateCurrentFile() {
+      if (this.fileSelection?.scope.classList.contains('has-file-selection')) this.paintFileSelection();
       const tab = this.tabs.get(this.activeKey);
       const hasFile = tab && ['file','diff'].includes(tab.kind) && !absoluteFilePath(tab.path);
       const path = hasFile && tab.source === (this.explorerDirectory || undefined) ? tab.path : undefined;
@@ -4850,26 +4969,30 @@
     }
     setFilter(query,immediate = false,scope = false) {
       const view = this.navigationView(this.listMode);
+      this.clearFileSelection();
       if (!view.activeQuery) this.saveScroll();
       this.projectSearch.cancel();
       const options = this.projectSearch.options, content = options.content;
       if (options.browsing) { options.browsing = false; this.projectSearch.sync(); }
-      view.query = content && query.trim() ? query : query.trim();
-      view.filterQuery = undefined;
-      view.filterScrollTop = 0; view.filterCollapsed = new Set();
+      this.projectSearch.query = content && query.trim() ? query : query.trim();
+      this.projectSearch.waitForEnter = content && view.query.length === 1 && !immediate;
+      for (const list of this.navigationViews.values()) {
+        list.filterQuery = undefined;
+        list.filterScrollTop = 0; list.filterCollapsed = new Set();
+      }
       if (!view.query) {
-        if (this.navigation !== view.node) this.navigation.replaceWith(view.node);
-        this.navigation = view.node; this.navigation.scrollTop = view.scrollTop; this.listScrollTop = view.scrollTop;
+        this.showNavigation(view.node);
+        this.navigation.scrollTop = view.scrollTop; this.listScrollTop = view.scrollTop;
         if (this.liveReady) this.resumeDirtyDirectories();
       } else {
-        view.filterNode ??= view.node.cloneNode(false);
-        if (this.navigation !== view.filterNode) { this.navigation.replaceWith(view.filterNode); this.navigation = view.filterNode; }
-        view.filterNode.scrollTop = this.listScrollTop = 0;
-        const wait = content && view.query.length === 1 && !immediate;
-        view.filterNode.replaceChildren(this.projectSearch.resultBar(this.listMode,element('span',wait?'按 Enter 开始搜索':'正在搜索…')));
-        if (wait) view.filterQuery = view.query;
-        else if (immediate) void this.filterNavigation(this.listMode);
-        else this.searchTimer = setTimeout(() => this.filterNavigation(this.listMode),content || scope ? 400 : 120);
+        const node = view.resultsNode;
+        this.showNavigation(node);
+        node.scrollTop = this.listScrollTop = 0;
+        if (immediate || this.projectSearch.waitForEnter) void this.filterNavigation(this.listMode);
+        else {
+          node.replaceChildren(this.projectSearch.resultBar(this.listMode,element('span','正在搜索…')));
+          this.searchTimer = setTimeout(() => this.filterNavigation(this.listMode),content || scope ? 400 : 120);
+        }
       }
       this.queuePersist();
     }
@@ -4938,6 +5061,7 @@
           view.restorePages.delete(entry);
         }
         const loads = this.renderDirectory(view,directory,mode,expandChain);
+        if (rootPage && this.outgoingTree && this.navigation === view.node) this.showNavigation(view.node);
         if (restore) loads.push(this.loadDirectory(container,entry,next,generation,mode));
         if (expandChain) loads.push(this.expandSingleDirectory(container));
         await Promise.all(loads);
@@ -4946,6 +5070,7 @@
         if (current()) {
           if (mode === 'changes' && rootPage && !directory.records.length) this.showChangesCountError(error);
           this.directoryFailure(view,directory,error,() => this.loadDirectory(container,entry,page,generation,mode,expandChain,true));
+          if (rootPage && this.outgoingTree && this.navigation === view.node) this.showNavigation(view.node);
         }
       } finally { clearTimeout(timer); loading?.remove(); view.pending--; directory.pending--; }
     }
@@ -6360,6 +6485,14 @@
       this.saveTreeScroll();
     }
     saveTreeScroll() {
+      if (this.outgoingTree) {
+        this.outgoingTree.scrollTop = this.outgoingTree.node.scrollTop;
+        return;
+      }
+      if (this.projectSearch.pendingResults?.node === this.navigation) {
+        this.projectSearch.pendingResults.previous.filterScrollTop = this.navigation.scrollTop;
+        return;
+      }
       const view = this.navigationViews.get(this.listMode);
       if (view.ready && this.navigation.clientHeight > 0) {
         if (view.activeQuery) this.listScrollTop = view.filterScrollTop = this.navigation.scrollTop;
@@ -6367,6 +6500,7 @@
       }
     }
     restoreTreeScroll() {
+      if (this.projectSearch.pendingResults?.node === this.navigation) return;
       if (this.navigation.clientHeight > 0) {
         const view = this.navigationView(this.listMode);
         if (view.clampRestoredScroll && this.navigation === view.node) {
@@ -6527,7 +6661,7 @@
     }
     updateDiffNavigation() {
       if (!this.diffControls || this.content.clientHeight === 0) return;
-      const tab = this.tabs.get(this.activeKey), blocks = this.renderedKey === this.activeKey ? this.diffBlocks : [];
+      const tab = this.tabs.get(this.activeKey), blocks = tab && this.renderedKey === tab.key ? this.diffBlocks : [];
       if (!blocks.length) { this.diffControls.previous.disabled = this.diffControls.next.disabled = true; return {blocks,previous:-1,next:-1}; }
       const top = this.content.scrollTop, positions = this.diffBlockScrollTops(blocks);
       let previous = -1, next = -1;
@@ -6625,8 +6759,10 @@
         }
       } else {
         this.cancelSourceWindow();
-        this.tabController?.abort(); this.generation++; this.activeKey = this.renderedKey = undefined;
-        this.toolbar.hidden = true; this.syncFrames(); this.showExplorerEmpty(); this.renderTabs(); this.restoreScroll();
+        this.tabController?.abort(); this.generation++; this.activeKey = this.renderedKey = this.loadingTab = undefined;
+        this.diffBlocks = []; this.diffControls = undefined;
+        this.disposeAddressPicker(); this.toolbar.replaceChildren(); this.toolbar.hidden = true;
+        this.showExplorerEmpty(); this.renderTabs(); this.restoreScroll();
       }
     }
     tabIcon(tab) { return ['file','diff'].includes(tab.kind)?fileIcon(tab.path):icon(tab.kind); }
@@ -6651,12 +6787,12 @@
         for (const tab of tabs) { this.tabs.delete(tab.key); this.closeViews(tab.key); }
         this.recentTabs = this.recentTabs.filter(key => this.tabs.has(key));
         if (index >= 0 && !this.tabs.has(this.activeKey)) {
-          this.tabController?.abort();
           const fallback = this.tabs.has(keep?.key) ? keep.key : this.recentTabs.at(-1);
           this.activateTab(fallback || keys[index-1] || keys[index+1]);
           const next = this.tabs.get(this.activeKey);
-          if (next) { this.restoreScroll(); this.loadTab(next); }
-          else { this.generation++; this.renderedKey = undefined; this.toolbar.hidden = true; this.syncFrames(); this.content.replaceChildren(element('div','选择一个文件或改动。','content-empty')); this.showList(); }
+          if (!next) { this.dataset.view = 'list'; this.restoreTab(null); return; }
+          this.tabController?.abort();
+          this.restoreScroll(); this.loadTab(next);
         }
         this.renderTabs();
       },true);
@@ -8296,7 +8432,7 @@
         if (!view.ready && !view.expanded.size) continue;
         const pages = new Map(view.pages);
         for (const [entry,count] of view.restorePages) pages.set(entry,Math.max(count,pages.get(entry) || 0));
-        this.treeStates[mode] = {searchOptions:view.searchOptions,expanded:[...view.expanded].sort(),pages:[...pages].filter(([,count]) => count > 1),scrollTop:view.scrollTop || 0,query:view.query || '',filterScrollTop:view.filterScrollTop || 0,filterCollapsed:[...(view.filterCollapsed || [])]};
+        this.treeStates[mode] = {searchOptions:files.projectSearch.options,expanded:[...view.expanded].sort(),pages:[...pages].filter(([,count]) => count > 1),scrollTop:view.scrollTop || 0,query:view.query || '',filterScrollTop:view.filterScrollTop || 0,filterCollapsed:[...(view.filterCollapsed || [])]};
       }
       if (Object.keys(this.treeStates).length) try { window.localStorage?.setItem(this.treeStorageKey,JSON.stringify({v:1,trees:this.treeStates})); } catch {}
     }
@@ -8468,7 +8604,7 @@
             trees[mode] = {...value,query,...(query !== (value.query || '') ?
               {filterCollapsed:[],filterScrollTop:0,searchOptions:{...value.searchOptions,browsing:false}} : {})};
           }
-          files.restoreTrees(trees); files.listScrollTop = files.navigationView(files.listMode).listScrollTop;
+          files.restoreTrees(trees,saved.route.listMode); files.listScrollTop = files.navigationView(files.listMode).listScrollTop;
         }
         if (merge) for (const node of this.paneScrollers()) if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
         this.selectPane(saved.route.pane);

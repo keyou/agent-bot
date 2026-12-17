@@ -240,6 +240,7 @@
   const fileLineSource = item => Boolean(item.path && (item.line || item.originalLine));
   const fileLocationTitle = (path,line) => (path.split(/[\\/]/u).filter(Boolean).at(-1) || path)+(line ? ':'+line : '');
   const sourceTitle = item => {
+    if (item.files) return fileLocationTitle(item.files[0].path)+' 等 '+item.files.length+' 个文件';
     if (!item.path) return item.title || item.label;
     if (!item.originalLine) return fileLocationTitle(item.path,item.line);
     const original = fileLocationTitle(item.originalPath || item.path,item.originalLine)+'（变更前）';
@@ -253,7 +254,7 @@
   };
   const queueShortcuts = 'Control+Enter Meta+Enter Alt+Enter';
   const validAnnotationNote = note => typeof note === 'string' && Boolean(note.trim());
-  const quoteDetails = source => source.path
+  const quoteDetails = source => source.files ? source.files.map(quoteDetails).join('\n') : source.path
     ? [source.path,annotationLocation(source),source.originalPath && '变更前的文件：'+source.originalPath].filter(Boolean).join(' · ')
     : source.sessionId ? '会话 ID '+source.sessionId
       : source.commitId ? [source.repository,source.commitId.slice(0,8),source.author,source.committedAt,source.refs].filter(Boolean).join(' · ')
@@ -903,16 +904,20 @@
     annotationTask() { return this.csrf && !this.attach?.disabled ? this.newDraft?.id ?? this.task?.id : undefined; }
     addAnnotation(item,task) {
       if (!task || task !== this.annotationTask()) return '当前任务已切换或无法输入消息。';
-      if (!validAnnotationNote(item?.note) || typeof item.quote !== 'string'
-        || (!item.quote.trim() && !(item.wholeLines === true && fileLineSource(item)))) return '批注内容无效。';
-      if (item.quote.length > 100_000) return '选中的文字过长，请缩小选区后再添加批注。';
-      if (item.path !== undefined ? !validFileSource(item) || ![item.line,item.originalLine].some(Boolean) : !validChatSource(item)) return '批注来源无效。';
-      return this.addDraftQuote(task,{annotation:item});
+      if (!validAnnotationNote(item?.note)) return '批注内容无效。';
+      const {quote} = item;
+      if (quote !== undefined && typeof quote !== 'string') return '批注内容无效。';
+      if (!quote?.trim() && (fileLineSource(item) ? !item.wholeLines : quote !== undefined)) return '批注内容无效。';
+      if (quote?.length > 100_000) return '选中的文字过长，请缩小选区后再添加批注。';
+      return this.addSource(item,task,item.note);
     }
     addReference(item,task) {
       if (!task || task !== this.annotationTask()) return '当前任务已切换或无法输入消息。';
       if (!item || item.quote !== undefined && (typeof item.quote !== 'string' || !item.quote.trim())) return '引用内容无效。';
       if (item.quote?.length > 100_000) return '选中的文字过长，请缩小选区后再添加引用。';
+      return this.addSource(item,task);
+    }
+    addSource(item,task,note) {
       let reference;
       if (item.url !== undefined) {
         let url;
@@ -920,8 +925,13 @@
         try { url = new URL(item.url); } catch { return '引用网址无效。'; }
         if (!['http:','https:'].includes(url.protocol) || url.username || url.password) return '引用网址无效。';
         reference = {url:url.href,label:typeof item.label === 'string' && item.label.trim().slice(0,160) || url.hostname};
+      } else if (item.files !== undefined) {
+        if (!Array.isArray(item.files) || item.files.length < 2 || item.files.some(file =>
+          !file || !validFileSource(file) || !/^[\\/]|^[a-z]:[\\/]/iu.test(file.path))) return '引用文件路径无效。';
+        reference = {files:item.files.map(({path,originalPath}) => ({path,originalPath}))};
       } else if (item.path !== undefined) {
-        if (!validFileSource(item) || !/^[\\/]|^[a-z]:[\\/]/iu.test(item.path)) return '引用文件路径无效。';
+        const relativeLineNote = note && fileLineSource(item);
+        if (!validFileSource(item) || !relativeLineNote && !/^[\\/]|^[a-z]:[\\/]/iu.test(item.path)) return '引用文件路径无效。';
         const {path,line,originalLine,originalPath,quote} = item;
         reference = {path,line,originalLine,originalPath,quote,...(item.directory === true ? {directory:true} : {}),
           ...(item.wholeLines === true ? {wholeLines:true} : {}),
@@ -942,7 +952,7 @@
         const {label,turn,quote} = item;
         reference = {label,turn,quote,...(['turn','outbox','chat'].includes(item.anchor?.kind) ? {anchor:item.anchor} : {})};
       }
-      return this.addDraftQuote(task,{reference});
+      return this.addDraftQuote(task,note ? {annotation:{...reference,note}} : {reference});
     }
     addDraftQuote(task,item) {
       const edit = this.sentPromptEdit;
@@ -1763,12 +1773,12 @@
           subtitleIconName = iconName;
         }
         setText(subtitleText,text);
-        labelButton(node,[label,text,!progress && (draft || prompt) ? status(state) : null,item.agent,item.external?(item.codexChat?'外部会话':'外部会话（只读）'):null,updatedLabel].filter(Boolean).join(' · '));
+        labelButton(node,[label,unread ? '有未读回复' : null,text,!progress && (draft || prompt) ? status(state) : null,item.agent,item.external?(item.codexChat?'外部会话':'外部会话（只读）'):null,updatedLabel].filter(Boolean).join(' · '));
       };
       node.updateTask(item);
       node.oncontextmenu = event => {
         const task = this.annotationTask(), annotations = this.app.annotations;
-        const actions = [['quote','引用该会话',() => annotations.addReference({sessionId:item.remoteId ?? item.id,title:label},task)]];
+        const actions = annotations.referenceActions({sessionId:item.remoteId ?? item.id,title:label},task);
         if (!item.external) actions.push(['pencil','重命名',() => this.beginTaskRename(item,view,node)]);
         if (!item.external && item.status !== 'closed') actions.push(['archive','归档',() => void this.archiveTask(item.id)]);
         annotations.showReferenceMenu(event,node,actions);
@@ -3388,14 +3398,17 @@
       if (promptText) node.append(make('div','session-message-text',promptText));
       for (const {source,quote,note} of quotes || []) {
         const block = make('blockquote','session-prompt-quote');
-        const label = source.directory ? source.path : sourceTitle(source);
-        const jump = this.quoteJump(source,quote);
-        const title = jump ? button(label,jump,'session-quote-title session-quote-jump') : make('span','session-quote-title',label);
-        title.dataset.tooltip = note ? '批注来源' : '引用来源';
-        title.dataset.tooltipDetail = quoteDetails(source);
-        title.dataset.tooltipHoverOnly = '';
-        block.append(title);
-        if (quote && quote !== label && !fileLineSource(source)) block.append(make('span','session-quote-text',quote));
+        for (const entry of source.files || [source]) {
+          if (block.childElementCount) block.append(' · ');
+          const label = entry.directory ? entry.path : sourceTitle(entry);
+          const jump = this.quoteJump(entry,quote);
+          const title = jump ? button(label,jump,'session-quote-title session-quote-jump') : make('span','session-quote-title',label);
+          title.dataset.tooltip = note ? '批注来源' : '引用来源';
+          title.dataset.tooltipDetail = quoteDetails(entry);
+          title.dataset.tooltipHoverOnly = '';
+          block.append(title);
+          if (quote && !source.files && quote !== label && !fileLineSource(entry)) block.append(make('span','session-quote-text',quote));
+        }
         if (note) block.append(make('span','session-quote-note',note));
         node.append(block);
       }
@@ -4793,7 +4806,8 @@
         if (!image.src) {
           tile.classList.add('session-file-tile');
           const {annotation,reference} = image;
-          const source = annotation || reference, jump = source && this.quoteJump(source,source.quote);
+          const source = annotation || reference;
+          const jump = source && this.quoteJump(source.files?.[0] ?? source,source.quote);
           const preview = (image.file || image.url) && FilePreview.kind(name);
           const label = button('',null,'session-file-label');
           let focusedOnPress;
@@ -4815,9 +4829,15 @@
           } else label.textContent = name;
           if (annotation) {
             if (edit) label.setAttribute('aria-expanded','false');
-            const line = fileLineSource(annotation);
-            const excerpt = line ? '' : annotation.quote.trim().replace(/\s+/gu,' ');
-            const details = line ? quoteDetails(annotation) : `原文 · ${excerpt.length > 150 ? excerpt.slice(0,150)+'…' : excerpt}`;
+            else if (annotation.files) label.oncontextmenu = event => {
+              this.app.annotations.showReferenceMenu(event,label,[['pencil','编辑批注',point => {
+                if (this.annotationTask() !== task) return;
+                const current = this.images(task).find(item => item.id === image.id)?.annotation;
+                if (current) this.app.annotations.openEditor({id:image.id,task,annotation:current,note:current.note,point,content:this.app});
+              }]]);
+            };
+            const excerpt = !fileLineSource(annotation) && annotation.quote?.trim().replace(/\s+/gu,' ');
+            const details = excerpt ? `原文 · ${excerpt.length > 150 ? excerpt.slice(0,150)+'…' : excerpt}` : quoteDetails(annotation);
             label.classList.add('session-annotation-label');
             label.dataset.tooltip = name; label.dataset.annotationTooltip = '';
             label.tooltipDetail = () => {
@@ -4826,7 +4846,7 @@
             };
           }
           if (reference) {
-            const details = fileLineSource(reference) ? [quoteDetails(reference)] : [reference.path || reference.url || ((reference.sessionId || reference.commitId) && quoteDetails(reference)),
+            const details = reference.files || fileLineSource(reference) ? [quoteDetails(reference)] : [reference.path || reference.url || ((reference.sessionId || reference.commitId) && quoteDetails(reference)),
               reference.quote?.trim().replace(/\s+/gu,' ').slice(0,160)].filter(Boolean);
             if (details.length) {
               label.dataset.tooltip = name;
