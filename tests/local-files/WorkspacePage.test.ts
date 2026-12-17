@@ -10287,6 +10287,40 @@ test("chat resize updates the column while dragging and saves the final width on
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("updates scoped CSS rules for panel widths and releases the sheet when the workspace is removed", () => {
+  const f = client();
+  const { document } = f, window = document.defaultView!;
+  class PanelSheet {
+    cssRules: {selectorText:string; style:CSSStyleDeclaration}[] = [];
+    replaceSync(text: string) {
+      this.cssRules = text.split("\n").map(rule => ({
+        selectorText:rule.slice(0,rule.indexOf("{")).trim(),
+        style:document.createElement("div").style,
+      }));
+    }
+  }
+  Object.defineProperty(window,"CSSStyleSheet",{value:PanelSheet,configurable:true});
+  document.adoptedStyleSheets = [];
+  const grid = document.querySelector<HTMLElement>(".workspace-layout")!;
+  const app = document.querySelector("agentbot-workspace") as HTMLElement & {
+    panelSizing?: unknown;
+    createPanelSizing(layout: HTMLElement): unknown;
+    applyLayout(options: {sizingOnly: boolean; layoutWidth: number; fileWidth: number}): void;
+  };
+  const explorer = f.files.querySelector<HTMLElement>(".file-explorer")!;
+  const inlineStyle = [grid.getAttribute("style"),explorer.getAttribute("style")];
+  try {
+    app.panelSizing = app.createPanelSizing(grid);
+    app.applyLayout({sizingOnly:true,layoutWidth:1280,fileWidth:650});
+    const [sheet] = document.adoptedStyleSheets as unknown as PanelSheet[];
+    expect(sheet!.cssRules[0]!.selectorText).toContain(grid.dataset.panelSizing);
+    expect(sheet!.cssRules[0]!.style.getPropertyValue("grid-template-columns")).toContain("minmax(0,1fr)");
+    expect(sheet!.cssRules[1]!.style.getPropertyValue("width")).toBe("208px");
+    expect([grid.getAttribute("style"),explorer.getAttribute("style")]).toEqual(inlineStyle);
+  } finally { document.body.replaceChildren(); }
+  expect(document.adoptedStyleSheets).toHaveLength(0);
+});
+
 test("project search streams grouped matches, tracks scope options and reuses one preview", async () => {
   const f = client(null, "", undefined, async url => {
     if (url.searchParams.get("api") === "search") {

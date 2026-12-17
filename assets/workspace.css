@@ -70,6 +70,10 @@ button,select,.file-navigation summary,.file-tab{transition:background-color .12
 .workspace-separator{width:1px;min-height:0;cursor:col-resize;touch-action:none;background:var(--line);position:relative;z-index:2;transition:background-color .12s ease}.workspace-separator::before{content:"";position:absolute;inset:0 -1px;background:var(--accent);opacity:0;pointer-events:none;transition:opacity .12s ease}.workspace-separator::after{content:"";position:absolute;inset:0 -4px}.workspace-separator:focus-visible{background:var(--workspace-focus-border);outline:none}.workspace-separator:hover,.workspace-separator.is-dragging{background:var(--accent)}.workspace-separator:hover::before,.workspace-separator.is-dragging::before{opacity:.2}.is-resizing{user-select:none;cursor:col-resize}.is-resizing iframe{pointer-events:none}.workspace-header .toggle-sidebar,.workspace-header .toggle-files{border:0;background:transparent}
 .workspace-separator[data-panel=chat].is-dragging{z-index:19}
 .workspace-resize-shield{position:fixed;inset:0;z-index:18;cursor:col-resize;user-select:none;touch-action:none}
+[data-panel-resizing] > .workspace-scrollbars,
+[data-panel-resizing] .workspace-preview-bracket-marks{visibility:hidden}
+[data-panel-resizing] .content-body[data-wrap] .preview-caret-line::after,
+[data-panel-resizing] .content-body[data-wrap] pre.code .preview-words::before{visibility:hidden}
 .content-body{position:relative;--workspace-code-size:calc(var(--preview-code-size) - 1px)}
 .content-body pre.code,.content-body .markdown-body pre code{
   font-size:calc(var(--workspace-code-size) * var(--workspace-preview-zoom,1));

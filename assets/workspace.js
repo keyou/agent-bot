@@ -609,6 +609,7 @@
     }
     queue = () => {
       if (!window.CSS?.highlights || typeof Highlight !== 'function' || this.frame !== undefined) return;
+      if (this.files.closest('agentbot-workspace')?.endDrag) return;
       if (!this.word && !this.highlight && !this.rows.size && !this.files.fileFind.nearbySearch && !this.files.hasPreviewSelection()) return;
       this.frame = window.requestAnimationFrame(() => { this.frame = undefined; this.paint(); });
     };
@@ -648,6 +649,7 @@
       this.regexPaint?.abort();
       this.regexPaint = undefined;
       const files = this.files, content = files.content, tab = files.tabs.get(files.activeKey);
+      if (files.closest('agentbot-workspace')?.endDrag) return;
       const search = files.fileFind.nearbySearch;
       if (!['file','diff'].includes(tab?.kind) || files.renderedKey !== tab.key || !content.clientHeight
         || (!search && content.classList.contains('workspace-line-selection'))) { this.clear(); return; }
@@ -680,7 +682,7 @@
           await new Promise(resolve => setTimeout(resolve,80));
           if (controller.signal.aborted) return;
           matches = await runWorkspaceRegex({text,query,options:search.options},controller.signal);
-          if (controller.signal.aborted || files.fileFind.nearbySearch !== search) return;
+          if (controller.signal.aborted || files.fileFind.nearbySearch !== search || files.closest('agentbot-workspace')?.endDrag) return;
         } catch {
           if (!controller.signal.aborted) this.clear();
           return;
@@ -1889,7 +1891,7 @@
       this.queue();
     };
     queue = () => {
-      if (!this.host.isConnected || this.host.dataset.paneSwipe || this.frame !== undefined) return;
+      if (!this.host.isConnected || this.host.dataset.paneSwipe || this.host.endDrag || this.frame !== undefined) return;
       this.frame = window.requestAnimationFrame(() => { this.frame = undefined; this.render(); });
     };
     axes(node) {
@@ -1912,6 +1914,7 @@
       if (clip.right > clip.left && clip.bottom > clip.top) return {port,clip};
     }
     render() {
+      if (this.host.endDrag) return;
       const now = Date.now(); clearTimeout(this.timer);
       for (const [node,until] of this.recent) if (until <= now || !this.host.contains(node)) this.recent.delete(node);
       for (const node of this.hovered) if (!this.host.contains(node)) this.hovered.delete(node);
@@ -4040,7 +4043,7 @@
     }
     positionPreviewCaret() {
       const caret = this.previewCaret;
-      if (!caret) return;
+      if (!caret || this.closest('agentbot-workspace')?.endDrag) return;
       const {line,range,text} = caret, bounds = line.getBoundingClientRect();
       if (!this.content.contains(line) || !bounds.height) { this.clearPreviewCaret(); return; }
       const hit = range.getBoundingClientRect();
@@ -4069,7 +4072,7 @@
       });
     }
     positionPreviewBrackets() {
-      if (!this.bracketHighlight) return;
+      if (!this.bracketHighlight || this.closest('agentbot-workspace')?.endDrag) return;
       const layer = this.bracketMarks, main = layer.parentElement.getBoundingClientRect();
       const area = this.content.getBoundingClientRect(), scroller = this.previewScroll;
       const code = scroller === this.content ? area : scroller.getBoundingClientRect();
@@ -7251,6 +7254,7 @@
       this.querySelector('workspace-chat').before(this.taskSplitter);
       this.chatSplitter = this.separator('chat','调整聊天区域宽度');
       const layout = this.querySelector('.workspace-layout');
+      this.panelSizing = this.createPanelSizing(layout);
       layout.append(this.chatSplitter);
       layout.addEventListener('touchstart',this.startPaneSwipe,{passive:true});
       layout.addEventListener('touchmove',this.movePaneSwipe,{passive:false});
@@ -7386,6 +7390,11 @@
       this.scrollbars.disconnect(); this.tooltips.disconnect();
       this.finishHistoryTraversal();
       window.removeEventListener('resize',this.layoutResize); this.endDrag?.();
+      if (this.panelSizing) {
+        const {sheet} = this.panelSizing;
+        document.adoptedStyleSheets = document.adoptedStyleSheets.filter(entry => entry !== sheet);
+        this.panelSizing = undefined;
+      }
       window.removeEventListener('keydown',this.dismissPanelPreview); clearTimeout(this.taskPreviewTimer);
       this.removeEventListener('scroll',this.queuePersist,true); window.removeEventListener('hashchange',this.urlChanged); clearTimeout(this.persistTimer);
       window.removeEventListener('popstate',this.historyChanged); window.removeEventListener('pagehide',this.persistHistory); window.removeEventListener('beforeunload',this.persistHistory);
@@ -7992,8 +8001,12 @@
       const saved = requested ?? (medium ? this.taskSidebarWidth : this.layout.sidebar);
       const preferred = Number.isFinite(saved) ? saved : medium ? Math.max(220,Math.min(280,width*.3)) : width*.16;
       const size = Math.round(Math.max(min,Math.min(preferred,max)));
-      this.taskSidebar.style.setProperty('--task-sidebar-width',size+'px');
-      this.taskSplitter.style.setProperty('--task-sidebar-width',size+'px');
+      const sidebarStyle = this.panelSizing?.sidebar;
+      if (sidebarStyle) sidebarStyle.setProperty('--task-sidebar-width',size+'px');
+      else {
+        this.taskSidebar.style.setProperty('--task-sidebar-width',size+'px');
+        this.taskSplitter.style.setProperty('--task-sidebar-width',size+'px');
+      }
       this.taskSplitter.setAttribute('aria-valuemin',String(min));
       this.taskSplitter.setAttribute('aria-valuemax',String(max));
       this.taskSplitter.setAttribute('aria-valuenow',String(size));
@@ -8108,6 +8121,7 @@
         let frame, pendingX, chatWidth = startWidth;
         if (shield) { shield.setAttribute('aria-hidden','true'); this.append(shield); }
         else this.classList.add('is-resizing');
+        this.setAttribute('data-panel-resizing','');
         node.classList.add('is-dragging');
         const resize = () => {
           const delta = pendingX-startX; pendingX = undefined;
@@ -8144,6 +8158,7 @@
           if (released && pendingX !== undefined && resizeTasks === taskResizeMode()) resize();
           if (shield) shield.remove();
           else this.classList.remove('is-resizing');
+          this.removeAttribute('data-panel-resizing');
           node.classList.remove('is-dragging');
           window.removeEventListener('pointermove',move); window.removeEventListener('pointerup',end); window.removeEventListener('pointercancel',end);
           node.removeEventListener('lostpointercapture',lostCapture);
@@ -8154,6 +8169,13 @@
           this.filesPanel?.queueSourceWindow();
           if (resizeTasks) { storeTaskWidth(resizeTasks); this.deferTaskPreviewClose(); }
           else this.persistHistory();
+          // These overlays write inline styles. Refresh their geometry once after the columns settle.
+          window.requestAnimationFrame(() => {
+            if (!this.isConnected || this.endDrag) return;
+            this.filesPanel?.positionPreviewCaret();
+            this.filesPanel?.previewMatches.queue();
+            this.scrollbars.queue();
+          });
         };
         this.endDrag = end; window.addEventListener('pointermove',move); window.addEventListener('pointerup',end); window.addEventListener('pointercancel',end);
         node.addEventListener('lostpointercapture',lostCapture);
@@ -8186,6 +8208,19 @@
       }
       this.persistHistory();
     }
+    createPanelSizing(layout) {
+      if (!document.adoptedStyleSheets || typeof window.CSSStyleSheet?.prototype?.replaceSync !== 'function') return;
+      const key = instanceId(), selector = '.workspace-layout[data-panel-sizing="'+key+'"]';
+      const sheet = new window.CSSStyleSheet();
+      sheet.replaceSync([
+        selector+'{}',
+        selector+' > workspace-files > .file-layout > .file-explorer {}',
+        selector+' > :is(workspace-task-list,.workspace-separator[data-panel=sidebar]) {}',
+      ].join('\n'));
+      layout.dataset.panelSizing = key;
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets,sheet];
+      return {sheet,grid:sheet.cssRules[0].style,explorer:sheet.cssRules[1].style,sidebar:sheet.cssRules[2].style};
+    }
     applyLayout({sizingOnly = false, layoutWidth, fileWidth} = {}) {
       const files = this.filesPanel; if (!files) return;
       const grid = this.querySelector('.workspace-layout');
@@ -8199,7 +8234,10 @@
       const wide = window.innerWidth > 950;
       const taskTracks = this.layout.sidebarCollapsed ? '0 0' : `${sidebar}px 1px`;
       const contentTracks = filesCollapsed ? 'minmax(0,1fr) 0 0' : chatCollapsed ? '0 0 minmax(0,1fr)' : `${chat}px 1px minmax(0,1fr)`;
-      grid.style.gridTemplateColumns = wide ? `${taskTracks} ${contentTracks}` : '';
+      const tracks = wide ? `${taskTracks} ${contentTracks}` : '';
+      // Changing an inline style can invalidate page-wide [style] rules added by browser extensions.
+      if (this.panelSizing) this.panelSizing.grid.setProperty('grid-template-columns',tracks,'important');
+      else grid.style.gridTemplateColumns = tracks;
       if (!sizingOnly) {
         this.dataset.sidebarCollapsed = String(Boolean(this.layout.sidebarCollapsed)); this.dataset.filesCollapsed = String(filesCollapsed); files.dataset.explorerCollapsed = String(Boolean(this.layout.explorerCollapsed));
         this.dataset.chatCollapsed = String(chatCollapsed);
@@ -8207,7 +8245,9 @@
       }
       const available = (fileWidth ?? files.clientWidth) || Math.max(400,width-sidebar-(chatCollapsed ? 0 : chat)-2), explorer = clamp(this.layout.explorer ?? available*.32,120,Math.max(120,Math.min(600,available-161)));
       const splitFiles = wide || window.innerWidth > 650 && window.innerHeight > 500;
-      files.explorerPane.style.width = splitFiles ? explorer+'px' : '';
+      const explorerWidth = splitFiles ? explorer+'px' : '';
+      if (this.panelSizing) this.panelSizing.explorer.setProperty('width',explorerWidth,'important');
+      else files.explorerPane.style.width = explorerWidth;
       for (const [panel,splitter,size,min,max] of [['sidebar',this.taskSplitter,sidebar,140,400],['chat',this.chatSplitter,chat,200,Math.max(200,width-sidebar-402)],['explorer',files.explorerSplitter,explorer,120,Math.max(120,available-161)]]) {
         splitter.setAttribute('aria-valuenow',String(Math.round(size))); splitter.setAttribute('aria-valuemin',String(min)); splitter.setAttribute('aria-valuemax',String(Math.round(max)));
         if (this.layout[panel] !== undefined && (panel === 'explorer'?window.innerWidth>650:window.innerWidth>950) && !this.layout[panel+'Collapsed']) this.layout[panel] = size;
