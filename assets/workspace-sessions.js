@@ -524,6 +524,8 @@
         if (!document.hidden) { this.refreshStashes(); this.readVisibleReply(); }
       };
       document.addEventListener('visibilitychange',this.visibility);
+      this.replyFocus = () => this.readVisibleReply();
+      window.addEventListener('focus',this.replyFocus);
       this.replyStorageChanged = event => {
         const prefix = this.replyReadKey+':';
         if (event.key?.startsWith(prefix)) this.updateTaskSubtitle(event.key.slice(prefix.length));
@@ -623,8 +625,6 @@
     }
     unlock({csrf,fileManager,serverStashes}) {
       this.csrf = csrf;
-      this.unreadStartedAt ??= read(this.replyReadKey,0) || Date.now();
-      save(this.replyReadKey,this.unreadStartedAt);
       this.serverStashes = serverStashes;
       this.fileManager = fileManager;
       this.quota ??= new window.AgentBotWorkspaceQuota(this);
@@ -708,6 +708,7 @@
       this.disposed = true; this.stream?.close(); this.selection?.abort(); this.groupRequest?.abort(); this.resetNewer(); clearTimeout(this.searchTimer); clearTimeout(this.watchdog);
       clearTimeout(this.executionTimer); clearTimeout(this.safeRestartHoverTimer); clearTimeout(this.slowHeartbeat);
       window.removeEventListener('offline',this.offline); window.removeEventListener('online',this.online);
+      window.removeEventListener('focus',this.replyFocus);
       window.removeEventListener('storage',this.replyStorageChanged);
       document.removeEventListener('visibilitychange',this.visibility);
     }
@@ -1834,12 +1835,12 @@
       if (item.id === this.task?.id) node.setAttribute('aria-current','true'); return node;
     }
     hasUnreadReply(task,reply) {
-      return Boolean(reply && reply.completedAt > Math.max(this.unreadStartedAt ?? 0,this.seenReplies.get(task) ?? 0,
+      return Boolean(reply && reply.completedAt > Math.max(this.seenReplies.get(task) ?? 0,
         read(this.replyReadKey+':'+task,0)));
     }
     readVisibleReply() {
       const task = this.task, reply = task?.latestReply, body = this.body;
-      if (!this.csrf || this.newDraft || document.hidden || this.chat.hasAttribute('inert') || !body?.clientHeight
+      if (!this.csrf || this.newDraft || document.hidden || document.hasFocus?.() === false || this.chat.hasAttribute('inert') || !body?.clientHeight
         || !this.hasUnreadReply(task?.id,reply)) return;
       const turn = this.turnNodes.get(reply.id), answer = turn?.rows.get('answer')?.node;
       if (!answer?.isConnected || turn.node.parentElement !== this.timeline || turn.node.hasAttribute('hidden')) return;

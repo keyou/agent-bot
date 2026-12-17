@@ -318,6 +318,7 @@ interface TurnAttemptRow {
 export class StateStore {
   private readonly db: Database.Database;
   private readonly queuedPromptDispatches = new Map<string, QueuedPromptRecord>();
+  private replyRevision = 0;
   readonly previews: TurnPreviewJournal;
   readonly inMemory: boolean;
   readonly schedules: ScheduledTaskStore;
@@ -1365,10 +1366,13 @@ export class StateStore {
       );
   }
 
+  get workspaceReplyRevision(): number { return this.replyRevision; }
+
   saveTurnSnapshot(turnId: string, localSessionId: string, snapshot: unknown, contextKey?: string): void {
-    if ((snapshot as TurnViewState)?.previewJournal) snapshot = compactTurnView(snapshot as TurnViewState);
+    const turn = snapshot as TurnViewState | null | undefined;
+    if (turn?.previewJournal) snapshot = compactTurnView(turn);
     const now = new Date().toISOString();
-    this.db
+    const result = this.db
       .prepare(
         `
         INSERT INTO turn_snapshots (turn_id, local_session_id, context_key, snapshot_json, updated_at)
@@ -1384,6 +1388,7 @@ export class StateStore {
         `,
       )
       .run(turnId, localSessionId, contextKey ?? null, JSON.stringify(snapshot), now);
+    if (result.changes && turn?.status === "completed") this.replyRevision++;
   }
 
   promotePendingTurn(

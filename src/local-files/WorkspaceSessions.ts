@@ -1481,7 +1481,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
         alias?.title, alias?.cwd].some(value => value?.toLowerCase().includes(search));
     };
     const queued = new Set(this.stores.flatMap(store => store.listQueuedPromptSessionIds(true)));
-    const describeRow = (task: SessionRecord) => ({ ...this.describeTaskRow(task), hasQueuedPrompts: queued.has(task.localSessionId) });
+    const describeRow = (task: SessionRecord) => ({ ...this.describeTaskRow(task),
+      latestReply: isExternal(task) ? undefined : this.backend(task).store.workspaceLatestReply(task.localSessionId, this.head(task)),
+      hasQueuedPrompts: queued.has(task.localSessionId) });
     const project = params.get("project");
     const cursor = params.get("after");
     if (project !== null) {
@@ -1547,7 +1549,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     }
     const liveStatus = executing && summary?.status && activeTaskStatuses.has(summary.status) ? summary.status : undefined;
     const subtitleTurn = executing && !liveStatus && !summary?.taskNotification ? undefined : summary;
-    return { ...row, status: liveStatus ?? row.status, latestReply: store.workspaceLatestReply(task.localSessionId, this.head(task)),
+    return { ...row, status: liveStatus ?? row.status,
       ...this.describeTaskPrompt(task, head, subtitleTurn) };
   }
   private describeTaskPrompt(task: SessionRecord, head: string | undefined, turn?: { prompt?: string; taskNotification?: boolean }) {
@@ -2063,7 +2065,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
         const tasks = this.sessions().filter(task => this.eligible(task));
         const recent = this.recentlyUsedTasks(tasks.filter(task => task.status !== "closed"), at)
           .map(({ task, lastUsedAt }) => [task.localSessionId, lastUsedAt]);
-        const next = hash(JSON.stringify([recent, tasks.map(task => {
+        // A completed reply can be saved after the session row has already changed.
+        const replyRevisions = this.stores.map(store => store.workspaceReplyRevision);
+        const next = hash(JSON.stringify([recent, replyRevisions, tasks.map(task => {
           const row = this.describe(task);
           const summary = activeTaskStatuses.has(row.status) ? this.describeTaskRow(task, row) : row;
           return { ...summary, hasQueuedPrompts: queued.has(task.localSessionId) };

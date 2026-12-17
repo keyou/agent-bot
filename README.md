@@ -619,7 +619,7 @@ Drag the divider below **Recently used** or focus it and use the Up and Down arr
 
 Tasks in **Recently used** and within each project keep their relative positions until you reload the page. Titles, status, timestamps, and list membership update live.
 
-An Agent Bot task with an unread reply has a brighter blue status dot. When the latest reply comes into view in the foreground chat, the dot returns to the task's status color. The browser remembers which replies have been seen.
+An Agent Bot task with an unread reply has a brighter blue status dot. When the latest reply comes into view in the foreground chat, the dot returns to the task's status color. The browser tracks which replies have been seen per task and also highlights unseen replies completed before the page was opened.
 
 While a turn is active, a single line above the Workspace composer shows elapsed time, model, reasoning effort, and reported token usage. You can scroll the line horizontally when space is tight. Token usage uses the same calculations as Turn Preview.
 

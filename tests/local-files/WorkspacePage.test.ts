@@ -3756,10 +3756,11 @@ test("shows task update times in the collapsible recently used section without r
   } finally { restored.document.body.replaceChildren(); }
 });
 
-test("brightens the existing task dot until an unread reply is visible in the foreground", async () => {
+test.each([false, true])("brightens the task dot until the reply is seen, with legacy baseline %s", async legacy => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const key = "agentbot-workspace-reply-read:" + base;
-  const storage = new Map([[key, "100"]]);
+  const storage = new Map([[key+":old", "50"]]);
+  if (legacy) storage.set(key, "250");
   const latestReply = { id: "reply", completedAt: 200 };
   const project = { id: "p", name: "Project", root: "/project", count: 2 };
   const task = { id: "demo", title: "Demo", project, workspace, status: "completed", latestReply };
@@ -3781,8 +3782,9 @@ test("brightens the existing task dot until an unread reply is visible in the fo
     const body = document.querySelector<HTMLElement>(".session-chat-body")!;
     const answer = body.querySelector<HTMLElement>('[aria-label="Agent 回答"]')!;
     const rect = (top: number, bottom: number) => ({ top,bottom,left:0,right:300,height:bottom-top,width:300 }) as DOMRect;
-    let hidden = false, top = 400;
+    let hidden = false, focused = true, top = 400;
     Object.defineProperty(document,"hidden",{get:()=>hidden});
+    Object.defineProperty(document,"hasFocus",{value:()=>focused});
     Object.defineProperty(window,"innerHeight",{value:800,configurable:true});
     Object.defineProperty(body,"clientHeight",{value:300,configurable:true});
     body.getBoundingClientRect = () => rect(50,350);
@@ -3792,8 +3794,11 @@ test("brightens the existing task dot until an unread reply is visible in the fo
     expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(2);
     hidden = true; top = 200; scroll();
     expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(2);
-    hidden = false;
+    hidden = false; focused = false;
     document.dispatchEvent(new window.Event("visibilitychange"));
+    expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(2);
+    focused = true;
+    window.dispatchEvent(new window.Event("focus"));
     expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(0);
     expect(document.querySelectorAll(dots+'[data-status=completed]')).toHaveLength(2);
     expect(storage.get(key+":demo")).toBe("200");

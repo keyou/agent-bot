@@ -2568,7 +2568,7 @@ test("reports the latest reply on the current branch to the task list and chat",
   expect(await list()).toEqual(expect.arrayContaining([expect.objectContaining({ id: "task-a", latestReply: null })]));
 });
 
-test("refreshes Recently used in an open Workspace after a message without a task metadata change", async () => {
+test("refreshes Recently used after messages and completed replies without task metadata changes", async () => {
   const f = await fixture(); await f.login();
   const response = await f.get(`/events?page=${randomUUID()}`);
   const reader = response.body!.getReader();
@@ -2594,8 +2594,15 @@ test("refreshes Recently used in an open Workspace after a message without a tas
     f.store.audit("chat_id:private", "task_prompt_sent", { localSessionId: "task-b", source: "cli" });
     await nextCatalogue();
     expect((await (await f.get("/tasks")).json()).recent).toMatchObject([{ id: "task-b", updatedAt, lastUsedAt: expect.any(String) }]);
+    const completedAt = Date.now();
+    const reply = createTurnViewState("task-b", "new-reply", completedAt - 100);
+    f.store.saveTurnSnapshot(reply.turnId, "task-b", { ...reply, status: "completed", finalResponse: "Final answer", completedAt });
+    await nextCatalogue();
+    expect((await (await f.get("/tasks")).json()).recent).toMatchObject([
+      { id: "task-b", updatedAt, latestReply: { id: reply.turnId, completedAt } },
+    ]);
   } finally { await reader.cancel(); }
-});
+}, 12_000);
 
 test("stores inline quotes for chat history, queue edits, and scheduled prompts without writing attachment files", async () => {
   const f = await fixture(); await f.login();
