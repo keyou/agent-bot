@@ -13782,7 +13782,7 @@ describe("ProxySessionController", () => {
     await expect(controller.controlSendTaskPrompt(sessionId, "Edited", hooks)).rejects.toThrow();
     const reset = store.getSession(sessionId)!;
     expect(store.workspaceTurnHead(reset)).toBe(first ? undefined : "turn_a");
-    expect(store.workspaceRemovedTurns(sessionId, store.workspaceTurnHead(reset))?.ids).toEqual(first
+    expect(store.workspaceRemovedTurns(sessionId, store.workspaceTurnHead(reset))[0]?.ids).toEqual(first
       ? ["turn_a", "turn_b", "turn_c"] : ["turn_b", "turn_c"]);
     expect(store.getUserContext("chat_id:origin")?.currentSessionId).toBe(sessionId);
     if (first) {

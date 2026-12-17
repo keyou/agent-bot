@@ -6948,7 +6948,7 @@ test("edits a sent message at its bubble and refreshes the replacement branch wi
     }
     if (url.pathname === base+"/task" || url.pathname === base+"/focus") return requests.length < 2
       ? {task,head:"later",turns:[old,later]}
-      : {task,head:"new",turns:[turn("new","Edited")],removedHistory:{revision:1,anchor:null,count:2}};
+      : {task,head:"new",turns:[turn("new","Edited")],removedHistory:[{revision:1,anchor:null,count:2}]};
     if (url.pathname === base+"/reset-history") return {turns:[{...old,removed:true},{...later,removed:true}]};
     return {groups:[]};
   }}),"/project",undefined,base);
@@ -6995,7 +6995,7 @@ test("groups turns removed by reset in one initially closed disclosure before ne
     if (url.pathname === base+"/turn-action") { reset = true; return {id:task.id}; }
     if (url.pathname === base+"/task") {
       const turns = [completed("kept"),...(reset ? continued ? [completed("new")] : [] : [completed("old-a"),completed("old-b")])];
-      return {task,head:turns.at(-1)?.id,turns,removedHistory:reset ? {revision:3,anchor:"kept",count:2} : undefined};
+      return {task,head:turns.at(-1)?.id,turns,removedHistory:reset ? [{revision:3,anchor:"kept",count:2}] : undefined};
     }
     if (url.pathname === base+"/reset-history") {
       expect(url.searchParams.get("revision")).toBe("3");
@@ -7034,6 +7034,51 @@ test("groups turns removed by reset in one initially closed disclosure before ne
     expect(group.nextElementSibling?.getAttribute("data-turn")).toBe("new");
     expect(group.hasAttribute("open")).toBe(false);
   } finally { reopened.document.body.replaceChildren(); }
+});
+
+test("reset groups keep their own anchors and pages across repeated edits and older history loads", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};
+  const turn = (id:string) => ({id,timeline:[],status:"completed",prompt:id,final:true,answer:{html:"<p>Done</p>"}});
+  const removedHistory = [
+    {revision:1,anchor:"older",count:2}, {revision:2,anchor:"archived",count:3},
+    {revision:3,anchor:"kept",count:1}, {revision:4,anchor:"kept",count:1},
+  ];
+  const requests: string[] = [];
+  const {document} = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return url.searchParams.has("before")
+      ? {task,head:"new",turns:[turn("older")],more:false}
+      : {task,head:"new",turns:[turn("kept"),turn("new")],more:true,removedHistory};
+    if (url.pathname === base+"/reset-history") {
+      const revision = url.searchParams.get("revision")!;
+      requests.push(revision);
+      return {turns:[{...turn(revision === "3" ? "archived" : "stopped"),removed:true}]};
+    }
+    return {groups:[],entries:[],total:0,page:0,totalPages:1};
+  }}),"/project",undefined,base);
+  try {
+    const groups = () => [...document.querySelectorAll<HTMLDetailsElement>(".session-timeline > .session-removed-history")];
+    await vi.waitFor(() => expect(groups()).toHaveLength(2));
+    const [first,second] = groups();
+    expect(first!.previousElementSibling?.getAttribute("data-turn")).toBe("kept");
+    expect(second!.nextElementSibling?.getAttribute("data-turn")).toBe("new");
+    expect(requests).toEqual([]);
+    const expand = (node:HTMLDetailsElement) => { node.open = true; node.dispatchEvent(new document.defaultView!.Event("toggle")); };
+    expand(second!);
+    await vi.waitFor(() => expect(second!.querySelector("[data-turn=stopped]")).not.toBeNull());
+    expect(requests).toEqual(["4"]);
+    expand(first!);
+    await vi.waitFor(() => expect(first!.querySelector("[data-turn=archived] + .session-removed-history > summary")?.textContent)
+      .toBe("重置移除的轮次 · 3"));
+    document.querySelector<HTMLButtonElement>(".session-older")!.click();
+    await vi.waitFor(() => expect(groups()).toHaveLength(3));
+    expect(groups()[0]!.previousElementSibling?.getAttribute("data-turn")).toBe("older");
+    expect(groups()[0]!.querySelector("summary")?.textContent).toBe("重置移除的轮次 · 2");
+    expect(groups()[2]).toBe(second);
+    expect(second!.open).toBe(true);
+    expect(requests).toEqual(["4","3"]);
+  } finally { document.body.replaceChildren(); }
 });
 
 test("opening execution details at the bottom holds their titles through a delayed tool response", async () => {

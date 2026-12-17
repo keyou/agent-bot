@@ -3086,15 +3086,24 @@
       this.older.hidden = !this.more;
       this.restorePosition();
     }
-    setRemovedHistory(info) {
-      const previous = this.removedHistory, task = this.task?.id;
-      if (previous && previous.task === task && previous.info.revision === info?.revision && previous.info.count === info.count) return;
-      if (previous) {
-        previous.request?.abort(); previous.node.remove();
-        for (const node of previous.turns.children) this.turnNodes.delete(node.dataset.turn);
+    setRemovedHistory(history = []) {
+      const task = this.task?.id, previous = this.removedHistory, groups = new Map();
+      for (const info of history) {
+        if (!task || !info.count) continue;
+        const group = previous?.get(info.revision);
+        groups.set(info.revision,group?.task === task && group.info.count === info.count && group.info.anchor === info.anchor
+          ? group : this.createRemovedHistory(task,info));
       }
-      this.removedHistory = undefined;
-      if (!info?.count || !task) return;
+      this.removedHistory = groups;
+      for (const [revision,group] of previous || []) {
+        if (group === groups.get(revision)) continue;
+        group.request?.abort(); group.node.remove();
+        for (const node of group.turns.children) {
+          if (node.dataset.turn) { this.turnVisibility?.unobserve(node); this.turnNodes.delete(node.dataset.turn); }
+        }
+      }
+    }
+    createRemovedHistory(task,info) {
       const node = make('details','session-removed-history'), summary = make('summary',null,`重置移除的轮次 · ${info.count}`);
       const turns = make('div','session-removed-turns'), notice = make('div','session-muted');
       notice.setAttribute('role','status');
@@ -3104,17 +3113,31 @@
       node.append(summary,turns,notice,group.more);
       this.bindExecutionSummary(node,summary);
       node.ontoggle = () => { if (node.open && !group.loaded && group.more.hidden) void this.loadRemovedHistory(group); };
-      this.removedHistory = group;
+      return group;
+    }
+    positionRemovedHistory() {
+      const last = new Map();
+      for (const {node,info} of this.removedHistory.values()) {
+        const anchor = last.get(info.anchor) || this.turnNodes.get(info.anchor)?.node;
+        // The anchor may be on an older page, or inside a later reset's history.
+        const parent = anchor?.parentElement || (!info.anchor && !this.more ? this.timeline : null);
+        if (!parent) { node.remove(); continue; }
+        const next = anchor ? anchor.nextSibling : parent.firstChild;
+        if (next !== node) parent.insertBefore(node,next);
+        last.set(info.anchor,node);
+      }
     }
     async loadRemovedHistory(group) {
-      if (group.request || this.removedHistory !== group) return;
+      const active = () => this.removedHistory.get(group.info.revision) === group && this.task?.id === group.task;
+      if (group.request || !active()) return;
       const request = group.request = new AbortController();
-      const current = () => this.removedHistory === group && this.task?.id === group.task && !request.signal.aborted;
+      const current = () => active() && !request.signal.aborted;
       group.more.disabled = true; group.notice.textContent = '正在读取轮次…';
       try {
         const data = await this.fetch('/reset-history',{params:{task:group.task,revision:group.info.revision,after:group.next},signal:request.signal});
         if (!current()) return;
         group.turns.append(...data.turns.map(turn => this.renderTurn(turn)));
+        this.positionRemovedHistory();
         group.loaded = true; group.next = data.next;
         group.notice.textContent = ''; group.more.hidden = !group.next; group.more.textContent = '加载更多轮次';
       } catch (error) {
@@ -3154,8 +3177,8 @@
         list.push([id,message]); steers.set(message.payload.turn,list);
       }
       if (!this.turns.length) {
-        this.timeline.replaceChildren(...(this.removedHistory ? [this.removedHistory.node]
-          : messages.size ? [] : [make('div','session-empty','还没有对话。发送一条消息，开始新的轮次。')]));
+        this.timeline.replaceChildren(...(this.removedHistory.size || messages.size ? []
+          : [make('div','session-empty','还没有对话。发送一条消息，开始新的轮次。')]));
         this.turnVisibility?.disconnect();
         for (const [id,entry] of this.turnNodes) if (!entry.turn?.removed) this.turnNodes.delete(id);
       }
@@ -3180,20 +3203,15 @@
           for (const [id] of pendingSteers || []) matched.add(id);
           const node = this.renderTurn(turn,messages.get(turn.promptRequestId),pendingSteers,turn.id === liveTurn);
           let next = previous ? previous.nextSibling : this.timeline.firstChild;
-          if (next && next === this.removedHistory?.node) next = next.nextSibling;
+          while (next?.classList?.contains('session-removed-history')) next = next.nextSibling;
           if (node !== next) {
             if (typeof this.timeline.moveBefore === 'function' && node.isConnected) this.timeline.moveBefore(node,next);
             else this.timeline.insertBefore(node,next);
           }
           previous = node;
         }
-        const removed = this.removedHistory;
-        if (removed) {
-          const anchor = this.turnNodes.get(removed.info.anchor)?.node;
-          const next = anchor?.parentElement === this.timeline ? anchor.nextSibling : this.timeline.firstChild;
-          if (next !== removed.node) this.timeline.insertBefore(removed.node,next);
-        }
       }
+      this.positionRemovedHistory();
       this.renderOutbox(messages,matched);
       for (const image of removed) if (!this.chatImageHandoffs.has(image.src)) revokeAttachment(image);
       for (const [src,handoff] of this.chatImageHandoffs) {
@@ -4308,7 +4326,9 @@
       if (this.quoteTurnJump !== jump || this.task?.id !== task || this.selecting || this.newDraft) return;
       const target = this.turnNodes.get(turn);
       if (!target) { this.setChatError('找不到原文所在的轮次。'); return; }
-      if (target.turn.removed && this.removedHistory) this.removedHistory.node.open = true;
+      if (target.turn.removed) {
+        for (let group = target.node.closest('.session-removed-history'); group; group = group.parentElement.closest('.session-removed-history')) group.open = true;
+      }
       const position = {turn,offset:0};
       for (const [row,{node}] of target.rows) {
         const part = [...node.querySelectorAll(chatAnchorParts)].findIndex(element => quote && element.textContent.includes(quote));
@@ -4347,14 +4367,18 @@
       if (this.atBottom()) return {bottom:true};
       return this.visibleChatPosition() || {top:Math.round(this.body.scrollTop)};
     }
+    *visibleChatTurns(parent) {
+      for (const node of parent.children) {
+        if (node.dataset.turn) yield node;
+        else if (node.open && node.classList.contains('session-removed-history')) {
+          yield* this.visibleChatTurns(node.querySelector('.session-removed-turns'));
+        }
+      }
+    }
     visibleChatPosition() {
       const top = this.body.getBoundingClientRect().top;
-      const group = this.removedHistory;
-      const entries = group?.node.open
-        ? [...this.timeline.children].flatMap(node => node === group.node ? [...group.turns.children] : [node]) : this.timeline.children;
-      for (const node of entries) {
+      for (const node of this.visibleChatTurns(this.timeline)) {
         const turn = node.dataset.turn;
-        if (!turn) continue;
         let rect = node.getBoundingClientRect();
         if (rect.bottom <= top+1) continue;
         if (node.getAttribute('hidden') === 'until-found') {
@@ -4389,7 +4413,7 @@
       }
       const position = this.pendingPosition; this.pendingPosition = undefined;
       let turn = position.turn && this.turnNodes.get(position.turn);
-      if (turn?.turn?.removed && !this.removedHistory?.node.open) turn = undefined;
+      if (turn?.turn?.removed && turn.node.closest('.session-removed-history:not([open])')) turn = undefined;
       this.revealChatTurn(turn?.node);
       const target = position.target;
       const row = target && turn?.rows.get(target.row)?.node;

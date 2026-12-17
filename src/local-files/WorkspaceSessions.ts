@@ -846,8 +846,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
       const task = this.task(parse(id, url.searchParams.get("task")));
       const revision = parse(z.coerce.number().int().positive(), url.searchParams.get("revision"));
       const after = parse(id.optional(), url.searchParams.get("after") ?? undefined);
-      const history = this.backend(task).store.workspaceRemovedTurns(task.localSessionId, this.head(task));
-      if (!history || history.revision !== revision) throw new RequestError(409, "重置记录已变化，请重新加载对话。");
+      const history = this.backend(task).store.workspaceRemovedTurns(task.localSessionId, this.head(task))
+        .find(group => group.revision === revision);
+      if (!history) throw new RequestError(409, "重置记录已变化，请重新加载对话。");
       const start = after ? history.ids.indexOf(after) + 1 : 0;
       if (after && !start) throw new RequestError(409, "重置记录已变化，请重新加载对话。");
       const { turns, consumed } = await this.historyTurns(task, history.ids.slice(start, start + MAX_HISTORY));
@@ -1531,7 +1532,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private requireBranchTurn(task: SessionRecord, turn: string, includeRemoved = false): string | undefined {
     const head = this.head(task), store = this.backend(task).store;
     if (turn === head || !store.workspaceTurnPage(task.localSessionId, head, turn, 1).beforeMissing
-      || includeRemoved && store.workspaceRemovedTurns(task.localSessionId, head)?.ids.includes(turn)) return head;
+      || includeRemoved && store.workspaceRemovedTurns(task.localSessionId, head).some(group => group.ids.includes(turn))) return head;
     throw new RequestError(404, "当前对话分支中没有该轮次。");
   }
   private describeTaskRow(task: SessionRecord, row = this.describe(task)) {
@@ -1610,7 +1611,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       plan: head ? store.workspaceTurnPlan(head) : [],
       turns: after ? turns : turns.reverse(), more: page.more || consumed < page.ids.length
         || Boolean(!after && page.ids.length && store.getTaskMetadata(task.localSessionId, "codex-history", page.ids.at(-1)!)), anchored,
-      removedHistory: removed?.ids.length ? { revision: removed.revision, anchor: removed.anchor, count: removed.ids.length } : undefined };
+      removedHistory: removed?.map(({ revision, anchor, ids }) => ({ revision, anchor, count: ids.length })) };
   }
   private async historyTurns(task: SessionRecord, ids: string[], head?: string, abandoned?: () => boolean) {
     const turns: NonNullable<Awaited<ReturnType<WorkspaceSessions["turn"]>>>[] = [];

@@ -1274,33 +1274,39 @@ test("renders sibling worktree file links with their source line for the workspa
 
 test("pages the removed turns from repeated resets separately from the current branch", async () => {
   const f = await fixture(), time = Date.now() - 60_000;
-  const recordReset = (anchor: string) => {
-    f.store.updateRuntimeSession("task-a", { lastTurnId: anchor, lastTurnStatus: "completed" });
-    f.store.audit("chat_id:private", "session_reset_to_turn", { localSessionId: "task-a", resetTurnId: anchor });
-  };
   f.turn("task-a", "root", undefined, "completed", time);
   for (let i = 0; i < 21; i++) {
     f.turn("task-a", `old-${i}`, i ? `old-${i - 1}` : "root", i === 20 ? "failed" : "completed", time + i + 1);
   }
-  recordReset("root");
+  f.store.saveTurnRuntimeOrigin("old-20","task-a","test-agent","original");
+  f.store.audit("chat_id:private", "session_reset_to_turn", {
+    localSessionId:"task-a", resetTurnId:"root", previousRemoteSessionId:"original", forkedRemoteSessionId:"second",
+  });
   f.turn("task-a", "kept", "root", "completed", time + 30);
-  f.turn("task-a", "removed-again", "kept", "completed", time + 31);
-  recordReset("kept");
+  f.turn("task-a", "unrelated-failure", "root", "failed", time + 32);
+  f.turn("task-a", "removed-again", "kept", "cancelled", time + 31);
+  f.store.recordSessionReset("task-a", "chat_id:private", {
+    localSessionId:"task-a",runtimeKind:"codex",remoteSessionId:"third",agentName:"test-agent",cwd:f.cwd,permissionMode:"auto",
+  }, {previousRemoteSessionId:"second",sourceRemoteSessionId:"second",resetTurnId:"kept",workspaceEditRequest:"edit"});
   f.turn("task-a", "current", "kept", "completed");
   f.turn("task-b", "other-task", undefined, "completed", time + 32);
   await f.login();
   const { removedHistory, turns } = await (await f.get("/task?task=task-a")).json();
   expect(turns.map((item: { id: string }) => item.id)).toEqual(["root", "kept", "current"]);
-  expect(removedHistory).toMatchObject({ anchor: "kept", count: 22 });
-  const url = `/reset-history?task=task-a&revision=${removedHistory.revision}`;
+  expect(removedHistory).toMatchObject([{anchor:"root",count:21},{anchor:"kept",count:1}]);
+  const url = `/reset-history?task=task-a&revision=${removedHistory[0].revision}`;
   expect((await f.get(url, false)).status).toBe(401);
   const first = await (await f.get(url)).json();
   expect(first.turns).toHaveLength(20);
   expect(first.turns[0]).toMatchObject({ id: "old-0", removed: true });
   expect(first.next).toBe("old-19");
   const last = await (await f.get(`${url}&after=${first.next}`)).json();
-  expect(last.turns).toMatchObject([{ id: "old-20", status: "failed", removed: true }, { id: "removed-again", removed: true }]);
+  expect(last.turns).toMatchObject([{ id: "old-20", status: "failed", removed: true }]);
   expect(last.next).toBeUndefined();
+  const latest = `/reset-history?task=task-a&revision=${removedHistory[1].revision}`;
+  expect((await (await f.get(latest)).json()).turns).toMatchObject([{id:"removed-again",status:"cancelled",removed:true}]);
+  expect((await f.get(latest+"&after=old-19")).status).toBe(409);
+  expect((await f.get("/detail?task=task-a&turn=unrelated-failure")).status).toBe(404);
   expect((await f.get("/answer?task=task-a&turn=old-0")).status).toBe(200);
   expect((await f.get("/detail?task=task-a&turn=old-0")).status).toBe(200);
   expect((await f.get("/detail?task=task-a&turn=other-task")).status).toBe(404);

@@ -1059,6 +1059,31 @@ describe("StateStore runtime metadata", () => {
       { turnId: "turn_7", parentTurnId: "turn_8" },
       { turnId: "turn_8", parentTurnId: undefined },
     ]);
+    expect(store.workspaceRemovedTurns("session_1","turn_5")).toMatchObject([
+      { anchor: "turn_8", ids: ["turn_7","turn_6"] },
+    ]);
+  });
+
+  test("isolates reset history from 76 older snapshots when resending a stopped prompt", () => {
+    const store = new StateStore(":memory:");
+    stores.push(store);
+    const task = "edited", context = "chat_id:c1";
+    const save = (turnId:string, parent:string | undefined, status:string) => {
+      store.saveTurnSnapshot(turnId, task, {turnId,status,startedAt:Date.now()-1_000}, context);
+      store.saveTurnParent(turnId, task, parent);
+    };
+    save("kept",undefined,"completed");
+    for (let i = 0; i < 75; i++) save("orphan_"+i,"kept","failed");
+    save("old","kept","completed");
+    store.saveTurnRuntimeOrigin("old",task,"codex","first");
+    store.audit(context,"session_reset_to_turn",{localSessionId:task,previousRemoteSessionId:"first",resetTurnId:"kept"});
+    save("stopped","kept","cancelled");
+    store.saveTurnRuntimeOrigin("stopped",task,"codex","second");
+    store.audit(context,"session_reset_to_turn",{localSessionId:task,previousRemoteSessionId:"second",resetTurnId:"kept"});
+    save("replacement","kept","running");
+    expect(store.workspaceRemovedTurns(task,"replacement")).toMatchObject([
+      {anchor:"kept",ids:["old"]}, {anchor:"kept",ids:["stopped"]},
+    ]);
   });
 
   test("includes the inherited Fork ancestry in a task Turn graph across contexts", () => {

@@ -1503,10 +1503,13 @@ export class StateStore {
     previousRemoteSessionId: string; sourceRemoteSessionId: string; resetTurnId: string | null; resetTurnStatus?: string; workspaceEditRequest?: string;
   }): void {
     this.db.transaction(() => {
+      const previous = this.getSession(task);
+      const previousHeadTurnId = previous && this.workspaceTurnHead(previous);
       this.updateRuntimeSession(task, { ...session, lastTurnId: details.resetTurnId,
         lastTurnStatus: details.resetTurnStatus ?? null });
       this.updateSession(task, { status: "ready" });
-      this.audit(context, "session_reset_to_turn", { localSessionId: task, ...details, forkedRemoteSessionId: session.remoteSessionId });
+      this.audit(context, "session_reset_to_turn", { localSessionId: task, ...details,
+        previousHeadTurnId: previousHeadTurnId ?? null, forkedRemoteSessionId: session.remoteSessionId });
     })();
   }
 
@@ -1573,20 +1576,52 @@ export class StateStore {
   }
 
   workspaceRemovedTurns(localSessionId: string, head: string | undefined) {
-    const reset = this.db.prepare(`SELECT id AS revision, created_at AS resetAt,
-      json_extract(payload_json, '$.resetTurnId') AS anchor
+    const resets = this.db.prepare(`SELECT id AS revision, created_at AS resetAt,
+      json_extract(payload_json, '$.resetTurnId') AS anchor,
+      json_extract(payload_json, '$.previousHeadTurnId') AS previousHead,
+      json_type(payload_json, '$.previousHeadTurnId') IS NULL AS legacy,
+      json_extract(payload_json, '$.previousRemoteSessionId') AS previousRemote
       FROM audit_events
       WHERE event_type = 'session_reset_to_turn' AND json_extract(payload_json, '$.localSessionId') = ?
-      ORDER BY id DESC LIMIT 1`).get(localSessionId) as { revision: number; resetAt: string; anchor: string | null } | undefined;
-    if (!reset) return undefined;
-    const active = new Set(this.workspaceTurnChain(localSessionId, head));
-    const rows = this.db.prepare(`SELECT turn_id AS id,
-      coalesce(json_extract(snapshot_json, '$.startedAt'), unixepoch(updated_at, 'subsec') * 1000) AS startedAt
-      FROM turn_snapshots WHERE local_session_id = ?
-      ORDER BY startedAt, rowid`).all(localSessionId) as Array<{ id: string; startedAt: number }>;
-    const resetTime = Date.parse(reset.resetAt);
-    return { revision: reset.revision, anchor: reset.anchor,
-      ids: rows.filter(({ id, startedAt }) => startedAt <= resetTime && !active.has(id)).map(({ id }) => id) };
+      ORDER BY id DESC`).all(localSessionId) as Array<{ revision: number; resetAt: string; anchor: string | null;
+        previousHead: string | null; legacy: number; previousRemote: string | null }>;
+    if (!resets.length) return [];
+    const claimed = new Set(this.workspaceTurnChain(localSessionId, head));
+    const parent = this.db.prepare(`SELECT p.parent_turn_id FROM turn_parent_links p
+      JOIN turn_snapshots s ON s.turn_id = p.turn_id AND s.local_session_id = p.local_session_id
+      WHERE p.local_session_id = ? AND p.turn_id = ?`).pluck();
+    // Older resets recorded the original runtime session but not its last turn.
+    const legacyHead = this.db.prepare(`SELECT r.turn_id FROM turn_runtime_origins r
+      JOIN turn_snapshots s ON s.turn_id = r.turn_id AND s.local_session_id = r.local_session_id
+      WHERE r.local_session_id = ? AND r.remote_session_id = ? AND r.created_at <= ?
+      ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`).pluck();
+    // Before runtime origins were tracked, only trust a linked path back to the recorded anchor.
+    const untrackedHead = this.db.prepare(`SELECT s.turn_id FROM turn_snapshots s
+      JOIN turn_parent_links p ON p.turn_id = s.turn_id AND p.local_session_id = s.local_session_id
+      WHERE s.local_session_id = ? AND NOT EXISTS (SELECT 1 FROM turn_runtime_origins r WHERE r.turn_id = s.turn_id)
+        AND json_extract(s.snapshot_json, '$.startedAt') <= ?
+      ORDER BY json_extract(s.snapshot_json, '$.startedAt') DESC, s.rowid DESC LIMIT 1`).pluck();
+    const groups: Array<{ revision: number; anchor: string | null; ids: string[] }> = [];
+    for (const { revision, anchor, previousHead, legacy, previousRemote, resetAt } of resets) {
+      let id: string | null | undefined = previousHead;
+      if (legacy) {
+        id = legacyHead.get(localSessionId, previousRemote, resetAt) as string | undefined
+          ?? untrackedHead.get(localSessionId, Date.parse(resetAt)) as string | undefined;
+      }
+      const ids: string[] = [];
+      const seen = new Set<string>();
+      while (id && id !== anchor && !claimed.has(id) && !seen.has(id)) {
+        const next = parent.get(localSessionId, id) as string | null | undefined;
+        if (next === undefined) break;
+        ids.push(id);
+        seen.add(id);
+        id = next;
+      }
+      if (!ids.length || (legacy && id !== anchor)) continue;
+      for (const turn of ids) claimed.add(turn);
+      groups.push({ revision, anchor, ids: ids.reverse() });
+    }
+    return groups.reverse();
   }
 
   refreshTaskMetrics(task: SessionRecord, head: string | undefined, storageBytes?: number) {
