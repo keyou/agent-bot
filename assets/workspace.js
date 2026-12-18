@@ -267,6 +267,7 @@
         if (commit) relativePath(path);
         const tab = {id:value.id===undefined?resolveId?.(kind,path,source,commit) || instanceId():tabId(value.id),path,kind,source,mode,patch,commit,original:value.original===undefined?undefined:relativePath(value.original),scrollTop:offset(value.scrollTop),scrollLeft:offset(value.scrollLeft),hash:undefined,requestedHash:undefined};
         if (value.pinned === true) tab.pinned = true;
+        if (kind === 'new' && value.automaticLaunch === true && !tab.pinned) tab.automaticLaunch = true;
         if (typeof value.rangePreview === 'boolean') tab.rangePreview = value.rangePreview;
         if (fileKind(kind) && value.sourceView === true) tab.sourceView = true;
         else if (kind === 'diff' && value.sourceView === false && markdownFile(tab)) tab.sourceView = false;
@@ -315,7 +316,8 @@
     }
     if (fileKind(route.tab?.kind)) route.tab.patch = diffTabs.get(diffKey(route.tab))?.patch;
     const ids = new Map(tabs.map(tab => [tab.id,fileKind(tab.kind)?diffTabs.get(diffKey(tab)).id:tab.id]));
-    return {route,tabs:tabs.filter(tab => ids.get(tab.id)===tab.id),trees,treeDirectory:previewSource('file',extra.treeDirectory),scroll,layout,
+    const openList = route.view === 'list' && (params.has('list') || params.has('view') || retiredDirectoryTab);
+    return {route,openList,tabs:tabs.filter(tab => ids.get(tab.id)===tab.id),trees,treeDirectory:previewSource('file',extra.treeDirectory),scroll,layout,
       recentTabs:[...new Set(recentTabs.filter(key => keys.has(key)).map(key => ids.get(keys.get(key))))]};
   };
   const element = (tag, text, className) => {
@@ -484,6 +486,25 @@
   const lineSpan = (first,last) => first === last ? String(first) : `${first}–${last}`;
   const codeText = '.line-text,.diff-text';
   const codeGutter = '.line-number,.diff-number';
+  const previewCaretBlock = 'p,pre,h1,h2,h3,h4,h5,h6,li,td,th,blockquote';
+  const previewNonText = '[hidden],button,input,select,textarea,summary,svg,.diff-marker,workspace-markdown-rail';
+  const previewTextEdge = (root,end) => {
+    const markdown = root.closest('.markdown-body');
+    const text = document.createTreeWalker(root,NodeFilter.SHOW_TEXT,{acceptNode:node =>
+      node.length && !node.parentElement.closest(previewNonText) && (!markdown || node.data.trim() || node.parentElement.closest('pre'))
+        ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT});
+    const node = end ? text.lastChild() : text.firstChild();
+    return [node ?? root,end && node ? node.length : 0];
+  };
+  const previewKeyMotion = ({key,ctrlKey,altKey,metaKey}) => {
+    if (applePlatform ? ctrlKey || altKey && metaKey : altKey || metaKey) return;
+    const word = applePlatform ? altKey : ctrlKey;
+    const horizontal = key === 'ArrowLeft' || key === 'ArrowRight';
+    const forward = key === 'ArrowRight' || key === 'ArrowDown' || key === 'End';
+    if (key === 'Home' || key === 'End') return {forward,unit:ctrlKey || metaKey ? 'documentboundary' : 'lineboundary'};
+    if (horizontal) return {forward,unit:metaKey ? 'lineboundary' : word ? 'word' : 'character',direction:forward ? 'right' : 'left'};
+    if (key === 'ArrowUp' || key === 'ArrowDown') return {forward,unit:metaKey ? 'documentboundary' : word ? 'paragraph' : 'line'};
+  };
   const trimDoubleClickSelection = (scope,preview = false) => {
     const selection = window.getSelection();
     if (selection?.rangeCount !== 1 || selection.isCollapsed) return;
@@ -3843,6 +3864,7 @@
       };
       document.addEventListener('selectionchange',this.previewSelectionChanged);
       document.addEventListener('copy',this.copyPreviewWord);
+      this.content.addEventListener('keydown',this.movePreviewCaret);
       this.content.addEventListener('pointerdown',this.beginPreviewLineSelection);
       this.content.addEventListener('mousedown',event => {
         if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -4023,6 +4045,65 @@
       const backward = Boolean(anchor.compareDocumentPosition(focus) & window.Node.DOCUMENT_POSITION_PRECEDING);
       selection.setBaseAndExtent(first,backward ? first.childNodes.length : 0,last,backward ? 0 : last.childNodes.length);
     }
+    previewSelectionEdge(scope,end) {
+      if (scope.matches('pre.code')) {
+        const rows = scope.querySelectorAll('.line:not([hidden])');
+        const row = end ? rows[rows.length-1] : rows[0];
+        scope = row?.querySelector(codeText) ?? row ?? scope;
+      }
+      return previewTextEdge(scope,end);
+    }
+    movePreviewCaret = event => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.target !== this.content) return;
+      const motion = previewKeyMotion(event), tab = this.tabs.get(this.activeKey), selection = window.getSelection();
+      const scope = tab?.preview?.markdown ?? tab?.preview?.code;
+      if (!motion || !selection?.modify || !scope || !this.content.contains(scope) || this.renderedKey !== tab.key) return;
+      event.preventDefault();
+      const {forward,unit} = motion, extend = event.shiftKey;
+      const caret = this.previewCaret?.range;
+      let initialized = false;
+      if (selection.isCollapsed && caret && scope.contains(caret.startContainer)) {
+        if (selection.focusNode !== caret.startContainer || selection.focusOffset !== caret.startOffset) {
+          selection.collapse(caret.startContainer,caret.startOffset);
+        }
+      } else if (!scope.contains(selection.anchorNode) || !scope.contains(selection.focusNode)) {
+        const {top,bottom} = this.content.getBoundingClientRect();
+        const blocks = scope.matches('pre.code') ? scope.firstElementChild : scope;
+        const row = this.previewLine && scope.contains(this.previewLine) && !this.previewLine.hidden ? this.previewLine
+          : blocks && nearbyPreviewBlocks(blocks.children,top,bottom).next().value;
+        selection.collapse(...(row ? previewTextEdge(row.querySelector(codeText) ?? row,false) : this.previewSelectionEdge(scope,false)));
+        initialized = true;
+      }
+      if (unit === 'documentboundary') {
+        const range = tab.preview.sourceRange;
+        if (!extend && range && (forward ? range.contextEnd ?? range.end : range.contextStart ?? range.start) !== (forward ? range.total : 1)) {
+          if (!event.repeat || !this.sourceLoad) void this.loadPreviewCaretEdge(tab,forward);
+          return;
+        }
+        selection[extend ? 'extend' : 'collapse'](...this.previewSelectionEdge(scope,forward));
+      } else if (!initialized || extend || unit === 'lineboundary') {
+        selection.modify(extend ? 'extend' : 'move',motion.direction ?? (forward ? 'forward' : 'backward'),unit);
+        if (!scope.contains(selection.focusNode)) selection[extend ? 'extend' : 'collapse'](...this.previewSelectionEdge(scope,forward));
+      }
+      this.syncKeyboardPreviewCaret(selection);
+    };
+    syncKeyboardPreviewCaret(selection,reveal = true) {
+      const range = document.createRange(); range.setStart(selection.focusNode,selection.focusOffset); range.collapse(true);
+      const node = selectionElement(range.startContainer), codeLine = node.closest('pre.code .line');
+      const text = codeLine?.querySelector(codeText);
+      const line = codeLine ?? node.closest(previewCaretBlock) ?? node.closest('.markdown-body');
+      const hit = range.getBoundingClientRect(), rect = hit.height ? hit : (text ?? line)?.getBoundingClientRect();
+      if (reveal && rect?.height) {
+        const view = this.content.getBoundingClientRect(), scroller = this.previewScroll, horizontal = scroller.getBoundingClientRect();
+        if (rect.top < view.top) this.content.scrollTop += rect.top-view.top;
+        else if (rect.bottom > view.bottom) this.content.scrollTop += rect.bottom-view.bottom;
+        const x = hit.height ? hit.left : rect.left;
+        if (x < horizontal.left) scroller.scrollLeft += x-horizontal.left;
+        else if (x+2 > horizontal.right) scroller.scrollLeft += x+2-horizontal.right;
+      }
+      this.clearPreviewCaret();
+      if (selection.isCollapsed && line) this.setPreviewCaret(line,range,text,text ?? node.closest('code') ?? line,rect?.left,rect?.top);
+    }
     placePreviewCaret(event, onPress = false) {
       this.clearPreviewCaret();
       const selection = window.getSelection();
@@ -4043,17 +4124,19 @@
         range.selectNodeContents(text);
         range.collapse(x <= text.getBoundingClientRect().left);
       }
-      const line = codeLine ?? pre ?? selectionElement(range.startContainer)?.closest('p,pre,h1,h2,h3,h4,h5,h6,li,td,th,blockquote');
+      const line = codeLine ?? pre ?? selectionElement(range.startContainer)?.closest(previewCaretBlock);
       if (!line || (!text && (!(pre ?? markdown)?.contains(line) || !line.contains(event.target)))) return;
-      const tab = this.tabs.get(this.activeKey);
-      if (tab) tab.focusedLine = codeLine?.id ? '#'+codeLine.id : '';
       // Let the browser position the native selection on mousedown so dragging and double-clicking still work.
       if (!onPress) {
         this.content.focus({preventScroll:true});
         selection.removeAllRanges(); selection.addRange(range);
       }
+      this.setPreviewCaret(line,range,text,text ?? event.target.closest('code') ?? line,x,y);
+    }
+    setPreviewCaret(line,range,text,root,x,y) {
+      const tab = this.tabs.get(this.activeKey), codeLine = line.matches('.code .line') ? line : undefined;
+      if (tab) tab.focusedLine = codeLine?.id ? '#'+codeLine.id : '';
       this.previewCaret = {line,range,text};
-      const root = text ?? event.target.closest('code') ?? line;
       const offset = previewCaretOffset(root,range);
       if (offset !== undefined) {
         const pair = window.CSS?.highlights && typeof Highlight === 'function' && root.closest('pre,code')
@@ -4922,8 +5005,9 @@
         const presentation = this.dataset.view;
         this.selectList(mode,false);
         this.projectSearch.browse(true,false);
-        this.dataset.view = narrowFileLayout() || this.dataset.specialTab === 'true' ? 'list' : presentation;
         app.selectPane('files');
+        if (narrowFileLayout() || this.dataset.specialTab === 'true') this.showList();
+        else this.dataset.view = presentation;
         if (app.panelCollapsed('explorer')) { app.setPanelCollapsed('explorer',false); app.applyLayout(); }
       });
     }
@@ -5478,6 +5562,7 @@
           this.views.get(temporary.key)?.delete(documentKey(temporary.kind,temporary.path,temporary.source,temporary.commit));
           this.showTab(replacement,hash); this.revealActiveTab(); return;
         }
+        if (!replaceKey && kind !== 'new' && this.tabs.size === 1 && this.tabs.get(this.activeKey)?.automaticLaunch) replaceKey = this.activeKey;
         const replace = replaceKey === this.activeKey && this.tabs.get(replaceKey)?.kind === 'new';
         if (!tab || replace) {
           tab ??= this.tabView(replace?replaceKey:kind==='new'?path:instanceId(),path,kind,original,source,patch,commit);
@@ -5501,6 +5586,13 @@
       });
     }
     openNew() { this.openFile(instanceId(),'new'); }
+    ensureLaunchTab(openList) {
+      if (this.tabs.size) return;
+      const key = instanceId(), tab = this.tabView(key,key,'new');
+      tab.automaticLaunch = true;
+      this.showTab(tab);
+      if (openList) this.showList();
+    }
     prepareAddressFile() {
       if (this.choosingDirectory && this.treeApi) this.showDirectoryChooser(false);
       this.selectList('files');
@@ -5563,9 +5655,9 @@
       const target = entry ? await this.findTreeEntry(view,entry,current,true) : undefined;
       if (!current() || target === null) return;
       if (entry && !target) throw new Error('文件列表中找不到引用的目录。');
-      this.locatedDirectory = entry;
       if (this.choosingDirectory) this.showDirectoryChooser(false);
-      this.showLocatedList('files'); this.renderDirectoryPanel(); this.updateCurrentFile();
+      this.showLocatedList('files');
+      this.locatedDirectory = entry; this.renderDirectoryPanel(); this.updateCurrentFile();
       if (target) {
         this.pendingTreeTarget = {key:this.activeKey,mode:'files',node:target}; this.centerTreeTarget();
         target.focus({preventScroll:true});
@@ -5927,7 +6019,9 @@
       tabs.setAttribute('role','tablist'); tabs.setAttribute('aria-label','底部面板标签');
       tabs.addEventListener('wheel',scrollStripWheel,{passive:false});
       const add = this.panelAddTab = iconControl('button','plus','新建终端','workspace-panel-add');
-      header.append(collapse,tabs,add);
+      const close = this.terminalPanelClose = iconControl('button','close','关闭底部面板并结束栏内所有终端','workspace-terminal-close');
+      close.setAttribute('aria-controls',panel.id);
+      header.append(collapse,tabs,add,close);
       const divider = this.terminalPanelDivider = element('div',undefined,'workspace-terminal-divider');
       divider.tabIndex = 0; divider.setAttribute('role','separator'); divider.setAttribute('aria-orientation','horizontal');
       divider.setAttribute('aria-controls',body.id); divider.setAttribute('aria-label','调整底部终端高度');
@@ -5939,6 +6033,7 @@
       toggle.setAttribute('aria-keyshortcuts','Control+`');
       window.addEventListener('keydown',this.terminalPanelShortcut);
       toggle.onclick = () => {
+        if (this.closingTerminalPanel) return;
         this.terminalPanelOpen = !this.terminalPanelOpen || this.terminalPanelCollapsed;
         this.terminalPanelCollapsed = false;
         if (this.terminalPanelOpen && !this.panelTabs.size) this.addPanelTerminal();
@@ -5949,6 +6044,7 @@
         this.terminalPanelCollapsed = !this.terminalPanelCollapsed; this.updateTerminalPanel();
       };
       add.onclick = () => this.addPanelTerminal()?.button.focus({preventScroll:true});
+      close.onclick = () => this.closeTerminalPanel();
       tabs.onkeydown = event => {
         if (event.target.getAttribute('role') !== 'tab' || !['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
         const list = [...this.panelTabs.values()], index = list.findIndex(tab => tab.button === event.target);
@@ -6016,7 +6112,7 @@
       this.updateDiffNavigation(); this.queueSourceWindow();
     }
     addPanelTerminal() {
-      if (!this.fileApi) return;
+      if (!this.fileApi || this.closingTerminalPanel) return;
       const path = instanceId(), title = '终端 '+(++this.panelTabNumber);
       const row = element('div',undefined,'workspace-panel-tab');
       const button = element('button',undefined,'workspace-panel-tab-label');
@@ -6026,7 +6122,7 @@
       button.type = 'button'; button.id = id; button.setAttribute('role','tab'); button.setAttribute('aria-controls',id+'-content');
       button.append(icon('terminal'),element('span',title));
       content.id = id+'-content'; content.setAttribute('role','tabpanel'); content.setAttribute('aria-labelledby',id);
-      const tab = {kind:'terminal',path,title,row,button,content,startTerminal:true};
+      const tab = {kind:'terminal',path,title,row,button,close,content,startTerminal:true};
       button.onclick = () => this.selectPanelTab(tab);
       close.onclick = () => this.closeTerminalTab(tab,close,() => this.closePanelTab(tab));
       row.append(button,close); this.panelTabStrip.append(row); this.terminalPanelBody.append(content);
@@ -6043,18 +6139,38 @@
       tab.controller?.abort(); this.panelTabs.delete(tab.path);
       tab.content.remove(); tab.row.remove();
       if (this.activePanelTab === tab) this.activePanelTab = tabs[index+1] || tabs[index-1];
-      if (!this.activePanelTab) this.terminalPanelCollapsed = true;
+      if (!this.activePanelTab) {
+        this.terminalPanelOpen = this.terminalPanelCollapsed = false;
+        this.terminalPanelClose.dataset.tooltip = this.terminalPanelClose.getAttribute('aria-label');
+      }
       this.updateTerminalPanel();
-      (this.activePanelTab?.button || this.panelAddTab).focus({preventScroll:true});
+      if (!this.closingTerminalPanel) (this.activePanelTab?.button || this.terminalPanelButton).focus({preventScroll:true});
+    }
+    async closeTerminalPanel() {
+      if (this.closingTerminalPanel || !this.panelTabs.size) return;
+      const close = this.terminalPanelClose;
+      this.closingTerminalPanel = close.disabled = this.panelAddTab.disabled = true;
+      try {
+        const tabs = [...this.panelTabs.values()];
+        await Promise.all(tabs.map(tab => this.closeTerminalTab(tab,tab.close,() => this.closePanelTab(tab))));
+      } finally {
+        this.closingTerminalPanel = close.disabled = this.panelAddTab.disabled = false;
+        if (this.panelTabs.size) close.dataset.tooltip = '有终端关闭失败，点击重试';
+        this.updateTerminalPanel();
+        if (document.activeElement === document.body || this.terminalPanel.contains(document.activeElement)) {
+          (this.terminalPanel.hidden ? this.terminalPanelButton : close).focus({preventScroll:true});
+        }
+      }
     }
     closeTerminalTab(tab,button,remove) {
-      if (tab.closing) return;
+      if (tab.closing) return tab.closing;
       const close = tab.frame?.contentWindow?.agentbotCloseWorkspaceTerminal;
       if (!close) { remove(); return; }
-      tab.closing = button.disabled = true;
-      void close().then(remove,error => {
+      button.disabled = true; button.dataset.tooltip = button.getAttribute('aria-label');
+      tab.closing = close().then(remove,error => {
         button.dataset.tooltip = '关闭终端失败：'+error.message;
-      }).finally(() => { tab.closing = button.disabled = false; });
+      }).finally(() => { tab.closing = undefined; button.disabled = false; });
+      return tab.closing;
     }
     syncTerminalPanel(fileTab) {
       // Switching explorer lists only hides the preview in the single-pane layout.
@@ -6073,7 +6189,8 @@
       button.disabled = !this.fileApi;
       button.dataset.tooltip = label; button.setAttribute('aria-label',label); button.setAttribute('aria-pressed',String(expanded));
       for (const tab of this.panelTabs.values()) {
-        const selected = tab === this.activePanelTab, visible = selected && expanded && !this.hidden && this.dataset.paneSwipePanel !== 'incoming';
+        const selected = tab === this.activePanelTab;
+        const visible = selected && expanded && !this.closingTerminalPanel && !this.hidden && this.dataset.paneSwipePanel !== 'incoming';
         tab.button.setAttribute('aria-selected',String(selected)); tab.button.tabIndex = selected ? 0 : -1;
         tab.content.hidden = !selected;
         if (tab.kind !== 'terminal') continue;
@@ -6335,16 +6452,9 @@
     }
     setWrap(enabled) {
       if (this.wrap === enabled) return;
-      const content = this.content, code = this.tabs.get(this.activeKey)?.preview?.code;
-      const view = content.getBoundingClientRect();
-      const anchor = content.scrollTop > 0 && code?.isConnected && code.firstElementChild
-        ? nearbyPreviewBlocks(code.firstElementChild.children,view.top,view.bottom).next().value : undefined;
-      const previous = anchor?.getBoundingClientRect().top;
-      content.toggleAttribute('data-wrap',enabled);
-      if (anchor) {
-        const {top,height} = anchor.getBoundingClientRect();
-        content.scrollTop += top-(previous+height <= view.top ? view.top : previous);
-      }
+      const anchor = this.previewReadingAnchor();
+      this.content.toggleAttribute('data-wrap',enabled);
+      this.restorePreviewReadingAnchor(anchor);
       this.positionPreviewCaret();
       this.previewMatches.queue();
       this.updateDiffNavigation();
@@ -6471,6 +6581,23 @@
     get previewScroll() {
       return filePreviewScroll(this.content);
     }
+    previewReadingAnchor() {
+      const content = this.content;
+      if (!(content.scrollTop > 0) || this.renderedKey !== this.activeKey) return;
+      const preview = this.tabs.get(this.activeKey)?.preview;
+      const root = preview?.markdown ?? preview?.code?.firstElementChild;
+      if (!root || !content.contains(root)) return;
+      const view = content.getBoundingClientRect();
+      const node = nearbyPreviewBlocks(root.children,view.top,view.bottom).next().value;
+      if (node) return {node,offset:node.getBoundingClientRect().top-view.top};
+    }
+    restorePreviewReadingAnchor(anchor) {
+      if (!anchor || !this.content.contains(anchor.node)) return;
+      const {top,height} = anchor.node.getBoundingClientRect();
+      const offset = anchor.offset+height <= 0 ? 0 : anchor.offset;
+      const shift = top-this.content.getBoundingClientRect().top-offset;
+      if (shift) this.content.scrollTop += shift;
+    }
     saveScroll() {
       const previous = this.tabs.get(this.activeKey);
       if (previous && this.renderedKey === this.activeKey && this.content.clientHeight > 0) {
@@ -6512,9 +6639,13 @@
         if (this.liveReady) this.resumeDirtyDirectories();
       }
     }
-    restoreScroll() {
+    restoreScroll(previewAnchor) {
       const current = this.tabs.get(this.activeKey);
-      if (current && this.content.clientHeight > 0) { this.content.scrollTop = current.scrollTop; this.previewScroll.scrollLeft = current.scrollLeft; }
+      if (current && this.content.clientHeight > 0) {
+        this.content.scrollTop = current.scrollTop;
+        this.previewScroll.scrollLeft = current.scrollLeft;
+        this.restorePreviewReadingAnchor(previewAnchor);
+      }
       this.restoreTreeScroll();
       if (current && this.renderedKey === this.activeKey) {
         this.restoreHash(current);
@@ -6702,7 +6833,8 @@
       const current = this.visits[this.visitIndex];
       if (!current || !this.tabs.has(this.activeKey)) return -1;
       for (let i = this.visitIndex+direction; i >= 0 && i < this.visits.length; i += direction) {
-        if (this.tabs.has(this.visits[i].tab.id) && !this.sameVisit(i,current.tab)) return i;
+        const tab = this.visits[i].tab;
+        if (!tab.automaticLaunch && this.tabs.has(tab.id) && !this.sameVisit(i,current.tab)) return i;
       }
       return -1;
     }
@@ -6786,6 +6918,16 @@
         this.saveScroll();
         for (const tab of tabs) { this.tabs.delete(tab.key); this.closeViews(tab.key); }
         this.recentTabs = this.recentTabs.filter(key => this.tabs.has(key));
+        if (!this.tabs.size) {
+          const app = this.closest('agentbot-workspace');
+          this.activateTab(undefined);
+          this.dataset.view = 'list'; this.restoreTab(null);
+          app.setPanelCollapsed('files',true);
+          if (app.panelCollapsed('chat')) app.setPanelCollapsed('chat',false);
+          if (app.dataset.pane === 'files') app.selectPane('chat');
+          app.applyLayout();
+          return;
+        }
         if (index >= 0 && !this.tabs.has(this.activeKey)) {
           const fallback = this.tabs.has(keep?.key) ? keep.key : this.recentTabs.at(-1);
           this.activateTab(fallback || keys[index-1] || keys[index+1]);
@@ -6800,7 +6942,10 @@
     setTabPinned(key,pinned,trigger) {
       if (!this.tabs.has(key) || pinned === this.pinnedTabs.has(key)) return;
       this.navigate(() => {
-        if (pinned) this.tabs.get(key).temporary = false;
+        if (pinned) {
+          const tab = this.tabs.get(key);
+          tab.temporary = false; tab.automaticLaunch = undefined;
+        }
         if (pinned) this.pinnedTabs.add(key); else this.pinnedTabs.delete(key);
         this.renderTabs();
         (trigger.closest('.file-tab').hidden ? this.pinnedTabsMore : trigger).focus({preventScroll:true});
@@ -6975,6 +7120,8 @@
       const player = staging.querySelector(':scope > .workspace-video video');
       FilePreview.mount(staging);
       const code = staging.querySelector(':scope > pre.code'), sourceRange = data.sourceRange;
+      // A line break gives the browser a caret position on an empty row without adding copied text.
+      for (const text of code?.querySelectorAll('.line-text:empty,.diff-text:empty') ?? []) text.append(element('br'));
       const notices = staging.querySelectorAll(':scope > .workspace-notice');
       let sourceNotice;
       if (code && sourceRange) {
@@ -7044,6 +7191,30 @@
       this.mountFilePreview(tab,preview,preserveWord);
       if (preview.diffWindow) this.syncComparisonControls(tab);
       this.previewScroll.scrollLeft = left;
+    }
+    async loadPreviewCaretEdge(tab,end) {
+      const previous = tab.preview, line = end ? previous.sourceRange.total : 1;
+      this.cancelSourceWindow();
+      const controller = this.sourceLoad = new AbortController();
+      const selection = window.getSelection(), {focusNode,focusOffset,anchorNode,anchorOffset} = selection;
+      try {
+        let etag;
+        const params = previous.diffWindow ? this.diffWindowParams(tab,line) : {...this.previewParams(tab,line),compare:undefined};
+        const data = await this.request(previous.diffWindow?'diff':'file',params,controller,undefined,value => { etag = value; },this.previewApi(tab.source));
+        if (this.sourceLoad !== controller || tab.preview !== previous || this.activeKey !== tab.key || document.activeElement !== this.content
+          || selection.focusNode !== focusNode || selection.focusOffset !== focusOffset || selection.anchorNode !== anchorNode || selection.anchorOffset !== anchorOffset) return;
+        const preview = this.createFilePreview(tab,previous.diffWindow ? {...data,change:previous.change} : data,etag);
+        if (!preview.code) return;
+        this.mountSourceWindow(tab,preview,this.previewScroll.scrollLeft);
+        this.content.scrollTop = end ? this.content.scrollHeight : 0;
+        selection.collapse(...this.previewSelectionEdge(preview.code,end));
+        this.syncKeyboardPreviewCaret(selection);
+        this.saveScroll(); this.queuePersist();
+      } catch (error) {
+        if (this.sourceLoad === controller && !controller.signal.aborted) this.showSourceStatus('无法跳转到预览边界：'+error.message);
+      } finally {
+        if (this.sourceLoad === controller) this.sourceLoad = undefined;
+      }
     }
     preparePreviewNotice(notice,tab,area) {
       const key = JSON.stringify([diffScrollKey(tab),Boolean(tab.sourceView),area,notice.textContent]);
@@ -7137,6 +7308,8 @@
           }
         }
 
+        const caret = document.activeElement === this.content && this.previewCaret;
+        const column = caret?.text && previewCaretOffset(caret.text,caret.range);
         const preview = this.createFilePreview(tab,previous.diffWindow ? {...data,change:previous.change} : data,etag);
         this.sourceReady = undefined;
         this.mountSourceWindow(tab,preview,left,true);
@@ -7148,6 +7321,14 @@
         }
         this.sourceTop = this.content.scrollTop;
         this.restoreHash(tab);
+        if (column !== undefined && caret?.line.id) {
+          const text = preview.code?.querySelector('#'+caret.line.id)?.querySelector(codeText);
+          if (text && !text.closest('[hidden]')) {
+            const selection = window.getSelection(), point = textRange(text,column,column);
+            selection.collapse(...(point ? [point.startContainer,point.startOffset] : previewTextEdge(text,true)));
+            this.syncKeyboardPreviewCaret(selection,false);
+          }
+        }
         this.queuePersist();
         retry = Boolean(replacement);
       } catch (error) {
@@ -7765,11 +7946,15 @@
         this.setPanelCollapsed(pane,false);
         this.applyLayout();
       }
-      if (pane === this.dataset.pane) return;
+      if (pane === this.dataset.pane) {
+        if (!this.restoring && pane === 'files') this.ensureFileLaunchTab();
+        return;
+      }
       const files = this.filesPanel, scrollers = this.paneScrollers();
       files.saveScroll();
       if (!this.restoring) for (const node of scrollers) if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
       this.dataset.pane = pane;
+      if (!this.restoring && pane === 'files') this.ensureFileLaunchTab();
       this.syncFileSubscription();
       files.syncFrames();
       for (const button of this.querySelectorAll('[data-pane]')) button.setAttribute('aria-pressed',String(button.dataset.pane === pane));
@@ -7823,6 +8008,10 @@
         draft[key] = collapsed;
         if (panel === 'files') this.sessions.saveNewTaskDraft();
       } else this.layout[key] = collapsed;
+    }
+    ensureFileLaunchTab(openList) {
+      const visible = window.innerWidth > 950 ? !this.panelCollapsed('files') : this.dataset.pane === 'files';
+      if (visible && (appBase || this.filesPanel.fileApi)) this.filesPanel.ensureLaunchTab(openList);
     }
     createFilesPanel(taskId, fileApi, projectRoot) {
       const files = document.createElement('workspace-files');
@@ -8092,7 +8281,7 @@
       this.navigate(() => {
         this.selectPane('files'); this.setPanelCollapsed('explorer',false);
         files.gitGraph.sync();
-        if (narrowFileLayout()) files.showList();
+        if (narrowFileLayout() || files.dataset.specialTab === 'true') files.showList();
         this.applyLayout(); files.gitGraph.revealCommit(source);
       });
     }
@@ -8226,7 +8415,7 @@
     }
     route() {
       const files = this.filesPanel, tab = files.tabs.get(files.activeKey);
-      return {task:files.taskId,pane:this.dataset.pane,listMode:files.listMode,view:files.dataset.view,tab:tab?{id:tab.key,path:tab.path,kind:tab.kind,original:tab.original,mode:tab.mode,patch:tab.patch,commit:tab.commit,hash:tab.hash,source:tab.source,sourceView:tab.sourceView,before:tab.before}:null};
+      return {task:files.taskId,pane:this.dataset.pane,listMode:files.listMode,view:files.dataset.view,tab:tab?{id:tab.key,path:tab.path,kind:tab.kind,original:tab.original,mode:tab.mode,patch:tab.patch,commit:tab.commit,hash:tab.hash,source:tab.source,sourceView:tab.sourceView,before:tab.before,automaticLaunch:tab.automaticLaunch}:null};
     }
     separator(panel, label) {
       const node = element('div',undefined,'workspace-separator'); node.dataset.panel = panel; node.tabIndex = 0;
@@ -8350,9 +8539,10 @@
     changeLayout(change) {
       this.cancelPaneSwipe();
       const files = this.filesPanel, scrollers = this.paneScrollers();
+      const previewAnchor = files.previewReadingAnchor();
       files.saveScroll();
       for (const node of scrollers) if (node.clientHeight > 0) this.paneScrollPositions.set(node,{top:Math.max(0,node.scrollTop || 0),left:Math.max(0,node.scrollLeft || 0)});
-      change(); this.applyLayout(); files.restoreScroll();
+      change(); this.applyLayout(); files.restoreScroll(previewAnchor);
       for (const node of scrollers) {
         const position = this.paneScrollPositions.get(node);
         if (position && node.clientHeight > 0) { node.scrollTop = position.top; if (node === files.tabBar) files.scrollTabs(position.left); else node.scrollLeft = position.left; }
@@ -8412,6 +8602,7 @@
       if (this.mediumLayout() || taskOverlay) this.applyTaskSidebarWidth();
       if (!taskOverlay) this.setTaskPreview(false);
       this.updateTaskSidebarButton();
+      if (!this.restoring) this.ensureFileLaunchTab();
       files.syncFrames();
       files.resizeTabs();
     }
@@ -8465,6 +8656,7 @@
       const tabs = [...files.tabs.values()].map(tab => {
         const value = {id:tab.key,path:tab.path};
         if (files.pinnedTabs.has(tab.key)) value.pinned = true;
+        if (tab.automaticLaunch) value.automaticLaunch = true;
         if (tab.kind !== 'file') value.kind = tab.kind;
         if (fileKind(tab.kind) && !!tab.rangePreview !== defaultRangePreview(tab,route.listMode)) value.rangePreview = !!tab.rangePreview;
         if (tab.mode !== 'all') value.mode = tab.mode;
@@ -8479,7 +8671,7 @@
         if (tab.requestedHash) value.requestedHash = tab.requestedHash;
         return value;
       });
-      if (tabs.length !== (route.tab?1:0) || tabs.some(tab => tab.pinned || tab.scrollTop || tab.scrollLeft || tab.hash || tab.requestedHash || tab.rangePreview !== undefined)) extra.tabs = tabs;
+      if (tabs.length !== (route.tab?1:0) || tabs.some(tab => tab.pinned || tab.automaticLaunch || tab.scrollTop || tab.scrollLeft || tab.hash || tab.requestedHash || tab.rangePreview !== undefined)) extra.tabs = tabs;
       if (files.recentTabs.length > 1) extra.recentTabs = files.recentTabs;
       const trees = {};
       if (files.explorerDirectory) extra.treeDirectory = files.explorerDirectory;
@@ -8559,7 +8751,7 @@
         let saved;
         try { saved = readUrlState(href,merge?resolveId:undefined); }
         catch (error) {
-          const notice = element('div','无法还原链接中的页面状态：'+error.message+' 已返回文件列表。','workspace-notice');
+          const notice = element('div','无法还原链接中的页面状态：'+error.message,'workspace-notice');
           notice.setAttribute('role','status'); addNoticeClose(notice); this.querySelector('.workspace-layout').before(notice);
           saved = {route:{pane:'files',listMode:'files',view:'list',tab:null},tabs:[],trees:{},scroll:{}};
         }
@@ -8611,6 +8803,7 @@
         const tree = files.navigationView(saved.route.listMode);
         const listScrollTop = !merge && position?.treeDirectory === (files.explorerDirectory || undefined) ? position?.listScrollTop : undefined;
         files.restoreView(saved.route,listScrollTop ?? tree.listScrollTop);
+        this.ensureFileLaunchTab(saved.openList);
         const state = window.history.state;
         if (state?.workspace === historyScope && state.route?.task === files.taskId && Number.isInteger(state.visitIndex)) {
           const tab = this.route().tab;

@@ -1,4 +1,5 @@
 import { statSync } from "node:fs";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
 import { AppServerQuota } from "./SubscriptionQuota.js";
@@ -158,7 +159,7 @@ export class CodexRuntime implements AgentRuntime {
     private readonly provider: AppServerClientProvider,
     private readonly logger: Logger,
   ) {
-    this.codexHome = provider.getCodexHome?.();
+    this.codexHome = provider.getAgentFamily?.() === "traex" ? undefined : provider.getCodexHome?.();
     if (this.codexHome) this.localActivityDetector = new CodexLocalActivityDetector(this.codexHome);
     this.unsubscribeDisconnect = provider.onDisconnect?.((error) => this.handleDisconnect(error));
   }
@@ -531,6 +532,11 @@ export class CodexRuntime implements AgentRuntime {
     return this.decorateRemoteSession(remoteSessionId, remoteSessionSummary({ ...response.thread, turns }));
   }
 
+  async readRemoteLatestUserPrompt(remoteSessionId: string): Promise<string | undefined> {
+    const page = await this.readTurnPage(await this.client(), remoteSessionId, { limit: 4, itemsView: "summary" });
+    return extractLastUserPrompt(page.data.reverse());
+  }
+
   getSessionStorageBytes(localSessionId: string, remoteSessionId?: string): number | undefined {
     const session = this.sessions.get(localSessionId);
     if (session && (!remoteSessionId || session.remoteSessionId === remoteSessionId)) {
@@ -800,9 +806,14 @@ export class CodexRuntime implements AgentRuntime {
     const active = status === "active" || Boolean(activeThreads?.has(remoteSessionId))
       || Boolean(observedTurnId);
     const activeTurnId = detectedTurnId ?? observedTurnId;
+    const rollout = response.thread.path;
+    const writerLockPath = this.getAgentFamily() === "traex" && response.thread.id === remoteSessionId
+      && rollout && path.isAbsolute(rollout) && path.basename(rollout).endsWith(remoteSessionId + ".jsonl")
+      ? rollout + ".lock" : undefined;
     return {
       active,
       ...(active && activeTurnId ? { activeTurnId } : {}),
+      ...(writerLockPath ? { writerLockPath } : {}),
     };
   }
 

@@ -583,7 +583,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       this.connect(grant, parse(key, url.searchParams.get("page")), response, url.searchParams.get("delta") === "1"); return;
     }
     if (route === "/tasks" && request.method === "GET") {
-      const result = await this.list(url.searchParams);
+      const result = await this.list(url.searchParams, grant.owner);
       if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
       this.json(response, 200, result); return;
     }
@@ -778,6 +778,14 @@ export class WorkspaceSessions implements LocalFileViewerService {
           providers: settings.providers, models: settings.models, reasoningOptions: settings.reasoningOptions, pending: Boolean(settings.pendingProvider) });
       });
       return;
+    }
+    if (route === "/task-reply/read" && request.method === "POST") {
+      const input = parse(z.object({ task: id, turn: id }).strict(), await this.body(request, 4096));
+      if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+      const task = this.task(input.task), store = this.backend(task).store;
+      const readReplyAt = store.markWorkspaceReplyRead(task.localSessionId, grant.owner, this.head(task), input.turn);
+      if (readReplyAt === undefined) throw new RequestError(409, "这条回复不在当前任务分支，或尚未完成。");
+      this.json(response, 200, { readReplyAt }); return;
     }
     if (route === "/task" && request.method === "GET") {
       const task = await this.viewTask(parse(id, url.searchParams.get("task")));
@@ -1454,7 +1462,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     }
     return { firstTaskAt, taskCount, turnCount, projectCount: projects.size, agentCount: agents.size };
   }
-  private async list(params: URLSearchParams) {
+  private async list(params: URLSearchParams, owner: string) {
     const search = (params.get("q") ?? "").slice(0, 160).trim().toLowerCase();
     const archived = params.get("archived") === "1";
     const { rows, syncing, failed } = await this.external.list(archived);
@@ -1482,7 +1490,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     };
     const queued = new Set(this.stores.flatMap(store => store.listQueuedPromptSessionIds(true)));
     const describeRow = (task: SessionRecord) => ({ ...this.describeTaskRow(task),
-      latestReply: isExternal(task) ? undefined : this.backend(task).store.workspaceLatestReply(task.localSessionId, this.head(task)),
+      ...(isExternal(task) ? {} : this.describeReply(task, this.head(task), owner)),
       hasQueuedPrompts: queued.has(task.localSessionId) });
     const project = params.get("project");
     const cursor = params.get("after");
@@ -1494,7 +1502,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
       const index = cursor ? matches.findIndex((task) => task.localSessionId === cursor) + 1 : 0;
       const pageSize = cursor || search ? TASK_PAGE_SIZE : INITIAL_TASK_PAGE_SIZE;
       const end = index + pageSize;
-      return { items: matches.slice(index, end).map(describeRow), more: matches.length > end };
+      const page = matches.slice(index, end);
+      await this.external.loadLatestPrompts(page.filter(isExternal));
+      return { items: page.map(describeRow), more: matches.length > end };
     }
     const groups = new Map<string, ReturnType<WorkspaceSessions["project"]> & { count: number }>();
     for (const task of all) {
@@ -1517,6 +1527,12 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private head(task: SessionRecord): string | undefined {
     return this.backend(task).store.workspaceTurnHead(task);
   }
+
+  private describeReply(task: SessionRecord, head: string | undefined, owner: string) {
+    const store = this.backend(task).store;
+    return { latestReply: store.workspaceLatestReply(task.localSessionId, head),
+      readReplyAt: store.workspaceReadReplyAt(task.localSessionId, owner) };
+  }
   private conversationMetrics(task: SessionRecord, head: string | undefined): ConversationMetrics {
     const session = task.localSessionId;
     const now = Date.now(), cached = this.metricsCache.get(session);
@@ -1538,7 +1554,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     throw new RequestError(404, "当前对话分支中没有该轮次。");
   }
   private describeTaskRow(task: SessionRecord, row = this.describe(task)) {
-    if (isExternal(task)) return { ...row, promptPreview: workspacePromptPreview(task.preview), taskNotification: false };
+    if (isExternal(task)) return { ...row, promptPreview: workspacePromptPreview(this.external.latestPrompt(task)), taskNotification: false };
     const store = this.backend(task).store;
     const executing = activeTaskStatuses.has(row.status);
     let head = executing ? task.lastTurnId : undefined;
@@ -1589,10 +1605,15 @@ export class WorkspaceSessions implements LocalFileViewerService {
     { before, anchor, after, initial }: { before?: string; anchor?: string; after?: string; initial?: boolean },
     abandoned: () => boolean) {
     if (isExternal(task)) return this.externalHistory(task, origin, before);
-    const head = this.head(task), store = this.backend(task).store;
-    if (before && task.localSessionId.startsWith("app_") && !store.getTurnPromptSummary(before))
+    const store = this.backend(task).store;
+    if (await this.external.repairHistory(store, task)) this.metricsCache.delete(task.localSessionId);
+    task = store.getSession(task.localSessionId) ?? task;
+    const head = this.head(task);
+    if (before && task.localSessionId.startsWith("app_")
+      && store.workspaceTurnPage(task.localSessionId, head, before, 1).beforeMissing) {
       await this.external.bridgeHistory(store, task, before);
-    if (before && store.getTaskMetadata(task.localSessionId, "codex-history", before)) {
+    }
+    if (before && this.external.hasMoreHistory(store, task, before)) {
       this.requireBranchTurn(task, before);
       await this.external.importPage(store, task, before);
     }
@@ -1606,13 +1627,13 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (abandoned()) return undefined;
     const summary = head ? store.getTurnPromptSummary(head) : undefined;
     return { task: { ...describedTask, ...this.describeTaskPrompt(task, head, summary),
-      latestReply: store.workspaceLatestReply(task.localSessionId, head),
+      ...this.describeReply(task, head, owner),
       scheduleSummary: store.schedules.workspaceSummary(task.localSessionId, owner),
       metrics: this.conversationMetrics(task, head) }, head, headStatus: summary?.status,
       execution: this.activeExecution(task, head, summary?.status),
       plan: head ? store.workspaceTurnPlan(head) : [],
       turns: after ? turns : turns.reverse(), more: page.more || consumed < page.ids.length
-        || Boolean(!after && page.ids.length && store.getTaskMetadata(task.localSessionId, "codex-history", page.ids.at(-1)!)), anchored,
+        || Boolean(!after && page.ids.length && this.external.hasMoreHistory(store, task, page.ids.at(-1)!)), anchored,
       removedHistory: removed?.map(({ revision, anchor, ids }) => ({ revision, anchor, count: ids.length })) };
   }
   private async historyTurns(task: SessionRecord, ids: string[], head?: string, abandoned?: () => boolean) {
@@ -2096,7 +2117,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
               const turn = head ? await this.turn(task, head, true) : null;
               if (!this.timer) return;
               const value = { task: { ...this.describe(task), ...this.describeTaskPrompt(task, head, turn ?? undefined),
-                latestReply: this.backend(task).store.workspaceLatestReply(taskId, head),
+                ...this.describeReply(task, head, owner),
                 feishuGroup: this.describeFeishuChat(task) ?? null,
                 scheduleSummary: this.backend(task).store.schedules.workspaceSummary(taskId, owner),
                 metrics: this.conversationMetrics(task, head),

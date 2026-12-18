@@ -1549,6 +1549,10 @@ export class StateStore {
   }
 
   workspaceLatestReply(localSessionId: string, head: string | undefined): { id: string; completedAt: number } | null {
+    return this.workspaceReplyOnBranch(localSessionId, head);
+  }
+
+  private workspaceReplyOnBranch(localSessionId: string, head: string | undefined, turn?: string): { id: string; completedAt: number } | null {
     if (!head) return null;
     const read = this.db.prepare(`SELECT local_session_id AS owner,
       CASE WHEN json_extract(snapshot_json, '$.status') = 'completed'
@@ -1561,9 +1565,26 @@ export class StateStore {
     for (const id of this.workspaceTurnChain(localSessionId, head)) {
       const row = read.get(id) as { owner: string; completedAt: number | null } | undefined;
       if (row?.owner !== localSessionId) break;
-      if (typeof row.completedAt === "number" && row.completedAt > 0) return { id, completedAt: row.completedAt };
+      if ((!turn || id === turn) && typeof row.completedAt === "number" && row.completedAt > 0) return { id, completedAt: row.completedAt };
+      if (id === turn) break;
     }
     return null;
+  }
+
+  workspaceReadReplyAt(task: string, owner: string): number {
+    const row = this.db.prepare("SELECT completed_at AS at FROM workspace_reply_reads WHERE local_session_id = ? AND owner_id = ?")
+      .get(task, owner) as { at: number } | undefined;
+    return row?.at ?? 0;
+  }
+
+  markWorkspaceReplyRead(task: string, owner: string, head: string | undefined, turn: string): number | undefined {
+    const reply = this.workspaceReplyOnBranch(task, head, turn);
+    if (!reply) return undefined;
+    const result = this.db.prepare(`INSERT INTO workspace_reply_reads (local_session_id, owner_id, completed_at) VALUES (?, ?, ?)
+      ON CONFLICT(local_session_id, owner_id) DO UPDATE SET completed_at = excluded.completed_at
+      WHERE excluded.completed_at > workspace_reply_reads.completed_at`).run(task, owner, reply.completedAt);
+    if (result.changes) this.replyRevision++;
+    return this.workspaceReadReplyAt(task, owner);
   }
 
   workspaceTurnsAfter(localSessionId: string, head: string | undefined, after: string, limit: number): {
@@ -1666,21 +1687,29 @@ export class StateStore {
   }
 
   private *workspaceTurnChain(localSessionId: string, head: string | undefined): IterableIterator<string> {
-    const read = this.db.prepare(`SELECT s.local_session_id AS owner, p.turn_id AS linked, p.parent_turn_id AS parent
-      FROM turn_snapshots s LEFT JOIN turn_parent_links p ON p.turn_id = s.turn_id WHERE s.turn_id = ?`);
-    type Node = { owner: string; linked: string | null; parent: string | null };
+    const read = this.db.prepare(`SELECT s.local_session_id AS owner, p.turn_id AS linked,
+        p.parent_turn_id AS parent, w.value AS workspaceParent
+      FROM turn_snapshots s LEFT JOIN turn_parent_links p ON p.turn_id = s.turn_id
+      LEFT JOIN task_metadata w ON w.local_session_id = ? AND w.kind = 'workspace-app-parent' AND w.key = s.turn_id
+      WHERE s.turn_id = ?`);
+    type Node = { owner: string; linked: string | null; parent: string | null; workspaceParent: string | null };
     let id = head;
     const seen = new Set<string>(), backfilled = new Set<string>();
     while (id && !seen.has(id) && seen.size < 20_000) {
       seen.add(id);
-      let node = read.get(id) as Node | undefined;
-      if (!node || seen.size === 1 && node.owner !== localSessionId && !this.hasTaskHistoryTurn(localSessionId, id)) break;
-      if (!node.linked && !backfilled.has(node.owner)) {
+      let node = read.get(localSessionId, id) as Node | undefined;
+      if (!node || seen.size === 1 && node.owner !== localSessionId
+        && node.workspaceParent === null && !this.hasTaskHistoryTurn(localSessionId, id)) break;
+      if (node.workspaceParent === null && !node.linked && !backfilled.has(node.owner)) {
         this.backfillTurnParents(node.owner);
         backfilled.add(node.owner);
-        node = read.get(id) as Node;
+        node = read.get(localSessionId, id) as Node;
       }
       yield id;
+      if (node.workspaceParent !== null) {
+        id = node.workspaceParent || undefined;
+        continue;
+      }
       const origin = !node.parent && seen.size === 1 && node.owner === localSessionId ? this.getTurnRuntimeOrigin(id) : undefined;
       id = node.parent ?? (seen.size === 1 && node.owner === localSessionId && !(origin && this.isRootReset(localSessionId, origin.remoteSessionId))
         ? this.findForkSourceTurnId(localSessionId) : undefined);
@@ -1917,6 +1946,10 @@ export class StateStore {
     `).run(turnId, localSessionId, parentTurnId ?? null, new Date().toISOString(), Number(replaceExisting), Number(parentTurnId === null));
   }
 
+  hasWorkspaceImportedTurn(localSessionId: string, turnId: string): boolean {
+    return this.getTaskMetadata(localSessionId, "workspace-app-parent", turnId) !== undefined;
+  }
+
   importCompletedTurnHistory(input: {
     localSessionId: string;
     contextKey: string;
@@ -1924,8 +1957,11 @@ export class StateStore {
     remoteSessionId: string;
     turns: ImportedCompletedTurnRecord[];
     replaceParents?: boolean;
+    workspacePage?: { before?: string; nextCursor?: string };
   }): void {
     const importHistory = this.db.transaction(() => {
+      const { localSessionId, workspacePage } = input;
+      const owned = workspacePage && this.db.prepare("SELECT 1 FROM turn_snapshots WHERE turn_id = ? AND local_session_id = ?");
       let parentTurnId: string | undefined;
       for (const turn of input.turns) {
         this.db.prepare(`
@@ -1950,8 +1986,21 @@ export class StateStore {
           input.remoteSessionId,
           turn.updatedAt,
         );
-        this.saveTurnParent(turn.turnId, input.localSessionId, parentTurnId, input.replaceParents);
+        // A shared snapshot keeps its owner's lineage. An empty scoped parent ends the imported page.
+        if (workspacePage) this.setTaskMetadata(localSessionId, "workspace-app-parent", turn.turnId, parentTurnId ?? "");
+        if (!owned || owned.get(turn.turnId, localSessionId))
+          this.saveTurnParent(turn.turnId, localSessionId, parentTurnId, input.replaceParents);
         parentTurnId = turn.turnId;
+      }
+      if (workspacePage?.before) {
+        this.setTaskMetadata(localSessionId, "workspace-app-parent", workspacePage.before, parentTurnId ?? "");
+        this.removeTaskMetadata(localSessionId, "codex-history", workspacePage.before);
+      }
+      const tail = input.turns[0];
+      if (workspacePage && tail) {
+        if (workspacePage.nextCursor) this.setTaskMetadata(localSessionId, "codex-history", tail.turnId,
+          JSON.stringify({ remoteSessionId: input.remoteSessionId, cursor: workspacePage.nextCursor }));
+        else this.removeTaskMetadata(localSessionId, "codex-history", tail.turnId);
       }
     });
     importHistory();
@@ -2077,6 +2126,7 @@ export class StateStore {
     const target = readParent.get(turnId) as ParentRow | undefined;
     if (!target) return false;
     if (target.local_session_id === localSessionId) return true;
+    if (this.hasWorkspaceImportedTurn(localSessionId, turnId)) return true;
 
     const backfilledSessions = new Set<string>();
     let ancestorTurnId = this.findForkSourceTurnId(localSessionId);

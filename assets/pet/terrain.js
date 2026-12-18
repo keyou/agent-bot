@@ -221,6 +221,9 @@
       return cache.get(key);
     }
     measure(force = false) {
+      return Stage.readWorkspace(this.pet, () => this.measureWorkspace(force));
+    }
+    measureWorkspace(force) {
       const now = Date.now(),
         pet = this.pet,
         w = window.innerWidth,
@@ -587,6 +590,9 @@
       return true;
     }
     encode() {
+      return Stage.readWorkspace(this.pet, () => this.encodeWorkspace());
+    }
+    encodeWorkspace() {
       if (!this.measure()) return;
       this.snapshots = [
         this.objects,

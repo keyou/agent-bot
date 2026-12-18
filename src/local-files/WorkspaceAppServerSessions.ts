@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import type { Logger } from "pino";
 import type { AgentRuntime, RemoteSessionSummary } from "../runtime/types.js";
+import { supportsWorkspaceChat } from "../runtime/types.js";
 import type { SessionRecord, StateStore } from "../state/StateStore.js";
 import { createTurnViewState, hydrateTurnViewState } from "../presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
 
-export type WorkspaceAppServer = Pick<AgentRuntime, "listRemoteSessions" | "readRemoteHistoryPage" | "readRemoteTurn" | "readRemoteSession" | "getAgentFamily">;
-export type ExternalSession = SessionRecord & { remoteSessionId: string; external: true; preview?: string };
+export type WorkspaceAppServer = Pick<AgentRuntime, "listRemoteSessions" | "readRemoteHistoryPage" | "readRemoteTurn"
+  | "readRemoteSession" | "readRemoteLatestUserPrompt" | "getAgentFamily">;
+export type ExternalSession = SessionRecord & { remoteSessionId: string; external: true };
+type LatestPrompt = { value?: string; expires: number; pending?: Promise<void> };
 type Catalogue = {
   agent: string;
   fetchPage: NonNullable<WorkspaceAppServer["listRemoteSessions"]>;
@@ -22,11 +25,14 @@ function timestamp(seconds?: number) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : new Date(0).toISOString();
 }
 
+function externalSessionId(agentName: string, remoteSessionId: string): string {
+  return "app_" + createHash("sha256").update(JSON.stringify([agentName, remoteSessionId])).digest("hex");
+}
+
 function externalSession(agentName: string, remote: RemoteSessionSummary, archived: boolean): ExternalSession {
-  const digest = createHash("sha256").update(JSON.stringify([agentName, remote.id])).digest("hex");
   return {
-    external: true, localSessionId: "app_" + digest, remoteSessionId: remote.id, contextKey: "", runtimeKind: "codex",
-    agentName, cwd: remote.cwd, title: remote.title || remote.preview || remote.id, preview: remote.preview,
+    external: true, localSessionId: externalSessionId(agentName, remote.id), remoteSessionId: remote.id, contextKey: "", runtimeKind: "codex",
+    agentName, cwd: remote.cwd, title: remote.title || remote.preview || remote.id,
     modelProvider: remote.modelProvider, model: remote.model, reasoningEffort: remote.reasoningEffort, permissionMode: remote.permissionMode,
     createdAt: timestamp(remote.createdAt), updatedAt: timestamp(remote.recencyAt ?? remote.updatedAt ?? remote.createdAt),
     status: archived ? "closed" : remote.status === "active" ? "running" : remote.status === "error" ? "failed" : "ready",
@@ -38,7 +44,9 @@ function externalSession(agentName: string, remote: RemoteSessionSummary, archiv
 export class WorkspaceAppServerSessions {
   private readonly catalogues = new Map<boolean, Catalogue[]>();
   private readonly cursors = new Map<string, { cursor: string; before?: string }>();
+  private readonly repairing = new Map<string, Promise<boolean>>();
   private readonly details = new Map<string, TurnViewState>();
+  private readonly prompts = new WeakMap<ExternalSession, LatestPrompt>();
   private closed = false;
 
   constructor(private readonly servers: ReadonlyMap<string, WorkspaceAppServer>,
@@ -62,7 +70,10 @@ export class WorkspaceAppServerSessions {
         for (const remote of page.sessions) {
           if (!remote.id) continue;
           const row = externalSession(list.agent, remote, list.archived);
-          if (!rows.has(row.localSessionId)) rows.set(row.localSessionId, row);
+          const existing = list.rows.get(row.localSessionId);
+          if (!rows.has(row.localSessionId)) {
+            rows.set(row.localSessionId, existing && JSON.stringify(existing) === JSON.stringify(row) ? existing : row);
+          }
         }
         cursor = page.nextCursor || undefined;
         if (cursor && seen.has(cursor)) throw new Error("App Server repeated a thread/list cursor.");
@@ -145,8 +156,42 @@ export class WorkspaceAppServerSessions {
   }
 
   supportsChat(task: SessionRecord) {
-    return Boolean(task.remoteSessionId && task.status !== "closed"
-      && this.servers.get(task.agentName)?.getAgentFamily?.() === "codex");
+    return Boolean(task.remoteSessionId && task.status !== "closed" && supportsWorkspaceChat(this.servers.get(task.agentName)));
+  }
+
+  latestPrompt(task: ExternalSession) {
+    return this.prompts.get(task)?.value;
+  }
+
+  async loadLatestPrompts(tasks: ExternalSession[]) {
+    const pending = tasks.map(task => this.loadLatestPrompt(task)).filter(promise => promise !== undefined);
+    if (!pending.length) return;
+    let timeout: NodeJS.Timeout | undefined;
+    // Keep project pages responsive while the visible rows receive their summaries.
+    await Promise.race([Promise.all(pending), new Promise<void>(resolve => { timeout = setTimeout(resolve, 250); })]);
+    clearTimeout(timeout);
+  }
+
+  private loadLatestPrompt(task: ExternalSession) {
+    const runtime = this.servers.get(task.agentName);
+    if (!runtime?.readRemoteLatestUserPrompt) return;
+    const saved = this.prompts.get(task);
+    if (saved?.pending || (saved && saved.expires > Date.now())) return saved.pending;
+    const entry: LatestPrompt = { value: saved?.value, expires: 0 };
+    this.prompts.set(task, entry);
+    const read = runtime.readRemoteLatestUserPrompt.bind(runtime);
+    return entry.pending = Promise.resolve().then(() => read(task.remoteSessionId)).then(value => {
+      if (this.prompts.get(task) === entry) this.rememberLatestPrompt(task, value);
+    }, () => {
+      entry.expires = Date.now() + 15_000;
+      entry.pending = undefined;
+    });
+  }
+
+  private rememberLatestPrompt(task: ExternalSession, value?: string) {
+    const previous = this.prompts.get(task)?.value;
+    this.prompts.set(task, { value, expires: Date.now() + 60_000 });
+    if (previous !== value && !this.closed) this.changed();
   }
 
   private async readPage(task: SessionRecord, cursor?: string) {
@@ -172,25 +217,98 @@ export class WorkspaceAppServerSessions {
   // Save only the first page on attachment. Older turns stay paged across restarts.
   async importPage(store: StateStore, task: SessionRecord, before?: string, register?: () => SessionRecord) {
     const key = task.localSessionId;
-    const previous = before ? store.getTaskMetadata(key, "codex-history", before) : undefined;
+    const previous = before ? this.historyCursor(store, task, before) : undefined;
     if (before && !previous) return;
-    const { turns, cursor } = await this.readPage(task, previous);
-    if (before && store.getTaskMetadata(key, "codex-history", before) !== previous) return;
+    const { turns, cursor } = await this.readPage(previous ? { ...task, remoteSessionId: previous.remoteSessionId } : task, previous?.cursor);
+    if (before && store.getTaskMetadata(key, "codex-history", before) !== previous?.saved) return;
     const local = register ? register() : store.getSession(key);
     if (!local?.remoteSessionId || local.remoteSessionId !== task.remoteSessionId) return;
-    const head = turns[0], tail = turns.at(-1);
-    if (head && tail) {
-      // An old inProgress event is never evidence of a locally owned running turn.
-      for (const state of turns) if (state.status === "running") state.status = "cancelled";
-      store.importCompletedTurnHistory({ localSessionId: key, contextKey: local.contextKey, agentName: task.agentName,
-        remoteSessionId: local.remoteSessionId, turns: turns.reverse().map(snapshot => ({
-          turnId: snapshot.turnId, snapshot, updatedAt: new Date(snapshot.completedAt ?? snapshot.startedAt).toISOString(),
-        })) });
-      if (before) store.saveTurnParent(before, key, head.turnId);
-      else store.updateRuntimeSession(key, { lastTurnId: head.turnId, lastTurnStatus: head.status });
-      if (cursor) store.setTaskMetadata(key, "codex-history", tail.turnId, cursor);
+    if (before && store.workspaceTurnPage(key, store.workspaceTurnHead(local), before, 1).beforeMissing) return;
+    const head = turns[0];
+    this.persistPage(store, local, previous?.remoteSessionId ?? local.remoteSessionId, turns, before, cursor);
+    if (!before) {
+      if (head) store.updateRuntimeSession(key, { lastTurnId: head.turnId, lastTurnStatus: head.status });
+      store.setTaskMetadata(key, "workspace-app-history", local.remoteSessionId, "1");
     }
-    if (before) store.removeTaskMetadata(key, "codex-history", before);
+  }
+
+  private persistPage(store: StateStore, task: SessionRecord, remoteSessionId: string,
+    turns: TurnViewState[], before?: string, nextCursor?: string) {
+    store.importCompletedTurnHistory({ localSessionId: task.localSessionId, contextKey: task.contextKey, agentName: task.agentName,
+      remoteSessionId, workspacePage: { before, nextCursor }, turns: turns.slice().reverse().map(snapshot => {
+        // A remote in-progress event does not establish local ownership of a running turn.
+        if (snapshot.status === "running") snapshot.status = "cancelled";
+        return { turnId: snapshot.turnId, snapshot, updatedAt: new Date(snapshot.completedAt ?? snapshot.startedAt).toISOString() };
+      }) });
+  }
+
+  private historyCursor(store: StateStore, task: SessionRecord, before: string) {
+    const saved = store.getTaskMetadata(task.localSessionId, "codex-history", before);
+    const remote = task.remoteSessionId;
+    if (!saved || !remote) return;
+    if (saved.startsWith("{")) {
+      try {
+        const value = JSON.parse(saved) as { cursor?: unknown; remoteSessionId?: unknown };
+        if (typeof value.cursor === "string" && typeof value.remoteSessionId === "string") {
+          return { cursor: value.cursor, remoteSessionId: value.remoteSessionId, saved };
+        }
+      } catch { /* Legacy cursors were stored verbatim. */ }
+    }
+    const origin = store.getTurnRuntimeOrigin(before);
+    if (task.localSessionId === externalSessionId(task.agentName, remote)
+      || (origin?.agentName === task.agentName && origin.remoteSessionId === remote)) {
+      return { saved, cursor: saved, remoteSessionId: remote };
+    }
+  }
+
+  hasMoreHistory(store: StateStore, task: SessionRecord, before: string) {
+    return Boolean(this.historyCursor(store, task, before));
+  }
+
+  async repairHistory(store: StateStore, task: SessionRecord): Promise<boolean> {
+    const key = task.localSessionId, remote = task.remoteSessionId;
+    // A reset changes the remote ID. Only repair the original adopted thread.
+    if (!key.startsWith("app_") || !remote || key !== externalSessionId(task.agentName, remote)
+      || store.getTaskMetadata(key, "workspace-app-history", remote)) return false;
+    const existing = this.repairing.get(key);
+    if (existing) return existing;
+    const pending = this.repairHistoryTail(store, task, remote).catch(error => {
+      this.logger.warn({ error, task: key }, "Could not restore the adopted Workspace conversation history.");
+      return false;
+    });
+    this.repairing.set(key, pending);
+    try { return await pending; }
+    finally { this.repairing.delete(key); }
+  }
+
+  private async repairHistoryTail(store: StateStore, task: SessionRecord, remote: string): Promise<boolean> {
+    const key = task.localSessionId, head = store.workspaceTurnHead(task);
+    if (!head) return false;
+    const tail = store.workspaceTurnPage(key, head, undefined, 20_000).ids.at(-1);
+    if (tail && this.hasMoreHistory(store, task, tail)) {
+      store.setTaskMetadata(key, "workspace-app-history", remote, "1");
+      return false;
+    }
+    const anchor = tail ?? head;
+    const seen = new Set<string>();
+    let cursor: string | undefined, found = false;
+    do {
+      const page = await this.readPage(task, cursor);
+      cursor = page.cursor;
+      if (cursor && seen.has(cursor)) throw new Error("App Server repeated a thread/turns/list cursor.");
+      if (cursor) seen.add(cursor);
+      const index: number = found ? -1 : page.turns.findIndex(turn => turn.turnId === anchor);
+      if (index >= 0) found = true;
+      if (!found) continue;
+      const older = page.turns.slice(index + 1);
+      if (!older.length && cursor) continue;
+      const current = store.getSession(key);
+      if (!current || current.remoteSessionId !== remote || store.workspaceTurnHead(current) !== head) return false;
+      this.persistPage(store, current, remote, older, anchor, cursor);
+      store.setTaskMetadata(key, "workspace-app-history", remote, "1");
+      return true;
+    } while (cursor);
+    return false;
   }
 
   // A browser may have paged further back before the first message was sent.
@@ -198,9 +316,9 @@ export class WorkspaceAppServerSessions {
   async bridgeHistory(store: StateStore, task: SessionRecord, before: string) {
     const missing = new Set<string>();
     let current = before;
-    while (!store.getTaskMetadata(task.localSessionId, "codex-history", current)) {
+    while (!this.hasMoreHistory(store, task, current)) {
       const prior = this.cursors.get(task.localSessionId + ":" + current)?.before;
-      if (!prior || missing.has(prior)) return;
+      if (!prior || missing.has(prior) || current === prior) return;
       missing.add(prior);
       current = prior;
     }
@@ -212,6 +330,11 @@ export class WorkspaceAppServerSessions {
     const cursor = before && this.cursors.get(key(before))?.cursor;
     if (before && !cursor) return;
     const { turns, cursor: next } = await this.readPage(task, cursor);
+    if (!before) {
+      const prompt = turns.map(turn => turn.activities.filter(item => item.kind === "user")
+        .reverse().find(item => item.text.trim())?.text ?? turn.prompt).find(value => value?.trim());
+      this.rememberLatestPrompt(task, prompt);
+    }
     for (const state of turns) this.details.set(key(state.turnId), state);
     while (this.details.size > 32) this.details.delete(this.details.keys().next().value!);
     if (turns.length && next) this.cursors.set(key(turns.at(-1)!.turnId), { cursor: next, before });

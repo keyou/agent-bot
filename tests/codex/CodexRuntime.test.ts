@@ -2457,6 +2457,33 @@ describe("CodexRuntime", () => {
     });
   });
 
+  test("uses the TraeX rollout sidecar to inspect an idle external writer", async () => {
+    const client = new FakeAppServerClient();
+    const rollout = path.resolve("rollout-2026-12-16-thread.jsonl");
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    client.readResult = { thread: { id: "thread", path: rollout, status: { type: "notLoaded" } } };
+    await expect(runtime.inspectRemoteSessionActivity("thread")).resolves.toEqual({ active: false, writerLockPath: rollout + ".lock" });
+    await expect(runtime.inspectRemoteSessionActivity("different")).resolves.toEqual({ active: false });
+    expect(client.requests.filter(request => request.method === "thread/read").every(request =>
+      (request.params as { includeTurns?: boolean }).includeTurns === false)).toBe(true);
+  });
+
+  test("reads the latest external user Prompt from a bounded summary page, including interrupted turns", async () => {
+    const client = new FakeAppServerClient();
+    client.turnListResults.push({ data: [
+      { id: "latest", status: "interrupted", items: [
+        { type: "userMessage", content: [{ type: "text", text: "Start" }] },
+        { type: "userMessage", content: [{ type: "text", text: "Latest follow-up" }] },
+      ] },
+      { id: "old", status: "completed", items: [{ type: "userMessage", content: [{ type: "text", text: "Old request" }] }] },
+    ] });
+    const runtime = new CodexRuntime(provider(client), logger());
+    await expect(runtime.readRemoteLatestUserPrompt("thread")).resolves.toBe("Latest follow-up");
+    expect(client.requests).toContainEqual({ method: "thread/turns/list",
+      params: { threadId: "thread", limit: 4, sortDirection: "desc", itemsView: "summary" } });
+    expect(client.requests.some(request => request.method === "thread/read")).toBe(false);
+  });
+
   test("reports the in-memory turn id for activity owned by Agent Bot", async () => {
     const client = new FakeAppServerClient();
     client.readResult = {

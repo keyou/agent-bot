@@ -214,10 +214,13 @@
   });
   const effortNames = {none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高',ultra:'超高'};
   const effortLabel = (value,separator = ' - ') => Object.hasOwn(effortNames,value) ? effortNames[value]+separator+value : value;
-  const cloneReasoningEffort = (model,thinking) => {
-    const levels = model?.supportedReasoningEfforts ?? [];
-    return [thinking,model?.defaultReasoningEffort].find(value => levels.some(item=>item.value === value)) ?? levels[0]?.value;
-  };
+  const supportedReasoningEffort = (levels,...values) => values.find(value=>levels?.some(item=>item.value === value));
+  const modelReasoningEffort = (model,...values) => supportedReasoningEffort(model?.supportedReasoningEfforts,...values,model?.defaultReasoningEffort);
+  const cloneReasoningEffort = (model,thinking) => modelReasoningEffort(model,thinking) ?? model?.supportedReasoningEfforts?.[0]?.value;
+  const settingsModel = (catalog,model) => catalog?.models?.find(item=>item.id === (model || catalog.model))
+    ?? (!model ? catalog?.models?.find(item=>item.isDefault) : undefined);
+  const composerModel = (catalog,task) => !task.provider || task.provider === catalog?.provider ? settingsModel(catalog,task.model) : undefined;
+  const taskSettingsEffort = data => data.thinking || supportedReasoningEffort(data.reasoningOptions,settingsModel(data,data.model)?.defaultReasoningEffort);
   const revokeAttachment = attachment => { if (attachment.src) URL.revokeObjectURL(attachment.src); };
   const draftAttachment = (file,metadata) => {
     const type = file.size && previewImageType(file);
@@ -476,8 +479,8 @@
       this.app = app; this.base = base;
       // Keep the pre-rename storage namespace, including IndexedDB attachments in open tabs.
       this.storageBase = base.replace(/\/workspace$/u,'/workspace-app');
-      this.replyReadKey = 'agentbot-workspace-reply-read:'+this.storageBase;
       this.seenReplies = new Map();
+      this.pendingReplyReads = new Map();
       this.left = app.querySelector('workspace-task-list'); this.chat = app.querySelector('workspace-chat');
       this.page = uuid(); this.generation = this.connectionEpoch = 0;
       const groups = read('agentbot-workspace-groups',[]);
@@ -526,11 +529,6 @@
       document.addEventListener('visibilitychange',this.visibility);
       this.replyFocus = () => this.readVisibleReply();
       window.addEventListener('focus',this.replyFocus);
-      this.replyStorageChanged = event => {
-        const prefix = this.replyReadKey+':';
-        if (event.key?.startsWith(prefix)) this.updateTaskSubtitle(event.key.slice(prefix.length));
-      };
-      window.addEventListener('storage',this.replyStorageChanged);
       window.addEventListener('offline',this.offline); window.addEventListener('online',this.online);
     }
     async fetch(route, options = {}) {
@@ -656,6 +654,8 @@
       this.agentClone = undefined;
       this.app.annotations?.cancel();
       this.csrf = undefined; this.stream?.close(); clearTimeout(this.watchdog); clearTimeout(this.slowHeartbeat); this.connected = false;
+      this.composerModelCatalog?.controller.abort(); this.composerModelCatalog = undefined;
+      this.seenReplies.clear(); this.pendingReplyReads.clear();
       this.safeRestartStatus = undefined;
       clearTimeout(this.executionTimer); this.executionTimer = undefined; this.updateHead();
       if (!this.loggingOut) {
@@ -699,6 +699,7 @@
       this.clearChatMotion();
       this.setRemovedHistory();
       this.timelineObserver?.disconnect(); this.turnVisibility?.disconnect(); this.turnVisibilityEvents?.abort();
+      this.composerModelCatalog?.controller.abort();
       this.closeSettingsMenu(); this.resetImageDrafts(); this.resetOutboxes(); this.clearImageInteractions();
       this.chatImageResolution?.removeEventListener?.('change',this.syncChatImageDpr);
       window.removeEventListener('resize',this.syncChatImageDpr);
@@ -709,7 +710,6 @@
       clearTimeout(this.executionTimer); clearTimeout(this.safeRestartHoverTimer); clearTimeout(this.slowHeartbeat);
       window.removeEventListener('offline',this.offline); window.removeEventListener('online',this.online);
       window.removeEventListener('focus',this.replyFocus);
-      window.removeEventListener('storage',this.replyStorageChanged);
       document.removeEventListener('visibilitychange',this.visibility);
     }
     disconnected(label) {
@@ -1720,6 +1720,13 @@
           items = merged; hasMore = next.more;
         }
         if (!current() || this.taskRename?.view === view && this.taskRename.row.isConnected) return;
+        const selected = this.task;
+        const external = selected?.external && items.find(item => item.external && item.id === selected.id);
+        if (external && (external.updatedAt !== selected.updatedAt || external.status !== selected.status
+          || external.promptPreview != null && external.promptPreview !== selected.promptPreview)) {
+          this.taskPages.delete(selected.id);
+          void this.refreshConversation(false,{anchor:null});
+        }
         // Pagination follows the server's order even when the visible last task differs.
         view.after = items.at(-1)?.id;
         if (more) {
@@ -1803,7 +1810,7 @@
         const current = this.task?.id === item.id ? this.task : undefined;
         const state = current?.status ?? item.status;
         const reply = current?.latestReply !== undefined ? current.latestReply : item.latestReply;
-        const unread = this.hasUnreadReply(item.id,reply);
+        const unread = this.hasUnreadReply(item.id,reply,Math.max(current?.readReplyAt ?? 0,item.readReplyAt ?? 0));
         dot.toggleAttribute('data-unread',unread);
         const progressState = taskProgress[state] ? state : current && state !== 'closed' ? this.headStatus : undefined;
         const prompt = current?.promptPreview === undefined ? item.promptPreview : current.promptPreview;
@@ -1834,23 +1841,37 @@
       };
       if (item.id === this.task?.id) node.setAttribute('aria-current','true'); return node;
     }
-    hasUnreadReply(task,reply) {
-      return Boolean(reply && reply.completedAt > Math.max(this.seenReplies.get(task) ?? 0,
-        read(this.replyReadKey+':'+task,0)));
+    hasUnreadReply(task,reply,readAt = 0) {
+      return Boolean(reply && reply.completedAt > Math.max(readAt,this.seenReplies.get(task) ?? 0,
+        this.pendingReplyReads.get(task)?.completedAt ?? 0));
     }
     readVisibleReply() {
       const task = this.task, reply = task?.latestReply, body = this.body;
       if (!this.csrf || this.newDraft || document.hidden || document.hasFocus?.() === false || this.chat.hasAttribute('inert') || !body?.clientHeight
-        || !this.hasUnreadReply(task?.id,reply)) return;
+        || !this.hasUnreadReply(task?.id,reply,task?.readReplyAt)) return;
       const turn = this.turnNodes.get(reply.id), answer = turn?.rows.get('answer')?.node;
       if (!answer?.isConnected || turn.node.parentElement !== this.timeline || turn.node.hasAttribute('hidden')) return;
       const bounds = answer.getBoundingClientRect(), viewport = body.getBoundingClientRect();
       const height = Math.min(bounds.bottom,viewport.bottom,window.innerHeight) - Math.max(bounds.top,viewport.top,0);
       const width = Math.min(bounds.right,viewport.right,window.innerWidth) - Math.max(bounds.left,viewport.left,0);
       if (width <= 0 || bounds.height <= 0 || height < Math.min(24,bounds.height,body.clientHeight)) return;
-      this.seenReplies.set(task.id,reply.completedAt);
-      save(this.replyReadKey+':'+task.id,reply.completedAt);
-      this.updateTaskSubtitle(task.id);
+      void this.markReplyRead(task.id,reply);
+    }
+    async markReplyRead(task,reply) {
+      const grant = this.csrf;
+      this.pendingReplyReads.set(task,reply);
+      this.updateTaskSubtitle(task);
+      try {
+        const {readReplyAt} = await this.fetch('/task-reply/read',{body:{task,turn:reply.id}});
+        if (this.csrf === grant && !this.disposed && Number.isFinite(readReplyAt))
+          this.seenReplies.set(task,Math.max(this.seenReplies.get(task) ?? 0,readReplyAt));
+      } catch { /* Restore the unread indicator so viewing or reconnecting can retry. */ }
+      finally {
+        if (this.pendingReplyReads.get(task) === reply) {
+          this.pendingReplyReads.delete(task);
+          if (!this.disposed) this.updateTaskSubtitle(task);
+        }
+      }
     }
     updateTaskSubtitle(id) {
       for (const row of this.groupList?.querySelectorAll('[data-session-task]') || []) {
@@ -2497,6 +2518,7 @@
       dismiss.autofocus = true; dismiss.setAttribute('aria-keyshortcuts','Escape');
       dialog.append(make('div','session-image-shade'),dismiss);
       this.imageViewer = new WorkspaceImagePreview(dialog);
+      dialog.addEventListener('close',() => this.pet?.invalidate());
       dialog.addEventListener('load',({target}) => {
         if (target !== this.imageViewer.image) return;
         this.applyChatImagePixels(target,[target.naturalWidth,target.naturalHeight]);
@@ -2691,7 +2713,7 @@
         const providers = (data.providers || []).map(item => [item.id,item.displayName || item.id]);
         const models = preferred === 'model';
         const cloneModel = target?.models.find(item=>item.id === target.model);
-        const effort = target ? cloneReasoningEffort(cloneModel,target.thinking) : data.thinking;
+        const effort = target ? cloneReasoningEffort(cloneModel,target.thinking) : taskSettingsEffort(data);
         const levels = target ? cloneModel?.supportedReasoningEfforts : data.reasoningOptions;
         const efforts = (levels ?? []).map(item=>[item.value,effortLabel(item.value,' · ')]);
         const sections = models ? [
@@ -2775,7 +2797,7 @@
       },{signal});
       const saveSetting = async (setting,value) => {
         if (!current() || !value || this.pendingSettings.has(task)) return;
-        if (value === state[setting]) { this.closeSettingsMenu(true); return; }
+        if (value === (setting === 'thinking' ? taskSettingsEffort(state) : state[setting])) { this.closeSettingsMenu(true); return; }
         this.pendingSettings.add(task); this.updateComposer();
         menu.focus({preventScroll:true});
         for (const choice of menu.querySelectorAll('button')) choice.disabled = true;
@@ -2818,7 +2840,7 @@
       const title = make('strong',null,'使用 '+clone.title+' 创建新任务');
       title.id = 'session-agent-clone-'+this.page;
       panel.setAttribute('aria-labelledby',title.id);
-      content.append(title,make('span',null,'新任务会继承当前任务的对话上下文，包含截至最近已完成轮次的提问和最终回复。'));
+      content.append(title,make('span',null,'新任务会继承当前任务的上下文。'));
       const controls = make('div','session-agent-clone-options');
       const actions = make('div','session-agent-clone-actions');
       const cancel = button('取消',() => {
@@ -2879,6 +2901,23 @@
       const replaced = view.onClose?.(dismissed);
       if (focus && !replaced && !view.anchor.disabled) view.anchor.focus({preventScroll:true});
     }
+    readComposerModelCatalog(agent,provider,refresh = false) {
+      const previous = this.composerModelCatalog, grant = this.csrf;
+      const same = previous && previous.grant === grant && previous.agent === agent
+        && (previous.provider === provider || !previous.provider && previous.data?.provider === provider);
+      if (same && (!refresh || !previous.settled)) return previous;
+      previous?.controller.abort();
+      const controller = new AbortController();
+      const entry = this.composerModelCatalog = {agent,provider,grant,controller,data:same ? previous.data : undefined};
+      entry.result = this.fetch('/draft-settings',{params:{agent,provider},signal:controller.signal,timeout:60_000})
+        .then(data => {
+          entry.data = data;
+          if (this.composerModelCatalog === entry && this.csrf === grant && !this.disposed) this.updateComposer();
+          return data;
+        }).finally(() => { entry.settled = true; });
+      void entry.result.catch(() => {});
+      return entry;
+    }
     openDraftSettings(draft,preferred) {
       if (!draft.agents?.length || !draft.agent || draft.sending) return;
       const view = this.openSettingsMenu(preferred,draft.id,draft);
@@ -2886,19 +2925,8 @@
       const {menu,choices,current,showNote,signal} = view;
       const thinkingOnly = preferred === 'thinking';
       const navigation = make('div','session-settings-navigation'); menu.prepend(navigation);
-      let catalog, submenu, controller;
-      signal.addEventListener('abort',() => controller?.abort(),{once:true});
+      let catalog, submenu, loading;
       const save = () => { draft.request = uuid(); this.saveNewTaskDraft(); this.updateComposer(); };
-      const pickEffort = value => {
-        if (!current()) return;
-        const thinking = value || undefined;
-        if (draft.thinking !== thinking) { draft.thinking = thinking; save(); }
-        this.closeSettingsMenu(true);
-      };
-      const selectedModel = data => {
-        if (draft.provider && draft.provider !== data.provider) return;
-        return data.models.find(item=>item.id === (draft.model || data.model)) ?? (!draft.model ? data.models.find(item=>item.isDefault) : undefined);
-      };
       const agents = draft.agents.map(item=>[item.name,item.title || item.name]);
       const back = () => {
         const setting = submenu; submenu = undefined; render(setting);
@@ -2909,23 +2937,23 @@
           {setting:'agent',label:'Agent',items:agents,selected:draft.agent},
           {setting:'provider',label:'Provider',items:providers.map(item=>[item.id,item.displayName || item.id]),selected:catalog?.provider},
         ].filter(section=>section.items.length > 1);
-        const selected = catalog && selectedModel(catalog);
+        const selected = composerModel(catalog,draft);
         const levels = selected?.supportedReasoningEfforts ?? [];
-        const defaultEffort = levels.some(item=>item.value === catalog?.thinking) ? catalog.thinking : selected?.defaultReasoningEffort;
-        const efforts = levels.length ? [
-          ['',defaultEffort ? `默认（${effortLabel(defaultEffort,' · ')}）` : '使用模型默认值'],
-          ...levels.map(item=>[item.value,effortLabel(item.value,' · ')]),
-        ] : [];
-        if (!thinkingOnly && efforts.length) sections.push({setting:'thinking',label:'思考强度',items:efforts,selected:draft.thinking || ''});
+        const effort = modelReasoningEffort(selected,draft.thinking,catalog?.thinking);
+        const efforts = levels.map(item=>[item.value,effortLabel(item.value,' · ')]);
+        if (!thinkingOnly && efforts.length) sections.push({setting:'thinking',label:'思考强度',items:efforts,selected:effort});
         const section = sections.find(item=>item.setting === submenu);
         submenu = section?.setting;
         const setting = submenu || (thinkingOnly ? 'thinking' : 'model');
         const label = section?.label ?? (thinkingOnly ? '思考强度' : '模型');
         const items = section?.items ?? (thinkingOnly ? efforts : (catalog?.models ?? []).map(item=>[item.id,item.displayName || item.id]));
-        const chosen = section ? section.selected : thinkingOnly ? draft.thinking || '' : selected?.id;
+        const chosen = section ? section.selected : thinkingOnly ? effort : selected?.id;
         const pick = value => {
           if (!current()) return;
-          if (setting === 'thinking') { pickEffort(value); return; }
+          if (setting === 'thinking') {
+            if (value !== chosen) { draft.thinking = value; save(); }
+            this.closeSettingsMenu(true); return;
+          }
           if (section) {
             if (value === chosen) { back(); return; }
             Object.assign(draft,{provider:undefined,model:undefined,thinking:undefined,defaultModel:undefined,[setting]:value});
@@ -2936,7 +2964,7 @@
           if (value !== chosen) {
             if (draft.provider && draft.provider !== catalog.provider) draft.provider = catalog.provider;
             draft.model = value;
-            if (!selectedModel(catalog)?.supportedReasoningEfforts.some(item=>item.value === draft.thinking)) draft.thinking = undefined;
+            if (!composerModel(catalog,draft)?.supportedReasoningEfforts.some(item=>item.value === draft.thinking)) draft.thinking = undefined;
             save();
           }
           this.closeSettingsMenu(true);
@@ -2969,11 +2997,11 @@
         }
       },{signal});
       const load = async () => {
-        controller?.abort();
-        const pending = controller = new AbortController(), requestedProvider = draft.provider;
+        const requestedProvider = draft.provider;
+        const pending = loading = this.readComposerModelCatalog(draft.agent,requestedProvider,true);
         try {
-          const data = await this.fetch('/draft-settings',{params:{agent:draft.agent,provider:requestedProvider},signal:pending.signal,timeout:60_000});
-          if (!current() || controller !== pending) return;
+          const data = await pending.result;
+          if (!current() || loading !== pending) return;
           const providers = data.providers ?? [], unavailable = requestedProvider && data.provider !== requestedProvider;
           const {provider:oldProvider,model:oldModel,thinking:oldThinking} = draft;
           const task = this.task;
@@ -2984,7 +3012,7 @@
             if (providers.length === 1) draft.provider = data.provider;
             if (data.models.length && draft.model && !data.models.some(item=>item.id === draft.model)) draft.model = undefined;
           }
-          const selected = selectedModel(data);
+          const selected = composerModel(data,draft);
           if (!inherited && selected && draft.thinking && !selected.supportedReasoningEfforts.some(item=>item.value === draft.thinking)) draft.thinking = undefined;
           draft.defaultModel = data.model;
           if (oldProvider !== draft.provider || oldModel !== draft.model || oldThinking !== draft.thinking) save();
@@ -2995,7 +3023,7 @@
             || (empty ? thinkingOnly ? '当前模型不支持切换思考强度。' : '没有可选模型。' : ''));
           if (submenu !== 'agent') render();
         } catch (error) {
-          if (current() && controller === pending) showNote(error.message,true);
+          if (current() && loading === pending) showNote(error.message,true);
         }
       };
       render();
@@ -5402,7 +5430,7 @@
       this.composer.hidden = Boolean(readOnly || lock || cloning || draft?.sending);
       this.agentClonePanel.hidden = !cloning;
       const active = this.task;
-      const rowSignature = active && JSON.stringify([active.id,active.status,this.headStatus,active.promptPreview,active.taskNotification,active.latestReply,
+      const rowSignature = active && JSON.stringify([active.id,active.status,this.headStatus,active.promptPreview,active.taskNotification,active.latestReply,active.readReplyAt,
         this.taskHasQueuedPrompts(active.id,active)]);
       if (rowSignature !== this.taskRowSignature) {
         this.taskRowSignature = rowSignature;
@@ -5421,7 +5449,12 @@
       if (settings && (blocked || settings.draft !== draft || settings.task !== task?.id)) this.closeSettingsMenu();
       this.modelButton.disabled = this.thinkingButton.disabled = blocked || savingSettings || Boolean(draft && !draft.agents?.length);
       this.modelButton.firstElementChild.textContent = task?.model || draft?.defaultModel || '模型';
-      this.thinkingButton.firstElementChild.textContent = task?.thinking || 'Thinking';
+      let thinking = task?.thinking;
+      if (!thinking && !this.thinkingButton.disabled && task?.agent && this.csrf) {
+        const catalog = this.readComposerModelCatalog(task.agent,task.provider).data;
+        thinking = modelReasoningEffort(composerModel(catalog,task),draft ? catalog?.thinking : undefined);
+      }
+      this.thinkingButton.firstElementChild.textContent = thinking || '思考强度';
       const queuedText = queueCommandText(this.input.value);
       const pastingAttachments = this.clipboardPastes.has(task?.id);
       this.updateStash(task?.id,this.attach.disabled || pastingAttachments || Boolean(restoring));

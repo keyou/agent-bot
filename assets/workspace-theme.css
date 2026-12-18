@@ -299,8 +299,8 @@
   --surface-selection: color-mix(in srgb,var(--session-selection) 73%,transparent);
   --surface-message: color-mix(in srgb,var(--session-user) 65%,transparent);
   --surface-composer: color-mix(in srgb,var(--composer-surface) 26%,transparent);
-  --surface-thumbnail: transparent;
-  --surface-draft-image: transparent;
+  --surface-thumbnail: color-mix(in srgb,var(--bg) 60%,transparent);
+  --surface-draft-image: var(--surface-thumbnail);
   --surface-floating: color-mix(in srgb,var(--panel) 88%,transparent);
   --surface-floating-hover: color-mix(in srgb,var(--hover) 94%,transparent);
   --surface-hover: color-mix(in srgb,var(--text) 10%,transparent);

@@ -208,6 +208,10 @@
   // Temporary sidebars should not move the scenery attached to the underlying panes.
   const floatingPanels='[data-task-overlay] workspace-task-list,[data-task-overlay] .workspace-separator[data-panel=sidebar],workspace-files[data-explorer-preview] .file-explorer';
   class PetStage {
+    static readWorkspace(pet,read) {
+      const preview=pet.session?.imageViewer;
+      return preview ? preview.readWorkspace(read) : read();
+    }
     static textFloor = textFloor;
     static chatLine = chatLine;
     static chatRows = chatRows;

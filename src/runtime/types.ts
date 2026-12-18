@@ -221,6 +221,7 @@ export interface RemoteSessionPage {
 export interface RemoteSessionActivity {
   active: boolean;
   activeTurnId?: string;
+  writerLockPath?: string;
 }
 
 export interface RemoteSessionMetrics {
@@ -342,6 +343,7 @@ export interface AgentRuntime {
   listRemoteSessions?(input?: { searchTerm?: string; cursor?: string; limit?: number; catalogue?: boolean; archived?: boolean }): Promise<RemoteSessionPage>;
   readRemoteHistoryPage?(remoteSessionId: string, input: { cursor?: string; limit: number }): Promise<RemoteHistoryPage>;
   readRemoteSession?(remoteSessionId: string, view?: "metadata" | "latest" | "latest-full"): Promise<RemoteSessionSummary>;
+  readRemoteLatestUserPrompt?(remoteSessionId: string): Promise<string | undefined>;
   readRemoteSessionMetrics?(remoteSessionId: string): Promise<RemoteSessionMetrics>;
   getSessionStorageBytes?(localSessionId: string, remoteSessionId?: string): number | undefined;
   readRemoteForkSource?(remoteSessionId: string): Promise<RemoteSessionSummary>;
@@ -378,4 +380,9 @@ export interface AgentRuntime {
   release?(options?: { force?: boolean }): Promise<RuntimeReleaseResult>;
   onEvent(listener: (event: RuntimeEvent) => void): () => void;
   close(): void;
+}
+
+export function supportsWorkspaceChat(runtime?: Pick<AgentRuntime, "getAgentFamily">): boolean {
+  const family = runtime?.getAgentFamily?.();
+  return family === "codex" || family === "traex";
 }

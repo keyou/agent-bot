@@ -22,6 +22,9 @@ body[data-workspace=true] .xterm-scrollable-element > .scrollbar.vertical > .sli
 body[data-workspace=true] .xterm-scrollable-element > .scrollbar.vertical > .slider::after{content:"";position:absolute;inset:0 1px 0 auto;width:4px;border-radius:4px;background-color:var(--workspace-scrollbar,rgb(162 165 174 / 38%));transition:width .12s ease;pointer-events:none}
 body[data-workspace=true] .xterm-scrollable-element > .scrollbar.vertical:is(:hover,.active) > .slider::after,
 body[data-workspace=true] .xterm-scrollable-element > .scrollbar.vertical > .slider.active::after{width:8px}
+.terminal-mount{height:100%;min-width:0}
+/* xterm uses its own scrollbar. Keep the backing viewport transparent below the last full row. */
+.terminal-mount .xterm-viewport{overflow:hidden;background:transparent}
 `;
 
 export const TERMINAL_SCRIPT = String.raw`(() => {
@@ -166,13 +169,15 @@ export const TERMINAL_SCRIPT = String.raw`(() => {
             // xterm handles the selected text and bracketed paste without sending ^C/^V.
             return !(key === 'v' || (key === 'c' && terminal.hasSelection()));
           });
-          const fit = new FitAddon.FitAddon(); terminal.loadAddon(fit); screen.replaceChildren(); terminal.open(screen);
+          // FitAddon measures its parent, so mount inside the padded terminal container.
+          const mount = document.createElement('div'); mount.className = 'terminal-mount';
+          const fit = new FitAddon.FitAddon(); terminal.loadAddon(fit); screen.replaceChildren(mount); terminal.open(mount);
           terminal.onData((data) => {
             if (active() && !terminal.options.disableStdin && socket.readyState === WebSocket.OPEN) for (let i=0; i<data.length; i+=4096) socket.send(JSON.stringify({type:'input',data:data.slice(i,i+4096)}));
           });
           terminal.onResize(({cols,rows}) => { if (active()) sendSize(cols,rows); });
-          observer = new ResizeObserver(() => { if (active() && screen.clientHeight > 0) fit.fit(); });
-          observer.observe(screen);
+          observer = new ResizeObserver(() => { if (active() && mount.clientHeight > 0) fit.fit(); });
+          observer.observe(mount);
           fit.fit(); sendSize(terminal.cols,terminal.rows); failures = 0; if (interrupt) interrupt.disabled = true;
           setStatus('正在恢复终端画面…');
           const restored = () => {

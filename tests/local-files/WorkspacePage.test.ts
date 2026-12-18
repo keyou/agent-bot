@@ -1022,6 +1022,7 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   Object.defineProperty(window.HTMLElement.prototype, "open", { configurable: true,
     get(this: HTMLElement) { return this.hasAttribute("open"); }, set(this: HTMLElement, value: boolean) { this.toggleAttribute("open", value); } });
   Object.defineProperties(window.HTMLElement.prototype, {
+    show: { configurable: true, value(this: HTMLDialogElement) { this.open = true; } },
     showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true; } },
     close: { configurable: true, value(this: HTMLDialogElement) { this.open = false; } },
   });
@@ -2115,6 +2116,7 @@ test("Workspace formats credit balances without redundant units or misleading ze
       return button!;
     });
     expect(toggle.getAttribute("aria-label")).toBe("codex 积分余额 52,993.85");
+    expect(toggle.hasAttribute("data-low")).toBe(false);
     toggle.click();
     const amounts = [...f.document.querySelectorAll(".quota-row strong")].map(el => el.textContent);
     expect(amounts).toEqual(["52,993.85","1,000","12.3","< 0.01","> -0.01","0","不限量"]);
@@ -2153,6 +2155,8 @@ test("Workspace subscription quota keeps one ring per available Agent across tas
     await vi.waitFor(() => expect(rings().map(t => t.textContent)).toEqual(["9","100"]));
     const panel = query(".quota-panel"), root = query(".workspace-quota"), toggle = query(".quota-toggle");
     expect(toggle.getAttribute("aria-label")).toContain("剩余 9%");
+    expect(toggle.hasAttribute("data-low")).toBe(true);
+    expect(other.hasAttribute("data-low")).toBe(false);
     expect(panel.hidden).toBe(true);
     toggle.dispatchEvent(new f.document.defaultView!.Event("pointerenter"));
     expect(panel.hidden).toBe(false);
@@ -2174,6 +2178,74 @@ test("Workspace subscription quota keeps one ring per available Agent across tas
     expect(rings()[1]).toBe(other);
     expect(requests).toEqual(["?agent=codex","?agent=unavailable","?agent=other"]);
   } finally { f.document.body.replaceChildren(); }
+});
+
+test("Workspace quota recovers from a missing first reading and keeps recent readings through failed polls", async () => {
+  vi.useFakeTimers();
+  const base = "/workspace-app";
+  let remaining: number | null = null;
+  let failRequest = false;
+  const reads = {codex:0, unsupported:0};
+  const f = client(null,"","http://localhost"+base,async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"grant"};
+    if (url.pathname === base+"/task-agents") return {agents:[{name:"codex"},{name:"unsupported"}]};
+    if (url.pathname === base+"/agent-quota") {
+      if (url.searchParams.get("agent") === "unsupported") { reads.unsupported++; return {quota:null}; }
+      reads.codex++;
+      if (failRequest) throw new Error("connection lost");
+      return {quota:remaining === null ? null : {buckets:[{windows:[{minutes:10080,remaining}]}]}};
+    }
+    return {groups:[]};
+  }}),"",undefined,base);
+  const ring = () => f.document.querySelector<HTMLButtonElement>('.quota-toggle[data-agent="codex"]');
+  const poll = () => vi.advanceTimersByTimeAsync(60_000);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toEqual({codex:1,unsupported:1});
+    expect(ring()).toBeNull();
+    remaining = 1;
+    await poll();
+    const button = ring();
+    expect(button?.textContent).toBe("1");
+    button!.click();
+    const panel = f.document.querySelector<HTMLElement>(".quota-panel")!;
+    remaining = null;
+    await poll();
+    failRequest = true;
+    await poll();
+    expect(ring()).toBe(button);
+    expect(panel.hidden).toBe(false);
+    expect(panel.textContent).toContain("上次查询结果");
+    expect(button!.getAttribute("aria-label")).toContain("上次查询结果");
+    expect(reads.unsupported).toBe(2);
+    expect(f.document.querySelector('.quota-toggle[data-agent="unsupported"]')).toBeNull();
+    failRequest = false;
+    remaining = 82;
+    await poll();
+    expect(ring()).toBe(button);
+    expect(button!.textContent).toBe("82");
+    expect(button!.hasAttribute("data-low")).toBe(false);
+    expect(panel.textContent).toContain("剩余 82%");
+    expect(panel.textContent).not.toContain("上次查询结果");
+    expect(button!.getAttribute("aria-label")).not.toContain("上次查询结果");
+    remaining = 15;
+    await poll();
+    expect(button!.hasAttribute("data-low")).toBe(false);
+    expect(panel.querySelector(".quota-meter")!.hasAttribute("data-low")).toBe(false);
+    remaining = 14.9;
+    await poll();
+    expect(button!.hasAttribute("data-low")).toBe(true);
+    expect(panel.querySelector(".quota-meter")!.hasAttribute("data-low")).toBe(true);
+
+    remaining = null;
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(ring()).toBeNull();
+    expect(panel.hidden).toBe(true);
+    remaining = 0;
+    await poll();
+    expect(ring()?.textContent).toBe("0");
+    expect(ring()?.hasAttribute("data-low")).toBe(true);
+  } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
 });
 
 test("the project picker keeps text selections dragged outside and dismisses on a backdrop click", async () => {
@@ -2334,11 +2406,11 @@ test.each([false, true])("a new Workspace draft inherits the current project and
     expect(settings().querySelector('[data-setting="model"]')).toBeNull();
     expect(settings().querySelector(".session-settings-back")?.textContent).toBe("思考强度");
     expect(settings().querySelector('[data-setting="thinking"] [aria-pressed=true]')?.textContent).toBe("高 · high✓");
-    click('.session-settings-picker [data-setting="thinking"] button:nth-child(2)');
+    click('.session-settings-picker [data-setting="thinking"] button:first-child');
     expect(settings().hidden).toBe(true);
     expect(f.document.querySelector(".session-compose-thinking")?.textContent).toBe("low");
     click(".session-compose-thinking");
-    await vi.waitFor(() => expect(settings().querySelectorAll('[data-setting="thinking"] button')).toHaveLength(3));
+    await vi.waitFor(() => expect(settings().querySelectorAll('[data-setting="thinking"] button')).toHaveLength(2));
     expect(settings().querySelector('[data-setting="thinking"] [aria-pressed=true]')?.textContent).toBe("低 · low✓");
     expect([...settings().querySelectorAll<HTMLElement>("[data-setting]")].map(node=>node.dataset.setting)).toEqual(["thinking"]);
     click('.session-settings-picker [data-setting="thinking"] button:last-child');
@@ -2451,6 +2523,47 @@ test("opening a draft from another task uses that task's project and settings wh
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("checks the actual default effort in a new draft and shows the chosen effort on the toolbar", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const options = ["low","medium","high","xhigh"].map(value=>({value}));
+  const f = client(null,"",workspace+"&pane=tasks",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task-agents") return {agents:[{name:"codex"}],defaultAgent:"codex"};
+    if (url.pathname === base+"/draft-settings") return {model:"one",models:[
+      {id:"one",defaultReasoningEffort:"xhigh",supportedReasoningEfforts:options},
+      {id:"two",defaultReasoningEffort:"medium",supportedReasoningEfforts:options.slice(0,2)},
+    ]};
+    return {groups:[],entries:[]};
+  }}),"/project",undefined,base);
+  try {
+    const get = (selector: string) => f.document.querySelector<HTMLButtonElement>(selector)!;
+    const choices = () => [...f.document.querySelectorAll<HTMLButtonElement>('[data-setting="thinking"] button')];
+    const label = () => get(".session-compose-thinking")?.textContent;
+    const expectSelected = async (value: string) => vi.waitFor(() => {
+      expect(choices().filter(option=>option.getAttribute("aria-pressed") === "true").map(option=>option.textContent)).toEqual([value+"✓"]);
+    });
+    await vi.waitFor(() => expect(get(".session-new-task")).not.toBeNull());
+    get(".session-new-task").click();
+    await vi.waitFor(() => expect(label()).toBe("xhigh"));
+    get(".session-compose-thinking").click();
+    await expectSelected("极高 · xhigh");
+    expect(choices().map(option=>option.firstElementChild?.textContent)).toEqual(["低 · low","中 · medium","高 · high","极高 · xhigh"]);
+    choices()[2]!.click();
+    expect(label()).toBe("high");
+    get(".session-compose-thinking").click();
+    await expectSelected("高 · high");
+    choices()[3]!.click();
+    expect(label()).toBe("xhigh");
+    get(".session-compose-model").click();
+    await vi.waitFor(() => expect(get('[data-setting="model"] button:nth-child(2)')?.textContent).toBe("two"));
+    get('[data-setting="model"] button:nth-child(2)').click();
+    expect(label()).toBe("medium");
+    get(".session-compose-thinking").click();
+    await expectSelected("中 · medium");
+    expect(choices()).toHaveLength(2);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("selects draft Agents and Providers in submenus and returns to the updated model list", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const f = client(null,"",workspace+"&pane=tasks",async url => ({ok:true,json:async () => {
@@ -2554,7 +2667,7 @@ test("keeps the model menu open when choosing a clone target and confirms from t
     expect(picker().hidden).toBe(true);
     expect(panel().hidden).toBe(false);
     expect(panel().textContent).toContain("Cloud · cloud-alternate");
-    expect(panel().textContent).toContain("继承当前任务的对话上下文");
+    expect(panel().querySelector(".session-agent-clone-description > span")?.textContent).toBe("新任务会继承当前任务的上下文。");
     expect(panel().querySelector(".session-agent-clone-thinking")?.textContent).toBe("思考强度 · 低 - low");
     expect(panel().querySelector("select")).toBeNull();
     expect(clones).toEqual([]);
@@ -2683,6 +2796,7 @@ test("reloads when Workspace reconnects to a restarted service with the same ass
 
 test("restores cached directory pages immediately and patches live changes without replacing unaffected rows", async () => {
   const storage = new Map<string,string>(), session = new Map<string,string>();
+  const list = "http://localhost/workspace/token?path=/project&view=list";
   const item = (path: string,directory = false) => ({ name:path.split('/').at(-1),path,directory });
   let moved = false;
   const respond = async (url: URL): Promise<WorkspaceResponse> => {
@@ -2691,14 +2805,14 @@ test("restores cached directory pages immediately and patches live changes witho
       : [item("src",true),item("stable.txt")];
     return { ok:true,json:async()=>({ entries,total:entries.length,page:0,totalPages:1,totalChanges:moved?2:1,repository:true }) };
   };
-  const initial = client(null,"",undefined,respond,"/project",storage,undefined,session);
+  const initial = client(null,"",list,respond,"/project",storage,undefined,session);
   try {
     await vi.waitFor(() => expect(initial.files.querySelector("[data-directory=src]")).not.toBeNull());
     const folder = initial.files.querySelector<HTMLDetailsElement>("[data-directory=src]")!;
     folder.open = true; folder.dispatchEvent(new initial.document.defaultView!.Event("toggle"));
     await vi.waitFor(() => expect(folder.querySelector('[data-file-path="src/before.txt"]')).not.toBeNull());
   } finally { initial.document.body.replaceChildren(); }
-  const f = client(null,"",undefined,respond,"/project",storage,undefined,session);
+  const f = client(null,"",list,respond,"/project",storage,undefined,session);
   try {
     const root = f.files.querySelector("[data-directory=src]")!, stable = f.files.querySelector('[data-file-path="stable.txt"]');
     expect(root.querySelector('[data-file-path="src/before.txt"]')).not.toBeNull();
@@ -2731,7 +2845,7 @@ test("mobile reads neither speculative folders nor the inactive Git tree and sen
     const entries = Array.from({length:100},(_,index)=>({ name:`dir-${index}`,path:`dir-${index}`,directory:true }));
     return { ok:true,headers:new Headers({etag}),json:async()=>({ entries,total:2500,page:0,totalPages:25 }) };
   };
-  const f = client(null,"",undefined,response,"/project",undefined,undefined,undefined,true);
+  const f = client(null,"","http://localhost/workspace/token?path=/project&view=list",response,"/project",undefined,undefined,undefined,true);
   try {
     const tree = () => f.fetcher.mock.calls.filter(([url])=>url.searchParams.get("api") === "tree");
     await vi.waitFor(() => expect(f.files.querySelectorAll("details[data-directory]")).toHaveLength(100));
@@ -3756,21 +3870,29 @@ test("shows task update times in the collapsible recently used section without r
   } finally { restored.document.body.replaceChildren(); }
 });
 
-test.each([false, true])("brightens the task dot until the reply is seen, with legacy baseline %s", async legacy => {
+test("marks a reply through the server only after it is seen in the foreground", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
-  const key = "agentbot-workspace-reply-read:" + base;
-  const storage = new Map([[key+":old", "50"]]);
-  if (legacy) storage.set(key, "250");
+  const reads: { task: string; turn: string }[] = [];
+  let readReplyAt = 0, failRead = true;
   const latestReply = { id: "reply", completedAt: 200 };
   const project = { id: "p", name: "Project", root: "/project", count: 2 };
   const task = { id: "demo", title: "Demo", project, workspace, status: "completed", latestReply };
-  const oldTask = { ...task, id: "old", latestReply: { id: "past", completedAt: 50 } };
-  const load = () => client(null,"",workspace+"&task=demo&pane=chat",async url => ({ok:true,json:async () => {
-    if (url.pathname === base+"/session") return {csrf:"test-grant"};
-    if (url.pathname === base+"/tasks") return url.searchParams.has("project") ? {items:[task,oldTask]} : {groups:[project],recent:[task,oldTask]};
-    if (url.pathname === base+"/task") return {task,head:latestReply.id,turns:[{...latestReply,status:"completed",final:true,answer:{html:"<p>New reply</p>"},timeline:[]}]};
-    return {};
-  }}),"/project",storage,base);
+  const oldTask = { ...task, id: "old", latestReply: { id: "past", completedAt: 50 }, readReplyAt: 50 };
+  const load = () => client(null,"",workspace+"&task=demo&pane=chat",async (url,init) => {
+    if (url.pathname === base+"/task-reply/read") {
+      reads.push(JSON.parse(String(init?.body)));
+      if (failRead) return {ok:false,status:503,json:async () => ({error:"offline"})};
+      readReplyAt = latestReply.completedAt;
+      return {ok:true,json:async () => ({readReplyAt})};
+    }
+    return {ok:true,json:async () => {
+      if (url.pathname === base+"/session") return {csrf:"test-grant"};
+      const current = { ...task, readReplyAt };
+      if (url.pathname === base+"/tasks") return url.searchParams.has("project") ? {items:[current,oldTask]} : {groups:[project],recent:[current,oldTask]};
+      if (url.pathname === base+"/task") return {task:current,head:latestReply.id,turns:[{...latestReply,status:"completed",final:true,answer:{html:"<p>New reply</p>"},timeline:[]}]};
+      return {};
+    }};
+  },"/project",undefined,base);
   const f = load(), {document} = f, window = document.defaultView!;
   try {
     const dots = '[data-session-task="demo"] .session-dot';
@@ -3797,11 +3919,16 @@ test.each([false, true])("brightens the task dot until the reply is seen, with l
     hidden = false; focused = false;
     document.dispatchEvent(new window.Event("visibilitychange"));
     expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(2);
+    expect(reads).toEqual([]);
     focused = true;
     window.dispatchEvent(new window.Event("focus"));
     expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(0);
+    await vi.waitFor(() => expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(2));
+    failRead = false;
+    scroll();
+    await vi.waitFor(() => expect(reads).toEqual([{task:"demo",turn:"reply"},{task:"demo",turn:"reply"}]));
+    expect(document.querySelectorAll(dots+'[data-unread]')).toHaveLength(0);
     expect(document.querySelectorAll(dots+'[data-status=completed]')).toHaveLength(2);
-    expect(storage.get(key+":demo")).toBe("200");
   } finally { document.body.replaceChildren(); }
 
   const restored = load();
@@ -5137,12 +5264,15 @@ test("holds an offscreen turn's space and reveals it for scrolling or browser Fi
 test("opens toolbar model and thinking menus, saves to the task and dismisses outside", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const changes: Array<{task:string;setting:string;value:string}> = [];
-  const settings = {model:"compact",thinking:"high",models:[{id:"compact",displayName:"Compact"},{id:"balanced",displayName:"Balanced"}],
-    reasoningOptions:[{value:"high"},{value:"medium"},{value:"ultra"},{value:"custom-effort"}]};
+  const reasoningOptions = [{value:"high"},{value:"medium"},{value:"ultra"},{value:"custom-effort"}];
+  const models = [{id:"compact",displayName:"Compact"},{id:"balanced",displayName:"Balanced"}]
+    .map(model=>({...model,defaultReasoningEffort:"high",supportedReasoningEfforts:reasoningOptions}));
+  const settings = {model:"compact",thinking:undefined,models,reasoningOptions};
   const f = client(null, "", workspace+"&task=chat-task&pane=chat", async (url,init) => ({ok:true,json:async () => {
     if (url.pathname === base+"/session") return {csrf:"test-grant"};
     if (url.pathname === base+"/tasks") return {groups:[]};
-    if (url.pathname === base+"/task") return {task:{id:"chat-task",title:"Chat task",model:settings.model,thinking:settings.thinking,project:{root:"/project"},workspace},turns:[]};
+    if (url.pathname === base+"/task") return {task:{id:"chat-task",title:"Chat task",agent:"codex",model:settings.model,thinking:settings.thinking,project:{root:"/project"},workspace},turns:[]};
+    if (url.pathname === base+"/draft-settings") return {model:settings.model,models};
     if (url.pathname === base+"/task-settings") {
       if (init?.method === "POST") {
         const change = JSON.parse(String(init.body)); changes.push(change);
@@ -5156,6 +5286,8 @@ test("opens toolbar model and thinking menus, saves to the task and dismisses ou
     const {document} = f;
     const model = () => document.querySelector<HTMLButtonElement>(".session-compose-model")!;
     await vi.waitFor(() => expect(model()?.disabled).toBe(false));
+    const thinking = document.querySelector<HTMLButtonElement>(".session-compose-thinking")!;
+    await vi.waitFor(() => expect(thinking.textContent).toBe("high"));
     model().click();
     const menu = document.getElementById(model().getAttribute("aria-controls")!)!;
     expect(model().getAttribute("aria-expanded")).toBe("true");
@@ -5168,7 +5300,6 @@ test("opens toolbar model and thinking menus, saves to the task and dismisses ou
     expect(model().textContent).toBe("balanced");
     expect(changes).toEqual([{task:"chat-task",setting:"model",value:"balanced"}]);
 
-    const thinking = document.querySelector<HTMLButtonElement>(".session-compose-thinking")!;
     model().click();
     const effortEntry = '[data-settings-submenu="thinking"]';
     await vi.waitFor(() => expect(menu.querySelector(effortEntry)).not.toBeNull());
@@ -7757,7 +7888,7 @@ test("directory toggles suppress incidental selection without blocking filename 
 });
 
 test.each(['files','changes'])("selecting a %s filename does not open it or discard the selection", async mode => {
-  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  const f = client(null,"","http://localhost/workspace/token?path=/project&view=list"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   if (mode === 'changes') { (f.document.querySelector('[data-list=changes]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); }
   const button = f.document.querySelector(mode === 'files'?'.tree-file':'.change-file') as HTMLButtonElement;
   const containsNode = vi.fn((node: Node, partial?: boolean) => node === button && partial === true);
@@ -8314,7 +8445,7 @@ test("browses each address segment and restores the current file until a new fil
 test.each([[true,'src/'],[true,'src'+String.fromCharCode(92)],[false,'src/'],[false,'src'+String.fromCharCode(92)]])("address suggestions match complete paths and selecting a candidate opens the current tab with cached=%s query=%s", async (cached,query) => {
   const nodes=[{name:'main.ts',path:'src/lib/main.ts',directory:false},{name:'main.ts',path:'docs/main.ts',directory:false},{name:'other.ts',path:'src2/other.ts',directory:false}];
   const f=client(null,'',undefined,async url=>({ok:true,json:async()=>url.searchParams.get('api')==='address'?{entries:nodes.filter(item=>item.path.includes(url.searchParams.get('query') || 'no-query')),truncated:false}:url.searchParams.get('api')==='file'?{html:'opened:'+url.searchParams.get('entry')}:{entries:[],...(cached?{preloaded:nodes}:{}),total:0,totalChanges:0,page:0,totalPages:1}}));
-  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();const key=(f.document.querySelector('.file-tab.is-active') as HTMLElement).dataset.key;
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));const key=(f.document.querySelector('.file-tab.is-active') as HTMLElement).dataset.key;
   const input=f.document.querySelector('.workspace-address input') as HTMLInputElement;input.value=query as string;input.dispatchEvent(new f.document.defaultView!.Event('input'));
   await vi.waitFor(()=>expect(f.document.querySelectorAll('.address-option')).toHaveLength(1));expect(f.document.querySelector('.address-option')!.textContent).toBe('src/lib/main.ts');expect(input.getAttribute('aria-expanded')).toBe('true');
   (f.document.querySelector('.address-option') as HTMLElement).click();await vi.waitFor(()=>expect(f.history.state!.route.tab).toMatchObject({kind:'file',path:'src/lib/main.ts'}));
@@ -8324,7 +8455,7 @@ test.each([[true,'src/'],[true,'src'+String.fromCharCode(92)],[false,'src/'],[fa
 
 test.each([['config.custom','config.custom'],['src/main.ts','src/main.ts'],['src'+String.fromCharCode(92)+'main.ts','src/main.ts'],['src/lib'+String.fromCharCode(92)+'main.ts','src/lib/main.ts'],['missing.ts',undefined],['src',undefined]])("direct address %s opens only an exact full-path match or otherwise a web page", async (value, exact) => {
   const f=client(null,'',undefined,async url=>({ok:true,json:async()=>url.searchParams.get('api')==='address'?{exact,entries:[],truncated:false}:url.searchParams.get('api')==='file'?{html:'reader'}:{entries:[],total:0,totalChanges:0,page:0,totalPages:1}}));
-  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();(f.document.querySelector('[data-launch=file]') as HTMLElement).click();
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('[data-launch=file]') as HTMLElement).click();
   (f.document.querySelector('.workspace-address input') as HTMLInputElement).value=value!;submitAddress(f.document);await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
   expect(f.history.state!.route.tab).toMatchObject(exact?{kind:'file',path:exact}:{kind:'web',path:'https://'+value+'/'});expect(f.document.querySelectorAll('.file-tab')).toHaveLength(1);
   expect(f.fetcher.mock.calls.find(([url])=>url.searchParams.get('api')==='address')![0].searchParams.get('entry')).toBe(value!.replaceAll(String.fromCharCode(92),'/'));f.document.body.replaceChildren();
@@ -8375,10 +8506,9 @@ test("address matching reports failures without silently navigating and ignores 
   await vi.waitFor(()=>expect(f.document.querySelector('.launch-hint')!.textContent).toContain('匹配服务不可用'));expect(f.history.state!.route.tab?.kind).toBe('new');expect(input.getAttribute('aria-busy')).toBeNull();f.document.body.replaceChildren();
 });
 
-test("new tabs open a launchpad and project paths without starting terminal requests", async () => {
+test("the default launchpad opens project paths without starting terminal requests", async () => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const calls = f.fetcher.mock.calls.length;
-  (f.document.querySelector(".new-tab") as HTMLElement).click();
   expect(f.history.state!.route.tab?.kind).toBe("new"); expect(f.document.querySelectorAll(".launch-actions button")).toHaveLength(3);
   expect(f.fetcher.mock.calls).toHaveLength(calls);
   const input = f.document.querySelector(".workspace-address input") as HTMLInputElement;
@@ -8838,7 +8968,7 @@ test("web title failures and empty titles use the URL without replacing the fram
 
 test("late web titles cannot overwrite another target in the same tab or resurrect closed tabs", async () => {
   const pending=new Map<string,(response:WorkspaceResponse)=>void>();const f=client(null,'',undefined,async url=>url.searchParams.get('api')==='web-title'?new Promise(resolve=>{pending.set(url.searchParams.get('entry')!,resolve);}):{ok:true,json:async()=>({entries:[],total:0,totalChanges:0,page:0,totalPages:1})});
-  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));(f.document.querySelector('.new-tab') as HTMLElement).click();
+  await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));
   for(const name of ['first','second']){(f.document.querySelector('.workspace-address input') as HTMLInputElement).value='https://example.com/'+name;submitAddress(f.document);}
   pending.get('https://example.com/second')!({ok:true,json:async()=>({title:'Second title'})});await vi.waitFor(()=>expect(f.document.querySelector('.tab-name')!.textContent).toBe('Second title'));
   pending.get('https://example.com/first')!({ok:true,json:async()=>({title:'First title'})});await vi.waitFor(()=>expect(f.files.controllers.size).toBe(0));expect(f.document.querySelector('.tab-name')!.textContent).toBe('Second title');
@@ -8898,7 +9028,6 @@ test.each([
   const f = client();
   try {
     await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-    f.document.querySelector<HTMLElement>(".new-tab")!.click();
     f.document.querySelector<HTMLInputElement>(".workspace-address input")!.value = address;
     submitAddress(f.document);
     await vi.waitFor(() => {
@@ -9046,7 +9175,8 @@ test("file previews keep independent bottom terminal tabs and share the bare ter
   finishBottomClose(); await vi.waitFor(() => expect(secondFrame.isConnected).toBe(false));
   expect(visibleFrame()).toBe(bottomFrame);
   closeButtons[0]!.click(); expect(body.hidden).toBe(true);
-  expect(panel.hidden).toBe(false);
+  expect(panel.hidden).toBe(true);
+  expect(toggle.getAttribute('aria-pressed')).toBe('false');
   expect(bottomTabs()).toHaveLength(0);
   const launches = f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("api") === "terminal").map(([url]) => url.searchParams.get("instance"));
   expect(launches).toEqual([expect.stringMatching(/^[a-f0-9]{16}$/u),expect.stringMatching(/^[a-f0-9]{16}$/u),instance]);
@@ -9057,6 +9187,59 @@ test("file previews keep independent bottom terminal tabs and share the bare ter
   expect(closeTopShell).toHaveBeenCalledOnce();
   await vi.waitFor(() => expect(frame.isConnected).toBe(false));
   f.document.body.replaceChildren();
+});
+
+test("closing the bottom panel ends all its terminals and keeps a failed close retryable", async () => {
+  const f = client(null,"file.ts");
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const panel = f.document.querySelector<HTMLElement>(".workspace-terminal-panel")!;
+    const toggle = f.document.querySelector<HTMLButtonElement>(".toggle-terminal-panel")!;
+    const add = panel.querySelector<HTMLButtonElement>(".workspace-panel-add")!;
+    const close = panel.querySelector<HTMLButtonElement>(".workspace-terminal-close")!;
+    const frames = () => [...panel.querySelectorAll<HTMLIFrameElement>(".workspace-terminal-frame")];
+    const launch = (button: HTMLButtonElement,token: string) => {
+      f.fetcher.mockImplementationOnce(async () => ({ok:true,json:async () => ({url:"http://localhost/terminal/"+token})}));
+      button.click();
+    };
+    expect(add.previousElementSibling?.matches(".workspace-panel-tabs")).toBe(true);
+    expect(close.parentElement?.lastElementChild).toBe(close);
+    launch(toggle,"Bottom01"); await vi.waitFor(() => expect(frames().length).toBe(1));
+    launch(add,"Bottom02"); await vi.waitFor(() => expect(frames().length).toBe(2));
+    const [first,second] = frames();
+    let finishClose!: () => void;
+    const closeFirst = vi.fn(() => new Promise<void>(resolve => { finishClose = resolve; }));
+    const closeSecond = vi.fn<() => Promise<void>>().mockRejectedValueOnce(new Error("timeout")).mockResolvedValue(undefined);
+    Object.defineProperty(first,"contentWindow",{value:{agentbotCloseWorkspaceTerminal:closeFirst,postMessage:vi.fn()}});
+    Object.defineProperty(second,"contentWindow",{value:{agentbotCloseWorkspaceTerminal:closeSecond,postMessage:vi.fn()}});
+    let finishLaunch!: (response: WorkspaceResponse) => void;
+    let launchSignal: AbortSignal | null | undefined;
+    f.fetcher.mockImplementationOnce((_url,init) => new Promise(resolve => { launchSignal = init?.signal; finishLaunch = resolve; }));
+    add.click(); await vi.waitFor(() => expect(finishLaunch).toBeTypeOf("function"));
+    panel.querySelector<HTMLButtonElement>(".workspace-panel-tab-close")!.click();
+    close.click();
+    expect(closeFirst).toHaveBeenCalledOnce();
+    expect(closeSecond).toHaveBeenCalledOnce();
+    expect(launchSignal?.aborted).toBe(true);
+    expect(close.disabled).toBe(true);
+    expect(add.disabled).toBe(true);
+    expect(panel.hidden).toBe(false);
+    expect(first.isConnected).toBe(true);
+    finishLaunch({ok:true,json:async () => ({url:"http://localhost/terminal/Bottom03"})});
+    finishClose();
+    await vi.waitFor(() => expect(close.disabled).toBe(false));
+    expect(panel.hidden).toBe(false);
+    expect(close.dataset.tooltip).toContain("关闭失败");
+    expect(frames().map(frame => frame.src)).toEqual([second.src]);
+    close.click();
+    await vi.waitFor(() => expect(panel.hidden).toBe(true));
+    expect(closeSecond).toHaveBeenCalledTimes(2);
+    expect(frames()).toHaveLength(0);
+    expect(panel.querySelectorAll('.workspace-panel-tab')).toHaveLength(0);
+    launch(toggle,"Bottom04"); await vi.waitFor(() => expect(frames().length).toBe(1));
+    expect(panel.hidden).toBe(false);
+    expect(frames()[0]!.src).toBe("http://localhost/terminal/Bottom04");
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test.each([1280, 800])("opens the Diff bottom panel after switching explorer lists at %ipx", async width => {
@@ -9589,7 +9772,6 @@ test("a URL already open elsewhere still navigates the current tab and closing i
 
 test("submitting a cached web destination clears its old unsubmitted draft", async () => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  (f.document.querySelector('.new-tab') as HTMLElement).click();
   const enter = (value: string) => { const input = f.document.querySelector('.workspace-address input') as HTMLInputElement; input.value = value; input.dispatchEvent(new f.document.defaultView!.Event('input')); input.dispatchEvent(Object.assign(new f.document.defaultView!.Event('keydown'), { key: 'Enter' })); };
   const first = 'https://example.invalid/first', second = 'https://example.invalid/second';
   enter(first); enter(second); const frame = [...f.document.querySelectorAll<HTMLIFrameElement>('.workspace-frame')].find(frame => !frame.hidden)!;
@@ -9698,6 +9880,33 @@ test("navigation buttons disable known empty directions and update after closed 
   (f.document.querySelector('[aria-label="关闭 last.ts"]') as HTMLElement).click(); expect(forward.disabled).toBe(true); expect(back.disabled).toBe(true);
   files.openFile('branch.ts','file'); await vi.waitFor(() => expect(files.controllers.size).toBe(0)); expect(back.disabled).toBe(false); expect(forward.disabled).toBe(true);
   back.click(); expect(forward.disabled).toBe(false); (f.document.querySelector('.workspace-address input') as HTMLInputElement).value = '#L10'; submitAddress(f.document); expect(forward.disabled).toBe(true); expect(back.disabled).toBe(false); f.document.body.replaceChildren();
+});
+
+test("address history skips a restored default launch tab and includes explicit new tabs", async () => {
+  const initial = client();
+  const url = initial.location.href;
+  initial.document.body.replaceChildren();
+  const f = client(null,"",url,async request => ({ok:true,json:async () => {
+    if (request.searchParams.get("api") === "address") return {exact:request.searchParams.get("entry"),entries:[],truncated:false};
+    if (request.searchParams.get("api") === "file") return {html:"reader"};
+    return {entries:[],total:0,totalChanges:0,page:0,totalPages:1};
+  }}));
+  try {
+    const {document} = f;
+    const back = document.querySelector<HTMLButtonElement>(".navigation-back")!;
+    const address = document.querySelector<HTMLInputElement>(".workspace-address input")!;
+    address.value = "file:///project/first.ts"; submitAddress(document);
+    await vi.waitFor(() => expect(f.history.state?.route.tab?.path).toBe("first.ts"));
+    expect(back.disabled).toBe(true);
+    document.querySelector<HTMLButtonElement>(".new-tab")!.click();
+    document.querySelector<HTMLInputElement>(".workspace-address input")!.value = "file:///project/second.ts"; submitAddress(document);
+    await vi.waitFor(() => expect(f.history.state?.route.tab?.path).toBe("second.ts"));
+    back.click();
+    expect(f.history.state?.route.tab?.kind).toBe("new");
+    back.click();
+    expect(f.history.state?.route.tab?.path).toBe("first.ts");
+    expect(back.disabled).toBe(true);
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("sidebar buttons restore known visits on reload and ignore unknown browser and iframe history", async () => {
@@ -10326,7 +10535,7 @@ test("right workspace collapse survives URL restoration and navigation without c
 
 test("saved right workspace collapse must be a boolean", async () => {
   const url = 'http://localhost/workspace/token?path=/project#workspace='+encodeURIComponent(JSON.stringify({v:1,layout:{filesCollapsed:'true'}})); const f = client(null,'',url); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(f.document.querySelector('.workspace-notice')!.textContent).toContain('面板折叠状态无效'); expect(f.document.querySelector('agentbot-workspace')!.getAttribute('data-files-collapsed')).toBe('false'); expect(f.files.dataset.view).toBe('list'); f.document.body.replaceChildren();
+  expect(f.document.querySelector('.workspace-notice')!.textContent).toContain('面板折叠状态无效'); expect(f.document.querySelector('agentbot-workspace')!.getAttribute('data-files-collapsed')).toBe('false'); expect(f.history.state!.route.tab?.kind).toBe('new'); f.document.body.replaceChildren();
 });
 
 test.each(["file","diff","new"])("a collapsed %s explorer previews on mouse hover without persisting the overlay", async kind => {
@@ -10380,6 +10589,46 @@ test.each(["file","diff","new"])("a collapsed %s explorer previews on mouse hove
   } finally { f.files.closest("agentbot-workspace")?.remove(); }
 });
 
+test.each(["ts","md"])("pinning the floating explorer preserves the reading position in a %s preview", async extension => {
+  const markdown = extension === "md";
+  const rows = markdown
+    ? '<div class="markdown-body"><p id="before">Long paragraph</p><p id="reading">Current paragraph</p></div>'
+    : '<pre class="code"><code><span class="line" id="L1"><span class="line-text">long line</span></span><span class="line" id="L2"><span class="line-text">current line</span></span></code></pre>';
+  const f = client(null,`file.${extension}`,undefined,async url => ({ok:true,json:async () =>
+    url.searchParams.get("api") === "file" ? {html:rows,canTogglePreview:markdown} : {entries:[],total:0}}));
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const button = f.files.querySelector<HTMLButtonElement>(".toggle-explorer")!;
+    const reader = f.files.querySelector<HTMLElement>(".content-body")!;
+    const first = reader.querySelector<HTMLElement>(markdown ? "#before" : "#L1")!;
+    const reading = reader.querySelector<HTMLElement>(markdown ? "#reading" : "#L2")!;
+    const viewportTop = 100;
+    // Pinning narrows the preview enough for the first row to wrap once more.
+    const firstHeight = () => f.files.dataset.explorerCollapsed === "true" ? 120 : 143;
+    const bounds = (top:number,height:number) => ({top,bottom:top+height,height} as DOMRect);
+    Object.defineProperty(reader,"clientHeight",{value:350});
+    reader.getBoundingClientRect = () => bounds(viewportTop,350);
+    first.getBoundingClientRect = () => bounds(viewportTop-reader.scrollTop,firstHeight());
+    reading.getBoundingClientRect = () => bounds(viewportTop+firstHeight()-reader.scrollTop,23);
+
+    button.click();
+    reader.scrollTop = 125;
+    button.onpointerenter!({pointerType:"mouse"} as PointerEvent);
+    expect(f.files.hasAttribute("data-explorer-preview")).toBe(true);
+    expect(reader.scrollTop).toBe(125);
+    const readingTop = reading.getBoundingClientRect().top;
+    button.click();
+    expect(f.files.hasAttribute("data-explorer-preview")).toBe(false);
+    expect(button.getAttribute("aria-pressed")).toBe("true");
+    expect(reader.scrollTop).toBe(148);
+    expect(reading.getBoundingClientRect().top).toBe(readingTop);
+
+    button.click();
+    expect(reader.scrollTop).toBe(125);
+    expect(reading.getBoundingClientRect().top).toBe(readingTop);
+  } finally { f.files.closest("agentbot-workspace")?.remove(); }
+});
+
 test.each(["file", "diff"])("the explorer toggle belongs to the %s toolbar, not the tab strip, and survives cached switches", async kind => {
   const f = client(null, "", "http://localhost/workspace/token?path=/project&entry=file.ts&kind=" + kind); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const button = f.document.querySelector(".toggle-explorer") as HTMLButtonElement, toolbar = f.document.querySelector(".content-toolbar")!;
@@ -10407,7 +10656,6 @@ test.each([[1280,800,"content"],[850,800,"content"],[390,800,"list"],[850,430,"l
       const window = f.document.defaultView!;
       Object.defineProperty(window,"innerWidth",{value:width,configurable:true});
       Object.defineProperty(window,"innerHeight",{value:height,configurable:true});
-      f.document.querySelector<HTMLButtonElement>(".new-tab")!.click();
       const launch = f.document.querySelector<HTMLButtonElement>('[data-launch="file"]')!;
       const explorer = f.document.querySelector<HTMLButtonElement>(".toggle-explorer")!;
       const newKey = f.document.querySelector<HTMLElement>(".file-tab.is-active")!.dataset.key;
@@ -10448,12 +10696,28 @@ test.each(["web", "terminal"])("%s tabs have no explorer control and do not over
   expect(f.document.querySelector(".content-toolbar .toggle-explorer")!.getAttribute("aria-label")).toBe("展开文件列表"); expect(f.files.dataset.fileTab).toBe("true"); f.document.body.replaceChildren();
 });
 
-test("closing the last collapsed file tab restores the initial file browser without a global toggle", async () => {
-  const f = client(null, "file.ts"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  (f.document.querySelector(".toggle-explorer") as HTMLElement).click(); (f.document.querySelector(".close-tab") as HTMLElement).click();
-  expect(f.files.dataset.fileTab).toBe("false"); expect(f.files.dataset.specialTab).toBe("false"); expect(f.files.dataset.view).toBe("list");
-  expect(f.document.querySelector(".toggle-explorer")).toBeNull(); expect(f.document.querySelector(".tree-file")).not.toBeNull();
-  expect(f.files.querySelector<HTMLElement>(".file-explorer")!.style.width).toMatch(/^[1-9]\d*(?:\.\d+)?px$/); f.document.body.replaceChildren();
+test.each([1280,390])("closing the last file tab collapses the workspace and reopening shows a new tab at %s px", async width => {
+  const f = client(null,"file.ts",undefined,undefined,"/project",undefined,undefined,undefined,false,undefined,width);
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const app = document.querySelector<HTMLElement>("agentbot-workspace")!;
+    document.querySelector<HTMLButtonElement>(".close-tab")!.click();
+    expect(app.dataset.filesCollapsed).toBe("true");
+    expect(app.dataset.pane).toBe("chat");
+    expect(f.history.state!.route.tab).toBeNull();
+    expect(f.files.querySelectorAll(".file-tab")).toHaveLength(0);
+    const toggle = width > 950 ? ".toggle-files" : ".workspace-nav [data-pane=files]";
+    document.querySelector<HTMLButtonElement>(toggle)!.click();
+    expect(app.dataset.filesCollapsed).toBe("false");
+    expect(f.history.state!.route.tab?.kind).toBe("new");
+    expect(f.files.querySelectorAll('.file-tab[data-kind=new]')).toHaveLength(1);
+    expect(f.files.querySelector('.workspace-launchpad [data-launch=terminal]')).not.toBeNull();
+    expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.get("api") === "terminal")).toBe(false);
+    document.querySelector<HTMLButtonElement>(".close-tab")!.click();
+    expect(app.dataset.filesCollapsed).toBe("true");
+    expect(f.history.state!.route.tab).toBeNull();
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("locate is the last file-list control, is disabled for non-file tabs and keeps the active preview and reading position", async () => {
@@ -11061,7 +11325,7 @@ test("filter URLs restore flat search and preserve the original tree", async () 
 test("opens the Git change list from its URL and restores it without changing the default file-list route", async () => {
   const f = client(null, "", "http://localhost/workspace/token?path=/project&list=changes");
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(f.history.state!.route).toMatchObject({ pane: "files", listMode: "changes", view: "list", tab: null });
+  expect(f.history.state!.route).toMatchObject({ pane: "files", listMode: "changes", view: "list", tab: {kind:"new"} });
   expect(f.document.querySelector('[data-list="changes"]')!.getAttribute("aria-pressed")).toBe("true");
   expect(f.document.querySelector(".change-file")).not.toBeNull(); expect(f.document.querySelector(".tree-file")).toBeNull();
   expect(f.fetcher.mock.calls.map(([url]) => url.searchParams.get("api"))).toEqual(["changes"]);
@@ -11071,11 +11335,11 @@ test("opens the Git change list from its URL and restores it without changing th
   f.history.back(); expect(f.history.state!.route.listMode).toBe("changes");
   const url = f.document.defaultView!.location.href; f.document.body.replaceChildren();
   const restored = client(null, "", url); await vi.waitFor(() => expect(restored.files.controllers.size).toBe(0));
-  expect(restored.history.state!.route).toMatchObject({ listMode: "changes", view: "list", tab: null });
+  expect(restored.history.state!.route).toMatchObject({ listMode: "changes", view: "list", tab: {kind:"new"} });
   expect(restored.document.querySelector(".change-file")).not.toBeNull(); restored.document.body.replaceChildren();
 });
 
-test("keeps file headers above the reader and independent explorer, with an active tab and empty-state caption", async () => {
+test("keeps file headers above the reader and independent explorer as the default launch tab is replaced", async () => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const tabs = f.document.querySelector(".file-tabs")!, toolbar = f.document.querySelector(".content-toolbar")!;
   const layout = f.document.querySelector(".file-layout")!, main = f.document.querySelector(".file-main")!, explorer = f.document.querySelector(".file-explorer")!;
@@ -11083,7 +11347,7 @@ test("keeps file headers above the reader and independent explorer, with an acti
   expect(layout.firstElementChild).toBe(main); expect(main.nextElementSibling!.getAttribute("role")).toBe("separator"); expect(main.nextElementSibling!.nextElementSibling).toBe(explorer);
   expect(main.querySelector(".content-body")).not.toBeNull(); expect(main.querySelector(".file-toolbar")).toBeNull();
   expect(explorer.querySelector(".file-navigation")).not.toBeNull(); expect(explorer.querySelector(".file-list-switch")).not.toBeNull();
-  expect(tabs.querySelector(".file-tabs-placeholder")!.textContent).toBe("文件预览");
+  expect(tabs.querySelector(".file-tab.is-active[data-kind=new]")).not.toBeNull();
   (f.document.querySelector(".tree-file") as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   expect(tabs.querySelector(".file-tabs-placeholder")).toBeNull(); expect(tabs.querySelectorAll(".file-tab.is-active")).toHaveLength(1);
   expect(tabs.querySelector(".is-active [role=tab]")!.getAttribute("aria-selected")).toBe("true");
@@ -11091,7 +11355,7 @@ test("keeps file headers above the reader and independent explorer, with an acti
   expect(toolbar.querySelector('.workspace-address-field .refresh-address')?.getAttribute('aria-label')).toBe('刷新视图');
   expect(toolbar.querySelectorAll('[aria-label*="刷新"]')).toHaveLength(1);
   expect(toolbar.querySelector(".workspace-view-actions")?.lastElementChild).toBe(toolbar.querySelector(".toggle-explorer"));
-  (f.document.querySelector(".close-tab") as HTMLElement).click(); expect(tabs.querySelector(".file-tabs-placeholder")!.textContent).toBe("文件预览");
+  expect(tabs.querySelectorAll(".file-tab")).toHaveLength(1);
   f.document.body.replaceChildren();
 });
 
@@ -12398,7 +12662,6 @@ test("URLs without visit history select a neighboring tab and malformed visit ke
 
 test("closing a replacement new tab target reactivates the previous web frame without reloading it", async () => {
   const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  (f.document.querySelector(".new-tab") as HTMLElement).click();
   (f.document.querySelector(".workspace-address input") as HTMLInputElement).value = "https://example.invalid/"; submitAddress(f.document);
   const frame = f.document.querySelector(".workspace-frame") as HTMLIFrameElement;
   (f.document.querySelector(".new-tab") as HTMLElement).click();
@@ -12598,7 +12861,7 @@ test.each(["files", "changes"])("stops a pending %s chain when its parent closes
 });
 
 test.each(["files", "changes"])("automatically loads the next %s directory page only once without a button or a history entry", async (mode) => {
-  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const original = f.fetcher.getMockImplementation()!;
+  const f = client(null,"","http://localhost/workspace/token?path=/project&view=list"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); const original = f.fetcher.getMockImplementation()!;
   f.fetcher.mockImplementation(async (input) => {
     const url = new URL(String(input)); if (url.searchParams.get("api") !== (mode === "files" ? "tree" : "changes")) return original(input);
     const page = Number(url.searchParams.get("page")), entries = Array.from({ length: page ? 1 : 100 }, (_, i) => {
@@ -12637,7 +12900,7 @@ test.each(["files", "changes"])("keeps a pending %s directory read and its expan
 });
 
 test("switches from the mobile list to content and returns without losing tabs or scroll", async () => {
-  const f = client(); await vi.waitFor(() => expect(f.document.querySelector(".tree-file")).not.toBeNull());
+  const f = client(null,"","http://localhost/workspace/token?path=/project&view=list"); await vi.waitFor(() => expect(f.document.querySelector(".tree-file")).not.toBeNull());
   const navigation = f.document.querySelector(".file-navigation") as HTMLElement, content = f.document.querySelector(".content-body") as HTMLElement;
   expect(f.files.dataset.view).toBe("list"); navigation.scrollTop = 180;
   (f.document.querySelector(".tree-file") as HTMLElement).click();
@@ -12725,7 +12988,7 @@ test("keeps each scaffold mounted with its own scrolling, expanded groups and in
 });
 
 test("browser back and forward restore files, reading positions and the list without adding duplicate entries", async () => {
-  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  const f = client(null,"","http://localhost/workspace/token?path=/project&view=list"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const content = f.document.querySelector(".content-body") as HTMLElement, navigation = f.document.querySelector(".file-navigation") as HTMLElement;
   navigation.scrollTop = 180; (f.document.querySelector(".tree-file") as HTMLElement).click();
   await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); content.scrollTop = 200; content.scrollLeft = 40;
@@ -12808,7 +13071,7 @@ test("restores expanded trees and loaded directory pages for both list modes fro
     else { entries = Array.from({ length: page ? 23 : 100 }, (_, i) => ({ name: "file-" + (page * 100 + i) + ".ts", path: entry + "/file-" + (page * 100 + i) + ".ts", directory: false, index: "M", worktree: " " })); total = 123; }
     return { ok: true, json: async () => ({ entries, total, totalChanges: 123, page, totalPages: Math.ceil(total / 100), repository: true }) };
   };
-  const f = client(null, "", undefined, response); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  const f = client(null,"","http://localhost/workspace/token?path=/project&view=list",response); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   const loadNext = () => { const sentinel = f.document.querySelector(".navigation-continuation")!; f.observers.find(observer => observer.target === sentinel)!.fire(); };
   const expand = (path: string) => { const node = f.document.querySelector('summary[data-tooltip="' + path + '"]')!.parentElement!; node.setAttribute("open", ""); node.dispatchEvent(new f.document.defaultView!.Event("toggle")); };
   loadNext(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); expand("z-last"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
@@ -12842,12 +13105,13 @@ test.each(["?entry=../secret.txt", "?pane=invalid", "#workspace=%ZZ", "#workspac
   const url = new URL("http://localhost/workspace/token?path=/project");
   if (suffix.startsWith("?")) for (const [key,value] of new URLSearchParams(suffix.slice(1))) url.searchParams.set(key,value); else url.hash = suffix;
   const f = client(null, "", url.toString()); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
-  expect(f.files.dataset.view).toBe("list"); expect(f.document.querySelector('.workspace-notice[role="status"]')!.textContent).toContain("无法还原");
+  expect(f.files.dataset.view).toBe("content"); expect(f.files.querySelector(".workspace-launchpad")).not.toBeNull();
+  expect(f.document.querySelector('.workspace-notice[role="status"]')!.textContent).toContain("无法还原");
   expect(f.fetcher.mock.calls.every(([url]) => !["file","diff"].includes(url.searchParams.get("api") || ""))).toBe(true); f.document.body.replaceChildren();
 });
 
 test("does not append duplicate pages if a directory shrinks while restoring or scrolling", async () => {
-  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  const f = client(null,"","http://localhost/workspace/token?path=/project&view=list"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ entries: [{ name: "file.ts", path: "file.ts", directory: false }], total: 101, page: 0, totalPages: 2 }) }));
   f.files.refreshFiles(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   f.fetcher.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ entries: [{ name: "file.ts", path: "file.ts", directory: false }], total: 1, page: 0, totalPages: 1 }) }));
@@ -12856,7 +13120,7 @@ test("does not append duplicate pages if a directory shrinks while restoring or 
 });
 
 test.each(["files", "changes"])("returns directly to the %s list from either folder control without losing tabs or reading position", async (mode) => {
-  const f = client(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  const f = client(null,"","http://localhost/workspace/token?path=/project&view=list"); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
   if (mode === "changes") { (f.document.querySelector('[data-list="changes"]') as HTMLElement).click(); await vi.waitFor(() => expect(f.files.controllers.size).toBe(0)); }
   const navigation = f.document.querySelector(".file-navigation") as HTMLElement, content = f.document.querySelector(".content-body") as HTMLElement;
   if (mode === "changes") Object.defineProperty(navigation, "clientHeight", { get: () => f.files.dataset.view === "list" ? 600 : 0 });

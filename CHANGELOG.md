@@ -6,6 +6,13 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Continue external TraeX sessions from Workspace, preserve paged conversation history and cancelled turns, and refuse to take over a session held by another live writer. Show the latest user prompt in external task summaries.
+- Sync read replies across browsers and make unread task indicators easier to see. Show the selected reasoning level and mark the effective default directly in its menu.
+- Move and select the file-preview reading caret with the keyboard, including word and document navigation. Keep the reading position when wrapping text or resizing panes.
+- Open an empty file workspace on the new-tab page and collapse it when its last tab closes. Fix terminal clipping, place the add button beside terminal tabs, and add a close-panel action that ends its terminals.
+- Keep the full-screen image shade above kaka and its canvases while the foreground continues rendering. Restore translucent image thumbnails and give floating execution plans the task sidebar's blurred background.
+- Retry unavailable Agent quota readings, expire stale readings, and highlight available quota below 15% with a larger orange indicator.
+
 ## [0.1.29-alpha.1] - 2026-12-17
 
 - Keep each Workspace Reset's removed turns in its own group, with independent paging and links that open the correct history.

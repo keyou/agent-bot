@@ -304,4 +304,10 @@ export const migrations = [
     content TEXT NOT NULL,
     UNIQUE(scope, id)
   );`,
+  `CREATE TABLE IF NOT EXISTS workspace_reply_reads (
+    local_session_id TEXT NOT NULL REFERENCES sessions(local_session_id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL,
+    completed_at INTEGER NOT NULL,
+    PRIMARY KEY (local_session_id, owner_id)
+  );`,
 ] as const;

@@ -2704,6 +2704,64 @@ test("手动摆放不吸附到工具栏格子，保留相对坐标并避开控�
   } finally {pet.dispose()}
 });
 
+test("图片浮窗不影响前景布局、心跳更新和动画推进",()=>{
+  const {document,session,pet,paint}=fixture(false,true);
+  try {
+    const bar=document.createElement("header");
+    bar.className="workspace-header";
+    session.app.append(bar);
+    Object.defineProperties(bar,{clientWidth:{value:800},clientHeight:{value:42}});
+    bar.getBoundingClientRect=()=>({left:0,right:800,width:800,height:42,top:0,bottom:42} as DOMRect);
+    const dialog={open:false};
+    let measuring=false;
+    Object.assign(session,{imageDialog:dialog,imageViewer:{readWorkspace(read:()=>unknown) {
+      const previous=measuring;
+      measuring=true;
+      try {return read()} finally {measuring=previous}
+    }}});
+    const modal=document.createElement("dialog");
+    const hit=vi.fn(()=>dialog.open&&!measuring?modal:bar);
+    Object.assign(document,{elementFromPoint:hit,elementsFromPoint:()=>[hit()]});
+    const shelf=(pet.life as unknown as {shelf:{
+      refresh(survey?:boolean):void;tick(t:number):void;
+      placed:Map<string,Position>;buttons:Map<string,HTMLElement>;
+    }}).shelf;
+    const data=(revision:number,x:number)=>({
+      life:{action:"home",sky:"sun",food:63,energy:64,until:1234,label:"小屋"},
+      local:{id:"here",revision,exhibits:[{
+        id:"house",kind:"build",type:"object",at:1,remaining:60000,
+        mount:["top",x,500000],moved:true,
+      }]},
+    });
+    pet.life.receive(data(1,350000));
+    const piece=shelf.buttons.get("house")!;
+    expect(piece.isConnected).toBe(true);
+    expect(shelf.placed.get("house")?.x).toBe(280);
+    dialog.open=true;
+    hit.mockClear();
+    // Observers and heartbeat receipts refresh independently of the pet animation loop.
+    shelf.refresh(true);
+    pet.life.receive(data(2,600000));
+    shelf.refresh();
+    shelf.tick(1);
+    expect(hit).toHaveBeenCalled();
+    expect(piece.isConnected).toBe(true);
+    expect(shelf.buttons.get("house")).toBe(piece);
+    expect(shelf.placed.get("house")?.x).toBe(480);
+    expect(piece.style.left).toBe("480px");
+    pet.tick(1000);
+    const clock=pet.clock;
+    paint.mockClear();
+    pet.tick(1100);
+    expect(pet.clock).toBeGreaterThan(clock);
+    expect(paint).toHaveBeenCalled();
+    expect(measuring).toBe(false);
+    dialog.open=false;
+    shelf.refresh();
+    expect(shelf.buttons.get("house")).toBe(piece);
+  } finally {pet.dispose()}
+});
+
 test("折叠栏目时固定和自动选址的作品跟着隐藏，重新展开回到同一栏",()=>{
   const {document,session,pet}=fixture(false,true);
   try {

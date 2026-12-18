@@ -202,7 +202,7 @@
         const inset=room ? Math.max(0,h-room.getBoundingClientRect().top) : 0;
         this.canvas.style.clipPath=inset ? 'inset(0 0 '+inset+'px)' : '';
       }
-      this.quiet=interacting || !!document.querySelector('dialog[open]') || pet.notices.size>0;
+      this.quiet=interacting || !!document.querySelector('dialog[open]:not(.session-image-dialog)') || pet.notices.size>0;
       c.clearRect(0,0,w,h);
       for (const layer of [this.sky,this.plant,this.visit]) {
         if (!layer) continue;

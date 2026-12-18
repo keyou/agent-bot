@@ -9585,16 +9585,18 @@ describe("ProxySessionController", () => {
     expect(store.getSession("saved")?.remoteSessionId).toBe("inherited");
   });
 
-  test("Workspace checks Codex writer ownership without taking it and forks only through the latest completed turn", async () => {
+  test.each(["codex", "traex"] as const)("Workspace checks %s writer ownership and forks only through the latest completed turn", async family => {
     const owner = threadWriterOwner(), writers = { inspect:vi.fn(async () => [owner]), close:vi.fn() };
     const {controller, store, runtime, remoteSessions, outbound} = fixture({}, writers);
-    runtime.getAgentFamily = () => "codex";
+    runtime.getAgentFamily = () => family;
     const task = {localSessionId:"app_desktop", contextKey:"", agentName:"codex", remoteSessionId:"desktop",
       cwd:process.cwd(), status:"ready" as const, createdAt:"", updatedAt:"", reasoningEffort:"high"};
     const remote: RemoteSessionSummary = {id:"desktop", source:"vscode", cwd:task.cwd, status:"idle",
       lastTurnId:"active", lastCompletedTurnId:"complete", lastTurnStatus:"completed"};
     remoteSessions.push(remote);
+    if (family === "traex") runtime.inspectRemoteSessionActivity = async () => ({active:remote.status === "active",writerLockPath:"rollout-desktop.jsonl.lock"});
     expect(await controller.controlWorkspaceChatOccupied(task)).toBe(true);
+    if (family === "traex") expect(writers.inspect).toHaveBeenCalledWith("rollout-desktop.jsonl.lock");
     runtime.getProcessInfo = () => ({pid:owner.writerPid});
     expect(await controller.controlWorkspaceChatOccupied(task)).toBe(false);
     remote.status = "active"; remote.lastTurnStatus = "inProgress";
@@ -9609,18 +9611,25 @@ describe("ProxySessionController", () => {
     expect(outbound.sendText).not.toHaveBeenCalled();
   });
 
-  test("Workspace resumes the same Codex thread and handles a late writer conflict without sending the prompt", async () => {
-    const {controller, runtime, remoteSessions, outbound} = fixture();
-    runtime.getAgentFamily = () => "codex";
+  test.each(["codex", "traex"] as const)("Workspace resumes the same %s thread and handles a late writer conflict", async family => {
+    const {controller, runtime, remoteSessions, outbound, store, listeners} = fixture();
+    runtime.getAgentFamily = () => family;
     const id = "01a05543-1cfd-75b1-9eba-1ce331ab4230";
     remoteSessions.push({id,source:"vscode",cwd:process.cwd(),status:"idle"});
     const record = controller.controlAttachWorkspaceChat({localSessionId:"app_external",remoteSessionId:id,contextKey:"",agentName:"codex",
       cwd:process.cwd(),status:"ready",createdAt:"",updatedAt:"",model:"gpt-test",modelProvider:"azure",reasoningEffort:"high"});
+    store.saveTurnSnapshot("interrupted", "other-task", {turnId:"interrupted", status:"cancelled", startedAt:1000});
+    store.saveTurnRuntimeOrigin("interrupted", "other-task", "codex", id);
+    store.updateRuntimeSession(record.localSessionId, {lastTurnId:"interrupted", lastTurnStatus:"cancelled"});
     const send = () => controller.controlSendTaskPrompt(record.localSessionId,"Continue",{requestId:"continue",onSubmitting(){},onPosted(){}});
     vi.mocked(runtime.resumeSession).mockRejectedValueOnce(new Error(`thread/resume failed: thread ${id} already has an active writer`));
     await expect(send()).rejects.toMatchObject({name:"ThreadOccupiedError"});
     expect(runtime.startTurn).not.toHaveBeenCalled();
     await send();
+    // App Server normally emits turn_started before returning the new turn ID.
+    store.updateRuntimeSession(record.localSessionId, {lastTurnId:"interrupted", lastTurnStatus:"cancelled"});
+    for (const listener of listeners) listener({type:"turn_started",sessionId:record.localSessionId,turnId:"turn_1",startedAt:2000});
+    await vi.waitFor(() => expect(store.getTurnParent("turn_1", record.localSessionId)).toBe("interrupted"));
     expect(runtime.resumeSession).toHaveBeenLastCalledWith(expect.objectContaining({remoteSessionId:id,modelProvider:"azure",model:"gpt-test"}));
     expect(runtime.startTurn).toHaveBeenCalledExactlyOnceWith(record.localSessionId,"Continue");
     expect(runtime.createSession).not.toHaveBeenCalled();

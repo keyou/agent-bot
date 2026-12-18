@@ -623,6 +623,9 @@
       return items;
     }
     refresh(survey = false) {
+      return window.AgentBotPetStage.readWorkspace(this.pet, () => this.placeItems(survey));
+    }
+    placeItems(survey) {
       if (this.city === null || this.city !== this.life.city) return this.clear();
       if (this.pet.piecesHidden) {
         this.unmount();

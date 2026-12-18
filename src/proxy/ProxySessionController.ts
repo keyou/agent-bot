@@ -72,6 +72,7 @@ import { isTemporaryWorkspaceTask, isWorkspaceContextKey, workspaceContextKey } 
 import type { AgentRuntimeRegistry } from "../runtime/AgentRuntimeRegistry.js";
 import { displayRuntimeError, isResponseContinuationError } from "../runtime/responseErrors.js";
 import { ThreadOccupiedError, TurnNotSubmittedError, TurnStoppedBeforeSubmissionError } from "../runtime/submissionErrors.js";
+import { supportsWorkspaceChat } from "../runtime/types.js";
 import type {
   AgentRuntime,
   ApprovalDecision,
@@ -2122,7 +2123,7 @@ export class ProxySessionController {
   controlAttachWorkspaceChat(task: SessionRecord): SessionRecord {
     const { localSessionId, agentName, remoteSessionId, cwd } = task;
     if (!remoteSessionId || !cwd || task.status === "closed" || this.store.inMemory
-      || this.runtimes.forAgent(agentName).getAgentFamily?.() !== "codex") throw new Error("无法继续这个 Codex 会话。");
+      || !supportsWorkspaceChat(this.runtimes.forAgent(agentName))) throw new Error("无法继续这个外部会话。");
     if (this.store.getSession(localSessionId) || this.store.findSessionByRemoteSessionId(remoteSessionId, undefined, agentName))
       throw new Error("此会话已关联本地任务，请刷新后打开。");
     const agent = this.ensureAgent(agentName);
@@ -2136,16 +2137,17 @@ export class ProxySessionController {
 
   async controlWorkspaceChatOccupied(task: SessionRecord): Promise<boolean> {
     const runtime = this.runtimes.forAgent(task.agentName);
-    if (!task.remoteSessionId || runtime.getAgentFamily?.() !== "codex") return false;
+    if (!task.remoteSessionId || !supportsWorkspaceChat(runtime)) return false;
     if (runtime.ownsThreadWriter?.(task.localSessionId, task.remoteSessionId)) return false;
+    let activity: RemoteSessionActivity | undefined;
     try {
-      await this.assertSessionTurnOwnership(task, runtime);
+      activity = await this.assertSessionTurnOwnership(task, runtime);
     } catch (error) {
       if (error instanceof ThreadOccupiedError) return true;
       throw error;
     }
     // Desktop can keep an idle thread open. Only a live, different writer counts.
-    const lock = runtime.getThreadWriterLockPath?.(task.remoteSessionId);
+    const lock = activity?.writerLockPath ?? runtime.getThreadWriterLockPath?.(task.remoteSessionId);
     if (!lock) return false;
     try {
       const owners = await this.threadWriterProcesses.inspect(lock);
@@ -2159,7 +2161,7 @@ export class ProxySessionController {
 
   async controlForkWorkspaceChat(task: SessionRecord): Promise<SessionRecord> {
     const runtime = this.runtimes.forAgent(task.agentName);
-    if (!task.remoteSessionId || task.status === "closed" || runtime.getAgentFamily?.() !== "codex"
+    if (!task.remoteSessionId || task.status === "closed" || !supportsWorkspaceChat(runtime)
       || !runtime.forkSession || !runtime.readRemoteForkSource) throw new Error("当前会话不支持创建分支。");
     // The other client may have completed more turns than our local history knows about.
     const remote = await runtime.readRemoteForkSource(task.remoteSessionId);
@@ -3908,6 +3910,9 @@ export class ProxySessionController {
       return queued;
     }
     const configuredRuntime = this.runtimes.forAgent(record.agentName);
+    if (workspace && record.localSessionId.startsWith("app_") && await this.controlWorkspaceChatOccupied(record)) {
+      throw new ThreadOccupiedError();
+    }
     if (!configuredRuntime.getSession(record.localSessionId)) {
       this.outbound.registerSession(
         record.localSessionId,
@@ -6107,7 +6112,7 @@ export class ProxySessionController {
         this.store.saveTurnParent(
           event.turnId,
           event.sessionId,
-          this.completedParentTurnId(source),
+          this.parentTurnId(source, event.turnId),
         );
       }
     }
@@ -6593,10 +6598,17 @@ export class ProxySessionController {
     }
   }
 
-  private completedParentTurnId(source: SessionRecord | undefined): string | undefined {
-    if (!source?.lastTurnId) return undefined;
+  private parentTurnId(source: SessionRecord | undefined, turnId: string): string | undefined {
+    if (!source?.lastTurnId || source.lastTurnId === turnId) return undefined;
     if (source.lastTurnStatus === "completed") return source.lastTurnId;
     const snapshot = turnViewSnapshot(this.store.getTurnSnapshot(source.lastTurnId));
+    if (snapshot?.status === "cancelled" || snapshot?.status === "failed") {
+      if (this.store.hasWorkspaceImportedTurn(source.localSessionId, source.lastTurnId)) return source.lastTurnId;
+      if (source.localSessionId.startsWith("app_")) {
+        const origin = this.store.getTurnRuntimeOrigin(source.lastTurnId);
+        if (origin?.agentName === source.agentName && origin.remoteSessionId === source.remoteSessionId) return source.lastTurnId;
+      }
+    }
     return snapshot?.status === "completed"
       ? source.lastTurnId
       : this.store.findLatestCompletedTurnId(source.localSessionId, source.contextKey);

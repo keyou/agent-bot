@@ -393,23 +393,36 @@ test("external Codex answers open linked files outside the project without takin
   expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
 });
 
-test("Workspace continues an external Codex thread only on submission and pages its original history", async () => {
-  const remote = { id: "desktop", title: "Desktop", cwd: "/external", source: "vscode", status: "idle" as const, model: "desktop-model" };
+test.each(["codex", "traex"] as const)("Workspace continues an external %s thread and shows its latest user Prompt", async family => {
+  const remote = { id: "desktop", title: "Desktop", cwd: "/external", source: "vscode", status: "idle" as const, model: "desktop-model", preview: "First draft" };
+  const readRemoteLatestUserPrompt = vi.fn(async () => "Latest request");
   const f = await fixture({ appServers: new Map([["desktop-agent", {
-    getAgentFamily: () => "codex" as const,
+    getAgentFamily: () => family,
     listRemoteSessions: async ({archived} = {}) => ({sessions: [archived ? {...remote,id:"closed"} : remote]}),
     readRemoteSession: async () => remote,
+    readRemoteLatestUserPrompt,
     readRemoteHistoryPage: async (_id, {cursor}) => ({
-      turns: [{turnId:cursor === "page3" ? "oldest" : cursor ? "older":"latest", status:"completed" as const, items:[], finalResponse:"Prior answer", startedAt:1234}],
+      turns: [{turnId:cursor === "page3" ? "oldest" : cursor ? "older":"latest", status:cursor ? "completed" as const : "cancelled" as const,
+        items:[{kind:"message" as const, role:"user" as const, id:"input", text:cursor ? "Older request" : "Latest request"}],
+        finalResponse:"Prior answer", startedAt:1234}],
       nextCursor: cursor === "page3" ? undefined : cursor ? "page3" : "page2",
     }),
   }]]) });
+  f.turn("task-a", "unrelated");
+  f.turn("task-a", "older", "unrelated");
+  f.turn("task-a", "latest", "unrelated", "cancelled");
+  for (const turn of ["older", "latest"]) f.store.saveTurnRuntimeOrigin(turn, "task-a", "desktop-agent", remote.id);
   await f.login();
   const project = encodeURIComponent((await (await f.get("/tasks")).json()).groups.find((g:{name:string}) => g.name==="external").id);
+  expect(readRemoteLatestUserPrompt).not.toHaveBeenCalled();
   const list = async (archived = 0) => (await (await f.get("/tasks?project="+project+"&archived="+archived)).json()).items;
-  const [{id:task}] = await list();
-  expect(await (await f.get("/task?task="+task)).json()).toMatchObject({task:{codexChat:true,external:true}});
+  const [listed] = await list();
+  const task = listed.id;
+  expect(listed).toMatchObject({codexChat:true,external:true,promptPreview:"Latest request"});
+  expect(await (await f.get("/task?task="+task)).json()).toMatchObject({task:{codexChat:true,external:true,promptPreview:"Latest request"}});
   expect(await (await f.get("/task?task="+task+"&before=latest")).json()).toMatchObject({more:true,turns:[{id:"older"}]});
+  expect(await list()).toMatchObject([{promptPreview:"Latest request"}]);
+  expect(readRemoteLatestUserPrompt).toHaveBeenCalledExactlyOnceWith("desktop");
   f.controller.controlWorkspaceChatOccupied.mockResolvedValue(true);
   expect(await (await f.get("/chat-access?task="+task)).json()).toEqual({occupied:true});
   const body = {task,request:randomUUID(),action:"send",text:"Continue"};
@@ -431,7 +444,47 @@ test("Workspace continues an external Codex thread only on submission and pages 
   expect(chat).toMatchObject({head:"latest",more:true,turns:[{id:"latest"}]});
   expect(await (await f.get("/task?task="+task+"&before=older")).json()).toMatchObject({more:false,turns:[{id:"oldest"}]});
   expect(await (await f.get("/task?task="+task+"&before=latest")).json()).toMatchObject({more:false,turns:[{id:"oldest"},{id:"older"}]});
+  expect(f.store.getTurnParent("latest", "task-a")).toBe("unrelated");
+  expect(f.store.getTurnParent("older", "task-a")).toBe("unrelated");
   expect(await (await f.post("/chat-access",{task,action:"fork"})).json()).toEqual({id:"branch"});
+});
+
+test.each(["codex", "traex"] as const)("Workspace restores legacy %s continuation and pages the same thread", async family => {
+  const remote = { id: "desktop", title: "Desktop", cwd: "/external", source: "vscode", status: "idle" as const };
+  const readRemoteHistoryPage = vi.fn(async (_: string, { cursor }: { cursor?: string }) => ({
+    turns: (cursor ? ["oldest"] : ["hello", "stopped", "older"]).map(turnId => ({ turnId,
+      status: turnId === "stopped" ? "cancelled" as const : "completed" as const, startedAt: 1234, items: [], finalResponse: "" })),
+    nextCursor: cursor ? undefined : "page2",
+  }));
+  const f = await fixture({ appServers: new Map([["test-agent", {
+    getAgentFamily: () => family, listRemoteSessions: async () => ({sessions:[remote]}), readRemoteHistoryPage,
+  }]]) });
+  await f.login();
+  const project = encodeURIComponent((await (await f.get("/tasks")).json()).groups.find((g:{name:string}) => g.name==="external").id);
+  const [{id: task}] = (await (await f.get("/tasks?project="+project)).json()).items;
+  f.turn("task-a", "older");
+  f.turn("task-a", "stopped", "older", "cancelled");
+  for (const turn of ["older", "stopped"]) f.store.saveTurnRuntimeOrigin(turn, "task-a", "test-agent", remote.id);
+  f.controller.controlAttachWorkspaceChat({ ...f.store.getSession("task-a")!, localSessionId:task, remoteSessionId:remote.id });
+  f.turn(task, "hello");
+  f.store.saveTurnRuntimeOrigin("hello", task, "test-agent", remote.id);
+  f.store.setTaskMetadata(task, "codex-history", "older", "legacy-cursor");
+  expect(f.store.workspaceTurnPage(task, "hello").ids).toEqual(["hello"]);
+
+  const history = async (query = "") => (await (await f.get("/task?task="+task+query)).json());
+  expect(await history()).toMatchObject({head:"hello",more:true,turns:[{id:"older"},{id:"stopped",status:"cancelled"},{id:"hello"}]});
+  expect(await history("&after=stopped")).toMatchObject({turns:[{id:"hello"}]});
+  expect(readRemoteHistoryPage).toHaveBeenCalledTimes(1);
+  expect(await history("&before=older")).toMatchObject({more:false,turns:[{id:"oldest"}]});
+  expect(readRemoteHistoryPage).toHaveBeenLastCalledWith(remote.id, {cursor:"page2",limit:4});
+  expect(f.store.workspaceTurnPage("task-a", "stopped").ids).toEqual(["stopped", "older"]);
+  expect(f.store.getSession(task)?.remoteSessionId).toBe(remote.id);
+
+  f.store.recordSessionReset(task, "workspace:"+task,
+    { ...f.store.getSession(task)!, runtimeKind:"codex", remoteSessionId:"new-thread", permissionMode:"auto" },
+    { previousRemoteSessionId:remote.id,sourceRemoteSessionId:remote.id,resetTurnId:null });
+  expect(await history()).toMatchObject({more:false,turns:[]});
+  expect(readRemoteHistoryPage).toHaveBeenCalledTimes(2);
 });
 
 test("Workspace keeps local and partial external sessions when a server fails or repeats a cursor", async () => {
@@ -2568,7 +2621,37 @@ test("reports the latest reply on the current branch to the task list and chat",
   expect(await list()).toEqual(expect.arrayContaining([expect.objectContaining({ id: "task-a", latestReply: null })]));
 });
 
-test("refreshes Recently used after messages and completed replies without task metadata changes", async () => {
+test("keeps Workspace read positions per owner and rejects stale branch or foreign replies", async () => {
+  const f = await fixture();
+  const stamp = Date.now() - 500;
+  const older = f.turn("task-a", "older-reply", undefined, "completed", stamp);
+  const later = f.turn("task-a", "later-reply", older.turnId, "completed", stamp + 100);
+  for (const turn of [older, later]) f.store.saveTurnSnapshot(turn.turnId, "task-a", { ...turn, completedAt: turn.startedAt + 50 });
+  const read = (turn: string, headers?: Record<string, string>) => f.post("/task-reply/read", { task: "task-a", turn }, headers);
+  const current = async () => (await (await f.get("/task?task=task-a")).json()).task;
+  expect((await read(later.turnId)).status).toBe(401);
+  await f.login();
+  expect((await read(later.turnId, { "x-workspace-csrf": "wrong" })).status).toBe(403);
+  expect((await f.post("/task-reply/read", { task: "task-b", turn: later.turnId })).status).toBe(409);
+  expect((await read(later.turnId)).status).toBe(200);
+  expect(await (await read(older.turnId)).json()).toEqual({ readReplyAt: stamp + 150 });
+  await f.post("/logout", {});
+  await f.login();
+  expect(await current()).toMatchObject({ readReplyAt: stamp + 150 });
+  f.setOwner("other-owner");
+  await f.login();
+  expect(await current()).toMatchObject({ readReplyAt: 0 });
+
+  f.store.recordSessionReset("task-a", "chat_id:private", {
+    localSessionId: "task-a", runtimeKind: "codex", remoteSessionId: "reset-replies", agentName: "test-agent", cwd: f.cwd, permissionMode: "auto",
+  }, {
+    previousRemoteSessionId: "task-a-remote", sourceRemoteSessionId: "task-a-remote", resetTurnId: older.turnId, resetTurnStatus: "completed",
+  });
+  expect((await read(later.turnId)).status).toBe(409);
+  expect(await (await read(older.turnId)).json()).toEqual({ readReplyAt: stamp + 50 });
+});
+
+test("refreshes Recently used after messages, completed replies and read positions without task metadata changes", async () => {
   const f = await fixture(); await f.login();
   const response = await f.get(`/events?page=${randomUUID()}`);
   const reader = response.body!.getReader();
@@ -2601,6 +2684,9 @@ test("refreshes Recently used after messages and completed replies without task 
     expect((await (await f.get("/tasks")).json()).recent).toMatchObject([
       { id: "task-b", updatedAt, latestReply: { id: reply.turnId, completedAt } },
     ]);
+    expect((await f.post("/task-reply/read", { task: "task-b", turn: reply.turnId })).status).toBe(200);
+    await nextCatalogue();
+    expect((await (await f.get("/tasks")).json()).recent).toMatchObject([{ id: "task-b", updatedAt, readReplyAt: completedAt }]);
   } finally { await reader.cancel(); }
 }, 12_000);
 

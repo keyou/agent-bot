@@ -3,6 +3,9 @@ class WorkspaceImagePreview {
     this.dialog = dialog;
     this.shade = dialog.querySelector('.session-image-shade');
     this.dismissButton = dialog.querySelector('.session-image-dismiss');
+    this.topLayer = typeof dialog.showPopover === 'function';
+    if (this.topLayer) dialog.setAttribute('popover','manual');
+    dialog.setAttribute('aria-modal','true');
     this.pointers = new Map();
     this.reset();
 
@@ -18,6 +21,10 @@ class WorkspaceImagePreview {
       if (!this.gesture || event.detail === 0) this.dismiss();
     });
     dialog.addEventListener('cancel',event => { event.preventDefault(); this.dismiss(); });
+    dialog.addEventListener('keydown',event => {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.dismiss(); }
+      if (event.key === 'Tab') { event.preventDefault(); this.dismissButton.focus({preventScroll:true}); }
+    });
     dialog.addEventListener('close',() => { if (!dialog.open && this.active) this.reset(); });
   }
 
@@ -45,9 +52,20 @@ class WorkspaceImagePreview {
     this.origin = origin;
     this.active = this.entering = true;
     this.dialog.setAttribute('data-image-entering','');
-    this.dialog.showModal();
+    // Stay above the scene without making its DOM inert to the pet's hit testing.
+    this.dialog.show();
+    if (this.topLayer) this.dialog.showPopover();
     window.addEventListener('resize',this.resize);
     this.ready();
+  }
+
+  readWorkspace(read) {
+    const dialog = this.dialog;
+    if (!dialog.open || dialog.hasAttribute('data-image-measuring')) return read();
+    // Synchronous scene queries see the workspace; real input still hits the preview.
+    dialog.setAttribute('data-image-measuring','');
+    try { return read(); }
+    finally { dialog.removeAttribute('data-image-measuring'); }
   }
 
   ready() {
@@ -119,6 +137,7 @@ class WorkspaceImagePreview {
   }
 
   reset() {
+    if (this.topLayer && this.dialog.matches(':popover-open')) this.dialog.hidePopover();
     this.cancelMotion();
     this.pointers.clear();
     if (this.image) {

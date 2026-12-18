@@ -1,4 +1,7 @@
 (() => {
+  const minReadInterval = 30_000;
+  const maxStaleAge = 5 * 60_000;
+  const lowQuotaThreshold = 15;
   const make = (tag, className, text) => {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -98,16 +101,21 @@
       finally { item.pending = false; }
       if (signal.aborted) return;
       const {toggle} = item;
+      const now = Date.now();
       if (!quota?.buckets?.length) {
-        if (item.quota && !item.stale) {
-          item.stale = true;
-          item.nextRead = Date.now() + 30_000;
-          if (this.active === item) this.details(item);
+        // Give the first empty response a normal retry. Back off only for Agents that keep returning no quota.
+        const neverReported = item.lastSuccessAt == null && item.nextRead != null;
+        item.nextRead = now + (neverReported ? 180_000 : minReadInterval);
+        if (item.quota && now - item.lastSuccessAt < maxStaleAge) {
+          if (!item.stale) {
+            item.stale = true;
+            toggle.setAttribute('aria-label',toggle.getAttribute('aria-label') + '（上次查询结果）');
+            if (this.active === item) this.details(item);
+          }
           return;
         }
         if (this.active === item) this.close();
         item.quota = undefined;
-        item.nextRead = Date.now() + 180_000;
         if (toggle.parentNode) {
           toggle.remove();
           this.root.hidden = !this.list.childElementCount;
@@ -118,11 +126,13 @@
       }
       item.quota = quota;
       item.stale = false;
-      item.nextRead = Date.now() + 30_000;
+      item.lastSuccessAt = now;
+      item.nextRead = now + minReadInterval;
       const main = quota.buckets.find(bucket => bucket.windows.length) ?? quota.buckets[0];
       const remaining = main.windows.length ? Math.min(...main.windows.map(w => w.remaining)) : undefined;
       const summary = remaining == null ? '积分余额 ' + balance(main.credits) : '订阅额度剩余 ' + remaining + '%';
       toggle.setAttribute('aria-label',item.label + ' ' + summary);
+      toggle.toggleAttribute('data-low',remaining != null && remaining < lowQuotaThreshold);
       toggle.style.setProperty('--remaining',(remaining ?? 0) + '%');
       toggle.textContent = remaining != null ? String(Math.round(remaining)) : main.credits === 'unlimited' ? '∞' : '—';
       if (!toggle.parentNode) {
@@ -150,7 +160,7 @@
           title.append(make('span',null,period(window.minutes)),make('strong',null,'剩余 ' + window.remaining + '%'));
           const bar = make('div','quota-meter'), fill = make('div');
           fill.style.width = window.remaining + '%';
-          bar.toggleAttribute('data-low',window.remaining <= 10);
+          bar.toggleAttribute('data-low',window.remaining < lowQuotaThreshold);
           bar.append(fill);
           row.append(title,bar);
           if (window.resetsAt) row.append(make('small',null,resetTime.format(window.resetsAt) + ' 重置'));

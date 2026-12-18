@@ -102,6 +102,7 @@
         this.dragged=false;
       });
       on(document,'pointerdown',e=>{
+        if (this.imagePreviewOpen || e.target.closest?.('[data-chat-image],.session-image-open')) return;
         if (this.menu && !this.menu.contains(e.target) && !node.contains(e.target) && !this.menuAnchor?.contains(e.target)) this.closeMenu();
         if (node.contains(e.target)) return;
         this.lastInput=Date.now();
@@ -124,12 +125,14 @@
       on(document,'pointerup',up,{capture:true});
       on(document,'pointercancel',up,{capture:true});
       on(document,'focusin',e=>{
+        if (this.imagePreviewOpen) return;
         if (node.contains(e.target) || this.menu?.contains(e.target)) return;
         if (this.menuAnchor && !this.menuAnchor.contains(e.target)) this.closeMenu();
         const r=visible(e.target);
         if (r) this.attend(r.left+r.width*.5,r.top+r.height*.5,2400);
       });
       on(document,'selectionchange',()=>{
+        if (this.imagePreviewOpen) return;
         const selection=pageSelection();
         if (!selection?.rangeCount || this.quiet) return;
         this.endShow();
@@ -141,7 +144,7 @@
         },140);
       });
       on(document,'keydown',e=>{
-        if (e.isComposing) return;
+        if (e.isComposing || this.imagePreviewOpen) return;
         if (this.menu && e.key==='Escape') {
           e.preventDefault(); e.stopPropagation();
           const active=this.menu.querySelector('.pet-activities details[open]');
@@ -192,6 +195,7 @@
       this.resume();
     }
     get hidden() { return this.effectValues.hidePet; }
+    get imagePreviewOpen() { return this.session.imageDialog?.open === true; }
     get piecesHidden() { return this.effectValues.hidePieces; }
     get paused() { return this.prefs.until>Date.now() || Boolean(this.untilTask); }
     get quiet() { return this.reduced.matches || this.paused || this.prefs.mode==='quiet'; }
@@ -366,6 +370,7 @@
       this.focus={x,y,until:Date.now()+ms};
     }
     pointer(e) {
+      if (this.imagePreviewOpen) return;
       const x=e.clientX,y=e.clientY;
       if (this.drag && e.pointerId===this.drag.id) {
         const d=this.drag;
@@ -680,6 +685,9 @@
       return this.running.size || ['starting','running','tool_running'].includes(this.session.headStatus);
     }
     tick=timestamp=>{
+      window.AgentBotPetStage.readWorkspace(this,()=>this.drawFrame(timestamp));
+    };
+    drawFrame(timestamp) {
       this.frame=undefined;
       this.dt=this.lastFrame?clamp((timestamp-this.lastFrame)/1000,0,.18):.05;
       this.lastFrame=timestamp;
@@ -710,7 +718,7 @@
       this.timer=setTimeout(()=>{
         this.timer=undefined; this.frame=window.requestAnimationFrame(this.tick);
       },atBench?24:fast || this.world.moving?16:55);
-    };
+    }
     drawPet(p) {
       const node=this.node, {x,y,size}=this.position;
       p.load ??= this.life?.state?.pack?.used;
