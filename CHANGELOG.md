@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.2] - 2026-12-18
+
 - Continue external TraeX sessions from Workspace, preserve paged conversation history and cancelled turns, and refuse to take over a session held by another live writer. Show the latest user prompt in external task summaries.
 - Sync read replies across browsers and make unread task indicators easier to see. Show the selected reasoning level and mark the effective default directly in its menu.
 - Move and select the file-preview reading caret with the keyboard, including word and document navigation. Keep the reading position when wrapping text or resizing panes.
