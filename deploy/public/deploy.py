@@ -190,11 +190,13 @@ class Deployment:
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args):
                 return None
-        url = settings['origin'] + '/healthz'
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=public_context), NoRedirect())
-        with opener.open(url, timeout=10) as response:
-            if response.status != 200: raise ValueError('Health check failed: ' + url)
-        print('Verified HTTPS: ' + url)
+        for origin in [settings['origin'], *settings.get('additionalOrigins', [])]:
+            url = origin + '/healthz'
+            with opener.open(url, timeout=10) as response:
+                if response.status != 200 or json.loads(response.read(8192)).get('status') != 'ready':
+                    raise ValueError('Health check failed: ' + url)
+            print('Verified HTTPS: ' + url)
         directory = verify_access(self.root, settings, require_socket=True)
         connection = UnixHTTPSConnection(directory / 'admin.sock', settings['admin']['port'], admin_context,
                                          hostname=urllib.parse.urlsplit(administrator_origin(settings)).hostname)
@@ -236,6 +238,7 @@ def main():
     parser.add_argument('--directory', default='/opt/agentbot')
     parser.add_argument('--config', help='Initial settings JSON (init only)')
     parser.add_argument('--origin')
+    parser.add_argument('--additional-origin', action='append', help='Additional public HTTPS origin (repeatable, init only)')
     parser.add_argument('--admin-email')
     parser.add_argument('--admin-port', type=int, default=9444)
     parser.add_argument('--admin-origin', help='HTTPS origin used by the browser to reach the SSH tunnel')
@@ -250,8 +253,10 @@ def main():
     parser.add_argument('--ssh-port', type=int, default=22)
     parser.add_argument('--service', choices=['gateway', 'cloud', 'admin', 'turn'])
     parser.add_argument('--tail', type=int, default=100)
-    parser.add_argument('--allow-origin-change', action='store_true', help='Apply a new origin; devices must explicitly authorize at the new address')
+    parser.add_argument('--allow-origin-change', action='store_true', help='Allow retiring public addresses after planning device connectivity')
     args = parser.parse_args()
+    if args.additional_origin and (args.command != 'init' or args.config):
+        parser.error('Use --additional-origin with init --origin, or edit additionalOrigins in the JSON configuration.')
     if sys.platform != 'linux' or os.geteuid() != 0:
         parser.error('Run on the Linux Docker host with sudo/root.')
     os.umask(0o077)
@@ -276,6 +281,7 @@ def main():
                 if not args.origin or not args.admin_email:
                     parser.error('init requires --origin and --admin-email, or --config.')
                 settings = {'origin': args.origin, 'project': args.project, 'tls': {'mode': args.tls}, 'admin': {'email': args.admin_email, 'port': args.admin_port}}
+                if args.additional_origin: settings['additionalOrigins'] = args.additional_origin
                 if args.admin_origin: settings['admin']['origin'] = args.admin_origin
                 if args.admin_bind_address: settings['admin']['tunnelBindAddress'] = args.admin_bind_address
                 if args.acme_email:
@@ -316,8 +322,10 @@ def main():
         previous = json.loads((root / 'release.json').read_text()) if (root / 'release.json').exists() else None
         if previous and previous['project'] != settings['project']:
             raise ValueError('Project identity cannot change within a deployment directory.')
-        if previous and previous['origin'] != settings['origin'] and not args.allow_origin_change:
-            raise ValueError('Origin changed; arrange device reauthorization and use --allow-origin-change.')
+        if previous and not args.allow_origin_change and args.command in ('up', 'render'):
+            removed = {previous['origin'], *previous.get('additionalOrigins', [])} - {settings['origin'], *settings['additionalOrigins']}
+            if removed:
+                raise ValueError('Origin changed. Retain a known address for devices or plan device set-server and use --allow-origin-change.')
         if args.command == 'backup': deployment.backup(); return
         if args.command == 'check': deployment.check(settings); return
         if args.command == 'apply-policy':
@@ -340,7 +348,8 @@ def main():
         # Compose compares image/config identities. Fingerprints include mounted settings and the shared network owner.
         deployment.compose('up', '-d', '--remove-orphans', '--wait', '--wait-timeout', '120')
         deployment.repair_shared_networks()
-        write_json(root / 'release.json', {**manifest, 'project': settings['project'], 'origin': settings['origin']})
+        write_json(root / 'release.json', {**manifest, 'project': settings['project'], 'origin': settings['origin'],
+                                           'additionalOrigins': settings.get('additionalOrigins', [])})
         deadline = time.monotonic() + 90
         while True:
             try:

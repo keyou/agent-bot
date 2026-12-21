@@ -39,6 +39,25 @@ init 生成默认 settings.json、独立密钥和配置，不启动长期服务�
 
 公网 origin 必须是准确的 HTTPS origin，不含路径、尾部斜线、查询串或账号。IP 和域名都支持。默认绑定 0.0.0.0:443；不会自动开放防火墙或修改 SSH 服务。
 
+## 同时使用 IP 和多个域名
+
+保留原部署目录、数据库和主入口，在 settings.json 中添加同端口的完整 HTTPS 地址。首次部署也可以重复传入 `--additional-origin`。
+
+```json
+{
+  "origin": "https://203.0.113.10",
+  "additionalOrigins": ["https://workspace.example.com", "https://work.example.net"]
+}
+```
+
+让各域名解析到服务器，再执行 validate、up 和 check。各入口共用账号、设备和在线连接，浏览器在新的主机名上需要单独登录。Cloud 对每个入口独立校验 Host 和请求来源。管理站点必须使用其他主机名。启用 OIDC 时，在身份服务登记各入口的 /auth/callback。自动签发模式支持一个 IP 和多个域名。自备证书必须覆盖所有入口。
+
+**设备协议升级**。客户端与服务端一同升级。旧版设备凭据不再适用。确认旧注册已删除或撤销后，在对应本机 Profile 运行 `agentbot device unlink`，再用 `agentbot login --server https://workspace.example.com` 重新授权一次。部署器不会自动删除设备。
+
+**后续换地址**。Cloud 把服务器身份密钥保存在 cloud.sqlite 中，迁移时必须连同数据库和配套密钥一起保留。新设备授权时记录该身份及服务器签名的入口列表，重连后更新。先添加新入口，保留至少一个设备已知的入口，待设备上线后再移除旧地址。单纯变更域名的 DNS 指向时保持同一域名和有效的 HTTPS 证书即可。使用内置 TURN 时同步更新公网地址及中继地址。
+
+如果设备离线期间所有已知入口都已下线，运行 `agentbot device set-server --server https://work.example.net`。客户端会验证服务器身份及原有授权，验证通过后只更新地址并安排安全重启。身份不符或授权失效时不写入。可用 `agentbot device status` 在线检查。
+
 ## Caddy 自动申请和续期 HTTPS
 
 - tls.mode=acme：默认使用 Let's Encrypt，Caddy 自动申请、续期和加载 HTTPS 证书。IP 自动请求 shortlived profile，域名使用正常 ACME。入站 TCP 443 必须到达本机 Caddy，支持 TLS-ALPN-01 验证；不需要开放 80。域名的 A/AAAA 记录必须正确，不要让另一层代理截获证书验证流量。
@@ -83,6 +102,7 @@ SSH 使用正常的主机密钥验证。允许的 SSH 用户可通过可信的 S
 | 字段 | 作用 / 默认值 |
 | --- | --- |
 | project | Docker Compose 项目标识，默认 agentbot-public；初始化部署后禁止改名 |
+| additionalOrigins | 额外的同端口 HTTPS 入口数组，默认为空 |
 | origin、bindAddress | 公网 HTTPS 地址；宿主监听 IP 默认 0.0.0.0，支持指定 IPv4/IPv6 |
 | tls.mode、tls.email、tls.staging | ACME / 自备证书 / 隔离测试 CA，联系邮箱、ACME 测试环境 |
 | admin.email、admin.port | 首次创建管理员邮箱；客户端隧道端口默认 9444，服务器不监听此端口。改邮箱配置不会重置已有管理员 |
@@ -120,7 +140,7 @@ sudo sh deploy.sh logs --directory /opt/agentbot --service cloud --tail 100
 sudo sh deploy.sh backup --directory /opt/agentbot
 ~~~
 
-注册和邀请码策略初始化后保存在 SQLite，up 不覆盖管理后台已修改的策略；apply-policy 才会把配置中的这两项应用到当前服务。维护模式不会被清除。现有项目禁止静默更改 origin，确需变更时安排设备重新授权并显式传入 --allow-origin-change。
+注册和邀请码策略初始化后保存在 SQLite，up 不覆盖管理后台已修改的策略；apply-policy 才会把配置中的这两项应用到当前服务。维护模式不会被清除。添加入口或仅调整主入口顺序时可直接更新。下线已有入口前先核实设备有其他可用地址，再显式传入 --allow-origin-change。
 
 升级时解包新的部署包，从新目录执行 up，指向原有 /opt/agentbot。工具先做 SQLite 在线一致性快照与私密归档，再按需更新服务。每个服务的配置指纹包含镜像、Compose 配置、只读挂载的配置/密钥/自备证书内容，不包含可写数据库与证书缓存。相同内容重新生成文件不会触发重建；无变化的 up 保留容器 ID 和启动时间。首次启用指纹会更新容器标签。
 

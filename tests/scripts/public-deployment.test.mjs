@@ -54,6 +54,29 @@ test('literal IP ACME uses short-lived certificates and only management uses the
   expect(gatewayConfiguration(parseSettings({ ...input, origin: 'https://workspace.example.com' }))).not.toContain('profile shortlived');
 });
 
+test('one gateway routes an IP and multiple exact DNS names to one cloud with independent ACME policies', () => {
+  const domains = ['https://workspace.example.com', 'https://work.example.org'];
+  for (const origins of [[input.origin, ...domains], [...domains, input.origin]]) {
+    const settings = parseSettings({ ...input, origin: origins[0], additionalOrigins: origins.slice(1) });
+    const gateway = gatewayConfiguration(settings), runtime = runtimeConfiguration(settings);
+    expect(gateway).toContain('default_sni 203.0.113.10');
+    expect(gateway.match(/profile shortlived/g)).toHaveLength(1);
+    expect(gateway.match(/reverse_proxy 127\.0\.0\.1:8787/g)).toHaveLength(3);
+    for (const origin of origins) expect(gateway).toContain(origin + ' {');
+    expect(runtime.cloud).toMatchObject({ origin: origins[0], additionalOrigins: origins.slice(1) });
+    expect(runtime.admin.cloudOrigin).toBe(origins[0]);
+    expect(runtime.admin).not.toHaveProperty('additionalOrigins');
+  }
+});
+
+test('aliases cannot shadow the administrator, repeat hosts, use other ports or wildcard names', () => {
+  const admin = { ...input.admin, origin: 'https://admin.example.com:9444' };
+  for (const value of [input.origin, 'https://admin.example.com', 'https://*.example.com', 'https://work.example.com:8443',
+    'https://work.example.com/path', 'http://work.example.com', 'https://work.example.com/', 'https://203.0.113.11']) {
+    expect(() => parseSettings({ ...input, admin, additionalOrigins: [value] })).toThrow();
+  }
+});
+
 test('invalid origins, secret paths, unknown settings and conflicting ports fail closed', () => {
   for (const patch of [
     { origin: 'http://203.0.113.10' }, { origin: 'https://localhost' }, { origin: 'https://203.0.113.10/' },

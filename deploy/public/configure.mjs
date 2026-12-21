@@ -71,8 +71,11 @@ if (mode === 'render') {
   }
   if (settings.tls.mode === 'provided') {
     const certificate = new X509Certificate(requireFile('tls/fullchain.pem')), key = requireFile('tls/privkey.pem');
-    const host = new URL(settings.origin).hostname.replace(/^\[|\]$/g, '');
-    if (!(isIP(host) ? certificate.checkIP(host) : certificate.checkHost(host)) || !certificate.checkPrivateKey((await import('node:crypto')).createPrivateKey(key))) throw new Error('TLS certificate must cover the public origin and match its private key.');
+    for (const origin of [settings.origin, ...settings.additionalOrigins]) {
+      const host = new URL(origin).hostname.replace(/^\[|\]$/g, '');
+      if (!(isIP(host) ? certificate.checkIP(host) : certificate.checkHost(host))) throw new Error('TLS certificate does not cover ' + host);
+    }
+    if (!certificate.checkPrivateKey((await import('node:crypto')).createPrivateKey(key))) throw new Error('TLS certificate must match its private key.');
     if (Date.parse(certificate.validTo) <= Date.now() || Date.parse(certificate.validFrom) > Date.now()) throw new Error('TLS certificate is not currently valid.');
   }
   write('generated/cloud.yaml', YAML.stringify(runtime.cloud), 1000);

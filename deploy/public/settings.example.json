@@ -2,6 +2,7 @@
   "version": 1,
   "project": "agentbot-public",
   "origin": "https://106.15.74.192",
+  "additionalOrigins": [],
   "bindAddress": "0.0.0.0",
   "tls": { "mode": "acme", "staging": false },
   "admin": { "port": 9444, "email": "admin@example.com", "allowServiceRestart": true, "sshUsers": ["admin"] },

@@ -38,7 +38,7 @@ if (!['all', 'relay'].includes(policy)) throw new Error('--policy must be all or
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('The local HTTPS port must be between 1024 and 65535.');
 const windows = process.platform === 'win32';
 const origin = deploymentOrigin(values.origin || state?.origin || 'https://localhost:' + port, port);
-if (state && state.origin !== origin && !values['allow-origin-change']) throw new Error('Changing origin requires devices to sign in at the new server address. Use --allow-origin-change after arranging device re-enrollment.');
+if (state && state.origin !== origin && !values['allow-origin-change']) throw new Error('Use --allow-origin-change to move the service. Point devices to the new address with agentbot device set-server --server <origin>.');
 const publicHost = new URL(origin).hostname;
 const adminOrigin = values['admin-origin'] || state?.adminOrigin || (publicHost === 'localhost' ? 'https://127.0.0.1:9444' : 'https://localhost:9444');
 const adminUrl = new URL(adminOrigin), adminPort = Number(adminUrl.port || 443);
