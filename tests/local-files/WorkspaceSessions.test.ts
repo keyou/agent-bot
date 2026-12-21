@@ -318,6 +318,11 @@ test("Workspace entries use one published route and keep task identity independe
   fs.mkdirSync(projectless, { recursive: true });
   expect(f.viewer.createWorkspaceEntryUrl()).toBe(home);
   expect(f.viewer.createWorkspaceEntryUrl(f.cwd)).toBe(home);
+  const cloud = "https://cloud.example.test/workspace?device=dev1&profile=profile%3Atest";
+  expect(f.viewer.createWorkspaceEntryUrl(f.cwd, undefined, cloud)).toBe(cloud);
+  expect(f.viewer.createWorkspaceEntryUrl(f.cwd, "a+b&c", cloud)).toBe(cloud + "&task=a%2Bb%26c&pane=chat&list=changes");
+  expect(f.viewer.createWorkspaceEntryUrl(projectless, "task-a", cloud)).toBe(cloud + "&task=task-a&pane=chat");
+  expect(f.viewer.createWorkspaceEntryUrl(f.cwd, "task-a")).toBe(home + "?task=task-a&pane=chat&list=changes");
   for (const directory of [undefined, projectless, path.join(f.root, "missing"), f.cwd]) {
     const entry = new URL(f.viewer.createWorkspaceEntryUrl(directory, "task-a")!);
     expect(entry.origin + entry.pathname).toBe(home);

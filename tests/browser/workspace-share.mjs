@@ -110,7 +110,7 @@ try {
   const expected = new URL(viewer.createTurnPreviewUrl(turnId));
   for (const [mode,url,expectedOrigin,expectedPath] of [
     ['local','http://127.0.0.1:'+localPort+base+'?task='+task+'&pane=chat',expected.origin,expected.pathname],
-    ['cloud',origin+'/workspace?device='+enrolled.id+'&profile='+encodeURIComponent(profile)+'&task='+task+'&pane=chat',origin,prefix+expected.pathname.slice('/host'.length)],
+    ['cloud',viewer.createWorkspaceEntryUrl(cwd,task,device.workspaceUrl),origin,prefix+expected.pathname.slice('/host'.length)],
     ['cloud-https',httpsOrigin+'/workspace?device='+enrolled.id+'&profile='+encodeURIComponent(profile)+'&task='+task+'&pane=chat',httpsOrigin,prefix+expected.pathname.slice('/host'.length)],
   ]) for (const width of [1280,390]) {
     const page = await context.newPage(); await page.setViewportSize({width,height:844});

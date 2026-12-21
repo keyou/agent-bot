@@ -359,7 +359,7 @@ export class LocalFileViewerServer {
     return timingSafeEqual(Buffer.from(expected), Buffer.from(scope)) ? root : undefined;
   }
 
-  createWorkspaceEntryUrl(directory?: string, taskId?: string): string | undefined {
+  createWorkspaceEntryUrl(directory?: string, taskId?: string, cloudWorkspaceUrl?: string): string | undefined {
     if (!this.address) return undefined;
     const project = directory && !detectProjectlessWorkspace(directory);
     if (!this.workspaceAppBase) {
@@ -370,8 +370,7 @@ export class LocalFileViewerServer {
       return files.href;
     }
     // The authenticated task response supplies the file scope, even if the project has moved.
-    const url = new URL(this.address.publicBaseUrl);
-    url.pathname = this.workspaceAppBase;
+    const url = new URL(cloudWorkspaceUrl ?? this.workspaceAppBase, this.address.publicBaseUrl);
     if (taskId) {
       url.searchParams.set("task", taskId);
       url.searchParams.set("pane", "chat");

@@ -154,7 +154,8 @@ let controlServer: LocalControlServer | undefined;
 let serverReady = false;
 
 const feishuOutbound = transport === "sdk" ? new FeishuMessageClient(config, logger) : undefined;
-const workspaceUrl = (directory?: string, sessionId?: string) => localFileViewer?.createWorkspaceEntryUrl(directory, sessionId);
+const feishuWorkspaceUrl = (directory?: string, sessionId?: string) =>
+  localFileViewer?.createWorkspaceEntryUrl(directory, sessionId, deviceClient?.workspaceUrl);
 if (feishuOutbound) {
   const renderer = new CardRenderer((filePath) => localFileViewer?.createFileUrl(filePath, undefined, { diff: true }));
   const presenter = new FeishuTurnPresenter(feishuOutbound, store, renderer, {
@@ -163,7 +164,7 @@ if (feishuOutbound) {
     onError: (error) => logger.warn({ error }, "Failed to update Agent progress card."),
     localFileUrl: (filePath, reference) => localFileViewer?.createFileUrl(filePath, reference),
     turnPreviewUrl: (turnId) => localFileViewer?.createTurnPreviewUrl(turnId),
-    workspaceUrl,
+    workspaceUrl: feishuWorkspaceUrl,
   });
   routes.push({
     matches: (contextKey) => !contextKey.startsWith("console:") && !isWorkspaceContextKey(contextKey), outbound: feishuOutbound, presenter,
@@ -176,7 +177,7 @@ if (feishuOutbound) {
     agents: startupAgents(config.agents, runtimes),
     defaultAgentTitle: defaultAgent?.title ?? defaultAgentName,
     defaultUserOpenId: config.feishu.userOpenId,
-    workspaceUrl,
+    workspaceUrl: feishuWorkspaceUrl,
   }, metadataHydrator);
   safeRestartNotifier = new SafeRestartNotifier(store, feishuOutbound, renderer, logger, {
     ownerId: () => config.feishu.userOpenId,
@@ -331,7 +332,7 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
   canStartScheduledTasks: canDispatchWork,
   supervised,
   terminalUrl: (jobId) => terminalServer?.createUrl(jobId),
-  workspaceUrl,
+  workspaceUrl: feishuWorkspaceUrl,
   authorizeTerminal: (action) => {
     if (!terminalServer) throw new Error("网页终端未启用。");
     return terminalServer.resolveApproval(action);
@@ -692,7 +693,7 @@ async function handleControlRequest(request: ControlRequest): Promise<ControlRes
           supervised,
           supervisorPid: supervised ? process.ppid : null,
           feishuAppId: config.feishu.appId ?? null,
-          workspaceUrl: workspaceUrl() ?? null,
+          workspaceUrl: localFileViewer?.createWorkspaceEntryUrl() ?? null,
           profileId: store.identity.profile.id,
           agents: runtimes.entries().map(([name, runtime]) => {
             const processInfo = runtime.getProcessInfo?.() ?? {};
