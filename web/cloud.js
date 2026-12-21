@@ -2,9 +2,12 @@ import './asset-path.js';
 import './cloud.css';
 import { accountClient } from './client/AccountClient.js';
 import { WorkspaceLoginReturn } from './client/WorkspaceLogin.js';
+import { localLoginReturn } from './client/LocalWorkspaceLogin.js';
 import { setupDeviceRegistrationGuide } from './DeviceRegistrationGuide.js';
+import { setupBrowserLogins } from './BrowserLogins.js';
 setupDeviceRegistrationGuide();
 const workspaceReturn = new WorkspaceLoginReturn(window.location.href, sessionStorage);
+const finishLocalLogin = localLoginReturn();
 const byId = id => document.getElementById(id);
 const notice = (text, error = false) => { byId('notice').textContent = text; byId('notice').classList.toggle('error', error); };
 const parameters = new URL(window.location.href).searchParams, pending = parameters.get('login'), invitation = parameters.get('invite');
@@ -13,9 +16,11 @@ if (pending && /^[A-Za-z0-9_-]{43}$/u.test(pending)) { sessionStorage.setItem('a
 if (invitation) history.replaceState(null, '', '/');
 byId('invitation').value = sessionStorage.getItem('agentbot-invitation') || '';
 let timer, currentLogin, currentSession, authOptions, mode = invitation ? 'register' : 'login';
+const logins = setupBrowserLogins(logout, handleError);
 let inviteOffset = 0, inviteTotal = 0, inviteRequest = 0, linkedSection = ['#workspace', '#account-tools', '#invited-users'].includes(location.hash) ? location.hash.slice(1) : undefined;
 function showLogin() {
   clearTimeout(timer); currentLogin = undefined; currentSession = undefined;
+  logins.hide(); byId('security-link').hidden = true;
   byId('welcome').hidden = false; byId('current-account').textContent = '';
   byId('logout').hidden = true;
   byId('workspace').hidden = true;
@@ -76,6 +81,7 @@ async function start() {
   byId('password-auth').hidden = !authOptions.password; byId('oidc-login').hidden = !authOptions.oidc;
   setMode(mode);
   const session = currentSession = await accountClient.session();
+  if (!sessionStorage.getItem('agentbot-native-login') && await finishLocalLogin(session, accountClient)) { showLogin(); return; }
   byId('welcome').hidden = session.authenticated; byId('logout').hidden = !session.authenticated;
   byId('workspace').hidden = !session.authenticated; byId('pairing').hidden = true;
   byId('account-tools').hidden = !session.authenticated;
@@ -85,6 +91,13 @@ async function start() {
     if (destination) { window.location.replace(destination); return; }
   }
   byId('current-account').textContent = session.account.name;
+  const security = location.hash === '#security' && !sessionStorage.getItem('agentbot-native-login');
+  byId('security-link').hidden = security;
+  if (security) {
+    byId('workspace').hidden = byId('account-tools').hidden = byId('logout').hidden = true;
+    return logins.show(session.accountId);
+  }
+  logins.hide();
   byId('profile-name').value = session.account.name;
   byId('profile-id').textContent = session.account.id;
   const emailList = byId('profile-emails'); emailList.replaceChildren();
@@ -162,7 +175,18 @@ byId('approve').onclick = () => void run(byId('approve'), () => authorize(true, 
 byId('approve-remote').onclick = () => void run(byId('approve-remote'), () => authorize(true));
 byId('deny-login').onclick = () => void run(byId('deny-login'), () => authorize(false));
 byId('switch-account').onclick = () => void run(byId('switch-account'), async () => { await accountClient.logout(); await start(); });
-byId('logout').onclick = () => void run(byId('logout'), async () => { await accountClient.logout(); await start(); });
+async function logout() {
+  await accountClient.logout();
+  if (location.hash === '#security') history.replaceState(null, '', '/');
+  showLogin(); await start();
+}
+byId('logout').onclick = () => void run(byId('logout'), logout);
+window.addEventListener('hashchange', () => {
+  if (!currentSession?.authenticated) return;
+  if (location.hash === '#security' || !byId('security').hidden) {
+    window.scrollTo(0, 0); void start().catch(handleError);
+  }
+});
 byId('refresh').onclick = () => void run(byId('refresh'), refresh);
 for (const value of ['login','register','recover']) byId('show-' + value).onclick = () => setMode(value);
 byId('account-form').onsubmit = event => {

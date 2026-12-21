@@ -22,7 +22,8 @@ import { isBrowserPortAllowed } from '../../src/utils/browserPort.ts';
 const port = async () => { const server = net.createServer(); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); const value = server.address().port; await new Promise(resolve => server.close(resolve)); return isBrowserPortAllowed(value) ? value : port(); };
 fs.mkdirSync('.tmp', { recursive: true }); const root = fs.mkdtempSync(path.resolve('.tmp/workspace-account-'));
 const store = new StateStore(path.join(root, 'local.sqlite'));
-const viewer = new LocalFileViewerServer({ host: '127.0.0.1', port: 0, stateDirectory: path.join(root, 'viewer') });
+const cloudPort = await port(), origin = 'http://127.0.0.1:' + cloudPort;
+const viewer = new LocalFileViewerServer({ host: '127.0.0.1', port: 0, stateDirectory: path.join(root, 'viewer'), cloudServer: origin });
 const models = [{ id: 'test-model', isDefault: true, supportedReasoningEfforts: [] }];
 const service = new WorkspaceSessions(viewer, { store, owner: () => store.identity.profile.id, canSubmit: () => true,
   controller: { controlWorkspaceAgents: () => ({ agents: [{ name: 'test', title: 'Test' }], defaultAgent: 'test' }),
@@ -31,7 +32,7 @@ const service = new WorkspaceSessions(viewer, { store, owner: () => store.identi
 let cloud, device, otherDevice, browser; const errors = [], report = [];
 try {
   const address = await viewer.start(), base = service.start(); viewer.enableWorkspaceApp(base);
-  const cloudPort = await port(), origin = 'http://127.0.0.1:' + cloudPort, debugPort = await port();
+  const debugPort = await port();
   cloud = new CloudServer({ origin, host: '127.0.0.1', port: cloudPort, development: true, sqlitePath: path.join(root, 'cloud.sqlite'), accounts: { enabled: true, registration: 'open' } });
   await cloud.start();
   const email = 'workspace-recovery@qq.com', password = randomBytes(24).toString('base64url');
@@ -162,10 +163,89 @@ try {
   assert.equal(new URL(page.url()).hash, new URL(origin + destination).hash);
   assert.equal(await page.locator('.workspace-connection-notice').isVisible(), false);
   report.push({ passwordLoginRestoresWorkspace: true, failedLoginKeepsDestination: true });
+  const second = await browser.newContext({ userAgent: 'Mozilla/5.0 (iPhone) Version/18.0 Mobile Safari/604.1' });
+  const otherBrowser = await second.newPage();
+  await otherBrowser.goto(origin);
+  await otherBrowser.locator('#email').fill(email); await otherBrowser.locator('#password').fill(password);
+  await otherBrowser.locator('#submit-account').click(); await otherBrowser.locator('#security-link').waitFor();
+  await avatar.click();
+  const opening = context.waitForEvent('page');
+  await menu.getByRole('menuitem', { name: '安全中心' }).click();
+  const security = await opening;
+  security.on('pageerror', error => errors.push(String(error)));
+  const rows = security.locator('#login-list li');
+  await rows.nth(1).waitFor();
+  assert.match(await rows.first().innerText(), /当前登录/);
+  assert.match(await rows.nth(1).innerText(), /Safari · iPhone/);
+  for (const width of [1280, 390, 320]) {
+    await security.setViewportSize({ width, height: 844 });
+    await security.emulateMedia({ colorScheme: width === 390 ? 'dark' : 'light' });
+    assert(await security.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
+      [...document.querySelectorAll('#login-list li, #security button:not(:disabled)')].every(el => el.scrollWidth <= el.clientWidth + 1)));
+    assert(await rows.nth(1).evaluate(row => row.querySelector('button').getBoundingClientRect().left >= row.firstChild.getBoundingClientRect().right));
+  }
+  security.once('dialog', dialog => dialog.dismiss());
+  await rows.nth(1).getByRole('button').click();
+  assert.equal((await (await second.request.get(origin + '/auth/session')).json()).authenticated, true);
+  security.once('dialog', dialog => dialog.accept());
+  await rows.nth(1).getByRole('button').click();
+  await security.locator('#login-status').getByText('已退出该登录。').waitFor();
+  assert.equal(await rows.count(), 1);
+  assert.equal((await (await second.request.get(origin + '/auth/session')).json()).authenticated, false);
+  assert.equal((await (await context.request.get(origin + '/auth/session')).json()).authenticated, true);
+  await security.locator('#login-history').click();
+  await rows.filter({ hasText: 'Safari · iPhone' }).waitFor();
+  assert.equal(await rows.getByRole('button').count(), 0);
+  await security.getByText('返回我的设备').click(); await security.locator('#devices article').first().waitFor();
+  await security.locator('#security-link').click(); await rows.first().waitFor();
+  assert.equal(await rows.count(), 1);
+  assert(cloud.relay.online(enrolled.id));
+  await second.close(); await security.close();
+  report.push({ individualLogout: true, loginHistory: true, securityWidths: [1280, 390, 320] });
   await page.goto(new URL(base, 'http://127.0.0.1:' + address.port).href); await page.locator('.workspace-account-toggle').waitFor();
   await page.locator('.workspace-account-toggle').click();
   assert.equal(await page.getByRole('menuitem', { name: '退出登录', exact: true }).count(), 0);
   assert.equal(await page.getByRole('menuitem', { name: '切换设备', exact: true }).count(), 0);
-  report.push({ localWorkspaceHasNoCloudLogout: true });
+  assert.equal(await page.getByRole('menuitem', { name: '安全中心', exact: true }).count(), 0);
+  const login = menu.getByRole('menuitem', { name: '登录', exact: true });
+  const logout = menu.getByRole('menuitem', { name: '退出登录', exact: true });
+  const localOrigin = new URL(page.url()).origin;
+  const confirm = async dialog => {
+    assert(dialog.message().includes(localOrigin));
+    await dialog.accept();
+  };
+  context.on('dialog', confirm);
+  const popup = async item => {
+    const opened = context.waitForEvent('page');
+    await item.click();
+    const tab = await opened;
+    assert.equal(new URL(tab.url()).origin, origin);
+    return tab;
+  };
+  await login.waitFor();
+  await popup(login);
+  await avatar.click(); await logout.waitFor();
+  const status = page.waitForResponse(res => res.url() === origin + '/auth/login-state' && res.request().method() === 'POST');
+  await page.reload();
+  assert.deepEqual(await (await status).json(), { active: true });
+  await avatar.click(); await logout.waitFor();
+  assert.equal(await login.count(), 0);
+  await popup(logout);
+  await avatar.click(); await login.waitFor();
+  assert.equal((await (await context.request.get(origin + '/auth/session')).json()).authenticated, false);
+  const signin = await popup(login);
+  await signin.locator('#email').fill(email); await signin.locator('#password').fill(password);
+  await signin.locator('#submit-account').click();
+  await avatar.click(); await logout.waitFor();
+  assert.equal((await (await context.request.get(origin + '/auth/session')).json()).authenticated, true);
+  await avatar.click();
+  const active = (await context.cookies(origin)).find(cookie => cookie.name === 'agentbot-dev-session');
+  cloud.store.revokeSession(active.value);
+  await avatar.click(); await login.waitFor();
+  assert.equal(await logout.count(), 0);
+  assert(cloud.relay.online(enrolled.id));
+  assert.equal(cloud.store.device(enrolled.id).revokedAt, null);
+  context.off('dialog', confirm);
+  report.push({ localLogin: true, localLogout: true, localRevocation: true, localLoginPreservesDevice: true });
   assert.deepEqual(errors, []); console.log(JSON.stringify({ passed: true, report, artifacts: root }, null, 2));
 } finally { await browser?.close(); await otherDevice?.close(); await device?.close(); await cloud?.close(); await viewer.close(); store.close(); }

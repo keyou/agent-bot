@@ -11,7 +11,20 @@
 <link rel="icon" type="image/svg+xml" sizes="any" href="./assets/kaka.svg">
 <title>AgentBot · 我的设备</title><link rel="stylesheet" href="./assets/cloud.css">
 <script defer src="./assets/cloud.js"></script></head>
-<body><main><header><a class="brand" href="/">AgentBot <span>Workspace</span></a><div class="account-menu"><span id="current-account"></span><button id="logout" hidden>退出登录</button></div></header>
+<body><main><header><a class="brand" href="/">AgentBot <span>Workspace</span></a><div class="account-menu"><span id="current-account"></span><a id="security-link" href="#security" hidden>安全中心</a><button id="logout" hidden>退出登录</button></div></header>
+<section id="security" hidden aria-labelledby="security-title">
+  <div class="heading"><h1 id="security-title">安全中心</h1><a href="#workspace">返回我的设备</a></div>
+  <div class="login-toolbar">
+    <div class="login-views" role="group" aria-label="登录管理">
+      <button id="login-active" aria-pressed="true">登录设备</button>
+      <button id="login-history" aria-pressed="false">登录历史</button>
+    </div>
+    <button id="login-refresh">刷新</button>
+  </div>
+  <p id="login-status" role="status"></p>
+  <ul id="login-list" aria-label="登录设备"></ul>
+  <div id="login-pages" hidden><button id="login-prev">上一页</button><span id="login-page"></span><button id="login-next">下一页</button></div>
+</section>
 <section id="welcome"><p class="eyebrow">你的工作空间，随处可达</p><h1 id="auth-title">登录你的账号</h1><p>在自己的电脑运行 AgentBot，在这里访问任务、文件和终端。</p>
 <div id="password-auth" hidden><form id="account-form">
 <label>邮箱<input id="email" name="email" type="email" autocomplete="username" required maxlength="254" autocapitalize="none" spellcheck="false"></label>

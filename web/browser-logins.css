@@ -1,0 +1,51 @@
+#security-link, #security a {
+  color: #2455bb;
+  font-size: 14px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+#security-link:hover, #security a:hover { text-decoration: underline }
+#security { --muted: #58667b; --selected: #2455bb; --chip: #e5f5ee; --chip-text: #196746 }
+#security h1 { margin: 0; font-size: 23px; letter-spacing: 0 }
+#security button { min-height: 36px; font-size: 14px; padding: 6px 12px; border-radius: 6px; white-space: nowrap }
+#security button:hover:not(:disabled) { background: #8395bd14 }
+.login-toolbar, .login-views, #login-pages { display: flex; align-items: center; gap: 12px }
+.login-toolbar { margin-top: 20px; justify-content: space-between; border-bottom: 1px solid #9aa8bf55 }
+.login-views { gap: 20px }
+#security .login-views button { border: 0; padding: 12px 0; color: var(--muted); border-radius: 0; min-height: 48px }
+#security .login-views [aria-pressed=true] { color: var(--selected); font-weight: 600; box-shadow: inset 0 -2px currentColor }
+#login-status { font-size: 13px; color: var(--muted); margin-bottom: 0 }
+#login-status:empty { display: none }
+#login-status.error { color: #b33446 }
+#login-list { list-style: none; padding: 0; margin: 0 }
+#login-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 230px 84px;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 0;
+  border-bottom: 1px solid #9aa8bf44;
+}
+#login-list li:last-child { border: none; padding-bottom: 2px }
+#login-list[aria-label="登录历史"] li { grid-template-columns: minmax(0, 1fr) 230px }
+#login-list strong { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center }
+#login-list strong span { font-size: 12px; font-weight: 500; color: var(--chip-text); background: var(--chip); padding: 1px 7px; border-radius: 4px }
+#login-list small { display: block; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums }
+#login-list strong + small { margin-top: 4px }
+#login-pages { margin-top: 18px; justify-content: center; font-size: 13px }
+#login-pages button:disabled { cursor: default }
+@media (max-width: 700px) {
+  #login-list li, #login-list[aria-label="登录历史"] li { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 8px }
+  #login-list li > div:last-of-type { grid-column: 1 / -1 }
+  #login-list .revoke { grid-column: 2; grid-row: 1; align-self: start }
+  #security button { padding: 6px 9px; font-size: 13px }
+  #security .heading { gap: 8px }
+  #login-list small { font-size: 12px }
+  #security-link { font-size: 13px; padding: 6px }
+  #current-account { width: 100%; text-align: right }
+}
+@media (prefers-color-scheme: dark) {
+  #security-link, #security a { color: #a6c4ff }
+  #security { --muted: #abb8cc; --selected: #a6c4ff; --chip: #193d37; --chip-text: #99e6c1 }
+  #login-status.error { color: #ffa8b4 }
+}

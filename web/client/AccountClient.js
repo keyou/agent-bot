@@ -23,6 +23,10 @@ export class AccountClient {
   }
   stopActivity() { this.activity?.dispose(); this.activity = undefined; }
   devices() { return this.request('/api/devices'); }
+  browserLogins(view, offset, signal) {
+    return this.request('/api/account/sessions?' + new URLSearchParams({ view, offset }), undefined, signal);
+  }
+  revokeLogin(id) { return this.request('/api/account/sessions/' + encodeURIComponent(id) + '/revoke', {}); }
   options() { return this.request('/auth/options'); }
   invite() { return this.request('/api/invitations', {}); }
   invitedUsers(offset = 0) { return this.request('/api/invitations/registrations?offset=' + offset); }

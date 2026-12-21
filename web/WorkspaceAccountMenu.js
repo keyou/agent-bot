@@ -1,5 +1,6 @@
 import { accountClient } from './client/AccountClient.js';
 import { workspaceClient } from './client/WorkspaceClient.js';
+import { LocalWorkspaceLogin } from './client/LocalWorkspaceLogin.js';
 import './workspace-account.css';
 
 const node = (tag, text, className) => { const value = document.createElement(tag); if (text) value.textContent = text; if (className) value.className = className; return value; };
@@ -29,8 +30,18 @@ export class WorkspaceAccountMenu {
     this.menu.append(devices); this.devices = devices;
     const switchDevice = this.switchDevice = node('a', '切换设备'); switchDevice.setAttribute('role', 'menuitem');
     switchDevice.href = '/#workspace'; switchDevice.onclick = () => this.close(); this.menu.append(switchDevice);
+    const security = this.security = node('a', '安全中心'); security.setAttribute('role', 'menuitem');
+    security.href = '/#security'; security.target = '_blank'; security.rel = 'noopener noreferrer';
+    security.onclick = () => this.close(); this.menu.append(security);
     this.share = action('分享邀请链接', () => void this.invitation());
-    this.signOut = action('退出登录', () => void this.logout()); this.signOut.className = 'workspace-account-signout';
+    this.signIn = action('登录', () => this.openOnline('login'));
+    this.signOut = action('退出登录', () => this.localLogin ? this.openOnline('logout') : void this.logout()); this.signOut.className = 'workspace-account-signout';
+    if (!workspaceClient.features.accountAccess && document.body.dataset.cloudServer) {
+      this.localLogin = new LocalWorkspaceLogin(document.body.dataset.cloudServer, signal, active => {
+        this.signIn.hidden = active;
+        this.signOut.hidden = !active;
+      });
+    }
     app.append(this.menu); this.renderAccount(workspaceClient.account);
     this.button.onclick = () => this.opened ? this.close() : this.open();
     this.menu.addEventListener('toggle', event => { if (event.newState === 'closed') this.close(); }, { signal });
@@ -56,12 +67,23 @@ export class WorkspaceAccountMenu {
     this.share.disabled = !account; this.devices.setAttribute('aria-disabled', String(!workspaceClient.features.accountAccess));
     const hint = !account ? '请在云端工作台登录后使用' : '';
     this.share.title = hint; this.devices.title = hint;
-    this.switchDevice.hidden = this.signOut.hidden = !workspaceClient.features.accountAccess;
+    this.security.hidden = this.switchDevice.hidden = !workspaceClient.features.accountAccess;
+    if (!this.localLogin) {
+      this.signIn.hidden = !workspaceClient.features.accountAccess || !!account;
+      this.signOut.hidden = !account;
+    }
+  }
+  openOnline(action) {
+    if (!this.localLogin) { window.location.assign('/'); return; }
+    if (!this.localLogin.open(action)) {
+      this.dialog('无法打开登录页面').append(node('p', '请允许此网站打开新窗口后重试。', 'workspace-account-hint'));
+    }
   }
   async refreshAccount() {
     try { const session = await accountClient.session(); if (!this.events.signal.aborted) this.renderAccount(session.authenticated ? session.account : undefined); } catch { /* Keep the last known avatar during reconnection. */ }
   }
   open() {
+    void this.localLogin?.refresh();
     this.app.tooltips?.dismiss(); this.menu.hidden = false; this.opened = true;
     this.menu.showPopover?.();
     const rect = this.button.getBoundingClientRect(), width = this.menu.getBoundingClientRect().width || 216;
