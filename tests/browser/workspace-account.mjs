@@ -16,6 +16,7 @@ import { LocalFileViewerServer } from '../../src/local-files/LocalFileViewerServ
 import { WorkspaceSessions } from '../../src/local-files/WorkspaceSessions.ts';
 import { StateStore } from '../../src/state/StateStore.ts';
 import { DeviceClient } from '../../src/connection/DeviceClient.ts';
+import { deviceChallenge } from '../../src/connection/DeviceStatus.ts';
 import { DeviceCredentialStore, generateDeviceKey } from '../../src/connection/DeviceCredentialStore.ts';
 import { isBrowserPortAllowed } from '../../src/utils/browserPort.ts';
 const port = async () => { const server = net.createServer(); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); const value = server.address().port; await new Promise(resolve => server.close(resolve)); return isBrowserPortAllowed(value) ? value : port(); };
@@ -40,7 +41,8 @@ try {
   const profile = store.identity.profile.id, pending = cloud.store.createPairing({ publicKey: JSON.stringify(keys.publicKey), thumbprint, profileId: profile, name: 'Account fixture' });
   cloud.store.approvePairing(pending.userCode, account.id, thumbprint); const enrolled = cloud.store.consumePairing(pending.deviceCode);
   const credentials = new DeviceCredentialStore(path.join(root, 'device.json'));
-  await credentials.save({ origin, deviceId: enrolled.id, accountId: account.id, profileId: profile, name: enrolled.name, publicKey: keys.publicKey }, key, true);
+  const { server: identity } = await deviceChallenge(origin, keys.publicKey, AbortSignal.timeout(5000), undefined, true);
+  await credentials.save({ origin, server: identity,  deviceId: enrolled.id, accountId: account.id, profileId: profile, name: enrolled.name, publicKey: keys.publicKey }, key, true);
   let online; const connected = new Promise(resolve => { online = resolve; });
   device = new DeviceClient({ credentials, profileId: profile, target: new URL('http://127.0.0.1:' + address.port), basePath: '', registry: viewer.remoteRequests, development: true, onStatus: status => { if (status === 'online') online(); } });
   await device.start(); await connected;
@@ -49,7 +51,7 @@ try {
   const otherPairing = cloud.store.createPairing({ publicKey: JSON.stringify(otherKeys.publicKey), thumbprint: otherThumbprint, profileId: profile, name: 'Second device' });
   cloud.store.approvePairing(otherPairing.userCode, account.id, otherThumbprint); const other = cloud.store.consumePairing(otherPairing.deviceCode);
   const otherCredentials = new DeviceCredentialStore(path.join(root, 'other-device.json'));
-  await otherCredentials.save({ origin, deviceId: other.id, accountId: account.id, profileId: profile, name: other.name, publicKey: otherKeys.publicKey }, otherKey, true);
+  await otherCredentials.save({ origin, server: identity, deviceId: other.id, accountId: account.id, profileId: profile, name: other.name, publicKey: otherKeys.publicKey }, otherKey, true);
   let otherOnline; const otherConnected = new Promise(resolve => { otherOnline = resolve; });
   otherDevice = new DeviceClient({ credentials: otherCredentials, profileId: profile, target: new URL('http://127.0.0.1:' + address.port), basePath: '', registry: viewer.remoteRequests, development: true, onStatus: status => { if (status === 'online') otherOnline(); } });
   await otherDevice.start(); await otherConnected;

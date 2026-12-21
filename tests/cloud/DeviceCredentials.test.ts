@@ -13,7 +13,7 @@ test.skipIf(process.platform === "win32")("POSIX keys tighten directory access a
   try {
     await fs.chmod(root, 0o755);
     const keys = generateDeviceKey();
-    await store.save({ origin: "https://cloud.example", deviceId: randomUUID(), accountId: randomUUID(),
+    await store.save({ origin: "https://cloud.example", server: { key: "x".repeat(59), origins: ["https://cloud.example"] }, deviceId: randomUUID(), accountId: randomUUID(),
       profileId: "profile:test", name: "Test device", publicKey: devicePublicKeySchema.parse(keys.publicKey) }, await importJWK(keys.privateKey, "ES256", { extractable: true }));
     expect((await fs.stat(root)).mode & 0o777).toBe(0o700);
     expect((await fs.stat(filename)).mode & 0o777).toBe(0o600);

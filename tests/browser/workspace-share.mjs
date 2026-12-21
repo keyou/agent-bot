@@ -12,6 +12,7 @@ import { WorkspaceSessions } from '../../src/local-files/WorkspaceSessions.ts';
 import { StateStore } from '../../src/state/StateStore.ts';
 import { createTurnViewState } from '../../src/presentation/TurnStateReducer.ts';
 import { DeviceClient } from '../../src/connection/DeviceClient.ts';
+import { deviceChallenge } from '../../src/connection/DeviceStatus.ts';
 import { DeviceCredentialStore, generateDeviceKey } from '../../src/connection/DeviceCredentialStore.ts';
 import { isBrowserPortAllowed } from '../../src/utils/browserPort.ts';
 
@@ -73,7 +74,8 @@ try {
   const pending = cloud.store.createPairing({publicKey:JSON.stringify(keys.publicKey),thumbprint,profileId:profile,name:'Share fixture'});
   cloud.store.approvePairing(pending.userCode,account.id,thumbprint); const enrolled = cloud.store.consumePairing(pending.deviceCode);
   const credentials = new DeviceCredentialStore(path.join(root,'device.json'));
-  await credentials.save({origin,deviceId:enrolled.id,accountId:account.id,profileId:profile,name:enrolled.name,publicKey:keys.publicKey},key,true);
+  const { server: identity } = await deviceChallenge(origin, keys.publicKey, AbortSignal.timeout(5000), undefined, true);
+  await credentials.save({ origin, server: identity, deviceId:enrolled.id,accountId:account.id,profileId:profile,name:enrolled.name,publicKey:keys.publicKey},key,true);
   let online; const connected = new Promise(resolve => {online=resolve;});
   device = new DeviceClient({credentials,profileId:profile,target:new URL('http://127.0.0.1:'+localPort),basePath:'/host',
     registry:viewer.remoteRequests,development:true,onStatus:status=>{if(status==='online')online();}});

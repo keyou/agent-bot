@@ -63,6 +63,8 @@ test.each([1, 2, 3, 4])("cloud upgrades from schema %i preserve accounts and ses
     const id = "00000000-0000-4000-8000-000000000001", token = "a".repeat(43);
     legacy.prepare("INSERT INTO cloud_accounts (id, issuer, subject, name) VALUES (?, ?, ?, ?)").run(id, "https://issuer.example", "subject", "Owner");
     legacy.prepare("INSERT INTO cloud_sessions VALUES (?, ?, ?)").run(tokenHash(token), id, Date.now() + 3600_000);
+    const loginAt = Date.now() - 60_000;
+    legacy.prepare("INSERT INTO cloud_audit (at, account_id, action) VALUES (?, ?, 'session.created')").run(loginAt, id);
     legacy.prepare("INSERT INTO cloud_devices VALUES (?, ?, ?, ?, ?, ?, ?, NULL)").run("device", id, "profile", "Laptop", "{}", "key", Date.now());
     if (version === 4) {
       legacy.prepare("INSERT INTO account_identities VALUES (?, ?, ?, ?, ?)").run("oidc", "https://issuer.example", "subject", id, 0);
@@ -72,14 +74,20 @@ test.each([1, 2, 3, 4])("cloud upgrades from schema %i preserve accounts and ses
     const upgraded = new CloudStore(filename); opened.push(upgraded);
     expect(upgraded.account("https://issuer.example", "subject", "Renamed").id).toBe(id);
     expect(upgraded.session(token)?.accountId).toBe(id);
+    expect(upgraded.browserLogins(id, token, "active", 0).items).toEqual([
+      expect.objectContaining({ current: true, client: null, createdAt: null, lastActiveAt: null }),
+    ]);
+    expect(upgraded.browserLogins(id, token, "history", 0).items).toEqual([
+      expect.objectContaining({ current: false, client: null, createdAt: loginAt }),
+    ]);
     expect(upgraded.devices(id)[0]?.id).toBe("device");
     if (version === 4) expect(upgraded.accountById(id)?.emails).toEqual([{ email: "owner@qq.com", primary: true, verified: true, loginEnabled: false, createdAt: 0 }]);
     upgraded.close();
     const future = new Database(filename); opened.push(future);
-    expect(future.prepare("SELECT COUNT(*) AS total FROM cloud_migrations").get()).toEqual({ total: 7 });
+    expect(future.prepare("SELECT COUNT(*) AS total FROM cloud_migrations").get()).toEqual({ total: 10 });
     expect(future.pragma("foreign_key_check")).toEqual([]);
     expect((future.pragma("table_info(cloud_accounts)") as Array<{ name: string }>).map(column => column.name)).toEqual(["id", "name", "avatar", "disabled_at", "created_at"]);
-    future.prepare("INSERT INTO cloud_migrations VALUES (8, ?)").run(Date.now()); future.close();
+    future.prepare("INSERT INTO cloud_migrations VALUES (11, ?)").run(Date.now()); future.close();
     expect(() => new CloudStore(filename)).toThrow("requires a newer Agent Bot");
   } finally { for (const db of opened) { try { db.close(); } catch {} } fs.rmSync(directory, { recursive: true, force: true }); }
 });

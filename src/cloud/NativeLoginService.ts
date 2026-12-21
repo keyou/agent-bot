@@ -3,6 +3,7 @@ import { CloudStore, opaqueToken, tokenHash } from "./CloudStore.js";
 import { HttpError, secureEqual } from "./HttpSecurity.js";
 import { devicePublicKeySchema, validateDeviceKey, verifyDeviceProof } from "./DeviceProof.js";
 import { isBrowserPortAllowed } from "../utils/browserPort.js";
+import { clientNonceSchema } from "../protocol/CloudIdentity.js";
 import { deviceStatusRequestSchema, type DeviceAuthorizationStatus } from "../protocol/DeviceStatusProtocol.js";
 
 export const opaqueSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
@@ -24,7 +25,8 @@ const pollSchema = z.object({ requestId: opaqueSchema, deviceCode: opaqueSchema,
 export class NativeLoginService {
   private readonly challenges = new Map<string, { thumbprint: string; expiresAt: number }>();
   private readonly proofs = new Map<string, number>();
-  constructor(private readonly store: CloudStore, private readonly origin: string, private readonly onRevoke: (id: string) => void = () => undefined) {}
+  constructor(private readonly store: CloudStore, private readonly origin: string, private readonly onRevoke: (id: string) => void = () => undefined,
+    private readonly sign = store.serverSigner([origin])) {}
   prune(): void {
     const now = Date.now();
     for (const [nonce, entry] of this.challenges) if (entry.expiresAt <= now) this.challenges.delete(nonce);
@@ -32,11 +34,11 @@ export class NativeLoginService {
   }
   async client(route: string, input: unknown): Promise<unknown> {
     if (route === "challenge") {
-      const { publicKey } = z.object({ publicKey: devicePublicKeySchema }).strict().parse(input);
+      const { publicKey, clientNonce } = z.object({ publicKey: devicePublicKeySchema, clientNonce: clientNonceSchema }).strict().parse(input);
       const { thumbprint } = await validateDeviceKey(publicKey); this.prune();
       if (this.challenges.size >= 4096) throw new HttpError(429, "Device login is busy.");
       const nonce = opaqueToken(); this.challenges.set(nonce, { thumbprint, expiresAt: Date.now() + 60_000 });
-      return { nonce };
+      return { nonce, server: this.sign({ audience: this.origin + "/auth/device/challenge", clientNonce, nonce }) };
     }
     if (route === "start") {
       const data = startSchema.parse(input), { key, thumbprint } = await validateDeviceKey(data.publicKey);

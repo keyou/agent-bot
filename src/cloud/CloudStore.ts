@@ -2,7 +2,8 @@ import { migrateCloudDatabase } from "./migrations.js";
 import Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createPrivateKey, randomBytes, randomUUID } from "node:crypto";
+import { cloudSigner } from "../protocol/CloudIdentity.js";
 import { NativeLoginStore } from "./NativeLoginStore.js";
 import { opaqueToken, tokenHash } from "./CloudTokens.js";
 import { AccountRegistry, type AccountProfile } from "./AccountRegistry.js";
@@ -12,6 +13,15 @@ export { opaqueToken, tokenHash } from "./CloudTokens.js";
 
 export type CloudAccount = AccountProfile;
 export const CLOUD_SESSION_IDLE_MS = 30 * 24 * 60 * 60_000;
+const LOGIN_HISTORY_MS = 90 * 24 * 60 * 60_000;
+export interface LoginDetails {
+  client: string; maskedIp: string | null; method: "password" | "oidc" | "register" | "recover"; host: string;
+}
+interface LoginRecord {
+  id: string; createdAt: number | null; lastActiveAt: number | null;
+  client: string | null; maskedIp: string | null; method: LoginDetails["method"] | null; host: string | null;
+  isCurrent: number; active: number;
+}
 export interface CloudSession { accountId: string; expiresAt: number }
 export interface LoginTransaction { state: string; binding: string; verifier: string; nonce: string; expiresAt: number; invitationHash?: string; linkAccountId?: string; linkSessionHash?: string }
 export interface DeviceRecord { id: string; accountId: string; profileId: string; name: string; publicKey: string; thumbprint: string; revokedAt: number | null }
@@ -75,11 +85,20 @@ export class CloudStore {
       return this.accounts.byId(id)!;
     })();
   }
-  createSession(accountId: string, now = Date.now()): { token: string; expiresAt: number } {
+  serverSigner(origins: string[]) {
+    const row = this.db.prepare("SELECT signing_key FROM cloud_identity WHERE id = 1").get() as { signing_key: Buffer };
+    return cloudSigner(createPrivateKey({ key: row.signing_key, type: "pkcs8", format: "der" }), origins);
+  }
+  createSession(accountId: string, now = Date.now(), login?: LoginDetails): { token: string; expiresAt: number } {
     if (!this.accounts.active(accountId)) throw new HttpError(403, "Account is disabled.");
     const token = opaqueToken(), expiresAt = now + CLOUD_SESSION_IDLE_MS;
-    this.db.prepare("INSERT INTO cloud_sessions VALUES (?, ?, ?)").run(tokenHash(token), accountId, expiresAt);
-    this.audit("session.created", accountId);
+    const hash = tokenHash(token);
+    this.db.transaction(() => {
+      this.db.prepare("INSERT INTO cloud_sessions VALUES (?, ?, ?)").run(hash, accountId, expiresAt);
+      this.db.prepare(`INSERT INTO browser_logins (account_id, session_hash, created_at, last_active_at, client, masked_ip, method, host)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(accountId, hash, now, now, login?.client ?? null, login?.maskedIp ?? null, login?.method ?? null, login?.host ?? null);
+      this.audit("session.created", accountId);
+    }).immediate();
     return { token, expiresAt };
   }
   session(token: string, now = Date.now()): CloudSession | undefined {
@@ -88,10 +107,52 @@ export class CloudStore {
       .get(tokenHash(token), now) as CloudSession | undefined;
   }
   revokeSession(token: string): void { this.db.prepare("DELETE FROM cloud_sessions WHERE token_hash = ?").run(tokenHash(token)); }
+  // A local Workspace can check liveness, never authenticate or extend the session.
+  issueLoginState(token: string, origin: string): string {
+    const state = opaqueToken();
+    this.db.prepare(`INSERT INTO browser_login_states (session_hash, origin, state_hash) VALUES (?, ?, ?)
+      ON CONFLICT(session_hash, origin) DO UPDATE SET state_hash = excluded.state_hash`)
+      .run(tokenHash(token), origin, tokenHash(state));
+    return state;
+  }
+  loginStateActive(state: string, origin: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM browser_login_states b
+      JOIN cloud_sessions s ON s.token_hash = b.session_hash JOIN cloud_accounts a ON a.id = s.account_id
+      WHERE b.state_hash = ? AND b.origin = ? AND s.expires_at > ? AND a.disabled_at IS NULL`)
+      .get(tokenHash(state), origin, Date.now());
+  }
+  browserLogins(accountId: string, token: string, view: "active" | "history", offset: number, now = Date.now()) {
+    const limit = 10;
+    const filter = view === "active" ? "s.expires_at > @now" : "l.created_at >= @since";
+    const order = view === "active" ? "isCurrent DESC, l.last_active_at DESC" : "l.created_at DESC";
+    const rows = this.db.prepare(`SELECT l.id, l.created_at AS createdAt, l.last_active_at AS lastActiveAt,
+      l.client, l.masked_ip AS maskedIp, l.method, l.host, l.session_hash IS @current AS isCurrent,
+      COALESCE(s.expires_at > @now, 0) AS active
+      FROM browser_logins l LEFT JOIN cloud_sessions s ON s.token_hash = l.session_hash AND s.account_id = l.account_id
+      WHERE l.account_id = @account AND ${filter} ORDER BY ${order}, l.id LIMIT @size OFFSET @offset`)
+      .all({ account: accountId, now, since: now - LOGIN_HISTORY_MS, current: tokenHash(token), size: limit + 1, offset }) as LoginRecord[];
+    return { items: rows.slice(0, limit).map(({ isCurrent, active, ...item }) => ({ ...item, current: !!isCurrent, active: !!active })),
+      offset, limit, hasMore: rows.length > limit };
+  }
+  revokeBrowserLogin(accountId: string, token: string, id: string, now = Date.now()) {
+    return this.db.transaction(() => {
+      const removed = this.db.prepare(`DELETE FROM cloud_sessions WHERE account_id = ? AND expires_at > ? AND token_hash <> ?
+        AND token_hash = (SELECT session_hash FROM browser_logins WHERE account_id = ? AND id = ?)
+        RETURNING token_hash AS sessionHash, expires_at AS expiresAt`)
+        .get(accountId, now, tokenHash(token), accountId, id) as { sessionHash: string; expiresAt: number } | undefined;
+      if (removed) this.audit("session.revoked", accountId, id);
+      return removed;
+    }).immediate();
+  }
   refreshSession(token: string, now = Date.now()): CloudSession | undefined {
     if (!/^[A-Za-z0-9_-]{43}$/u.test(token)) return;
-    return this.db.prepare("UPDATE cloud_sessions SET expires_at = MAX(expires_at, ?) WHERE token_hash = ? AND expires_at > ? AND EXISTS (SELECT 1 FROM cloud_accounts WHERE id = account_id AND disabled_at IS NULL) RETURNING account_id AS accountId, expires_at AS expiresAt")
-      .get(now + CLOUD_SESSION_IDLE_MS, tokenHash(token), now) as CloudSession | undefined;
+    const hash = tokenHash(token);
+    return this.db.transaction(() => {
+      const session = this.db.prepare("UPDATE cloud_sessions SET expires_at = MAX(expires_at, ?) WHERE token_hash = ? AND expires_at > ? AND EXISTS (SELECT 1 FROM cloud_accounts WHERE id = account_id AND disabled_at IS NULL) RETURNING account_id AS accountId, expires_at AS expiresAt")
+        .get(now + CLOUD_SESSION_IDLE_MS, hash, now) as CloudSession | undefined;
+      if (session) this.db.prepare("UPDATE browser_logins SET last_active_at = ? WHERE session_hash = ?").run(now, hash);
+      return session;
+    }).immediate();
   }
   beginLogin(transaction: LoginTransaction): void {
     this.db.prepare("INSERT INTO oidc_transactions (state_hash, binding_hash, verifier, nonce, expires_at, invitation_hash, link_account_id, link_session_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
@@ -151,6 +212,7 @@ export class CloudStore {
   prune(now = Date.now()): void {
     this.db.transaction(() => {
       this.db.prepare("DELETE FROM cloud_sessions WHERE expires_at <= ?").run(now);
+      this.db.prepare("DELETE FROM browser_logins WHERE session_hash IS NULL AND (created_at IS NULL OR created_at < ?)").run(now - LOGIN_HISTORY_MS);
       this.db.prepare("DELETE FROM oidc_transactions WHERE expires_at <= ?").run(now);
       this.db.prepare("DELETE FROM device_pairings WHERE expires_at <= ?").run(now);
       this.db.prepare("DELETE FROM native_logins WHERE expires_at <= ?").run(now);

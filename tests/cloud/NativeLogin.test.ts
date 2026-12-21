@@ -16,7 +16,7 @@ async function fixture(callback = false) {
   const thumbprint = await calculateJwkThumbprint(keys.publicKey);
   const state = opaqueToken(), verifier = opaqueToken(), redirectUri = "http://127.0.0.1:49152/callback";
   const proof = (route: string, nonce: string) => signDeviceProof(key, origin + "/auth/device/" + route, thumbprint, nonce);
-  const challenge = await service.client("challenge", { publicKey: keys.publicKey }) as { nonce: string };
+  const challenge = await service.client("challenge", { publicKey: keys.publicKey, clientNonce: opaqueToken() }) as { nonce: string };
   const start = { publicKey: keys.publicKey, name: "Alice laptop", profileId: "profile:test", nonce: challenge.nonce,
     proof: await proof("start", challenge.nonce), ...(callback ? { callback: { state, redirectUri, codeChallenge: pkceChallenge(verifier) } } : {}) };
   const pending = await service.client("start", start) as { requestId: string; deviceCode: string; verificationUri: string; expiresAt: number };

@@ -35,10 +35,11 @@ async function fixture() {
   cleanup.push(async () => fs.rmSync(root, { recursive: true, force: true }));
   const issuer = await mockIdentityProvider(); cleanup.push(issuer.close);
   const port = await unusedPort(), origin = "http://127.0.0.1:" + port;
-  const cloud = new CloudServer({ origin, host: "127.0.0.1", port, sqlitePath: path.join(root, "cloud.sqlite"),
+  const alias = "http://localhost:" + port;
+  const cloud = new CloudServer({ origin, additionalOrigins: [alias], host: "127.0.0.1", port, sqlitePath: path.join(root, "cloud.sqlite"),
     oidc: { issuer: issuer.origin, clientId: "workspace-test" }, development: true });
   await cloud.start(); cleanup.push(() => cloud.close());
-  return { root, cloud, origin };
+  return { root, cloud, origin, alias };
 }
 async function login(origin: string, invitation?: string) {
   const begin = await fetch(origin + "/auth/login" + (invitation ? "?invite=" + invitation : ""), { redirect: "manual" });
@@ -46,6 +47,7 @@ async function login(origin: string, invitation?: string) {
   const binding = begin.headers.getSetCookie()[0]!.split(";")[0]!;
   const authorize = await fetch(begin.headers.get("location")!, { redirect: "manual" });
   const callback = authorize.headers.get("location")!;
+  expect(new URL(callback).origin).toBe(origin);
   const response = await fetch(callback, { headers: { cookie: binding }, redirect: "manual" });
   expect(response.status, await response.clone().text()).toBe(303);
   const cookie = response.headers.getSetCookie().find(value => value.startsWith("agentbot-dev-session="))!.split(";")[0]!;
@@ -64,6 +66,24 @@ test("OIDC login validates PKCE and callback binding, then stores only an opaque
   const logout = await fetch(origin + "/auth/logout", { method: "POST", headers: { cookie, origin, "x-agentbot-csrf": session.csrf } });
   expect(logout.status).toBe(200);
   expect(await (await fetch(origin + "/auth/session", { headers: { cookie } })).json()).toEqual({ authenticated: false });
+});
+
+test("aliases share accounts but reject unlisted hosts and cross-origin writes", async () => {
+  const { origin, alias, cloud } = await fixture();
+  cloud.store.accounts.setPolicy({ registration: "open", invitations: true, maintenance: false }, "test-admin");
+  const ip = await login(origin, cloud.store.accounts.invitation(null, "test-admin").code);
+  const { cookie, session } = await login(alias);
+  expect(session.accountId).toBe(ip.session.accountId);
+  const headers = { cookie, origin: alias, "x-agentbot-csrf": session.csrf };
+  const invite = await fetch(alias + "/api/invitations", { method: "POST", headers });
+  expect(new URL((await invite.json()).url).origin).toBe(alias);
+  expect((await fetch(alias + "/auth/logout", { method: "POST", headers: { ...headers, origin } })).status).toBe(403);
+  const status = await new Promise<number | undefined>((resolve, reject) => {
+    http.get(origin + "/healthz", { headers: { host: "other.example", "x-forwarded-host": new URL(alias).host } }, response => {
+      response.resume(); resolve(response.statusCode);
+    }).on("error", reject);
+  });
+  expect(status).toBe(403);
 });
 
 test("first OIDC signup requires an invitation and later logins preserve the same account", async () => {
@@ -127,13 +147,16 @@ test.each(["switched", "expired", "identity-conflict", "email-conflict"])("OIDC 
   expect(cloud.store.accounts.list("users", 0).total).toBe(before);
 });
 
-test.each(["device", "logout", "native-logout"])("approved device isolates accounts and revokes live connections through %s", async (revocation) => {
-  const { root, cloud, origin } = await fixture();
+test.each(["device", "logout", "remote-logout", "native-logout"])("approved device isolates accounts and revokes live connections through %s", async (revocation) => {
+  const { root, cloud, origin: primary, alias } = await fixture();
+  const origin = revocation === "device" ? alias : primary;
+  const deviceOrigin = revocation === "native-logout" ? alias : primary;
   const { cookie, session } = await login(origin);
   const authHeaders = { cookie, origin, "x-agentbot-csrf": session.csrf, "content-type": "application/json" };
   const credentials = new DeviceCredentialStore(path.join(root, "device.json"));
-  const enrolled = await enrollDevice({ origin, profileId: "profile:test", name: "Test laptop", credentials, development: true,
-    onVerification: value => confirmNativeLogin(origin, cookie, session.csrf, session.accountId, { requestId: value.requestId, thumbprint: value.thumbprint }) });
+  const approval = deviceOrigin === origin ? { cookie, session } : await login(deviceOrigin);
+  const enrolled = await enrollDevice({ origin: deviceOrigin, profileId: "profile:test", name: "Test laptop", credentials, development: true,
+    onVerification: value => confirmNativeLogin(deviceOrigin, approval.cookie, approval.session.csrf, session.accountId, { requestId: value.requestId, thumbprint: value.thumbprint }) });
   const stored = JSON.parse(fs.readFileSync(credentials.filename, "utf8"));
   expect(stored.protection).toBe(process.platform === "win32" ? "windows-dpapi" : "posix-owner");
   expect(stored.publicKey.d).toBeUndefined();
@@ -143,7 +166,7 @@ test.each(["device", "logout", "native-logout"])("approved device isolates accou
   const local = http.createServer((request, response) => {
     expect(registry.accept(request)).toBe(true);
     const principal = remoteWorkspacePrincipal(request);
-    expect(principal).toMatchObject({ profileId: "profile:test", accountId: session.accountId, origin });
+    expect(principal).toMatchObject({ profileId: "profile:test", accountId: session.accountId, origin: deviceOrigin });
     localSession = principal!.signal;
     calls++;
     if (request.url === "/workspace/stream") {
@@ -171,6 +194,8 @@ test.each(["device", "logout", "native-logout"])("approved device isolates accou
   cleanup.push(() => device.close()); await device.start(); await connected;
   expect(await inspectDeviceRegistration(credentials, { development: true })).toMatchObject({ status: "valid", valid: true });
   expect(cloud.relay.online(enrolled.deviceId)).toBe(true);
+  expect((await (await fetch(origin + "/api/devices", { headers: { cookie } })).json()).devices)
+    .toContainEqual(expect.objectContaining({ id: enrolled.deviceId, online: true }));
   const prefix = origin + "/api/devices/" + enrolled.deviceId + "/profiles/" + encodeURIComponent("profile:test");
   const request = (resource: string, headers = { cookie }) => fetch(prefix + resource, { headers });
   expect(await (await request("/workspace/session")).json()).toEqual({ ok: true, profile: "profile:test" });
@@ -206,9 +231,17 @@ test.each(["device", "logout", "native-logout"])("approved device isolates accou
   expect(String((await echo)[0])).toContain('"cols":90');
   const stream = await request("/workspace/stream"), reader = stream.body!.getReader(); expect((await reader.read()).done).toBe(false);
   const closed = once(ws, "close");
+  let keptCookie: string | undefined;
   if (revocation === "native-logout") {
     const { credential, key } = await credentials.load();
-    await revokeDeviceRegistration(origin, enrolled.deviceId, credential.publicKey, key, true);
+    await revokeDeviceRegistration(credential, key, true);
+  } else if (revocation === "remote-logout") {
+    const kept = await login(alias);
+    keptCookie = kept.cookie;
+    const headers = { cookie: keptCookie, origin: alias, "x-agentbot-csrf": kept.session.csrf };
+    const list = await (await fetch(alias + "/api/account/sessions", { headers })).json();
+    expect(list.items).toMatchObject([{ current: true, method: "oidc", host: new URL(alias).host }, { current: false, host: new URL(origin).host }]);
+    expect((await fetch(alias + "/api/account/sessions/" + list.items[1].id + "/revoke", { method: "POST", headers })).status).toBe(200);
   } else {
     const revokeUrl = revocation === "device" ? "/api/devices/" + enrolled.deviceId + "/revoke" : "/auth/logout";
     expect((await fetch(origin + revokeUrl, { method: "POST", headers: authHeaders, body: "{}" })).status).toBe(200);
@@ -217,7 +250,12 @@ test.each(["device", "logout", "native-logout"])("approved device isolates accou
   expect(localSession?.aborted).toBe(true);
   await expect.poll(() => channel.readyState).toBe("closed");
   await expect(reader.read()).rejects.toThrow();
-  expect((await request("/workspace/session")).status).toBe(revocation === "logout" ? 401 : 404);
-  if (revocation !== "logout") await expect.poll(() => connectionStatus, { timeout: 10_000 }).toBe("revoked");
+  const logout = revocation === "logout" || revocation === "remote-logout";
+  expect((await request("/workspace/session")).status).toBe(logout ? 401 : 404);
+  if (!logout) await expect.poll(() => connectionStatus, { timeout: 10_000 }).toBe("revoked");
+  if (keptCookie) {
+    expect(connectionStatus).toBe("online");
+    expect((await fetch(prefix.replace(origin, alias) + "/workspace/session", { headers: { cookie: keptCookie } })).status).toBe(200);
+  }
   expect(JSON.parse(fs.readFileSync(credentials.filename, "utf8"))).toEqual(stored);
 }, 30_000);

@@ -1,5 +1,7 @@
 # Public HTTPS origin. Agent Bot manages user accounts and browser sessions.
 origin: "https://workspace.example.com"
+# Exact HTTPS entries served by the same proxy and Cloud instance, on the same port.
+additionalOrigins: []
 host: "127.0.0.1"
 port: 8787
 sqlitePath: "./data/cloud.sqlite"

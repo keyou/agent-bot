@@ -10,12 +10,21 @@ import { RtcHost } from "./RtcHost.js";
 import type { RemoteRequestRegistry } from "./RemoteRequestRegistry.js";
 import { DEVICE_LEASE_MS, MAX_FRAME_BYTES, WORKSPACE_PROTOCOL_VERSION } from "../protocol/WorkspaceProtocol.js";
 import { requireSecureUrl } from "../cloud/HttpSecurity.js";
-import { verifyDeviceCredential } from "./DeviceStatus.js";
+import { CLOUD_CHALLENGE_HEADER, clientNonce, serverProofSchema, verifyCloud } from "../protocol/CloudIdentity.js";
+import { resolveDeviceServer } from "./DeviceStatus.js";
 import { isDeviceCredentialInvalidated } from "../protocol/DeviceStatusProtocol.js";
 import { reconnectDelay, retryAfterMs } from '../protocol/RetryPolicy.js';
 
-const challenge = z.object({ type: z.literal("challenge"), nonce: z.string().min(32).max(128), protocol: z.literal(WORKSPACE_PROTOCOL_VERSION) }).strict();
+const challenge = z.object({ type: z.literal("challenge"), nonce: z.string().min(32).max(128), server: serverProofSchema, protocol: z.literal(WORKSPACE_PROTOCOL_VERSION) }).strict();
 const ready = z.object({ type: z.literal("ready"), protocol: z.literal(WORKSPACE_PROTOCOL_VERSION), capabilities: z.array(z.string()).max(64) }).strict();
+
+function deviceWorkspaceUrl({ origin, deviceId, profileId }: DeviceCredential): string {
+  const url = new URL("/workspace", origin);
+  url.searchParams.set("device", deviceId);
+  url.searchParams.set("profile", profileId);
+  return url.href;
+}
+
 export interface DeviceClientOptions {
   credentials: DeviceCredentialStore; profileId: string; target: URL; basePath: string; registry: RemoteRequestRegistry;
   development?: boolean;
@@ -31,28 +40,45 @@ export class DeviceClient {
   private rtc?: RtcHost;
   private running?: Promise<void>;
   private serverDelay = 0;
+  private workspaceEntry?: string;
   constructor(private readonly options: DeviceClientOptions) {}
+  get workspaceUrl(): string | undefined {
+    return this.abort.signal.aborted ? undefined : this.workspaceEntry;
+  }
   async start(): Promise<void> {
     if (this.running) return;
     const identity = await this.options.credentials.load();
     if (identity.credential.profileId !== this.options.profileId) throw new Error("This device registration belongs to another Profile.");
     requireSecureUrl(identity.credential.origin, this.options.development);
+    // Startup cards can precede the relay handshake. Reconnecting does not sign the device out.
+    if (identity.credential.server.origins.includes(identity.credential.origin)) {
+      this.workspaceEntry = deviceWorkspaceUrl(identity.credential);
+    }
     this.running = this.run(identity.credential, identity.key).catch(error => { if (!this.abort.signal.aborted) this.options.onError?.(error); });
   }
   private async run(credential: DeviceCredential, key: Awaited<ReturnType<typeof importJWK>>): Promise<void> {
     let failures = 0;
+    let preferred = credential.origin;
     while (!this.abort.signal.aborted) {
       this.options.onStatus?.("connecting");
       let onlineAt = 0;
       this.serverDelay = 0;
       try {
-        const verification = await verifyDeviceCredential({ credential, key }, { development: this.options.development, signal: this.abort.signal });
+        const { verification, origin, server } = await resolveDeviceServer({ credential, key },
+          { development: this.options.development, signal: this.abort.signal }, preferred);
         if (verification.valid === null) this.serverDelay = verification.retryAfterMs ?? 0;
+        if (verification.valid === false) this.workspaceEntry = undefined;
         if (isDeviceCredentialInvalidated(verification.status)) {
           this.options.onStatus?.("revoked");
           return;
         }
-        if (verification.status === "valid") await this.connect(credential, key, () => { onlineAt = Date.now(); this.options.onStatus?.("online"); });
+        if (verification.status === "valid" && server) {
+          credential = await this.options.credentials.rememberServer(credential, origin, server);
+          this.workspaceEntry = deviceWorkspaceUrl(credential);
+          // HTTPS can work even while a proxy blocks the WebSocket upgrade.
+          preferred = server.origins[(server.origins.indexOf(origin) + 1) % server.origins.length]!;
+          await this.connect(credential, key, () => { preferred = origin; onlineAt = Date.now(); this.options.onStatus?.("online"); });
+        }
         else if (verification.status === "account_disabled") this.options.onStatus?.("account_disabled");
         else if (verification.valid === null) this.options.onError?.(new Error(verification.message));
       } catch (error) { if (!this.abort.signal.aborted) this.options.onError?.(error); }
@@ -70,7 +96,9 @@ export class DeviceClient {
   }
   private async connect(credential: DeviceCredential, key: Awaited<ReturnType<typeof importJWK>>, online: () => void): Promise<void> {
     const url = new URL("/device/connect", credential.origin); url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    const socket = this.socket = new WebSocket(url, { maxPayload: MAX_FRAME_BYTES, perMessageDeflate: false, handshakeTimeout: 10_000 });
+    const random = clientNonce();
+    const socket = this.socket = new WebSocket(url, { headers: { [CLOUD_CHALLENGE_HEADER]: random },
+      maxPayload: MAX_FRAME_BYTES, perMessageDeflate: false, handshakeTimeout: 10_000 });
     socket.on("error", () => undefined);
     socket.once('unexpected-response', (_request, response) => {
       this.serverDelay = retryAfterMs(typeof response.headers['retry-after'] === 'string' ? response.headers['retry-after'] : undefined);
@@ -84,6 +112,8 @@ export class DeviceClient {
     await once(socket, "open", { signal: handshake });
     const [bytes] = await first;
     const value = challenge.parse(JSON.parse(String(bytes)));
+    verifyCloud(value.server, { audience: credential.origin + "/device/connect", clientNonce: random, nonce: value.nonce },
+      credential.server, this.options.development);
     const proof = await signDeviceProof(key, credential.origin + "/device/connect", credential.deviceId, value.nonce);
     const authenticated = once(socket, "message", { signal: handshake });
     socket.send(JSON.stringify({ type: "authenticate", protocol: WORKSPACE_PROTOCOL_VERSION, deviceId: credential.deviceId, proof }));

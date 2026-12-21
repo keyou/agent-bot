@@ -70,7 +70,7 @@ test('HTTP recovery returns bounded overload responses while health remains avai
     recovery:{requestsPerSecond:1,requestBurst:5,maxConcurrentHandshakes:1}});
   await cloud.start();
   const sockets: WebSocket[] = [];
-  const socket = () => { const ws = new WebSocket(origin.replace('http:','ws:')+'/device/connect',{headers}); sockets.push(ws); return ws; };
+  const socket = () => { const ws = new WebSocket(origin.replace('http:','ws:')+'/device/connect',{headers:{'x-agentbot-client-nonce':'x'.repeat(43)}}); sockets.push(ws); return ws; };
   try {
     const responses = await Promise.all(Array.from({length:100}, () => fetch(origin+'/auth/session',{headers})));
     expect(responses.filter(r => r.status === 200).length).toBeLessThanOrEqual(6);

@@ -24,8 +24,11 @@ import { RecoveryAdmission, recoverySettingsSchema, type RecoverySettings } from
 import { IpAllowList } from '../utils/IpAllowList.js';
 import { clientAddress } from './ClientAddress.js';
 
+const workspaceOrigin = z.string().max(512).refine(value =>
+  /^https?:\/\//u.test(value) && URL.canParse(value) && new URL(value).origin === value);
+
 export interface CloudServerOptions {
-  origin: string; host: string; port: number; sqlitePath: string; oidc?: OidcSettings; accounts?: AccountsSettings;
+  origin: string; additionalOrigins?: string[]; host: string; port: number; sqlitePath: string; oidc?: OidcSettings; accounts?: AccountsSettings;
   development?: boolean; tls?: { cert: string; key: string };
   frontendDirectory?: string;
   webrtc?: IceConfiguration;
@@ -43,7 +46,7 @@ export class CloudServer {
   private login?: OidcLogin;
   private management?: CloudManagementServer;
   private readonly sessions: BrowserSessions;
-  private readonly nativeLogin: NativeLoginService;
+  private readonly sites = new Map<string, { origin: string; nativeLogin: NativeLoginService }>();
   private readonly accounts: PasswordAccounts;
   private timer?: NodeJS.Timeout;
   private readonly limits = new RateLimiter();
@@ -53,7 +56,13 @@ export class CloudServer {
   private readonly handshakes: RecoveryAdmission;
   private readonly requests: RecoveryAdmission;
   constructor(private readonly options: CloudServerOptions) {
-    this.origin = requireSecureUrl(options.origin, options.development).origin;
+    const primary = requireSecureUrl(options.origin, options.development);
+    const origins = [primary, ...(options.additionalOrigins ?? []).map(value => requireSecureUrl(value, options.development))];
+    if (origins.some(url => url.pathname !== "/" || url.hostname.includes("*") || url.protocol !== primary.protocol || url.port !== primary.port)
+      || new Set(origins.map(url => url.host)).size !== origins.length) {
+      throw new Error("Cloud origins must use distinct exact hosts, the same protocol and port, and no path.");
+    }
+    this.origin = primary.origin;
     this.trustedProxies = new IpAllowList(options.trustedProxies ?? []);
     const recovery = recoverySettingsSchema.parse(options.recovery);
     this.handshakes = new RecoveryAdmission(recovery.handshakesPerSecond, recovery.handshakeBurst, recovery.maxConcurrentHandshakes);
@@ -63,13 +72,17 @@ export class CloudServer {
     if (this.ice.policy === "relay" && !this.ice.turn) throw new Error("Relay-only WebRTC requires TURN configuration.");
     if (!options.tls && !["127.0.0.1", "::1", "localhost"].includes(options.host)) throw new Error("Plain HTTP listeners must bind to loopback behind a TLS proxy.");
     this.store = new CloudStore(options.sqlitePath);
-    this.relay = new DeviceRelayHub(this.store, this.origin);
-    this.sessions = new BrowserSessions(this.store, this.origin.startsWith("https:"));
-    this.nativeLogin = new NativeLoginService(this.store, this.origin, id => this.relay.revokeDevice(id));
+    const sign = this.store.serverSigner(origins.map(url => url.origin));
+    this.relay = new DeviceRelayHub(this.store, sign);
+    this.sessions = new BrowserSessions(this.store, this.origin.startsWith("https:"), this.trustedProxies);
+    // Nonces and proofs are origin-specific. Accounts and connected devices belong to the deployment.
+    for (const { host, origin } of origins) {
+      this.sites.set(host, { origin, nativeLogin: new NativeLoginService(this.store, origin, id => this.relay.revokeDevice(id), sign) });
+    }
     this.accounts = new PasswordAccounts(this.store, accountsSettingsSchema.parse(options.accounts ?? { registration: "open" }));
   }
   async start(): Promise<{ port: number; origin: string }> {
-    if (this.options.oidc) this.login = await OidcLogin.create(this.store, this.origin, this.options.oidc, this.options.development);
+    if (this.options.oidc) this.login = await OidcLogin.create(this.store, this.sessions, this.origin, this.options.oidc, this.options.development);
     if (!this.login && !this.accounts.settings.enabled) throw new Error("Configure OIDC or enable password accounts.");
     const handler = (request: IncomingMessage, response: ServerResponse) => {
       response.setHeader("Referrer-Policy", "no-referrer");
@@ -89,16 +102,15 @@ export class CloudServer {
     this.server.requestTimeout = WORKSPACE_UPLOAD_TIMEOUT_MS; this.server.headersTimeout = 15_000; this.server.maxHeadersCount = 64;
     this.server.on("upgrade", (request, socket, head) => {
       try {
-        this.requireHost(request);
+        const { origin, url } = this.requireSite(request);
         if (request.url === "/device/connect") {
           this.limit(request, "connect", 30);
           const release = this.handshakes.acquire();
-          try { this.relay.upgrade(request, socket, head, release); }
+          try { this.relay.upgrade(request, socket, head, origin, release); }
           catch (error) { release(); throw error; }
           return;
         }
-        requireSameOrigin(request, this.origin);
-        const url = new URL(request.url ?? "/", this.origin);
+        requireSameOrigin(request, origin);
         const remote = /^\/api\/devices\/([a-f0-9-]{36})\/profiles\/([^/]+)(\/.*)$/u.exec(url.pathname);
         const token = this.sessions.token(request), session = this.store.session(token);
         if (!remote || !session) { socket.destroy(); return; }
@@ -126,8 +138,12 @@ export class CloudServer {
     if (this.server) await new Promise<void>(resolve => this.server!.close(() => resolve()));
     this.store.close();
   }
-  private requireHost(request: IncomingMessage): void {
-    if (request.headers.host !== new URL(this.origin).host) throw new HttpError(403, "Invalid service host.");
+  private requireSite(request: IncomingMessage) {
+    const site = this.sites.get(request.headers.host?.toLowerCase() ?? "");
+    if (!site) throw new HttpError(403, "Invalid service host.");
+    const url = new URL(request.url ?? "/", site.origin);
+    if (url.origin !== site.origin || !request.url?.startsWith("/") || request.url.startsWith("//")) throw new HttpError(400, "Invalid request target.");
+    return { ...site, url };
   }
   private limit(request: IncomingMessage, action: string, perAddress: number): void {
     this.limits.consume(action + ":global", perAddress * 100);
@@ -135,16 +151,15 @@ export class CloudServer {
   }
   private prune(): void {
     this.store.prune();
-    this.nativeLogin.prune();
+    for (const { nativeLogin } of this.sites.values()) nativeLogin.prune();
   }
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     // Only an authenticated relay can take over the ordinary request body's deadline.
     const deadline = setTimeout(() => { if (!request.complete) request.destroy(); }, 60_000);
     deadline.unref();
     request.once("close", () => clearTimeout(deadline));
-    this.requireHost(request);
-    const url = new URL(request.url ?? "/", this.origin), route = url.pathname;
-    if (url.origin !== this.origin || !request.url?.startsWith("/") || request.url.startsWith("//")) throw new HttpError(400, "Invalid request target.");
+    const { origin, nativeLogin, url } = this.requireSite(request);
+    const route = url.pathname;
     if (request.method === "GET" && route === "/healthz") { json(response, 200, { status: "ready", protocol: WORKSPACE_PROTOCOL_VERSION }); return; }
     if (this.store.accounts.policy().maintenance && (route.startsWith("/api/") || route.startsWith("/auth/"))) throw new HttpError(503, "服务正在维护，请稍后再试。");
     if (route === "/auth/options" && request.method === "GET") {
@@ -153,29 +168,44 @@ export class CloudServer {
     }
     if (route === "/auth/login" && request.method === "GET") {
       if (!this.login) throw new HttpError(404, "OIDC login is not configured.");
-      this.limit(request, "login", 20); await this.login.begin(response, url.searchParams.get("invite") ?? undefined); return;
+      this.limit(request, "login", 20); await this.login.begin(response, origin, url.searchParams.get("invite") ?? undefined); return;
     }
     if (route === "/auth/callback" && request.method === "GET") {
       if (!this.login) throw new HttpError(404, "OIDC login is not configured.");
       this.limit(request, "callback", 30);
       await this.login.callback(request, response, url, (token, expiresAt, accountId) => this.relay.revokeSession(token, expiresAt, accountId)); return;
     }
+    if (route === "/auth/login-state") {
+      // This is the only cross-origin account endpoint. It never accepts browser credentials.
+      if (request.headers.cookie || request.headers.authorization) throw new HttpError(403, "Omit credentials.");
+      const local = workspaceOrigin.parse(request.headers.origin);
+      response.setHeader("Access-Control-Allow-Origin", "*");
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, { "Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600" });
+        response.end(); return;
+      }
+      if (request.method !== "POST") throw new HttpError(405, "Method not allowed.");
+      this.limit(request, "login-state", 120);
+      const { state } = z.object({ state: z.string().regex(/^[A-Za-z0-9_-]{43}$/u) }).strict().parse(await readJson(request, 128));
+      json(response, 200, { active: this.store.loginStateActive(state, local) }); return;
+    }
     const token = this.sessions.token(request), session = this.store.session(token);
     if (route === "/auth/session" && request.method === "GET") { this.requests.acquire()(); json(response, 200, session ? { authenticated: true, accountId: session.accountId, account: this.store.accountById(session.accountId), csrf: csrfToken(token), expiresAt: session.expiresAt } : { authenticated: false }); return; }
     if (route === "/auth/session/activity") {
       if (request.method !== "POST") throw new HttpError(405, "Method not allowed.");
       if (!session) throw new HttpError(401, "Please sign in.");
-      requireCsrf(request, this.origin, token); this.requests.acquire()();
+      requireCsrf(request, origin, token); this.requests.acquire()();
       z.object({}).strict().parse(await readJson(request, 128));
       json(response, 200, this.sessions.refresh(request, response)); return;
     }
     const passwordRoute = /^\/auth\/accounts\/(register|login|recover)$/u.exec(route);
     if (passwordRoute) {
       if (request.method !== "POST") throw new HttpError(405, "Method not allowed.");
-      requireSameOrigin(request, this.origin); this.limit(request, "password-account", 20);
+      requireSameOrigin(request, origin); this.limit(request, "password-account", 20);
       const result = await this.accounts.authenticate(passwordRoute[1]!, await readJson(request, passwordRoute[1] === "register" ? 1500_000 : 4096));
       if (result.recovered) this.relay.revokeAccountSessions(result.accountId);
-      await this.sessions.signIn(request, response, result.accountId, (value, expiry, account) => this.relay.revokeSession(value, expiry, account), result.validate);
+      const method = passwordRoute[1] === "register" ? "register" : result.recovered ? "recover" : "password";
+      await this.sessions.signIn(request, response, result.accountId, method, (value, expiry, account) => this.relay.revokeSession(value, expiry, account), result.validate);
       json(response, 200, { authenticated: true, recoveryCode: result.recoveryCode }); return;
     }
     const deviceLogin = /^\/auth\/device\/(challenge|start|poll|cancel|exchange|complete|revoke|status)$/u.exec(route);
@@ -183,17 +213,38 @@ export class CloudServer {
       if (request.method !== "POST" || request.headers.origin) throw new HttpError(403, "Use the native AgentBot login client.");
       this.limit(request, deviceLogin[1] === "poll" ? "device-login-poll" : "device-login", deviceLogin[1] === "poll" ? 600 : 60);
       const release = this.handshakes.acquire();
-      try { json(response, 200, await this.nativeLogin.client(deviceLogin[1]!, await readJson(request))); }
+      try {
+        json(response, 200, await nativeLogin.client(deviceLogin[1]!, await readJson(request)));
+      }
       finally { release(); }
       return;
     }
     if (route.startsWith("/api/pairing")) throw new HttpError(410, "Pairing was replaced by agentbot login. Update the client and start login again.");
     if (route.startsWith("/api/") || route === "/auth/logout") {
       if (!session) throw new HttpError(401, "Please sign in.");
-      if (request.method !== "GET" && request.method !== "HEAD") requireCsrf(request, this.origin, token);
+      if (request.method !== "GET" && request.method !== "HEAD") requireCsrf(request, origin, token);
       if (route === "/auth/logout" && request.method === "POST") {
         this.sessions.logout(request, response);
         await this.relay.revokeSession(token, session.expiresAt, session.accountId);
+        json(response, 200, { status: "signed_out" }); return;
+      }
+      if (route === "/api/account/login-state" && request.method === "POST") {
+        this.limit(request, "issue-login-state", 20);
+        const { origin: local } = z.object({ origin: workspaceOrigin }).strict().parse(await readJson(request, 640));
+        if (!this.store.session(token)) throw new HttpError(401, "Session expired.");
+        json(response, 200, { state: this.store.issueLoginState(token, local) }); return;
+      }
+      if (route === "/api/account/sessions" && request.method === "GET") {
+        const view = z.enum(["active", "history"]).parse(url.searchParams.get("view") ?? "active");
+        const offset = z.coerce.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).parse(url.searchParams.get("offset") ?? 0);
+        json(response, 200, this.store.browserLogins(session.accountId, token, view, offset)); return;
+      }
+      const signOut = /^\/api\/account\/sessions\/([a-f0-9]{32})\/revoke$/u.exec(route);
+      if (signOut && request.method === "POST") {
+        this.limit(request, "session-revoke", 30);
+        const removed = this.store.revokeBrowserLogin(session.accountId, token, signOut[1]!);
+        if (!removed) throw new HttpError(404, "登录已失效，请刷新列表。");
+        await this.relay.revokeSessionByHash(removed.sessionHash, removed.expiresAt, session.accountId);
         json(response, 200, { status: "signed_out" }); return;
       }
       if (route === "/api/devices" && request.method === "GET") {
@@ -204,7 +255,7 @@ export class CloudServer {
         this.limit(request, "link-identity", 10);
         z.object({}).strict().parse(await readJson(request, 1024));
         if (!this.store.session(token)) throw new HttpError(401, "Session expired.");
-        await this.login.begin(response, undefined, { accountId: session.accountId, token }); return;
+        await this.login.begin(response, origin, undefined, { accountId: session.accountId, token }); return;
       }
       if (route === "/api/account/primary-email" && request.method === "POST") {
         const { email } = z.object({ email: z.string().max(254) }).strict().parse(await readJson(request));
@@ -215,7 +266,7 @@ export class CloudServer {
       if (route === "/api/invitations" && request.method === "POST") {
         this.limits.consume("invitation:" + session.accountId, 10, 60 * 60_000);
         const invitation = this.store.accounts.invitation(session.accountId);
-        json(response, 200, { ...invitation, url: this.origin + "/?invite=" + invitation.code }); return;
+        json(response, 200, { ...invitation, url: origin + "/?invite=" + invitation.code }); return;
       }
       if (route === "/api/invitations/registrations" && request.method === "GET") {
         const offset = z.coerce.number().int().min(0).max(1_000_000).parse(url.searchParams.get("offset") ?? 0);
@@ -236,11 +287,11 @@ export class CloudServer {
       }
       if (route === "/api/device-login" && request.method === "GET") {
         this.limit(request, "device-login-review", 20);
-        json(response, 200, this.nativeLogin.review(url.searchParams.get("request") ?? "")); return;
+        json(response, 200, nativeLogin.review(url.searchParams.get("request") ?? "")); return;
       }
       if (route === "/api/device-login/authorize" && request.method === "POST") {
         this.limit(request, "device-login-approval", 10);
-        json(response, 200, this.nativeLogin.authorize(await readJson(request), session.accountId, token)); return;
+        json(response, 200, nativeLogin.authorize(await readJson(request), session.accountId, token)); return;
       }
       const revoke = /^\/api\/devices\/([a-f0-9-]{36})\/revoke$/u.exec(route);
       if (revoke && request.method === "POST") {

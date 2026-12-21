@@ -10,7 +10,8 @@ import { managementSettingsSchema } from "./CloudManagementServer.js";
 import { recoverySettingsSchema } from './RecoveryAdmission.js';
 import { isIpRange } from '../utils/IpAllowList.js';
 const schema = z.object({
-  origin: z.string().url(), host: z.string().default("127.0.0.1"), port: z.number().int().min(1).max(65535).default(8787),
+  origin: z.string().url(), additionalOrigins: z.array(z.string().url()).optional(),
+  host: z.string().default("127.0.0.1"), port: z.number().int().min(1).max(65535).default(8787),
   sqlitePath: z.string().default("./data/cloud.sqlite"), development: z.boolean().default(false),
   oidc: z.object({ issuer: z.string().url(), clientId: z.string().min(1), clientSecret: z.string().min(1).optional() }).strict().optional(),
   accounts: accountsSettingsSchema.optional(),

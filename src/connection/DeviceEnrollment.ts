@@ -5,7 +5,7 @@ import { z } from "zod";
 import { DeviceCredentialStore, generateDeviceKey, signDeviceProof, type DeviceCredential } from "./DeviceCredentialStore.js";
 import { HttpError, requireSecureUrl } from "../cloud/HttpSecurity.js";
 import { NativeLoginCallback } from "./NativeLoginCallback.js";
-import { verifyDeviceCredential } from "./DeviceStatus.js";
+import { deviceChallenge, verifyDeviceCredential } from "./DeviceStatus.js";
 import { isDeviceCredentialInvalidated } from "../protocol/DeviceStatusProtocol.js";
 
 const token = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
@@ -49,11 +49,12 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
     return JSON.parse(text) as unknown;
   };
   const proof = (route: string, nonce: string) => signDeviceProof(key, origin + "/auth/device/" + route, thumbprint, nonce);
+  const { nonce, server } = await deviceChallenge(origin, keys.publicKey, AbortSignal.any([lifetime, AbortSignal.timeout(15_000)]), undefined, options.development);
   let started: z.infer<typeof startedSchema> | undefined;
   let saving: Promise<DeviceLoginResult> | undefined, polling: Promise<DeviceLoginResult> | undefined, redirectUri = "";
   const persist = (device: z.infer<typeof registrationSchema>, account: z.infer<typeof accountSchema>): Promise<DeviceLoginResult> => {
     if (device.profileId !== options.profileId || device.accountId !== account.id) throw new Error("Device registration identity mismatch.");
-    return saving ??= options.credentials.save({ origin, deviceId: device.id, accountId: device.accountId, profileId: device.profileId, name: options.name,
+    return saving ??= options.credentials.save({ origin, server, deviceId: device.id, accountId: device.accountId, profileId: device.profileId, name: options.name,
       publicKey: keys.publicKey as { kty: "EC"; crv: "P-256"; x: string; y: string } }, key, options.development, previous)
       .then(() => ({ deviceId: device.id, accountId: device.accountId, accountName: account.name }));
   };
@@ -73,7 +74,6 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
   try {
     lifetime.throwIfAborted();
     redirectUri = await callback.start();
-    const { nonce } = z.object({ nonce: token }).parse(await request("challenge", { publicKey: keys.publicKey }));
     started = startedSchema.parse(await request("start", { publicKey: keys.publicKey, name: options.name, profileId: options.profileId,
       nonce, proof: await proof("start", nonce), callback: { redirectUri, state, codeChallenge: createHash("sha256").update(verifier).digest("base64url") } }));
     const verification = new URL(started.verificationUri);

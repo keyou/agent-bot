@@ -7,6 +7,7 @@ import type { JWK } from "jose";
 import { CloudStore, opaqueToken, tokenHash, type CloudSession } from "./CloudStore.js";
 import { HttpError } from "./HttpSecurity.js";
 import { verifyDeviceProof } from "./DeviceProof.js";
+import { CLOUD_CHALLENGE_HEADER, clientNonceSchema } from "../protocol/CloudIdentity.js";
 import { MultiplexPeer, type MultiplexStream } from "../protocol/MultiplexPeer.js";
 import { packMessage, readMessages } from "../protocol/SocketStream.js";
 import { MAX_FRAME_BYTES, WORKSPACE_PROTOCOL_VERSION, WORKSPACE_CAPABILITIES, type StreamMetadata } from "../protocol/WorkspaceProtocol.js";
@@ -23,7 +24,7 @@ export class DeviceRelayHub {
   private readonly devices = new Map<string, { peer: MultiplexPeer; socket: WebSocket; accountId: string }>();
   private readonly streams = new Set<MultiplexStream>();
   private readonly heartbeat: NodeJS.Timeout;
-  constructor(private readonly store: CloudStore, private readonly origin: string) {
+  constructor(private readonly store: CloudStore, private readonly sign: ReturnType<CloudStore["serverSigner"]>) {
     const alive = new WeakSet<WebSocket>();
     this.sockets.on("connection", socket => { alive.add(socket); socket.on("pong", () => alive.add(socket)); });
     this.heartbeat = setInterval(() => {
@@ -36,18 +37,20 @@ export class DeviceRelayHub {
   online(id: string): boolean { return this.devices.has(id); }
   metrics(): { onlineDevices: number; activeStreams: number; browserSockets: number } { return { onlineDevices: this.devices.size, activeStreams: this.streams.size, browserSockets: this.browserSockets.clients.size }; }
   disconnectAll(): void { for (const id of this.devices.keys()) this.revokeDevice(id); }
-  upgrade(request: IncomingMessage, socket: Duplex, head: Buffer, release = () => {}): void {
+  upgrade(request: IncomingMessage, socket: Duplex, head: Buffer, origin: string, release = () => {}): void {
     const done = release; let released = false;
     release = () => { if (!released) { released = true; socket.removeListener('close', release); done(); } };
     socket.once('close', release);
     if (request.headers.origin) { release(); socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return; }
     if (this.sockets.clients.size >= 1024) { release(); socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 3\r\n\r\n"); return; }
+    const clientNonce = clientNonceSchema.parse(request.headers[CLOUD_CHALLENGE_HEADER]);
     this.sockets.handleUpgrade(request, socket, head, ws => {
       this.sockets.emit("connection", ws, request);
       const nonce = opaqueToken(); let verifying = false;
       const timer = setTimeout(() => ws.close(1008, "Authentication timeout"), 10_000); timer.unref();
       ws.once("close", () => { clearTimeout(timer); release(); });
-      ws.send(JSON.stringify({ type: "challenge", nonce, protocol: WORKSPACE_PROTOCOL_VERSION }));
+      const server = this.sign({ audience: origin + "/device/connect", clientNonce, nonce });
+      ws.send(JSON.stringify({ type: "challenge", nonce, protocol: WORKSPACE_PROTOCOL_VERSION, server }));
       const authenticate = async (bytes: Buffer) => {
         if (verifying) { ws.close(1008, "Duplicate authentication"); return; }
         verifying = true;
@@ -55,7 +58,7 @@ export class DeviceRelayHub {
           const auth = authSchema.parse(JSON.parse(bytes.toString("utf8")));
           const device = this.store.device(auth.deviceId);
           if (!device || device.revokedAt !== null || !this.store.accounts.active(device.accountId) || this.store.accounts.policy().maintenance) throw new Error("Unknown device.");
-          await verifyDeviceProof(auth.proof, JSON.parse(device.publicKey) as JWK, { audience: this.origin + "/device/connect", subject: device.id, nonce });
+          await verifyDeviceProof(auth.proof, JSON.parse(device.publicKey) as JWK, { audience: origin + "/device/connect", subject: device.id, nonce });
           if (ws.readyState !== WebSocket.OPEN || this.store.device(device.id)?.revokedAt !== null || !this.store.accounts.active(device.accountId) || this.store.accounts.policy().maintenance) throw new Error("Device no longer authorized.");
           ws.removeListener("message", listener); clearTimeout(timer);
           this.devices.get(device.id)?.peer.close();
@@ -169,7 +172,9 @@ export class DeviceRelayHub {
     for (const [id, device] of this.devices) if (device.accountId === accountId) this.revokeDevice(id);
   }
   async revokeSession(sessionToken: string, expiresAt: number, accountId: string): Promise<void> {
-    const id = tokenHash(sessionToken);
+    return this.revokeSessionByHash(tokenHash(sessionToken), expiresAt, accountId);
+  }
+  async revokeSessionByHash(id: string, expiresAt: number, accountId: string): Promise<void> {
     for (const stream of this.streams) if (stream.metadata.sessionId === id) stream.cancel();
     await Promise.all([...this.devices.values()].filter(device => device.accountId === accountId).map(async ({peer}) => {
       try { await peer.revokeSession(id, expiresAt); } catch { peer.close(); }

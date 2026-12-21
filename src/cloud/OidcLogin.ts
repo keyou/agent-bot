@@ -8,16 +8,15 @@ import { tokenHash } from "./CloudTokens.js";
 
 export interface OidcSettings { issuer: string; clientId: string; clientSecret?: string }
 export class OidcLogin {
-  private readonly sessions: BrowserSessions;
-  private constructor(private readonly store: CloudStore, readonly origin: string,
-    private readonly configuration: oidc.Configuration, secure: boolean) { this.sessions = new BrowserSessions(store, secure); }
-  static async create(store: CloudStore, origin: string, settings: OidcSettings, development = false): Promise<OidcLogin> {
+  private constructor(private readonly store: CloudStore,
+    private readonly configuration: oidc.Configuration, private readonly sessions: BrowserSessions) {}
+  static async create(store: CloudStore, sessions: BrowserSessions, origin: string, settings: OidcSettings, development = false): Promise<OidcLogin> {
     const publicUrl = requireSecureUrl(origin, development);
     if (publicUrl.pathname !== "/") throw new Error("Cloud origin must not include a path.");
     const issuer = requireSecureUrl(settings.issuer, development);
     const configuration = await oidc.discovery(issuer, settings.clientId, settings.clientSecret, undefined,
       development && issuer.protocol === "http:" ? { execute: [oidc.allowInsecureRequests] } : undefined);
-    return new OidcLogin(store, publicUrl.origin, configuration, publicUrl.protocol === "https:");
+    return new OidcLogin(store, configuration, sessions);
   }
   get sessionCookie(): string { return this.sessions.sessionCookie; }
   private get loginCookie(): string { return this.sessions.loginCookie; }
@@ -25,12 +24,12 @@ export class OidcLogin {
   private cookie(name: string, token: string, maxAge: number): string {
     return this.sessions.cookie(name, token, maxAge);
   }
-  async begin(response: ServerResponse, invitation?: string, link?: { accountId: string; token: string }): Promise<void> {
+  async begin(response: ServerResponse, origin: string, invitation?: string, link?: { accountId: string; token: string }): Promise<void> {
     if (invitation && !/^[A-Za-z0-9_-]{43}$/u.test(invitation)) throw new HttpError(400, "Invalid invitation.");
     const state = oidc.randomState(), nonce = oidc.randomNonce(), verifier = oidc.randomPKCECodeVerifier(), binding = opaqueToken();
     const challenge = await oidc.calculatePKCECodeChallenge(verifier);
     this.store.beginLogin({ state, nonce, verifier, binding, expiresAt: Date.now() + 5 * 60_000, invitationHash: invitation ? tokenHash(invitation) : undefined, linkAccountId: link?.accountId, linkSessionHash: link ? tokenHash(link.token) : undefined });
-    const target = oidc.buildAuthorizationUrl(this.configuration, { redirect_uri: this.origin + "/auth/callback",
+    const target = oidc.buildAuthorizationUrl(this.configuration, { redirect_uri: origin + "/auth/callback",
       scope: "openid profile email", state, nonce, code_challenge: challenge, code_challenge_method: "S256", ...(link ? { prompt: "select_account" } : {}) });
     if (link) { response.setHeader("Set-Cookie", this.cookie(this.loginCookie, binding, 300)); json(response, 200, { url: target.href }); return; }
     response.writeHead(302, { Location: target.href, "Set-Cookie": this.cookie(this.loginCookie, binding, 300), "Cache-Control": "no-store" });
@@ -69,7 +68,7 @@ export class OidcLogin {
       account = this.store.accounts.provision({ provider: "oidc", issuer: claims.iss, subject: claims.sub, email, emailVerified: claims.email_verified === true, name: typeof claims.name === "string" ? claims.name : undefined }, transaction.invitationHash ?? undefined);
     }
     if (!this.store.accounts.active(account.id)) throw new HttpError(403, "账号已被停用。");
-    await this.sessions.signIn(request, response, account.id, onRevoke);
+    await this.sessions.signIn(request, response, account.id, "oidc", onRevoke);
     response.writeHead(303, { Location: "/", "Cache-Control": "no-store" });
     response.end();
   }

@@ -2,6 +2,8 @@ import { deviceChallengeSchema, deviceStatusResponseSchema, type DeviceAuthoriza
 import { requireSecureUrl } from "../cloud/HttpSecurity.js";
 import { DeviceCredentialStore, signDeviceProof } from "./DeviceCredentialStore.js";
 import { retryAfterMs } from '../protocol/RetryPolicy.js';
+import { clientNonce, serverProofSchema, verifyCloud, type CloudIdentity } from "../protocol/CloudIdentity.js";
+import type { JWK } from "jose";
 
 type Identity = Awaited<ReturnType<DeviceCredentialStore["load"]>>;
 export interface DeviceVerificationOptions { development?: boolean; signal?: AbortSignal; timeoutMs?: number }
@@ -9,7 +11,7 @@ export type DeviceVerification = { status: DeviceAuthorizationStatus; valid: boo
   | { status: "unreachable" | "verification_failed"; valid: null; message: string; retryAfterMs?: number };
 class VerificationHttpError extends Error { constructor(readonly status: number, readonly retryAfterMs: number) { super("Device status request failed."); } }
 
-async function readResponse(response: Response): Promise<unknown> {
+async function readResponse(response: Response, limit = 8192): Promise<unknown> {
   if (!response.ok) { await response.body?.cancel(); throw new VerificationHttpError(response.status, retryAfterMs(response.headers.get('retry-after'))); }
   if (!response.headers.get("content-type")?.startsWith("application/json") || !response.body) {
     await response.body?.cancel(); throw new Error("Invalid device status response.");
@@ -18,23 +20,34 @@ async function readResponse(response: Response): Promise<unknown> {
   try {
     for (;;) {
       const { done, value } = await reader.read(); if (done) break;
-      size += value.byteLength; if (size > 8192) throw new Error("Device status response too large.");
+      size += value.byteLength; if (size > limit) throw new Error("Device status response too large.");
       chunks.push(value);
     }
     return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
   } finally { await reader.cancel(); reader.releaseLock(); }
 }
 
-/** A status check never opens the relay or replaces an existing device connection. */
-export async function verifyDeviceCredential(identity: Identity, options: DeviceVerificationOptions = {}): Promise<DeviceVerification> {
+const challengeSchema = deviceChallengeSchema.extend({ server: serverProofSchema });
+export async function deviceChallenge(origin: string, publicKey: JWK, signal: AbortSignal, pinned?: CloudIdentity, development = false) {
+  const audience = origin + "/auth/device/challenge", random = clientNonce();
+  const response = await fetch(audience, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ publicKey, clientNonce: random }), redirect: "error", signal,
+  });
+  const { nonce, server } = challengeSchema.parse(await readResponse(response, 65536));
+  return { nonce, server: verifyCloud(server, { audience, clientNonce: random, nonce }, pinned, development) };
+}
+
+type Resolution = { origin: string; server?: CloudIdentity; verification: DeviceVerification };
+async function checkAddress(identity: Identity, origin: string, options: DeviceVerificationOptions): Promise<Resolution> {
   const { credential, key } = identity;
   const signal = AbortSignal.any([options.signal ?? new AbortController().signal, AbortSignal.timeout(options.timeoutMs ?? 10_000)]);
   try {
-    const origin = requireSecureUrl(credential.origin, options.development).origin;
+    if (requireSecureUrl(origin, options.development).origin !== origin) throw new Error("Invalid device server address.");
     const request = async (route: string, body: unknown) => readResponse(await fetch(origin + "/auth/device/" + route, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), redirect: "error", signal,
     }));
-    const { nonce } = deviceChallengeSchema.parse(await request("challenge", { publicKey: credential.publicKey }));
+    const { nonce, server } = await deviceChallenge(origin, credential.publicKey, signal, credential.server, options.development);
     const response = deviceStatusResponseSchema.parse(await request("status", {
       publicKey: credential.publicKey, deviceId: credential.deviceId, accountId: credential.accountId, profileId: credential.profileId, nonce,
       proof: await signDeviceProof(key, origin + "/auth/device/status", credential.deviceId, nonce),
@@ -42,15 +55,43 @@ export async function verifyDeviceCredential(identity: Identity, options: Device
     if (response.nonce !== nonce || response.deviceId !== credential.deviceId || response.accountId !== credential.accountId || response.profileId !== credential.profileId) {
       throw new Error("Device status response binding mismatch.");
     }
-    return { status: response.status, valid: response.status === "valid" };
+    return { origin, server, verification: { status: response.status, valid: response.status === "valid" } };
   } catch (error) {
     options.signal?.throwIfAborted();
     if (signal.aborted || error instanceof TypeError || (error instanceof VerificationHttpError && (error.status >= 500 || error.status === 429))) {
-      return { status: "unreachable", valid: null, message: "Cannot verify with the server right now. Check connectivity, TLS trust and service availability; credentials were retained.",
-        ...(error instanceof VerificationHttpError && error.retryAfterMs ? { retryAfterMs: error.retryAfterMs } : {}) };
+      return { origin, verification: { status: "unreachable", valid: null, message: "Cannot verify with the server right now. Check connectivity, TLS trust and service availability; credentials were retained.",
+        ...(error instanceof VerificationHttpError && error.retryAfterMs ? { retryAfterMs: error.retryAfterMs } : {}) } };
     }
-    return { status: "verification_failed", valid: null, message: "The server did not return a valid verification result. Check the server and system clock; credentials were retained." };
+    return { origin, verification: { status: "verification_failed", valid: null, message: "The server did not return a valid verification result. Check the server identity and system clock; credentials were retained." } };
   }
+}
+
+export async function resolveDeviceServer(identity: Identity, options: DeviceVerificationOptions = {}, preferred?: string): Promise<Resolution> {
+  const { origin, server } = identity.credential;
+  const addresses = new Set([origin, ...server.origins]);
+  const first = preferred && addresses.has(preferred) ? preferred : origin;
+  let result = await checkAddress(identity, first, options);
+  addresses.delete(first);
+  for (const candidate of addresses) {
+    // A definitive authorization result or a requested cooldown applies to the entire deployment.
+    if (result.verification.valid !== null || result.verification.retryAfterMs) break;
+    result = await checkAddress(identity, candidate, options);
+  }
+  return result;
+}
+
+/** A status check never opens the relay or replaces an existing device connection. */
+export async function verifyDeviceCredential(identity: Identity, options: DeviceVerificationOptions = {}): Promise<DeviceVerification> {
+  return (await resolveDeviceServer(identity, options)).verification;
+}
+
+export async function changeDeviceServer(credentials: DeviceCredentialStore, address: string, options: DeviceVerificationOptions = {}) {
+  const identity = await credentials.load();
+  const origin = requireSecureUrl(address, options.development);
+  if (origin.pathname !== "/" || origin.protocol !== new URL(identity.credential.origin).protocol) throw new Error("Expected a server origin using the original protocol.");
+  const result = await checkAddress(identity, origin.origin, options);
+  if (!result.verification.valid || !result.server) throw new Error("Could not verify the same server and device registration. Original settings retained.");
+  await credentials.rememberServer(identity.credential, result.origin, result.server);
 }
 
 export async function inspectDeviceRegistration(credentials: DeviceCredentialStore, options: DeviceVerificationOptions = {}) {
@@ -62,12 +103,12 @@ export async function inspectDeviceRegistration(credentials: DeviceCredentialSto
     return { paired: null, valid: null, status: "credential_error" as const, credentialPresent: true,
       message: "Cannot read or unlock the local device credential. No credentials were removed." };
   }
-  const result = await verifyDeviceCredential(identity, options), { credential } = identity;
+  const { verification: result, origin } = await resolveDeviceServer(identity, options), { credential } = identity;
   const credentialPresent = await credentials.exists();
   if (!await credentials.isCurrent(credential)) {
     return { paired: null, valid: null, status: "credential_changed" as const, credentialPresent,
       message: "The local credential changed during verification. Run device status again to check the new registration." };
   }
   return { paired: result.valid, ...result, credentialPresent,
-    server: credential.origin, accountId: credential.accountId, deviceId: credential.deviceId, profileId: credential.profileId, name: credential.name };
+    server: result.valid === null ? credential.origin : origin, accountId: credential.accountId, deviceId: credential.deviceId, profileId: credential.profileId, name: credential.name };
 }

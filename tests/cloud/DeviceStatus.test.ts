@@ -10,7 +10,8 @@ import { CloudServer } from "../../src/cloud/CloudServer.js";
 import { csrfToken } from "../../src/cloud/HttpSecurity.js";
 import { devicePublicKeySchema } from "../../src/cloud/DeviceProof.js";
 import { DeviceCredentialStore, generateDeviceKey, signDeviceProof } from "../../src/connection/DeviceCredentialStore.js";
-import { inspectDeviceRegistration, verifyDeviceCredential } from "../../src/connection/DeviceStatus.js";
+import { clientNonce } from "../../src/protocol/CloudIdentity.js";
+import { changeDeviceServer, deviceChallenge, inspectDeviceRegistration, verifyDeviceCredential } from "../../src/connection/DeviceStatus.js";
 import { enrollDevice } from "../../src/connection/DeviceEnrollment.js";
 import { DeviceClient } from "../../src/connection/DeviceClient.js";
 import { RemoteRequestRegistry } from "../../src/connection/RemoteRequestRegistry.js";
@@ -24,12 +25,14 @@ async function unusedPort(): Promise<number> {
   const port = (server.address() as AddressInfo).port; await new Promise<void>(resolve => server.close(() => resolve()));
   return isBrowserPortAllowed(port) ? port : unusedPort();
 }
-async function fixture() {
+async function fixture(multiple = false) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "agentbot-device-status-"));
   cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
   const port = await unusedPort(), origin = "http://127.0.0.1:" + port;
-  const cloud = new CloudServer({ origin, host: "127.0.0.1", port, sqlitePath: path.join(root, "cloud.sqlite"), development: true, accounts: { enabled: true, registration: "open" } });
-  cleanup.push(() => cloud.close()); await cloud.start();
+  const cloud = new CloudServer({ origin, additionalOrigins: multiple ? ["http://localhost:" + port] : [], host: "127.0.0.1", port, sqlitePath: path.join(root, "cloud.sqlite"), development: true, accounts: { enabled: true, registration: "open" } });
+  let running = true;
+  const stop = async () => { if (running) { running = false; await cloud.close(); } };
+  cleanup.push(stop); await cloud.start();
   const account = cloud.store.account("https://issuer.test", "alice", "Alice"), session = cloud.store.createSession(account.id);
   const keys = generateDeviceKey(), publicKey = devicePublicKeySchema.parse(keys.publicKey), key = await importJWK(keys.privateKey, "ES256", { extractable: true });
   const thumbprint = await calculateJwkThumbprint(publicKey);
@@ -37,17 +40,62 @@ async function fixture() {
   cloud.store.approvePairing(pending.userCode, account.id, thumbprint);
   const device = cloud.store.consumePairing(pending.deviceCode)!;
   const credentials = new DeviceCredentialStore(path.join(root, "device.json"));
-  await credentials.save({ origin, deviceId: device.id, accountId: account.id, profileId: device.profileId, name: device.name, publicKey }, key, true);
+  const { server } = await deviceChallenge(origin, publicKey, AbortSignal.timeout(5000), undefined, true);
+  await credentials.save({ origin, server, deviceId: device.id, accountId: account.id, profileId: device.profileId, name: device.name, publicKey }, key, true);
   const identity = await credentials.load();
   const post = (route: string, body: unknown, headers: Record<string, string> = {}) => fetch(origin + "/auth/device/" + route, { method: "POST",
     headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
   const statusInput = async () => {
-    const { nonce } = await (await post("challenge", { publicKey })).json() as { nonce: string };
+    const { nonce } = await (await post("challenge", { publicKey, clientNonce: clientNonce() })).json() as { nonce: string };
     return { deviceId: device.id, accountId: account.id, profileId: device.profileId, publicKey, nonce,
       proof: await signDeviceProof(key, origin + "/auth/device/status", device.id, nonce) };
   };
-  return { root, origin, cloud, account, session, device, credentials, identity, key, post, statusInput };
+  return { root, origin, cloud, stop, account, session, device, credentials, identity, key, post, statusInput };
 }
+
+test("a second public entry cannot consume the device challenge from the original host", async () => {
+  const f = await fixture(true), data = await f.statusInput();
+  const response = await fetch(f.origin.replace("127.0.0.1", "localhost") + "/auth/device/status", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data),
+  });
+  expect(response.status).toBe(401);
+  expect((await f.post("status", data)).status).toBe(200);
+});
+
+test("removing the IP keeps the same device online through a known domain, even after a server restart", async () => {
+  const f = await fixture(true), alias = f.origin.replace("127.0.0.1", "localhost");
+  await f.stop();
+  const next = new CloudServer({ origin: alias, host: "127.0.0.1", port: Number(new URL(alias).port),
+    sqlitePath: path.join(f.root, "cloud.sqlite"), development: true, accounts: { enabled: true, registration: "open" } });
+  cleanup.push(() => next.close()); await next.start();
+  expect(await inspectDeviceRegistration(f.credentials, { development: true })).toMatchObject({ valid: true, server: alias });
+  const host = new DeviceClient({ credentials: f.credentials, profileId: f.device.profileId, target: new URL("http://127.0.0.1:1"),
+    basePath: "", registry: new RemoteRequestRegistry(), development: true });
+  cleanup.push(() => host.close()); await host.start();
+  await expect.poll(() => next.relay.online(f.device.id), { timeout: 5000 }).toBe(true);
+  expect(host.workspaceUrl).toBe(alias + "/workspace?device=" + f.device.id + "&profile=profile%3Atest");
+  const saved = (await f.credentials.load()).credential;
+  expect(saved).toEqual({ ...f.identity.credential, origin: alias, server: { ...f.identity.credential.server, origins: [alias] } });
+  expect(next.store.devices(f.account.id)).toHaveLength(1);
+}, 15_000);
+
+test("moving to a completely new address requires the same server key and a valid registration", async () => {
+  const f = await fixture(), options = { development: true, accounts: { enabled: true, registration: "open" as const } };
+  await f.stop();
+  const port = await unusedPort(), origin = "http://localhost:" + port;
+  const other = new CloudServer({ origin, host: "127.0.0.1", port, sqlitePath: ":memory:", ...options });
+  const before = await fs.readFile(f.credentials.filename);
+  await other.start();
+  try {
+    await expect(changeDeviceServer(f.credentials, origin, options)).rejects.toThrow("same server");
+    expect(await fs.readFile(f.credentials.filename)).toEqual(before);
+  } finally { await other.close(); }
+  const moved = new CloudServer({ origin, host: "127.0.0.1", port, sqlitePath: path.join(f.root, "cloud.sqlite"), ...options });
+  cleanup.push(() => moved.close()); await moved.start();
+  await changeDeviceServer(f.credentials, origin, options);
+  expect(await inspectDeviceRegistration(f.credentials, options)).toMatchObject({ server: origin, deviceId: f.device.id, valid: true });
+  expect((await f.credentials.load()).credential.protectedKey).toBe(f.identity.credential.protectedKey);
+}, 15_000);
 
 test("online status authenticates the device and reports revoked credentials without deleting them", async () => {
   const f = await fixture();
@@ -158,7 +206,8 @@ test("real CLI distinguishes valid, revoked, absent and unverified credentials",
   await f.credentials.clear();
   expect(await cli()).toMatchObject({ code: 0, output: { paired: false, status: "signed_out" } });
   const port = await unusedPort();
-  await f.credentials.save({ ...f.identity.credential, origin: "http://127.0.0.1:" + port }, f.key, true);
+  const origin = "http://127.0.0.1:" + port;
+  await f.credentials.save({ ...f.identity.credential, origin, server: { ...f.identity.credential.server, origins: [origin] } }, f.key, true);
   expect(await cli()).toMatchObject({ code: 2, output: { paired: null, valid: null, status: "unreachable", credentialPresent: true } });
 }, 20_000);
 
@@ -169,6 +218,7 @@ test("a host starting with a revoked credential stops cloud retries and can star
     registry: new RemoteRequestRegistry(), development: true, onStatus: status => statuses.push(status) });
   cleanup.push(() => host.close()); await host.start();
   await expect.poll(() => statuses.includes("revoked"), { timeout: 5000 }).toBe(true);
+  expect(host.workspaceUrl).toBeUndefined();
   expect(statuses).toEqual(["connecting", "revoked"]);
   expect(await f.credentials.exists()).toBe(true);
   const saved = await fs.readFile(f.credentials.filename);
@@ -201,9 +251,15 @@ test.each([404, 503])("a failed status check (HTTP %s) never falls back to conne
   const upgrade = vi.spyOn(f.cloud.relay, "upgrade");
   const host = new DeviceClient({ credentials: f.credentials, profileId: f.device.profileId, target: new URL("http://127.0.0.1:1"), basePath: "",
     registry: new RemoteRequestRegistry(), development: true, onStatus: status => statuses.push(status) });
-  cleanup.push(() => host.close()); await host.start();
+  cleanup.push(() => host.close());
+  expect(host.workspaceUrl).toBeUndefined();
+  await host.start();
+  const entry = f.origin + "/workspace?device=" + f.device.id + "&profile=profile%3Atest";
+  expect(host.workspaceUrl).toBe(entry);
   await expect.poll(() => statuses.includes("offline"), { timeout: 5000 }).toBe(true);
+  expect(host.workspaceUrl).toBe(entry);
   await host.close();
+  expect(host.workspaceUrl).toBeUndefined();
   expect(upgrade).not.toHaveBeenCalled();
   expect(statuses).not.toContain("online");
   expect(await f.credentials.exists()).toBe(true);

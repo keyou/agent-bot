@@ -12,7 +12,7 @@ import { StateStore } from "../state/StateStore.js";
 import { controlEndpoint } from "./controlProtocol.js";
 import { isServerReachable, sendControlRequest } from "./LocalControlClient.js";
 import { migrateLegacyLocalAccount } from "../cloud/LegacyLocalAccount.js";
-import { inspectDeviceRegistration } from "../connection/DeviceStatus.js";
+import { changeDeviceServer, inspectDeviceRegistration } from "../connection/DeviceStatus.js";
 
 export const deviceCredentialPath = (sqlitePath: string): string => path.join(path.dirname(sqlitePath), "device.json");
 export async function cloudCommand(args: string[]): Promise<void> {
@@ -58,10 +58,14 @@ export async function deviceCommand(args: string[]): Promise<void> {
       process.stdout.write(JSON.stringify({ paired: true, ...result }) + "\n");
       if (values.development) process.stdout.write("Loopback development requires connection.development: true in the local Profile configuration.\n");
     } finally { process.removeListener("SIGINT", cancel); }
+  } else if (command === "set-server") {
+    if (!values.server) throw new Error("Usage: agentbot device set-server --server https://workspace.example.com");
+    await changeDeviceServer(credentials, values.server, { development: values.development || config.connection?.development });
+    process.stdout.write("Verified the current registration and updated the server address.\n");
   } else if (command === "logout") {
     if (!await credentials.exists()) { process.stdout.write("This Profile is not signed in.\n"); return; }
     const { credential, key } = await credentials.load();
-    await revokeDeviceRegistration(credential.origin, credential.deviceId, credential.publicKey, key, values.development);
+    await revokeDeviceRegistration(credential, key, values.development || config.connection?.development);
     await credentials.remove(credential);
     process.stdout.write("Device authorization revoked and local login credentials removed.\n");
   } else if (command === "unlink") {

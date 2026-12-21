@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { generateKeyPairSync } from "node:crypto";
 
 /** Cloud databases are upgraded atomically and never opened by an older schema. */
 export function migrateCloudDatabase(db: Database.Database): void {
@@ -7,7 +8,7 @@ export function migrateCloudDatabase(db: Database.Database): void {
   try { db.transaction(() => {
     db.exec("CREATE TABLE IF NOT EXISTS cloud_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
     const current = (db.prepare("SELECT MAX(version) AS version FROM cloud_migrations").get() as { version: number | null }).version ?? 0;
-    if (current > 7) throw new Error("This cloud database requires a newer Agent Bot version.");
+    if (current > 10) throw new Error("This cloud database requires a newer Agent Bot version.");
     if (current < 1) { db.exec(`
       CREATE TABLE IF NOT EXISTS cloud_accounts (
         id TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(issuer, subject)
@@ -139,6 +140,39 @@ export function migrateCloudDatabase(db: Database.Database): void {
       db.exec("ALTER TABLE account_invitations ADD COLUMN code_cipher TEXT; ALTER TABLE account_invitations ADD COLUMN display_token_hash TEXT;");
       db.exec("CREATE UNIQUE INDEX invitations_display_token ON account_invitations(display_token_hash) WHERE display_token_hash IS NOT NULL");
       db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (7, ?)").run(Date.now());
+    }
+    if (current < 8) {
+      db.exec("CREATE TABLE cloud_identity (id INTEGER PRIMARY KEY CHECK(id = 1), signing_key BLOB NOT NULL)");
+      const { privateKey } = generateKeyPairSync("ed25519");
+      db.prepare("INSERT INTO cloud_identity VALUES (1, ?)").run(privateKey.export({ type: "pkcs8", format: "der" }));
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (8, ?)").run(Date.now());
+    }
+    if (current < 9) {
+      // Earlier session.created events have no session reference. Preserve their dates
+      // without guessing which of the still-valid cookies they correspond to.
+      db.exec(`
+        CREATE TABLE browser_logins (
+          id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+          account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+          session_hash TEXT UNIQUE REFERENCES cloud_sessions(token_hash) ON DELETE SET NULL,
+          created_at INTEGER, last_active_at INTEGER, client TEXT, masked_ip TEXT, method TEXT, host TEXT
+        );
+        CREATE INDEX browser_logins_history ON browser_logins(account_id, created_at DESC, id);
+        CREATE INDEX browser_logins_active ON browser_logins(account_id, last_active_at DESC) WHERE session_hash IS NOT NULL;
+        INSERT INTO browser_logins (account_id, session_hash) SELECT account_id, token_hash FROM cloud_sessions;
+        INSERT INTO browser_logins (account_id, created_at)
+          SELECT account_id, at FROM cloud_audit JOIN cloud_accounts ON cloud_accounts.id = cloud_audit.account_id
+          WHERE action = 'session.created';
+      `);
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (9, ?)").run(Date.now());
+    }
+    if (current < 10) {
+      db.exec(`CREATE TABLE browser_login_states (
+        session_hash TEXT NOT NULL REFERENCES cloud_sessions(token_hash) ON DELETE CASCADE,
+        origin TEXT NOT NULL, state_hash TEXT UNIQUE NOT NULL,
+        PRIMARY KEY(session_hash, origin)
+      )`);
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (10, ?)").run(Date.now());
     }
     if ((db.pragma("foreign_key_check") as unknown[]).length) throw new Error("Cloud database migration would break account references.");
   }).immediate(); } finally { db.pragma("foreign_keys = " + (foreignKeys ? "ON" : "OFF")); }
