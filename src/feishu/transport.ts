@@ -5,10 +5,11 @@ type FeishuTransportConfig = Pick<
   "appId" | "appSecret"
 >;
 
-export function requireServerFeishuTransport(config: FeishuTransportConfig): "sdk" {
+export function requireServerFeishuTransport(config: FeishuTransportConfig): "sdk" | "disabled" {
+  if (!config.appId && !config.appSecret) return "disabled";
   if (!config.appId || !config.appSecret) {
     throw new Error(
-      "The Lark bot is not configured. Run agentbot init first, or use agentbot console for local-only testing.",
+      "Lark credentials are incomplete. Configure both appId and appSecret, or remove both to run locally.",
     );
   }
   return "sdk";

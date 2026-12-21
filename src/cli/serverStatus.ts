@@ -1,3 +1,19 @@
+import { cliLanguage, cliText, type CliLanguage } from "./i18n.js";
+
+export function feishuConnectionFailed(data: unknown): boolean {
+  if (!data || typeof data !== "object" || !("feishu" in data)) return false;
+  const { feishu } = data;
+  return !!feishu && typeof feishu === "object" && "state" in feishu && feishu.state === "failed";
+}
+
+export function feishuConnectionWarning(language: CliLanguage = cliLanguage): string {
+  return cliText(
+    "Warning: Lark is offline. Local services are running. Check the network and logs, then run agentbot server restart to reconnect.",
+    "警告：飞书未连接，本地服务已启动。请检查网络和日志，恢复后运行 agentbot server restart 重新连接。",
+    language,
+  );
+}
+
 export function withConfiguredFeishuAppId(
   data: unknown,
   configuredFeishuAppId?: string,
@@ -20,7 +36,7 @@ export function formatServerStatus(data: unknown, language: CliLanguage = cliLan
   const state = value.running === false
     ? cliText("not running", "未运行", language)
     : value.ready === false
-      ? cliText("starting (connecting to Lark)", "正在启动（连接飞书中）", language)
+      ? cliText("starting", "正在启动", language)
       : cliText("running", "运行中", language);
   const safeRestart = value.safeRestartScheduled
     ? cliText(
@@ -33,6 +49,8 @@ export function formatServerStatus(data: unknown, language: CliLanguage = cliLan
   return [
     `${cliText("Agent Bot server: ", "Agent Bot 服务：", language)}${state}`,
     `${cliText("Lark App ID: ", "飞书 App ID：", language)}${value.feishuAppId ?? cliText("not configured", "未配置", language)}`,
+    ...(value.ready !== false && feishuConnectionFailed(value) ? [feishuConnectionWarning(language)] : []),
+    ...(typeof value.workspaceUrl === "string" ? [`Workspace: ${value.workspaceUrl}`] : []),
     `${cliText("PID: ", "PID：", language)}${value.pid ?? "-"}`,
     `${cliText("Started at: ", "启动时间：", language)}${value.startedAt ?? "-"}`,
     `${cliText("Supervisor: ", "Supervisor：", language)}${value.supervised ? cliText("enabled", "已启用", language) : cliText("disabled", "未启用", language)}`,
@@ -70,4 +88,3 @@ function formatAgentProcesses(value: unknown, language: CliLanguage): string[] {
     }),
   ];
 }
-import { cliLanguage, cliText, type CliLanguage } from "./i18n.js";

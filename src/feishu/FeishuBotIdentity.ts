@@ -19,8 +19,10 @@ export async function resolveFeishuBotOpenId(
   appId: string,
   appSecret: string,
   fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+  signal?: AbortSignal,
 ): Promise<string> {
   const tokenResponse = await fetchImpl(TENANT_TOKEN_URL, {
+    signal,
     method: "POST",
     headers: { "Content-Type": "application/json; charset=utf-8" },
     body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
@@ -32,6 +34,7 @@ export async function resolveFeishuBotOpenId(
   }
 
   const infoResponse = await fetchImpl(BOT_INFO_URL, {
+    signal,
     headers: { Authorization: `Bearer ${token}` },
   });
   const infoPayload = await readJson<BotInfoResponse>(infoResponse, "get Lark bot information");

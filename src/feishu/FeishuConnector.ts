@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
-import type { WSClient as LarkWsClient, WSConnectionStatus } from "@larksuiteoapi/node-sdk";
+import type { HttpInstance, WSClient as LarkWsClient, WSConnectionStatus } from "@larksuiteoapi/node-sdk";
 import type { AppConfig } from "../config/schema.js";
 import { threadContextKey } from "./contextKey.js";
 import { resolveFeishuBotOpenId } from "./FeishuBotIdentity.js";
@@ -21,11 +21,12 @@ export class FeishuConnector {
     private readonly config: AppConfig,
     private readonly handler: FeishuEventHandler,
     private readonly logger: Logger,
-    private readonly botOpenIdResolver: BotOpenIdResolver = resolveFeishuBotOpenId,
+    private readonly botOpenIdResolver?: BotOpenIdResolver,
     private readonly onBotOpenId?: BotOpenIdListener,
   ) {}
 
-  async start(): Promise<void> {
+  async start(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const { appId, appSecret } = this.config.feishu;
     if (!appId || !appSecret) {
       throw new Error("Feishu appId/appSecret are required.");
@@ -35,14 +36,17 @@ export class FeishuConnector {
     let botOpenId: string | undefined;
     if (!respondToAllGroupMessages || this.onBotOpenId) {
       try {
-        botOpenId = await this.botOpenIdResolver(appId, appSecret);
+        botOpenId = this.botOpenIdResolver
+          ? await this.botOpenIdResolver(appId, appSecret)
+          : await resolveFeishuBotOpenId(appId, appSecret, globalThis.fetch, signal);
+        signal?.throwIfAborted();
         this.onBotOpenId?.(botOpenId);
       } catch (error) {
-        if (!respondToAllGroupMessages) throw error;
+        if (signal?.aborted || !respondToAllGroupMessages) throw error;
         this.logger.warn({ error }, "Failed to resolve the Lark bot Open ID for the Agent environment.");
       }
     }
-    await this.startFeishuWs(appId, appSecret, botOpenId, !respondToAllGroupMessages);
+    await this.startFeishuWs(appId, appSecret, botOpenId, !respondToAllGroupMessages, signal);
   }
 
   stop(): void {
@@ -59,8 +63,10 @@ export class FeishuConnector {
     appSecret: string,
     botOpenId?: string,
     requireMention = false,
+    signal?: AbortSignal,
   ): Promise<void> {
     const lark = await import("@larksuiteoapi/node-sdk");
+    signal?.throwIfAborted();
     const eventDispatcher = new lark.EventDispatcher({}).register({
       "im.message.receive_v1": async (data: unknown) => {
         const receivedAt = Date.now();
@@ -141,14 +147,39 @@ export class FeishuConnector {
       rejectInitialConnection = reject;
     });
     let wsClient: LarkWsClient | undefined;
+    // The SDK's Axios interceptor unwraps response.data for its HttpInstance contract.
+    const http = lark.defaultHttpInstance as HttpInstance;
     wsClient = new lark.WSClient({
       appId,
       appSecret,
+      // The SDK can start its own discovery loop even after close() during the first handshake.
+      // Let the host own startup retries and the SDK own reconnections after onReady.
+      httpInstance: {
+        ...http,
+        request: (options) => {
+          if (signal?.aborted || this.wsClient !== wsClient) {
+            wsClient?.close({ force: true });
+            return Promise.reject(new Error("Feishu connection attempt ended."));
+          }
+          if (!initialConnectionSettled && wsClient?.getConnectionStatus().reconnectAttempts) {
+            const error = new Error("Feishu WebSocket initial connection failed.");
+            rejectInitialConnection(error);
+            return Promise.reject(error);
+          }
+          const request = { ...options, signal };
+          return http.request(request);
+        },
+      },
       handshakeTimeoutMs: LARK_WS_HANDSHAKE_TIMEOUT_MS,
       wsConfig: {
         pingTimeout: LARK_WS_PING_TIMEOUT_SECONDS,
       },
       onReady: () => {
+        // A previous handshake can finish after stop() while another attempt is active.
+        if (signal?.aborted || this.wsClient !== wsClient) {
+          wsClient?.close({ force: true });
+          return;
+        }
         if (initialConnectionSettled) return;
         initialConnectionSettled = true;
         resolveInitialConnection();
@@ -173,13 +204,17 @@ export class FeishuConnector {
       },
     });
     this.wsClient = wsClient;
+    const cancel = () => rejectInitialConnection(signal?.reason);
+    signal?.addEventListener("abort", cancel, { once: true });
     try {
-      await wsClient.start({ eventDispatcher });
-      const initialStatus = wsClient.getConnectionStatus();
-      if ((initialStatus.state === "idle" || initialStatus.state === "failed") && !initialConnectionSettled) {
-        throw new Error(`Feishu WebSocket failed to start (state: ${initialStatus.state}).`);
-      }
-      await initialConnection;
+      const start = wsClient.start({ eventDispatcher }).then(() => {
+        const initialStatus = wsClient.getConnectionStatus();
+        if ((initialStatus.state === "idle" || initialStatus.state === "failed") && !initialConnectionSettled) {
+          throw new Error(`Feishu WebSocket failed to start (state: ${initialStatus.state}).`);
+        }
+      });
+      await Promise.all([start, initialConnection]);
+      signal?.throwIfAborted();
       const connectedStatus = wsClient.getConnectionStatus();
       if (connectedStatus.state !== "connected") {
         throw new Error(`Feishu WebSocket failed to become ready (state: ${connectedStatus.state}).`);
@@ -189,9 +224,13 @@ export class FeishuConnector {
         "Feishu WebSocket connector started.",
       );
     } catch (error) {
-      wsClient.close({ force: true });
-      if (this.wsClient === wsClient) this.wsClient = undefined;
+      if (this.wsClient === wsClient) {
+        wsClient.close({ force: true });
+        this.wsClient = undefined;
+      }
       throw error;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
     }
   }
 

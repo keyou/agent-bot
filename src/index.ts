@@ -1,3 +1,7 @@
+import { TurnStateService } from "./application/TurnStateService.js";
+import type { ConnectorLifecycle } from "./application/ConnectorLifecycle.js";
+import { DeviceClient } from "./connection/DeviceClient.js";
+import { DeviceCredentialStore } from "./connection/DeviceCredentialStore.js";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -8,7 +12,6 @@ import { LocalControlServer } from "./cli/LocalControlServer.js";
 import { controlEndpoint, type ControlRequest, type ControlResponse } from "./cli/controlProtocol.js";
 import { readPackageVersion } from "./cli/packageVersion.js";
 import { loadConfig } from "./config/loadConfig.js";
-import { DEFAULT_TERMINAL_PASSWORD } from "./config/schema.js";
 import { SettingsStore } from "./config/SettingsStore.js";
 import { persistFeishuUserOpenIdIfMissing } from "./config/FeishuUserOpenIdStore.js";
 import {
@@ -43,7 +46,7 @@ import { readLatestStableVersion, readReleaseNotes, readPublishedReleases } from
 import { checkAutomaticUpdateSupport, prepareAutomaticUpdate, prepareSelectedUpdate } from "./updates/AutomaticUpdatePreparer.js";
 import { startupAgents, StartupNotifier } from "./startup/StartupNotifier.js";
 import { SessionMetadataHydrator } from "./startup/SessionMetadataHydrator.js";
-import { startFeishu } from "./startup/startFeishu.js";
+import { createFeishuLifecycle } from "./startup/startFeishu.js";
 import { STOP_EXIT_CODE } from "./supervision/restartPolicy.js";
 import { readSelfUpdateRecoveryAttemptIds, SELF_UPDATE_RECOVERY_ATTEMPTS_ENV } from "./cli/SelfUpdateRunner.js";
 import {
@@ -93,22 +96,26 @@ const config = loadConfig();
 const transport = consoleOnly ? "console" : requireServerFeishuTransport(config.feishu);
 const logger = createLogger(config);
 const store = new StateStore(config.storage.sqlitePath, (error) => logger.error({ error }, "Failed to persist Turn preview journal."));
+store.identity.bindFeishuOwner(config.feishu.userOpenId);
+const profileOwner = () => store.identity.profile.id;
 let localFileViewer: LocalFileViewerServer | undefined;
 let workspaceSessions: WorkspaceSessions | undefined;
 let temporaryWorkspace: { store: StateStore; controller: ProxySessionController; outbound: OutboundRouter } | undefined;
 let terminalServer: TerminalServer | undefined;
+let deviceClient: DeviceClient | undefined;
 const shellCommandJobs = new ShellCommandJobManager(path.join(path.dirname(config.storage.sqlitePath), "command-jobs"));
 let loadTurnDetails: ((turnId: string) => Promise<unknown>) | undefined;
 if (config.fileViewer.enabled) {
   const viewer = new LocalFileViewerServer({
     host: config.fileViewer.host,
     port: config.fileViewer.port,
+    directAccess: config.fileViewer.directAccess,
     publicBaseUrl: config.fileViewer.publicBaseUrl,
     stateDirectory: path.join(path.dirname(config.storage.sqlitePath), "file-viewer"),
     previewJournal: store.previews,
     getTurnSnapshot: (turnId) => store.getTurnSnapshot(turnId),
     createWorkspaceTerminalUrl: (root, instance, request) => {
-      if (!terminalServer) throw new WorkspaceError("网页终端服务未启用，请确认终端已开启并配置飞书所有者。", 503);
+      if (!terminalServer) throw new WorkspaceError("网页终端服务未启用。", 503);
       return terminalServer.createWorkspaceUrl(root, instance, request);
     },
     loadTurnSnapshot: (turnId) => loadTurnDetails?.(turnId) ?? Promise.resolve(store.getTurnSnapshot(turnId)),
@@ -132,8 +139,12 @@ const agentEnvironmentContext: AgentEnvironmentContext = {
 };
 const runtimes = createAgentRuntimeRegistry(config, logger, agentEnvironmentContext);
 
-const routes: OutboundRoute[] = [];
+const routes: OutboundRoute[] = [workspaceOutboundRoute(new TurnStateService(store, {
+  onError: (error) => logger.warn({ error }, "Failed to persist Workspace turn state."),
+  turnPreviewUrl: (turnId) => localFileViewer?.createTurnPreviewUrl(turnId),
+}))];
 let feishuConnector: FeishuConnector | undefined;
+let feishuLifecycle: ConnectorLifecycle | undefined;
 let consoleConnector: ConsoleConnector | undefined;
 let startupNotifier: StartupNotifier | undefined;
 let safeRestartNotifier: SafeRestartNotifier | undefined;
@@ -154,7 +165,7 @@ if (feishuOutbound) {
     turnPreviewUrl: (turnId) => localFileViewer?.createTurnPreviewUrl(turnId),
     workspaceUrl,
   });
-  routes.push(workspaceOutboundRoute(presenter), {
+  routes.push({
     matches: (contextKey) => !contextKey.startsWith("console:") && !isWorkspaceContextKey(contextKey), outbound: feishuOutbound, presenter,
   });
   const defaultAgentName = config.defaults.agent!;
@@ -183,11 +194,14 @@ if (consoleOutbound) {
   routes.push({
     matches: (contextKey) => contextKey.startsWith("console:"),
     outbound: consoleOutbound,
-    presenter: new ConsoleTurnPresenter(consoleOutbound),
+    presenter: new ConsoleTurnPresenter(consoleOutbound, store, {
+      onError: (error) => logger.warn({ error }, "Failed to persist Console turn state."),
+      turnPreviewUrl: (turnId) => localFileViewer?.createTurnPreviewUrl(turnId),
+    }),
   });
 }
 
-if (routes.length === 0) throw new Error("Neither Feishu nor console input is enabled.");
+if (!feishuOutbound) routes.push({ ...routes[0]!, matches: () => true });
 const outbound = new OutboundRouter(routes);
 let controller: ProxySessionController;
 let shuttingDown = false;
@@ -268,19 +282,18 @@ async function prepareAndScheduleUpdate(version: string, target: RestartNotifica
   }
 }
 
-const browserPassword = () => config.terminal?.password ?? DEFAULT_TERMINAL_PASSWORD;
 
-if (feishuOutbound && localFileViewer && config.terminal?.enabled !== false) {
+if (localFileViewer && config.terminal?.enabled !== false) {
   const server = new TerminalServer({
     stateDirectory: path.join(path.dirname(config.storage.sqlitePath), "terminal"),
-    ownerId: () => config.feishu.userOpenId,
-    password: browserPassword,
+    ownerId: profileOwner,
+    isOwner: (subject) => store.identity.isOwner(subject),
     workspaceAccess: (request, origin) => workspaceSessions?.terminalAccess(request, origin),
     canStart: () => !shuttingDown && !restartRequested && !safeRestart.restarting,
     canAcceptInput: () => !shuttingDown && controller?.acceptingInboundMessages === true,
     readJob: (jobId) => shellCommandJobs.readJob(jobId),
-    requestApproval: (authorization) => sendTerminalAuthorization(feishuOutbound, authorization),
-    updateCard: (messageId, view) => feishuOutbound.updateInteractiveCard(messageId, new CardRenderer().renderTerminalAuthorization(view)),
+    requestApproval: (authorization) => feishuOutbound ? sendTerminalAuthorization(feishuOutbound, authorization) : Promise.resolve(undefined),
+    updateCard: (messageId, view) => feishuOutbound?.updateInteractiveCard(messageId, new CardRenderer().renderTerminalAuthorization(view)) ?? Promise.resolve(),
     logger,
   });
   try {
@@ -295,6 +308,7 @@ if (feishuOutbound && localFileViewer && config.terminal?.enabled !== false) {
 
 function serverActivity() {
   const activity = store.getServerActivityState();
+  if (!feishuOutbound) activity.pendingFinalDeliveries = 0;
   const temporary = temporaryWorkspace?.store.getServerActivityState();
   if (temporary) {
     activity.runningSessions += temporary.runningSessions;
@@ -353,6 +367,7 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
     if (config.feishu.userOpenId?.startsWith("ou_")) return;
     const persisted = persistFeishuUserOpenIdIfMissing(defaultDotEnvPath(), userOpenId);
     config.feishu.userOpenId = persisted.userOpenId;
+    store.identity.bindFeishuOwner(persisted.userOpenId);
     agentEnvironmentContext.larkUserOpenId = persisted.userOpenId;
     process.env.FEISHU_USER_OPEN_ID = persisted.userOpenId;
     logger.info(
@@ -362,10 +377,9 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
   },
 }, undefined, undefined, shellCommandJobs);
 loadTurnDetails = (turnId) => controller.loadTurnDetails(turnId);
-if (localFileViewer && feishuOutbound) {
+if (localFileViewer) {
   const memory = new StateStore(":memory:");
-  const presenter = new FeishuTurnPresenter(feishuOutbound, memory, new CardRenderer(), {
-    normalIntervalMs: 2_000, criticalGapMs: 500,
+  const presenter = new TurnStateService(memory, {
     onError: (error) => logger.warn({ error }, "Failed to update temporary task."),
   });
   const localOnly = new OutboundRouter([workspaceOutboundRoute(presenter)]);
@@ -377,11 +391,12 @@ if (localFileViewer && feishuOutbound) {
     store, controller, logger, temporary: temporaryWorkspace,
     appServers: new Map(runtimes.entries("codex")),
     pet: workspacePet(config, logger, runtimes),
-    getFeishuGroupName: (chatId) => feishuOutbound.getGroupName(chatId),
+    getFeishuGroupName: feishuOutbound ? (chatId) => feishuOutbound.getGroupName(chatId) : undefined,
     loadTurnDetails: (turnId) => controller.loadTurnDetails(turnId),
+    resolveApproval: (sessionId, turnId, requestId, decision) => (temporaryWorkspace?.store.getSession(sessionId)
+      ? temporaryWorkspace.controller : controller).controlResolveApproval(sessionId, turnId, requestId, decision),
     inboundImageDirectory: inboundImageDirectory(config.storage.sqlitePath),
-    owner: () => config.feishu.userOpenId,
-    password: browserPassword,
+    owner: profileOwner,
     isAppServer: (name) => config.agents[name]?.kind === "app-server",
     sessionStorageBytes: (task) => runtimes.forAgent(task.agentName)
       .getSessionStorageBytes?.(task.localSessionId, task.remoteSessionId),
@@ -398,6 +413,17 @@ if (localFileViewer && feishuOutbound) {
     canSubmit: canDispatchWork,
   });
   localFileViewer.enableWorkspaceApp(workspaceSessions.start());
+  if (config.connection?.enabled !== false) {
+    const credentials = new DeviceCredentialStore(path.join(path.dirname(config.storage.sqlitePath), "device.json"));
+    if (await credentials.exists()) {
+      deviceClient = new DeviceClient({ credentials, profileId: profileOwner(), ...localFileViewer.connectionEndpoint(),
+        registry: localFileViewer.remoteRequests, development: config.connection?.development,
+        onStatus: status => logger.info({ status }, "Cloud device connection changed."),
+        onError: error => logger.warn({ error }, "Cloud device connection failed.") });
+      try { await deviceClient.start(); }
+      catch (error) { logger.error({ error }, "Device registration could not be loaded; local Workspace remains available."); }
+    }
+  }
 }
 
 if (feishuOutbound) {
@@ -424,36 +450,39 @@ const startControlServer = async (): Promise<void> => {
   logger.info({ endpoint: controlEndpoint(config.storage.sqlitePath) }, "Local Agent Bot control endpoint started.");
 };
 
+await startControlServer();
 if (feishuConnector && startupNotifier) {
-  await startFeishu(
+  feishuLifecycle = createFeishuLifecycle(
     feishuConnector,
     startupNotifier,
     processStartedAt,
     startupReason,
-    startControlServer,
-    () => { serverReady = true; },
     restartNotificationTargets,
+    (error) => logger.warn({ error }, "Feishu connection or startup notification failed."),
   );
-} else {
-  await startControlServer();
-  await feishuConnector?.start();
-  serverReady = true;
+  await feishuLifecycle.start();
+  if (feishuLifecycle.status === "failed") {
+    logger.warn("Feishu could not connect after 3 attempts. Local services will start without Feishu. Check the connection and restart Agent Bot to retry.");
+  }
 }
-taskScheduler = new TaskScheduler({
-  store, logger,
-  canDispatch: canDispatchWork,
-  isTaskArchiving: (sessionId) => controller.isWorkspaceTaskArchiving(sessionId),
-  ownerId: () => config.feishu.userOpenId,
-  drain: (sessionId) => controller.drainScheduledPrompts(sessionId),
-  notify: (job, text) => controller.notifySchedule(job, text),
-});
-await controller.recoverInterruptedTasks(updateRecoveryAttemptIds).catch((error: unknown) => {
-  logger.error({ error }, "Startup task recovery failed; the server will remain available.");
-});
-consoleConnector?.start();
-recoverPendingSelfUpdate();
-await dailyUpdateMonitor?.start();
-await taskScheduler.start();
+if (!shuttingDown) {
+  serverReady = true;
+  taskScheduler = new TaskScheduler({
+    store, logger,
+    canDispatch: canDispatchWork,
+    isTaskArchiving: (sessionId) => controller.isWorkspaceTaskArchiving(sessionId),
+    ownerId: profileOwner,
+    drain: (sessionId) => controller.drainScheduledPrompts(sessionId),
+    notify: (job, text) => controller.notifySchedule(job, text),
+  });
+  await controller.recoverInterruptedTasks(updateRecoveryAttemptIds).catch((error: unknown) => {
+    logger.error({ error }, "Startup task recovery failed; the server will remain available.");
+  });
+  consoleConnector?.start();
+  recoverPendingSelfUpdate();
+  await dailyUpdateMonitor?.start();
+  await taskScheduler.start();
+}
 
 function recoverPendingSelfUpdate(): void {
   const pending = readPendingSelfUpdate(agentBotHome());
@@ -656,12 +685,15 @@ async function handleControlRequest(request: ControlRequest): Promise<ControlRes
         ok: true,
         data: {
           ready: serverReady,
-          phase: serverReady ? "ready" : "connecting_feishu",
+          phase: serverReady ? "ready" : "starting",
+          feishu: { enabled: !!feishuConnector, state: feishuConnector?.getConnectionStatus()?.state ?? feishuLifecycle?.status ?? (feishuConnector ? "connecting" : "disabled") },
           pid: process.pid,
           startedAt: processStartedAt.toISOString(),
           supervised,
           supervisorPid: supervised ? process.ppid : null,
           feishuAppId: config.feishu.appId ?? null,
+          workspaceUrl: workspaceUrl() ?? null,
+          profileId: store.identity.profile.id,
           agents: runtimes.entries().map(([name, runtime]) => {
             const processInfo = runtime.getProcessInfo?.() ?? {};
             return {
@@ -843,7 +875,8 @@ async function shutdown(
   }
   logger.info({ exitCode }, "Shutting down Agent Bot.");
   safeRestart.cancel();
-  feishuConnector?.stop();
+  if (feishuLifecycle) feishuLifecycle.stop();
+  else feishuConnector?.stop();
   consoleConnector?.stop();
   controller.close();
   temporaryWorkspace?.controller.close();
@@ -853,6 +886,7 @@ async function shutdown(
     delay(5_000),
   ]);
   await terminalServer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close terminals."));
+  await deviceClient?.close();
   runtimes.close();
   await controlServer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close local control endpoint."));
   await localFileViewer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close local file viewer."));
@@ -924,6 +958,7 @@ function inferServerRestartTarget(notificationSessionId?: string): RestartNotifi
     if (isWorkspaceContextKey(target?.contextKey)) return undefined;
     if (target) return target;
   }
+  if (!feishuOutbound || !config.feishu.userOpenId?.trim()) return undefined;
   return privateRestartNotificationTarget(config.feishu.userOpenId);
 }
 

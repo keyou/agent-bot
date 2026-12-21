@@ -13,23 +13,23 @@ import { controlEndpoint } from "./controlProtocol.js";
 import { cliText } from "./i18n.js";
 import {
   isServerReachable,
-  isServerRunning,
+  readServerReadiness,
   sendControlRequest,
+  type ServerReadiness,
 } from "./LocalControlClient.js";
 
-export interface ServerStartResult {
+export interface ServerStartResult extends ServerReadiness {
   status: "started" | "already-running";
 }
 
 export type InitializationServerResult =
   | ServerStartResult
-  | { status: "restart-scheduled" }
-  | { status: "skipped"; reason: "feishu-skipped" };
+  | { status: "restart-scheduled" };
 
 export interface ServerStarterDependencies {
-  isRunning(endpoint: string): Promise<boolean>;
+  readiness(endpoint: string): Promise<ServerReadiness | undefined>;
   isReachable(endpoint: string): Promise<boolean>;
-  waitUntilRunning(endpoint: string, timeoutMs: number): Promise<boolean>;
+  waitUntilRunning(endpoint: string, timeoutMs: number): Promise<ServerReadiness | undefined>;
   spawnSupervisor(config: AppConfig): void;
 }
 
@@ -45,9 +45,6 @@ export async function startInitializedServer(
   options: { skipFeishu: boolean; configPath?: string },
   dependencies: InitializationServerDependencies = defaultInitializationDependencies,
 ): Promise<InitializationServerResult> {
-  if (options.skipFeishu) {
-    return { status: "skipped", reason: "feishu-skipped" };
-  }
   const config = dependencies.loadConfig(options.configPath);
   const result = await dependencies.startServer(config);
   if (result.status !== "already-running") return result;
@@ -59,46 +56,35 @@ export async function startServer(
   config: AppConfig,
   dependencies: ServerStarterDependencies = defaultDependencies,
 ): Promise<ServerStartResult> {
-  try {
-    requireServerFeishuTransport(config.feishu);
-  } catch (error) {
-    if (error instanceof Error && /Lark bot is not configured/.test(error.message)) {
-      throw new Error(cliText(
-        "The Lark bot is not configured. Run agentbot init first, or use agentbot console for local-only testing.",
-        "尚未配置飞书机器人。请先运行 agentbot init，或使用 agentbot console 进行纯本地测试。",
-      ));
-    }
-    throw error;
-  }
+  requireServerFeishuTransport(config.feishu);
   const endpoint = controlEndpoint(config.storage.sqlitePath);
 
-  if (await dependencies.isRunning(endpoint)) {
-    return { status: "already-running" };
-  }
+  const ready = await dependencies.readiness(endpoint);
+  if (ready) return { status: "already-running", ...ready };
   if (await dependencies.isReachable(endpoint)) {
     const running = await dependencies.waitUntilRunning(endpoint, SERVER_START_TIMEOUT_MS);
     if (!running) {
       throw new Error(cliText(
-        "The Agent Bot server started but could not connect to Lark. Check the logs.",
-        "Agent Bot 服务已启动，但无法连接飞书。请检查日志。",
+        "The Agent Bot server started but did not become ready. Check the logs.",
+        "Agent Bot 服务已启动，但尚未就绪。请检查日志。",
       ));
     }
-    return { status: "started" };
+    return { status: "started", ...running };
   }
 
   dependencies.spawnSupervisor(config);
   const running = await dependencies.waitUntilRunning(endpoint, SERVER_START_TIMEOUT_MS);
   if (!running) {
     throw new Error(cliText(
-      "The Supervisor started, but the server did not connect to Lark within 45 seconds. Check the logs.",
-      "Supervisor 已启动，但服务未能在 45 秒内连接飞书。请检查日志。",
+      "The Supervisor started, but the server did not become ready within 45 seconds. Check the logs.",
+      "Supervisor 已启动，但服务未能在 45 秒内就绪。请检查日志。",
     ));
   }
-  return { status: "started" };
+  return { status: "started", ...running };
 }
 
 const defaultDependencies: ServerStarterDependencies = {
-  isRunning: isServerRunning,
+  readiness: readServerReadiness,
   isReachable: isServerReachable,
   waitUntilRunning: waitForServer,
   spawnSupervisor: (config) => {
@@ -141,11 +127,12 @@ const defaultInitializationDependencies: InitializationServerDependencies = {
   },
 };
 
-async function waitForServer(endpoint: string, timeoutMs: number): Promise<boolean> {
+async function waitForServer(endpoint: string, timeoutMs: number): Promise<ServerReadiness | undefined> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await isServerRunning(endpoint)) return true;
+    const ready = await readServerReadiness(endpoint);
+    if (ready) return ready;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  return false;
+  return undefined;
 }

@@ -62,12 +62,12 @@ describe("startServer", () => {
     });
 
     await expect(startServer(config, dependencies)).rejects.toThrow(
-      "server did not connect to Lark within 45 seconds",
+      "server did not become ready within 45 seconds",
     );
   });
 
-  test("rejects missing Feishu credentials before inspecting processes", async () => {
-    const dependencies = createDependencies({});
+  test("starts without Feishu credentials", async () => {
+    const dependencies = createDependencies({ readyAfterWait: true });
 
     await expect(startServer({
       ...config,
@@ -76,8 +76,14 @@ describe("startServer", () => {
         appId: undefined,
         appSecret: undefined,
       },
-    }, dependencies)).rejects.toThrow("Lark bot is not configured");
-    expect(dependencies.isRunning).not.toHaveBeenCalled();
+    }, dependencies)).resolves.toEqual({ status: "started" });
+    expect(dependencies.readiness).toHaveBeenCalled();
+  });
+
+  test("preserves a failed Feishu connection when the local service becomes ready", async () => {
+    const dependencies = createDependencies({});
+    dependencies.waitUntilRunning = vi.fn(async () => ({ feishuFailed: true as const }));
+    await expect(startServer(config, dependencies)).resolves.toEqual({ status: "started", feishuFailed: true });
   });
 });
 
@@ -116,7 +122,7 @@ describe("startInitializedServer", () => {
     expect(restartInitializedConfig).toHaveBeenCalledWith(config);
   });
 
-  test("does not load configuration or start a server for Console-only initialization", async () => {
+  test("starts the local service when Feishu setup is skipped", async () => {
     const loadInitializedConfig = vi.fn(() => config);
     const startInitializedConfig = vi.fn(async () => ({ status: "started" as const }));
     const restartInitializedConfig = vi.fn(async () => undefined);
@@ -128,12 +134,9 @@ describe("startInitializedServer", () => {
         startServer: startInitializedConfig,
         restartServer: restartInitializedConfig,
       },
-    )).resolves.toEqual({
-      status: "skipped",
-      reason: "feishu-skipped",
-    });
-    expect(loadInitializedConfig).not.toHaveBeenCalled();
-    expect(startInitializedConfig).not.toHaveBeenCalled();
+    )).resolves.toEqual({ status: "started" });
+    expect(loadInitializedConfig).toHaveBeenCalled();
+    expect(startInitializedConfig).toHaveBeenCalled();
     expect(restartInitializedConfig).not.toHaveBeenCalled();
   });
 });
@@ -144,9 +147,9 @@ function createDependencies(options: {
   readyAfterWait?: boolean;
 }): ServerStarterDependencies {
   return {
-    isRunning: vi.fn(async () => options.running ?? false),
+    readiness: vi.fn(async () => options.running ? {} : undefined),
     isReachable: vi.fn(async () => options.reachable ?? false),
-    waitUntilRunning: vi.fn(async () => options.readyAfterWait ?? false),
+    waitUntilRunning: vi.fn(async () => options.readyAfterWait ? {} : undefined),
     spawnSupervisor: vi.fn(),
   };
 }

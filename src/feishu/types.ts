@@ -38,10 +38,8 @@ export interface IncomingFileReference {
   fileName: string;
 }
 
-export interface MessageReplyTarget {
-  messageId: string;
-  replyInThread: true;
-}
+export type { MessageReplyTarget } from "../application/MessageRoute.js";
+import type { MessageReplyTarget } from "../application/MessageRoute.js";
 
 export interface CreateGroupInput {
   name: string;

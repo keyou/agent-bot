@@ -18,6 +18,15 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
   server autostart <操作>           管理当前 Profile 的系统自启动
   server restart [--task <任务>]    安排安全重启；Agent 内通知来源任务，终端内通知私聊
   server stop                       停止 Agent Bot
+  cloud serve --settings <文件>     启动云端账号、设备目录与中继服务
+  cloud migrate-local-account --settings <文件> --credentials <旧凭据文件> --output <私密文件>  迁移旧本地账号
+  admin serve --settings <文件>     启动独立的管理员服务和管理页面
+  admin bootstrap --settings <文件> --email <邮箱> --output <私密文件>  初始化管理员和 MFA
+  login --server <HTTPS地址>         浏览器登录账号并关联本机设备
+  logout                           撤销本机远程授权并退出登录
+  device pair --server <HTTPS地址>   login 的兼容别名
+  device status                     在线验证当前设备凭据的有效性
+  device unlink                     删除本机设备密钥并安排安全重启
   skills status                     显示内置 Skill 状态
   skills install                    安装内置 Skill
   schedule list                     列出定时计划（JSON）
@@ -73,7 +82,7 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
 
 初始化选项：
   --reset                           备份并重置默认或指定的 Profile
-  --skip-feishu                     仅初始化 Console 环境
+  --skip-feishu                     初始化本机 Workspace / Console 环境
   --reconfigure-feishu              仅替换现有飞书凭据
 
 更新选项：
@@ -124,6 +133,15 @@ Common commands:
   server autostart <action>         Manage OS autostart for the selected Profile
   server restart [--task <task>]    Restart safely; notify the source task or private chat
   server stop                       Stop Agent Bot
+  cloud serve --settings <file>     Start cloud accounts, device directory and relay
+  cloud migrate-local-account --settings <file> --credentials <legacy-login.json> --output <private-file>  Migrate the former local account
+  admin serve --settings <file>     Start the independent administration service
+  admin bootstrap --settings <file> --email <email> --output <private-file>  Bootstrap admin MFA
+  login --server <HTTPS URL>         Sign in using a browser and connect this device
+  logout                           Revoke this device and remove its login credentials
+  device pair --server <HTTPS URL>   Compatibility alias for login
+  device status                     Verify current device credentials online
+  device unlink                     Remove local key and schedule a safe restart
   skills status                     Show the built-in Skill status
   skills install                    Install the built-in Skill
   schedule list                     List scheduled jobs as JSON

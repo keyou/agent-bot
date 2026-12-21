@@ -1,5 +1,5 @@
 import type { Logger } from "pino";
-import { commandVersion, runAgentCommand, type AgentCommandRunner } from "../cli/AgentPrerequisites.js";
+import { commandVersion, runAgentCommand, type AgentCommandRunner, type AgentCommandSpec } from "../cli/AgentPrerequisites.js";
 import { detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
 import type { AppConfig } from "../config/schema.js";
 import { CardRenderer } from "../feishu/CardRenderer.js";
@@ -11,7 +11,7 @@ import type { RestartNotificationTarget } from "../supervision/SafeRestartSchedu
 
 interface StartupAgent {
   title: string;
-  version?: Promise<string | undefined>;
+  readVersion?(logger: Pick<Logger, "warn">): Promise<string | undefined>;
 }
 
 export interface StartupNotificationOptions {
@@ -22,41 +22,82 @@ export interface StartupNotificationOptions {
   workspaceUrl?: (directory?: string, localSessionId?: string) => string | undefined;
 }
 
-// Start local checks alongside Feishu connection setup. Never launch an App Server just for its version.
+const VERSION_PROBE_TIMEOUT_MS = 2_000;
+const VERSION_PROBE_ATTEMPTS = 2;
+
+// Wait until notification delivery to keep probes out of early startup.
 export function startupAgents(
   agents: AppConfig["agents"],
   runtimes: AgentRuntimeRegistry,
   run: AgentCommandRunner = runAgentCommand,
 ): Record<string, StartupAgent> {
-  const timeoutMs = 2_000;
-  const deadline = new Promise<undefined>(resolve => {
-    setTimeout(() => resolve(undefined), timeoutMs).unref();
-  });
   return Object.fromEntries(Object.entries(agents).map(([name, agent]) => {
     const runtime = runtimes.forAgent(name);
     if (!runtime.getAgentFamily?.()) return [name, { title: agent.title }];
-    const current = runtime.getProcessInfo?.().version;
-    const version = current ? Promise.resolve(current) : Promise.race([
-      localAgentVersion(agent, run, timeoutMs).catch(() => undefined),
-      deadline,
-    ]);
-    return [name, { title: agent.title, version }];
+    const readVersion: StartupAgent["readVersion"] = async (logger) => {
+      const runningVersion = () => runtime.getProcessInfo?.().version;
+      const current = runningVersion();
+      if (current) return current;
+      const spec = agentVersionCommand(agent);
+      if (!spec) {
+        logger.warn({ agentName: name, reason: "unsupported_command" }, "Unable to read startup agent version.");
+        return undefined;
+      }
+      for (let attempt = 1; attempt <= VERSION_PROBE_ATTEMPTS; attempt++) {
+        const result = await probeAgentVersion(spec, run);
+        const running = runningVersion();
+        if (running) return running;
+        if ("version" in result) return result.version;
+        if (attempt === VERSION_PROBE_ATTEMPTS) {
+          logger.warn({ agentName: name, attempts: attempt, ...result }, "Unable to read startup agent version.");
+        }
+      }
+      return undefined;
+    };
+    return [name, { title: agent.title, readVersion }];
   }));
 }
 
-async function localAgentVersion(
+function agentVersionCommand(
   { title, command, args, env }: AppConfig["agents"][string],
-  run: AgentCommandRunner,
-  timeoutMs: number,
-): Promise<string | undefined> {
+): AgentCommandSpec | undefined {
   // A configured alias alone does not make an arbitrary wrapper safe to invoke with --version.
   const executable = command.replaceAll("\\", "/").split("/").at(-1)!;
   const nodeScript = /^node(?:\.exe)?$/iu.test(executable) && /(?:^|[\\/])(?:codex|traex|traecli)\.m?js$/iu.test(args[0] ?? "");
   if (!nodeScript && !/^(?:codex|traex|traecli)(?:\.(?:exe|cmd|bat|m?js))?$/iu.test(executable)) return undefined;
-  return commandVersion(await run({
+  return {
     command, args: nodeScript ? [args[0]!, "--version"] : ["--version"],
-    display: `${title} --version`, env: { ...process.env, ...env }, timeoutMs,
-  }));
+    display: `${title} --version`, env: { ...process.env, ...env }, timeoutMs: VERSION_PROBE_TIMEOUT_MS,
+  };
+}
+
+type VersionProbeResult = { version: string } | {
+  reason: "timeout" | "command_failed" | "version_not_found";
+  exitCode?: number | null;
+  error?: string;
+};
+
+async function probeAgentVersion(spec: AgentCommandSpec, run: AgentCommandRunner): Promise<VersionProbeResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // A CLI wrapper may keep its output streams open even after cancellation.
+  const timeout = new Promise<VersionProbeResult>(resolve => {
+    timer = setTimeout(() => resolve({ reason: "timeout" }), spec.timeoutMs).unref();
+  });
+  try {
+    return await Promise.race([
+      timeout,
+      run(spec).then((result): VersionProbeResult => {
+        const version = commandVersion(result);
+        if (version) return { version };
+        if (result.status === 0 && !result.error) return { reason: "version_not_found" };
+        return { reason: "command_failed", exitCode: result.status, error: result.error };
+      }),
+    ]);
+  } catch (error) {
+    return { reason: "command_failed", error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface StartupTaskMetadataHydrator {
@@ -161,8 +202,9 @@ export class StartupNotifier {
     }
 
     const agentVersions = await Promise.all(Object.values(this.options.agents ?? {})
-      .filter(agent => agent.version)
-      .map(async agent => ({ title: agent.title, version: await agent.version })));
+      .flatMap(agent => agent.readVersion
+        ? [agent.readVersion(this.logger).then(version => ({ title: agent.title, version }))]
+        : []));
     const deliveries = await Promise.all(targets.map(async ({ contextKey, replyMessageId, context }) => {
       let session = context?.currentSessionId ? this.store.getSession(context.currentSessionId) : undefined;
       if (session && this.metadataHydrator) {

@@ -491,6 +491,38 @@ describe("FeishuMessageClient", () => {
     expect(JSON.parse(post.content)).toEqual({ zh_cn: { content: [[{ tag: "text", text: "Look here" }], [{ tag: "img", image_key: "img_draft" }]] } });
   });
 
+  test("keeps the text, topic and other images when one Workspace image exceeds the Feishu limit", async () => {
+    const large = createImage("large.png"), small = createImage("small.png");
+    fs.truncateSync(large, 10 * 1024 * 1024 + 1);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ code: 0, tenant_access_token: "token", expire: 7200 }))
+      .mockResolvedValueOnce(response({ code: 0, data: { image_key: "img_small" } }))
+      .mockResolvedValueOnce(response({ code: 0, data: { message_id: "om_partial" } }));
+    globalThis.fetch = fetchMock;
+    const log = logger(), client = new FeishuMessageClient(config(), log);
+    await expect(client.sendPromptImages("chat_id:c1:thread_id:omt_topic", "Review", [large, small],
+      { messageId: "om_previous", replyInThread: true })).resolves.toBe("om_partial");
+    expect(log.warn).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(String(fetchMock.mock.calls[2]?.[0])).toContain("/messages/om_previous/reply");
+    const post = JSON.parse(fetchMock.mock.calls[2]![1].body);
+    expect(JSON.parse(post.content).zh_cn.content).toEqual([
+      [{ tag: "text", text: "Review" }], [{ tag: "text", text: expect.stringContaining("未上传到飞书") }],
+      [{ tag: "img", image_key: "img_small" }],
+    ]);
+  });
+
+  test("sends a nonempty notice for an image-only prompt rejected by Feishu", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ code: 0, tenant_access_token: "token", expire: 7200 }))
+      .mockResolvedValueOnce(response({ code: 234001, msg: "bad image" }))
+      .mockResolvedValueOnce(response({ code: 0, data: { message_id: "om_notice" } }));
+    globalThis.fetch = fetchMock;
+    const client = new FeishuMessageClient(config(), logger());
+    await expect(client.sendPromptImages("chat_id:c1", "", [createImage("bad.png")])).resolves.toBe("om_notice");
+    expect(JSON.parse(fetchMock.mock.calls[2]![1].body).content).toContain("未上传到飞书");
+  });
+
   test("adds an OnIt reaction to acknowledge an incoming message", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response({ code: 0, msg: "ok", tenant_access_token: "token", expire: 7200 }))
@@ -592,12 +624,12 @@ describe("FeishuMessageClient", () => {
     expect(JSON.parse(String(body.content))).toEqual({ text });
   });
 
-  test("retries a rejected final message with audit-safe email text", async () => {
+  test.each(["EMAIL_ADDRESS", "明文存储电子邮箱"])("retries a rejected final message with audit-safe email text (%s)", async reason => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response({ code: 0, msg: "ok", tenant_access_token: "token", expire: 7200 }))
       .mockResolvedValueOnce(response({
         code: 230028,
-        msg: "The messages do NOT pass the audit, ext=contain sensitive data: EMAIL_ADDRESS",
+        msg: "The messages do NOT pass the audit, ext=contain sensitive data: " + reason,
       }))
       .mockResolvedValueOnce(response({ code: 0, msg: "ok", data: { message_id: "om_safe" } }));
     globalThis.fetch = fetchMock;
@@ -622,12 +654,12 @@ describe("FeishuMessageClient", () => {
     );
   });
 
-  test("retries a rejected thread reply with audit-safe email text", async () => {
+  test.each(["EMAIL_ADDRESS", "明文存储电子邮箱"])("retries a rejected thread reply with audit-safe email text (%s)", async reason => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response({ code: 0, msg: "ok", tenant_access_token: "token", expire: 7200 }))
       .mockResolvedValueOnce(response({
         code: 230028,
-        msg: "The messages do NOT pass the audit, ext=contain sensitive data: EMAIL_ADDRESS",
+        msg: "The messages do NOT pass the audit, ext=contain sensitive data: " + reason,
       }))
       .mockResolvedValueOnce(response({ code: 0, msg: "ok", data: { message_id: "om_reply_safe" } }));
     globalThis.fetch = fetchMock;
@@ -702,12 +734,12 @@ describe("FeishuMessageClient", () => {
     expect(JSON.parse(String(fallback.content))).toEqual({ text: markdown });
   });
 
-  test("retries a rejected card update with audit-safe email text", async () => {
+  test.each(["EMAIL_ADDRESS", "明文存储电子邮箱"])("retries a rejected card update with audit-safe email text (%s)", async reason => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response({ code: 0, msg: "ok", tenant_access_token: "token", expire: 7200 }))
       .mockResolvedValueOnce(response({
         code: 230028,
-        msg: "The messages do NOT pass the audit, ext=contain sensitive data: EMAIL_ADDRESS",
+        msg: "The messages do NOT pass the audit, ext=contain sensitive data: " + reason,
       }))
       .mockResolvedValueOnce(response({ code: 0, msg: "ok" }));
     globalThis.fetch = fetchMock;
@@ -721,6 +753,26 @@ describe("FeishuMessageClient", () => {
     const retried = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body)) as { content: string };
     expect(retried.content).toContain("git [at] github.com:keyou/project.git");
     expect(retried.content).not.toContain("git@github.com");
+  });
+
+  test.each([
+    [230028, "contain sensitive data: other category", false],
+    [230099, "电子邮箱", false],
+    [230028, "contain sensitive data: 明文存儲電子郵箱", true],
+  ])("recognizes email audit failures without broadening other rejections (%i, %s)", (code, msg, expected) => {
+    expect(new FeishuApiError(msg, code, { code, msg }).isEmailAddressAuditFailure).toBe(expected);
+  });
+
+  test("does not retry indefinitely when Feishu rejects the email fallback too", async () => {
+    const rejection = { code: 230028, msg: "contain sensitive data: 明文存储电子邮箱" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ code: 0, msg: "ok", tenant_access_token: "token", expire: 7200 }))
+      .mockResolvedValue(response(rejection));
+    globalThis.fetch = fetchMock;
+    await expect(new FeishuMessageClient(config(), logger()).updateInteractiveCard("om_progress", {
+      schema: "2.0", body: { elements: [{ tag: "markdown", content: "user@example.com" }] },
+    })).rejects.toMatchObject({ code: 230028 });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   test("serializes updates to the same interactive card", async () => {

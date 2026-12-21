@@ -105,6 +105,8 @@ interface GetMessageResponse {
   error?: unknown;
 }
 
+const MAX_FEISHU_IMAGE_BYTES = 10 * 1024 * 1024;
+
 export class FeishuMessageClient implements FeishuOutbound {
   private token?: {
     value: string;
@@ -401,10 +403,17 @@ export class FeishuMessageClient implements FeishuOutbound {
   }
 
   async sendPromptImages(contextKey: string, text: string, files: string[], target?: MessageReplyTarget, onPosting?: () => void, idempotencyKey?: string): Promise<string | undefined> {
-    const keys = await Promise.all(files.map((file) => this.uploadImageCached(file)));
+    const images = await Promise.all(files.map(async (file) => {
+      try {
+        return { tag: "img", image_key: await this.uploadImageCached(file) };
+      } catch (error) {
+        this.logger.warn({ error, filePath: file }, "Failed to upload a Workspace prompt image to Feishu.");
+        return { tag: "text", text: "图片未上传到飞书，可在工作台查看。" };
+      }
+    }));
     const content = { zh_cn: { content: [
       ...(text ? [[{ tag: "text", text }]] : []),
-      ...keys.map((image_key) => [{ tag: "img", image_key }]),
+      ...images.map(image => [image]),
     ] } };
     onPosting?.();
     return target ? this.replyMessage(contextKey, target, "post", content, idempotencyKey) : this.sendMessage(contextKey, "post", content, idempotencyKey);
@@ -858,7 +867,7 @@ export class FeishuMessageClient implements FeishuOutbound {
     imageType: "message" | "avatar",
     fileName: string,
   ): Promise<string> {
-    if (contents.byteLength > 10 * 1024 * 1024) {
+    if (contents.byteLength > MAX_FEISHU_IMAGE_BYTES) {
       throw new Error(`Image exceeds Feishu's 10 MiB limit: ${fileName}`);
     }
     const token = await this.getTenantAccessToken();
@@ -959,7 +968,8 @@ export class FeishuMessageClient implements FeishuOutbound {
 
   private async uploadImageCached(filePath: string): Promise<string> {
     const cacheKey = path.resolve(filePath);
-    const mtimeMs = (await stat(cacheKey)).mtimeMs;
+    const { mtimeMs, size } = await stat(cacheKey);
+    if (size > MAX_FEISHU_IMAGE_BYTES) throw new Error(`Image exceeds Feishu's 10 MiB limit: ${path.basename(filePath)}`);
     const cached = this.imageUploads.get(cacheKey);
     if (cached?.mtimeMs === mtimeMs) return cached.upload;
     const upload = this.uploadImage(cacheKey).catch((error: unknown) => {
@@ -1048,7 +1058,7 @@ export class FeishuApiError extends Error {
     this.name = "FeishuApiError";
     this.isRateLimit = code === 230020 || message.toLowerCase().includes("frequency limit");
     this.isRetryable = forceRetryable || this.isRateLimit || (httpStatus !== undefined && httpStatus >= 500);
-    this.isEmailAddressAuditFailure = code === 230028 && message.includes("EMAIL_ADDRESS");
+    this.isEmailAddressAuditFailure = code === 230028 && /EMAIL_ADDRESS|电子邮箱|電子郵箱/iu.test(message);
     this.isCardTableLimitFailure = code === 230099
       && /table number over limit|ErrorValue:\s*table/iu.test(message);
   }

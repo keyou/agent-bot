@@ -21,10 +21,12 @@ const larkSdkMock = vi.hoisted(() => ({
     if (typeof onReady === "function") onReady();
   }),
   close: vi.fn(),
+  request: vi.fn(async () => ({})),
   getConnectionStatus: vi.fn(() => larkSdkMock.connectionStatus),
 }));
 
 vi.mock("@larksuiteoapi/node-sdk", () => ({
+  defaultHttpInstance: { request: larkSdkMock.request },
   WSClient: vi.fn(function (options: Record<string, unknown>) {
     larkSdkMock.constructorOptions = options;
     return {
@@ -46,13 +48,16 @@ beforeEach(() => {
 });
 
 describe("requireServerFeishuTransport", () => {
+  test("permits local-only operation", () => {
+    expect(requireServerFeishuTransport({})).toBe("disabled");
+  });
   test("uses the SDK when both credentials exist", () => {
     expect(requireServerFeishuTransport({ appId: "cli_app", appSecret: "secret" })).toBe("sdk");
   });
 
   test("rejects a server start without complete credentials", () => {
     expect(() => requireServerFeishuTransport({ appId: "cli_app" })).toThrow(
-      "Lark bot is not configured. Run agentbot init",
+      "Lark credentials are incomplete",
     );
   });
 });
@@ -89,6 +94,7 @@ test("starts the Feishu WebSocket after the SDK reports a live connection", asyn
   expect(larkSdkMock.constructorOptions).toEqual({
     appId: "cli_app",
     appSecret: "secret",
+    httpInstance: expect.objectContaining({ request: expect.any(Function) }),
     handshakeTimeoutMs: 60_000,
     wsConfig: { pingTimeout: 60 },
     onReady: expect.any(Function),
@@ -132,6 +138,63 @@ test("reports WebSocket reconnect lifecycle events", async () => {
     "Feishu WebSocket connection lost; reconnecting.",
   );
   expect(logger.info).toHaveBeenCalledWith("Feishu WebSocket connection restored.");
+});
+
+test("an expired identity lookup cannot open a WebSocket after a retry", async () => {
+  const config = { feishu: { appId: "cli_app", appSecret: "secret" } } as AppConfig;
+  const handler = { onMessage: vi.fn(), onCardAction: vi.fn() };
+  const onBotOpenId = vi.fn();
+  const connector = new FeishuConnector(config, handler, {} as Logger, async () => "ou_bot", onBotOpenId);
+  const controller = new AbortController();
+  const start = connector.start(controller.signal);
+  controller.abort(new Error("timeout"));
+  await expect(start).rejects.toThrow("timeout");
+  expect(onBotOpenId).not.toHaveBeenCalled();
+  expect(larkSdkMock.start).not.toHaveBeenCalled();
+});
+
+test("late readiness after an aborted handshake cannot replace the new connection", async () => {
+  const config = { feishu: { appId: "cli_app", appSecret: "secret" } } as AppConfig;
+  const handler = { onMessage: vi.fn(), onCardAction: vi.fn() };
+  const logger = { info: vi.fn() } as unknown as Logger;
+  const connector = new FeishuConnector(config, handler, logger);
+  const controller = new AbortController();
+  larkSdkMock.start.mockImplementationOnce(async () => undefined);
+  const start = connector.start(controller.signal);
+  await vi.waitFor(() => expect(larkSdkMock.constructorOptions).toBeDefined());
+  const lateReady = larkSdkMock.constructorOptions!.onReady as () => void;
+  const expiredHttp = larkSdkMock.constructorOptions!.httpInstance as { request(opts: object): Promise<unknown> };
+  controller.abort(new Error("timeout"));
+  await expect(start).rejects.toThrow("timeout");
+  await connector.start();
+  lateReady();
+  expect(larkSdkMock.close).toHaveBeenCalledTimes(2);
+  await expect(expiredHttp.request({})).rejects.toThrow("attempt ended");
+  expect(larkSdkMock.request).not.toHaveBeenCalled();
+  expect(connector.getConnectionStatus()?.state).toBe("connected");
+  expect(logger.info).toHaveBeenCalledOnce();
+  connector.stop();
+});
+
+test("only the host retries discovery before initial readiness, then SDK reconnects are allowed", async () => {
+  const config = { feishu: { appId: "cli_app", appSecret: "secret" } } as AppConfig;
+  const handler = { onMessage: vi.fn(), onCardAction: vi.fn() };
+  const connector = new FeishuConnector(config, handler, { info: vi.fn() } as unknown as Logger);
+  const discover = () => (larkSdkMock.constructorOptions!.httpInstance as { request(opts: object): Promise<unknown> }).request({});
+  larkSdkMock.start.mockImplementationOnce(async () => undefined);
+  const start = connector.start();
+  await vi.waitFor(() => expect(larkSdkMock.constructorOptions).toBeDefined());
+  await discover();
+  larkSdkMock.connectionStatus = { state: "connecting", reconnectAttempts: 1 };
+  await expect(discover()).rejects.toThrow("initial connection failed");
+  await expect(start).rejects.toThrow("initial connection failed");
+  expect(larkSdkMock.request).toHaveBeenCalledOnce();
+  larkSdkMock.connectionStatus = { state: "connected", reconnectAttempts: 0 };
+  await connector.start();
+  larkSdkMock.connectionStatus = { state: "reconnecting", reconnectAttempts: 1 };
+  await discover();
+  expect(larkSdkMock.request).toHaveBeenCalledTimes(2);
+  connector.stop();
 });
 
 test("does not finish startup before the WebSocket is ready", async () => {

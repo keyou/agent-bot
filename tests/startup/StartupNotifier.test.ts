@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import pino from "pino";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import type { AgentCommandSpec } from "../../src/cli/AgentPrerequisites.js";
+import type { AgentCommandRunner, AgentCommandSpec } from "../../src/cli/AgentPrerequisites.js";
 import { appConfigSchema } from "../../src/config/schema.js";
 import { CardRenderer } from "../../src/feishu/CardRenderer.js";
 import type { FeishuOutbound } from "../../src/feishu/types.js";
@@ -57,7 +57,7 @@ const options = {
 };
 
 describe("StartupNotifier", () => {
-  test("bounds startup even when a CLI never closes its output streams", async () => {
+  test("defers version checks and bounds both attempts if a CLI never closes its output streams", async () => {
     const config = appConfigSchema.parse({ feishu: {}, agents: {
       traex: { kind: "app-server", title: "TraeX", command: "traex", args: ["app-server"] },
     } });
@@ -67,21 +67,32 @@ describe("StartupNotifier", () => {
       const run = vi.fn(() => new Promise<never>(() => {}));
       const agents = startupAgents(config.agents, registry, run);
       expect(Object.keys(agents)).toEqual(["traex"]);
-      expect(run).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(run).not.toHaveBeenCalled();
+      const logger = { warn: vi.fn() };
       const resolved = vi.fn();
-      void agents.traex!.version!.then(resolved);
+      const version = agents.traex!.readVersion!(logger);
+      void version.then(resolved);
+      expect(run).toHaveBeenCalledOnce();
       await vi.advanceTimersByTimeAsync(1_999);
       expect(resolved).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(resolved).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000);
       expect(resolved).toHaveBeenCalledOnce();
-      await expect(agents.traex!.version).resolves.toBeUndefined();
+      await expect(version).resolves.toBeUndefined();
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { agentName: "traex", attempts: 2, reason: "timeout" },
+        "Unable to read startup agent version.",
+      );
     } finally {
       vi.useRealTimers();
       registry.close();
     }
   });
 
-  test("checks only configured CLI versions once for all chats and isolates a failed probe", async () => {
+  test("shares version lookups across startup notifications and logs an isolated failure", async () => {
     const store = createStore();
     markActive(store, "chat_id:c1");
     markActive(store, "chat_id:c2");
@@ -97,13 +108,20 @@ describe("StartupNotifier", () => {
     });
     const send = vi.fn(async (_key: string, _card: Record<string, unknown>) => "om_startup");
     try {
-      const notifier = new StartupNotifier(store, createOutbound(send), new CardRenderer(), { warn: vi.fn() }, {
-        ...options, agents: startupAgents(config.agents, registry, run),
+      const agents = startupAgents(config.agents, registry, run);
+      const logger = { warn: vi.fn() };
+      const notifier = new StartupNotifier(store, createOutbound(send), new CardRenderer(), logger, {
+        ...options, agents,
       });
+      expect(run).not.toHaveBeenCalled();
       await notifier.notify(new Date(), "restart");
       expect(run.mock.calls.map(([spec]) => [spec.command, spec.args])).toEqual([
-        ["/opt/bin/codex", ["--version"]], ["traex", ["--version"]],
+        ["/opt/bin/codex", ["--version"]], ["traex", ["--version"]], ["traex", ["--version"]],
       ]);
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { agentName: "traex", attempts: 2, reason: "command_failed", error: "not installed" },
+        "Unable to read startup agent version.",
+      );
       expect(send).toHaveBeenCalledTimes(2);
       for (const [, card] of send.mock.calls) {
         const text = JSON.stringify(card);
@@ -113,9 +131,36 @@ describe("StartupNotifier", () => {
       }
       registry.forAgent("traex").getProcessInfo = () => ({ pid: 42, version: "0.222.0-alpha.5" });
       run.mockClear();
+      expect(await agents.traex?.readVersion?.(logger)).toBe("0.222.0-alpha.5");
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      registry.close();
+    }
+  });
+
+  test("uses the running version at notification time and retries a transient local probe", async () => {
+    const config = appConfigSchema.parse({ feishu: {}, agents: {
+      codex: { kind: "app-server", title: "Codex", command: "codex", args: ["app-server"] },
+      traex: { kind: "app-server", title: "TraeX", command: "traex", args: ["app-server"] },
+    } });
+    const registry = createAgentRuntimeRegistry(config, pino({ level: "silent" }));
+    try {
+      const run = vi.fn<AgentCommandRunner>()
+        .mockResolvedValueOnce({ status: null, stdout: "", stderr: "", error: "temporary spawn failure" })
+        .mockResolvedValueOnce({ status: 0, stdout: "traecli 0.222.0-alpha.5", stderr: "" });
       const agents = startupAgents(config.agents, registry, run);
-      expect(await agents.traex?.version).toBe("0.222.0-alpha.5");
-      expect(run).toHaveBeenCalledOnce();
+      registry.forAgent("codex").getProcessInfo = () => ({ pid: 42, version: "0.177.3" });
+      const send = vi.fn<FeishuOutbound["sendInteractiveCard"]>().mockResolvedValue("om_startup");
+      const logger = { warn: vi.fn() };
+      const notifier = new StartupNotifier(createStore(), createOutbound(send), new CardRenderer(), logger, { ...options, agents });
+      await notifier.notify(new Date(), "restart");
+      expect(run.mock.calls.map(([spec]) => [spec.command, spec.args])).toEqual([
+        ["traex", ["--version"]], ["traex", ["--version"]],
+      ]);
+      expect(logger.warn).not.toHaveBeenCalled();
+      const text = JSON.stringify(send.mock.lastCall?.[1]);
+      expect(text).toContain("**Codex**：`0.177.3`");
+      expect(text).toContain("**TraeX**：`0.222.0-alpha.5`");
     } finally {
       registry.close();
     }

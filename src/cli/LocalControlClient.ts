@@ -1,6 +1,7 @@
 import net from "node:net";
 import type { ControlRequest, ControlResponse } from "./controlProtocol.js";
 import { cliText } from "./i18n.js";
+import { feishuConnectionFailed } from "./serverStatus.js";
 
 export async function sendControlRequest(
   endpoint: string,
@@ -46,13 +47,22 @@ export async function sendControlRequest(
 }
 
 export async function isServerRunning(endpoint: string): Promise<boolean> {
+  return !!await readServerReadiness(endpoint);
+}
+
+export interface ServerReadiness {
+  feishuFailed?: true;
+}
+
+export async function readServerReadiness(endpoint: string): Promise<ServerReadiness | undefined> {
   try {
     const response = await sendControlRequest(endpoint, { action: "health" }, 1_000);
-    if (!response.ok) return false;
-    if (!response.data || typeof response.data !== "object") return true;
-    return (response.data as Record<string, unknown>).ready !== false;
+    if (!response.ok) return;
+    const data = response.data;
+    if (data && typeof data === "object" && "ready" in data && data.ready === false) return;
+    return feishuConnectionFailed(data) ? { feishuFailed: true } : {};
   } catch {
-    return false;
+    return undefined;
   }
 }
 

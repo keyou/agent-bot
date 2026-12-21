@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { cloudCommand, deviceCommand } from "./cli/CloudCommands.js";
+import { adminCommand } from "./cli/AdminCommands.js";
 import { observeSelfUpdateCommand } from "./cli/SelfUpdateObserver.js";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -79,7 +81,7 @@ import {
   InitUi,
   shouldUseInteractiveInitialization,
 } from "./cli/InitUi.js";
-import { formatServerStatus, withConfiguredFeishuAppId } from "./cli/serverStatus.js";
+import { feishuConnectionWarning, formatServerStatus, withConfiguredFeishuAppId } from "./cli/serverStatus.js";
 import { resolveSystemSkillsRoot, SkillRegistry, type SkillRegistrationStatus } from "./cli/SkillRegistry.js";
 import { readPackageVersion } from "./cli/packageVersion.js";
 import {
@@ -170,6 +172,11 @@ async function main(input: string[]): Promise<void> {
     await initCommand(rest, parsed.configPath);
     return;
   }
+  if (command === "cloud") { await cloudCommand(rest); return; }
+  if (command === "admin") { await adminCommand(rest); return; }
+  if (command === "device") { await deviceCommand(rest); return; }
+  if (command === "login") { await deviceCommand(["login", ...rest]); return; }
+  if (command === "logout") { await deviceCommand(["logout", ...rest]); return; }
   if (command === "update") {
     await updateCommand(rest);
     return;
@@ -2200,8 +2207,8 @@ function printInitializationResult(
     ));
   } else {
     process.stdout.write(cliText(
-      "Lark app: skipped; use Console mode or run init again later.\n",
-      "飞书应用：已跳过；请使用 Console 模式或稍后重新运行 init。\n",
+      "Lark app: skipped; local Workspace and Console remain available.\n",
+      "飞书应用：已跳过；可使用本机 Workspace 和 Console。\n",
     ));
   }
   if (result.feishu.userOpenIdStatus === "pending") {
@@ -2242,15 +2249,6 @@ function printInitializationResult(
 }
 
 function printInitializationServerResult(result: InitCommandResult["server"], ui: InitUi): void {
-  if (result.status === "skipped") {
-    const message = cliText(
-      "Agent Bot server: skipped (Lark is not configured; Console mode is available)",
-      "Agent Bot 服务：已跳过（未配置飞书；可使用 Console 模式）",
-    );
-    if (ui.interactive) ui.warn(message);
-    else process.stdout.write(`${message}\n`);
-    return;
-  }
   if (result.status === "restart-scheduled") {
     const message = cliText(
       "Agent Bot server: safe restart scheduled to load the current version.",
@@ -2264,6 +2262,7 @@ function printInitializationServerResult(result: InitCommandResult["server"], ui
     ui.success(result.status === "already-running"
       ? cliText("Agent Bot server is already running.", "Agent Bot 服务已在运行。")
       : cliText("Agent Bot server started.", "Agent Bot 服务已启动。"));
+    if (result.feishuFailed) ui.warn(feishuConnectionWarning());
   } else {
     printServerStartResult(result);
   }
@@ -2304,6 +2303,7 @@ function printServerStartResult(result: ServerStartResult): void {
       ? cliText("Agent Bot server is already running.\n", "Agent Bot 服务已在运行。\n")
       : cliText("Agent Bot server started.\n", "Agent Bot 服务已启动。\n"),
   );
+  if (result.feishuFailed) process.stderr.write(`${feishuConnectionWarning()}\n`);
 }
 
 function printFeishuVerification(challenge: FeishuAppRegistrationChallenge, ui: InitUi): void {

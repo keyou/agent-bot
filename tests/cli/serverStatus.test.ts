@@ -5,6 +5,13 @@ import {
 } from "../../src/cli/serverStatus.js";
 
 describe("server status output", () => {
+  test("warns about exhausted startup attempts only when local services are ready", () => {
+    const status = { ready: true, feishu: { enabled: true, state: "failed" } };
+    expect(formatServerStatus(status, "zh")).toContain("警告：飞书未连接");
+    expect(formatServerStatus(status, "en")).toContain("agentbot server restart");
+    expect(formatServerStatus({ ...status, ready: false }, "en")).not.toContain("Warning");
+    expect(formatServerStatus({ feishu: { enabled: false, state: "disabled" } }, "en")).not.toContain("Warning");
+  });
   test("reports terminal sessions separately from running Agent tasks", () => {
     const output = formatServerStatus({ activity: { runningSessions: 0, activeTerminals: 2 } }, "en");
     expect(output).toContain("Running tasks: 0");
@@ -63,7 +70,7 @@ describe("server status output", () => {
       safeRestartScheduled: false,
     }, "zh");
 
-    expect(output).toContain("Agent Bot 服务：正在启动（连接飞书中）");
+    expect(output).toContain("Agent Bot 服务：正在启动");
     expect(output).toContain("飞书 App ID：cli_profile");
     expect(output).toContain("Supervisor：已启用");
     expect(output).toContain("Agent 进程：-");

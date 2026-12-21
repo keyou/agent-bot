@@ -6,6 +6,7 @@ import { LocalControlServer } from "../../src/cli/LocalControlServer.js";
 import {
   isServerReachable,
   isServerRunning,
+  readServerReadiness,
   sendControlRequest,
 } from "../../src/cli/LocalControlClient.js";
 import { controlEndpoint } from "../../src/cli/controlProtocol.js";
@@ -17,6 +18,20 @@ afterEach(async () => {
 });
 
 describe("local CLI control", () => {
+  test("separates a failed Feishu connection from local readiness", async () => {
+    const endpoint = controlEndpoint(path.join(os.tmpdir(), `agent-bot-control-${process.pid}-feishu.sqlite`));
+    let ready = false;
+    const server = new LocalControlServer(endpoint, async () => ({
+      ok: true, data: { ready, feishu: { enabled: true, state: "failed" } },
+    }));
+    servers.push(server);
+    await server.start();
+    await expect(readServerReadiness(endpoint)).resolves.toBeUndefined();
+    ready = true;
+    await expect(readServerReadiness(endpoint)).resolves.toEqual({ feishuFailed: true });
+    await expect(isServerRunning(endpoint)).resolves.toBe(true);
+  });
+
   test("uses a stable endpoint for one state database", () => {
     const sqlitePath = path.join(os.tmpdir(), "agent-bot-control", "state.sqlite");
     const endpoint = controlEndpoint(sqlitePath);
