@@ -1,0 +1,113 @@
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { WebSocket } from "ws";
+import { z } from "zod";
+import type { importJWK } from "jose";
+import { DeviceCredentialStore, signDeviceProof, type DeviceCredential } from "./DeviceCredentialStore.js";
+import { LocalWorkspaceBridge } from "./LocalWorkspaceBridge.js";
+import { MultiplexPeer } from "../protocol/MultiplexPeer.js";
+import { RtcHost } from "./RtcHost.js";
+import type { RemoteRequestRegistry } from "./RemoteRequestRegistry.js";
+import { DEVICE_LEASE_MS, MAX_FRAME_BYTES, WORKSPACE_PROTOCOL_VERSION } from "../protocol/WorkspaceProtocol.js";
+import { requireSecureUrl } from "../cloud/HttpSecurity.js";
+import { verifyDeviceCredential } from "./DeviceStatus.js";
+import { isDeviceCredentialInvalidated } from "../protocol/DeviceStatusProtocol.js";
+import { reconnectDelay, retryAfterMs } from '../protocol/RetryPolicy.js';
+
+const challenge = z.object({ type: z.literal("challenge"), nonce: z.string().min(32).max(128), protocol: z.literal(WORKSPACE_PROTOCOL_VERSION) }).strict();
+const ready = z.object({ type: z.literal("ready"), protocol: z.literal(WORKSPACE_PROTOCOL_VERSION), capabilities: z.array(z.string()).max(64) }).strict();
+export interface DeviceClientOptions {
+  credentials: DeviceCredentialStore; profileId: string; target: URL; basePath: string; registry: RemoteRequestRegistry;
+  development?: boolean;
+  onStatus?(status: "connecting" | "online" | "offline" | "stopped" | "revoked" | "account_disabled"): void;
+  onError?(error: unknown): void;
+}
+/** The host dials out. Reconnection restores transport only, never application requests. */
+export class DeviceClient {
+  private readonly abort = new AbortController();
+  private socket?: WebSocket;
+  private peer?: MultiplexPeer;
+  private bridge?: LocalWorkspaceBridge;
+  private rtc?: RtcHost;
+  private running?: Promise<void>;
+  private serverDelay = 0;
+  constructor(private readonly options: DeviceClientOptions) {}
+  async start(): Promise<void> {
+    if (this.running) return;
+    const identity = await this.options.credentials.load();
+    if (identity.credential.profileId !== this.options.profileId) throw new Error("This device registration belongs to another Profile.");
+    requireSecureUrl(identity.credential.origin, this.options.development);
+    this.running = this.run(identity.credential, identity.key).catch(error => { if (!this.abort.signal.aborted) this.options.onError?.(error); });
+  }
+  private async run(credential: DeviceCredential, key: Awaited<ReturnType<typeof importJWK>>): Promise<void> {
+    let failures = 0;
+    while (!this.abort.signal.aborted) {
+      this.options.onStatus?.("connecting");
+      let onlineAt = 0;
+      this.serverDelay = 0;
+      try {
+        const verification = await verifyDeviceCredential({ credential, key }, { development: this.options.development, signal: this.abort.signal });
+        if (verification.valid === null) this.serverDelay = verification.retryAfterMs ?? 0;
+        if (isDeviceCredentialInvalidated(verification.status)) {
+          this.options.onStatus?.("revoked");
+          return;
+        }
+        if (verification.status === "valid") await this.connect(credential, key, () => { onlineAt = Date.now(); this.options.onStatus?.("online"); });
+        else if (verification.status === "account_disabled") this.options.onStatus?.("account_disabled");
+        else if (verification.valid === null) this.options.onError?.(new Error(verification.message));
+      } catch (error) { if (!this.abort.signal.aborted) this.options.onError?.(error); }
+      finally {
+        this.rtc?.close(); this.rtc = undefined;
+        this.peer?.close(); this.peer = undefined; this.socket?.terminate(); this.socket = undefined;
+        this.bridge?.close(); this.bridge = undefined;
+      }
+      if (this.abort.signal.aborted) break;
+      this.options.onStatus?.("offline");
+      failures = onlineAt && Date.now() - onlineAt > 30_000 ? 0 : Math.min(failures + 1, 6);
+      await delay(reconnectDelay(failures, this.serverDelay), undefined, { signal: this.abort.signal }).catch(() => undefined);
+    }
+    this.options.onStatus?.("stopped");
+  }
+  private async connect(credential: DeviceCredential, key: Awaited<ReturnType<typeof importJWK>>, online: () => void): Promise<void> {
+    const url = new URL("/device/connect", credential.origin); url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const socket = this.socket = new WebSocket(url, { maxPayload: MAX_FRAME_BYTES, perMessageDeflate: false, handshakeTimeout: 10_000 });
+    socket.on("error", () => undefined);
+    socket.once('unexpected-response', (_request, response) => {
+      this.serverDelay = retryAfterMs(typeof response.headers['retry-after'] === 'string' ? response.headers['retry-after'] : undefined);
+      response.resume(); socket.terminate();
+    });
+    const disconnected = new AbortController();
+    socket.once("close", () => disconnected.abort(new Error("Cloud device connection closed.")));
+    const handshake = AbortSignal.any([this.abort.signal, disconnected.signal, AbortSignal.timeout(12_000)]);
+    const first = once(socket, "message", { signal: handshake });
+    void first.catch(() => undefined);
+    await once(socket, "open", { signal: handshake });
+    const [bytes] = await first;
+    const value = challenge.parse(JSON.parse(String(bytes)));
+    const proof = await signDeviceProof(key, credential.origin + "/device/connect", credential.deviceId, value.nonce);
+    const authenticated = once(socket, "message", { signal: handshake });
+    socket.send(JSON.stringify({ type: "authenticate", protocol: WORKSPACE_PROTOCOL_VERSION, deviceId: credential.deviceId, proof }));
+    const [confirmation] = await authenticated;
+    ready.parse(JSON.parse(String(confirmation)));
+    const bridge = this.bridge = new LocalWorkspaceBridge(this.options.target, this.options.basePath, this.options.registry,
+      { origin: credential.origin, accountId: credential.accountId, profileId: credential.profileId,
+        prefix: "/api/devices/" + credential.deviceId + "/profiles/" + encodeURIComponent(credential.profileId) });
+    let leaseUntil = Date.now() + DEVICE_LEASE_MS;
+    const lease = setInterval(() => { if (Date.now() >= leaseUntil) { this.rtc?.close(); bridge.close(); socket.terminate(); } }, 1000); lease.unref();
+    socket.on("ping", () => { leaseUntil = Date.now() + DEVICE_LEASE_MS; });
+    const rtc = this.rtc = new RtcHost(stream => {
+      if (Date.now() >= leaseUntil) throw new Error("Cloud authorization lease expired.");
+      return bridge.dispatch(stream);
+    });
+    this.peer = new MultiplexPeer(socket, stream => stream.metadata.kind === "http" && stream.metadata.method === "POST"
+      && stream.metadata.path === "/connection/offer" ? rtc.offer(stream) : bridge.dispatch(stream),
+      (id, expiresAt) => { rtc.revokeSession(id); bridge.revokeSession(id, expiresAt); });
+    online();
+    try { await once(socket, "close", { signal: this.abort.signal }); }
+    finally { clearInterval(lease); }
+  }
+  async close(): Promise<void> {
+    this.abort.abort(); this.rtc?.close(); this.peer?.close(); this.socket?.terminate(); this.bridge?.close();
+    await this.running;
+  }
+}

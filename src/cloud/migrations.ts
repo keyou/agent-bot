@@ -1,0 +1,145 @@
+import type Database from "better-sqlite3";
+
+/** Cloud databases are upgraded atomically and never opened by an older schema. */
+export function migrateCloudDatabase(db: Database.Database): void {
+  const foreignKeys = db.pragma("foreign_keys", { simple: true });
+  db.pragma("foreign_keys = OFF");
+  try { db.transaction(() => {
+    db.exec("CREATE TABLE IF NOT EXISTS cloud_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
+    const current = (db.prepare("SELECT MAX(version) AS version FROM cloud_migrations").get() as { version: number | null }).version ?? 0;
+    if (current > 7) throw new Error("This cloud database requires a newer Agent Bot version.");
+    if (current < 1) { db.exec(`
+      CREATE TABLE IF NOT EXISTS cloud_accounts (
+        id TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(issuer, subject)
+      );
+      CREATE TABLE IF NOT EXISTS cloud_sessions (
+        token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES cloud_accounts(id), expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS cloud_sessions_expiry ON cloud_sessions(expires_at);
+      CREATE TABLE IF NOT EXISTS oidc_transactions (
+        state_hash TEXT PRIMARY KEY, binding_hash TEXT NOT NULL, verifier TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS device_pairings (
+        code_hash TEXT PRIMARY KEY, user_code TEXT NOT NULL UNIQUE, public_key TEXT NOT NULL, thumbprint TEXT NOT NULL,
+        profile_id TEXT NOT NULL, name TEXT NOT NULL, expires_at INTEGER NOT NULL, approved_by TEXT REFERENCES cloud_accounts(id), consumed_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS cloud_devices (
+        id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES cloud_accounts(id), profile_id TEXT NOT NULL, name TEXT NOT NULL,
+        public_key TEXT NOT NULL, thumbprint TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, revoked_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS cloud_devices_account ON cloud_devices(account_id);
+      CREATE TABLE IF NOT EXISTS cloud_audit (
+        id INTEGER PRIMARY KEY, at INTEGER NOT NULL, account_id TEXT, action TEXT NOT NULL, resource_id TEXT
+      );
+    `);
+    db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (1, ?)").run(Date.now()); }
+    if (current < 2) {
+      db.exec(`
+        CREATE TABLE native_logins (
+          request_hash TEXT PRIMARY KEY, public_key TEXT NOT NULL, thumbprint TEXT NOT NULL,
+          profile_id TEXT NOT NULL, name TEXT NOT NULL, redirect_uri TEXT NOT NULL, state TEXT NOT NULL,
+          code_challenge TEXT NOT NULL, expires_at INTEGER NOT NULL,
+          account_id TEXT REFERENCES cloud_accounts(id), session_hash TEXT,
+          code_hash TEXT UNIQUE, code_expires_at INTEGER, grant_hash TEXT UNIQUE, grant_expires_at INTEGER,
+          denied_at INTEGER, consumed_at INTEGER
+        );
+        CREATE INDEX native_logins_expiry ON native_logins(expires_at);
+        CREATE TABLE password_accounts (
+          username TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE REFERENCES cloud_accounts(id),
+          password_hash TEXT NOT NULL, recovery_hash TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+      `);
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (2, ?)").run(Date.now());
+    }
+    if (current < 3) {
+      db.exec(`
+        CREATE TABLE device_authorizations (
+          request_hash TEXT PRIMARY KEY, device_code_hash TEXT NOT NULL UNIQUE,
+          public_key TEXT NOT NULL, thumbprint TEXT NOT NULL, profile_id TEXT NOT NULL, name TEXT NOT NULL,
+          expires_at INTEGER NOT NULL, account_id TEXT REFERENCES cloud_accounts(id), session_hash TEXT,
+          denied_at INTEGER, device_id TEXT REFERENCES cloud_devices(id), last_poll_at INTEGER,
+          selected_flow TEXT CHECK (selected_flow IN ('device', 'callback')),
+          redirect_uri TEXT, state TEXT, code_challenge TEXT, code_hash TEXT UNIQUE, code_expires_at INTEGER,
+          grant_hash TEXT UNIQUE, grant_expires_at INTEGER,
+          poll_interval INTEGER NOT NULL DEFAULT 5000
+        );
+        CREATE INDEX device_authorizations_expiry ON device_authorizations(expires_at);
+      `);
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (3, ?)").run(Date.now());
+    }
+    if (current < 4) {
+      db.exec(`
+        ALTER TABLE cloud_accounts ADD COLUMN email TEXT;
+        ALTER TABLE cloud_accounts ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE cloud_accounts ADD COLUMN avatar BLOB;
+        ALTER TABLE cloud_accounts ADD COLUMN disabled_at INTEGER;
+        ALTER TABLE cloud_accounts ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+        CREATE UNIQUE INDEX cloud_accounts_email ON cloud_accounts(email) WHERE email IS NOT NULL;
+        CREATE TABLE account_identities (
+          provider TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL,
+          account_id TEXT NOT NULL REFERENCES cloud_accounts(id), created_at INTEGER NOT NULL,
+          PRIMARY KEY(provider, issuer, subject)
+        );
+        INSERT INTO account_identities SELECT CASE WHEN issuer = 'urn:agentbot:accounts' THEN 'password' ELSE 'oidc' END, issuer, subject, id, 0 FROM cloud_accounts;
+        UPDATE cloud_accounts SET email = lower((SELECT username FROM password_accounts WHERE account_id = cloud_accounts.id))
+          WHERE id IN (SELECT account_id FROM password_accounts WHERE username LIKE '%@%');
+        CREATE TABLE registration_policy (id INTEGER PRIMARY KEY CHECK(id = 1), registration TEXT NOT NULL CHECK(registration IN ('open', 'closed')), invitations INTEGER NOT NULL, maintenance INTEGER NOT NULL DEFAULT 0);
+        ALTER TABLE oidc_transactions ADD COLUMN invitation_hash TEXT;
+        ALTER TABLE cloud_audit ADD COLUMN actor TEXT;
+      `);
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (4, ?)").run(Date.now());
+    }
+    if (current < 5) {
+      db.exec(`
+        CREATE TABLE account_emails (
+          email TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES cloud_accounts(id),
+          verified INTEGER NOT NULL DEFAULT 0, is_primary INTEGER NOT NULL DEFAULT 0,
+          login_enabled INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX account_emails_primary ON account_emails(account_id) WHERE is_primary = 1;
+        CREATE INDEX account_emails_account ON account_emails(account_id);
+        INSERT INTO account_emails SELECT email, id, email_verified, 1, EXISTS(SELECT 1 FROM password_accounts WHERE account_id = cloud_accounts.id), created_at FROM cloud_accounts WHERE email IS NOT NULL;
+        CREATE INDEX account_identities_account ON account_identities(account_id);
+        CREATE TABLE cloud_accounts_next (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar BLOB, disabled_at INTEGER, created_at INTEGER NOT NULL
+        );
+        INSERT INTO cloud_accounts_next SELECT id, name, avatar, disabled_at, created_at FROM cloud_accounts;
+        DROP TABLE cloud_accounts;
+        ALTER TABLE cloud_accounts_next RENAME TO cloud_accounts;
+        CREATE TABLE password_credentials (
+          account_id TEXT PRIMARY KEY REFERENCES cloud_accounts(id), password_hash TEXT NOT NULL,
+          recovery_hash TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+        INSERT INTO password_credentials SELECT account_id, password_hash, recovery_hash, created_at FROM password_accounts;
+        DROP TABLE password_accounts;
+        ALTER TABLE oidc_transactions ADD COLUMN link_account_id TEXT REFERENCES cloud_accounts(id);
+        ALTER TABLE oidc_transactions ADD COLUMN link_session_hash TEXT;
+      `);
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (5, ?)").run(Date.now());
+    }
+    if (current < 6) {
+      db.exec(`
+        DROP TABLE IF EXISTS account_invitations;
+        CREATE TABLE account_invitations (
+          id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, created_by TEXT REFERENCES cloud_accounts(id),
+          admin_actor TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER,
+          max_uses INTEGER NOT NULL DEFAULT 100 CHECK(max_uses > 0),
+          used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count >= 0 AND used_count <= max_uses)
+        );
+        CREATE INDEX invitations_creator ON account_invitations(created_by, created_at);
+        CREATE TABLE invitation_registrations (
+          account_id TEXT PRIMARY KEY REFERENCES cloud_accounts(id),
+          invitation_id TEXT NOT NULL REFERENCES account_invitations(id), registered_at INTEGER NOT NULL
+        );
+        CREATE INDEX invitation_registrations_invite ON invitation_registrations(invitation_id, registered_at DESC, account_id);
+      `);
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (6, ?)").run(Date.now());
+    }
+    if (current < 7) {
+      db.exec("ALTER TABLE account_invitations ADD COLUMN code_cipher TEXT; ALTER TABLE account_invitations ADD COLUMN display_token_hash TEXT;");
+      db.exec("CREATE UNIQUE INDEX invitations_display_token ON account_invitations(display_token_hash) WHERE display_token_hash IS NOT NULL");
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (7, ?)").run(Date.now());
+    }
+    if ((db.pragma("foreign_key_check") as unknown[]).length) throw new Error("Cloud database migration would break account references.");
+  }).immediate(); } finally { db.pragma("foreign_keys = " + (foreignKeys ? "ON" : "OFF")); }
+}

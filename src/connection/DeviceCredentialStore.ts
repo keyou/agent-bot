@@ -1,0 +1,141 @@
+import { spawn } from "node:child_process";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
+import fs from "node:fs/promises";
+import syncFs from "node:fs";
+import path from "node:path";
+import Database from "better-sqlite3";
+import { exportJWK, importJWK, SignJWT, type JWK } from "jose";
+import { z } from "zod";
+import { devicePublicKeySchema } from "../cloud/DeviceProof.js";
+import { requireSecureUrl } from "../cloud/HttpSecurity.js";
+
+const credentialSchema = z.object({ version: z.literal(1), origin: z.string().url(), deviceId: z.uuid(), accountId: z.uuid(),
+  profileId: z.string().min(1), name: z.string(), publicKey: devicePublicKeySchema, protectedKey: z.string().min(1),
+  protection: z.enum(["windows-dpapi", "posix-owner"]) }).strict();
+export type DeviceCredential = z.infer<typeof credentialSchema>;
+
+async function dpapi(input: Buffer, decrypt: boolean): Promise<Buffer> {
+  const operation = decrypt ? "Unprotect" : "Protect";
+  const script = "Add-Type -AssemblyName System.Security; $inputBytes = [Convert]::FromBase64String([Console]::In.ReadToEnd()); "
+    + "$outputBytes = [Security.Cryptography.ProtectedData]::" + operation
+    + "($inputBytes, [Text.Encoding]::UTF8.GetBytes('AgentBot device key v1'), [Security.Cryptography.DataProtectionScope]::CurrentUser); "
+    + "[Console]::Out.Write([Convert]::ToBase64String($outputBytes))";
+  return new Promise((resolve, reject) => {
+    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const chunks: Buffer[] = []; let bytes = 0;
+    const timer = setTimeout(() => { child.kill(); reject(new Error("OS key protection timed out.")); }, 15_000);
+    child.stdout.on("data", (chunk: Buffer) => { bytes += chunk.length; if (bytes <= 16_384) chunks.push(chunk); else child.kill(); });
+    child.stderr.resume();
+    child.once("error", error => { clearTimeout(timer); reject(error); });
+    child.once("exit", code => {
+      clearTimeout(timer);
+      if (code !== 0 || bytes > 16_384) reject(new Error("OS key protection failed."));
+      else resolve(Buffer.from(Buffer.concat(chunks).toString("utf8").trim(), "base64"));
+    });
+    child.stdin.end(input.toString("base64"));
+  });
+}
+
+export class DeviceCredentialStore {
+  constructor(readonly filename: string) {}
+  private async checkDirectory(): Promise<void> {
+    if (process.platform === "win32") return;
+    const directory = await fs.lstat(path.dirname(this.filename));
+    if (!directory.isDirectory() || directory.uid !== process.getuid?.() || (directory.mode & 0o077) !== 0) {
+      throw new Error("Device credential directory must be owned by the current user with mode 0700.");
+    }
+  }
+  async exists(): Promise<boolean> {
+    try { await fs.access(this.filename); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  }
+  async load(): Promise<{ credential: DeviceCredential; key: Awaited<ReturnType<typeof importJWK>> }> {
+    await this.checkDirectory();
+    const stat = await fs.lstat(this.filename);
+    if (!stat.isFile()) throw new Error("Device credential must be a regular file.");
+    if (process.platform !== "win32" && ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.())) throw new Error("Device credential must be owned by the current user with mode 0600.");
+    const credential = credentialSchema.parse(JSON.parse(await fs.readFile(this.filename, "utf8")));
+    const encrypted = Buffer.from(credential.protectedKey, "base64");
+    if ((process.platform === "win32") !== (credential.protection === "windows-dpapi")) throw new Error("Device key protection does not match this operating system.");
+    const bytes = credential.protection === "windows-dpapi" ? await dpapi(encrypted, true) : encrypted;
+    try {
+      const jwk = JSON.parse(bytes.toString("utf8")) as JWK;
+      if (jwk.x !== credential.publicKey.x || jwk.y !== credential.publicKey.y || jwk.crv !== "P-256" || jwk.kty !== "EC" || !jwk.d) throw new Error("Device key does not match its registration.");
+      return { credential, key: await importJWK(jwk, "ES256") };
+    } finally { bytes.fill(0); }
+  }
+  async save(input: Omit<DeviceCredential, "version" | "protectedKey" | "protection">, key: Awaited<ReturnType<typeof importJWK>>, development = false, previous?: DeviceCredential): Promise<void> {
+    requireSecureUrl(input.origin, development);
+    const directory = path.dirname(this.filename);
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      const stat = await fs.lstat(directory);
+      if (!stat.isDirectory() || stat.uid !== process.getuid?.()) throw new Error("Device credential directory must be owned by the current user.");
+      await fs.chmod(directory, 0o700);
+    }
+    await this.checkDirectory();
+    const raw = Buffer.from(JSON.stringify(await exportJWK(key)));
+    try {
+      const protectedKey = process.platform === "win32" ? await dpapi(raw, false) : raw;
+      const record = credentialSchema.parse({ ...input, version: 1, protection: process.platform === "win32" ? "windows-dpapi" : "posix-owner", protectedKey: protectedKey.toString("base64") });
+      this.mutate(() => {
+        if (!previous) { syncFs.writeFileSync(this.filename, JSON.stringify(record), { flag: "wx", mode: 0o600 }); return; }
+        if (!this.matches(previous)) throw new Error("Device credentials changed while login was pending. Start login again.");
+        const temporary = this.filename + "." + randomBytes(12).toString("hex") + ".tmp";
+        try {
+          syncFs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600, flush: true });
+          syncFs.renameSync(temporary, this.filename);
+        } finally { syncFs.rmSync(temporary, { force: true }); }
+      });
+    } finally { raw.fill(0); }
+  }
+  async remove(expected: DeviceCredential): Promise<boolean> {
+    await this.checkDirectory();
+    return this.mutate(() => {
+      if (!this.matches(expected)) return false;
+      syncFs.unlinkSync(this.filename);
+      return true;
+    });
+  }
+  async isCurrent(expected: DeviceCredential): Promise<boolean> {
+    await this.checkDirectory();
+    return this.mutate(() => this.matches(expected));
+  }
+  private matches(expected: DeviceCredential): boolean {
+    let current: DeviceCredential;
+    try {
+      if (!syncFs.lstatSync(this.filename).isFile()) throw new Error("Device credential must be a regular file.");
+      current = credentialSchema.parse(JSON.parse(syncFs.readFileSync(this.filename, "utf8")));
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+    return current.origin === expected.origin && current.deviceId === expected.deviceId && current.accountId === expected.accountId
+      && current.profileId === expected.profileId && current.publicKey.x === expected.publicKey.x && current.publicKey.y === expected.publicKey.y
+      && current.protectedKey === expected.protectedKey;
+  }
+  async clear(): Promise<void> {
+    if (!await this.exists()) return;
+    await this.checkDirectory();
+    this.mutate(() => {
+      try { syncFs.unlinkSync(this.filename); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    });
+  }
+  private mutate<T>(operation: () => T): T {
+    // SQLite serializes CLI/worker file mutations and releases the lock if a process crashes.
+    const lockPath = this.filename + ".lock.sqlite";
+    syncFs.closeSync(syncFs.openSync(lockPath, "a", 0o600));
+    const stat = syncFs.lstatSync(lockPath);
+    if (!stat.isFile() || (process.platform !== "win32" && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0))) {
+      throw new Error("Device credential lock must be a private regular file.");
+    }
+    const db = new Database(lockPath, { timeout: 5000 });
+    try { return db.transaction(operation).immediate(); } finally { db.close(); }
+  }
+}
+export function generateDeviceKey(): { publicKey: JWK; privateKey: JWK } {
+  const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  return { publicKey: key.publicKey.export({ format: "jwk" }), privateKey: key.privateKey.export({ format: "jwk" }) };
+}
+export async function signDeviceProof(key: Awaited<ReturnType<typeof importJWK>>, audience: string, subject: string, nonce: string): Promise<string> {
+  return new SignJWT({ nonce }).setProtectedHeader({ alg: "ES256", typ: "agentbot-device-proof+jwt" })
+    .setAudience(audience).setSubject(subject).setJti(randomBytes(16).toString("base64url"))
+    .setIssuedAt().setExpirationTime("60s").sign(key);
+}

@@ -1,0 +1,11 @@
+{
+  admin off
+}
+http://127.0.0.1:9090 {
+  respond /gateway-health "ready" 200
+}
+https://workspace.example.com {
+  reverse_proxy 127.0.0.1:8787 {
+    flush_interval -1
+  }
+}

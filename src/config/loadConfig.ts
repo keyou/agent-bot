@@ -31,15 +31,21 @@ updates:
 
 terminal:
   enabled: true
-  # Shared Workspace / Terminal password, configurable in /settings > Advanced.
-  # With the public default, Workspace (including its embedded terminal) is open to anyone who can reach it.
-  # password: "123456" # Default when omitted.
+  # Direct access follows fileViewer.directAccess; cloud connections require account/device authorization.
+
+connection:
+  # Paired device connects outward to the cloud after startup.
+  enabled: true
+  # Development allows HTTP only for loopback cloud test services.
+  development: false
 
 fileViewer:
   enabled: true
-  # Use 0.0.0.0 to accept LAN connections and automatically prefer
-  # wired, Wi-Fi, other physical, then VPN addresses in generated links.
+  # Bind address and account-free client access are configured independently.
   host: "127.0.0.1"
+  directAccess:
+    # Physical client IP/CIDR ranges. [] disables direct access; 0.0.0.0/0 allows all IPv4.
+    allowFrom: ["127.0.0.0/8", "::1/128"]
   # 0 selects a free port once and reuses it for this Profile.
   port: 0
   # Overrides the automatically selected URL for domains or reverse proxies.

@@ -1,0 +1,13 @@
+# Use a different hostname from the public cloud, not just a different port.
+origin: https://admin.example.com
+cloudOrigin: https://workspace.example.com
+host: 127.0.0.1
+port: 8791
+sqlitePath: ./data/admin.sqlite
+signingKey: ./secrets/admin-private.pem
+encryptionKey: ./secrets/admin-encryption-key
+managementUrl: http://127.0.0.1:8790
+# Generate ES256 PKCS8/SPKI keys and a 32-byte base64url encryption key in a
+# private directory. Only the public SPKI file belongs in cloud configuration.
+# agentbot admin bootstrap --settings admin.yaml --email admin@example.com --output private/admin-login.json
+# agentbot admin serve --settings admin.yaml

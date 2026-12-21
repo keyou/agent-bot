@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DEFAULT_LOG_PATH, DEFAULT_SQLITE_PATH } from "./paths.js";
+import { isIpRange, LOOPBACK_NETWORKS } from "../utils/IpAllowList.js";
 
 const envRecordSchema = z.record(z.string(), z.string()).default({});
 
@@ -56,15 +57,11 @@ export const agentConfigSchema = z.object({
   defaults: agentExecutionDefaultsSchema,
 });
 
-export const terminalPasswordSchema = z.string().min(1).max(256)
-  .refine((value) => !/[\r\n\0]/u.test(value), "Terminal password cannot contain line breaks or null characters.");
-export const DEFAULT_TERMINAL_PASSWORD = "123456";
-
 export const appConfigSchema = z.object({
+  connection: z.object({ enabled: z.boolean().default(true), development: z.boolean().default(false) }).optional(),
   terminal: z.object({
     enabled: z.boolean().default(true),
-    password: terminalPasswordSchema.default(DEFAULT_TERMINAL_PASSWORD),
-  }).default({ enabled: true, password: DEFAULT_TERMINAL_PASSWORD }),
+  }).default({ enabled: true }),
   updates: z.object({ enabled: z.boolean().default(true) }).default({ enabled: true }),
   console: z
     .object({
@@ -75,6 +72,9 @@ export const appConfigSchema = z.object({
     enabled: z.boolean().default(true),
     host: z.string().min(1).default("127.0.0.1"),
     port: z.number().int().min(0).max(65_535).default(0),
+    directAccess: z.object({
+      allowFrom: z.array(z.string().refine(isIpRange, "Expected an IP address or CIDR network.")).max(128).default([...LOOPBACK_NETWORKS]),
+    }).strict().optional(),
     publicBaseUrl: z.string().url().refine(
       (value) => ["http:", "https:"].includes(new URL(value).protocol),
       "fileViewer.publicBaseUrl must use http or https.",
@@ -89,7 +89,7 @@ export const appConfigSchema = z.object({
     respondToAllGroupMessages: z.boolean().default(true),
     groupNameFormat: groupNameFormatSchema,
     useConsoleWhenMissingCredentials: z.boolean().default(false),
-  }),
+  }).prefault({}),
   agents: z.record(z.string().min(1), agentConfigSchema).refine(
     (agents) => Object.keys(agents).length > 0,
     "At least one agent must be configured.",

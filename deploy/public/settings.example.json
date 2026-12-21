@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "project": "agentbot-public",
+  "origin": "https://106.15.74.192",
+  "bindAddress": "0.0.0.0",
+  "tls": { "mode": "acme", "staging": false },
+  "admin": { "port": 9444, "email": "admin@example.com", "allowServiceRestart": true, "sshUsers": ["admin"] },
+  "accounts": { "enabled": true, "registration": "open", "invitations": true },
+  "recovery": { "handshakesPerSecond": 20, "handshakeBurst": 20, "maxConcurrentHandshakes": 32, "requestsPerSecond": 100, "requestBurst": 100 },
+  "webrtc": {
+    "enabled": true, "policy": "all", "stunUrls": [],
+    "turn": {
+      "mode": "embedded", "publicAddress": "106.15.74.192", "relayAddress": "172.24.11.128",
+      "port": 3478, "minPort": 49160, "maxPort": 49179,
+      "ttlSeconds": 600, "userQuota": 4, "totalQuota": 100, "maxBytesPerSecond": 8388608
+    }
+  },
+  "resources": { "cloudMiB": 256, "adminMiB": 192, "gatewayMiB": 128, "turnMiB": 64, "pids": 128 },
+  "logs": { "maxSizeMiB": 10, "maxFiles": 3 }
+}

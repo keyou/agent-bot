@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isMap, parseDocument } from "yaml";
 import { z } from "zod";
-import { appConfigSchema, DEFAULT_TERMINAL_PASSWORD, terminalPasswordSchema, type AppConfig } from "./schema.js";
+import { appConfigSchema, type AppConfig } from "./schema.js";
 import type { ModelListResult, ModelProviderOption } from "../runtime/types.js";
 
 export interface SettingsCatalog extends ModelListResult {
@@ -240,7 +240,6 @@ function fieldsFor(
       return [
         bool("console", "本地控制台", ["console", "enabled"]),
         bool("terminal", "网页终端", ["terminal", "enabled"]),
-        field("terminalPassword", "工作台 / 终端密码", ["terminal", "password"], "secret", DEFAULT_TERMINAL_PASSWORD, terminalPasswordSchema),
         bool("preview", "文件与 Turn 预览", ["fileViewer", "enabled"]),
         field(
           "host",

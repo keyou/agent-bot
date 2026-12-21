@@ -1,0 +1,20 @@
+import { z } from 'zod';
+
+// API compatibility evolves independently from the device wire format and package releases.
+export const WORKSPACE_API_VERSION = 1;
+export const WORKSPACE_REQUIRED_CAPABILITIES = ['tasks', 'files', 'terminal', 'schedules', 'events', 'cancellation', 'flow-control'] as const;
+export const WORKSPACE_API_HEADER = 'x-workspace-protocol';
+
+// Additive fields and unknown capabilities are allowed within a protocol major.
+export const workspaceDescriptorSchema = z.object({
+  version: z.int().positive(),
+  capabilities: z.array(z.string().min(1).max(100)).max(128),
+  basePath: z.string().max(2048).refine(value => value === '' || value.startsWith('/') && !value.startsWith('//') && !/[?#]/u.test(value) && !value.endsWith('/')),
+  resourceOrigin: z.url().refine(value => {
+    try {
+      const url = new URL(value);
+      return ['http:', 'https:'].includes(url.protocol) && url.origin === value;
+    } catch { return false; }
+  }),
+  host: z.object({ version: z.string().min(1).max(100), instance: z.string().min(1).max(100) }).optional(),
+});

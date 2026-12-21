@@ -1,0 +1,17 @@
+.git
+.agents
+.worktrees
+.tmp
+node_modules
+dist
+.env
+.env.*
+!.env.example
+config.yaml
+data
+logs
+*.tgz
+*.sqlite*
+*.pem
+*.key
+tests

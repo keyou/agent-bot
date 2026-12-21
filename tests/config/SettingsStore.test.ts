@@ -73,32 +73,13 @@ afterEach(() => {
 });
 
 describe("SettingsStore", () => {
-  test("saves the shared Workspace and Terminal password without exposing it or overwriting it on blank saves", () => {
+  test("does not expose or allow editing the retired shared terminal password", () => {
     const f = fixture();
-    const initial = f.store.read("services");
-    expect(initial.fields.find((field) => field.name === "terminalPassword")).toMatchObject({ label: "工作台 / 终端密码" });
-    expect(initial.values.terminalPassword).toBe("");
-    expect(initial.pendingRestart).toBe(false);
-    const password = " custom terminal pass ";
-    const saved = f.store.saveField("services", undefined, "terminalPassword", initial.fieldRevisions.terminalPassword, password);
-    expect(parse(f.read()).terminal.password).toBe(password);
-    expect(saved.values.terminalPassword).toBe("");
-    expect(JSON.stringify(saved)).not.toContain(password);
-    expect(saved.pendingRestart).toBe(true);
-    const previous = f.read();
-    f.store.saveField("services", undefined, "terminalPassword", saved.fieldRevisions.terminalPassword, "");
-    expect(f.read()).toBe(previous);
-    f.store.saveField("services", undefined, "logLevel", saved.fieldRevisions.logLevel, "warn");
-    expect(parse(f.read()).terminal.password).toBe(password);
-    expect(() => f.store.saveField("services", undefined, "terminalPassword", initial.fieldRevisions.terminalPassword, "new-value")).toThrow("已变化");
-  });
-
-  test.each(["bad\npassword", "bad\0password", "a".repeat(257)])("rejects invalid terminal passwords without saving or echoing their contents", (password) => {
-    const f = fixture();
-    const view = f.store.read("services");
-    const previous = f.read();
-    expect(() => f.store.saveField("services", undefined, "terminalPassword", view.fieldRevisions.terminalPassword, password)).toThrow("配置项无效");
-    expect(f.read()).toBe(previous);
+    const view = f.store.read("services"), before = f.read();
+    expect(view.fields.some(field => field.name === "terminalPassword")).toBe(false);
+    expect(view.values).not.toHaveProperty("terminalPassword");
+    expect(() => f.store.saveField("services", undefined, "terminalPassword", undefined, "legacy")).toThrow();
+    expect(f.read()).toBe(before);
   });
 
   test("reads only allowlisted fields with defaults and no credentials", () => {
@@ -140,7 +121,6 @@ describe("SettingsStore", () => {
     expect(f.store.read("services").fields.map((entry) => entry.name)).toEqual([
       "console",
       "terminal",
-      "terminalPassword",
       "preview",
       "host",
       "port",
@@ -151,7 +131,7 @@ describe("SettingsStore", () => {
         .read(section, "codex")
         .fields.map((entry) => entry.path.join(".")),
     );
-    expect(paths).toHaveLength(17);
+    expect(paths).toHaveLength(16);
     expect(paths).not.toContain("fileViewer.publicBaseUrl");
     expect(paths).not.toContain("agents.codex.defaults.modelProvider");
     expect(paths).not.toContain("feishu.thinkingCardLayout");

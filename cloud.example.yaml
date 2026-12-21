@@ -1,0 +1,48 @@
+# Public HTTPS origin. Agent Bot manages user accounts and browser sessions.
+origin: "https://workspace.example.com"
+host: "127.0.0.1"
+port: 8787
+sqlitePath: "./data/cloud.sqlite"
+# Trust only the reverse proxy peers that overwrite X-AgentBot-Client-IP from the TCP client address.
+# Leave empty when serving directly. The public Docker deployment configures its loopback Caddy automatically.
+trustedProxies: []
+recovery:
+  handshakesPerSecond: 20
+  handshakeBurst: 20
+  maxConcurrentHandshakes: 32
+  requestsPerSecond: 100
+  requestBurst: 100
+# Email registration and primary-email/password login.
+# Passwords use scrypt; registration returns a one-time recovery code.
+accounts:
+  invitations: false # Initial policy only; manage the persisted policy in the admin UI.
+  enabled: true
+  registration: "open" # "open" permits self-service signup.
+# Optional external OIDC login; configure https://workspace.example.com/auth/callback
+# at your provider. External accounts do not gain email/password login.
+# oidc:
+#   issuer: "https://accounts.google.com"
+#   clientId: "your-client-id"
+# Set AGENT_BOT_OIDC_CLIENT_SECRET for a confidential client.
+# Terminate TLS at a reverse proxy on this host, preserving Host and Origin.
+# Alternatively bind with native TLS:
+# tls:
+#   cert: "./tls/fullchain.pem"
+#   key: "./tls/privkey.pem"
+webrtc:
+  enabled: true
+  policy: "all"
+  stunUrls: []
+  # Coturn REST authentication. Set AGENT_BOT_TURN_SECRET to the same
+  # randomly generated secret as Coturn static-auth-secret (at least 32 chars).
+  # turn:
+  #   urls:
+  #     - "turn:turn.example.com:3478?transport=udp"
+  #     - "turn:turn.example.com:3478?transport=tcp"
+  #   ttlSeconds: 600
+
+# Optional private administration listener (never publish this port).
+# management:
+#   port: 8790
+#   publicKey: ./secrets/admin-public.pem
+#   allowRestart: false

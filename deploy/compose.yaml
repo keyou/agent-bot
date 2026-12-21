@@ -1,0 +1,106 @@
+name: agentbot-cloud
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "3"}
+services:
+  gateway:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    logging: *logging
+    ports:
+      - "${HTTPS_BIND:-127.0.0.1}:${HTTPS_PORT:-9443}:${HTTPS_PORT:-9443}/tcp"
+      - "${ADMIN_BIND:-127.0.0.1}:${ADMIN_PUBLISH_PORT:-9444}:${ADMIN_PORT:-9444}/tcp"
+    volumes:
+      - ${AGENTBOT_DEPLOY_DIR:?Set AGENTBOT_DEPLOY_DIR}/Caddyfile:/etc/caddy/Caddyfile:ro
+      - gateway-data:/data
+      - gateway-config:/config
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, wget, -q, -O-, "http://127.0.0.1:9090/gateway-health"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+  cloud:
+    image: agentbot-cloud:local
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    logging: *logging
+    init: true
+    network_mode: service:gateway
+    depends_on:
+      gateway: {condition: service_healthy}
+    environment:
+      AGENT_BOT_TURN_SECRET_FILE: /run/secrets/turn-secret
+      NODE_EXTRA_CA_CERTS: ${AGENTBOT_EXTRA_CA_CERTS:-/run/agentbot-trust/root.crt}
+    volumes:
+      - ${AGENTBOT_DEPLOY_DIR}/cloud.yaml:/run/secrets/cloud.yaml:ro
+      - ${AGENTBOT_DEPLOY_DIR}/turn-secret:/run/secrets/turn-secret:ro
+      - ${AGENTBOT_DEPLOY_DIR}/admin-public.pem:/run/secrets/admin-public.pem:ro
+      - ${AGENTBOT_DEPLOY_DIR}/trust:/run/agentbot-trust:ro
+      - cloud-data:/var/lib/agentbot
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=128m"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 30s
+
+  admin:
+    image: agentbot-cloud:local
+    entrypoint: [node, dist/cli.js, admin, serve]
+    command: [--settings, /run/secrets/admin.yaml]
+    restart: unless-stopped
+    logging: *logging
+    init: true
+    network_mode: service:gateway
+    depends_on:
+      gateway: {condition: service_healthy}
+    volumes:
+      - ${AGENTBOT_DEPLOY_DIR}/admin.yaml:/run/secrets/admin.yaml:ro
+      - ${AGENTBOT_DEPLOY_DIR}/admin-private.pem:/run/secrets/admin-private.pem:ro
+      - ${AGENTBOT_DEPLOY_DIR}/admin-encryption-key:/run/secrets/admin-encryption-key:ro
+      - admin-data:/var/lib/agentbot
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=32m"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, node, deploy/admin-healthcheck.mjs]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    stop_grace_period: 30s
+
+  turn:
+    profiles: [turn]
+    image: coturn/coturn@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
+    command: [-c, /run/secrets/turnserver.conf]
+    restart: unless-stopped
+    logging: *logging
+    # TURN allocates UDP endpoints on the Linux host, avoiding Docker NAT and
+    # preserving relay source addresses when both peers share this TURN server.
+    network_mode: host
+    volumes:
+      - ${AGENTBOT_DEPLOY_DIR}/turnserver.conf:/run/secrets/turnserver.conf:ro
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=32m"]
+    cap_drop: [ALL]
+    # The official turnserver binary carries this file capability.
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, turnutils_stunclient, -p, "3478", -t, "1000", "127.0.0.1"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+volumes:
+  cloud-data:
+  admin-data:
+  gateway-data:
+  gateway-config:
