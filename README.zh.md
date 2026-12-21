@@ -45,6 +45,12 @@ Stop 在网络操作前持久化停止边界。停止之前的准备、重试和
 
 ## 本机与云端 Workspace
 
+本机 Workspace 用户菜单的「登录」会在新标签页打开在线登录页。首次使用时，请确认向当前本机地址同步登录状态；已在网站登录的浏览器无需再次输入密码。「退出登录」只退出本次浏览器登录，不解除电脑注册，也不改变本机访问权限。
+
+菜单、`agentbot login` 和 `agentbot device pair` 默认使用 `https://agentkaka.com`。自建服务可在 `~/.agent-bot/config.yaml` 中设置 `connection.server`，例如 `https://workspace.example.com`。CLI 显式传入的 `--server` 只覆盖本次注册的地址。
+
+在云端 Workspace 的用户菜单或“我的设备”页打开**安全中心**，可查看登录设备和最近 90 天的成功登录记录。逐个退出登录会关闭对应的远程连接和网页终端，不解绑执行电脑，不停止已提交的 Agent 任务，也不影响本机直连。
+
 Workspace 通过统一 Client SDK 使用独立协议层与传输层。本机 HTTP/WebSocket、云端中继及 WebRTC 共用请求与事件语义，路径选择和连接细节由适配器负责；WebRTC 可用后，实时订阅携带事件游标迁移。写操作和终端输入不会因传输故障自动重放。本机直连保持免账号登录及未加密的 HTTP/WS。模块边界和扩展契约见[通信架构说明](docs/workspace-communication.md)。
 
 Workspace 模型菜单在上游提供数据时显示模型负载。选择 Provider、模型、上下文或思考强度后，菜单保持打开。点击菜单外部、在顶层按 Esc 或再次点击模型按钮关闭菜单，只保存最后的选择。浏览模型不会切换 Provider；当前轮次正在执行时，等本轮结束后再切换 Provider。保存期间暂停发送消息，失败时恢复上次确认的设置并提示错误。
@@ -510,6 +516,8 @@ Git 项目搜索包括已跟踪文件和未被 Git 忽略的未跟踪文件。�
 
 在飞书思考卡片底部点击 **Preview** 右侧的 **Workspace** 可打开该任务的聊天页。有项目时，文件侧栏默认显示 Git 变更列表。刷新保留当前栏目，文件直链按链接指定的视图打开。
 
+AgentBot 通过 `agentbot login` 登录后，飞书启动卡片、思考卡片、任务通知和 `/workspace` 中的工作台链接会使用已登录的服务端地址，定位到当前设备、Profile 和任务。浏览器仍需登录有权访问该设备的账号。设备临时断线时保留服务端入口，未登录、关闭云端连接或授权失效时使用本机入口。
+
 飞书 `/workspace` 命令打开当前聊天或话题的任务，无项目的任务也能直接打开。如果没有当前任务、链接中的任务已不可用，或直接访问 `/workspace`，工作台会进入新建任务页并恢复已有草稿。发送第一条消息时才会创建任务。打开工作台不会启动 Agent 或 Shell。
 
 「Agent Bot 已启动」卡片显示当前任务摘要、版本、启动时间和重启原因，不显示任务 ID。没有当前任务时，摘要只显示默认 Agent。版本区仅列出 Agent Bot 和已配置的 Codex、TraeX。发卡时优先读取已运行的 App Server 版本；没有版本时查询本地 CLI，失败会重试一次，不为此启动 App Server。工作台可用时，底部会显示「打开 **Workspace** 有惊喜！」。点击 **Workspace** 与发送 `/workspace` 命令的跳转规则相同。
@@ -595,7 +603,7 @@ kaka 默认跟随当前工作台窗口的时区生活。它会在饭点吃饭，
 
 Workspace 可独立于飞书运行。本机直连的免登录 IP/CIDR 范围由 `fileViewer.directAccess.allowFrom` 配置，默认仅允许回环地址。设置 `host: 0.0.0.0` 并显式允许 `0.0.0.0/0` 后，所有 IPv4 客户端均可免登录直连。通过服务器访问仍必须使用云端账号登录并完成设备配对，代理转发头不能获得直连信任。旧的 terminal.password 已停用。任务、聊天、文件和终端共用统一的 Client SDK 与授权范围，数据库仍使用 SQLite。参阅[云端部署与连接架构](docs/workspace-deployment.md)。只读签名链接仍按原有范围授权。
 
-服务端 Workspace、邮箱账号、独立管理后台和 TURN 可通过 Docker 部署，外部 OIDC 登录为可选配置。在源码目录运行 `deploy/windows-docker.ps1` 可安装独立的 WSL Docker 环境，再运行 `node deploy/local.mjs up --build --trust-local-ca` 启动本机 HTTPS 服务。通过其他设备访问时，设置 `--origin https://<本机IPv4>:9443`，并在访问设备上信任生成的本地 CA。已有部署更换地址需显式迁移并重新配对设备。参阅 [Docker 部署说明](docs/workspace-deployment.md#docker-on-a-local-windows-computer)。
+服务端 Workspace、邮箱账号、独立管理后台和 TURN 可通过 Docker 部署，外部 OIDC 登录为可选配置。在源码目录运行 `deploy/windows-docker.ps1` 可安装独立的 WSL Docker 环境，再运行 `node deploy/local.mjs up --build --trust-local-ca` 启动本机 HTTPS 服务。通过其他设备访问时，设置 `--origin https://<本机IPv4>:9443`，并在访问设备上信任生成的本地 CA。保留同一 Cloud 数据库并更换到设备未知的地址后，运行 `agentbot device set-server --server <HTTPS 地址>` 校验新地址并保留设备授权。参阅 [Docker 部署说明](docs/workspace-deployment.md#docker-on-a-local-windows-computer)。
 
 选择网页任务不会改变飞书当前任务。浏览器标签标题显示「任务名 · 最新轮次的 Prompt 开头 · 项目目录名 · AgentBot Workspace」，缺失的部分直接省略，页面顶部仍显示项目名。聊天分页显示当前分支的历史，通过页面共用的一条 SSE 实时更新，重连后用快照校对。右下角的 **回到最新** 只立即滚到已加载对话的底部，不发网络请求。已在底部时自动跟随新消息；向上阅读时保留位置。恢复较早的阅读位置或重连后错过更新时，工作台会按顺序自动分批补齐中间轮次，保留阅读位置，不会跳过历史直接拼接最新消息。
 
@@ -881,6 +889,6 @@ Turn Preview 中每个已保存的思考项默认折叠，开头的 Markdown 标
 - [更新日志](CHANGELOG.md)
 - [Agent 开发指南](https://github.com/keyou/agent-bot/blob/master/AGENTS.md)
 
-公网服务器使用 npm run build:public 构建离线镜像部署包，使用随包的 deploy.sh 初始化、配置、部署与备份。更新仅重建镜像或配置输入变化的服务，未变化的 Caddy/TURN 保持运行；应用镜像更新影响 Cloud 和 Admin。重连使用随机退避、Retry-After 和服务端准入限制，可通过 recovery 配置容量。Caddy 自动申请和续期域名或公网 IP 的 HTTPS 证书；管理后台通过受权限保护的 Unix Socket 和 SSH 隧道访问，不发布管理 TCP 端口，保留 HTTPS 与 MFA，支持 Docker Engine 26+。隧道默认监听客户端回环地址；从其他设备访问客户端电脑时，同时配置 admin.origin 和 admin.tunnelBindAddress。详见[公网部署说明](docs/public-deployment.md)。
+公网服务器使用 npm run build:public 构建离线镜像部署包，使用随包的 deploy.sh 初始化、配置、部署与备份。更新仅重建镜像或配置输入变化的服务，未变化的 Caddy/TURN 保持运行；应用镜像更新影响 Cloud 和 Admin。重连使用随机退避、Retry-After 和服务端准入限制，可通过 recovery 配置容量。通过 `origin` 和 `additionalOrigins` 可在同一端口同时提供公网 IP 和多个域名入口。Caddy 为各入口自动申请和续期证书。新注册设备会记住服务器身份，断线后自动尝试已知地址。本次设备协议升级需要同时更新客户端和服务器，旧设备需要重新注册一次。管理后台通过受权限保护的 Unix Socket 和 SSH 隧道访问，不发布管理 TCP 端口，保留 HTTPS 与 MFA，支持 Docker Engine 26+。隧道默认监听客户端回环地址；从其他设备访问客户端电脑时，同时配置 admin.origin 和 admin.tunnelBindAddress。详见[公网部署说明](docs/public-deployment.md)。
 
 管理员可在邀请码列表中再次查看邀请码、复制邀请链接，刷新或重启后仍可获取。旧版邀请保留原链接，并补充一个可重复查看的链接，两者共用原有效期和注册名额。

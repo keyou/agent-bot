@@ -6,7 +6,7 @@ Workspace is built by Rsbuild from web/ and the existing JavaScript components. 
 
 On a trusted HTTPS origin, open the device list or Workspace and choose **Install app** in Chrome. On iPhone or iPad, use Safari's **Add to Home Screen**. The installed cloud app opens the device list, using the same application identity from every device/task URL; local installations open that host's Workspace. Task identifiers, file-sharing tokens and login authorization parameters are not saved in the installation entry.
 
-The public `/manifest.webmanifest` and generated icons are included in the web build. PNG icons range from 32px to 1024px; the ICO contains 16px–256px frames, Android maskable icons are 512px/1024px, and the Apple touch icon is 180px. SVG-capable browsers use the standalone `kaka.svg` artwork for page icons and the manifest. Every raster compatibility size is rendered directly from that same vector artwork at its target resolution. Both page icon links and the manifest declare their sizes so browser shortcuts and installed apps can choose a suitable image. A local deployment with a path prefix serves its manifest and icons under that prefix. Keep these resources accessible through the HTTPS proxy. A local loopback origin also works for installation testing; a plain HTTP LAN/public IP or an untrusted certificate does not qualify. Installation opens a standalone window and still requires a live connection for tasks and terminals; it does not add offline operation or change login requirements.
+The public `/manifest.webmanifest` and generated icons are included in the web build. The page and manifest use the transparent `kaka.svg` artwork. The build preserves transparency when rendering PNG fallbacks from 32px to 1024px, the 180px Apple touch icon and the 16px–256px ICO frames. The manifest uses only the `any` purpose because [maskable icons require a solid background](https://www.w3.org/TR/appmanifest/#icon-masks). Both page icon links and the manifest declare their sizes so browser shortcuts and installed apps can choose a suitable image. A local deployment with a path prefix serves its manifest and icons under that prefix. Keep these resources accessible through the HTTPS proxy. A local loopback origin also works for installation testing; a plain HTTP LAN/public IP or an untrusted certificate does not qualify. Installation opens a standalone window and still requires a live connection for tasks and terminals; it does not add offline operation or change login requirements.
 
 Browsers and operating systems can cache icons in existing shortcuts. After deploying updated icons, refresh the page and recreate an existing shortcut if it still shows the old image.
 
@@ -30,6 +30,15 @@ Use a narrower range such as `192.168.1.0/24` to trust only that network. `0.0.0
 The old terminal.password setting is ignored and removed from editable settings. No shared password can grant remote access. Existing Profile YAML and SQLite data remain readable. Back up the entire Profile before upgrading; stop the service or use SQLite's backup mechanism to obtain a consistent database copy, including WAL state.
 
 ### Register a computer from the device page
+
+The local Workspace browser sign-in and CLI enrollment default to `https://agentkaka.com`. To use your own deployment, set the following in the local Profile's `config.yaml` and restart the host:
+
+```yaml
+connection:
+  server: "https://workspace.example.com"
+```
+
+An explicit `--server` on `agentbot login` or `agentbot device pair` takes priority for that enrollment. Changing this default does not move a registered computer. Update the cloud and local Workspace together for the browser menu: sign-in and logout happen on the cloud origin. After confirmation the local origin receives only a status receipt. It checks that receipt without cookies when the menu opens or the window regains focus. A sign-in made on the website alone is not shared until confirmed via the local menu.
 
 The cloud device management page keeps a **Register device** guide below the device list, including when devices are already registered. Copy its terminal commands to the computer you want to connect; the login command uses the current site origin without account or authorization parameters. The guide covers first-time `agentbot init --skip-feishu`, `agentbot login --server`, `agentbot server start`, `agentbot device status` and `agentbot server status`. Run the commands one at a time and finish browser authorization before continuing. Node.js 22+ and a client with `login --server` in `agentbot --help` are required.
 
@@ -95,15 +104,14 @@ The provisioner configures the same origin for Caddy's certificate and Cloud Hos
 
 Each accessing device must trust the public CA certificate at `~/.agent-bot/cloud-docker/trust/root.crt`; importing it on the server does not add trust on other devices. Transfer only this public file through a trusted channel, verify its SHA-256 certificate fingerprint, then add it to the accessing device's trusted roots. Keep certificate verification enabled. A private IPv4 is reachable only through a network or VPN that routes to it. The provisioner does not change Windows firewall rules; when a firewall is active, permit TCP 9443 only from the intended networks.
 
-Changing the cloud origin preserves user UUIDs and login credentials, but existing device credentials still point to the old server address. Sign in at the old origin and revoke the old device registrations before moving, then run:
+Keep the Cloud database and its server identity when moving to another address. If no known address still works, update the server and then point the registered device to it.
 
 ```powershell
 node deploy/local.mjs up --origin https://192.168.1.10:9443 --allow-origin-change
-agentbot device unlink
-agentbot login --server https://192.168.1.10:9443 --name MyComputer
+agentbot device set-server --server https://192.168.1.10:9443
 ```
 
-The existing local login email/password, databases, task data and CA are preserved. Previous generated settings are backed up under `origin-backups/`. Log in at the new origin and verify the target account and device fingerprint before authorizing. Device login schedules a safe host restart; an active task must finish before the new registration connects. The old localhost origin is no longer the canonical login address.
+The existing local login email/password, databases, task data and CA are preserved. Previous generated settings are backed up under `origin-backups/`. The device verifies the server key and existing registration before saving the new address. A running host schedules a safe restart. Browsers sign in separately on the new host.
 
 IPv4 HTTPS access does not expose WSL's UDP TURN ports through the Windows TCP helper. Browser connections retain authenticated HTTPS/WSS fallback when WebRTC candidates cannot be reached. For TURN from a different network, provide a reachable TURN deployment and validate that network path separately.
 

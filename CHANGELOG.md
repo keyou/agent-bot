@@ -6,6 +6,12 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Sign in and out of the online account from the local Workspace menu without changing device registration. Local sign-in and CLI enrollment default to `https://agentkaka.com` and support a custom `connection.server`.
+- Review active browser sessions and 90 days of successful logins in the cloud Workspace Security Center. Sign out a single browser without unpairing the computer or ending other logins.
+- Open the registered computer's cloud Workspace from Feishu cards, falling back to the local address for unregistered devices.
+- Preserve transparent Workspace icons on installed apps, browser tabs and the website.
+- Serve one Workspace over a public IP and multiple domains. Newly registered devices verify a persistent server identity and reconnect through known addresses. Use `agentbot device set-server --server <origin>` if all known addresses change. This protocol change requires updating the server and client together and re-enrolling old devices once.
+
 ## [0.1.29-alpha.3] - 2026-12-21
 
 - Keep the Workspace model menu open while browsing Providers, models, context sizes and reasoning levels. Apply only the final selection when the menu closes. Show reported model load and TraeX Bridge queue position and elapsed time.
