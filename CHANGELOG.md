@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.3] - 2026-12-21
+
 - Keep the Workspace model menu open while browsing Providers, models, context sizes and reasoning levels. Apply only the final selection when the menu closes. Show reported model load and TraeX Bridge queue position and elapsed time.
 - Route supported third-party Codex Providers through a per-session local proxy. Keep OpenAI direct and preserve the original thread and history when switching back.
 - Show subagent dispatch and wait progress separately from commentary. Wait for tracked subagents before delivering the final answer.
