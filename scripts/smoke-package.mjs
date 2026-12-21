@@ -116,7 +116,7 @@ try {
   ].join("\n"));
   run(process.execPath, [webSmoke, installedPackageRoot], installRoot);
   const helpResult = run(process.execPath, [cliEntry, "--help"], installRoot);
-  for (const expected of [packageJson.version, "agentbot server start", "-v, --version", "cloud serve --settings", "device pair --server", "device status"]) {
+  for (const expected of [packageJson.version, "agentbot server start", "-v, --version", "cloud serve --settings", "device pair [--server", "device status"]) {
     if (!helpResult.stdout.includes(expected)) {
       throw new Error(`Packaged CLI help is missing: ${expected}`);
     }

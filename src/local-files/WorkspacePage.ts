@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { DEFAULT_CLOUD_SERVER } from "../config/connection.js";
 
 const packagedFrontend = new URL("../web/", import.meta.url);
 const frontend = fs.existsSync(new URL("workspace.html", packagedFrontend))
@@ -22,8 +23,8 @@ export const WORKSPACE_INSTANCE_HEADER = "X-AgentBot-Workspace-Instance";
 export const WORKSPACE_INSTANCE = randomBytes(16).toString("hex");
 export const WORKSPACE_REVISION = createHash("sha256").update(WORKSPACE_SCRIPT).update(css).update(html).digest("hex");
 
-export function renderWorkspacePage(root: string, workspaceUrl: string, scriptUrl: string, appBase?: string): string {
-  const config = JSON.stringify({ root, project: path.basename(root) || root, workspaceUrl, appBase,
+export function renderWorkspacePage(root: string, workspaceUrl: string, scriptUrl: string, appBase?: string, cloudServer = DEFAULT_CLOUD_SERVER): string {
+  const config = JSON.stringify({ root, project: path.basename(root) || root, workspaceUrl, appBase, cloudServer,
     revision: WORKSPACE_REVISION, instance: WORKSPACE_INSTANCE }).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
   const assetBase = scriptUrl.slice(0, scriptUrl.lastIndexOf("/") + 1).replaceAll("&", "&amp;").replaceAll('"', "&quot;");
   return html.replace('<script type="application/json" id="workspace-bootstrap">{}</script>',

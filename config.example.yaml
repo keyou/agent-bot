@@ -26,13 +26,15 @@ terminal:
   enabled: true
   # Direct access follows fileViewer.directAccess; cloud connections require account/device authorization.
 
-# Signed, read-only pages for local files referenced in Agent replies.
 connection:
+  # Cloud login and device registration. An explicit --server takes precedence.
+  # server: "https://agentkaka.com"
   # Paired device connects outward to the cloud after startup.
   enabled: true
   # Development allows HTTP only for loopback cloud test services.
   development: false
 
+# Signed, read-only pages for local files referenced in Agent replies.
 fileViewer:
   enabled: true
   # The safe default only accepts connections from this computer.

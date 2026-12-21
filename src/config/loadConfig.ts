@@ -3,6 +3,7 @@ import path from "node:path";
 import { config as loadDotEnv } from "dotenv";
 import YAML from "yaml";
 import { appConfigSchema, type AppConfig } from "./schema.js";
+import { DEFAULT_CLOUD_SERVER } from "./connection.js";
 import {
   AGENT_BOT_EXPLICIT_PROFILE_ENV,
   defaultConfigPath,
@@ -34,6 +35,8 @@ terminal:
   # Direct access follows fileViewer.directAccess; cloud connections require account/device authorization.
 
 connection:
+  # Cloud login and device registration. An explicit --server takes precedence.
+  # server: "${DEFAULT_CLOUD_SERVER}"
   # Paired device connects outward to the cloud after startup.
   enabled: true
   # Development allows HTTP only for loopback cloud test services.

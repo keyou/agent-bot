@@ -33,12 +33,14 @@ async function native(name) {
   void completion.catch(() => {}); pending.push(completion);
   return { completion, credentials, review: await ready, cancel: () => abort.abort() };
 }
-async function nativeCli(name) {
+async function nativeCli(name, useConfig = false) {
   const profile = path.join(root, 'cli-profile');
   fs.mkdirSync(profile, { recursive: true });
   fs.writeFileSync(path.join(profile, 'config.yaml'), JSON.stringify({ agents: { test: { title: 'Isolated test', command: process.execPath } },
+    connection: { server: useConfig ? origin : 'https://unused.example.test', development: true },
     storage: { sqlitePath: './data/agent-bot.sqlite' } }));
-  const child = spawn(process.execPath, ['--import', 'tsx', 'src/cli.ts', '--profile', profile, 'login', '--server', origin, '--development', '--name', name],
+  const args = useConfig ? ['login'] : ['device', 'pair', '--server', origin];
+  const child = spawn(process.execPath, ['--import', 'tsx', 'src/cli.ts', '--profile', profile, ...args, '--name', name],
     { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const abort = new AbortController(); controllers.push(abort); abort.signal.addEventListener('abort', () => { if (child.exitCode === null) child.kill(); });
   let stdout = '', stderr = '', resolveReady, rejectReady;
@@ -173,7 +175,7 @@ try {
   await first.logout(); assert.equal(await first.credentials.exists(), false); assert(cloud.store.device(firstDevice.deviceId).revokedAt);
   const callbackContext = await browser.newContext(), c = await callbackContext.newPage();
   c.on('pageerror', error => errors.push(String(error)));
-  const callbackLogin = await nativeCli('Callback laptop');
+  const callbackLogin = await nativeCli('Callback laptop', true);
   await c.goto(callbackLogin.review.url);
   await c.locator('#email').fill('bob@qq.com'); await c.locator('#password').fill(password); await c.locator('#submit-account').click();
   await c.locator('#approve').click(); await c.getByRole('heading', { name: '确认本机登录账号' }).waitFor();

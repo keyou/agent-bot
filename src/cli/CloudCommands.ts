@@ -5,6 +5,7 @@ import { CloudServer } from "../cloud/CloudServer.js";
 import { loadCloudConfiguration } from "../cloud/CloudConfiguration.js";
 import { agentBotHome } from "../config/paths.js";
 import { loadConfig } from "../config/loadConfig.js";
+import { cloudServerOrigin } from "../config/connection.js";
 import { DeviceCredentialStore } from "../connection/DeviceCredentialStore.js";
 import { enrollDevice } from "../connection/DeviceEnrollment.js";
 import { revokeDeviceRegistration } from "../connection/DeviceLogout.js";
@@ -47,12 +48,13 @@ export async function deviceCommand(args: string[]): Promise<void> {
     return;
   }
   if (command === "pair" || command === "login") {
-    if (!values.server) throw new Error("Usage: agentbot login --server https://workspace.example.com [--name name]");
+    const development = values.development || config.connection?.development;
+    const origin = cloudServerOrigin(values.server?.trim() || config.connection?.server, development);
     const store = new StateStore(config.storage.sqlitePath);
     const profileId = store.identity.profile.id; store.close();
     const abort = new AbortController(), cancel = () => abort.abort(); process.once("SIGINT", cancel);
     try {
-      const result = await enrollDevice({ origin: values.server, name: values.name!, profileId, credentials, development: values.development,
+      const result = await enrollDevice({ origin, name: values.name!, profileId, credentials, development,
         signal: abort.signal, onVerification: value => { process.stdout.write("Open this authorization link in a browser on any computer or phone:\n" + value.url + "\nDevice: " + values.name + "\nKey fingerprint: " + value.thumbprint + "\nCheck the account and device. On this computer, use the local callback; on another device, choose remote authorization. Both work with this command. The link expires in 10 minutes.\n"); } });
       process.stdout.write("Signed in as " + result.accountName + " (" + result.accountId + ").\n");
       process.stdout.write(JSON.stringify({ paired: true, ...result }) + "\n");
@@ -71,7 +73,7 @@ export async function deviceCommand(args: string[]): Promise<void> {
   } else if (command === "unlink") {
     await credentials.clear();
     process.stdout.write("Local device key removed. Revoke the device in the cloud device list to invalidate its registration.\n");
-  } else throw new Error("Usage: agentbot login --server <HTTPS URL> | logout | device status|unlink");
+  } else throw new Error("Usage: agentbot login [--server <HTTPS URL>] | logout | device status|set-server --server <HTTPS URL>|unlink");
   const endpoint = controlEndpoint(config.storage.sqlitePath);
   if (await isServerReachable(endpoint)) {
     const response = await sendControlRequest(endpoint, { action: "server_restart", mode: "safe", reason: "Device registration changed" });

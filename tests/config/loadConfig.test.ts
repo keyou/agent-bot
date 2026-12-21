@@ -12,8 +12,19 @@ import {
   defaultConfigPath,
 } from "../../src/config/paths.js";
 import { agentConfigSchema, appConfigSchema } from "../../src/config/schema.js";
+import { cloudServerOrigin, connectionSchema } from "../../src/config/connection.js";
 
 describe("loadConfig", () => {
+  test("shares a safe default for login and registration, allowing only service origins", () => {
+    for (const server of [undefined, "", "  ", null]) {
+      expect(cloudServerOrigin(connectionSchema.parse({ server }).server)).toBe("https://agentkaka.com");
+    }
+    expect(cloudServerOrigin(connectionSchema.parse({ server: " https://my.test:8443/ " }).server)).toBe("https://my.test:8443");
+    expect(connectionSchema.safeParse({ development: true, server: "http://127.0.0.1:3000" }).success).toBe(true);
+    for (const server of ["http://127.0.0.1", "http://my.test", "https://user:secret@my.test", "https://my.test/login", "https://my.test/?s=1", "https://my.test/#login"]) {
+      expect(connectionSchema.safeParse({ server }).success).toBe(false);
+    }
+  });
   test("validates explicit direct access networks separately from the bind address", () => {
     const agents = { codex: { title: "Codex", command: "codex" } };
     const fileViewer = { host: "0.0.0.0", directAccess: { allowFrom: ["0.0.0.0/0"] } };

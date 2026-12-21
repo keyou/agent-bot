@@ -7,6 +7,7 @@ const config = JSON.parse(document.getElementById('workspace-bootstrap')?.textCo
 const script = document.getElementById('workspace-script')?.getAttribute('src') || './assets/workspace.js';
 Object.assign(document.body.dataset, {
   workspaceUrl: config.workspaceUrl || window.location.href,
+  cloudServer: config.cloudServer || '',
   workspaceApp: config.root === undefined ? '/workspace' : config.appBase || '',
   workspaceRevision: config.revision || '',
   workspaceInstance: config.instance || '',

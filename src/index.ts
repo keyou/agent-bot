@@ -1,6 +1,7 @@
 import { TurnStateService } from "./application/TurnStateService.js";
 import type { ConnectorLifecycle } from "./application/ConnectorLifecycle.js";
 import { DeviceClient } from "./connection/DeviceClient.js";
+import { cloudServerOrigin } from "./config/connection.js";
 import { DeviceCredentialStore } from "./connection/DeviceCredentialStore.js";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -107,6 +108,7 @@ const shellCommandJobs = new ShellCommandJobManager(path.join(path.dirname(confi
 let loadTurnDetails: ((turnId: string) => Promise<unknown>) | undefined;
 if (config.fileViewer.enabled) {
   const viewer = new LocalFileViewerServer({
+    cloudServer: cloudServerOrigin(config.connection?.server, config.connection?.development),
     host: config.fileViewer.host,
     port: config.fileViewer.port,
     directAccess: config.fileViewer.directAccess,

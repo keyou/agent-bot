@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DEFAULT_LOG_PATH, DEFAULT_SQLITE_PATH } from "./paths.js";
+import { connectionSchema } from "./connection.js";
 import { isIpRange, LOOPBACK_NETWORKS } from "../utils/IpAllowList.js";
 
 const envRecordSchema = z.record(z.string(), z.string()).default({});
@@ -58,7 +59,7 @@ export const agentConfigSchema = z.object({
 });
 
 export const appConfigSchema = z.object({
-  connection: z.object({ enabled: z.boolean().default(true), development: z.boolean().default(false) }).optional(),
+  connection: connectionSchema.optional(),
   terminal: z.object({
     enabled: z.boolean().default(true),
   }).default({ enabled: true }),

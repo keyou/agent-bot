@@ -7,6 +7,7 @@ import { IpAllowList, LOOPBACK_NETWORKS } from "../utils/IpAllowList.js";
 import { TurnPreviewProjection, type TurnPreviewJournal } from "../state/TurnPreviewJournal.js";
 import type { WorkspaceDocument, MarkdownDocument, MediaDocument, ViewerDocument, DirectoryDocument } from "../protocol/WorkspaceContent.js";
 import { RemoteRequestRegistry, remoteWorkspacePrincipal } from "../connection/RemoteRequestRegistry.js";
+import { DEFAULT_CLOUD_SERVER } from "../config/connection.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -113,6 +114,7 @@ interface RenderedFileSnapshot {
 }
 
 export interface LocalFileViewerServerOptions {
+  cloudServer?: string;
   host: string;
   port: number;
   directAccess?: { allowFrom: readonly string[] };
@@ -194,7 +196,7 @@ export class LocalFileViewerServer {
   }
 
   serveWorkspaceAppPage(response: ServerResponse, url: URL, headOnly: boolean): void {
-    this.sendHtml(response, 200, renderWorkspacePage("", url.toString(), this.basePath + "/assets/workspace.js", this.workspaceAppBase), headOnly, true);
+    this.sendHtml(response, 200, renderWorkspacePage("", url.toString(), this.basePath + "/assets/workspace.js", this.workspaceAppBase, this.options.cloudServer), headOnly, true);
   }
 
   private readonly directAccess: IpAllowList;
@@ -1084,7 +1086,7 @@ export class LocalFileViewerServer {
     const workspaceUrl = scopedBase?.href ?? this.createWorkspaceUrl(root, origin)!;
     if (!url.searchParams.get("api")) {
       if (scopedBase) throw new WorkspaceError("请在工作台文件区打开此目录。", 404);
-      this.sendHtml(response, 200, renderWorkspacePage(root, workspaceUrl, this.basePath + "/assets/workspace.js", this.workspaceAppBase), headOnly, true);
+      this.sendHtml(response, 200, renderWorkspacePage(root, workspaceUrl, this.basePath + "/assets/workspace.js", this.workspaceAppBase, this.options.cloudServer), headOnly, true);
       return;
     }
     const parsed = WORKSPACE_QUERY.safeParse(Object.fromEntries(url.searchParams));
@@ -1590,7 +1592,10 @@ export class LocalFileViewerServer {
     setSecurityHeaders(response);
     // External frame redirects must not expose privileged viewer documents.
     response.setHeader("X-Frame-Options", "DENY");
-    if (workspace) response.setHeader("Content-Security-Policy", "default-src 'none'; manifest-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    if (workspace) {
+      const presence = new URL("/auth/login-state", this.options.cloudServer ?? DEFAULT_CLOUD_SERVER);
+      response.setHeader("Content-Security-Policy", `default-src 'none'; manifest-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self' ${presence.href}; font-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
+    }
     else response.setHeader("Content-Security-Policy", String(response.getHeader("Content-Security-Policy")).replace("frame-ancestors 'self'", "frame-ancestors 'none'"));
     response.statusCode = status;
     response.setHeader("Cache-Control", "no-store");
