@@ -367,10 +367,10 @@ h3 {
 .hero-backdrop {
   position: absolute;
   inset: 0;
-  background-image: url("assets/agent-bot-hero.png");
+  background-image: url("assets/kaka.svg");
   background-repeat: no-repeat;
-  background-position: center;
-  background-size: cover;
+  background-position: right 4% center;
+  background-size: min(44vw, 620px) auto;
 }
 
 .hero-inner {
@@ -1319,7 +1319,8 @@ h3 {
   }
 
   .hero-backdrop {
-    background-position: 56% center;
+    background-position: right 1% center;
+    background-size: 42% auto;
   }
 
   .hero-inner > * {
@@ -1396,8 +1397,8 @@ h3 {
   .hero-backdrop {
     bottom: auto;
     height: 480px;
-    background-position: 63% center;
-    background-size: cover;
+    background-position: center bottom;
+    background-size: auto 400px;
   }
 
   .hero-inner {
@@ -1490,8 +1491,8 @@ h3 {
 
   .hero-backdrop {
     height: 280px;
-    background-position: 61% 24px;
-    background-size: 520px auto;
+    background-position: center bottom;
+    background-size: auto 220px;
   }
 
   .hero-inner {

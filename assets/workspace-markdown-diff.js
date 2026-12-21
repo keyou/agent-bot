@@ -171,3 +171,5 @@ class WorkspaceMarkdownDiff {
     for (const fold of this.folds) fold.open = open;
   }
 }
+
+export { WorkspaceMarkdownDiff };

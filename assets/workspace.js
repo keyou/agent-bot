@@ -1,3 +1,13 @@
+import { workspaceClient } from "../web/client/WorkspaceClient.js";
+import { connectionDetails } from "../web/transport/ConnectionState.js";
+import { ConnectionNotice } from '../web/ConnectionNotice.js';
+import { richHtml } from "../web/rendering/rich-content.js";
+import { workspaceFindPattern, workspaceFindOccurrences, workspacePromptQuoteTextLimit, workspaceFindRows, workspacePreviewRowHeight } from "../web/shared/primitives.js";
+import { WorkspaceProjectSearchUI } from "./workspace-search.js";
+import { FilePreview } from "./file-preview.js";
+import { WorkspacePagedComparison, WorkspaceComparison } from "./workspace-comparison.js";
+import { WorkspaceMarkdownDiff } from "./workspace-markdown-diff.js";
+import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
 (() => {
   // A proxy may forward its upstream Host. Keep signed file requests on the page origin.
   const workspaceFileApi = value => {
@@ -14,7 +24,7 @@
   const workspaceScript = document.getElementById('workspace-script')?.getAttribute('src');
   const appBase = document.body.dataset.workspaceApp;
   const applePlatform = /^(?:Mac|iPhone|iPad|iPod)/iu.test(navigator.userAgentData?.platform || navigator.platform || '');
-  const historyScope = appBase ? new URL(appBase,window.location.href).href : apiBase;
+  const historyScope = workspaceClient.pageUrl(appBase || apiBase).href;
   const isWindowsRoot = base => /^[a-z]:/iu.test(base) || base.startsWith(String.fromCharCode(92));
   const projectPath = (value, base = root) => isWindowsRoot(base) ? value?.replaceAll('\\','/').toLowerCase() : value;
   const stored = key => { try { return JSON.parse(window.localStorage?.getItem(key) || 'null'); } catch { return null; } };
@@ -2234,6 +2244,7 @@
       this.tip.toggleAttribute('data-annotation',node.hasAttribute('data-annotation-tooltip'));
       this.tip.toggleAttribute('data-commit',node.hasAttribute('data-commit-tooltip'));
       this.tip.toggleAttribute('data-restart-prompt',node.hasAttribute('data-restart-prompt-tooltip'));
+      this.tip.toggleAttribute('data-connection',node.hasAttribute('data-connection-tooltip'));
       this.detail.toggleAttribute('hidden',!detail);
       this.note.toggleAttribute('hidden',!note);
       if (this.shortcut.textContent !== shortcut) this.shortcut.textContent = shortcut;
@@ -4735,7 +4746,7 @@
       if (signal?.aborted) abort(); else signal?.addEventListener('abort',abort,{once:true});
       const timer = api === 'find' ? undefined : setTimeout(() => controller.abort(),15000);
       try {
-        const response = await fetch(url,{signal:controller.signal,credentials:'same-origin',cache:'no-store',
+        const response = await workspaceClient.fetch(url,{signal:controller.signal,credentials:'same-origin',cache:'no-store',
           ...(conditional?.etag?{headers:{'if-none-match':conditional.etag}}:{})});
         if (response.status === 304 && conditional) { onEtag?.(conditional.etag); return conditional.data; }
         let data;
@@ -5449,7 +5460,7 @@
         const data = await this.request(previewRequest(tab),{...params,diffRevision:undefined},undefined,
           {etag:preview.etag,data:preview}, value => { etag = value; },this.previewApi(tab.source));
         if (!current() || this.toolbar.contains(document.activeElement)) return;
-        if (data.html === preview.html && (!preview.baseline || data.original === preview.original) && JSON.stringify(data.change) === JSON.stringify(preview.change)
+        if ((data === preview || richHtml(data.document ?? data) === preview.html) && (!preview.baseline || data.original === preview.original) && JSON.stringify(data.change) === JSON.stringify(preview.change)
           && data.diffWindow?.revision === preview.diffWindow?.revision && JSON.stringify(data.sourceRange) === JSON.stringify(preview.sourceRange)
           && data.gitError === preview.gitError && data.canViewFile === preview.canViewFile
           && data.markdownDeleted === preview.markdownDeleted && JSON.stringify(data.markdownChanges) === JSON.stringify(preview.markdownChanges)
@@ -5592,6 +5603,17 @@
       tab.automaticLaunch = true;
       this.showTab(tab);
       if (openList) this.showList();
+    }
+    previewLaunchTab() {
+      if (this.tabs.size || !(appBase || this.fileApi)) return;
+      const view = this.dataset.view;
+      this.ensureLaunchTab();
+      const key = this.activeKey;
+      return () => {
+        this.tabs.delete(key); this.closeViews(key);
+        this.recentTabs = this.recentTabs.filter(current => current !== key);
+        this.dataset.view = view; this.restoreTab(null); this.syncFrames();
+      };
     }
     prepareAddressFile() {
       if (this.choosingDirectory && this.treeApi) this.showDirectoryChooser(false);
@@ -6204,7 +6226,7 @@
       if (controller.signal.aborted) return;
       const {url:address} = await this.request('terminal',{instance:terminal.path},controller,undefined,undefined,api);
       if (controller.signal.aborted) return;
-      const url = new URL(address), terminalBase = new URL(api).pathname.replace(/\/workspace(?:\/[^/]*)?$/u,'/terminal/');
+      const url = workspaceClient.url(address), terminalBase = workspaceClient.url(api).pathname.replace(/\/workspace(?:\/[^/]*)?$/u,'/terminal/');
       if (url.origin !== window.location.origin || url.username || url.password || !url.pathname.startsWith(terminalBase)
         || !/^[A-Za-z0-9_-]{8}$/u.test(url.pathname.slice(terminalBase.length)) || url.search || url.hash) throw new Error('终端服务返回了无效地址。');
       const frame = element('iframe',undefined,'workspace-frame workspace-terminal-frame');
@@ -7116,7 +7138,8 @@
       }
     }
     createFilePreview(tab,data,etag) {
-      const staging = element('div'); staging.innerHTML = data.html;
+      const html = richHtml(data.document ?? data);
+      const staging = element('div'); staging.innerHTML = html;
       const player = staging.querySelector(':scope > .workspace-video video');
       FilePreview.mount(staging);
       const code = staging.querySelector(':scope > pre.code'), sourceRange = data.sourceRange;
@@ -7150,7 +7173,7 @@
         if (this.tabs.get(this.activeKey) !== tab || tab.preview?.markdownDiff !== markdownDiff || !this.diffControls) return;
         this.syncComparisonControls(tab); this.updateDiffNavigation();
       });
-      return {kind:tab.kind,comparison,commitMarkdown,diffWindow:data.diffWindow,mode:tab.mode,original:tab.original,baseline,patch:tab.mode === 'recorded'?tab.patch:undefined,sourceView:tab.sourceView,etag,html:data.html,
+      return {kind:tab.kind,comparison,commitMarkdown,diffWindow:data.diffWindow,mode:tab.mode,original:tab.original,baseline,patch:tab.mode === 'recorded'?tab.patch:undefined,sourceView:tab.sourceView,etag,html,
         markdown,markdownDiff,markdownChanges:data.markdownChanges,markdownDeleted:data.markdownDeleted,
         htmlFrame:staging.querySelector(':scope > iframe.html-preview'),
         nodes:[...staging.childNodes],code,player,binary:!!staging.querySelector(':scope > :is(.workspace-media,.file-archive,.file-unavailable,.workspace-pdf)'),diffBlocks:markdownDiff?.blocks ?? blocks,sourceRange,sourceNotice,canViewFile:data.canViewFile,canTogglePreview:data.canTogglePreview === true,
@@ -7639,10 +7662,18 @@
       this.updateProjectHeading(project,root);
       const status = this.querySelector('.workspace-status');
       if (appBase) {
+        this.connectionNotice = new ConnectionNotice({retry:() => this.sessions?.reconnect(),recovery:error => workspaceClient.recovery(error,{online:window.navigator?.onLine !== false})});
+        this.querySelector('.workspace-header').after(this.connectionNotice.element);
         this.networkButton = iconControl('button','network','正在连接工作台','workspace-network');
         this.networkButton.type = 'button';
         this.networkButton.dataset.tooltipOnClick = '';
+        this.networkButton.dataset.connectionTooltip = '';
+        this.networkButton.tooltipDetail = () => connectionDetails(workspaceClient.connection.value);
+        this.connectionChanged = workspaceClient.connection.subscribe(() => {
+          if (this.tooltips.visible === this.networkButton) this.tooltips.render();
+        });
         status.replaceChildren(this.networkButton);
+        this.accountMenu = new WorkspaceAccountMenu(this,status);
         this.statusBar = new window.AgentBotWorkspaceStatusBar(this,status,stored,put);
       } else status.replaceChildren(icon('lock'),element('span','只读'));
       for (const button of this.querySelectorAll('[data-pane]')) {
@@ -7699,6 +7730,9 @@
     disconnectedCallback() {
       this.cancelPaneSwipe();
       this.statusBar?.dispose();
+      this.accountMenu?.dispose();
+      this.connectionChanged?.();
+      this.connectionNotice?.dispose();
       this.removeEventListener('workspace-status',this.statusChanged);
       this.sessions?.dispose(); this.stopFileEvents();
       this.annotations?.disconnect();
@@ -7763,6 +7797,10 @@
       button.replaceChildren(icon(active ? 'exitFullscreen' : 'fullscreen'));
       button.dataset.tooltip = label; button.setAttribute('aria-label',label); button.setAttribute('aria-pressed',String(active));
     };
+    setThemePreference(value) {
+      this.themePreference = ['light','dark'].includes(value) ? value : null;
+      put(themeKey,this.themePreference); this.applyTheme();
+    }
     syncPreferences = event => {
       if (event.key === themeKey || event.key === null) {
         this.themePreference = stored(themeKey);
@@ -7823,6 +7861,7 @@
       }
       swipe.incoming.removeAttribute('inert');
       delete this.dataset.paneSwipe;
+      swipe.restoreFiles?.();
       this.scrollbars.queue();
     };
     startPaneSwipe = event => {
@@ -7876,6 +7915,8 @@
       if (!incoming || incoming.hidden) return;
       const width = layout.clientWidth || window.innerWidth;
       Object.assign(swipe,{incoming,width});
+      // Prepare the same view that selection will show, before exposing the incoming pane.
+      if (swipe.next === 'files') swipe.restoreFiles = incoming.previewLaunchTab();
       swipe.offset = this.paneSwipeOffset(swipe,x);
       swipe.panel.dataset.paneSwipePanel = 'outgoing'; incoming.dataset.paneSwipePanel = 'incoming';
       incoming.setAttribute('inert',''); this.dataset.paneSwipe = 'dragging';
@@ -8065,7 +8106,7 @@
       this.stopFileEvents();
       if (!files.treeApi) return;
       const api = this.watchedFiles = files.treeApi, url = new URL(api); url.searchParams.set('api','events');
-      const stream = this.fileStream = new EventSource(url);
+      const stream = this.fileStream = workspaceClient.events(url);
       const fallback = () => {
         if (this.fileStream !== stream) return;
         if (!document.hidden) this.filesPanel?.queueFileSync({reset:true});
@@ -8185,6 +8226,7 @@
       if (document.title !== title) document.title = title;
     }
     updateSessionStatus(quality,label) {
+      if (quality === 'good') this.connectionNotice?.hide();
       const button = this.networkButton;
       if (button.dataset.quality === quality && button.dataset.tooltip === label) return;
       this.dataset.liveConnection = String(quality === 'good' || quality === 'weak');
@@ -8193,6 +8235,7 @@
       button.setAttribute('aria-label',label);
     }
     scheduleWorkspaceVersionCheck(delay = 30_000) {
+      if (!workspaceClient.features.hostAssets) return;
       if (!workspaceRevision || !workspaceScript || this.reloadingWorkspace || !this.isConnected) return;
       const due = Date.now()+delay;
       if (this.workspaceVersionTimer !== undefined && this.workspaceVersionDue <= due) return;
@@ -8209,7 +8252,7 @@
       const timeout = setTimeout(() => controller.abort(),5000);
       let delay = 30_000;
       try {
-        const response = await fetch(new URL(workspaceScript,window.location.href),{method:'HEAD',cache:'no-store',signal:controller.signal});
+        const response = await workspaceClient.fetch(new URL(workspaceScript,window.location.href),{method:'HEAD',cache:'no-store',signal:controller.signal});
         if (response.ok && !controller.signal.aborted) this.reloadWorkspaceIfUpdated(response.headers?.get('X-AgentBot-Workspace-Revision'),
           response.headers?.get('X-AgentBot-Workspace-Instance'));
         else delay = 5000;
@@ -8220,6 +8263,7 @@
       }
     };
     reloadWorkspaceIfUpdated(revision,instance) {
+      if (!workspaceClient.features.hostAssets) return false;
       if (this.reloadingWorkspace) return true;
       if (!this.isConnected || !workspaceRevision) return false;
       const updated = /^[a-f0-9]{64}$/u.test(revision || '') && revision !== workspaceRevision;
@@ -8691,15 +8735,15 @@
       const layout = this.taskId ? rightLayout : this.layout;
       if (Object.keys(layout).length) extra.layout = layout;
       if (Object.keys(extra).length > 1) url.hash = 'workspace='+encodeURIComponent(JSON.stringify(extra));
-      return url.toString();
+      return workspaceClient.pageUrl(url).href;
     }
     queuePersist = event => {
-      if (this.restoring || this.navigating || this.taskHistoryPending
+      if (this.restoring || this.navigating || this.taskHistoryPending || this.paneSwipe?.restoreFiles
         || event?.type === 'scroll' && event.target === this.sessions?.attachments) return;
       clearTimeout(this.persistTimer); this.persistTimer = setTimeout(() => { if (this.isConnected) this.persistHistory(); },200);
     };
     persistHistory = event => {
-      if (this.historyTraversal || this.taskHistoryPending) return;
+      if (this.historyTraversal || this.taskHistoryPending || this.paneSwipe?.restoreFiles) return;
       if (event && window.history.state?.workspace !== historyScope) return;
       clearTimeout(this.persistTimer); const state = this.historyState(), url = state.url;
       this.persistTrees();

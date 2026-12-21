@@ -1,16 +1,17 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { remoteWorkspacePrincipal } from "../connection/RemoteRequestRegistry.js";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
-import type { LocalFileViewerServer } from "../local-files/LocalFileViewerServer.js";
+import type { LocalFileViewerServer, MountedViewerService } from "../local-files/LocalFileViewerServer.js";
 import { directWorkspaceOrigin } from "../local-files/WorkspaceOrigin.js";
+import { WORKSPACE_LOGO, WORKSPACE_LOGO_NAME } from "../local-files/WorkspacePage.js";
 import { resolveWorkspacePath, WorkspaceError } from "../local-files/WorkspaceFiles.js";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { Logger } from "pino";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
-import { DEFAULT_TERMINAL_PASSWORD } from "../config/schema.js";
 import type { CardAction } from "../feishu/types.js";
 import { spawnTerminal, type TerminalProcess, type TerminalSpawner } from "./TerminalProcess.js";
 import { terminalPage, TERMINAL_CSS, TERMINAL_SCRIPT } from "./TerminalPage.js";
@@ -55,7 +56,7 @@ export interface TerminalServerOptions {
   stateDirectory: string;
   workspaceAccess?(request: IncomingMessage, origin: string): TerminalWorkspaceAccess | undefined;
   ownerId(): string | undefined;
-  password?(): string;
+  isOwner?(subject: string): boolean;
   canStart?(): boolean;
   canAcceptInput?(): boolean;
   readJob(jobId: string): Promise<{ cwd: string; contextKey: string; cardMessageId?: string }>;
@@ -70,7 +71,7 @@ interface TerminalSession extends TerminalAuthorization {
   onWorkspaceRevoked?: () => void;
   reopenToken: string;
   contextKey: string; commandCardMessageId: string;
-  ownerId: string; keyHash: Buffer; passwordHash: Buffer; createdAt: number; lastActivity: number;
+  ownerId: string; keyHash: Buffer; createdAt: number; lastActivity: number;
   activeAccessId: string;
   state: "approved" | "running" | "closed";
   message?: string; cardId?: string; pty?: TerminalProcess; socket?: WebSocket;
@@ -88,32 +89,33 @@ interface TerminalRecovery extends TerminalAuthorization {
 }
 
 export class TerminalServer {
-  private unmount?: () => void;
+  private mount?: MountedViewerService;
   private readonly sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, perMessageDeflate: false });
   private readonly sessions = new Map<string, TerminalSession>();
   private readonly recoveries = new Map<string, TerminalRecovery>();
   private cardUpdates = Promise.resolve();
   private readonly requests: number[] = [];
-  private readonly passwordFailures: Array<{ address: string; at: number }> = [];
+  private readonly localAccess = new AbortController();
   private timer?: NodeJS.Timeout;
   private links?: TerminalLinks;
-  private base?: URL;
   private closed = false;
   private lastUpgradeWarning = -Infinity;
   private readonly now: () => number;
+  private allowsDirectAccess: (request: IncomingMessage) => boolean = () => false;
 
   constructor(private readonly options: TerminalServerOptions) { this.now = options.now ?? Date.now; }
 
   async start(viewer: LocalFileViewerServer): Promise<string> {
     if (this.closed) throw new Error("Terminal server is closed.");
-    if (this.base) return this.base.toString();
+    if (this.mount) return this.mount.publicBaseUrl;
+    this.allowsDirectAccess = request => viewer.allowsDirectAccess(request);
     fs.mkdirSync(this.options.stateDirectory, { recursive: true });
     const secretPath = path.join(this.options.stateDirectory, "secret");
     if (!fs.existsSync(secretPath)) fs.writeFileSync(secretPath, randomBytes(32), { flag: "wx", mode: 0o600 });
     const secret = fs.readFileSync(secretPath);
     if (secret.length !== 32) throw new Error("Invalid terminal link secret.");
     this.links = new TerminalLinks(path.join(this.options.stateDirectory, "open-links"), secret);
-    const mounted = viewer.mountService("terminal", {
+    this.mount = viewer.mountService("terminal", {
       handleRequest: (req, res) => {
         void this.handleRequest(req, res).catch((error: unknown) => {
           this.options.logger.warn({ error: error instanceof Error ? error.message : String(error) }, "Terminal HTTP request failed.");
@@ -124,10 +126,8 @@ export class TerminalServer {
       handleUpgrade: (req, socket, head) => this.handleUpgrade(req, socket, head),
       close: () => this.close(),
     });
-    this.base = new URL(mounted.publicBaseUrl);
-    this.unmount = mounted.unmount;
     this.timer = setInterval(() => this.sweep(), 30_000); this.timer.unref();
-    return this.base.toString();
+    return this.mount.publicBaseUrl;
   }
 
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -135,8 +135,9 @@ export class TerminalServer {
     if (this.closed || !origin || req.headers.origin !== origin || req.url !== `${this.basePath}/socket` || this.sockets.clients.size >= 20) {
       if (this.now() - this.lastUpgradeWarning >= 10_000) {
         this.lastUpgradeWarning = this.now();
-        this.options.logger.warn({ stage: "upgrade", hostMatches: req.headers.host === this.base?.host,
-          originMatches: req.headers.origin === this.base?.origin }, "Terminal WebSocket upgrade rejected.");
+        const base = this.mount && new URL(this.mount.publicBaseUrl);
+        this.options.logger.warn({ stage: "upgrade", hostMatches: req.headers.host === base?.host,
+          originMatches: req.headers.origin === base?.origin }, "Terminal WebSocket upgrade rejected.");
       }
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return;
     }
@@ -144,8 +145,8 @@ export class TerminalServer {
   }
 
   createUrl(jobId: string): string | undefined {
-    if (this.closed || !this.base || !this.links || !this.options.ownerId() || !/^[a-f0-9-]{36}$/u.test(jobId)) return undefined;
-    try { return `${this.base.origin}${this.basePath}/${this.links.create(jobId)}`; }
+    if (this.closed || !this.mount || !this.links || !this.options.ownerId() || !/^[a-f0-9-]{36}$/u.test(jobId)) return undefined;
+    try { return `${this.mount.publicBaseUrl}/${this.links.create(jobId)}`; }
     catch (error) {
       this.options.logger.warn({ code: (error as NodeJS.ErrnoException).code }, "Failed to create terminal short link.");
       return undefined;
@@ -153,7 +154,7 @@ export class TerminalServer {
   }
 
   createWorkspaceUrl(cwd: string, instance: string, request: IncomingMessage): string {
-    if (this.closed || !this.base || !this.links) throw new WorkspaceError("网页终端服务未启用。", 503);
+    if (this.closed || !this.mount || !this.links) throw new WorkspaceError("网页终端服务未启用。", 503);
     const origin = this.requestOrigin(request);
     if (!origin) throw new WorkspaceError("终端请求来源不受信任。", 403);
     const access = this.workspaceAccess(request, origin);
@@ -200,10 +201,10 @@ export class TerminalServer {
 
   async stopActiveTerminal(terminalId: string, userId: string): Promise<boolean> {
     const ownerId = this.options.ownerId();
-    if (!ownerId || userId !== ownerId) throw new Error("仅 AgentBot 所有者可结束终端。");
+    if (!ownerId || !(this.options.isOwner?.(userId) ?? userId === ownerId)) throw new Error("仅 AgentBot 所有者可结束终端。");
     const session = this.sessions.get(terminalId);
     if (!session || session.state === "closed" || (!session.pty && !session.starting)) return false;
-    if (session.ownerId !== userId) throw new Error("终端所有者已变更，请刷新状态。");
+    if (session.ownerId !== ownerId) throw new Error("终端所有者已变更，请刷新状态。");
     this.endSession(session, "所有者已从安全重启卡片结束终端");
     await this.cardUpdates;
     return true;
@@ -214,7 +215,7 @@ export class TerminalServer {
     const id = String(action.value.requestId ?? "");
     const recovery = this.recoveries.get(id);
     const authorization = recovery ?? this.sessions.get(id);
-    if (!authorization || action.userId !== this.options.ownerId() || action.userId !== authorization.ownerId
+    if (!authorization || !action.userId || !(this.options.isOwner?.(action.userId) ?? action.userId === this.options.ownerId()) || authorization.ownerId !== this.options.ownerId()
       || !authorization.cardId || action.messageId !== authorization.cardId
       || !equalText(authorization.approvalToken, String(action.value.token ?? ""))) throw new Error("终端授权无效或已过期。");
     const session = this.sessions.get(recovery?.targetId ?? id);
@@ -228,24 +229,24 @@ export class TerminalServer {
       this.publishCards(session); await this.cardUpdates;
       return recovery?.state === "closed" && session.state !== "closed" ? "恢复连接请求已取消，原终端不受影响。" : "终端已关闭。";
     }
-    throw new Error("请在网页中输入终端密码连接；此卡片仅用于管理终端。");
+    throw new Error("请在工作台中连接终端；此卡片仅用于管理终端。");
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
-    this.closed = true; clearInterval(this.timer);
-    this.unmount?.(); this.unmount = undefined;
+    this.closed = true; this.localAccess.abort(); clearInterval(this.timer);
+    this.mount?.unmount();
     for (const s of this.sessions.values()) this.disposeSession(s, "AgentBot 正在关闭，终端已结束");
     for (const ws of this.sockets.clients) ws.terminate();
     await Promise.all([...this.sessions.values()].map((s) => s.starting?.catch(() => undefined)));
     await this.cardUpdates;
     this.sockets.close();
-    this.base = undefined;
+    this.mount = undefined;
   }
 
-  private get basePath(): string { return this.base?.pathname.replace(/[/]$/u, "") ?? ""; }
+  private get basePath(): string { return this.mount?.basePath ?? ""; }
   private reopenUrl(session: TerminalSession): string {
-    return `${this.base!.origin}${this.basePath}/${session.reopenToken}`;
+    return `${this.mount!.publicBaseUrl}/${session.reopenToken}`;
   }
   private canReopen(session: TerminalSession): boolean {
     return session.state === "approved" || (session.state === "running" && Boolean(session.pty));
@@ -274,7 +275,7 @@ export class TerminalServer {
   private resumeId(launch: string): string | undefined {
     if (!launch.startsWith(`${this.basePath}/`)) return undefined;
     const token = /^[/]([A-Za-z0-9_-]{8})$/u.exec(launch.slice(this.basePath.length));
-    return token ? [...this.sessions.values()].find((session) => !session.workspace && session.reopenToken === token[1])?.requestId : undefined;
+    return token ? [...this.sessions.values()].find((session) => !this.links?.resolveWorkspace(token[1]!) && session.reopenToken === token[1])?.requestId : undefined;
   }
   private cardView(session: TerminalSession, recovery?: TerminalRecovery): TerminalCardView {
     const auth = recovery ?? session;
@@ -284,8 +285,12 @@ export class TerminalServer {
       expiresAt: auth.expiresAt, terminalId: session.requestId, reopenToken: session.reopenToken, reopenUrl: this.reopenUrl(session), recovery: Boolean(recovery), state,
       connected: session.socket?.readyState === WebSocket.OPEN, message: recovery?.message ?? session.message };
   }
+  private async publishManagementCard(session: TerminalSession, recovery?: TerminalRecovery): Promise<string | undefined> {
+    try { return await this.options.requestApproval(this.cardView(session, recovery)); }
+    catch (error) { this.options.logger.warn({ error, requestId: session.requestId }, "Failed to publish optional terminal management card."); }
+  }
   private publishCards(session: TerminalSession): void {
-    if (!this.options.updateCard || !this.base) return;
+    if (!this.options.updateCard || !this.mount) return;
     for (const auth of [session, ...[...this.recoveries.values()].filter((r) => r.targetId === session.requestId)]) {
       const cardId = auth.cardId; if (!cardId) continue;
       const view = this.cardView(session, "targetId" in auth ? auth : undefined);
@@ -298,13 +303,14 @@ export class TerminalServer {
     recovery.state = "closed"; recovery.message = message;
   }
   private requestOrigin(req: IncomingMessage): string | undefined {
-    if (!this.base) return;
-    return req.headers.host === this.base.host ? this.base.origin : directWorkspaceOrigin(req);
+    if (!this.mount) return;
+    return remoteWorkspacePrincipal(req)?.origin ?? (this.allowsDirectAccess(req) ? directWorkspaceOrigin(req) : undefined);
   }
   private workspaceAccess(req: IncomingMessage, origin: string): TerminalWorkspaceAccess | undefined {
-    const access = this.options.workspaceAccess?.(req, origin);
-    if (!access || access.signal.aborted || access.expires <= this.now() || access.owner !== this.options.ownerId()) return;
-    return access;
+    const access = this.options.workspaceAccess?.(req, origin) ?? (!this.options.workspaceAccess && this.allowsDirectAccess(req)
+      ? { owner: this.options.ownerId(), expires: Infinity, signal: this.localAccess.signal } : undefined);
+    if (!access || !access.owner || access.signal.aborted || access.expires <= this.now() || access.owner !== this.options.ownerId()) return;
+    return { ...access, owner: access.owner };
   }
   private launchJob(launch: string): string | undefined {
     if (!launch.startsWith(`${this.basePath}/`)) return undefined;
@@ -344,10 +350,12 @@ export class TerminalServer {
     if (url.search || !url.pathname.startsWith(`${this.basePath}/`)) { this.json(res, 404, { error: "Not found." }); return; }
     const route = url.pathname.slice(this.basePath.length);
     this.sweep();
+    if (!this.workspaceAccess(req, origin)) { this.json(res, 401, { error: "Workspace authorization required." }); return; }
     if (req.method === "GET" || req.method === "HEAD") {
-      let body: string | undefined; let type = "text/javascript; charset=utf-8";
+      let body: string | Buffer | undefined; let type = "text/javascript; charset=utf-8";
       if (route === "/assets/terminal.js") body = TERMINAL_SCRIPT;
       else if (route === "/assets/terminal.css") { body = TERMINAL_CSS; type = "text/css"; }
+      else if (route === "/assets/" + WORKSPACE_LOGO_NAME) { body = WORKSPACE_LOGO; type = "image/svg+xml"; }
       else if (route === "/assets/xterm.js") body = fs.readFileSync(require.resolve("@xterm/xterm"), "utf8");
       else if (route === "/assets/fit.js") body = fs.readFileSync(require.resolve("@xterm/addon-fit"), "utf8");
       else if (route === "/assets/xterm.css") {
@@ -360,8 +368,10 @@ export class TerminalServer {
         }
         if (this.launchJob(url.pathname) || resumeId || workspace) {
           const session = resumeId ? this.sessions.get(resumeId) : undefined;
+          const prefix = remoteWorkspacePrincipal(req)?.prefix;
           body = terminalPage(this.basePath, Boolean(resumeId), session?.state === "running" && Boolean(session.pty),
-            (this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD) === DEFAULT_TERMINAL_PASSWORD, Boolean(workspace));
+            Boolean(workspace),
+            prefix ? { prefix, launchPath: url.pathname } : undefined);
           type = "text/html; charset=utf-8";
         }
       }
@@ -373,14 +383,15 @@ export class TerminalServer {
     }
     const data = await readJson(req);
     if (route === "/api/request") {
-      const result = z.object({ launch: z.string().max(300), browserKey: KEY, password: z.string().max(256).optional() }).safeParse(data);
+      const result = z.object({ launch: z.string().max(300), browserKey: KEY }).safeParse(data);
       if (!result.success) { this.json(res, 400, { error: "终端连接参数无效。" }); return; }
       const parsed = result.data;
       const now = this.now();
       const resumeId = this.resumeId(parsed.launch);
       const jobId = this.launchJob(parsed.launch);
       const workspace = this.launchWorkspace(parsed.launch);
-      const workspaceAccess = workspace ? this.workspaceAccess(req, origin) : undefined;
+      const workspaceAccess = this.workspaceAccess(req, origin);
+      if (!workspaceAccess) throw new WorkspaceError("Workspace authorization required.", 401);
       const ownerId = this.options.ownerId();
       if (workspace && workspaceAccess?.owner !== workspace.ownerId) throw new WorkspaceError("请先登录工作台，再打开终端。", 401);
       const existing = resumeId ? this.sessions.get(resumeId) : undefined;
@@ -389,19 +400,7 @@ export class TerminalServer {
       }
       // A live Shell's recovery link grants reattachment, never a new Shell.
       const resumeRunning = existing?.state === "running" && Boolean(existing.pty) && existing.ownerId === ownerId;
-      const passwordHash = hash(this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD);
-      if (!workspace && !resumeRunning) {
-        const address = req.socket.remoteAddress ?? "unknown";
-        while (this.passwordFailures[0] && this.passwordFailures[0].at <= now - 60_000) this.passwordFailures.shift();
-        if (this.passwordFailures.length >= 50 || this.passwordFailures.filter((failure) => failure.address === address).length >= 5) {
-          this.json(res, 429, { error: "密码尝试过于频繁，请一分钟后重试。" }); return;
-        }
-        if (parsed.password === undefined || !timingSafeEqual(hash(parsed.password), passwordHash)) {
-          this.passwordFailures.push({ address, at: now });
-          this.json(res, 401, { error: "终端密码错误，请重新输入。" }); return;
-        }
-      }
-      if ((!jobId && !resumeId && !workspace) || !ownerId) throw new Error("终端链接无效，或尚未配置飞书所有者。");
+      if ((!jobId && !resumeId && !workspace) || !ownerId) throw new Error("终端链接无效，或本机 Profile 尚未就绪。");
       if (workspace) this.validateWorkspaceDirectory(workspace.cwd);
       if (!existing || existing.state === "approved") this.assertCanStart();
       while (this.requests[0] !== undefined && this.requests[0] < now - 3600_000) this.requests.shift();
@@ -416,10 +415,8 @@ export class TerminalServer {
           cwd: existing.cwd, expiresAt: now + AUTH_TTL, state: "approved" };
         this.recoveries.set(recovery.requestId, recovery);
         try {
-          recovery.cardId = await this.options.requestApproval(this.cardView(existing, recovery));
-          if (!recovery.cardId) throw new Error("无法发送终端管理卡片。");
-          if (!this.canReopen(existing) || existing.ownerId !== this.options.ownerId()
-            || !timingSafeEqual(passwordHash, hash(this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD))) {
+          if (existing.cardId) recovery.cardId = await this.publishManagementCard(existing, recovery);
+          if (!this.canReopen(existing) || existing.ownerId !== this.options.ownerId() || existing.workspace?.signal !== workspaceAccess.signal) {
             throw new Error("终端已结束或连接设置已变化，请重新连接。");
           }
           if (existing.state === "approved") { this.assertCanStart(); existing.expiresAt = this.now() + AUTH_TTL; }
@@ -435,10 +432,9 @@ export class TerminalServer {
       }
       const job = workspace ? { cwd: workspace.cwd, contextKey: "open_id:" + ownerId, cardMessageId: "" } : await this.options.readJob(jobId!);
       this.assertCanStart();
-      if ((!workspace && !job.cardMessageId) || !job.contextKey?.trim()) throw new Error("命令卡片或原始会话信息尚未就绪。");
+      if (!job.contextKey?.trim()) throw new Error("原始会话信息尚未就绪。");
       const requestId = randomBytes(16).toString("hex");
       const session: TerminalSession = { requestId, reopenToken: workspace?.token ?? this.links!.createRecovery(), activeAccessId: requestId, ownerId, cwd: job.cwd, workspace: workspaceAccess, keyHash: hash(parsed.browserKey),
-        passwordHash,
         contextKey: job.contextKey, commandCardMessageId: job.cardMessageId ?? "",
         approvalToken: randomBytes(32).toString("hex"),
         createdAt: now, lastActivity: now, expiresAt: now + AUTH_TTL, state: "approved", output: "" };
@@ -446,13 +442,8 @@ export class TerminalServer {
       if (workspaceAccess) {
         session.onWorkspaceRevoked = () => this.disposeSession(session, "工作台会话已失效，终端已关闭。");
         workspaceAccess.signal.addEventListener("abort", session.onWorkspaceRevoked, { once: true });
-      } else {
-        try {
-          session.cardId = await this.options.requestApproval(this.cardView(session));
-          if (!session.cardId) throw new Error("无法发送终端管理卡片。");
-          this.publishCards(session);
-        } catch (error) { this.disposeSession(session, "终端管理卡发送失败"); throw error; }
       }
+      if (!workspace && job.cardMessageId) session.cardId = await this.publishManagementCard(session);
       this.json(res, 200, { requestId }); return;
     }
     if (route !== "/api/status" && route !== "/api/close") { this.json(res, 404, { error: "Not found." }); return; }
@@ -579,7 +570,7 @@ export class TerminalServer {
       if (!target || (recovery.state === "closed" && now >= recovery.expiresAt + AUTH_TTL)) this.recoveries.delete(recovery.requestId);
     }
     for (const s of this.sessions.values()) {
-      if (s.ownerId !== this.options.ownerId() || !timingSafeEqual(s.passwordHash, hash(this.options.password?.() ?? DEFAULT_TERMINAL_PASSWORD))
+      if (s.ownerId !== this.options.ownerId()
         || now - s.createdAt >= MAX_TTL || s.workspace?.signal.aborted || now >= (s.workspace?.expires ?? Infinity)
         || (s.state !== "running" && s.state !== "closed" && now >= s.expiresAt)) {
         this.disposeSession(s, "终端已超时或授权已失效，请重新连接");
@@ -622,11 +613,11 @@ export class TerminalServer {
     if (ws.bufferedAmount > 1024 * 1024) { ws.close(1013, "Slow consumer"); return; }
     ws.send(JSON.stringify(value));
   }
-  private headers(res: ServerResponse, origin = this.base?.origin): void {
+  private headers(res: ServerResponse, origin = this.mount?.publicOrigin): void {
     res.setHeader("Cache-Control", "no-store"); res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff"); res.setHeader("X-Frame-Options", "SAMEORIGIN");
     const socketOrigin = origin?.replace(/^http/u, "ws") ?? "";
-    res.setHeader("Content-Security-Policy", `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${socketOrigin}; font-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'`);
+    res.setHeader("Content-Security-Policy", `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self' ${socketOrigin}; font-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'`);
   }
   private json(res: ServerResponse, status: number, value: unknown): void {
     this.headers(res); res.statusCode = status; res.setHeader("Content-Type", "application/json; charset=utf-8"); res.end(JSON.stringify(value));

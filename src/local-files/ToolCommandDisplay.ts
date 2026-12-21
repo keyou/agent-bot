@@ -1,4 +1,4 @@
-import { displayToolCommand, formatShellCommandForDisplay } from "../feishu/CardRenderer.js";
+import { displayToolCommand, formatShellCommandForDisplay } from "../presentation/ToolCommand.js";
 import type { ToolState } from "../runtime/types.js";
 
 type PreviewTool = Pick<ToolState, "title" | "kind" | "command">;

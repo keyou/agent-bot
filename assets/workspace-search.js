@@ -1,3 +1,4 @@
+import { workspaceClient } from "../web/client/WorkspaceClient.js";
 class WorkspaceProjectSearchUI {
   constructor(files, box, ui) {
     this.files = files;
@@ -252,7 +253,7 @@ class WorkspaceProjectSearchUI {
     const files = this.files, url = new URL(files.treeApi);
     url.searchParams.set('api','search');
     for (const [key,value] of Object.entries(params)) if (value) url.searchParams.set(key,value);
-    const response = await fetch(url,{signal:controller.signal,credentials:'same-origin',cache:'no-store'});
+    const response = await workspaceClient.fetch(url,{signal:controller.signal,credentials:'same-origin',cache:'no-store'});
     if (!response.ok) throw new Error((await response.json()).error || '搜索失败');
     if (!response.body?.getReader) {
       const data = await response.json();
@@ -569,3 +570,5 @@ class WorkspaceProjectSearchUI {
     files.fileFind.pulseMatch(range);
   }
 }
+
+export { WorkspaceProjectSearchUI };

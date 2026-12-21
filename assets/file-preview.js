@@ -1,3 +1,5 @@
+import { workspaceVideoTypes, workspaceZipExtensions } from "../web/shared/primitives.js";
+import { ArchivePreview } from "./archive-preview.js";
 class FilePreview {
   static kind(name) {
     const ext = /\.[^.]+$/u.exec(name)?.[0].toLowerCase();
@@ -91,3 +93,5 @@ class FilePreview {
     return dialog;
   }
 }
+
+export { FilePreview };

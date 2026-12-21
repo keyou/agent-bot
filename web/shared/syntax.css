@@ -1,0 +1,19 @@
+
+.code :is(.hljs-md-prose .hljs-section,.hljs-md-table-heading) { color:var(--md-heading, light-dark(#2059a0,#94bfff)); font-weight:600; }
+.code .hljs-md-prose .hljs-quote { color:var(--md-quote, light-dark(#556273,#adb8c8)); }
+.code .hljs-md-prose .hljs-string { color:var(--md-string, light-dark(#6542a3,#c8b0fa)); }
+.code .hljs-md-prose :is(.hljs-link,.hljs-symbol) { color:var(--md-link, light-dark(#485e81,#a4b6d7)); }
+.code .hljs-md-prose .hljs-bullet { color:var(--md-bullet, light-dark(#365f96,#8faee1)); }
+.code .hljs-md-prose .hljs-code { color:var(--md-code, light-dark(#914818,#f1c38e)); }
+.code .hljs-md-delimiter { color:var(--md-delimiter, light-dark(#5b6476,#99a3b7)); }
+
+.markdown pre { --syntax-comment:#667080; --syntax-keyword:#9639a5; --syntax-string:#087f5b; --syntax-number:#986801; --syntax-title:#005cc5; --syntax-deletion:#b31d28; }
+.markdown pre .hljs-comment, .markdown pre .hljs-quote { color:var(--syntax-comment); }
+.markdown pre .hljs-keyword, .markdown pre .hljs-selector-tag, .markdown pre .hljs-literal, .markdown pre .hljs-section, .markdown pre .hljs-link { color:var(--syntax-keyword); }
+.markdown pre .hljs-string, .markdown pre .hljs-regexp, .markdown pre .hljs-name, .markdown pre .hljs-type, .markdown pre .hljs-attribute, .markdown pre .hljs-symbol, .markdown pre .hljs-bullet, .markdown pre .hljs-addition, .markdown pre .hljs-variable, .markdown pre .hljs-template-tag, .markdown pre .hljs-template-variable { color:var(--syntax-string); }
+.markdown pre .hljs-number, .markdown pre .hljs-meta, .markdown pre .hljs-built_in, .markdown pre .hljs-builtin-name, .markdown pre .hljs-params, .markdown pre .hljs-attr { color:var(--syntax-number); }
+.markdown pre .hljs-title { color:var(--syntax-title); }
+.markdown pre .hljs-deletion { color:var(--syntax-deletion); }
+@media (prefers-color-scheme:dark) {
+  .markdown pre { --syntax-comment:#8b949e; --syntax-keyword:#ff7b72; --syntax-string:#a5d6ff; --syntax-number:#d2a8ff; --syntax-title:#79c0ff; --syntax-deletion:#ffdcd7; }
+}

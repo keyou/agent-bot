@@ -33,7 +33,7 @@ function externalSession(agentName: string, remote: RemoteSessionSummary, archiv
   return {
     external: true, localSessionId: externalSessionId(agentName, remote.id), remoteSessionId: remote.id, contextKey: "", runtimeKind: "codex",
     agentName, cwd: remote.cwd, title: remote.title || remote.preview || remote.id,
-    modelProvider: remote.modelProvider, model: remote.model, reasoningEffort: remote.reasoningEffort, permissionMode: remote.permissionMode,
+    modelProvider: remote.modelProvider, model: remote.model, modelBackendVariant: remote.modelBackendVariant, reasoningEffort: remote.reasoningEffort, permissionMode: remote.permissionMode,
     createdAt: timestamp(remote.createdAt), updatedAt: timestamp(remote.recencyAt ?? remote.updatedAt ?? remote.createdAt),
     status: archived ? "closed" : remote.status === "active" ? "running" : remote.status === "error" ? "failed" : "ready",
   };
@@ -142,6 +142,10 @@ export class WorkspaceAppServerSessions {
         if (row) return row;
       }
     }
+  }
+
+  getByRemoteId(agentName: string, remoteSessionId: string) {
+    return this.get(externalSessionId(agentName, remoteSessionId));
   }
 
   async resolve(id: string) {

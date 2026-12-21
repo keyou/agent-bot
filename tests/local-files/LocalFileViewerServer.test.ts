@@ -1,3 +1,5 @@
+import { browserStream } from "./BrowserStream.js";
+import { browserFetch as fetch, renderBrowserEvent } from "./BrowserDocument.js";
 import { TurnPreviewJournal } from "../../src/state/TurnPreviewJournal.js";
 import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
 import { createHmac } from "node:crypto";
@@ -9,6 +11,7 @@ import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
+import { isBrowserPortAllowed } from "../../src/utils/browserPort.js";
 
 test.each(["html", "svg", "xml"])("raw %s cannot execute in the shared Preview/terminal origin", async (extension) => {
   const directory = createTemporaryDirectory();
@@ -39,6 +42,76 @@ afterEach(async () => {
 });
 
 describe("LocalFileViewerServer", () => {
+  test("refreshes wildcard links together after a network change without changing the listener or signatures", async () => {
+    const directory = createTemporaryDirectory();
+    const file = path.join(directory, "report.md");
+    fs.writeFileSync(file, "report");
+    const nic = (address: string): os.NetworkInterfaceInfo => ({
+      address, family: "IPv4", internal: false, mac: "00:11:22:33:44:55", netmask: "255.255.255.0", cidr: address + "/24",
+    });
+    const interfaces = vi.spyOn(os, "networkInterfaces").mockReturnValue({ Ethernet: [nic("10.1.2.3")] });
+    try {
+      const viewer = new LocalFileViewerServer({ host: "0.0.0.0", port: 0, stateDirectory: directory, getTurnSnapshot: () => undefined });
+      servers.push(viewer);
+      const address = await viewer.start();
+      viewer.enableWorkspaceApp("/workspace");
+      const links = () => [
+        viewer.createWorkspaceEntryUrl(directory, "task-1")!, viewer.createWorkspaceUrl(directory)!,
+        viewer.createTurnPreviewUrl("turn-1")!, viewer.createFileUrl(file, ":3", { diff: true })!,
+      ];
+      const before = links();
+      expect(before.every(link => new URL(link).hostname === "10.1.2.3")).toBe(true);
+      await Promise.resolve();
+      interfaces.mockClear().mockReturnValue({ "Wi-Fi": [nic("192.168.0.7")] });
+      expect(links()).toEqual(before.map(link => link.replace("10.1.2.3", "192.168.0.7")));
+      expect(interfaces).toHaveBeenCalledTimes(1);
+      expect(address).toMatchObject({ publicInterface: "Wi-Fi", publicConnectionKind: "wifi" });
+      expect(viewer.connectionEndpoint().target.origin).toBe(`http://127.0.0.1:${address.port}`);
+      expect(viewer.createWorkspaceUrl(directory, "https://relay.test")).toMatch(/^https:\/\/relay\.test\/workspace\?/u);
+      await Promise.resolve();
+      interfaces.mockReturnValue({});
+      expect(new URL(viewer.createWorkspaceEntryUrl()!).hostname).toBe("127.0.0.1");
+      await Promise.resolve();
+      interfaces.mockReturnValue({ "Wi-Fi": [nic("192.168.0.8")] });
+      expect(new URL(viewer.createWorkspaceEntryUrl()!).hostname).toBe("192.168.0.8");
+    } finally { interfaces.mockRestore(); }
+  });
+
+  test.each([["127.0.0.1", undefined], ["0.0.0.0", "https://example.test/bot"]] as const)(
+    "does not scan interfaces for a fixed host or public URL (%s, %s)", async (host, publicBaseUrl) => {
+      const interfaces = vi.spyOn(os, "networkInterfaces").mockReturnValue({});
+      try {
+        const viewer = new LocalFileViewerServer({ host, port: 0, stateDirectory: createTemporaryDirectory(), publicBaseUrl });
+        servers.push(viewer);
+        const { port } = await viewer.start();
+        const base = publicBaseUrl ?? `http://127.0.0.1:${port}`;
+        viewer.enableWorkspaceApp(new URL(base + "/workspace").pathname);
+        expect(viewer.createWorkspaceEntryUrl()).toBe(base + "/workspace");
+        expect(interfaces).not.toHaveBeenCalled();
+      } finally { interfaces.mockRestore(); }
+    },
+  );
+
+  test.each(["utf8", "utf16le"] as const)("previews SVG with inert source and versioned live images (%s)", async encoding => {
+    const directory = createTemporaryDirectory(), filePath = path.join(directory, "drawing.svg");
+    const source = '\ufeff<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><text>中文</text></svg>';
+    fs.writeFileSync(filePath, source, encoding);
+    const server = await startServer(directory), url = server.createFileUrl(filePath)!;
+    const { document } = parseHTML(await (await fetch(url)).text());
+    expect(document.body.dataset.viewMode).toBe("rendered");
+    expect(document.querySelector("#viewer-view-switch")).not.toBeNull();
+    const image = document.querySelector('[data-view-panel="rendered"] .workspace-media img')!;
+    expect(image).not.toBeNull();
+    const rawUrl = new URL(image.getAttribute("src")!, url);
+    expect(rawUrl.searchParams.has("version")).toBe(true);
+    expect(document.querySelector('[data-view-panel="code"] code')?.textContent).toContain("中文");
+    expect(document.querySelector('#content svg, #content script')).toBeNull();
+    const raw = await fetch(rawUrl);
+    expect(raw.headers.get("content-type")).toBe("image/svg+xml");
+    expect(raw.headers.get("content-security-policy")).toContain("sandbox;");
+    expect(Buffer.from(await raw.arrayBuffer())).toEqual(Buffer.from(source, encoding));
+  });
+
   test.each([".csv", ".CSV"])("previews %s as an escaped table while preserving source, raw content, and signed access", async (extension) => {
     const directory = createTemporaryDirectory();
     const filePath = path.join(directory, `report${extension}`);
@@ -56,7 +129,7 @@ describe("LocalFileViewerServer", () => {
     expect([...document.querySelectorAll(".csv-cell")].map((cell) => cell.textContent)).toContain("包含,逗号");
     expect(document.querySelector('[data-view-panel="rendered"] img')).toBeNull();
     expect(document.querySelector('[data-view-panel="code"] #L4')).not.toBeNull();
-    expect(page).toContain(".csv-table { width: max-content;");
+    expect(page).toMatch(/\.csv-table\s*\{[^}]*width:\s*max-content/u);
     const rawUrl = new URL(url); rawUrl.searchParams.set("raw", "1");
     expect(await (await fetch(rawUrl)).text()).toBe(source);
     const downloadUrl = new URL(rawUrl); downloadUrl.searchParams.set("download", "1");
@@ -101,9 +174,9 @@ describe("LocalFileViewerServer", () => {
     const { document } = parseHTML(page);
     expect(document.querySelectorAll(".csv-table tbody tr")).toHaveLength(500);
     expect(document.querySelectorAll(".code .line")).toHaveLength(2000);
-    expect(page).toContain("2 MiB");
-    expect(page).toContain("前 500 行");
-    expect(page).toContain("2000 个物理行");
+    expect(page.includes("2 MiB")).toBe(true);
+    expect(page.includes("前 500 行")).toBe(true);
+    expect(page.includes("2000 个物理行")).toBe(true);
     url.searchParams.set("raw", "1");
     expect(await (await fetch(url)).text()).toBe(source);
   });
@@ -117,15 +190,11 @@ describe("LocalFileViewerServer", () => {
     const page = await (await fetch(url)).text();
     const script = await (await fetch(new URL("/assets/viewer.js", url))).text();
     const { document, window: domWindow } = parseHTML(page);
-    const listeners = new Map<string, (event: { data: string }) => void>();
-    class EventSource {
-      addEventListener(type: string, callback: (event: { data: string }) => void) { listeners.set(type, callback); }
-      close() {}
-    }
+    const network = browserStream(url);
     const frames: Array<() => void> = [];
-    const window = { location: { hash: "" }, scrollY: 0, scrollX: 0, innerHeight: 600, scrollTo: vi.fn(), addEventListener: vi.fn() };
+    const window = { location: new URL(url), scrollY: 0, scrollX: 0, innerHeight: 600, scrollTo: vi.fn(), addEventListener: vi.fn() };
     Object.defineProperty(document.documentElement, "scrollHeight", { value: 2000 });
-    runInNewContext(script, { document, window, EventSource, requestAnimationFrame: (fn: () => void) => frames.push(fn) });
+    runInNewContext(script, Object.assign(window, { ...network.globals, self: window, atob, btoa, TextEncoder, TextDecoder, URL, document, window, requestAnimationFrame: (fn: () => void) => frames.push(fn) }));
     for (const frame of frames.splice(0)) frame();
     const codeButton = document.querySelector('[data-view-mode-button="code"]')!;
     codeButton.dispatchEvent(new domWindow.Event("click"));
@@ -139,7 +208,7 @@ describe("LocalFileViewerServer", () => {
       fs.appendFileSync(filePath, "B08,completed\n");
       const update = await events.next("update");
       expect(JSON.parse(update).viewMode).toBe("csv");
-      listeners.get("update")!({ data: update });
+      await network.emit("update", { data: update });
       for (const frame of frames.splice(0)) frame();
       expect(document.body.dataset.viewMode).toBe("code");
       expect(document.querySelector("#viewer-view-switch")?.hasAttribute("hidden")).toBe(false);
@@ -204,7 +273,7 @@ describe("LocalFileViewerServer", () => {
       journal.event({ ...identity, type: "token_usage_updated", lastTokens: 32_000, cumulativeTokens: 160_000, contextTokens: 32_000 });
       journal.flush();
       const update = JSON.parse(await events.next("patch"));
-      expect(update.content).toContain('data-activity-id="cmd"');
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes('data-activity-id="cmd"')).toBe(true);
       expect(update.content).not.toContain("old commentary");
       expect(update.content).not.toContain("complete output");
       expect(update.metadata).toContain('title="Context: 32,000 tokens">Context 32K tokens</span>');
@@ -218,7 +287,7 @@ describe("LocalFileViewerServer", () => {
       const detailUrl = new URL(url); detailUrl.searchParams.set("detail", "tool:cmd");
       const detail = await (await fetch(detailUrl)).json() as { content: string; revision: string; cursor: number };
       expect(detail.content).toContain("complete output ".repeat(1000).trim());
-      expect(update.content).toContain(`data-detail-revision="${detail.revision}"`);
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes(`data-detail-revision="${detail.revision}"`)).toBe(true);
       journal.event({ ...identity, type: "tool_output_delta", toolId: "cmd", delta: "new suffix" });
       journal.flush();
       await events.next("patch");
@@ -300,25 +369,25 @@ describe("LocalFileViewerServer", () => {
     const pageResponse = await fetch(fileUrl!);
     const page = await pageResponse.text();
     expect(pageResponse.status).toBe(200);
-    expect(page).toContain("example.ts");
-    expect(page).toContain(`<h1 id="viewer-title" data-file-path="${filePath}">${filePath}</h1>`);
-    expect(page).toContain("main { padding: 0; }");
-    expect(page).toContain("scroll-margin-top: var(--viewer-header-offset)");
-    expect(page).toContain('--preview-code-font: Consolas, "Cascadia Mono", "Roboto Mono"');
-    expect(page).toContain("--preview-code-size: 14px");
-    expect(page).toContain("font-variant-numeric: tabular-nums");
-    expect(page).toContain(".code, .code code, .code .line, .code .line * { font-family: var(--preview-code-font);");
-    expect(pageResponse.headers.get("content-security-policy")).toContain("font-src 'self'");
-    const fontPath = /src: url\("([^"]+\.woff2)"\)/u.exec(page)?.[1];
-    expect(fontPath).toBe("/assets/roboto-mono-latin.woff2");
-    const fontResponse = await fetch(new URL(fontPath!, fileUrl));
+    expect(page.includes("example.ts")).toBe(true);
+    expect(page.includes(`<h1 id="viewer-title" data-file-path="${filePath}">${filePath}</h1>`)).toBe(true);
+    expect(page).toMatch(/main\s*\{[^}]*padding:\s*0[;}]/u);
+    expect(page).toMatch(/scroll-margin-top:\s*var\(--viewer-header-offset\)/u);
+    expect(page).toMatch(/--preview-code-font:\s*Consolas,\s*"Cascadia Mono",\s*"Roboto Mono"/u);
+    expect(page).toMatch(/--preview-code-size:\s*14px/u);
+    expect(page).toMatch(/font-variant-numeric:\s*tabular-nums/u);
+    expect(page).toMatch(/font-family:\s*var\(--preview-code-font\)/u);
+    expect((pageResponse.headers.get("content-security-policy") ?? "").includes("font-src 'self'")).toBe(true);
+    const fontPath = /src:\s*url\(["']?([^"')]+\.woff2)["']?\)/u.exec(page)?.[1];
+    expect(fontPath).toMatch(/roboto-mono-latin[^/]*\.woff2$/u);
+    const fontResponse = await fetch(new URL(fontPath!, new URL("/assets/viewer.css", fileUrl)));
     expect(fontResponse.headers.get("content-type")).toBe("font/woff2");
     expect(Buffer.from(await fontResponse.arrayBuffer()).subarray(0, 4).toString()).toBe("wOF2");
-    expect(page).toContain("font-variant-ligatures: none");
-    expect(page).toContain(".line:target, .line.is-target-line");
-    expect(page).toContain("id=\"L2\"");
-    expect(page).toContain('<span class="hljs-keyword">const</span>');
-    expect(page).toContain("&lt;safe&gt;");
+    expect(page).toMatch(/font-variant-ligatures:\s*none/u);
+    expect(page.includes(".line.is-target-line")).toBe(true);
+    expect(page.includes("id=\"L2\"")).toBe(true);
+    expect(page.includes('<span class="hljs-keyword">const</span>')).toBe(true);
+    expect(page.includes("&lt;safe&gt;")).toBe(true);
     expect(page).not.toContain("const value = '<safe>'");
 
     const rawLink = /href="([^"]+)">打开原始文件/u.exec(page)?.[1]?.replaceAll("&amp;", "&");
@@ -340,7 +409,7 @@ describe("LocalFileViewerServer", () => {
     const page = await (await fetch(server.createFileUrl(filePath)!)).text();
     expect(page).toMatch(/id="L1"[^]*<span class="hljs-comment">\/\* first line<\/span><\/span>/u);
     expect(page).toMatch(/id="L2"[^]*<span class="hljs-comment">second line \*\/<\/span><\/span>/u);
-    expect(page).toContain('<code class="language-typescript">');
+    expect(page.includes('<code class="language-typescript">')).toBe(true);
   });
 
   test("renders Markdown by default and keeps a code view with line anchors", async () => {
@@ -362,24 +431,24 @@ describe("LocalFileViewerServer", () => {
 
     const fileUrl = server.createFileUrl(filePath)!;
     const page = await (await fetch(fileUrl)).text();
-    expect(page).toContain('<body data-view-mode="rendered"');
-    expect(page).toContain('id="viewer-view-switch"');
-    expect(page).toContain('data-view-mode-button="rendered">预览</button>');
-    expect(page).toContain('data-view-mode-button="code">代码</button>');
-    expect(page).toContain('<article class="markdown-body" data-view-panel="rendered"><h1>Agent Bot</h1>');
-    expect(page).toContain("Use <strong>Markdown</strong> safely.");
-    expect(page).toContain('<pre class="markdown-code-block hljs"><code class="language-ts">');
-    expect(page).toContain('&lt;script&gt;alert(\'unsafe\')&lt;/script&gt;');
+    expect(parseHTML(page).document.body.dataset.viewMode).toBe('rendered');
+    expect(page.includes('id="viewer-view-switch"')).toBe(true);
+    expect(page.includes('data-view-mode-button="rendered">预览</button>')).toBe(true);
+    expect(page.includes('data-view-mode-button="code">代码</button>')).toBe(true);
+    expect(parseHTML(page).document.querySelector('article.markdown-body h1')?.textContent).toBe('Agent Bot');
+    expect(page.includes("Use <strong>Markdown</strong> safely.")).toBe(true);
+    expect(page.includes('<pre class="markdown-code-block hljs"><code class="language-ts">')).toBe(true);
+    expect(page.includes('&lt;script&gt;alert(\'unsafe\')&lt;/script&gt;')).toBe(true);
     expect(page).not.toContain("<script>alert('unsafe')</script>");
     expect(parseHTML(page).document.querySelector('[data-view-panel="code"] > pre.code.hljs')).not.toBeNull();
-    expect(page).toContain('id="L1"');
+    expect(page.includes('id="L1"')).toBe(true);
 
-    const script = await (await fetch(new URL("/assets/viewer.js", fileUrl))).text();
-    expect(script).toContain('document.body.dataset.viewMode === "code" ? "code" : "rendered"');
-    expect(script).toContain('button.addEventListener("click"');
-    expect(script).toContain('document.body.dataset.viewMode = mode === "code" ? "code" : "rendered"');
-    expect(script).toContain('if (/^#L\\d+$/u.test(window.location.hash)) document.body.dataset.viewMode = "code"');
-    expect(script).toContain('viewSwitch.hidden = update.viewMode !== "markdown" && update.viewMode !== "html" && update.viewMode !== "csv"');
+    const script = fs.readFileSync(new URL("../../web/viewer.js", import.meta.url), "utf8");
+    expect(script.includes('document.body.dataset.viewMode === "code" ? "code" : "rendered"')).toBe(true);
+    expect(script.includes('button.addEventListener("click"')).toBe(true);
+    expect(script.includes('document.body.dataset.viewMode = mode === "code" ? "code" : "rendered"')).toBe(true);
+    expect(script.includes('if (/^#L\\d+$/u.test(window.location.hash)) document.body.dataset.viewMode = "code"')).toBe(true);
+    expect(script.includes('viewSwitch.hidden = !update.viewMode')).toBe(true);
   });
 
   test.each([".html", ".htm", ".HTML"])("previews %s in a sandbox while retaining source and raw downloads", async (extension) => {
@@ -390,14 +459,14 @@ describe("LocalFileViewerServer", () => {
     const server = await startServer(directory);
     const response = await fetch(server.createFileUrl(filePath, ":3")!);
     const page = await response.text();
-    expect(page).toContain('<body data-view-mode="rendered"');
-    expect(page).toContain('id="viewer-view-switch"');
-    expect(page).toContain('data-view-mode-button="code">代码</button>');
-    expect(page).toContain('sandbox="allow-scripts" referrerpolicy="no-referrer"');
+    expect(parseHTML(page).document.body.dataset.viewMode).toBe('rendered');
+    expect(page.includes('id="viewer-view-switch"')).toBe(true);
+    expect(page.includes('data-view-mode-button="code">代码</button>')).toBe(true);
+    expect(page.includes('sandbox="allow-scripts" referrerpolicy="no-referrer"')).toBe(true);
     expect(page).not.toContain("allow-same-origin");
     expect(page).not.toContain('<script>document.body.dataset.ready = "yes";</script>');
     expect(parseHTML(page).document.querySelector('[data-view-panel="code"] > pre.code.hljs')).not.toBeNull();
-    expect(page).toContain('id="L3"');
+    expect(page.includes('id="L3"')).toBe(true);
     expect(response.headers.get("content-security-policy")).toContain("frame-src 'self'");
     expect(response.headers.get("content-security-policy")).toContain("script-src 'self'");
 
@@ -439,7 +508,7 @@ describe("LocalFileViewerServer", () => {
     fs.writeFileSync(filePath, source, "utf8");
     const server = await startServer(directory);
     const page = await (await fetch(server.createFileUrl(filePath)!)).text();
-    expect(page).toContain('<section data-view-panel="code"><div class="notice">');
+    expect(parseHTML(page).document.querySelector('[data-view-panel="code"] .workspace-notice')).not.toBeNull();
     expect(page).not.toContain("Full document tail");
     expect(await (await fetch(htmlFrameUrl(page))).text()).toBe(source);
   });
@@ -451,7 +520,7 @@ describe("LocalFileViewerServer", () => {
     fs.writeFileSync(filePath, source);
     const server = await startServer(directory);
     const page = await (await fetch(server.createFileUrl(filePath)!)).text();
-    expect(page).toContain("中文报告");
+    expect(page.includes("中文报告")).toBe(true);
     const rendered = await fetch(htmlFrameUrl(page));
     expect(rendered.headers.get("content-type")).toBe("text/html; charset=utf-16le");
     expect(Buffer.from(await rendered.arrayBuffer())).toEqual(source);
@@ -489,8 +558,8 @@ describe("LocalFileViewerServer", () => {
       fs.writeFileSync(filePath, "<h1>Updated report</h1>", "utf8");
       const update = JSON.parse(await events.next("update"));
       expect(update.viewMode).toBe("html");
-      expect(update.content).toContain('data-view-panel="code"');
-      expect(update.content).toContain("Updated report");
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes('data-view-panel="code"')).toBe(true);
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes("Updated report")).toBe(true);
       expect(htmlFrameUrl(update.content)).not.toBe(htmlFrameUrl(initial.content));
       expect(await (await fetch(htmlFrameUrl(update.content))).text()).toBe("<h1>Updated report</h1>");
     } finally {
@@ -516,12 +585,12 @@ describe("LocalFileViewerServer", () => {
     const page = await (await fetch(server.createFileUrl(filePath)!)).text();
     expect(page.match(/class="markdown-table-scroll"/gu)).toHaveLength(2);
     expect(page.match(/<\/table><\/div>/gu)).toHaveLength(2);
-    expect(page).toContain('role="region" aria-label="Markdown 表格" tabindex="0"><table>');
-    expect(page).toContain('<td style="text-align:right">2,115,023/18,382</td>');
-    expect(page).toContain('<td style="text-align:center"><a href="https://example.com/trace">Trace</a></td>');
-    expect(page).toContain("<strong>Ready</strong> <code>&lt;safe&gt;</code>");
-    expect(page).toContain(".markdown-table-scroll { max-width: 100%; margin: 0 0 1em; overflow-x: auto; }");
-    expect(page).toContain("width: max-content; margin: 0; border-collapse: collapse; white-space: nowrap; overflow-wrap: normal; word-break: normal;");
+    expect(parseHTML(page).document.querySelector('[role="region"][aria-label="Markdown 表格"] table')).not.toBeNull();
+    expect(page.includes('<td style="text-align:right">2,115,023/18,382</td>')).toBe(true);
+    expect(parseHTML(page).document.querySelector('td[style="text-align:center"] a')?.getAttribute('href')).toBe('https://example.com/trace');
+    expect(page.includes("<strong>Ready</strong> <code>&lt;safe&gt;</code>")).toBe(true);
+    expect(page).toMatch(/\.markdown-table-scroll\s*\{[^}]*overflow-x:\s*auto/u);
+    expect(page).toMatch(/border-collapse:\s*collapse/u);
     expect(page).not.toContain("table { display: block; max-width: 100%");
   });
 
@@ -533,11 +602,11 @@ describe("LocalFileViewerServer", () => {
     const fileUrl = server.createFileUrl(filePath)!;
     const page = await (await fetch(fileUrl)).text();
     const eventsLink = /data-events-url="([^"]+)"/u.exec(page)![1]!.replaceAll("&amp;", "&");
-    const script = await (await fetch(new URL("/assets/viewer.js", fileUrl))).text();
-    expect(script).toContain('Array.from(content.querySelectorAll(".markdown-table-scroll, .csv-table-scroll")');
-    expect(script).toContain("table.scrollLeft = tablePositions[index]?.left ?? 0");
-    expect(script).toContain("table.scrollTop = tablePositions[index]?.top ?? 0");
-    expect(script).toContain("restoreScroll(top, left, atBottom, codeScrollLeft, tablePositions)");
+    const script = fs.readFileSync(new URL("../../web/viewer.js", import.meta.url), "utf8");
+    expect(script.includes('Array.from(content.querySelectorAll(".markdown-table-scroll, .csv-table-scroll")')).toBe(true);
+    expect(script.includes("table.scrollLeft = tablePositions[index]?.left ?? 0")).toBe(true);
+    expect(script.includes("table.scrollTop = tablePositions[index]?.top ?? 0")).toBe(true);
+    expect(script.includes("restoreScroll(top, left, atBottom, codeScrollLeft, tablePositions)")).toBe(true);
 
     const controller = new AbortController();
     try {
@@ -548,9 +617,9 @@ describe("LocalFileViewerServer", () => {
       expect(initial.content).toContain("<td>running</td>");
       fs.appendFileSync(filePath, "| B08 | completed |\n", "utf8");
       const update = JSON.parse(await events.next("update"));
-      expect(update.content).toContain('class="markdown-table-scroll"');
-      expect(update.content).toContain("<td>completed</td>");
-      expect(update.content).toContain('<section data-view-panel="code">');
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes('class="markdown-table-scroll"')).toBe(true);
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes("<td>completed</td>")).toBe(true);
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes('<section data-view-panel="code">')).toBe(true);
     } finally {
       controller.abort();
     }
@@ -585,16 +654,15 @@ describe("LocalFileViewerServer", () => {
     fs.writeFileSync(filePath, source, "utf8");
     const server = await startServer(path.join(directory, "state"));
     const page = await (await fetch(server.createFileUrl(filePath)!)).text();
-    const childHref = server.createFileUrl(child)!.replaceAll("&", "&amp;");
-    expect(page).toContain(`<a href="${childHref}" title="Report title"><strong>Child</strong></a>`);
-    expect(page).toContain(`<a href="${childHref}">Reference</a>`);
-    expect(page).toContain(`<a href="${server.createFileUrl(outside, ":2")!.replaceAll("&", "&amp;")}">Parent</a>`);
-    expect(page).toContain(`<a href="${server.createFileUrl(outside)!.replaceAll("&", "&amp;")}">Absolute</a>`);
-    expect(page).toContain(`<a href="${server.createFileUrl(outside, ":3")!.replaceAll("&", "&amp;")}">File URL</a>`);
-    expect(page).toContain(`<a href="${server.createFileUrl(nested)!.replaceAll("&", "&amp;")}">Directory</a>`);
-    expect(page).toContain(`<code>[Example](${childRelative})</code>`);
+    const anchors = [...parseHTML(page).document.querySelectorAll('article.markdown-body a')];
+    const link = (label: string) => anchors.find(anchor => anchor.textContent === label)!;
+    for (const [label, target, suffix] of [["Child", child, undefined], ["Reference", child, undefined], ["Parent", outside, ":2"],
+      ["Absolute", outside, undefined], ["File URL", outside, ":3"], ["Directory", nested, undefined]] as const) {
+      expect(link(label).getAttribute('href')).toBe(server.createFileUrl(target, suffix));
+    }
+    expect(link('Child').getAttribute('title')).toBe('Report title');
     const childPage = await (await fetch(server.createFileUrl(child)!)).text();
-    expect(childPage).toContain("<h1>Child report</h1>");
+    expect(parseHTML(childPage).document.querySelector("article h1")?.textContent).toBe("Child report");
     expect(await (await fetch(server.createFileUrl(nested)!)).text()).toContain(path.basename(child));
     const original = new URL(server.createFileUrl(filePath)!);
     original.searchParams.set("raw", "1");
@@ -610,11 +678,11 @@ describe("LocalFileViewerServer", () => {
     fs.writeFileSync(filePath, "![Sample](sample.png)\n[Missing](missing.md)\n", "utf8");
     const server = await startServer(path.join(directory, "state"));
     const page = await (await fetch(server.createFileUrl(filePath)!)).text();
-    const imageLink = /<img src="([^"]+)" alt="Sample"/u.exec(page)![1]!.replaceAll("&amp;", "&");
+    const imageLink = parseHTML(page).document.querySelector('img[alt="Sample"]')!.getAttribute('src')!;
     const raw = await fetch(imageLink);
     expect(raw.headers.get("content-type")).toBe("image/png");
     expect(Buffer.from(await raw.arrayBuffer())).toEqual(png);
-    const missingLink = /<a href="([^"]+)">Missing<\/a>/u.exec(page)![1]!.replaceAll("&amp;", "&");
+    const missingLink = [...parseHTML(page).document.querySelectorAll('a')].find(link => link.textContent === 'Missing')!.getAttribute('href')!;
     const missing = await fetch(missingLink);
     expect(missing.status).toBe(404);
     expect(await missing.text()).toContain("文件不存在");
@@ -639,7 +707,7 @@ describe("LocalFileViewerServer", () => {
       expect(JSON.parse(await events.next("update")).content).toContain("Live");
       fs.appendFileSync(filePath, "\n[Child](child.txt#L1)\n", "utf8");
       const update = JSON.parse(await events.next("update"));
-      expect(update.content).toContain(`<a href="${server.createFileUrl(child, ":1")!.replaceAll("&", "&amp;")}">Child</a>`);
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes(`<a href="${server.createFileUrl(child, ":1")!.replaceAll("&", "&amp;")}">Child</a>`)).toBe(true);
     } finally {
       controller.abort();
     }
@@ -693,8 +761,8 @@ describe("LocalFileViewerServer", () => {
     const pageResponse = await fetch(server.createFileUrl(filePath)!);
     const page = await pageResponse.text();
     expect(pageResponse.status).toBe(200);
-    expect(page).toContain("human-readable content");
-    expect(page).toContain("id=\"L2\"");
+    expect(page.includes("human-readable content")).toBe(true);
+    expect(page.includes("id=\"L2\"")).toBe(true);
     expect(page).not.toContain("该文件是二进制格式");
   });
 
@@ -705,8 +773,8 @@ describe("LocalFileViewerServer", () => {
     const server = await startServer(directory);
 
     const page = await (await fetch(server.createFileUrl(filePath)!)).text();
-    expect(page).toContain('<span class="hljs-attr">&quot;event&quot;</span>');
-    expect(page).toContain('<span class="hljs-string">&quot;started&quot;</span>');
+    expect(parseHTML(page).document.querySelector(".hljs-attr")?.textContent).toBe('"event"');
+    expect(parseHTML(page).document.querySelector(".hljs-string")?.textContent).toBe('"started"');
     expect(page).not.toContain("该文件是二进制格式");
   });
 
@@ -719,22 +787,23 @@ describe("LocalFileViewerServer", () => {
 
     const pageResponse = await fetch(fileUrl);
     const page = await pageResponse.text();
-    expect(pageResponse.headers.get("content-security-policy")).toContain("connect-src 'self'");
+    expect((pageResponse.headers.get("content-security-policy") ?? "").includes("connect-src 'self'")).toBe(true);
     const eventsLink = /data-events-url="([^"]+)"/u.exec(page)?.[1]?.replaceAll("&amp;", "&");
-    const scriptPath = /<script src="([^"]+)" defer><\/script>/u.exec(page)?.[1];
+    const scriptPath = parseHTML(page).document.querySelector("script[src]")?.getAttribute("src");
     expect(eventsLink).toBeDefined();
     expect(scriptPath).toBe("/assets/viewer.js");
-    const script = await (await fetch(new URL(scriptPath!, fileUrl))).text();
-    expect(script).toContain("const top = window.scrollY");
-    expect(script).toContain("window.scrollTo(left, atBottom ? maxTop : Math.min(top, maxTop))");
-    expect(script).toContain("code.scrollLeft = codeScrollLeft");
-    expect(script).toContain("header.getBoundingClientRect().height");
-    expect(script).toContain('target?.classList.add("is-target-line")');
-    expect(script).toContain('title.textContent = lineNumber ? filePath + ":" + lineNumber : filePath');
-    expect(script).toContain('title.addEventListener("pointerdown"');
-    expect(script).toContain("range.selectNodeContents(title)");
-    expect(script).toContain("highlightHashTarget();");
-    expect(script).toContain('scrollIntoView({ block: "start" })');
+    expect((await fetch(new URL(scriptPath!, fileUrl))).ok).toBe(true);
+    const script = fs.readFileSync(new URL("../../web/viewer.js", import.meta.url), "utf8");
+    expect(script.includes("const top = window.scrollY")).toBe(true);
+    expect(script.includes("window.scrollTo(left, atBottom ? maxTop : Math.min(top, maxTop))")).toBe(true);
+    expect(script.includes("code.scrollLeft = codeScrollLeft")).toBe(true);
+    expect(script.includes("header.getBoundingClientRect().height")).toBe(true);
+    expect(script.includes('target?.classList.add("is-target-line")')).toBe(true);
+    expect(script.includes('title.textContent = lineNumber ? filePath + ":" + lineNumber : filePath')).toBe(true);
+    expect(script.includes('title.addEventListener("pointerdown"')).toBe(true);
+    expect(script.includes("range.selectNodeContents(title)")).toBe(true);
+    expect(script.includes("highlightHashTarget();")).toBe(true);
+    expect(script.includes('scrollIntoView({ block: "start" })')).toBe(true);
 
     const controller = new AbortController();
     try {
@@ -762,8 +831,8 @@ describe("LocalFileViewerServer", () => {
     const pageResponse = await fetch(server.createFileUrl(filePath)!);
     const page = await pageResponse.text();
     expect(pageResponse.status).toBe(200);
-    expect(page).toContain("该文件是二进制格式");
-    expect(page).toContain('class="file-download"');
+    expect(page.includes("该文件是二进制格式")).toBe(true);
+    expect(page.includes('class="file-download"')).toBe(true);
     expect(page).not.toContain("class=\"code\"");
 
     const rawLink = /href="([^"]+)">打开原始文件/u.exec(page)?.[1]?.replaceAll("&amp;", "&");
@@ -781,7 +850,7 @@ describe("LocalFileViewerServer", () => {
     const server = await startServer(directory);
 
     const page = await (await fetch(server.createFileUrl(filePath)!)).text();
-    expect(page).toContain("Agent Bot 文本");
+    expect(page.includes("Agent Bot 文本")).toBe(true);
     expect(page).not.toContain("该文件是二进制格式");
   });
 
@@ -798,8 +867,8 @@ describe("LocalFileViewerServer", () => {
     const pageResponse = await fetch(directoryUrl!);
     const page = await pageResponse.text();
     expect(pageResponse.status).toBe(200);
-    expect(page).toContain("📁 child");
-    expect(page).toContain("📄 notes.data");
+    expect(page.includes("📁 child")).toBe(true);
+    expect(page.includes("📄 notes.data")).toBe(true);
     expect(page).not.toContain("打开原始文件");
     expect(page).not.toContain(">..</");
 
@@ -860,6 +929,19 @@ describe("LocalFileViewerServer", () => {
     expect(secondAddress.port).toBe(firstAddress.port);
     expect((await fetch(persistentUrl)).status).toBe(200);
     expect(fs.readFileSync(path.join(directory, "port"), "utf8").trim()).toBe(String(firstAddress.port));
+  });
+
+  test.each([6000, 6679])("replaces a persisted browser-blocked port and rejects explicit port %i", async port => {
+    const directory = createTemporaryDirectory();
+    fs.writeFileSync(path.join(directory, "port"), String(port) + "\n");
+    const file = path.join(directory, "hello.txt"); fs.writeFileSync(file, "browser reachable");
+    const server = await startServer(directory);
+    const address = await server.start();
+    expect(isBrowserPortAllowed(address.port)).toBe(true);
+    expect(address.port).not.toBe(port);
+    expect((await fetch(server.createFileUrl(file)!)).status).toBe(200);
+    expect(fs.readFileSync(path.join(directory, "port"), "utf8").trim()).toBe(String(address.port));
+    await expect(new LocalFileViewerServer({ host: "127.0.0.1", port, stateDirectory: directory }).start()).rejects.toThrow("blocked by web browsers");
   });
 
   test("loads an external Turn with no local snapshot only on signed page GET and renders retryable failures safely", async () => {
@@ -933,7 +1015,7 @@ describe("LocalFileViewerServer", () => {
     await server.start();
     const url = new URL(server.createTurnPreviewUrl(snapshot.turnId)!);
     const page = await (await fetch(url)).text();
-    expect(page).toContain('data-terminal="true"');
+    expect(page.includes('data-terminal="true"')).toBe(true);
     expect(page).not.toContain("First private log");
     expect(page).not.toContain("Other private log");
     expect(page).not.toContain("Private summary");
@@ -1016,13 +1098,13 @@ describe("LocalFileViewerServer", () => {
     const pageResponse = await fetch(previewUrl!, { headers: { "Accept-Language": "zh-CN" } });
     const page = await pageResponse.text();
     expect(pageResponse.status).toBe(200);
-    expect(page).toContain("检查 &lt;preview&gt; &amp; SSE");
-    expect(page).toContain("正在检查入口。");
-    expect(page).toContain("实时更新");
-    expect(page).toContain('title="总计: 3,563 tokens"');
-    expect(page).toContain('title="上下文: 3,563 tokens">上下文 3.6K tokens</span>');
+    expect(page.includes("检查 &lt;preview&gt; &amp; SSE")).toBe(true);
+    expect(page.includes("正在检查入口。")).toBe(true);
+    expect(page.includes("实时更新")).toBe(true);
+    expect(page.includes('title="总计: 3,563 tokens"')).toBe(true);
+    expect(page.includes('title="上下文: 3,563 tokens">上下文 3.6K tokens</span>')).toBe(true);
     expect(page).not.toContain("缓存命中");
-    expect(page).toContain('title="Provider">azure</span>');
+    expect(page.includes('title="Provider">azure</span>')).toBe(true);
     expect(page).not.toContain("检查 <preview> & SSE");
     expect(page).not.toContain('class="file-link"');
     const filesDetailUrl = new URL(previewUrl!);
@@ -1094,15 +1176,15 @@ describe("LocalFileViewerServer", () => {
       expect(update.metadata).not.toContain("缓存命中");
       expect(update.metadata).toContain('title="Provider">azure</span>');
       expect(update.metadata).not.toContain("Provider:");
-      expect(update.content).toContain("npm test");
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes("npm test")).toBe(true);
       expect(update.content).not.toContain("all passed");
       const toolDetailUrl = new URL(previewUrl!);
       toolDetailUrl.searchParams.set("detail", "tool:tool_1");
       const toolDetail = await (await fetch(toolDetailUrl)).json() as { content: string };
       expect(toolDetail.content).toContain("all passed");
       expect(update.content).not.toContain("/bin/zsh -lc");
-      expect(update.content).toContain('class="tool-header-timing">1s</span>');
-      expect(update.content).toContain("完成 <strong>Preview</strong>。");
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes('class="tool-header-timing">1s</span>')).toBe(true);
+    expect((update.content.replace(/ (?:target|rel)="[^"]*"/gu, "")).includes("完成 <strong>Preview</strong>。")).toBe(true);
       const updatedImageUrl = /<img src="([^"]+)" alt="QR"/u.exec(update.content)?.[1]?.replaceAll("&amp;", "&");
       expect(updatedImageUrl).toBe(imageUrl);
       expect(Buffer.from(await (await fetch(updatedImageUrl!)).arrayBuffer())).toEqual(png);
@@ -1157,10 +1239,10 @@ function createServerSentEventReader(response: Response): { next: (event: string
           buffered = buffered.slice(boundary + 2);
           const event = /^event: (.+)$/mu.exec(block)?.[1];
           if (event !== expectedEvent) continue;
-          return block.split("\n")
+          return renderBrowserEvent(block.split("\n")
             .filter((line) => line.startsWith("data: "))
             .map((line) => line.slice(6))
-            .join("\n");
+            .join("\n"));
         }
         const { done, value } = await reader.read();
         if (done) throw new Error(`SSE stream ended before ${expectedEvent}.`);

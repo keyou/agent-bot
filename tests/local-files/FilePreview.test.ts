@@ -1,16 +1,18 @@
-import { Script } from "node:vm";
 import * as zip from "@zip.js/zip.js";
 import { parseHTML } from "linkedom";
-import { expect, test, vi } from "vitest";
-import { FILE_PREVIEW_SCRIPT } from "../../src/local-files/FilePreview.js";
+import { afterEach, expect, test, vi } from "vitest";
+
+afterEach(() => vi.unstubAllGlobals());
 
 test("ZIP preview opens implicit directories, renders text literally and handles damaged packages", async () => {
   const { document } = parseHTML('<html><body><div class="file-archive"></div></body></html>');
   const host = document.querySelector<HTMLElement>(".file-archive")!;
-  const viewer = new Script(FILE_PREVIEW_SCRIPT + '\nnew ArchivePreview(host,"example.whl","/original")')
-    .runInNewContext({ document, host, window:{zip}, AbortController, Intl, Blob, WritableStream, TextDecoder, Uint8Array }) as {
-      load(url: undefined, file: Blob): Promise<void>;
-    };
+  vi.stubGlobal("document", document); vi.stubGlobal("window", {zip});
+  // @ts-expect-error The browser module is JavaScript; type its test boundary below.
+  const { ArchivePreview } = await import("../../assets/archive-preview.js") as {
+    ArchivePreview: new (host: HTMLElement, name: string, download: string) => {load(url: undefined, file: Blob): Promise<void>};
+  };
+  const viewer = new ArchivePreview(host, "example.whl", "/original");
   const writer = new zip.ZipWriter(new zip.BlobWriter(), {useWebWorkers:false});
   const text = "<script>unsafe()</script>中文";
   await writer.add("示例/module.py", new zip.TextReader(text));

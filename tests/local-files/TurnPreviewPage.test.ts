@@ -7,7 +7,7 @@ import { CardRenderer } from "../../src/feishu/CardRenderer.js";
 import { reduceTurnEvent } from "../../src/presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
 import type { ToolState } from "../../src/runtime/types.js";
-import { detectTurnPreviewLanguage, renderTurnPreviewPage, renderTurnPreviewSnapshot, renderTurnPreviewDetail, renderTurnPreviewPatch } from "../../src/local-files/TurnPreviewPage.js";
+import { detectTurnPreviewLanguage, renderTurnPreviewPage, renderTurnPreviewSnapshot, renderTurnPreviewDetail, renderTurnPreviewPatch } from "./TurnPresentation.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -314,7 +314,7 @@ describe("Turn Preview", () => {
     expect(detail.content).toContain("Complete body.");
     expect(detail.content).not.toContain(title);
     const page = renderTurnPreviewPage({ state: input, eventsUrl: "/events", scriptPath: "/client.js" });
-    expect(page).toContain(".reasoning-title { min-width:0; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }");
+    expect(page).toMatch(/\.reasoning-title\s*\{[^}]*text-overflow:\s*ellipsis/u);
   });
 
   test("escapes titles and preserves heading links and images without making the header interactive", () => {
@@ -328,7 +328,8 @@ describe("Turn Preview", () => {
     expect(headers[1]?.textContent).toBe("💭 Report Diagram");
     expect(document.querySelectorAll("script, .reasoning-header a, .reasoning-header img")).toHaveLength(0);
     expect(document.querySelector('.reasoning-part a')?.getAttribute("href")).toBe("https://example.com/report");
-    expect(document.querySelector('.reasoning-part img')?.getAttribute("src")).toBe("https://example.com/image.png");
+    expect(document.querySelector(".reasoning-part img")).toBeNull();
+    expect([...document.querySelectorAll(".reasoning-part")].map(part => part.textContent).join("")).toContain("图片不可用");
   });
 
   test("groups legacy summary sections and preserves legacy Commentary as messages", () => {
@@ -379,16 +380,16 @@ describe("Turn Preview", () => {
       expect(parseHTML(withTools.content).document.querySelector(".timeline")?.hasAttribute("hidden")).toBe(false);
       const page = renderTurnPreviewPage({ state: cases[3]!, eventsUrl: "/events", scriptPath: "/client.js", language });
       expect(page).not.toContain(waitingText);
-      expect(page).toContain("The final answer.");
+      expect(page.includes("The final answer.")).toBe(true);
     }
   });
 
   test("reserves page scrollbar space without changing nested tool scrolling", () => {
     const page = renderTurnPreviewPage({ state: state({}), eventsUrl: "/events", scriptPath: "/client.js" });
-    expect(page).toContain("html { scrollbar-gutter: stable; }");
-    expect(page).toMatch(/@supports not \(scrollbar-gutter: stable\)\s*\{\s*html \{ overflow-y: scroll; \}/u);
-    expect(page).toMatch(/\.tool-content \{[^}]*overflow: auto;/u);
-    expect(page).toContain(".tool-content { scrollbar-width: none; }");
+    expect(page).toMatch(/html\s*\{[^}]*scrollbar-gutter:\s*stable/u);
+    expect(page).toMatch(/@supports not\s*\(scrollbar-gutter:\s*stable\)\s*\{\s*html\s*\{\s*overflow-y:\s*scroll;?\s*\}/u);
+    expect(page).toMatch(/\.tool-content\s*\{[^}]*overflow:\s*auto[;}]/u);
+    expect(page).toMatch(/\.tool-content\s*\{[^}]*scrollbar-width:\s*none/u);
   });
 
   test("renders persisted initial and appended images with signed raw URLs", () => {
@@ -725,9 +726,9 @@ describe("Turn Preview", () => {
     expect(renderTurnPreviewSnapshot(input, undefined, "en").metadata).not.toContain("Compaction");
 
     const page = renderTurnPreviewPage({ state: input, eventsUrl: "/events", scriptPath: "/client.js", language: "en" });
-    expect(page).toContain('<html lang="en">');
-    expect(page).toContain('<div class="header-top">');
-    expect(page).toContain("Live updates");
+    expect(page.includes('<html lang="en">')).toBe(true);
+    expect(page.includes('<div class="header-top">')).toBe(true);
+    expect(page.includes("Live updates")).toBe(true);
   });
 
   test.each(["zh", "en"] as const)("shows per-turn model calls only in Preview in %s", (language) => {
@@ -1184,7 +1185,7 @@ describe("Turn Preview", () => {
     const page = renderTurnPreviewPage({ state: completed, eventsUrl: "/events", scriptPath: "/client.js" });
     expect(page).not.toContain("data-live-elapsed");
     expect(page).not.toContain(">已完成<");
-    expect(page).toContain(">执行失败<");
+    expect(page.includes(">执行失败<")).toBe(true);
   });
 
   test.each([

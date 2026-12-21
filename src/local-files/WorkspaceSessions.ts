@@ -1,4 +1,9 @@
+import { modelContextOption, modelWithContext } from "../runtime/ModelContext.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { remoteWorkspacePrincipal } from "../connection/RemoteRequestRegistry.js";
+import { WORKSPACE_API_VERSION, WORKSPACE_REQUIRED_CAPABILITIES, WORKSPACE_API_HEADER } from "../protocol/WorkspaceContract.js";
+import { ATTACHMENT_LIMIT_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_OPERATION_BYTES } from "../protocol/WorkspaceAttachments.js";
+import { readPackageVersion } from "../cli/packageVersion.js";
 import { PetError } from "../pet/Companion.js";
 import type { PetContext } from "../pet/World.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -8,9 +13,9 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import type { Duplex } from "node:stream";
 import path from "node:path";
 import MarkdownIt from "markdown-it";
+import type { MarkdownDocument } from "../protocol/WorkspaceContent.js";
 import { z } from "zod";
 import { detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
-import { DEFAULT_TERMINAL_PASSWORD, terminalPasswordSchema } from "../config/schema.js";
 import { baseChatContextKey } from "../feishu/contextKey.js";
 import type { Logger } from "pino";
 import type { ProxySessionController } from "../proxy/ProxySessionController.js";
@@ -21,6 +26,7 @@ import { scheduleDisplayPrompt, scheduleInputSchema, type ScheduledJob, type Sch
 import type { ToolState } from "../runtime/types.js";
 import type { QueuedPromptRecord, SessionRecord, StateStore } from "../state/StateStore.js";
 import type { FileSummary, TurnViewState } from "../presentation/turnViewTypes.js";
+import { liveModelQueueActivity } from "../presentation/turnActivity.js";
 import { isTerminalTurnStatus } from "../presentation/turnStatus.js";
 import { isTemporaryWorkspaceTask, isWorkspaceContextKey, TEMPORARY_TASK_PREFIX } from "../presentation/WorkspaceContext.js";
 import { toolTextFields } from "../state/TurnToolText.js";
@@ -29,11 +35,8 @@ import { formatPreviewToolCommand, normalizeToolOutput } from "./ToolCommandDisp
 import { recordedWorkspaceTimeline, workspaceTimeline, type WorkspaceActivity, type WorkspaceReasoning } from "./WorkspaceTimeline.js";
 import { WorkspaceAppServerSessions, type WorkspaceAppServer, type ExternalSession } from "./WorkspaceAppServerSessions.js";
 import { WORKSPACE_PNG_HEADER_BYTES, workspaceImageExtension, workspacePngDisplaySize } from "./WorkspaceImages.js";
-import { isWorkspaceChatImagePath, type LocalFileViewerServer, type LocalFileViewerService } from "./LocalFileViewerServer.js";
+import { isWorkspaceChatImagePath, type LocalFileViewerServer, type LocalFileViewerService, type MountedViewerService } from "./LocalFileViewerServer.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
-import { enableDiagramFences } from "./DiagramPreview.js";
-import { highlightPreviewCode } from "./PreviewSyntaxHighlight.js";
-import { highlightRecordedPatch, renderRecordedDiff } from "./GitDiffPreview.js";
 import { WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER } from "./WorkspacePage.js";
 import { listProjectDirectories, resolveWorkspaceDirectoryAddress, resolveWorkspacePath, WorkspaceError } from "./WorkspaceFiles.js";
 import { revealWorkspaceEntry, workspaceFileManager, type WorkspaceFileManager } from "./WorkspaceFileManager.js";
@@ -41,7 +44,7 @@ import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
 import { workspaceTailEdit } from "./WorkspaceTail.js";
 import { sendWorkspaceText } from "./WorkspaceTransfer.js";
 import { turnAnswerFilename } from "./MarkdownExport.js";
-import { turnUsageFields } from "./TurnPreviewPage.js";
+import { turnUsageFields } from "../presentation/TurnUsage.js";
 import { toolTimestamp } from "../utils/toolTimestamp.js";
 import { formatStorageSize } from "../utils/formatStorageSize.js";
 import { defaultResourcePromptFromCounts, queuedPromptContent } from "../utils/promptAttachments.js";
@@ -54,14 +57,12 @@ const INITIAL_HISTORY = 4;
 const TASK_PAGE_SIZE = 20;
 const INITIAL_TASK_PAGE_SIZE = 5;
 const INITIAL_RECENT_TASK_COUNT = 5;
+const RECENT_TASK_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const HISTORY_BYTES = 512 * 1024;
 const LIVE_TAIL_BATCH_MS = 100;
 const MAX_EXECUTION_CHARS = 32_000;
 const MAX_TOOL_FILE_ENTRIES = 200;
-const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
-const MAX_ATTACHMENT_TOTAL = 12 * 1024 * 1024;
-const MAX_OPERATION_BYTES = Math.ceil(MAX_ATTACHMENT_TOTAL / 3) * 4 + 1024 * 1024;
-const attachmentData = z.string().max(Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4);
+const attachmentData = z.string();
 const attachmentKind = "workspace-prompt-files";
 const workspacePromptKind = "workspace-prompt";
 const id = z.string().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/u);
@@ -111,11 +112,13 @@ const selection = z.object({ page: key, task: id.optional(), generation: z.int()
 const newTask = z.object({ request: key, title: z.string().trim().max(200).optional(), directoryPrompt: z.string().trim().max(200).optional(), agent: id,
   stashIds: z.array(key).optional(),
   ephemeral: z.boolean().optional(), sourceTask: id.optional(), directory: imageEntry.optional(), additionalDirectories: z.array(imageEntry).optional(),
-  provider: id.optional(), model: id.optional(), thinking: id.optional() }).strict().refine((task) => !task.additionalDirectories?.length || !!task.directory);
-const taskSetting = z.object({ task: id, setting: z.enum(["provider", "model", "thinking"]), value: id }).strict();
-const taskClone = z.object({ task: id, request: key, agent: id, provider: id.optional(), model: id, thinking: id.optional() }).strict();
-const taskUsageHalfLife = 24 * 60 * 60_000;
-const taskUsageWindow = 7 * taskUsageHalfLife;
+  provider: id.optional(), model: id.optional(), thinking: id.optional(), context: id.optional() }).strict().refine((task) => !task.additionalDirectories?.length || !!task.directory);
+const taskSetting = z.object({
+  task: id, setting: z.enum(["provider", "model", "thinking", "context"]), value: id,
+  selection: z.object({ model: id, context: id.optional(), thinking: id.optional() }).strict().optional(),
+}).strict().refine(input => !input.selection || input.setting === "provider"
+  || (input.setting === "model" && input.selection.model === input.value));
+const taskClone = z.object({ task: id, request: key, agent: id, provider: id.optional(), model: id, thinking: id.optional(), context: id.optional() }).strict();
 const turnAction = z.object({ task: id, turn: id, action: z.enum(["reset", "fork"]) }).strict();
 const queueRevision = z.string().regex(/^[a-f0-9]{64}$/u);
 const queueCancel = z.object({ task: id, prompt: id, request: key, revision: queueRevision.optional() }).strict();
@@ -172,16 +175,13 @@ const instruction = z.discriminatedUnion("action", [
   z.object({ action: z.literal("steer"), turn: id, ...promptFields }).strict(),
   z.object({ action: z.literal("stop"), task: id, request: key, turn: id }).strict(),
 ]).refine((input) => input.action === "stop" || Boolean(input.text || hasPromptAttachments(input)));
-const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true, highlight: highlightPreviewCode });
-enableDiagramFences(markdown, { noscript: false });
-markdown.renderer.rules.table_open = (tokens, index, options, _env, renderer) =>
-  '<div class="markdown-table-scroll" role="region" aria-label="Markdown 表格" tabindex="0">' + renderer.renderToken(tokens, index, options);
-markdown.renderer.rules.table_close = () => '</table></div>\n';
+const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true });
 const validLink = markdown.validateLink.bind(markdown);
 markdown.validateLink = (value) => isFileUrl(value) || /^\/?[a-z]:[\\/]/iu.test(value) || validLink(value);
 const token = () => randomBytes(32).toString("base64url");
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const activeTaskStatuses = new Set(["starting", "running", "tool_running", "waiting_for_approval"]);
+const isExecuting = (task: SessionRecord) => activeTaskStatuses.has(task.status) || activeTaskStatuses.has(task.lastTurnStatus ?? "");
 
 function workspacePromptPreview(prompt: string | null | undefined): string | null {
   const text = prompt?.replace(/\s+/gu, " ").trim();
@@ -227,13 +227,13 @@ function formatWorkspaceToolPage<T extends { command: string; output: string; er
     ...(sameError ? { error: "", outputIsError: true } : {}) };
 }
 
-interface Credentials { owner: string; secret?: string }
+interface Credentials { owner: string }
 type WorkspaceAccess =
-  | { mode: "password"; credentials: Credentials & { secret: string }; hint?: never }
   | { mode: "automatic"; credentials: Credentials; hint?: never }
   | { mode: "disabled"; credentials?: never; hint: string };
 interface Grant extends TerminalWorkspaceAccess {
-  secret?: string; origin: string; csrf: string; abort: AbortController;
+  remote?: boolean;
+  origin: string; csrf: string; abort: AbortController;
   directories: Map<string, string>;
 }
 interface Stream {
@@ -255,7 +255,6 @@ interface WorkspaceSessionOptions {
   };
   inboundImageDirectory: string;
   owner(): string | undefined;
-  password(): string | undefined;
   controller: Pick<ProxySessionController, "controlSendTaskPrompt" | "controlQueueTaskPrompt" | "controlStopTask"
     | "controlAttachWorkspaceChat" | "controlWorkspaceChatOccupied" | "controlForkWorkspaceChat"
     | "controlWorkspaceAgents" | "controlWorkspaceDraftSettings" | "controlCreateWorkspaceTask" | "controlCloneWorkspaceTask" | "controlTaskSettings" | "controlSetTaskTitle"
@@ -263,6 +262,7 @@ interface WorkspaceSessionOptions {
     | "controlResetTaskToTurn" | "controlForkWorkspaceTask" | "controlCancelWorkspaceQueue" | "controlEditWorkspaceQueue" | "controlSendWorkspaceQueuedPrompt" | "controlCreateWorkspaceSchedule"
     | "controlEditWorkspaceSchedule" | "controlWorkspaceScheduleAction">;
   loadTurnDetails?: ProxySessionController["loadTurnDetails"];
+  resolveApproval?: ProxySessionController["controlResolveApproval"];
   canSubmit(): boolean; // Closed during startup or the final shutdown handoff, not while waiting for a safe restart.
   isAppServer?(agentName: string): boolean;
   sessionStorageBytes?(task: SessionRecord): number | undefined;
@@ -280,6 +280,7 @@ class RequestError extends Error {
 }
 
 export class WorkspaceSessions implements LocalFileViewerService {
+  private mount!: MountedViewerService;
   private base!: URL;
   private readonly grants = new Map<string, Grant>();
   private readonly streams = new Map<string, Stream>();
@@ -288,8 +289,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private temporaryAttachments?: string;
   private readonly turnActions = new Set<string>();
   private readonly imageSecret = randomBytes(32);
-  private readonly failures: { address: string; at: number }[] = [];
-  private readonly rendered = new Map<string, { html: string }>();
+  private readonly rendered = new Map<string, { document: MarkdownDocument; fileOrigin?: string }>();
   private readonly attachmentSizes = new Map<string, [number, number] | null>();
   private readonly metricsCache = new Map<string, { head?: string; remoteSessionId?: string; expires: number; value: ConversationMetrics }>();
   private readonly groupNameLoads = new Map<string, Promise<void>>();
@@ -343,7 +343,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
     return this.lastSubmissionAt === undefined ? undefined : new Date(this.lastSubmissionAt).toISOString();
   }
   start(): string {
-    this.base = new URL(this.viewer.mountService("workspace", this).publicBaseUrl);
+    this.mount = this.viewer.mountService("workspace", this);
+    // Keep the cookie namespace and internal routes stable when the advertised address changes.
+    this.base = new URL(this.mount.publicBaseUrl);
     this.timer = setInterval(() => void this.poll(), 400);
     this.timer.unref();
     const removers = this.stores.map(store => store.previews.onEventRecorded(({ type, sessionId, turnId }) => {
@@ -416,7 +418,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private async serve(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", this.base.origin);
     const route = url.pathname.slice(this.base.pathname.length);
-    const origin = request.headers.host === this.base.host ? this.base.origin : directWorkspaceOrigin(request);
+    const origin = remoteWorkspacePrincipal(request)?.origin ?? (request.headers.host === this.base.host ? this.base.origin : directWorkspaceOrigin(request));
     if ((request.method === "GET" || request.method === "HEAD") && route === "") {
       this.viewer.serveWorkspaceAppPage(response, new URL(this.base.pathname, origin ?? this.base.origin), request.method === "HEAD"); return;
     }
@@ -430,28 +432,32 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const attachmentRequest = route === "/attachment" && (request.method === "GET" || request.method === "HEAD");
     if (request.method !== "GET" && request.method !== "POST" && !imageRequest && !directoryRequest && !attachmentRequest) throw new RequestError(405, "工作台请求方法无效。");
     const grant = this.grant(request, origin);
+    if (route === "/protocol" && request.method === "GET") {
+      if (this.access(request).mode === "disabled") throw new RequestError(401, "连接尚未授权。");
+      this.json(response, 200, { version: WORKSPACE_API_VERSION, capabilities: WORKSPACE_REQUIRED_CAPABILITIES,
+        host: { version: readPackageVersion(), instance: WORKSPACE_INSTANCE },
+        basePath: this.base.pathname.slice(0, -"/workspace".length), resourceOrigin: this.mount.publicOrigin }); return;
+    }
+    if (request.headers[WORKSPACE_API_HEADER] !== undefined && request.headers[WORKSPACE_API_HEADER] !== String(WORKSPACE_API_VERSION)) {
+      throw new RequestError(426, "工作台协议不兼容，请刷新公网页面或更新本机 AgentBot。");
+    }
     if (route === "/session" && request.method === "GET") {
-      const access = this.access();
+      const access = this.access(request);
       response.setHeader(WORKSPACE_REVISION_HEADER, WORKSPACE_REVISION);
       response.setHeader(WORKSPACE_INSTANCE_HEADER, WORKSPACE_INSTANCE);
       this.json(response, 200, { available: access.mode !== "disabled", auth: access.mode, hint: access.hint, ...this.sessionInfo(grant?.csrf) }); return;
     }
     if (route === "/login" && request.method === "POST") {
       const body = await this.body(request);
-      const access = this.access();
+      const access = this.access(request);
       if (access.mode === "disabled") throw new RequestError(503, access.hint);
       const at = Date.now();
-      if (access.mode === "password") {
-        const { password } = parse(z.object({ password: z.string().min(1).max(256) }).strict(), body);
-        this.checkPassword(request, password, access.credentials.secret, at);
-      } else {
-        parse(z.object({}).strict(), body);
-        const existing = this.grant(request, origin);
-        if (existing) { this.json(response, 200, { ...this.sessionInfo(existing.csrf), auth: access.mode }); return; }
-      }
+      parse(z.object({}).strict(), body);
+      const existing = this.grant(request, origin);
+      if (existing) { this.json(response, 200, { ...this.sessionInfo(existing.csrf), auth: access.mode }); return; }
       this.pruneGrants();
       const session = token(), csrf = token();
-      // Forget the oldest idle grant first so public, passwordless visitors cannot fill the session map for eight hours.
+      // Keep idle browser tabs from exhausting the bounded grant pool.
       if (this.grants.size >= 64) {
         const connected = new Set([...this.streams.values()].map((stream) => stream.grant));
         const idle = [...this.grants].find(([, entry]) => !connected.has(entry));
@@ -496,6 +502,13 @@ export class WorkspaceSessions implements LocalFileViewerService {
       return;
     }
     if (request.method === "POST" && request.headers["x-workspace-csrf"] !== grant.csrf) throw new RequestError(403, "工作台会话已变更，请刷新页面。");
+    if (route === "/approval" && request.method === "POST") {
+      const input = parse(z.object({ task: id, turn: id, request: id, decision: z.enum(["accept", "acceptForSession", "decline", "cancel"]) }).strict(), await this.body(request));
+      const task = this.task(input.task);
+      if (!this.options.resolveApproval) throw new RequestError(503, "确认服务暂不可用。");
+      await this.controlAction(grant, () => this.options.resolveApproval!(task.localSessionId, input.turn, input.request, input.decision));
+      this.json(response, 200, { status: "resolved" }); return;
+    }
     if (route === "/pet" && request.method === "POST" && this.options.pet) {
       const input = await this.body(request, 16384);
       try {
@@ -675,13 +688,17 @@ export class WorkspaceSessions implements LocalFileViewerService {
         const [cwd, ...additional] = projects.values();
         const source = input.sourceTask ? this.backend(input.sourceTask).store.getSession(input.sourceTask) : undefined;
         const inherited = source && this.eligible(source) && source.agentName === input.agent ? source : undefined;
-        let model = input.model, thinking = input.thinking;
-        const sameSettings = inherited && input.provider === inherited.modelProvider && model === inherited.model && thinking === inherited.reasoningEffort;
-        if (!sameSettings && (input.provider || model || thinking)) {
+        let model = input.model, thinking = input.thinking, context = input.context;
+        const sameSettings = inherited && input.provider === inherited.modelProvider && model === inherited.model && thinking === inherited.reasoningEffort && context === inherited.modelBackendVariant;
+        if (!sameSettings && (input.provider || model || thinking || context)) {
           const settings = await this.options.controller.controlWorkspaceDraftSettings(input.agent, input.provider);
           if (input.provider && settings.provider !== input.provider) throw new RequestError(400, "当前 Agent 不支持选中的 Provider。");
-          const selected = settings.models.find((item) => item.id === (model ?? settings.model))
+          const catalogModel = settings.models.find((item) => item.id === (model ?? settings.model))
             ?? (!input.model ? settings.models.find((item) => item.isDefault) : undefined);
+          if (context && !modelContextOption(catalogModel, context)) throw new RequestError(400, "当前模型不支持选中的上下文大小。");
+          context ??= modelContextOption(catalogModel)?.modelBackendVariant;
+          if (context) model ??= catalogModel?.id;
+          const selected = catalogModel && modelWithContext(catalogModel, context);
           if ((model && !selected) || (thinking && !selected?.supportedReasoningEfforts.some((item) => item.value === thinking))) {
             throw new RequestError(400, "当前 Agent 不支持选中的模型或思考强度。");
           }
@@ -696,7 +713,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
         if (alreadyCreated()) return;
         const permissionMode = inherited ? inherited.permissionMode ?? "auto" : undefined;
         controller.controlCreateWorkspaceTask(localId, grant.owner, input.title, input.agent, cwd, model, thinking, input.provider, permissionMode,
-          input.directoryPrompt);
+          input.directoryPrompt, context);
         saveAdditionalProjects(store, localId, additional);
         store.setTaskMetadata(localId, "workspace-create", "request", fingerprint);
         created();
@@ -764,17 +781,19 @@ export class WorkspaceSessions implements LocalFileViewerService {
           const controller = this.options.controller;
           const choices = await controller.controlWorkspaceDraftSettings(selectedTask.agentName, selectedTask.modelProvider);
           const model = selectedTask.model ?? choices.model;
+          const selected = choices.models.find(item => item.id === model);
           this.json(response, 200, { ...choices, agent: selectedTask.agentName, agents: [{ name: selectedTask.agentName }],
-            model, thinking: selectedTask.reasoningEffort ?? choices.thinking,
-            reasoningOptions: choices.models.find(item => item.id === model)?.supportedReasoningEfforts ?? [] });
+            model, context: selectedTask.modelBackendVariant, thinking: selectedTask.reasoningEffort ?? choices.thinking,
+            reasoningOptions: selected ? modelWithContext(selected, selectedTask.modelBackendVariant).supportedReasoningEfforts : [] });
           return;
         }
         const task = isExternal(selectedTask) ? await this.attachChat(selectedTask, grant) : selectedTask;
         const controller = this.backend(task).controller;
-        const settings = await controller.controlTaskSettings(task.localSessionId, input?.setting, input?.value, { quiet: true });
+        const settings = await controller.controlTaskSettings(task.localSessionId, input?.setting, input?.value,
+          { quiet: true, ...(input?.selection ? { selection: input.selection } : {}) });
         const selected = settings.pendingProvider?.settings ?? settings.session;
         this.json(response, 200, { agent: task.agentName, agents: controller.controlWorkspaceAgents().agents,
-          model: selected.model, provider: selected.modelProvider, thinking: selected.reasoningEffort,
+          model: selected.model, context: selected.modelBackendVariant, provider: selected.modelProvider, thinking: selected.reasoningEffort,
           providers: settings.providers, models: settings.models, reasoningOptions: settings.reasoningOptions, pending: Boolean(settings.pendingProvider) });
       });
       return;
@@ -1037,8 +1056,11 @@ export class WorkspaceSessions implements LocalFileViewerService {
       return;
     }
     if (route === "/prompt-edit" && request.method === "POST") {
-      const input = parse(promptEdit, await this.body(request, MAX_OPERATION_BYTES));
-      await this.controlAction(grant, async () => this.json(response, 200, await this.submitPromptEdit(input)));
+      await this.controlAction(grant, async () => {
+        const input = parse(promptEdit, await this.body(request, MAX_OPERATION_BYTES));
+        if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+        this.json(response, 200, await this.submitPromptEdit(input));
+      });
       return;
     }
     if ((route === "/detail" || route === "/tool") && request.method === "GET") {
@@ -1223,7 +1245,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     await this.external.importPage(this.options.store, task, undefined, () => {
       if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
       return this.options.controller.controlAttachWorkspaceChat({ ...task, cwd: remote.cwd, title: remote.title || task.title,
-        model: remote.model ?? task.model, modelProvider: remote.modelProvider ?? task.modelProvider,
+        model: remote.model ?? task.model, modelBackendVariant: remote.modelBackendVariant ?? task.modelBackendVariant, modelProvider: remote.modelProvider ?? task.modelProvider,
         reasoningEffort: remote.reasoningEffort ?? task.reasoningEffort, permissionMode: remote.permissionMode ?? task.permissionMode });
     });
     for (const stream of this.streams.values()) if (stream.task === key) stream.external = false;
@@ -1258,13 +1280,16 @@ export class WorkspaceSessions implements LocalFileViewerService {
     try {
       const settings = await controller.controlWorkspaceDraftSettings(agent, provider);
       if (provider && settings.provider !== provider) throw new RequestError(400, "当前 Agent 不支持选中的 Provider。");
-      const selected = settings.models.find(item => item.id === model);
+      const catalogModel = settings.models.find(item => item.id === model);
+      if (input.context && !modelContextOption(catalogModel, input.context)) throw new RequestError(400, "当前模型不支持选中的上下文大小。");
+      const context = input.context ?? modelContextOption(catalogModel)?.modelBackendVariant;
+      const selected = catalogModel && modelWithContext(catalogModel, context);
       const supported = (value?: string) => selected?.supportedReasoningEfforts.some(item => item.value === value);
       if (!selected || thinking && !supported(thinking)) throw new RequestError(400, "当前 Agent 不支持选中的模型或思考强度。");
       const effort = thinking ?? (supported(settings.thinking) ? settings.thinking : selected.defaultReasoningEffort);
       if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
       await controller.controlCloneWorkspaceTask(task, target, grant.owner, agent,
-        { modelProvider: settings.provider, model, reasoningEffort: effort });
+        { modelProvider: settings.provider, model, modelBackendVariant: context, reasoningEffort: effort });
       store.updateWorkspaceRequest(request, "accepted");
       return { id: target };
     } catch (error) {
@@ -1414,7 +1439,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       ...(isExternal(task) ? { external: true, remoteId: task.remoteSessionId } : {}),
       ...(this.canChat(task) ? { codexChat: true } : {}),
       ...(isTemporaryWorkspaceTask(task.localSessionId) ? { ephemeral: true, ephemeralEnded: this.temporaryEnded(task) } : {}),
-      provider: task.modelProvider, model: task.model, thinking: task.reasoningEffort, project, updatedAt: task.updatedAt,
+      provider: task.modelProvider, model: task.model, context: task.modelBackendVariant, thinking: task.reasoningEffort, project, updatedAt: task.updatedAt,
       status: task.status === "closed" ? "closed" : task.status === "running" || task.status === "starting"
         ? (task.lastTurnStatus === "waiting_for_approval" ? task.lastTurnStatus : task.status)
         : task.lastTurnStatus ?? task.status,
@@ -1424,27 +1449,6 @@ export class WorkspaceSessions implements LocalFileViewerService {
         directoryPanel: this.describeDirectoryPanel(task.localSessionId),
         ...this.describeQueue(task.localSessionId) } : {}),
     };
-  }
-  private recentlyUsedTasks(tasks: SessionRecord[], now = Date.now()) {
-    const byId = new Map(tasks.map(task => [task.localSessionId, task]));
-    const activity = new Map<SessionRecord, { last: number; weight: number }>();
-    for (const { localSessionId, sentAt } of this.stores.flatMap(store => store.listTaskMessageActivity(
-      new Date(now - taskUsageWindow).toISOString(), new Date(now).toISOString(),
-    ))) {
-      const task = byId.get(localSessionId), at = Date.parse(sentAt);
-      if (!task || !Number.isFinite(at)) continue;
-      const entry = activity.get(task) ?? { last: at, weight: 0 };
-      entry.last = Math.max(entry.last, at);
-      entry.weight += 2 ** ((at - now) / taskUsageHalfLife);
-      activity.set(task, entry);
-    }
-    return [...activity].map(([task, { last, weight }]) => {
-      const freshness = 2 ** ((last - now) / taskUsageHalfLife);
-      // Frequency can break close calls, but even a burst of messages cannot outweigh a full day of recency.
-      const score = freshness * (1 + 0.25 * Math.log2(1 + Math.min(7, Math.max(0, weight - freshness))));
-      return { task, last, score };
-    }).sort((a, b) => b.score - a.score || b.last - a.last || a.task.localSessionId.localeCompare(b.task.localSessionId))
-      .map(({ task, last }) => ({ task, lastUsedAt: new Date(last).toISOString() }));
   }
   private homeStats() {
     const store = this.options.store, counts = store.workspaceTurnCounts();
@@ -1514,15 +1518,16 @@ export class WorkspaceSessions implements LocalFileViewerService {
       if (current) current.count++;
       else groups.set(project.id, { ...project, count: 1 });
     }
-    const ranked = search || params.get("archived") === "1" ? [] : this.recentlyUsedTasks(all);
-    const showAllRecent = params.get("recent") === "all";
-    const recent = (showAllRecent ? ranked : ranked.slice(0, INITIAL_RECENT_TASK_COUNT))
-      .map(({ task, lastUsedAt }) => ({ ...describeRow(task), lastUsedAt }));
+    // The merged catalogue is already newest first, with creation time breaking ties.
+    const cutoff = new Date(Date.now() - RECENT_TASK_WINDOW_MS).toISOString();
+    const recentTasks = search || archived ? [] : all.filter(task => task.updatedAt >= cutoff || isExecuting(task));
+    const visible = params.get("recent") === "all" ? recentTasks
+      : recentTasks.filter((task, index) => index < INITIAL_RECENT_TASK_COUNT || isExecuting(task));
     const values = [...groups.values()];
     const index = cursor === null ? 0 : values.findIndex((group) => group.id === cursor) + 1;
-    return { groups: values.slice(index, index + 30), more: values.length > index + 30, recent,
+    return { groups: values.slice(index, index + 30), more: values.length > index + 30, recent: visible.map(describeRow),
       ...(syncing ? { syncing } : {}), ...(failed.length ? { unavailableAgents: failed } : {}),
-      recentMore: !showAllRecent && ranked.length > INITIAL_RECENT_TASK_COUNT };
+      recentMore: visible.length < recentTasks.length };
   }
   private head(task: SessionRecord): string | undefined {
     return this.backend(task).store.workspaceTurnHead(task);
@@ -1601,6 +1606,18 @@ export class WorkspaceSessions implements LocalFileViewerService {
       }),
     };
   }
+  private describeForkSource(task: SessionRecord) {
+    const store = this.backend(task).store;
+    const fork = store.getForkHistorySource(task.localSessionId);
+    if (!fork) return;
+    const source = fork.sourceLocalSessionId ? store.getSession(fork.sourceLocalSessionId)
+      : fork.sourceRemoteSessionId ? store.findSessionByRemoteSessionId(fork.sourceRemoteSessionId, undefined, task.agentName)
+        ?? this.external.getByRemoteId(task.agentName, fork.sourceRemoteSessionId) : undefined;
+    if (source && source.localSessionId !== task.localSessionId && source.agentName === task.agentName && this.eligible(source)) {
+      return { turn: fork.sourceTurnId, task: source.localSessionId, title: source.title?.trim().slice(0, 200) || source.localSessionId };
+    }
+    return { turn: fork.sourceTurnId, title: fork.sourceLocalSessionId ?? fork.sourceRemoteSessionId ?? "原会话" };
+  }
   private async history(task: SessionRecord, origin: string, owner: string,
     { before, anchor, after, initial }: { before?: string; anchor?: string; after?: string; initial?: boolean },
     abandoned: () => boolean) {
@@ -1627,7 +1644,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (abandoned()) return undefined;
     const summary = head ? store.getTurnPromptSummary(head) : undefined;
     return { task: { ...describedTask, ...this.describeTaskPrompt(task, head, summary),
-      ...this.describeReply(task, head, owner),
+      ...this.describeReply(task, head, owner), forkSource: this.describeForkSource(task),
       scheduleSummary: store.schedules.workspaceSummary(task.localSessionId, owner),
       metrics: this.conversationMetrics(task, head) }, head, headStatus: summary?.status,
       execution: this.activeExecution(task, head, summary?.status),
@@ -1709,7 +1726,12 @@ export class WorkspaceSessions implements LocalFileViewerService {
       ? completedAt - startedAt : undefined);
     const usage = terminal ? turnUsageFields(row) : undefined;
     const workspaceOnly = isWorkspaceContextKey(this.backend(task).store.getTurnContextKey(turnId));
+    const queueState = current && !terminal ? recorded ?? (activities.some(item => item.id.startsWith("model-queue:"))
+      ? this.backend(task).store.getTurnSnapshot(turnId) as TurnViewState | undefined : undefined) : undefined;
     return { id: turnId, status: row.status, startedAt, completedAt, durationMs,
+      modelQueue: queueState && liveModelQueueActivity(queueState),
+      approval: current && row.status === "waiting_for_approval"
+        ? (this.backend(task).store.getTurnSnapshot(turnId) as TurnViewState | undefined)?.approval : undefined,
       editText: !row.taskNotification && terminal && !scheduled
         ? editablePromptText(originalPrompt?.text ?? row.prompt, Boolean(row.promptImages)) : undefined,
       prompt: displaySubmittedPrompt(row.prompt, originalPrompt)?.slice(0, 24_000),
@@ -1767,8 +1789,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (patch) {
       const file = files?.slice(0, MAX_TOOL_FILE_ENTRIES).find((file) => file.patch && toolPatchId(file) === patch);
       if (!file?.patch) throw new RequestError(404, "此工具的文件补丁已不可用。");
-      const notice = file.patchTruncated ? '<div class="workspace-notice">仅显示已保存的补丁开头。</div>' : "";
-      return { html: notice + renderRecordedDiff(file.patch, file.moveTo || file.path, file.path, file.additions, file.deletions) };
+      return { kind: "recorded-diff", patch: file.patch, path: file.moveTo || file.path, originalPath: file.path,
+        additions: file.additions, deletions: file.deletions, truncated: file.patchTruncated };
     }
     const cwd = state.projectCwd ?? task.cwd;
     const fileDetails = offset === 0 && files?.length ? this.toolFiles(task, cwd, files) : {};
@@ -1823,17 +1845,16 @@ export class WorkspaceSessions implements LocalFileViewerService {
     roots.sort((a, b) => b.root.length - a.root.length);
     const entries = files.slice(0, MAX_TOOL_FILE_ENTRIES).map(({ path: recordedPath, moveTo, additions, deletions, patch, patchTruncated }) => {
       const target = path.resolve(cwd, moveTo || recordedPath);
-      const patchHtml = patch ? highlightRecordedPatch(patch, target, recordedPath) : undefined;
       const patchId = patch ? toolPatchId({ path: recordedPath, moveTo }) : undefined;
       const name = (primary && this.relativeWorkspaceEntry(primary, target)) || target;
       for (const { root, source } of roots) {
         const entry = this.projectFileEntry(root, target);
         if (entry) {
           const original = moveTo ? this.projectFileEntry(root, path.resolve(cwd, recordedPath)) : undefined;
-          return { name, entry, source, original, additions, deletions, patch, patchHtml, patchTruncated, patchId };
+          return { name, entry, source, original, additions, deletions, patch, patchPath: patch ? target : undefined, patchOriginalPath: patch ? recordedPath : undefined, patchTruncated, patchId };
         }
       }
-      return { name, additions, deletions, patch, patchHtml, patchTruncated, patchId };
+      return { name, additions, deletions, patch, patchPath: patch ? target : undefined, patchOriginalPath: patch ? recordedPath : undefined, patchTruncated, patchId };
     });
     return { files: entries, filesTruncated: files.length > entries.length || undefined };
   }
@@ -1971,12 +1992,20 @@ export class WorkspaceSessions implements LocalFileViewerService {
       throw error;
     }
   }
-  private render(task: SessionRecord, text: string, short = false) {
+  private render(task: SessionRecord, text: string, short = false): MarkdownDocument {
     const cacheKey = hash(`${task.localSessionId}\0${task.cwd}\0${short}\0${text}`), cached = this.rendered.get(cacheKey);
-    if (cached) return cached;
-    const plain = () => ({ html: `<p>${markdown.utils.escapeHtml(text).replace(/\r?\n/gu, "<br>\n")}</p>` });
-    if (text.length > 48_000) return plain();
+    if (cached && (!cached.fileOrigin || cached.fileOrigin === this.mount.publicOrigin)) return cached.document;
+    if (text.length > 48_000) return { kind: "markdown", text, plain: true };
     const env = {}, tokens = markdown.parse(text, env);
+    const tracked: Array<{ token: (typeof tokens)[number]; source: string; kind: "link" | "image" }> = [];
+    const remember = (items: typeof tokens): void => {
+      for (const token of items) {
+        const kind = token.type === "link_open" ? "link" : token.type === "image" ? "image" : undefined;
+        if (kind) tracked.push({ token, kind, source: String(token.attrGet(kind === "link" ? "href" : "src") ?? "") });
+        if (token.children) remember(token.children);
+      }
+    };
+    remember(tokens);
     const imagePrefix = this.base.origin + this.base.pathname + "/image?";
     const fileLinks = new Map<string, string>();
     const visit = (items: typeof tokens): void => {
@@ -1990,7 +2019,6 @@ export class WorkspaceSessions implements LocalFileViewerService {
               const { hash } = new URL(href);
               item.attrSet("data-chat-file", entry);
               item.attrSet("data-tooltip", entry + hash.replace(/^#L(\d+)$/u, ":$1"));
-              item.attrSet("href", hash || "#");
             }
           }
         } else if (item.type === "image") {
@@ -2008,15 +2036,19 @@ export class WorkspaceSessions implements LocalFileViewerService {
     rewriteMarkdownFileLinks(tokens, path.join(task.cwd, "reply.md"), (file) => {
       const entry = this.fileEntry(task, file);
       if (!entry) return;
-      const url = new URL(this.base); url.pathname += "/"; url.searchParams.set("file", entry);
+      const preview = this.viewer.createFileUrl(file);
+      if (!preview) return;
+      const url = new URL(preview);
       fileLinks.set(url.href, entry);
       return url;
     }, (file) => this.imageUrl(file, task));
     visit(tokens);
-    const html = markdown.renderer.render(tokens, markdown.options, env);
-    const result = html.length <= (short ? 12_000 : 220_000) ? { html } : plain();
+    const attributes = (kind: "link" | "image") => Object.fromEntries(tracked.filter(item => item.kind === kind)
+      .map(({ token, source }) => [source, token.type === "text" ? null : Object.fromEntries((token.attrs ?? []).map(([name, value]) => [name, String(value)]))]));
+    const result: MarkdownDocument = { kind: "markdown", text, short, references: { link: attributes("link"), image: attributes("image") } };
     if (this.rendered.size >= 48) this.rendered.delete(this.rendered.keys().next().value!);
-    this.rendered.set(cacheKey, result); return result;
+    this.rendered.set(cacheKey, { document: result, fileOrigin: fileLinks.size ? this.mount.publicOrigin : undefined });
+    return result;
   }
 
   private describeSafeRestart() {
@@ -2055,7 +2087,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     this.streams.set(page, stream);
     response.once("close", () => { if (this.streams.get(page) === stream) this.streams.delete(page); });
     // Reconnects always reconcile with an authoritative snapshot; no per-token replay is needed.
-    this.event(stream, "sync", { revision: WORKSPACE_REVISION, instance: WORKSPACE_INSTANCE, safeRestart });
+    this.event(stream, "sync", { revision: WORKSPACE_REVISION, instance: WORKSPACE_INSTANCE, csrf: grant.csrf, safeRestart });
   }
   private scheduleLiveTail(): void {
     if (!this.timer || this.polling || this.liveTailTimer || !this.pendingLiveTasks.size) return;
@@ -2084,14 +2116,13 @@ export class WorkspaceSessions implements LocalFileViewerService {
         this.external.refreshOpened();
         const queued = new Set(this.stores.flatMap(store => store.listQueuedPromptSessionIds(true)));
         const tasks = this.sessions().filter(task => this.eligible(task));
-        const recent = this.recentlyUsedTasks(tasks.filter(task => task.status !== "closed"), at)
-          .map(({ task, lastUsedAt }) => [task.localSessionId, lastUsedAt]);
+        const cutoff = new Date(at - RECENT_TASK_WINDOW_MS).toISOString();
         // A completed reply can be saved after the session row has already changed.
         const replyRevisions = this.stores.map(store => store.workspaceReplyRevision);
-        const next = hash(JSON.stringify([recent, replyRevisions, tasks.map(task => {
+        const next = hash(JSON.stringify([replyRevisions, tasks.map(task => {
           const row = this.describe(task);
           const summary = activeTaskStatuses.has(row.status) ? this.describeTaskRow(task, row) : row;
-          return { ...summary, hasQueuedPrompts: queued.has(task.localSessionId) };
+          return { ...summary, hasQueuedPrompts: queued.has(task.localSessionId), recent: task.updatedAt >= cutoff };
         })]));
         if (this.catalogueHash !== next) { this.catalogueHash = next; this.catalogue++; }
       }
@@ -2203,13 +2234,15 @@ export class WorkspaceSessions implements LocalFileViewerService {
       const { images, files } = saved.attachments;
       const quotes = saved.quotes;
       if (added) assertPromptQuoteTextLimit(quotes);
-      const uploads = added && this.decodeAttachments(added.images ?? [], added.files ?? []);
+      const retained = await Promise.all([...images, ...files.map(file => file.filePath)].map(async file => {
+        const info = path.isAbsolute(file) ? await stat(file).catch(() => undefined) : undefined;
+        if (!info?.isFile())
+          throw new RequestError(409, "原消息的附件已不可用，请检查附件后再重发。");
+        return info.size;
+      }));
+      const uploads = added && this.decodeAttachments(added.images ?? [], added.files ?? [], retained.reduce((sum, size) => sum + size, 0));
       if (!input.text && !images.length && !files.length && !quotes?.length && !(uploads && (uploads.images.length || uploads.files.length)))
         throw new RequestError(400, "请输入消息内容或添加附件。");
-      await Promise.all([...images, ...files.map(file => file.filePath)].map(async file => {
-        if (!path.isAbsolute(file) || !(await stat(file).catch(() => undefined))?.isFile())
-          throw new RequestError(409, "原消息的附件已不可用，请检查附件后再重发。");
-      }));
       if (previous) store.updateWorkspaceRequest(input.request, "pending");
       else store.beginWorkspaceRequest(input.request, input.task, fingerprint);
       this.lastSubmissionAt = Math.max(Date.now(), (this.lastSubmissionAt ?? 0) + 1);
@@ -2355,13 +2388,19 @@ export class WorkspaceSessions implements LocalFileViewerService {
       this.options.logger.warn({ error }, "Failed to remove unused Workspace attachments.");
     });
   }
-  private decodeAttachments(images: string[], files: Array<{ name: string; data: string }>) {
-    let total = 0;
+  private decodeAttachments(images: string[], files: Array<{ name: string; data: string }>, retainedBytes = 0) {
+    let total = retainedBytes;
     const decode = (data: string) => {
+      if (total + Buffer.byteLength(data, "base64") > MAX_ATTACHMENT_BYTES) throw new RequestError(413, ATTACHMENT_LIMIT_MESSAGE);
       const bytes = Buffer.from(data, "base64");
       total += bytes.length;
-      if (bytes.length > MAX_ATTACHMENT_BYTES || total > MAX_ATTACHMENT_TOTAL) throw new RequestError(413, "图片和文件单个不超过 5 MiB，合计不超过 12 MiB。");
-      if (bytes.toString("base64") !== data) throw new RequestError(415, "附件编码无法读取。");
+      // Check canonical Base64 in whole triplets without allocating a second full-size encoded string.
+      if (data.length !== Math.ceil(bytes.length / 3) * 4) throw new RequestError(415, "附件编码无法读取。");
+      const block = 48 * 1024;
+      for (let offset = 0; offset < bytes.length; offset += block) {
+        if (!data.startsWith(bytes.toString("base64", offset, offset + block), offset / 3 * 4))
+          throw new RequestError(415, "附件编码无法读取。");
+      }
       return bytes;
     };
     const decodedImages = images.map((image) => {
@@ -2384,29 +2423,15 @@ export class WorkspaceSessions implements LocalFileViewerService {
       ...(record.status === "failed" && record.message === ThreadOccupiedError.message ? { occupied: true } : {}),
       queued: record.status === "accepted" && this.backend(record.localSessionId).store.hasQueuedPrompt(`workspace:${request}`) || undefined };
   }
-  private access(): WorkspaceAccess {
-    const password = this.options.password(), owner = this.options.owner();
-    if (!owner) return { mode: "disabled", hint: "尚未配置飞书所有者。" };
-    if (password === undefined || password === DEFAULT_TERMINAL_PASSWORD) return { mode: "automatic", credentials: { owner } };
-    if (!terminalPasswordSchema.safeParse(password).success) {
-      return { mode: "disabled", hint: "工作台 / 终端密码配置无效，请在飞书 /settings → 高级中修改后安全重启。" };
-    }
-    return { mode: "password", credentials: { owner, secret: hash(password) } };
-  }
-  private checkPassword(request: IncomingMessage, password: string, secret: string, at: number): void {
-    const address = request.socket.remoteAddress ?? "";
-    while (this.failures.length && at - this.failures[0]!.at > 60_000) this.failures.shift();
-    if (this.failures.length >= 60 || this.failures.filter((failure) => failure.address === address).length >= 6) {
-      throw new RequestError(429, "尝试次数过多，请稍后再试。");
-    }
-    if (!timingSafeEqual(Buffer.from(hash(password)), Buffer.from(secret))) {
-      this.failures.push({ address, at }); throw new RequestError(401, "工作台密码不正确。");
-    }
+  private access(request: IncomingMessage): WorkspaceAccess {
+    const owner = this.options.owner();
+    if (!owner) return { mode: "disabled", hint: "本机 Profile 尚未初始化。" };
+    const remote = remoteWorkspacePrincipal(request);
+    if (!this.viewer.allowsDirectAccess(request) && remote?.profileId !== owner) return { mode: "disabled", hint: "当前地址不允许免登录直连，请通过服务器登录并授权设备。" };
+    return { mode: "automatic", credentials: { owner } };
   }
   private valid(grant: Grant | undefined): grant is Grant {
-    if (!grant || grant.expires <= Date.now()) return false;
-    const credentials = this.access().credentials;
-    return credentials?.owner === grant.owner && credentials.secret === grant.secret;
+    return !!grant && !grant.signal.aborted && grant.expires > Date.now() && grant.owner === this.options.owner();
   }
   private revoke(id: string): void {
     const grant = this.grants.get(id);
@@ -2420,11 +2445,26 @@ export class WorkspaceSessions implements LocalFileViewerService {
     }
   }
   private sessionId(request: IncomingMessage): string {
+    const remote = remoteWorkspacePrincipal(request);
+    if (remote) return "remote:" + remote.accountId + ":" + remote.sessionId;
     return request.headers.cookie?.split(/;\s*/u).find((part) => part.startsWith(`${this.cookieName}=`))?.slice(this.cookieName.length + 1) ?? "";
   }
   private grant(request: IncomingMessage, origin: string): Grant | undefined {
+    const remote = remoteWorkspacePrincipal(request);
+    if (remote && remote.origin === origin && remote.profileId === this.options.owner()) {
+      const id = this.sessionId(request), existing = this.grants.get(id);
+      if (this.valid(existing)) return existing;
+      this.pruneGrants();
+      if (this.grants.size >= 128) return;
+      const abort = new AbortController();
+      const grant: Grant = { remote: true, owner: remote.profileId, origin, csrf: token(), expires: Math.min(remote.expiresAt, Date.now() + TTL),
+        abort, signal: abort.signal, directories: new Map() };
+      this.grants.set(id, grant);
+      remote.signal.addEventListener("abort", () => this.revoke(id), { once: true, signal: abort.signal });
+      return grant;
+    }
     const grant = this.grants.get(this.sessionId(request));
-    return this.valid(grant) && grant.origin === origin ? grant : undefined;
+    return this.viewer.allowsDirectAccess(request) && this.valid(grant) && !grant.remote && grant.origin === origin ? grant : undefined;
   }
   private cookie(value: string, age: number, origin: string): string {
     const servicePath = new URL(".", this.base).pathname;
@@ -2435,7 +2475,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const chunks: Buffer[] = [];
     let bytes = 0;
     for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-      const buffer = Buffer.from(chunk as Uint8Array); bytes += buffer.length;
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array); bytes += buffer.length;
       if (bytes > limit) { request.resume(); throw new RequestError(413, "请求内容过大。"); }
       chunks.push(buffer);
     }

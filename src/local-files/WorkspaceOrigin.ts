@@ -1,7 +1,10 @@
 import type { IncomingMessage } from "node:http";
 import { isIP } from "node:net";
+import { IpAllowList, LOOPBACK_NETWORKS } from "../utils/IpAllowList.js";
 
-function ipAddress(address: string | undefined): string | undefined {
+const loopback = new IpAllowList(LOOPBACK_NETWORKS);
+
+export function ipAddress(address: string | undefined): string | undefined {
   const ip = address?.split("%")[0] ?? "";
   const family = isIP(ip);
   if (!family) return;
@@ -10,6 +13,16 @@ function ipAddress(address: string | undefined): string | undefined {
   if (!mapped) return normalized;
   const high = parseInt(mapped[1]!, 16), low = parseInt(mapped[2]!, 16);
   return [high >>> 8, high & 255, low >>> 8, low & 255].join(".");
+}
+
+export function isDirectWorkspaceRequest(request: IncomingMessage, allowFrom: IpAllowList = loopback): boolean {
+  if (request.headers["x-agentbot-relay-authorization"] !== undefined) return false;
+  const peer = ipAddress(request.socket.remoteAddress);
+  if (!peer || !allowFrom.includes(peer)) return false;
+  const origin = directWorkspaceOrigin(request);
+  if (!origin || (request.headers.origin && request.headers.origin !== origin)) return false;
+  const site = request.headers["sec-fetch-site"];
+  return !site || site === "same-origin" || site === "none";
 }
 
 /** Allow a literal listener address as an alternative to the configured public origin. */

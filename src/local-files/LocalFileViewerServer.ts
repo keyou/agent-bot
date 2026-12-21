@@ -1,4 +1,12 @@
+import { turnPreviewDocument, selectTurnPreviewDetail } from "./TurnPreviewDocument.js";
+import { isBrowserPortAllowed } from "../utils/browserPort.js";
+import { renderWebBootstrap } from "./WebBootstrap.js";
+import { workspaceManifest } from "./WorkspaceManifest.js";
+import { directWorkspaceOrigin, isDirectWorkspaceRequest } from "./WorkspaceOrigin.js";
+import { IpAllowList, LOOPBACK_NETWORKS } from "../utils/IpAllowList.js";
 import { TurnPreviewProjection, type TurnPreviewJournal } from "../state/TurnPreviewJournal.js";
+import type { WorkspaceDocument, MarkdownDocument, MediaDocument, ViewerDocument, DirectoryDocument } from "../protocol/WorkspaceContent.js";
+import { RemoteRequestRegistry, remoteWorkspacePrincipal } from "../connection/RemoteRequestRegistry.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -6,19 +14,16 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import path from "node:path";
 import { z } from "zod";
-import hljs from "highlight.js/lib/common";
 import MarkdownIt from "markdown-it";
 import { detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
-import { CSV_PREVIEW_CSS, renderCsvPreview, csvSourcePreview } from "./CsvPreview.js";
-import { GIT_DIFF_PREVIEW_CSS, readGitFileDiff, renderGitFileDiff } from "./GitDiffPreview.js";
-import { renderWorkspacePage, WORKSPACE_CANVAS_FRAME, WORKSPACE_ICON, WORKSPACE_ICON_NAME, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_LOGO, WORKSPACE_LOGO_NAME, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
+import { csvSourcePreview } from "./CsvPreview.js";
+import { readGitFileDiff } from "./GitDiffPreview.js";
+import { readWorkspaceAsset, renderWorkspacePage, WORKSPACE_CANVAS_FRAME, WORKSPACE_ICON, WORKSPACE_ICON_NAME, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_LOGO, WORKSPACE_LOGO_NAME, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "./WorkspacePage.js";
 import { PREVIEW_CODE_FONT, PREVIEW_CODE_FONT_NAME, previewCodeFontCss } from "./PreviewCodeFont.js";
-import { highlightLines, highlightTextLines, MARKDOWN_SOURCE_SYNTAX_CSS, MAX_SYNTAX_HIGHLIGHT_BYTES, syntaxLanguageFor } from "./PreviewSyntaxHighlight.js";
-import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
 import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
 import { serveWorkspaceHtml } from "./WorkspaceHtmlPreview.js";
 import { WorkspaceSourcePreview, type WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
-import { FILE_PREVIEW_CSS, FILE_PREVIEW_SCRIPT, VIDEO_CONTENT_TYPES, ZIP_EXTENSIONS, hasZipSignature } from "./FilePreview.js";
+import { VIDEO_CONTENT_TYPES, ZIP_EXTENSIONS, hasZipSignature } from "./FilePreview.js";
 import { MAX_PAGED_DIFF_BYTES } from "./WorkspaceFiles.js";
 import { sendWorkspaceText } from "./WorkspaceTransfer.js";
 import { WorkspaceDiffPreview, needsDiffWindow } from "./WorkspaceDiffPreview.js";
@@ -28,21 +33,17 @@ import { WORKSPACE_FIND_WORKER_SCRIPT } from "./WorkspaceFindPattern.js";
 import { readWebPageTitle } from "./WebPageTitle.js";
 import { WORKSPACE_COMMIT_ID, WORKSPACE_INDEX_BASELINE, workspaceCommitRange, WorkspaceError, readWorkspaceAddress, readWorkspaceEntries, readWorkspaceChanges,
   readWorkspaceFileVersions, readWorkspaceGitGraph, readWorkspaceGitRange, readWorkspaceCommitFile, readWorkspaceCommitFiles, readWorkspaceCommitVersions,
-  createWorkspaceDiff, renderWorkspaceDiff, resolveWorkspacePath, within, type WorkspaceChange } from "./WorkspaceFiles.js";
-import { enableDiagramFences, DIAGRAM_PREVIEW_CLIENT_SCRIPT, DIAGRAM_PREVIEW_CSS } from "./DiagramPreview.js";
+  createWorkspaceDiff, resolveWorkspacePath, within, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
 import {
   selectPreferredNetworkAddress,
   type NetworkConnectionKind,
+  type PreferredNetworkAddress,
 } from "./NetworkAddressSelector.js";
 import {
   isTurnPreviewState,
   detectTurnPreviewLanguage,
   renderTurnPreviewPage,
-  renderTurnPreviewPatch,
-  renderToolFooter,
-  renderTurnPreviewDetail,
-  renderTurnPreviewSnapshot,
   TURN_PREVIEW_CLIENT_SCRIPT,
 } from "./TurnPreviewPage.js";
 
@@ -84,271 +85,11 @@ const WORKSPACE_QUERY = z.object({
 });
 const MARKDOWN_EXTENSIONS = new Set([".markdown", ".md", ".mdown", ".mkd", ".mkdn"]);
 const HTML_EXTENSIONS = new Set([".html", ".htm"]);
-const MARKDOWN_RENDERER = new MarkdownIt({
-  breaks: false,
-  html: false,
-  linkify: true,
-  typographer: false,
-  highlight(value, language) {
-    const highlighted = language && hljs.getLanguage(language) && Buffer.byteLength(value, "utf8") <= MAX_SYNTAX_HIGHLIGHT_BYTES
-      ? highlightLines(value, language).join("\n")
-      : escapeHtml(value);
-    const languageAttribute = language && hljs.getLanguage(language)
-      ? ` class="language-${escapeAttribute(language)}"`
-      : "";
-    return `<pre class="markdown-code-block hljs"><code${languageAttribute}>${highlighted}</code></pre>`;
-  },
-});
-enableDiagramFences(MARKDOWN_RENDERER);
-MARKDOWN_RENDERER.renderer.rules.table_open = (tokens, index, _options, _env, renderer) =>
-  '<div class="markdown-table-scroll" role="region" aria-label="Markdown 表格" tabindex="0"><table' + renderer.renderAttrs(tokens[index]!) + '>\n';
-MARKDOWN_RENDERER.renderer.rules.table_close = () => '</table></div>\n';
-for (const kind of ["fence", "code_block"] as const) {
-  const render = MARKDOWN_RENDERER.renderer.rules[kind]!;
-  MARKDOWN_RENDERER.renderer.rules[kind] = (tokens, index, options, env, renderer) => {
-    const html = render(tokens, index, options, env, renderer), token = tokens[index]!;
-    const start = token.attrGet("data-source-start"), end = token.attrGet("data-source-end");
-    return start === null ? html : `<div data-source-start="${start}" data-source-end="${end}">${html}</div>\n`;
-  };
-}
+const MARKDOWN_RENDERER = new MarkdownIt({ breaks: false, html: false, linkify: true });
 const validateMarkdownLink = MARKDOWN_RENDERER.validateLink.bind(MARKDOWN_RENDERER);
 MARKDOWN_RENDERER.validateLink = (url) => isFileUrl(url) || validateMarkdownLink(url);
 
-const VIEWER_CLIENT_SCRIPT = FILE_PREVIEW_SCRIPT + DIAGRAM_PREVIEW_CLIENT_SCRIPT + `(() => {
-  const eventsUrl = document.body.dataset.eventsUrl;
-  const content = document.getElementById("viewer-content");
-  const metadata = document.getElementById("viewer-metadata");
-  const header = document.getElementById("viewer-header");
-  const title = document.getElementById("viewer-title");
-  const viewSwitch = document.getElementById("viewer-view-switch");
-  const diffPrevious = document.getElementById("diff-previous");
-  const diffNext = document.getElementById("diff-next");
-  const viewButtons = Array.from(document.querySelectorAll("[data-view-mode-button]"));
-  if (!content || !metadata || !header || !title) return;
-  FilePreview.mount(content);
-  const filePath = title.dataset.filePath || title.textContent || "";
-
-  const syncViewMode = () => {
-    const mode = document.body.dataset.viewMode === "code" ? "code" : "rendered";
-    for (const button of viewButtons) {
-      const active = button.dataset.viewModeButton === mode;
-      button.classList.toggle("is-active", active);
-      button.setAttribute("aria-selected", String(active));
-    }
-    for (const panel of content.querySelectorAll("[data-view-panel]")) {
-      panel.setAttribute("aria-hidden", String(panel.dataset.viewPanel !== mode));
-    }
-  };
-  const setViewMode = (mode) => {
-    document.body.dataset.viewMode = mode === "code" ? "code" : "rendered";
-    syncViewMode();
-    if (mode === "code") requestAnimationFrame(positionHashTarget);
-  };
-  for (const button of viewButtons) {
-    button.addEventListener("click", () => setViewMode(button.dataset.viewModeButton));
-  }
-
-  title.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    const selection = window.getSelection();
-    if (!selection) return;
-    const range = document.createRange();
-    range.selectNodeContents(title);
-    selection.removeAllRanges();
-    selection.addRange(range);
-  });
-
-  const diffBlocks = [];
-  if (diffPrevious && diffNext) {
-    for (const line of content.querySelectorAll(".git-diff .diff-addition, .git-diff .diff-deletion")) {
-      if (!line.previousElementSibling?.matches(".diff-addition, .diff-deletion")) {
-        diffBlocks.push({ first: line, highlight: line, hash: "#diff-" + line.id });
-      } else if (line.matches(".diff-replacement") && line.previousElementSibling.matches(".diff-deletion")) {
-        // Highlight the edited code like Workspace, keeping the original block URL and scroll position.
-        diffBlocks[diffBlocks.length - 1].highlight = line;
-      }
-    }
-  }
-  let diffPositions = [], selectedDiff = -1;
-  const updateDiffNavigation = () => {
-    let previous = -1, next = -1;
-    const top = window.scrollY;
-    // Adjacent blocks can share a scroll position near the ends of the file.
-    const current = Math.abs(diffPositions[selectedDiff] - top) <= 1
-      ? selectedDiff : diffPositions.findIndex(position => Math.abs(position - top) <= 1);
-    if (current >= 0) {
-      previous = current - 1;
-      next = current + 1 < diffPositions.length ? current + 1 : -1;
-    } else {
-      for (let i = 0; i < diffPositions.length; i++) {
-        if (diffPositions[i] < top) previous = i;
-        else { next = i; break; }
-      }
-    }
-    if (diffPrevious && diffNext) {
-      diffPrevious.disabled = previous < 0;
-      diffNext.disabled = next < 0;
-    }
-    return { previous, next };
-  };
-  const measureDiffPositions = () => {
-    if (!diffBlocks.length) return;
-    const height = window.innerHeight;
-    const readerCenter = (header.getBoundingClientRect().height + height) / 2;
-    const maxTop = Math.max(0, document.documentElement.scrollHeight - height);
-    diffPositions = diffBlocks.map(({ first }) => {
-      const line = first.getBoundingClientRect();
-      const center = (line.top + line.bottom) / 2;
-      return Math.min(maxTop, Math.max(0, window.scrollY + center - readerCenter));
-    });
-    updateDiffNavigation();
-  };
-  const updateHeaderOffset = () => {
-    const offset = Math.ceil(header.getBoundingClientRect().height) + 8;
-    document.documentElement.style.setProperty("--viewer-header-offset", offset + "px");
-    measureDiffPositions();
-  };
-  const highlightHashTarget = () => {
-    content.querySelector(".line.is-target-line")?.classList.remove("is-target-line");
-    const hash = window.location.hash;
-    selectedDiff = hash ? diffBlocks.findIndex(block => block.hash === hash) : (diffBlocks.length ? 0 : -1);
-    let id;
-    try { id = decodeURIComponent(hash.slice(1)); } catch { id = ""; }
-    const lineNumber = /^L(\\d+)$/.exec(id)?.[1];
-    title.textContent = lineNumber ? filePath + ":" + lineNumber : filePath;
-    const target = diffBlocks[selectedDiff]?.highlight ?? (lineNumber ? document.getElementById(id) : null);
-    target?.classList.add("is-target-line");
-    return target;
-  };
-  const centerDiffBlock = () => {
-    measureDiffPositions();
-    const top = diffPositions[selectedDiff];
-    if (top !== undefined) window.scrollTo(window.scrollX, top);
-    updateDiffNavigation();
-  };
-  const positionHashTarget = () => {
-    const target = highlightHashTarget();
-    if (window.location.hash && selectedDiff >= 0) centerDiffBlock();
-    else if (selectedDiff < 0) target?.scrollIntoView({ block: "start" });
-    if (diffBlocks.length) updateDiffNavigation();
-  };
-  const positionInitialContent = () => {
-    if (!diffBlocks.length) return positionHashTarget();
-    if (["reload", "back_forward"].includes(performance.getEntriesByType("navigation")[0]?.type)) {
-      highlightHashTarget();
-      updateDiffNavigation();
-    } else if (window.location.hash) positionHashTarget();
-    else { highlightHashTarget(); centerDiffBlock(); }
-  };
-  const jumpDiff = (direction) => {
-    const index = updateDiffNavigation()[direction];
-    if (index < 0) return;
-    window.history.pushState(null, "", diffBlocks[index].hash);
-    positionHashTarget();
-  };
-  if (diffBlocks.length) {
-    diffPrevious.addEventListener("click", () => jumpDiff("previous"));
-    diffNext.addEventListener("click", () => jumpDiff("next"));
-    window.addEventListener("scroll", updateDiffNavigation, { passive: true });
-    window.addEventListener("resize", measureDiffPositions);
-  }
-  if (/^#L\\d+$/u.test(window.location.hash)) document.body.dataset.viewMode = "code";
-  syncViewMode();
-  updateHeaderOffset();
-  if (typeof ResizeObserver === "function") {
-    new ResizeObserver(updateHeaderOffset).observe(header);
-  }
-  window.addEventListener("hashchange", () => {
-    if (/^#L\\d+$/u.test(window.location.hash)) setViewMode("code");
-    else requestAnimationFrame(positionHashTarget);
-  });
-  requestAnimationFrame(positionInitialContent);
-  if (!eventsUrl || typeof EventSource !== "function") return;
-
-  const restoreScroll = (top, left, atBottom, codeScrollLeft, tablePositions) => {
-    requestAnimationFrame(() => {
-      const maxTop = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-      window.scrollTo(left, atBottom ? maxTop : Math.min(top, maxTop));
-      const code = content.querySelector(".code");
-      if (code) code.scrollLeft = codeScrollLeft;
-      content.querySelectorAll(".markdown-table-scroll, .csv-table-scroll").forEach((table, index) => {
-        table.scrollLeft = tablePositions[index]?.left ?? 0;
-        table.scrollTop = tablePositions[index]?.top ?? 0;
-      });
-    });
-  };
-  const replaceContent = (nextContent, nextMetadata) => {
-    const top = window.scrollY;
-    const left = window.scrollX;
-    const maxTop = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-    const atBottom = maxTop - top <= 24;
-    const codeScrollLeft = content.querySelector(".code")?.scrollLeft ?? 0;
-    const tablePositions = Array.from(content.querySelectorAll(".markdown-table-scroll, .csv-table-scroll"), (table) => ({ left: table.scrollLeft, top: table.scrollTop }));
-    const template = document.createElement("template");
-    template.innerHTML = nextContent;
-    const previousDiagrams = new Set(content.querySelectorAll("[data-diagram]"));
-    const nextDiagrams = Array.from(template.content.querySelectorAll("[data-diagram]"));
-    const retainedDiagrams = new Map();
-    const diagramSource = (block) => block.querySelector(".diagram-source code").textContent;
-    // Match unchanged diagrams first so inserted text or diagrams do not reset their state.
-    for (const next of nextDiagrams) {
-      const current = Array.from(previousDiagrams).find((block) => diagramSource(block) === diagramSource(next));
-      if (current) { retainedDiagrams.set(next, current); previousDiagrams.delete(current); }
-    }
-    for (const next of nextDiagrams) {
-      if (retainedDiagrams.has(next)) continue;
-      const current = Array.from(previousDiagrams).find((block) => block.dataset.previewKey === next.dataset.previewKey);
-      if (current) { retainedDiagrams.set(next, current); previousDiagrams.delete(current); }
-    }
-    const diagramScroll = [];
-    for (const [next, current] of retainedDiagrams) {
-      for (const panel of current.querySelectorAll(".diagram-preview, .diagram-source")) {
-        diagramScroll.push([panel, panel.scrollLeft, panel.scrollTop]);
-      }
-      const source = current.querySelector(".diagram-source code");
-      if (source.textContent !== diagramSource(next)) source.textContent = diagramSource(next);
-      current.dataset.previewKey = next.dataset.previewKey;
-      next.replaceWith(current);
-    }
-    content.replaceChildren(template.content);
-    FilePreview.mount(content);
-    metadata.innerHTML = nextMetadata;
-    syncViewMode();
-    window.agentBotDiagrams.scan();
-    for (const [panel, left, top] of diagramScroll) { panel.scrollLeft = left; panel.scrollTop = top; }
-    highlightHashTarget();
-    restoreScroll(top, left, atBottom, codeScrollLeft, tablePositions);
-  };
-
-  const source = new EventSource(eventsUrl);
-  source.addEventListener("update", (event) => {
-    try {
-      const update = JSON.parse(event.data);
-      if (typeof update.content === "string" && typeof update.metadata === "string") {
-        if (viewSwitch) viewSwitch.hidden = update.viewMode !== "markdown" && update.viewMode !== "html" && update.viewMode !== "csv";
-        replaceContent(update.content, update.metadata);
-      }
-    } catch {
-      // A later valid event will repair the view.
-    }
-  });
-  source.addEventListener("unavailable", (event) => {
-    let message = "文件暂时无法读取，服务会继续等待它恢复。";
-    try {
-      const update = JSON.parse(event.data);
-      if (typeof update.message === "string") message = update.message;
-    } catch {
-      // Keep the fallback message.
-    }
-    const notice = document.createElement("div");
-    notice.className = "notice";
-    notice.textContent = message;
-    replaceContent(notice.outerHTML, metadata.innerHTML);
-  });
-  window.addEventListener("pagehide", () => source.close(), { once: true });
-})();
-`;
+const VIEWER_CLIENT_SCRIPT = readWorkspaceAsset("assets/viewer.js").toString("utf8");
 
 type TextEncoding = "utf-8" | "utf-16le" | "utf-16be" | "gb18030";
 
@@ -366,14 +107,15 @@ interface DirectoryViewerEntry {
 }
 
 interface RenderedFileSnapshot {
-  content: string;
+  document: WorkspaceDocument;
   metadata: string[];
-  viewMode?: "markdown" | "html" | "csv";
+  viewMode?: "markdown" | "html" | "csv" | "svg";
 }
 
 export interface LocalFileViewerServerOptions {
   host: string;
   port: number;
+  directAccess?: { allowFrom: readonly string[] };
   publicBaseUrl?: string;
   stateDirectory: string;
   previewJournal?: TurnPreviewJournal;
@@ -386,9 +128,41 @@ export interface LocalFileViewerServerOptions {
 export interface LocalFileViewerAddress {
   host: string;
   port: number;
-  publicBaseUrl: string;
-  publicInterface?: string;
-  publicConnectionKind?: NetworkConnectionKind;
+  readonly publicBaseUrl: string;
+  readonly publicInterface?: string;
+  readonly publicConnectionKind?: NetworkConnectionKind;
+}
+
+export interface MountedViewerService {
+  readonly basePath: string;
+  readonly publicOrigin: string;
+  readonly publicBaseUrl: string;
+  unmount(): void;
+}
+
+function viewerAddress(host: string, port: number, configuredUrl?: string): LocalFileViewerAddress {
+  const fallback = configuredUrl ?? normalizePublicBaseUrl(`http://${urlHost(host)}:${port}`);
+  if (configuredUrl || !isWildcardHost(host)) return { host, port, publicBaseUrl: fallback };
+
+  // Share one interface scan across a synchronous render, never across separate card updates.
+  let selected: PreferredNetworkAddress | null | undefined;
+  const network = () => {
+    if (selected === undefined) {
+      try { selected = selectPreferredNetworkAddress() ?? null; }
+      catch { selected = null; } // Interfaces can be temporarily unavailable during a switch.
+      queueMicrotask(() => { selected = undefined; });
+    }
+    return selected;
+  };
+  return {
+    host, port,
+    get publicBaseUrl() {
+      const ip = network()?.address;
+      return ip ? normalizePublicBaseUrl(`http://${ip}:${port}`) : fallback;
+    },
+    get publicInterface() { return network()?.interfaceName; },
+    get publicConnectionKind() { return network()?.kind; },
+  };
 }
 
 export interface LocalFileViewerService {
@@ -399,6 +173,7 @@ export interface LocalFileViewerService {
 }
 
 export class LocalFileViewerServer {
+  readonly remoteRequests = new RemoteRequestRegistry();
   private server?: http.Server;
   private secret?: Buffer;
   private address?: LocalFileViewerAddress;
@@ -412,11 +187,25 @@ export class LocalFileViewerServer {
 
   enableWorkspaceApp(base: string): void { this.workspaceAppBase = base; }
 
+  connectionEndpoint(): { target: URL; basePath: string } {
+    if (!this.address) throw new Error("Workspace is not listening.");
+    const host = this.options.host === "::1" || this.options.host === "::" ? "[::1]" : "127.0.0.1";
+    return { target: new URL("http://" + host + ":" + this.address.port), basePath: this.basePath };
+  }
+
   serveWorkspaceAppPage(response: ServerResponse, url: URL, headOnly: boolean): void {
     this.sendHtml(response, 200, renderWorkspacePage("", url.toString(), this.basePath + "/assets/workspace.js", this.workspaceAppBase), headOnly, true);
   }
 
-  constructor(private readonly options: LocalFileViewerServerOptions) {}
+  private readonly directAccess: IpAllowList;
+
+  constructor(private readonly options: LocalFileViewerServerOptions) {
+    this.directAccess = new IpAllowList(options.directAccess?.allowFrom ?? LOOPBACK_NETWORKS);
+  }
+
+  allowsDirectAccess(request: IncomingMessage): boolean {
+    return isDirectWorkspaceRequest(request, this.directAccess);
+  }
 
   async start(): Promise<LocalFileViewerAddress> {
     if (this.address) return this.address;
@@ -428,11 +217,15 @@ export class LocalFileViewerServer {
       : undefined;
 
     const configuredPort = this.options.port;
+    if (configuredPort !== 0 && !isBrowserPortAllowed(configuredPort)) {
+      throw new Error(`Port ${configuredPort} is blocked by web browsers. Choose another fileViewer.port.`);
+    }
     const persistedPort = configuredPort === 0
       ? readPersistedPort(path.join(this.options.stateDirectory, PORT_FILE))
       : undefined;
-    const preferredPort = configuredPort || persistedPort || 0;
+    const preferredPort = configuredPort || (persistedPort && isBrowserPortAllowed(persistedPort) ? persistedPort : 0);
     const server = http.createServer((request, response) => {
+      if (!this.remoteRequests.accept(request)) { response.writeHead(403); response.end(); return; }
       void this.handleRequest(request, response).catch((error: unknown) => {
         if (response.headersSent) {
           response.destroy(error instanceof Error ? error : new Error(String(error)));
@@ -443,6 +236,7 @@ export class LocalFileViewerServer {
     });
     server.on("clientError", (_error, socket) => socket.end("HTTP/1.1 400 Bad Request\r\n\r\n"));
     server.on("upgrade", (request, socket, head) => {
+      if (!this.remoteRequests.accept(request)) { socket.destroy(); return; }
       const service = this.serviceFor(request);
       if (service) service.handleUpgrade(request, socket, head);
       else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
@@ -457,20 +251,21 @@ export class LocalFileViewerServer {
       await listen(server, this.options.host, selectedPort);
     }
 
-    const boundAddress = server.address();
+    let boundAddress = server.address();
+    for (let attempt = 0; boundAddress && typeof boundAddress !== "string" && !isBrowserPortAllowed(boundAddress.port); attempt++) {
+      await closeServer(server);
+      if (attempt >= 10) throw new Error("Could not allocate a browser-accessible port. Configure fileViewer.port explicitly.");
+      await listen(server, this.options.host, 0);
+      boundAddress = server.address();
+    }
     if (!boundAddress || typeof boundAddress === "string") {
       await closeServer(server);
       throw new Error("Local file viewer did not bind to a TCP port.");
     }
 
     try {
-      const selectedNetwork = configuredPublicBaseUrl || !isWildcardHost(this.options.host)
-        ? undefined
-        : selectPreferredNetworkAddress();
-      const publicHost = selectedNetwork?.address ?? urlHost(this.options.host);
-      const publicBaseUrl = configuredPublicBaseUrl
-        ?? normalizePublicBaseUrl(`http://${urlHost(publicHost)}:${boundAddress.port}`);
-      this.basePath = normalizeBasePath(new URL(publicBaseUrl).pathname);
+      const address = viewerAddress(this.options.host, boundAddress.port, configuredPublicBaseUrl);
+      this.basePath = configuredPublicBaseUrl ? normalizeBasePath(new URL(configuredPublicBaseUrl).pathname) : "";
       if (configuredPort === 0 && persistedPort !== boundAddress.port) {
         fs.writeFileSync(path.join(this.options.stateDirectory, PORT_FILE), `${boundAddress.port}\n`, {
           encoding: "utf8",
@@ -478,13 +273,7 @@ export class LocalFileViewerServer {
         });
       }
       this.server = server;
-      this.address = {
-        host: this.options.host,
-        port: boundAddress.port,
-        publicBaseUrl,
-        publicInterface: selectedNetwork?.interfaceName,
-        publicConnectionKind: selectedNetwork?.kind,
-      };
+      this.address = address;
     } catch (error) {
       await closeServer(server);
       throw error;
@@ -503,7 +292,7 @@ export class LocalFileViewerServer {
     if (server) await closeServer(server);
   }
 
-  mountService(name: string, service: LocalFileViewerService): { publicBaseUrl: string; unmount(): void } {
+  mountService(name: string, service: LocalFileViewerService): MountedViewerService {
     if (!this.address || !this.server) throw new Error("Preview server is not running.");
     if (!/^[a-z][a-z0-9-]*$/u.test(name) || ["preview", "turn-preview", "assets", "view", "raw"].includes(name)) {
       throw new Error("Invalid Preview service route.");
@@ -511,11 +300,15 @@ export class LocalFileViewerServer {
     const basePath = `${this.basePath}/${name}`;
     if (this.services.has(basePath)) throw new Error("Preview service route is already mounted.");
     this.services.set(basePath, service);
-    const url = new URL(this.address.publicBaseUrl);
-    url.pathname = basePath;
-    return { publicBaseUrl: url.toString(), unmount: () => {
-      if (this.services.get(basePath) === service) this.services.delete(basePath);
-    } };
+    const address = this.address;
+    return {
+      basePath,
+      get publicOrigin() { return new URL(address.publicBaseUrl).origin; },
+      get publicBaseUrl() { return this.publicOrigin + basePath; },
+      unmount: () => {
+        if (this.services.get(basePath) === service) this.services.delete(basePath);
+      },
+    };
   }
 
   private serviceFor(request: IncomingMessage | URL): LocalFileViewerService | undefined {
@@ -643,6 +436,13 @@ export class LocalFileViewerServer {
       return;
     }
 
+    if (route === "/manifest.webmanifest" && this.workspaceAppBase) {
+      setSecurityHeaders(response);
+      const manifest = Buffer.from(JSON.stringify(workspaceManifest(this.workspaceAppBase, this.basePath + "/")));
+      response.writeHead(200, { "Content-Type": "application/manifest+json; charset=utf-8", "Cache-Control": "no-cache", "Content-Length": manifest.length });
+      response.end(request.method === "HEAD" ? undefined : manifest);
+      return;
+    }
     const resource = workspaceAssets.get(route);
     if (resource) {
       const [asset, contentType] = resource;
@@ -668,6 +468,18 @@ export class LocalFileViewerServer {
       response.setHeader("Content-Type", "text/javascript; charset=utf-8");
       sendWorkspaceText(response, workspaceScriptBytes, request.method === "HEAD");
       return;
+    }
+    if (/^\/assets\/[a-zA-Z0-9_.-]+\.(?:css|png|svg|woff2|js)$/u.test(route) && !route.endsWith("/workspace-find-worker.js")) {
+      let bytes: Buffer | undefined;
+      try { bytes = readWorkspaceAsset(route.slice(1)); } catch { /* Legacy viewer assets follow below. */ }
+      if (bytes) {
+        setSecurityHeaders(response);
+        const types: Record<string, string> = { ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml", ".woff2": "font/woff2" };
+        response.setHeader("Content-Type", types[path.extname(route)]!);
+        response.setHeader("Cache-Control", "no-cache");
+        sendWorkspaceText(response, bytes, request.method === "HEAD");
+        return;
+      }
     }
     if (route === "/assets/kaka-canvas.html") {
       setSecurityHeaders(response);
@@ -759,6 +571,7 @@ export class LocalFileViewerServer {
       if (requestUrl.searchParams.has("detail")) {
         const language = detectTurnPreviewLanguage(request.headers["accept-language"]);
         const key = requestUrl.searchParams.get("detail") ?? "";
+        const selected = selectTurnPreviewDetail(snapshot, key);
         const tool = snapshot.activities.find((a) => a.kind === "tool" && `tool:${a.id}` === key);
         const after = requestUrl.searchParams.get("detailAfter");
         const outputAppend = recorded && after && tool?.kind === "tool" && tool.tool.kind === "command" && !tool.tool.error
@@ -767,8 +580,8 @@ export class LocalFileViewerServer {
         const detail = outputAppend !== undefined && tool?.kind === "tool"
           && (snapshot.fullToolOutputs?.[tool.id]?.length ?? 0) > outputAppend.length
           ? { key, revision: String(tool.tool.previewRevision), content: "", outputAppend,
-              footer: renderToolFooter(tool.tool, snapshot.fullToolOutputs?.[tool.id]?.length ?? 0, language) }
-          : renderTurnPreviewDetail(snapshot, key, (filePath, options) => this.createFileUrl(filePath, undefined, options), language);
+              tool: { ...tool.tool, output: undefined, error: undefined, command: undefined, files: undefined }, characters: snapshot.fullToolOutputs?.[tool.id]?.length ?? 0, language }
+          : selected ? { key, document: turnPreviewDocument(selected, (filePath, options) => this.createFileUrl(filePath, undefined, options), language, undefined, {details: true}) } : undefined;
         setSecurityHeaders(response);
         response.statusCode = detail ? 200 : 404;
         response.setHeader("Cache-Control", "no-store");
@@ -826,7 +639,7 @@ export class LocalFileViewerServer {
           actions.push({ href: original, label: "查看文件" }, { href: raw.toString(), label: "打开原始文件" }, { href: download.toString(), label: "下载" });
         }
         this.sendHtml(response, 200, renderViewerPage({ title: path.basename(filePath), filePath,
-          metadata: ["Git diff", "完整文件", "当前工作区"], actions, content, gitDiff: true,
+          metadata: ["Git diff", "完整文件", "当前工作区"], actions, document: content, gitDiff: true,
           scriptPath: `${this.basePath}/assets/viewer.js`.replace(/\/{2,}/gu, "/") }), request.method === "HEAD");
         return;
       }
@@ -956,7 +769,7 @@ export class LocalFileViewerServer {
         { href: rawUrl.toString(), label: "打开原始文件" },
         { href: downloadUrl.toString(), label: "下载" },
       ],
-      content: snapshot.content,
+      document: snapshot.document,
       viewMode: snapshot.viewMode,
       diagramScriptPath: isMarkdownFile(filePath) ? `${this.basePath}/assets/mermaid.js`.replace(/\/{2,}/gu, "/") : undefined,
       eventsUrl: eventsUrl.toString(),
@@ -973,49 +786,63 @@ export class LocalFileViewerServer {
     rawUrl.hash = "";
     appendUrlQueryParameter(rawUrl, "raw", "1");
 
-    let content: string;
+    let document: WorkspaceDocument;
     let viewMode: RenderedFileSnapshot["viewMode"];
     if (classification.kind === "text") {
       const preview = readTextPreview(filePath, stat.size, classification.encoding);
-      const notice = preview.truncated
-        ? '<div class="notice">文件较大，源码仅显示开头 2 MiB。可打开原始文件或下载完整文件。</div>'
-        : "";
-      if (HTML_EXTENSIONS.has(extension)) {
+      const notices = preview.truncated ? ["文件较大，源码仅显示开头 2 MiB。可打开原始文件或下载完整文件。"] : [];
+      const source = { kind: "source", text: preview.text, path: filePath, notices } as const;
+      if (extension === ".svg") {
+        viewMode = "svg";
+        appendUrlQueryParameter(rawUrl, "version", String(stat.mtimeMs) + "-" + stat.ctimeMs + "-" + stat.size);
+        document = { kind: "panels", panels: [{ view: "rendered", document: { kind: "media", media: "image", url: rawUrl.href, name: fileName } }, { view: "code", document: source }] };
+      } else if (HTML_EXTENSIONS.has(extension)) {
         viewMode = "html";
         const renderUrl = this.createPreviewUrl(filePath);
         appendUrlQueryParameter(renderUrl, "render", "html");
-        appendUrlQueryParameter(renderUrl, "version", `${stat.mtimeMs}-${stat.ctimeMs}-${stat.size}`);
-        content = `${renderHtmlPreviewFrame(renderUrl.href)}<section data-view-panel="code">${notice}${renderText(preview.text, filePath)}</section>`;
+        appendUrlQueryParameter(renderUrl, "version", String(stat.mtimeMs) + "-" + stat.ctimeMs + "-" + stat.size);
+        document = { kind: "panels", panels: [{ document: { kind: "media", media: "html", url: renderUrl.href, name: fileName } }, { view: "code", document: source }] };
       } else if (extension === ".csv") {
         viewMode = "csv";
-        const source = csvSourcePreview(preview.text);
-        const sourceNotice = source.truncated ? '<div class="notice">代码仅显示前 2000 个物理行，可打开原始文件或下载完整文件。</div>' : "";
-        content = `${renderCsvPreview(preview.text, preview.truncated)}<section data-view-panel="code">${notice}${sourceNotice}${renderText(source.text, filePath)}</section>`;
-      } else {
-        viewMode = isMarkdownFile(filePath) ? "markdown" : undefined;
-        const previewContent = viewMode === "markdown"
-          ? renderMarkdownDocument(preview.text, filePath, (target) => this.createPreviewUrl(target))
-          : renderText(preview.text, filePath);
-        content = `${notice}${previewContent}`;
-      }
-    } else if (classification.archive) {
-      content = renderArchive(rawUrl, fileName);
-    } else if (contentType.startsWith("image/")) {
-      content = `<div class="media"><img src="${escapeAttribute(rawUrl.toString())}" alt="${escapeAttribute(fileName)}"></div>`;
-    } else if (contentType === "application/pdf") {
-      content = `<object class="document" data="${escapeAttribute(rawUrl.toString())}" type="application/pdf">${renderDownload(rawUrl, "浏览器无法预览该 PDF。")}</object>`;
-    } else if (contentType.startsWith("audio/")) {
-      content = `<div class="media"><audio controls src="${escapeAttribute(rawUrl.toString())}"></audio></div>`;
-    } else if (contentType.startsWith("video/")) {
-      content = `<div class="media"><video controls playsinline preload="metadata" src="${escapeAttribute(rawUrl.toString())}"></video></div>`;
+        const code = csvSourcePreview(preview.text);
+        if (code.truncated) notices.push("代码仅显示前 2000 个物理行，可打开原始文件或下载完整文件。");
+        document = { kind: "panels", panels: [{ document: { kind: "csv", text: preview.text, truncated: preview.truncated } },
+          { view: "code", document: { ...source, text: code.text } }] };
+      } else if (isMarkdownFile(filePath)) {
+        viewMode = "markdown";
+        const markdown = this.standaloneMarkdown(filePath, preview.text);
+        markdown.notices = notices;
+        document = { kind: "panels", panels: [{ view: "rendered", document: markdown }, { view: "code", document: source }] };
+      } else document = source;
     } else {
-      content = renderDownload(rawUrl, "该文件是二进制格式，无法直接预览。");
+      const media = classification.archive ? "archive" : contentType.startsWith("image/") ? "image" : contentType === "application/pdf" ? "pdf"
+        : contentType.startsWith("audio/") ? "audio" : contentType.startsWith("video/") ? "video" : "download";
+      document = { kind: "media", media, url: rawUrl.href, name: fileName, reason: "该文件是二进制格式，无法直接预览。" };
     }
-    return {
-      content,
-      metadata: [formatFileSize(stat.size), stat.mtime.toLocaleString()],
-      ...(viewMode ? { viewMode } : {}),
+    return { document, metadata: [formatFileSize(stat.size), stat.mtime.toLocaleString()], ...(viewMode ? { viewMode } : {}) };
+  }
+
+  private standaloneMarkdown(filePath: string, text: string): MarkdownDocument {
+    const tokens = MARKDOWN_RENDERER.parse(text, {});
+    const tracked: Array<{ token: (typeof tokens)[number]; source: string; kind: "link" | "image" }> = [];
+    const remember = (items: typeof tokens): void => {
+      for (const token of items) {
+        const kind = token.type === "link_open" ? "link" : token.type === "image" ? "image" : undefined;
+        if (kind) tracked.push({ token, kind, source: String(token.attrGet(kind === "link" ? "href" : "src") ?? "") });
+        if (token.children) remember(token.children);
+      }
     };
+    remember(tokens);
+    const images = new Set<string>();
+    rewriteMarkdownFileLinks(tokens, filePath, target => this.createPreviewUrl(target), target => {
+      const url = this.createPreviewUrl(target); url.searchParams.set("raw", "1"); images.add(url.href); return url;
+    });
+    const references = (kind: "link" | "image") => Object.fromEntries(tracked.filter(item => item.kind === kind).map(({token, source}) => {
+      const src = String(token.attrGet("src") ?? "");
+      const allowed = kind === "link" || images.has(src.split("#")[0]!) || /^data:image\/(?:gif|png|jpeg|webp);base64,/u.test(src);
+      return [source, allowed ? Object.fromEntries((token.attrs ?? []).map(([key, value]) => [key, String(value)])) : null];
+    }));
+    return { kind: "markdown", context: "file", text, references: { link: references("link"), image: references("image") } };
   }
 
   private serveFileEvents(request: IncomingMessage, response: ServerResponse, filePath: string): void {
@@ -1043,8 +870,8 @@ export class LocalFileViewerServer {
         if (!stat.isFile()) throw new Error("Path is no longer a file");
         const snapshot = this.renderFileSnapshot(filePath, stat);
         writeServerSentEvent(response, "update", JSON.stringify({
-          content: snapshot.content,
-          metadata: renderMetadata(snapshot.metadata),
+          document: snapshot.document,
+          metadata: snapshot.metadata,
           viewMode: snapshot.viewMode ?? null,
         }));
       } catch {
@@ -1129,7 +956,7 @@ export class LocalFileViewerServer {
         if (!batch.records.length) {
           const state = projection.state;
           if (state && ["completed", "cancelled", "failed"].includes(state.status)) {
-            const update = renderTurnPreviewPatch(state, new Set(), new Set(), (file, options) => this.createFileUrl(file, undefined, options), language);
+            const update = turnPreviewDocument(state, (file, options) => this.createFileUrl(file, undefined, options), language, {changed: new Set(), removed: new Set()});
             response.write(`id: ${offset}\nevent: patch\ndata: ${JSON.stringify(update)}\n\n`);
             cleanup(); response.end();
           }
@@ -1140,8 +967,8 @@ export class LocalFileViewerServer {
         const state = projection.state;
         if (!state) return;
         const render = initial
-          ? renderTurnPreviewSnapshot(state, (file, options) => this.createFileUrl(file, undefined, options), language, { deferDetails: true })
-          : renderTurnPreviewPatch(state, projection.changed, projection.removed, (file, options) => this.createFileUrl(file, undefined, options), language);
+          ? turnPreviewDocument(state, (file, options) => this.createFileUrl(file, undefined, options), language)
+          : turnPreviewDocument(state, (file, options) => this.createFileUrl(file, undefined, options), language, {changed: projection.changed, removed: projection.removed});
         // A terminal record can share a batch with later metadata. Drain the captured prefix first.
         render.terminal = render.terminal && batch.end;
         waitingDrain = !response.write(`id: ${offset}\nevent: ${initial ? "update" : "patch"}\ndata: ${JSON.stringify(render)}\n\n`);
@@ -1192,7 +1019,7 @@ export class LocalFileViewerServer {
       const serialized = JSON.stringify(state);
       if (serialized === previousSnapshot) return;
       previousSnapshot = serialized;
-      const snapshot = renderTurnPreviewSnapshot(state, (filePath, options) => this.createFileUrl(filePath, undefined, options), language, { deferDetails: true });
+      const snapshot = turnPreviewDocument(state, (filePath, options) => this.createFileUrl(filePath, undefined, options), language);
       writeServerSentEvent(response, "update", JSON.stringify(snapshot));
     };
     sendSnapshot();
@@ -1254,7 +1081,7 @@ export class LocalFileViewerServer {
     if (!fs.statSync(resolveWorkspacePath(root)).isDirectory()) throw new WorkspaceError("目录已不可用。", 404);
     const headOnly = request.method === "HEAD";
     const published = new URL(this.address!.publicBaseUrl);
-    const origin = scopedBase?.origin ?? (request.headers.host === published.host ? published.origin : directWorkspaceOrigin(request));
+    const origin = remoteWorkspacePrincipal(request)?.origin ?? scopedBase?.origin ?? (request.headers.host === published.host ? published.origin : directWorkspaceOrigin(request));
     const workspaceUrl = scopedBase?.href ?? this.createWorkspaceUrl(root, origin)!;
     if (!url.searchParams.get("api")) {
       if (scopedBase) throw new WorkspaceError("请在工作台文件区打开此目录。", 404);
@@ -1378,8 +1205,10 @@ export class LocalFileViewerServer {
     }
     const markdownDiff = parsed.data.markdownDiff === "1";
     const removedMarkdown = change && isMarkdownFile(entry) && (change.index === "D" || change.worktree === "D");
+    const isSvg = path.extname(entry).toLowerCase() === ".svg";
+    const removedSvg = isSvg && change && (change.index === "D" || change.worktree === "D");
     const compareFile = !workingBinary && api === "file" && parsed.data.compare && change &&
-      (source || removedMarkdown || (isMarkdownFile(entry) ? markdownDiff : !HTML_EXTENSIONS.has(path.extname(entry).toLowerCase())));
+      (source || removedMarkdown || removedSvg || (isMarkdownFile(entry) ? markdownDiff : !isSvg && !HTML_EXTENSIONS.has(path.extname(entry).toLowerCase())));
     if ((api === "diff" && !workingBinary) || compareFile || (api === "file" && commit)) {
       try {
         if (baseline && (commit || mode !== "all")) throw new WorkspaceError("不能同时选择多个 Git 比较范围。");
@@ -1391,17 +1220,28 @@ export class LocalFileViewerServer {
           previousPath = changes.find(change => normalize(change.path) === normalize(entry))?.originalPath;
         }
         const file = commit ? entry : resolveWorkspacePath(root, entry, true);
-        const emptyNotice = commit || baseline ? (previousPath ? `路径变更 ${escapeHtml(previousPath)} → ${escapeHtml(entry)}，文件内容相同。`
+        const emptyNotice = commit || baseline ? (previousPath ? `路径变更 ${previousPath} → ${entry}，文件内容相同。`
           : commit ? "这个提交中的该文件没有文本差异。" : workspaceCommitRange(baseline) ? "两个提交中的该文件没有文本差异。" : "此文件与所选基线没有文本差异。") : undefined;
         const key = JSON.stringify([root,entry,previousPath,mode,commit,selectedBase]);
         const {diffRevision,diffTarget,diffRow,findColumn,findCase,findWord,findRegex} = parsed.data;
         const range = workspaceCommitRange(baseline);
         const revision = commit ?? range?.end;
+        if (isSvg && !source && !find && mode === "all" && revision && (parsed.data.diffStyle ?? api) === "file") {
+          const snapshot = await readWorkspaceCommitFile(root, entry, revision, MAX_PAGED_DIFF_BYTES, { original: previousPath, start: range?.start });
+          const imageUrl = new URL(workspaceUrl);
+          imageUrl.searchParams.set("api", "raw");
+          imageUrl.searchParams.set("entry", snapshot.entry);
+          imageUrl.searchParams.set("commit", snapshot.commit);
+          const document: MediaDocument = { kind: "media", media: "image", url: workspaceResourcePath(imageUrl), name: path.basename(entry) };
+          this.sendWorkspaceJson(response, 200, { document, canTogglePreview: true, canViewFile: false, original: previousPath }, headOnly, request);
+          return;
+        }
         const snapshotDownload = () => {
           const target = new URL(url);
           target.searchParams.set("api", "diff");
           target.searchParams.set("source", "1");
-          return renderDownload(target, "这个文件是二进制格式，无法显示文本 Diff。");
+          return { kind: "media", media: "download", url: workspaceResourcePath(target), name: path.basename(entry),
+            reason: "这个文件是二进制格式，无法显示文本 Diff。" } satisfies MediaDocument;
         };
         const renderedMarkdown = !source && !find && mode === "all" && isMarkdownFile(entry)
           && (markdownDiff || (parsed.data.diffStyle ?? api) === "file");
@@ -1409,19 +1249,20 @@ export class LocalFileViewerServer {
           const snapshot = await readWorkspaceCommitFile(root, entry, revision, MAX_PAGED_DIFF_BYTES, { original: previousPath, start: range?.start });
           const classification = classifyContentSample(snapshot.bytes, true);
           if (classification.kind !== "text") {
-            this.sendWorkspaceJson(response, 200, { html: snapshotDownload(), canViewFile: false }, headOnly, request);
+            this.sendWorkspaceJson(response, 200, { document: snapshotDownload(), canViewFile: false }, headOnly, request);
             return;
           }
           const truncated = snapshot.bytes.length > MAX_TEXT_PREVIEW_BYTES;
           const text = decodeText(snapshot.bytes.subarray(0, MAX_TEXT_PREVIEW_BYTES), classification.encoding, !truncated);
-          const notice = snapshot.commit === revision ? "" : '<div class="workspace-notice">此提交已删除该文件，正在预览删除前的版本。</div>';
-          const html = notice + this.renderWorkspaceMarkdown(root, path.resolve(root, snapshot.entry), { text, truncated }, workspaceUrl,
+          const document = this.workspaceMarkdownDocument(root, path.resolve(root, snapshot.entry), { text, truncated }, workspaceUrl,
             undefined, snapshot.commit);
-          this.sendWorkspaceJson(response, 200, { html, canTogglePreview: true, canViewFile: false, original: previousPath }, headOnly, request);
+          if (snapshot.commit !== revision) document.notices?.unshift("此提交已删除该文件，正在预览删除前的版本。");
+          this.sendWorkspaceJson(response, 200, { document, canTogglePreview: true, canViewFile: false, original: previousPath }, headOnly, request);
           return;
         }
         const cached = !renderedMarkdown && this.recentDiff?.key === key && this.recentDiff.preview.revision === diffRevision ? this.recentDiff : undefined;
-        let preview = cached?.preview, canViewFile = cached?.canViewFile, binary = false, html = "";
+        let preview = cached?.preview, canViewFile = cached?.canViewFile, binary = false;
+        let document: WorkspaceDocument | undefined;
         if (!cached) {
           const versions = commit ? await readWorkspaceCommitVersions(root, entry, commit, original, MAX_PAGED_DIFF_BYTES)
             : await readWorkspaceFileVersions(root, entry, mode, previousPath, selectedBase, MAX_PAGED_DIFF_BYTES);
@@ -1438,7 +1279,7 @@ export class LocalFileViewerServer {
               response.end(headOnly ? undefined : bytes);
               return;
             }
-            html = snapshotDownload();
+            document = snapshotDownload();
           } else {
             const previous = decodeText(versions.before, before.encoding, true), current = decodeText(versions.after, after.encoding, true);
             if (renderedMarkdown) {
@@ -1452,12 +1293,11 @@ export class LocalFileViewerServer {
               const signImage = !revision && this.workspaceAppBase && origin
                 ? this.services.get(this.workspaceAppBase)?.workspaceImageSigner?.(request, origin) : undefined;
               const pathInTree = deleted ? previousPath ?? entry : entry;
-              const rendered = this.renderWorkspaceMarkdown(root, path.resolve(root,pathInTree), { text, truncated }, workspaceUrl,
+              const document = this.workspaceMarkdownDocument(root, path.resolve(root,pathInTree), { text, truncated }, workspaceUrl,
                 signImage, deleted ? versions.beforeCommit : revision);
-              let notice = "";
-              if (deleted && !markdownDiff) notice = '<div class="workspace-notice">文件已删除，正在预览删除前的版本。</div>';
-              else if (comparison && !changes.length) notice = '<div class="workspace-notice">' + (emptyNotice ?? "预览范围内没有内容差异。") + '</div>';
-              this.sendWorkspaceJson(response, 200, { html: notice + rendered, change,
+              if (deleted && !markdownDiff) document.notices?.unshift("文件已删除，正在预览删除前的版本。");
+              else if (comparison && !changes.length) document.notices?.unshift(emptyNotice ?? "预览范围内没有内容差异。");
+              this.sendWorkspaceJson(response, 200, { document, change,
                 ...(markdownDiff ? { markdownChanges: changes, markdownDeleted: deleted } : {}),
                 canTogglePreview: true, canViewFile, original: previousPath }, headOnly, request);
               return;
@@ -1465,7 +1305,11 @@ export class LocalFileViewerServer {
             if (needsDiffWindow(previous,current)) {
               preview = await WorkspaceDiffPreview.create(root,previous,current);
               this.recentDiff = {key,preview,canViewFile};
-            } else html = renderWorkspaceDiff(await createWorkspaceDiff(root, previous, current), current, (value) => highlightTextLines(value, file), emptyNotice);
+            } else {
+              const patch = await createWorkspaceDiff(root, previous, current);
+              document = { kind: "file-diff", patch, current, path: file, notices: patch ? []
+                : [emptyNotice ?? "这个范围内没有内容差异。暂存和未暂存改动可能互相抵消，请切换范围查看。"] };
+            }
           }
         }
         if (preview && find) {
@@ -1478,12 +1322,12 @@ export class LocalFileViewerServer {
           return;
         }
         if (!compareFile || !binary) {
-          const canTogglePreview = mode === "all" && !binary && (isMarkdownFile(file)
+          const canTogglePreview = mode === "all" && !binary && (isMarkdownFile(file) || (isSvg && (!!revision || canViewFile))
             || (!revision && canViewFile && HTML_EXTENSIONS.has(path.extname(file).toLowerCase())));
-          const window = preview?.render(file,{...parsed.data,diffStyle:parsed.data.diffStyle ?? api,
+          const window = preview?.document(file,{...parsed.data,diffStyle:parsed.data.diffStyle ?? api,
             diffTarget:diffTarget ?? (url.searchParams.has("line") ? "L"+line : undefined),
             diffRow:diffRow ?? (api === "file" ? 1 : undefined)},emptyNotice);
-          this.sendWorkspaceJson(response, 200, { html, ...window, change, canViewFile, canTogglePreview,
+          this.sendWorkspaceJson(response, 200, { document, ...window, change, canViewFile, canTogglePreview,
             ...((baseline || compareFile) ? { original: previousPath } : {}) }, headOnly, request);
           return;
         }
@@ -1529,59 +1373,66 @@ export class LocalFileViewerServer {
     const extension = path.extname(file).toLowerCase();
     const type = binaryContentTypeFor(extension);
     const isHtml = HTML_EXTENSIONS.has(extension), isMarkdown = isMarkdownFile(file);
-    const canTogglePreview = classification.kind === "text" && (isHtml || isMarkdown);
-    let html: string;
+    const canTogglePreview = classification.kind === "text" && (isHtml || isMarkdown || isSvg);
+    let document: WorkspaceDocument;
+    const media = (kind: MediaDocument["media"], url: URL): MediaDocument => ({
+      kind: "media", media: kind, url: workspaceResourcePath(url), name: path.basename(file) });
     let sourceRange: WorkspaceSourceRange | undefined;
     if (classification.kind === "binary" && classification.archive) {
       const archiveUrl = new URL(raw);
       archiveUrl.searchParams.set("version", revision);
-      html = renderArchive(archiveUrl, path.basename(file));
+      document = media("archive", archiveUrl);
     } else if (type.startsWith("video/")) {
       const previewUrl = new URL(raw);
       previewUrl.searchParams.set("version", revision);
-      html = '<div class="workspace-media workspace-video"><video controls playsinline preload="metadata" src="'
-        + escapeAttribute(workspaceResourcePath(previewUrl)) + '" aria-label="' + escapeAttribute(path.basename(file)) + '"></video></div>';
+      document = media("video", previewUrl);
+    } else if (fileRevision && isSvg && source !== "1") {
+      const previewUrl = new URL(raw);
+      previewUrl.searchParams.set("version", fileRevision);
+      document = media("image", previewUrl);
     } else if (fileRevision && isHtml && source !== "1") {
       const renderUrl = new URL(raw);
       renderUrl.searchParams.set("api", "render-html");
       renderUrl.searchParams.set("version", fileRevision);
-      html = renderHtmlPreviewFrame(workspaceResourcePath(renderUrl));
+      document = media("html", renderUrl);
     } else if (classification.kind === "text" && isMarkdown && source !== "1") {
       // A shared project URL alone does not grant access to other directories.
       const signImage = this.workspaceAppBase && origin
         ? this.services.get(this.workspaceAppBase)?.workspaceImageSigner?.(request, origin) : undefined;
       const preview = readTextPreview(file, stat.size, classification.encoding);
-      html = this.renderWorkspaceMarkdown(root, file, preview, workspaceUrl, signImage);
+      document = this.workspaceMarkdownDocument(root, file, preview, workspaceUrl, signImage);
     } else if (classification.kind === "text") {
       const preview = await this.workspaceSourcePreview.read(file, stat, classification.encoding, line);
       sourceRange = preview.range;
       const notices = [preview.truncated ? "源码预览支持文件的前 16 MiB。" : "", preview.clipped ? "过长的单行只显示开头。" : ""].filter(Boolean);
-      html = notices.map(notice => '<div class="workspace-notice">' + notice + '</div>').join("")
-        + renderText(preview.text, file, preview.firstLine, sourceRange?.total);
+      document = { kind: "source", text: preview.text, path: file, firstLine: preview.firstLine, total: sourceRange?.total, notices };
     } else if (type.startsWith("image/")) {
       const previewUrl = new URL(raw);
       previewUrl.searchParams.set("version", revision);
-      html = '<div class="workspace-media"><img src="' + escapeAttribute(workspaceResourcePath(previewUrl)) + '" alt="' + escapeAttribute(path.basename(file)) + '"></div>';
+      document = media("image", previewUrl);
     } else if (type === "application/pdf") {
-      html = '<object class="workspace-pdf" type="application/pdf" data="' + escapeAttribute(workspaceResourcePath(raw)) + '">' + renderDownload(raw, "浏览器无法预览该 PDF。") + '</object>';
+      document = media("pdf", raw);
     } else {
-      html = renderDownload(raw, "当前不支持预览此文件。");
+      document = media("download", raw);
     }
-    this.sendWorkspaceJson(response, 200, { html, rawUrl: raw.toString(), canTogglePreview, sourceRange, change, gitError, fileRevision }, headOnly, request);
+    this.sendWorkspaceJson(response, 200, { document, rawUrl: raw.toString(), canTogglePreview, sourceRange, change, gitError, fileRevision }, headOnly, request);
   }
 
-  private renderWorkspaceMarkdown(root: string, file: string, preview: { text: string; truncated: boolean }, workspaceUrl: string,
-    signImage?: (file: string) => URL | undefined, commit?: string): string {
+  private workspaceMarkdownDocument(root: string, file: string, preview: { text: string; truncated: boolean }, workspaceUrl: string,
+    signImage?: (file: string) => URL | undefined, commit?: string): MarkdownDocument {
     const lines = preview.text.split(/\r\n?|\n/u);
     const value = lines.slice(0, 10_000).join("\n");
-    const notice = preview.truncated || lines.length > 10_000 ? '<div class="workspace-notice">渲染预览最多处理前 2 MiB 或 10,000 行，可切换到源码继续查看。</div>' : "";
+    const notices = preview.truncated || lines.length > 10_000 ? ["渲染预览最多处理前 2 MiB 或 10,000 行，可切换到源码继续查看。"] : [];
     const environment = {}, tokens = MARKDOWN_RENDERER.parse(value, environment), targets = new Map<string, string>();
-    for (const token of tokens) {
-      if (token.map && !token.hidden && token.tag && token.nesting >= 0) {
-        token.attrSet("data-source-start", String(token.map[0] + 1));
-        token.attrSet("data-source-end", String(token.map[1]));
+    const tracked: Array<{ token: (typeof tokens)[number]; source: string; kind: "link" | "image" }> = [];
+    const remember = (items: typeof tokens): void => {
+      for (const token of items) {
+        const kind = token.type === "link_open" ? "link" : token.type === "image" ? "image" : undefined;
+        if (kind) tracked.push({ token, kind, source: String(token.attrGet(kind === "link" ? "href" : "src") ?? "") });
+        if (token.children) remember(token.children);
       }
-    }
+    };
+    remember(tokens);
     const localUrl = (target: string, image = false) => {
       const external = !within(root, target);
       if (external && !signImage) return;
@@ -1625,7 +1476,12 @@ export class LocalFileViewerServer {
       }
     };
     rewriteLinks(tokens);
-    return notice + '<article class="markdown-body">' + MARKDOWN_RENDERER.renderer.render(tokens, MARKDOWN_RENDERER.options, environment) + '</article>';
+    const attributes = (kind: "link" | "image") => Object.fromEntries(tracked.filter(item => item.kind === kind).map(({token,source}) => {
+      const url = token.attrGet(kind === "link" ? "href" : "src");
+      const allowed = typeof url === "string" && (kind === "link" || url.startsWith("/") && !url.startsWith("//") || /^data:image\/(?:gif|png|jpeg|webp);base64,/iu.test(url));
+      return [source, allowed ? Object.fromEntries((token.attrs ?? []).map(([name,value]) => [name,String(value)])) : null];
+    }));
+    return { kind: "markdown", context: "file", text: value, notices, references: { link: attributes("link"), image: attributes("image") } };
   }
 
   private renderDirectoryViewer(directory: string, stat: fs.Stats, requestedPage: number): string {
@@ -1650,23 +1506,19 @@ export class LocalFileViewerServer {
     const totalPages = Math.max(1, Math.ceil(entries.length / DIRECTORY_PAGE_SIZE));
     const page = Math.min(requestedPage, totalPages - 1);
     const visibleEntries = entries.slice(page * DIRECTORY_PAGE_SIZE, (page + 1) * DIRECTORY_PAGE_SIZE);
-    const rows = visibleEntries.length > 0
-      ? visibleEntries.map((entry) => renderDirectoryEntry(entry, this.createFileUrl(entry.path)!)).join("")
-      : '<div class="empty-directory">这个目录是空的。</div>';
-    const pagination = totalPages > 1
-      ? renderDirectoryPagination(page, totalPages, (targetPage) => {
-          const url = new URL(this.createFileUrl(directory)!);
-          appendUrlQueryParameter(url, "page", String(targetPage));
-          return url.toString();
-        })
-      : "";
+    const pageUrl = (value: number) => { const url = new URL(this.createFileUrl(directory)!); appendUrlQueryParameter(url, "page", String(value)); return url.href; };
+    const document: DirectoryDocument = { kind: "directory", page, totalPages,
+      previous: page > 0 ? pageUrl(page - 1) : undefined, next: page + 1 < totalPages ? pageUrl(page + 1) : undefined,
+      entries: visibleEntries.map(entry => ({name: entry.name, kind: entry.kind, url: this.createFileUrl(entry.path)!,
+        detail: (entry.kind === "directory" ? "" : formatFileSize(entry.stat.size) + " · ") + entry.stat.mtime.toLocaleString()})) };
     const title = path.basename(directory) || directory;
     return renderViewerPage({
       title,
       filePath: directory,
       metadata: [`${entries.length} 项`, stat.mtime.toLocaleString()],
       actions: [{ href: this.createWorkspaceUrl(directory)!, label: "打开项目工作台" }],
-      content: `<div class="directory-list">${rows}</div>${pagination}`,
+      document,
+      scriptPath: this.basePath + "/assets/viewer.js",
     });
   }
 
@@ -1739,12 +1591,11 @@ export class LocalFileViewerServer {
     setSecurityHeaders(response);
     // External frame redirects must not expose privileged viewer documents.
     response.setHeader("X-Frame-Options", "DENY");
-    if (workspace) response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    if (workspace) response.setHeader("Content-Security-Policy", "default-src 'none'; manifest-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
     else response.setHeader("Content-Security-Policy", String(response.getHeader("Content-Security-Policy")).replace("frame-ancestors 'self'", "frame-ancestors 'none'"));
     response.statusCode = status;
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("Content-Type", "text/html; charset=utf-8");
-    if (workspace) { sendWorkspaceText(response, body, headOnly); return; }
     response.setHeader("Content-Length", body.length);
     response.end(headOnly ? undefined : body);
   }
@@ -1760,178 +1611,8 @@ export class LocalFileViewerServer {
   }
 }
 
-function renderViewerPage(input: {
-  title: string;
-  filePath: string;
-  metadata: string[];
-  actions: Array<{ href: string; label: string }>;
-  content: string;
-  gitDiff?: boolean;
-  viewMode?: RenderedFileSnapshot["viewMode"];
-  diagramScriptPath?: string;
-  eventsUrl?: string;
-  scriptPath?: string;
-}): string {
-  const metadata = renderMetadata(input.metadata);
-  const actions = input.actions.length > 0
-    ? `<nav class="actions">${input.actions.map((action) => `<a href="${escapeAttribute(action.href)}">${escapeHtml(action.label)}</a>`).join("")}</nav>`
-    : "";
-  const viewSwitch = input.viewMode
-    ? '<div class="view-switch" id="viewer-view-switch" role="tablist" aria-label="预览模式"><button class="is-active" type="button" role="tab" aria-selected="true" data-view-mode-button="rendered">预览</button><button type="button" role="tab" aria-selected="false" data-view-mode-button="code">代码</button></div>'
-    : "";
-  const diffNavigation = input.gitDiff ? `<div class="diff-navigation" role="group" aria-label="Git Diff 导航">${[
-    ["previous", "上一处改动", "M12 20V4m-6 6 6-6 6 6"], ["next", "下一处改动", "M12 4v16m-6-6 6 6 6-6"],
-  ].map(([direction, label, arrow]) => `<button type="button" id="diff-${direction}" title="${label}" aria-label="${label}" disabled><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${arrow}"/></svg></button>`).join("")}</div>` : "";
-  const toolbar = viewSwitch || actions || diffNavigation
-    ? `<div class="toolbar">${viewSwitch}${diffNavigation}${actions}</div>`
-    : "";
-  const liveAttributes = input.eventsUrl
-    ? ` data-events-url="${escapeAttribute(input.eventsUrl)}"`
-    : "";
-  const clientScript = input.scriptPath
-    ? `<script src="${escapeAttribute(input.scriptPath)}" defer></script>`
-    : "";
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${escapeHtml(input.title)} · Agent Bot</title>
-  <style>${FILE_PREVIEW_CSS}${input.scriptPath ? previewCodeFontCss(input.scriptPath) : ""}${input.diagramScriptPath ? DIAGRAM_PREVIEW_CSS : ""}
-    :root { --viewer-header-offset: 56px; color-scheme: light dark; font-family: Inter, "Segoe UI", system-ui, sans-serif; }
-    * { box-sizing: border-box; }
-    body { margin: 0; background: #f5f7fa; color: #1f2329; }
-    header { position: sticky; top: 0; z-index: 2; padding: 7px 12px; background: rgba(255,255,255,.96); border-bottom: 1px solid #dfe3e8; }
-    h1 { margin: 0; cursor: text; font: 600 13px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
-    .meta { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; min-height: 26px; margin-top: 3px; color: #646a73; font-size: 11px; }
-    .metadata-values { display: contents; }
-    .toolbar { margin-left: auto; display: flex; gap: 8px; align-items: center; }
-    .actions { display: flex; gap: 8px; }
-    .actions a { color: #1456f0; text-decoration: none; padding: 3px 7px; border: 1px solid #c9d0db; border-radius: 4px; background: #fff; }
-    .diff-navigation { display: inline-flex; gap: 4px; }
-    .diff-navigation button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 1px solid #c9d0db; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; }
-    .diff-navigation button:disabled { opacity: .4; cursor: default; }
-    .diff-navigation button:not(:disabled):hover { background: #f0f4ff; color: #1456f0; }
-    .diff-navigation button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
-    .diff-navigation svg { width: 16px; height: 16px; }
-    .view-switch { display: inline-flex; padding: 2px; border: 1px solid #c9d0db; border-radius: 5px; background: #f2f3f5; }
-    .view-switch[hidden] { display: none; }
-    .view-switch button { min-width: 46px; padding: 2px 8px; border: 0; border-radius: 3px; background: transparent; color: #646a73; cursor: pointer; font: inherit; }
-    .view-switch button.is-active { background: #fff; color: #1456f0; box-shadow: 0 1px 3px rgba(31,35,41,.16); }
-    main { padding: 0; }
-    .notice, .unsupported { margin: 8px; padding: 10px 12px; border: 1px solid #f3cf8f; background: #fff7e6; border-radius: 5px; }
-    .code { margin: 0; padding: 6px 0; overflow: auto; border: 0; border-radius: 0; background: #fff; color: #1f2329; font-size: var(--preview-code-size); line-height: var(--preview-code-row); tab-size: 2; }
-    .code, .code code, .code .line, .code .line * { font-family: var(--preview-code-font); font-variant-ligatures: none; }
-    .line { display: block; min-height: 1lh; padding-right: 16px; scroll-margin-top: var(--viewer-header-offset); }
-    .code :is(.line-number, .diff-number) { font-size: calc(1em - 1px); font-variant-numeric: tabular-nums; }
-    .line:target, .line.is-target-line { background: #fff1b8; box-shadow: inset 4px 0 #e6a700; }
-    .line-number { display: inline-block; box-sizing: content-box; width: var(--line-number-width, 2ch); margin-right: 8px; padding: 0 6px; text-align: right; color: #8f959e; border-right: 1px solid #eceff3; text-decoration: none; user-select: none; }
-    .hljs-comment, .hljs-quote { color: #6a737d; font-style: italic; }
-    .hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-section, .hljs-link { color: #a626a4; }
-    .hljs-string, .hljs-regexp, .hljs-title, .hljs-name, .hljs-type, .hljs-attribute, .hljs-symbol, .hljs-bullet, .hljs-addition, .hljs-variable, .hljs-template-tag, .hljs-template-variable { color: #087f5b; }
-    .hljs-number, .hljs-meta, .hljs-built_in, .hljs-builtin-name, .hljs-params { color: #986801; }
-    .hljs-title.function_, .hljs-title.class_ { color: #005cc5; }
-    .hljs-deletion { color: #b31d28; background: #ffeef0; }
-    .hljs-addition { background: #e6ffed; }
-    .hljs-emphasis { font-style: italic; }
-    .hljs-strong { font-weight: 700; }
-    body[data-view-mode="rendered"] [data-view-panel="code"], body[data-view-mode="code"] [data-view-panel="rendered"] { display: none; }
-    .markdown-body { max-width: 980px; margin: 0 auto; padding: 20px 28px 48px; background: #fff; font-size: 15px; line-height: 1.72; overflow-wrap: anywhere; }
-    .markdown-body > :first-child { margin-top: 0; }
-    .markdown-body > :last-child { margin-bottom: 0; }
-    .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4, .markdown-body h5, .markdown-body h6 { margin: 1.45em 0 .6em; line-height: 1.28; }
-    .markdown-body h1 { padding-bottom: .35em; border-bottom: 1px solid #dfe3e8; font-size: 2em; }
-    .markdown-body h2 { padding-bottom: .3em; border-bottom: 1px solid #eceff3; font-size: 1.5em; }
-    .markdown-body h3 { font-size: 1.25em; }
-    .markdown-body p, .markdown-body ul, .markdown-body ol, .markdown-body blockquote, .markdown-body table, .markdown-body pre { margin: 0 0 1em; }
-    .markdown-body ul, .markdown-body ol { padding-left: 1.8em; }
-    .markdown-body li + li { margin-top: .28em; }
-    .markdown-body blockquote { margin-left: 0; padding: .15em 1em; border-left: 4px solid #c9d0db; color: #646a73; }
-    .markdown-body a { color: #1456f0; text-decoration: none; }
-    .markdown-body a:hover { text-decoration: underline; }
-    .markdown-body code { padding: .14em .35em; border-radius: 4px; background: #f2f3f5; font-family: var(--preview-code-font); font-size: .9em; }
-    .markdown-body .markdown-code-block { margin: 0 0 1em; padding: 14px 16px; overflow: auto; border-radius: 6px; background: #f6f8fa; line-height: 1.55; }
-    .markdown-body .markdown-code-block code { padding: 0; background: transparent; font-size: var(--preview-code-size); line-height: var(--preview-code-row); }
-    .markdown-body .diagram-source { padding: 14px 16px; }
-    .markdown-body .diagram-source code { padding: 0; background: transparent; font-size: var(--preview-code-size); line-height: var(--preview-code-row); }
-    .markdown-table-scroll { max-width: 100%; margin: 0 0 1em; overflow-x: auto; }
-    .markdown-table-scroll:focus-visible { outline: 2px solid #1456f0; outline-offset: 2px; }
-    .markdown-body table { width: max-content; margin: 0; border-collapse: collapse; white-space: nowrap; overflow-wrap: normal; word-break: normal; }
-    .markdown-body th, .markdown-body td { padding: 7px 12px; border: 1px solid #dfe3e8; text-align: left; }
-    .markdown-body th { background: #f5f7fa; }
-    .markdown-body img { max-width: 100%; height: auto; }
-    .markdown-body hr { height: 1px; margin: 1.5em 0; border: 0; background: #dfe3e8; }
-    ${CSV_PREVIEW_CSS}
-    ${GIT_DIFF_PREVIEW_CSS}
-    .media { display: grid; place-items: center; min-height: 220px; }
-    .media img, .media video { max-width: 100%; max-height: calc(100vh - 70px); }
-    .media audio { width: min(720px, 100%); }
-    .document { width: 100%; height: calc(100vh - 70px); border: 0; border-radius: 0; background: #fff; }
-    .html-preview { display: block; width: 100%; height: calc(100dvh - var(--viewer-header-offset)); min-height: 240px; border: 0; background: #fff; color-scheme: normal; }
-    .directory-list { overflow: hidden; border: 0; border-radius: 0; background: #fff; }
-    .directory-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 18px; align-items: center; min-height: 44px; padding: 8px 14px; color: inherit; text-decoration: none; border-bottom: 1px solid #eceff3; }
-    .directory-entry:last-child { border-bottom: 0; }
-    .directory-entry:hover { background: #f0f4ff; }
-    .entry-name { min-width: 0; overflow-wrap: anywhere; }
-    .entry-kind, .entry-detail { color: #8f959e; font-size: 12px; white-space: nowrap; }
-    .empty-directory { padding: 36px 18px; color: #8f959e; text-align: center; }
-    .pagination { display: flex; justify-content: center; align-items: center; gap: 14px; margin-top: 16px; color: #646a73; font-size: 13px; }
-    .pagination a { color: #1456f0; text-decoration: none; }
-    @media (max-width: 640px) {
-      .directory-entry { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; }
-      .entry-detail { grid-column: 1 / -1; padding-left: 28px; }
-    }
-    @media (prefers-color-scheme: dark) {
-      body { background: #17181a; color: #e5e6eb; }
-      header { background: rgba(32,33,36,.96); border-color: #3a3b3d; }
-      .meta, .pagination { color: #a6a9ad; }
-      .actions a, .pagination a { color: #8ab4ff; }
-      .actions a { border-color: #55585c; background: #292a2d; }
-      .diff-navigation button { border-color: #55585c; }
-      .diff-navigation button:not(:disabled):hover { background: #292f3d; color: #8ab4ff; }
-      .view-switch { border-color: #55585c; background: #292a2d; }
-      .view-switch button { color: #a6a9ad; }
-      .view-switch button.is-active { background: #3a3b3d; color: #8ab4ff; box-shadow: none; }
-      .code, .directory-list { background: #202124; color: #e8eaed; border-color: #3a3b3d; }
-      .markdown-body { background: #202124; color: #e8eaed; }
-      .markdown-body .diagram { --border: #55585c; }
-      .markdown-body h1, .markdown-body h2 { border-color: #3a3b3d; }
-      .markdown-body blockquote { color: #a6a9ad; border-color: #55585c; }
-      .markdown-body a { color: #8ab4ff; }
-      .markdown-body code { background: #303134; }
-      .markdown-body .markdown-code-block { background: #282a2d; }
-      .markdown-body th, .markdown-body td { border-color: #55585c; }
-      .markdown-body th { background: #292a2d; }
-      .markdown-body hr { background: #3a3b3d; }
-      .directory-entry { border-color: #3a3b3d; }
-      .directory-entry:hover { background: #292f3d; }
-      .line-number { color: #8b9098; border-color: #3a3b3d; }
-      .line:target, .line.is-target-line { background: #594c20; box-shadow: inset 4px 0 #d29922; }
-      .hljs-comment, .hljs-quote { color: #8b949e; }
-      .hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-section, .hljs-link { color: #ff7b72; }
-      .hljs-string, .hljs-regexp, .hljs-title, .hljs-name, .hljs-type, .hljs-attribute, .hljs-symbol, .hljs-bullet, .hljs-addition, .hljs-variable, .hljs-template-tag, .hljs-template-variable { color: #a5d6ff; }
-      .hljs-number, .hljs-meta, .hljs-built_in, .hljs-builtin-name, .hljs-params { color: #d2a8ff; }
-      .hljs-title.function_, .hljs-title.class_ { color: #d2a8ff; }
-      .hljs-deletion { color: #ffdcd7; background: #67060c; }
-      .hljs-addition { color: #aff5b4; background: #033a16; }
-      .notice, .unsupported { color: #f5d58a; background: #3b321c; border-color: #705b28; }
-    }
-    ${MARKDOWN_SOURCE_SYNTAX_CSS}
-  </style>
-</head>
-<body${input.viewMode ? ' data-view-mode="rendered"' : ""}${liveAttributes}${input.diagramScriptPath ? ` data-diagram-script="${escapeAttribute(input.diagramScriptPath)}"` : ""}>
-  <header id="viewer-header">
-    <h1 id="viewer-title" data-file-path="${escapeAttribute(input.filePath)}">${escapeHtml(input.filePath)}</h1>
-    <div class="meta"><span class="metadata-values" id="viewer-metadata">${metadata}</span>${toolbar}</div>
-  </header>
-  <main id="viewer-content">${input.content}</main>
-  ${clientScript}
-</body>
-</html>`;
-}
-
-function renderMetadata(metadata: string[]): string {
-  return metadata.map((item) => `<span>${escapeHtml(item)}</span>`).join("");
+function renderViewerPage(input: ViewerDocument): string {
+  return renderWebBootstrap("viewer", input, input.scriptPath);
 }
 
 function directoryViewerEntryKind(filePath: string, stat: fs.Stats): DirectoryViewerEntryKind {
@@ -1942,36 +1623,6 @@ function directoryViewerEntryKind(filePath: string, stat: fs.Stats): DirectoryVi
   if (contentType === "application/pdf") return "pdf";
   if (contentType.startsWith("audio/") || contentType.startsWith("video/")) return "media";
   return "binary";
-}
-
-function renderDirectoryEntry(entry: DirectoryViewerEntry, viewerUrl: string): string {
-  const labels: Record<DirectoryViewerEntryKind, { icon: string; label: string }> = {
-    directory: { icon: "📁", label: "目录" },
-    text: { icon: "📄", label: "文本" },
-    image: { icon: "🖼️", label: "图片" },
-    pdf: { icon: "📕", label: "PDF" },
-    media: { icon: "🎞️", label: "媒体" },
-    binary: { icon: "📦", label: "二进制" },
-  };
-  const display = labels[entry.kind];
-  const detail = entry.kind === "directory"
-    ? entry.stat.mtime.toLocaleString()
-    : `${formatFileSize(entry.stat.size)} · ${entry.stat.mtime.toLocaleString()}`;
-  return `<a class="directory-entry" href="${escapeAttribute(viewerUrl)}"><span class="entry-name">${display.icon} ${escapeHtml(entry.name)}</span><span class="entry-kind">${display.label}</span><span class="entry-detail">${escapeHtml(detail)}</span></a>`;
-}
-
-function renderDirectoryPagination(
-  page: number,
-  totalPages: number,
-  pageUrl: (page: number) => string,
-): string {
-  const previous = page > 0
-    ? `<a href="${escapeAttribute(pageUrl(page - 1))}">上一页</a>`
-    : "";
-  const next = page + 1 < totalPages
-    ? `<a href="${escapeAttribute(pageUrl(page + 1))}">下一页</a>`
-    : "";
-  return `<nav class="pagination">${previous}<span>第 ${page + 1}/${totalPages} 页</span>${next}</nav>`;
 }
 
 function readOrCreateSecret(filePath: string): Buffer {
@@ -2067,7 +1718,7 @@ function parseDirectoryPage(value: string | null): number {
   return Number.isSafeInteger(page) && page >= 0 ? page : 0;
 }
 
-async function readGitDiffPreview(filePath: string): Promise<string | undefined> {
+async function readGitDiffPreview(filePath: string): Promise<WorkspaceDocument | undefined> {
   try {
     const before = fs.statSync(filePath, { throwIfNoEntry: false });
     let text = "";
@@ -2080,7 +1731,7 @@ async function readGitDiffPreview(filePath: string): Promise<string | undefined>
       text = preview.text;
     }
     const diff = await readGitFileDiff(filePath);
-    let content = diff ? renderGitFileDiff(diff, text, (value) => highlightTextLines(value, filePath)) : undefined;
+    let content: WorkspaceDocument | undefined = diff ? { kind: "file-diff", patch: diff, current: text, path: filePath } : undefined;
     if (!content && !fs.lstatSync(filePath, { throwIfNoEntry: false })?.isSymbolicLink()) {
       let directory = path.dirname(filePath);
       while (!fs.existsSync(directory)) {
@@ -2094,7 +1745,7 @@ async function readGitDiffPreview(filePath: string): Promise<string | undefined>
       const previousText = decodeText(versions.before, previous.encoding, true), currentText = decodeText(versions.after, current.encoding, true);
       const patch = await createWorkspaceDiff(root, previousText, currentText);
       if (!patch) return undefined;
-      content = renderGitFileDiff(patch, currentText, (value) => highlightTextLines(value, filePath));
+      content = { kind: "file-diff", patch, current: currentText, path: filePath };
     }
     const after = fs.statSync(filePath, { throwIfNoEntry: false });
     if (before?.size !== after?.size || before?.mtimeMs !== after?.mtimeMs || before?.ctimeMs !== after?.ctimeMs
@@ -2204,24 +1855,6 @@ function hasTextLikeCharacters(value: string): boolean {
   return controls <= 2 || controls / Math.max(1, characters) <= 0.02;
 }
 
-function renderText(value: string, filePath: string, firstLine = 1, total?: number): string {
-  const language = syntaxLanguageFor(filePath), lines = highlightTextLines(value, filePath);
-  const languageClass = language ? ` class="language-${escapeAttribute(language)}"` : "";
-  const numberWidth = Math.max(2, String(total ?? lines.length).length);
-  return `<pre class="code hljs" style="--line-number-width:${numberWidth}ch"><code${languageClass}>${lines.map((line, index) => {
-    const lineNumber = firstLine + index;
-    return `<span class="line" id="L${lineNumber}"><a class="line-number" href="#L${lineNumber}">${lineNumber}</a><span class="line-text">${line}</span></span>`;
-  }).join("")}</code></pre>`;
-}
-
-function renderMarkdownDocument(value: string, filePath: string, createPreviewUrl: (filePath: string) => URL): string {
-  const environment = {};
-  const tokens = MARKDOWN_RENDERER.parse(value, environment);
-  rewriteMarkdownFileLinks(tokens, filePath, createPreviewUrl);
-  const rendered = MARKDOWN_RENDERER.renderer.render(tokens, MARKDOWN_RENDERER.options, environment);
-  return `<article class="markdown-body" data-view-panel="rendered">${rendered}</article><section data-view-panel="code">${renderText(value, filePath)}</section>`;
-}
-
 function isMarkdownFile(filePath: string): boolean {
   return MARKDOWN_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
@@ -2307,12 +1940,12 @@ function writeServerSentEvent(response: ServerResponse, event: string, data: str
 
 const workspaceAssets = new Map<string, [Buffer, string]>([
   ["/assets/" + WORKSPACE_ICON_NAME, [WORKSPACE_ICON, "image/x-icon"]],
-  ["/assets/" + WORKSPACE_LOGO_NAME, [WORKSPACE_LOGO, "image/png"]],
+  ["/assets/" + WORKSPACE_LOGO_NAME, [WORKSPACE_LOGO, "image/svg+xml"]],
   ["/assets/" + PREVIEW_CODE_FONT_NAME, [PREVIEW_CODE_FONT, "font/woff2"]],
 ]);
 
 function setSecurityHeaders(response: ServerResponse): void {
-  response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data: blob:; media-src 'self'; object-src 'self'; frame-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
+  response.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self' data: blob:; media-src 'self'; object-src 'self'; frame-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
   response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Content-Type-Options", "nosniff");
@@ -2332,23 +1965,9 @@ function contentDisposition(name: string, download: boolean): string {
   return `${download ? "attachment" : "inline"}; filename*=UTF-8''${encoded}`;
 }
 
-function renderArchive(url: URL, name: string): string {
-  return `<div class="file-archive" data-archive-url="${escapeAttribute(workspaceResourcePath(url))}" data-name="${escapeAttribute(name)}">正在读取压缩包目录…</div>`;
-}
-
-function renderDownload(url: URL, reason: string): string {
-  const download = new URL(url);
-  appendUrlQueryParameter(download, "download", "1");
-  return `<div class="file-unavailable" role="status"><span>${escapeHtml(reason)}</span><a class="file-download" href="${escapeAttribute(workspaceResourcePath(download))}" download>下载文件</a></div>`;
-}
-
 // Embedded resources must use the same browser-facing origin as the Workspace shell.
 function workspaceResourcePath(url: URL): string {
   return url.pathname.replace(/^\/{2,}/u, "/") + url.search + url.hash;
-}
-
-function renderHtmlPreviewFrame(src: string): string {
-  return `<iframe class="html-preview" data-view-panel="rendered" title="HTML 预览" sandbox="allow-scripts" referrerpolicy="no-referrer" src="${escapeAttribute(src)}"></iframe>`;
 }
 
 function normalizeTurnId(value: string): string | undefined {

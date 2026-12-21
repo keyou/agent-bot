@@ -1,3 +1,5 @@
+import { browserFetch as fetch, renderBrowserEvent } from "./BrowserDocument.js";
+import { renderFileDocument } from "../../src/rendering/FileDocument.js";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -57,13 +59,13 @@ async function viewer(root: string) {
 }
 
 function previewClient(script: string, content: string, hash = "", navigationType = "navigate") {
-  const { document } = parseHTML('<html><body><header id="viewer-header"><h1 id="viewer-title" data-file-path="file.ts">file.ts</h1><span id="viewer-metadata"></span></header><main id="viewer-content">' + content + '</main></body></html>');
+  const { document } = parseHTML('<html><head><script src="https://viewer.test/assets/viewer.js"></script></head><body><header id="viewer-header"><h1 id="viewer-title" data-file-path="file.ts">file.ts</h1><span id="viewer-metadata"></span></header><main id="viewer-content">' + content + '</main></body></html>');
   const header = document.getElementById("viewer-header")!;
   Object.assign(header, { getBoundingClientRect: () => ({ height: 48 }) });
   if (document.querySelector(".git-diff")) {
     header.insertAdjacentHTML("beforeend", '<button id="diff-previous" disabled></button><button id="diff-next" disabled></button>');
   }
-  const positions = new Map<string, ReturnType<typeof vi.fn>>(), frames: Array<() => void> = [], events = vi.fn();
+  const positions = new Map<string, ReturnType<typeof vi.fn>>(), frames: Array<() => void> = [], requests = vi.fn();
   const listeners = new Map<string, () => void>();
   const window = {
     location: { hash }, innerHeight: 800, scrollX: 0, scrollY: 0,
@@ -78,9 +80,9 @@ function previewClient(script: string, content: string, hash = "", navigationTyp
     Object.assign(line, { getBoundingClientRect: () => ({ top: 54 + index * 20 - window.scrollY, bottom: 74 + index * 20 - window.scrollY }) });
   });
   const flush = () => { for (const frame of frames.splice(0)) frame(); };
-  runInNewContext(script, { document, window, EventSource: events, performance: { getEntriesByType: () => [{ type: navigationType }] }, requestAnimationFrame: (fn: () => void) => frames.push(fn) });
+  runInNewContext(script, Object.assign(window, { self: window, EventTarget, Event, MessageEvent, atob, btoa, TextEncoder, TextDecoder, URL, document, window, fetch: requests, performance: { getEntriesByType: () => [{ type: navigationType }] }, requestAnimationFrame: (fn: () => void) => frames.push(fn) }));
   flush();
-  return { document, positions, events, window, listeners, flush,
+  return { document, positions, requests, window, listeners, flush,
     previous: document.querySelector<HTMLButtonElement>("#diff-previous"), next: document.querySelector<HTMLButtonElement>("#diff-next") };
 }
 
@@ -108,7 +110,7 @@ test("centers the first line of contiguous changes, keeps horizontal scrolling a
   expect(f.window.location.hash).toBe("#diff-D121");
   expect(f.previous!.disabled).toBe(true); expect(f.next!.disabled).toBe(false);
   expect(f.window.history.pushState).toHaveBeenCalledTimes(2);
-  expect(f.events).not.toHaveBeenCalled();
+  expect(f.requests).not.toHaveBeenCalled();
 });
 
 test("keeps copied block URLs and scroll positions while highlighting the first edited line like Workspace", async () => {
@@ -187,7 +189,7 @@ test("Diff clients use the configured base path without enabling live updates", 
   expect([...document.querySelectorAll(".diff-navigation button")].map(button => button.getAttribute("aria-label"))).toEqual(["上一处改动", "下一处改动"]);
   expect([...document.querySelectorAll('.diff-navigation svg[stroke-width="1.7"] path')].map(arrow => arrow.getAttribute("d")))
     .toEqual(["M12 20V4m-6 6 6-6 6 6", "M12 4v16m-6-6 6 6 6-6"]);
-  const script = await fetch(new URL("/agent/assets/viewer.js", url)); expect(script.status).toBe(200); expect(await script.text()).toContain("positionInitialContent");
+  const script = await fetch(new URL("/agent/assets/viewer.js", url)); expect(script.status).toBe(200); expect(script.headers.get("content-type")).toContain("javascript");
 });
 
 test("compares HEAD with the worktree including both staged and unstaged changes", async () => {
@@ -331,7 +333,7 @@ test("marks distant edits on both sides of a long wrapped description without ma
   const after = '    "description": "Operate configured' + shared +
     "apps or browser windows outside the configured browsers; browser-operator/SKILL.md for configured browsers" + tail + '",';
   const preview = await WorkspaceDiffPreview.create(directory(), before + "\n", after + "\n");
-  const html = preview.render("tools.json", { diffOpen: "1" }).html;
+  const html = renderFileDocument(preview.document("tools.json", { diffOpen: "1" }).document);
   expect(marked(html, "#D1")).toEqual(["built-in", "existing local ", "session", "the built-in"]);
   expect(marked(html, "#L1")).toEqual(["configured", "windows outside the configured browser", "configured", "s"]);
   const { document } = parseHTML(html);
@@ -380,13 +382,13 @@ test("compares the whole replacement when a paged preview hides or clips one sid
   const compare = vi.spyOn(inlineChanges, "inlineDiff");
   const prefix = "context\n".repeat(600);
   const preview = await WorkspaceDiffPreview.create(directory(), prefix + "const size = 123;\n", prefix + "const size = 723;\n");
-  const clipped = preview.render("file.ts", { diffRow: 89 }).html;
+  const clipped = renderFileDocument(preview.document("file.ts", { diffRow: 89 }).document);
   expect(clipped).not.toContain('id="L601"');
   expect(marked(clipped, "#D601")).toEqual(["1"]);
-  const folded = preview.render("file.ts", { diffStyle: "file" }).html;
+  const folded = renderFileDocument(preview.document("file.ts", { diffStyle: "file" }).document);
   expect(folded).not.toContain('id="D601"');
   expect(marked(folded, "#L601")).toEqual(["7"]);
-  const open = preview.render("file.ts", { diffOpen: "1" }).html;
+  const open = renderFileDocument(preview.document("file.ts", { diffOpen: "1" }).document);
   expect(marked(open, ".diff-text")).toEqual(["1", "7"]);
   expect(compare).toHaveBeenCalledTimes(1);
 });

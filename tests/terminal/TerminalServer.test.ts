@@ -14,80 +14,49 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { try { for (const cleanup of cleanups.splice(0)) await cleanup(); } finally { vi.useRealTimers(); } });
 const jobId = "00000000-0000-4000-8000-000000000001";
 
-test.each([undefined, "123456", "custom-secret"])("password pages enable default login only when the effective password is %s", async (password) => {
+test.each([undefined, "123456", "custom-secret"])("local terminal ignores the obsolete password setting %s", async password => {
   const f = await fixture();
-  if (password !== undefined) Object.assign(f.options, { password: () => password });
+  Object.assign(f.options, { password: () => password });
   const response = await f.fetchPage(new URL(f.launch, f.base));
-  const html = await response.text(); const { document } = parseHTML(html);
-  const isDefault = password !== "custom-secret";
-  expect(document.body.dataset.defaultPassword).toBe(String(isDefault));
-  expect(document.querySelector("#password")!.getAttribute("value")).toBe(isDefault ? "123456" : "");
-  expect(document.getElementById("password-hint")!.textContent).toContain("/setting");
-  expect(html).not.toContain("custom-secret");
-  expect(f.spawn).not.toHaveBeenCalled(); expect(f.requestApproval).not.toHaveBeenCalled();
-});
-
-test("custom passwords are exact, do not expose credentials, and replace the default", async () => {
-  const f = await fixture();
-  const password = " custom-secret ";
-  Object.assign(f.options, { password: () => password });
-  for (const value of ["123456", password.trim()]) {
-    expect((await f.post("request", { launch: f.launch, browserKey: f.browserKey, password: value })).status).toBe(401);
-  }
-  const response = await f.post("request", { launch: f.launch, browserKey: f.browserKey, password });
   expect(response.status).toBe(200);
-  const grant = await response.json() as { requestId: string };
-  expect(JSON.stringify(grant)).not.toContain(password);
-  const c = await f.connect({ ...grant, browserKey: f.browserKey });
-  await vi.waitFor(() => expect(c.messages[0]?.type).toBe("ready"));
-  expect(JSON.stringify(f.requestApproval.mock.calls)).not.toContain(password);
-  expect(JSON.stringify([...f.options.logger.info.mock.calls, ...f.options.logger.warn.mock.calls])).not.toContain(password);
-});
-
-test("failed password attempts are limited before creating sessions and expire after one minute", async () => {
-  const f = await fixture();
-  for (let i = 0; i < 5; i++) {
-    expect((await f.post("request", { launch: f.launch, browserKey: f.browserKey, password: "wrong" })).status).toBe(401);
-  }
-  expect((await f.post("request", { launch: f.launch, browserKey: f.browserKey, password: "123456" })).status).toBe(429);
-  expect(f.readJob).not.toHaveBeenCalled(); expect(f.requestApproval).not.toHaveBeenCalled();
-  f.tick(60_000);
-  const grant = await f.request();
-  const c = await f.connect(grant);
+  const { document } = parseHTML(await response.text());
+  expect(document.querySelector("#password")).toBeNull();
+  expect(JSON.parse(document.getElementById("terminal-bootstrap")!.textContent!).directAccess).toBe(true);
+  const started = await f.post("request", { launch: f.launch, browserKey: f.browserKey });
+  expect(started.status).toBe(200);
+  const c = await f.connect({...await started.json(), browserKey: f.browserKey});
   await vi.waitFor(() => expect(c.messages[0]?.type).toBe("ready"));
 });
 
-test("changing the configured password revokes previous browser grants", async () => {
-  const f = await fixture();
-  let password = "123456";
-  Object.assign(f.options, { password: () => password });
-  const grant = await f.request();
-  const c = await f.connect(grant);
-  await vi.waitFor(() => expect(c.messages[0]?.type).toBe("ready"));
-  password = "changed-password";
-  expect(await (await f.post("status", grant)).json()).toMatchObject({ state: "closed" });
-  expect(f.pty.kill).toHaveBeenCalledOnce();
-  const late = await f.connect(grant);
-  await vi.waitFor(() => expect(late.messages[0]?.type).toBe("error"));
-  expect(f.spawn).toHaveBeenCalledOnce();
+test("a forwarded public host and shared password cannot grant terminal access", async () => {
+  const f = await fixture("https://preview.example/bot");
+  expect((await f.post("request", { launch: f.launch, browserKey: f.browserKey, password: "123456" })).status).toBe(403);
+  expect(f.readJob).not.toHaveBeenCalled(); expect(f.spawn).not.toHaveBeenCalled();
 });
 
-test.each([undefined, "wrong-password", "123456"])("password login validates %s before issuing browser credentials", async (password) => {
-  const f = await fixture();
-  const response = await f.post("request", { launch: f.launch, browserKey: f.browserKey, password });
-  expect(response.status).toBe(password === "123456" ? 200 : 401);
-  if (response.status === 200) {
-    const credentials = { ...await response.json() as { requestId: string }, browserKey: f.browserKey };
-    expect(await (await f.post("status", credentials)).json()).toMatchObject({ state: "approved" });
-    const c = await f.connect(credentials);
-    await vi.waitFor(() => expect(c.messages[0]?.type).toBe("ready"));
-    expect(f.requestApproval.mock.calls[0]?.[0].state).toBe("approved");
-  } else {
-    expect(f.readJob).not.toHaveBeenCalled();
-    expect(f.requestApproval).not.toHaveBeenCalled();
-  }
+test("terminal uses the listener IP policy instead of granting loopback access independently", async () => {
+  const f = await fixture(undefined, "127.0.0.1", { allowFrom: [] });
+  expect((await f.post("request", { launch: f.launch, browserKey: f.browserKey })).status).toBe(403);
+  expect(f.spawn).not.toHaveBeenCalled();
 });
-async function fixture(publicBaseUrl?: string, host = "127.0.0.1") {
+
+test("terminal launch and management cards follow the current LAN address while retaining their tokens", async () => {
+  const interfaces = vi.spyOn(os, "networkInterfaces").mockReturnValue({});
+  try {
+    const f = await fixture(undefined, "0.0.0.0");
+    await f.request();
+    const original = f.authorization().reopenUrl;
+    interfaces.mockReturnValue({ Ethernet: [{ address: "10.1.2.3", family: "IPv4", internal: false,
+      mac: "00:11:22:33:44:55", netmask: "255.255.255.0", cidr: "10.1.2.3/24" }] });
+    expect(f.server.createUrl(jobId)).toBe(`http://10.1.2.3:${f.address.port}${f.launch}`);
+    await f.approve();
+    expect(f.options.updateCard).toHaveBeenLastCalledWith("approval-card", expect.objectContaining({
+      reopenUrl: original.replace("127.0.0.1", "10.1.2.3"),
+    }));
+  } finally { interfaces.mockRestore(); }
+});
+
+async function fixture(publicBaseUrl?: string, host = "127.0.0.1", directAccess?: { allowFrom: string[] }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-terminal-"));
   let now = Date.now();
   let owner = "ou_owner";
@@ -110,7 +79,7 @@ async function fixture(publicBaseUrl?: string, host = "127.0.0.1") {
   const options = { stateDirectory: path.join(dir, "terminal"), ownerId: () => owner,
     readJob, requestApproval, updateCard, logger: { info: vi.fn(), warn: vi.fn() }, spawn, now: () => now, canStart: () => canStart };
   const server = new TerminalServer(options);
-  const viewer = new LocalFileViewerServer({ host, port: 0, stateDirectory: path.join(dir, "viewer"), publicBaseUrl });
+  const viewer = new LocalFileViewerServer({ host, port: 0, stateDirectory: path.join(dir, "viewer"), publicBaseUrl, directAccess });
   const address = await viewer.start();
   const base = new URL(await server.start(viewer));
   const fetchPage = (url: string | URL, init?: RequestInit) => {
@@ -132,7 +101,7 @@ async function fixture(publicBaseUrl?: string, host = "127.0.0.1") {
   const browserKey = randomBytes(32).toString("hex");
   const post = (route: string, body: unknown, origin = base.origin) => fetchPage(new URL(base.pathname + "/api/" + route, base), {
     method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
-    body: JSON.stringify(route === "request" ? { password: "123456", ...body as object } : body),
+    body: JSON.stringify(body),
   });
   const request = async () => {
     const response = await post("request", { launch, browserKey });
@@ -169,10 +138,11 @@ test("opening the command link only loads the page and assets; it never launches
   const response = await f.fetchPage(new URL(f.launch, f.base));
   expect(response.status).toBe(200);
   expect(response.headers.get("content-security-policy")).toContain("frame-ancestors 'self'");
+  expect(response.headers.get("content-security-policy")).toContain("img-src 'self'");
   expect(response.headers.get("content-security-policy")).toContain(`connect-src 'self' ${f.base.origin.replace(/^http/u, "ws")}`);
   expect(response.headers.get("referrer-policy")).toBe("no-referrer");
-  expect(await response.text()).toContain('type="password"');
-  for (const asset of ["xterm.js", "xterm.css", "fit.js", "terminal.js", "terminal.css"]) {
+  expect(await response.text()).not.toContain('type="password"');
+  for (const asset of ["xterm.js", "xterm.css", "fit.js", "terminal.js", "terminal.css", "kaka.svg"]) {
     expect((await f.fetchPage(new URL(f.base.pathname + "/assets/" + asset, f.base))).status).toBe(200);
   }
   expect(f.spawn).not.toHaveBeenCalled(); expect(f.requestApproval).not.toHaveBeenCalled();
@@ -180,7 +150,7 @@ test("opening the command link only loads the page and assets; it never launches
   expect((await f.fetchPage(new URL("/preview/anything", f.base))).status).toBe(404);
 });
 
-test("password grants browser access while management remains owner and card scoped", async () => {
+test("local access grants browser control while management remains owner and card scoped", async () => {
   const f = await fixture(); const credentials = await f.request();
   expect(f.spawn).not.toHaveBeenCalled();
   await expect(f.approve({ userId: "ou_other" })).rejects.toThrow("无效");
@@ -208,7 +178,8 @@ test("password grants browser access while management remains owner and card sco
   await vi.waitFor(() => expect(next.messages[0]).toMatchObject({ type: "ready", output: "colored output", replay: true }));
   expect(f.spawn).toHaveBeenCalledOnce();
   expect((await f.post("close", credentials)).status).toBe(200);
-  expect(f.pty.kill).toHaveBeenCalledOnce(); expect(f.server.activeCount).toBe(0);
+  expect(f.pty.kill).toHaveBeenCalledOnce(); expect(f.server.activeCount).toBe(1);
+  f.exit(); expect(f.server.activeCount).toBe(0);
   const logs = JSON.stringify([...f.options.logger.info.mock.calls, ...f.options.logger.warn.mock.calls]);
   expect(logs).not.toContain(f.browserKey);
   expect(logs).not.toContain(f.authorization().approvalToken);
@@ -223,28 +194,18 @@ test("rejects wrong origin, forged launch paths, invalid payloads and sandboxed 
   expect(f.requestApproval).not.toHaveBeenCalled();
 });
 
-test.each(["http://10.23.45.67:1423/proxy", "https://preview.example/bot"])("shares Preview origin and base path: %s", async (publicBaseUrl) => {
+test.each(["http://10.23.45.67:1423/proxy", "https://preview.example/bot"])("public origin %s never inherits local terminal trust", async publicBaseUrl => {
   const f = await fixture(publicBaseUrl);
-  expect(f.base.toString()).toBe(publicBaseUrl + "/terminal");
-  expect(new URL(f.launch, f.base).toString().slice(publicBaseUrl.length)).toMatch(/^[/]terminal[/][A-Za-z0-9_-]{8}$/u);
-  expect(f.base.origin).toBe(new URL(f.address.publicBaseUrl).origin);
-  expect((await f.fetchPage(new URL(f.launch, f.base))).status).toBe(200);
-  expect((await f.fetchPage(new URL(f.base.pathname + "/assets/xterm.js", f.base))).status).toBe(200);
-  const credentials = await f.request(); await f.approve();
-  const c = await f.connect(credentials); await vi.waitFor(() => expect(c.messages[0]?.type).toBe("ready"));
-  c.ws.send(JSON.stringify({ type: "input", data: "hello" }));
-  await vi.waitFor(() => expect(f.pty.write).toHaveBeenCalledWith("hello"));
-  const file = path.join(f.dir, "hello.txt"); fs.writeFileSync(file, "hello preview");
-  const fileUrl = f.viewer.createFileUrl(file)!;
-  expect((await f.fetchPage(fileUrl)).status).toBe(200);
-  expect((await f.fetchPage(fileUrl, { method: "POST" })).status).toBe(405);
-  await f.server.close();
-  expect((await f.fetchPage(fileUrl)).status).toBe(200);
-  expect((await f.fetchPage(new URL(f.launch, f.base))).status).toBe(404);
-  expect(fs.existsSync(path.join(f.options.stateDirectory, "port"))).toBe(false);
+  expect((await f.fetchPage(new URL(f.launch, f.base))).status).toBe(403);
+  const local = new URL(f.launch, "http://127.0.0.1:" + f.address.port);
+  expect((await fetch(local)).status).toBe(200);
+  const request = await fetch(new URL(f.base.pathname + "/api/request", local), {
+    method: "POST", headers: { Origin: local.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ launch: f.launch, browserKey: f.browserKey }) });
+  expect(request.status).toBe(200); expect(f.spawn).not.toHaveBeenCalled();
 });
 
-test("an unused password grant expires without spawning a shell", async () => {
+test("an unused terminal grant expires without spawning a shell", async () => {
   const f = await fixture(); const credentials = await f.request();
   f.tick(5 * 60_000);
   expect(await (await f.post("status", credentials)).json()).toMatchObject({ state: "closed" });
@@ -316,13 +277,13 @@ test("short references cannot authorize a browser or accept extra path segments"
 
 test("unified links select mode on the server instead of trusting the browser", async () => {
   const f = await fixture();
-  expect(await (await f.fetchPage(new URL(f.launch, f.base))).text()).toContain('data-recovery="false"');
+  expect(await (await f.fetchPage(new URL(f.launch, f.base))).text()).toContain('"recovery":false');
   const response = await f.post("request", { launch: f.launch, browserKey: f.browserKey, recovery: true });
   expect(response.status).toBe(200); expect(f.authorization().recovery).toBe(false);
   await f.approve();
   const terminal = f.authorization();
   const reopen = new URL(terminal.reopenUrl).pathname;
-  expect(await (await f.fetchPage(new URL(reopen, f.base))).text()).toContain('data-recovery="true"');
+  expect(await (await f.fetchPage(new URL(reopen, f.base))).text()).toContain('"recovery":true');
   f.tick(11_000);
   expect((await f.post("request", { launch: reopen, browserKey: f.browserKey, recovery: false })).status).toBe(200);
   expect(f.authorization().recovery).toBe(true);
@@ -335,11 +296,13 @@ test("uses Preview network selection without its own host or port and rejects Pr
   expect(f.base.origin).toBe(new URL(f.address.publicBaseUrl).origin);
   expect(f.launch).toMatch(/^[/]terminal[/][A-Za-z0-9_-]{8}$/u);
   expect(f.base.port).toBe(String(f.address.port));
-  expect((await f.fetchPage(new URL(f.launch, f.base))).status).toBe(200);
+  expect((await f.fetchPage(new URL(f.launch, f.base))).status).toBe(403);
+  const local = new URL(f.launch, "http://127.0.0.1:" + f.address.port);
+  expect((await fetch(local)).status).toBe(200);
   const file = path.join(f.dir, "read-only.md"); fs.writeFileSync(file, "# Read only");
   const preview = new URL(f.viewer.createFileUrl(file)!);
   const response = await f.post("request", { launch: preview.pathname, browserKey: f.browserKey });
-  expect(response.status).toBe(400);
+  expect(response.status).toBe(403);
   expect(f.spawn).not.toHaveBeenCalled(); expect(f.requestApproval).not.toHaveBeenCalled();
 });
 
@@ -567,11 +530,12 @@ test.each(["input", "output"])("%s refreshes the idle clock while the browser re
   expect(f.pty.kill).toHaveBeenCalledOnce();
 });
 
-test("limits approval spam and fails closed when the authorization card cannot be sent", async () => {
+test("limits launch spam while optional card delivery cannot block local terminals", async () => {
   const f = await fixture(); await f.request();
   expect((await f.post("request", { launch: f.launch, browserKey: f.browserKey })).status).toBe(429);
   f.tick(11_000); f.requestApproval.mockRejectedValueOnce(new Error("private chat failed"));
-  expect((await f.post("request", { launch: f.launch, browserKey: f.browserKey })).status).toBe(400);
+  expect((await f.post("request", { launch: f.launch, browserKey: f.browserKey })).status).toBe(200);
+  expect(f.options.logger.warn).toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();
 });
 
@@ -730,7 +694,7 @@ test("startup output is live only on first attachment; reconnect snapshots prece
 });
 
 test("terminals created from one command display distinct recovery tokens matching their URLs", async () => {
-  const f = await fixture("https://preview.example/bot");
+  const f = await fixture();
   await f.request(); const first = f.authorization(); await f.approve();
   f.tick(11_000); await f.request(); const second = f.authorization();
   for (const view of [first, second]) {
@@ -781,14 +745,13 @@ test("an approved terminal can reopen before its first connection without creati
   expect(f.options.updateCard.mock.lastCall?.[1]).toMatchObject({ state: "running", terminalId: original.requestId });
 });
 
-test.each(["wrong-password", undefined])("unstarted recovery with password %s preserves original access", async (password) => {
-  const f = await fixture(); const original = await f.request(); const management = f.authorization(); await f.approve(); f.tick(11_000);
-  const browserKey = randomBytes(32).toString("hex");
-  const response = await f.post("request", { launch: new URL(management.reopenUrl).pathname, browserKey, password });
-  expect(response.status).toBe(401);
-  expect(await (await f.post("status", original)).json()).toMatchObject({ state: "approved" });
-  const next = await f.connect(original); await vi.waitFor(() => expect(next.messages[0]?.type).toBe("ready"));
-  expect(f.spawn).toHaveBeenCalledOnce();
+test("an unstarted terminal recovers locally without a password or second Shell", async () => {
+  const f = await fixture(); await f.request(); f.tick(11_000);
+  const key = randomBytes(32).toString("hex");
+  const response = await f.post("request", { launch: new URL(f.authorization().reopenUrl).pathname, browserKey: key });
+  expect(response.status).toBe(200);
+  const c = await f.connect({...await response.json(), browserKey: key});
+  await vi.waitFor(() => expect(c.messages[0]?.type).toBe("ready")); expect(f.spawn).toHaveBeenCalledOnce();
 });
 
 test("unstarted password recovery cannot bypass restart gating at request or connection time", async () => {
@@ -829,7 +792,7 @@ test("reopening a lost tab needs no password and restores its original Shell dur
   first.ws.close(); f.data("keep my shell"); f.tick(11_000); f.blockStart();
   const launch = new URL(management.reopenUrl).pathname;
   const page = await f.fetchPage(management.reopenUrl);
-  expect(page.status).toBe(200); expect(await page.text()).toContain('data-resume="true"');
+  expect(page.status).toBe(200); expect(await page.text()).toContain('"autoResume":true');
   const browserKey = randomBytes(32).toString("hex");
   const response = await f.post("request", { launch, browserKey, password: undefined });
   expect(response.status).toBe(200);
@@ -865,7 +828,7 @@ test.each(["incorrect", undefined, ""])("a live recovery ignores password %s and
   expect(f.spawn).toHaveBeenCalledOnce(); expect(f.pty.kill).not.toHaveBeenCalled();
 });
 
-test.each(["closed", "expired", "owner-change", "password-change"])("passwordless recovery cannot revive a terminal after %s", async (reason) => {
+test.each(["closed", "expired", "owner-change"])("passwordless recovery cannot revive a terminal after %s", async (reason) => {
   const f = await fixture(); const original = await f.request(); const management = f.authorization();
   const first = await f.connect(original); await vi.waitFor(() => expect(first.messages[0]?.type).toBe("ready"));
   if (reason === "closed") await f.post("close", original);
@@ -913,8 +876,10 @@ test("failed recovery notifications, invalid links and wrong cards cannot distur
   expect((await f.post("request", { launch: forged, browserKey: f.browserKey })).status).toBe(400);
   expect((await f.fetchPage(new URL(forged, f.base))).status).toBe(404);
   f.requestApproval.mockRejectedValueOnce(new Error("private chat unavailable"));
-  expect((await f.post("request", { launch, browserKey: f.browserKey })).status).toBe(400);
-  expect(await (await f.post("status", original)).json()).toMatchObject({ state: "running" });
+  const recovered = await f.post("request", { launch, browserKey: f.browserKey });
+  expect(recovered.status).toBe(200);
+  expect((await f.post("status", original)).status).toBe(400);
+  expect(f.pty.kill).not.toHaveBeenCalled();
   f.tick(11_000);
   const response = await f.post("request", { launch, browserKey: f.browserKey });
   expect(response.status).toBe(200);

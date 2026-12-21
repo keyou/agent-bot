@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
-import { parseWorkspaceNumstat, parseWorkspaceStatus, readWorkspaceGitStatus, readWorkspaceAddress, readWorkspaceChanges, readWorkspaceEntries, readWorkspaceFileVersions, createWorkspaceDiff, readWorkspaceDirectory, readWorkspaceTree, renderWorkspaceDiff, resolveWorkspacePath, type WorkspaceDiffMode } from "../../src/local-files/WorkspaceFiles.js";
+import { parseWorkspaceNumstat, parseWorkspaceStatus, readWorkspaceGitStatus, readWorkspaceAddress, readWorkspaceChanges, readWorkspaceEntries, readWorkspaceFileVersions, createWorkspaceDiff, readWorkspaceDirectory, readWorkspaceTree, resolveWorkspacePath, type WorkspaceDiffMode } from "../../src/local-files/WorkspaceFiles.js";
+import { renderFileDocument } from "../../src/rendering/FileDocument.js";
 
 const directories: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const root of directories.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -393,12 +394,13 @@ test("handles non-Git projects, ignores inherited Git routing and reports oversi
 
 test("escapes diff content and numbers lines even when text begins with triple markers", () => {
   const diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n---old<script>\n+++new<img>\n";
-  const { document } = parseHTML(renderWorkspaceDiff(diff, "++new<img>\n"));
+  const { document } = parseHTML(renderFileDocument({ kind: "file-diff", patch: diff, current: "++new<img>\n", path: "file.txt" }));
   expect(document.querySelector("script,img")).toBeNull();
   expect(document.querySelector(".diff-addition .diff-text")?.textContent).toBe("++new<img>");
   expect(document.querySelector(".diff-deletion .diff-text")?.textContent).toBe("--old<script>");
-  expect(renderWorkspaceDiff("", "unchanged")).toContain("互相抵消");
-  expect(renderWorkspaceDiff("", "unchanged")).toContain("unchanged");
+  const empty = renderFileDocument({ kind: "file-diff", patch: "", current: "unchanged", path: "file.txt", notices: ["暂存和未暂存改动可能互相抵消。"] });
+  expect(empty).toContain("互相抵消");
+  expect(empty).toContain("unchanged");
 });
 
 test("reads the correct complete Git version for a nested project and staged deletion", async () => {

@@ -1,3 +1,8 @@
+import { renderFileDocument } from "../../src/rendering/FileDocument.js";
+import { highlightRecordedPatch } from "../../src/rendering/Diff.js";
+import { renderMarkdownDocument } from "../../src/rendering/Markdown.js";
+import { renderRecordedDiff } from "../../src/rendering/Diff.js";
+import type { MarkdownDocument, RecordedDiffDocument } from "../../src/protocol/WorkspaceContent.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -20,9 +25,9 @@ import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServ
 import { WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER } from "../../src/local-files/WorkspacePage.js";
 import { WorkspaceSessions } from "../../src/local-files/WorkspaceSessions.js";
 import { applyWorkspaceTailEdit } from "../../src/local-files/WorkspaceTail.js";
-import { renderTurnPreviewSnapshot } from "../../src/local-files/TurnPreviewPage.js";
+import { renderTurnPreviewSnapshot } from "./TurnPresentation.js";
 import { inboundImageDirectory } from "../../src/config/paths.js";
-import { DEFAULT_TERMINAL_PASSWORD } from "../../src/config/schema.js";
+const DEFAULT_TERMINAL_PASSWORD = "123456";
 import { TerminalServer } from "../../src/terminal/TerminalServer.js";
 import { SafeRestartScheduler, type SafeRestartStatus } from "../../src/supervision/SafeRestartScheduler.js";
 
@@ -46,13 +51,22 @@ function requestWithHost(url: string, method: string, headers: Record<string, st
   });
 }
 
+function rendered(value: MarkdownDocument | RecordedDiffDocument): string {
+  expect(value).not.toHaveProperty("html");
+  return value.kind === "markdown" ? renderMarkdownDocument(value)
+    : (value.truncated ? '<div class="workspace-notice">仅显示已保存的补丁开头。</div>' : '')
+      + renderRecordedDiff(value.patch, value.path, value.originalPath, value.additions, value.deletions);
+}
+
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { await Promise.all(cleanup.splice(0).map((close) => close())); });
 async function fixture(options: {
   appServers?: ConstructorParameters<typeof WorkspaceSessions>[1]["appServers"];
   temporary?: StateStore;
   pet?: ConstructorParameters<typeof WorkspaceSessions>[1]["pet"];
+  host?: string;
   publicBaseUrl?: string;
+  directAccess?: { allowFrom: string[] };
   storageBytes?: number;
   safeRestartStatus?: () => SafeRestartStatus | undefined;
   safeRestartControls?: ConstructorParameters<typeof WorkspaceSessions>[1]["safeRestartControls"];
@@ -66,7 +80,8 @@ async function fixture(options: {
   const images = inboundImageDirectory(sqlitePath);
   const store = new StateStore(sqlitePath);
   let terminal: TerminalServer | undefined;
-  const viewer = new LocalFileViewerServer({ host: "127.0.0.1", port: 0, stateDirectory: root, publicBaseUrl: options.publicBaseUrl,
+  const viewer = new LocalFileViewerServer({ host: options.host ?? "127.0.0.1", port: 0, stateDirectory: root, publicBaseUrl: options.publicBaseUrl,
+    directAccess: options.directAccess,
     getTurnSnapshot: id => store.getTurnSnapshot(id) as TurnViewState | undefined,
     createWorkspaceTerminalUrl: (cwd, instance, request) => terminal!.createWorkspaceUrl(cwd, instance, request),
   });
@@ -90,9 +105,9 @@ async function fixture(options: {
       store.recordChatContext(context, "group", "已创建的群"); store.attachSessionToContext(context, task);
     }),
     controlCreateWorkspaceTask: vi.fn((localSessionId: string, owner: string, title: string | undefined, agentName: string, directory?: string, model?: string,
-      thinking?: string, provider?: string, permissionMode?: SessionRecord["permissionMode"], _directoryPrompt?: string) => {
+      thinking?: string, provider?: string, permissionMode?: SessionRecord["permissionMode"], _directoryPrompt?: string, modelBackendVariant?: string) => {
       store.createSession({ localSessionId, contextKey: `open_id:${owner}`, agentName, cwd: directory ?? cwd, status: "ready" });
-      store.updateRuntimeSession(localSessionId, { runtimeKind: "codex", title, modelProvider: provider, model, reasoningEffort: thinking, permissionMode });
+      store.updateRuntimeSession(localSessionId, { runtimeKind: "codex", title, modelProvider: provider, model, modelBackendVariant, reasoningEffort: thinking, permissionMode });
       return store.getSession(localSessionId)!;
     }),
     controlCloneWorkspaceTask: vi.fn(async (sourceId: string, localSessionId: string, _owner: string, agentName: string,
@@ -165,7 +180,7 @@ async function fixture(options: {
   let password: string | undefined = "isolated-workspace-password";
   const browserPassword = () => password ?? DEFAULT_TERMINAL_PASSWORD;
   let acceptingInbound = true;
-  const service = new WorkspaceSessions(viewer, { store, controller, pet: options.pet, inboundImageDirectory: images, owner: () => owner, password: browserPassword,
+  const service = new WorkspaceSessions(viewer, { store, controller, pet: options.pet, inboundImageDirectory: images, owner: () => owner,
     appServers: options.appServers,
     fileManager: options.fileManager,
     temporary: options.temporary && { store: options.temporary, controller: {
@@ -205,8 +220,8 @@ async function fixture(options: {
   const post = (route: string, body: object, headers: Record<string, string> = {}) => send(route, "POST", {
     Cookie: cookie, Origin: origin, "Content-Type": "application/json", "x-workspace-csrf": csrf, ...headers,
   }, JSON.stringify(body));
-  const login = async (body: object = { password }) => {
-    const response = await post("/login", body);
+  const login = async (body: object = {}) => {
+    const response = await post("/login", body, { Cookie: "" });
     expect(response.status).toBe(200);
     const sessionCookie = response.headers.get("set-cookie")!;
     expect(sessionCookie).toContain("HttpOnly; SameSite=Strict");
@@ -226,7 +241,7 @@ async function fixture(options: {
     };
     const spawn = vi.fn(async () => pty);
     terminal = new TerminalServer({
-      stateDirectory: path.join(root, "terminal"), ownerId: () => owner, password: browserPassword,
+      stateDirectory: path.join(root, "terminal"), ownerId: () => owner,
       workspaceAccess: (request, requestOrigin) => service.terminalAccess(request, requestOrigin),
       logger: pino({ level: "silent" }), requestApproval, readJob, spawn, canStart,
     });
@@ -263,6 +278,38 @@ async function fixture(options: {
     pauseInbound: () => { acceptingInbound = false; },
     setPassword: (value?: string) => { password = value; }, setOwner: (value?: string) => { owner = value; } };
 }
+
+test("Workspace advertises its API contract and rejects mismatched writes before executing them", async () => {
+  const f = await fixture();
+  const protocol = await (await f.get('/protocol', false)).json();
+  expect(protocol).toMatchObject({ version: 1, capabilities: expect.arrayContaining(['tasks', 'events', 'terminal']),
+    host: { version: expect.any(String), instance: expect.any(String) } });
+  await f.login();
+  const response = await f.post('/operation', {}, { 'x-workspace-protocol': '2' });
+  expect(response.status).toBe(426);
+  expect(await response.json()).toMatchObject({ error: expect.stringContaining('协议不兼容') });
+  expect((await f.get('/session', true, { 'x-workspace-protocol': '1' })).status).toBe(200);
+});
+
+test("Workspace refreshes the resource origin and cached file links without invalidating a loopback session", async () => {
+  const interfaces = vi.spyOn(os, "networkInterfaces").mockReturnValue({});
+  try {
+    const f = await fixture({ host: "0.0.0.0" });
+    f.turn("task-a", "turn-a");
+    await f.login();
+    const fileUrl = async () => {
+      const page = await (await f.get("/task?task=task-a")).json();
+      const { document } = parseHTML(rendered(page.turns[0].answer));
+      return document.querySelector("a[data-chat-file]")!.getAttribute("href")!;
+    };
+    const before = await fileUrl();
+    expect(new URL(before).hostname).toBe("127.0.0.1");
+    interfaces.mockReturnValue({ Ethernet: [{ address: "10.1.2.3", family: "IPv4", internal: false,
+      mac: "00:11:22:33:44:55", netmask: "255.255.255.0", cidr: "10.1.2.3/24" }] });
+    expect((await (await f.get("/protocol")).json()).resourceOrigin).toBe(f.origin.replace("127.0.0.1", "10.1.2.3"));
+    expect(await fileUrl()).toBe(before.replace("127.0.0.1", "10.1.2.3"));
+  } finally { interfaces.mockRestore(); }
+});
 
 test("Workspace entries use one published route and keep task identity independent of the directory", async () => {
   const f = await fixture({ publicBaseUrl: "https://workspace.example.test/custom" });
@@ -345,7 +392,7 @@ test("Workspace merges all App Server pages by Agent and thread, opens external 
   expect((await (await f.get("/tasks?archived=1&project=" + project)).json()).items[0]).toMatchObject({remoteId:"closed",status:"closed"});
   const data = await (await f.get("/task?task=" + task)).json();
   expect(data).toMatchObject({task:{id:task,external:true,agent:"test-agent"}, head:"new", more:true,
-    turns:[{id:"new",prompt:"question",answer:{html:expect.stringContaining("<strong>reply</strong>")}}]});
+    turns:[{id:"new",prompt:"question",answer:{kind:"markdown",text:expect.stringContaining("**reply**")}}]});
   expect(await (await f.get("/task?task=" + task + "&before=new")).json()).toMatchObject({more:false,turns:[{id:"old"}]});
   expect(readRemoteHistoryPage).toHaveBeenLastCalledWith("later",{cursor:"previous",limit:4});
   expect((await f.post("/task-archive", {task})).status).toBe(404);
@@ -373,17 +420,20 @@ test("external Codex answers open linked files outside the project without takin
   const { items } = await (await f.get("/tasks?q=desktop-links&project=" + encodeURIComponent(groups[0].id))).json();
   const task = items[0].id;
   const history = async () => (await f.get("/task?task=" + task)).json();
-  const links = parseHTML((await history()).turns[0].answer.html).document.querySelectorAll("td a");
+  const links = parseHTML(rendered((await history()).turns[0].answer)).document.querySelectorAll("td a");
   expect(links[0]?.getAttribute("data-chat-file")).toBe("file.txt");
   const address = links[1]?.getAttribute("data-chat-file");
   expect(address).toBe(file);
-  expect(links[1]?.getAttribute("href")).toBe("#L2");
+  const fileUrl = new URL(links[1]!.getAttribute("href")!);
+  expect(fileUrl.pathname).toMatch(/\/preview\/[A-Za-z0-9_-]+$/u);
+  expect(path.resolve(fileUrl.searchParams.get("path")!)).toBe(file);
+  expect(fileUrl.hash).toBe("#L2");
   const resolved = await f.post("/directory", { task, address });
   expect(resolved.status).toBe(200);
   const { id, entry } = await resolved.json();
   const route = "/directory?task=" + task + "&directory=" + id;
   const preview = await (await f.get(route + "&api=file&entry=" + entry)).json();
-  expect(parseHTML(preview.html).document.querySelector("#L2 .line-text")?.textContent).toBe("example");
+  expect(parseHTML(renderFileDocument(preview.document)).document.querySelector("#L2 .line-text")?.textContent).toBe("example");
   expect((await f.get(route.replace(task, "task-a") + "&info=1")).status).toBe(404);
   expect((await f.post("/directory", { task: "app_unknown", address })).status).toBe(404);
   expect((await f.post("/directory-panel", { task, action: "open-recorded", directory: id })).status).toBe(200);
@@ -584,7 +634,7 @@ test("creates a bound Feishu group using the authenticated Workspace owner", asy
 test("reveals only entries of a signed project or an authorized directory on the workspace host", async () => {
   const show = vi.fn(async () => {});
   const fileManager = { label: "在访达中显示", show };
-  const f = await fixture({ fileManager, publicBaseUrl: "https://workspace.example.test/custom" });
+  const f = await fixture({ fileManager });
   const url = new URL(f.viewer.createWorkspaceUrl(f.cwd)!);
   const body = { workspace: url.pathname + url.search, entry: "file.txt" };
   expect((await f.post("/reveal", body)).status).toBe(401);
@@ -611,14 +661,14 @@ test("reveals only entries of a signed project or an authorized directory on the
   fs.symlinkSync(extra, path.join(f.cwd, "outside"), "junction");
   expect((await f.post("/reveal", { ...body, entry: "outside/file.txt" })).status).toBe(403);
   const local = await (await f.post("/directory", { address: extra })).json();
-  const scoped = { ...body, workspace: "/custom/workspace/directory?local=" + local.id };
+  const scoped = { ...body, workspace: "/workspace/directory?local=" + local.id };
   expect((await f.post("/reveal", scoped)).status).toBe(200);
   expect(show).toHaveBeenLastCalledWith(path.join(extra, body.entry), true);
   await f.login();
   expect((await f.post("/reveal", scoped)).status).toBe(404);
   const panel = await (await f.post("/directory-panel", { task: "task-a", action: "open-path", address: extra })).json();
   const fromTask = (task: string) => f.post("/reveal", {
-    ...body, workspace: "/custom/workspace/directory?task=" + task + "&directory=" + panel.active,
+    ...body, workspace: "/workspace/directory?task=" + task + "&directory=" + panel.active,
   });
   expect((await fromTask("task-b")).status).toBe(404);
   expect((await fromTask("task-a")).status).toBe(200);
@@ -687,7 +737,7 @@ test("recorded directories use the file and Git preview APIs within the authenti
   const changes = await (await f.get(route + "&api=changes")).json();
   expect(changes.entries).toMatchObject([{ path: "code.txt", worktree: "M" }]);
   const diff = await (await f.get(route + "&api=diff&entry=code.txt")).json();
-  const { document } = parseHTML(diff.html);
+  const { document } = parseHTML(renderFileDocument(diff.document));
   expect(document.querySelector(".diff-replacement .diff-text")?.textContent).toBe("new line");
   expect(document.querySelector(".diff-deletion .diff-inline-change")?.textContent).toBe("old");
   expect(document.querySelector(".diff-replacement .diff-inline-change")?.textContent).toBe("new");
@@ -859,6 +909,32 @@ test("validates all selected projects before creation and opens additional roots
   expect(f.store.getTaskMetadata(id, "workspace-create", "additional-projects")).toBe(JSON.stringify([extra, last]));
 });
 
+test("validates context variants and passes the selected or standard context to new tasks and clones", async () => {
+  const f = await fixture(); await f.login();
+  const models = [{ id: "extended", isDefault: true, supportedReasoningEfforts: [{ value: "high" }],
+    contextOptions: [
+      { id: "standard" as const, modelBackendVariant: "extended__std", contextWindow: 256000 },
+      { id: "max" as const, modelBackendVariant: "extended__max", contextWindow: 1000000 },
+    ] }];
+  f.controller.controlWorkspaceDraftSettings.mockResolvedValue({ model: "extended", provider: "local", providers: [], models, thinking: undefined });
+  for (const context of [undefined, "extended__max"]) {
+    const response = await f.post("/tasks", { request: randomUUID(), agent: "test-agent", directory: f.cwd, model: "extended", context });
+    expect(response.status).toBe(201);
+    const { id } = await response.json();
+    expect(f.store.getSession(id)?.modelBackendVariant).toBe(context ?? "extended__std");
+    expect((await (await f.get("/task?task=" + id)).json()).task.context).toBe(context ?? "extended__std");
+  }
+  expect((await f.post("/tasks", { request: randomUUID(), agent: "test-agent", context: "foreign__max" })).status).toBe(400);
+  const implicit = await f.post("/tasks", { request: randomUUID(), agent: "test-agent", context: "extended__max" });
+  expect(implicit.status).toBe(201);
+  expect(f.store.getSession((await implicit.json()).id)).toMatchObject({ model: "extended", modelBackendVariant: "extended__max" });
+  f.controller.controlWorkspaceAgents.mockReturnValue({ agents: [{ name: "test-agent", title: "Test" }, { name: "other", title: "Other" }], defaultAgent: "test-agent" });
+  const cloned = await f.post("/task-clone", { task: "task-a", request: randomUUID(), agent: "other", model: "extended", context: "extended__max" });
+  expect(cloned.status).toBe(201);
+  expect(f.controller.controlCloneWorkspaceTask).toHaveBeenCalledWith("task-a", expect.any(String), "owner", "other",
+    expect.objectContaining({ modelBackendVariant: "extended__max" }));
+});
+
 test("reads draft Provider models and reserves the first Prompt's task once with the selected settings", async () => {
   const f = await fixture();
   await f.login();
@@ -874,7 +950,7 @@ test("reads draft Provider models and reserves the first Prompt's task once with
   expect(created.status).toBe(201);
   const { id } = await created.json();
   expect((await (await f.post("/tasks", input)).json()).id).toBe(id);
-  expect(f.controller.controlCreateWorkspaceTask).toHaveBeenCalledExactlyOnceWith(id, "owner", "New task", "test-agent", f.cwd, "cloud-model", "high", "cloud", undefined, undefined);
+  expect(f.controller.controlCreateWorkspaceTask).toHaveBeenCalledExactlyOnceWith(id, "owner", "New task", "test-agent", f.cwd, "cloud-model", "high", "cloud", undefined, undefined, undefined);
   expect(f.store.getSession(id)?.modelProvider).toBe("cloud");
   expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
   expect(await (await f.get("/task-settings?task=" + id)).json()).toMatchObject({ model: "cloud-model", thinking: "high", provider: "cloud" });
@@ -927,6 +1003,29 @@ test("creates a draft with recorded source settings without requiring a fresh ca
   expect(override.status).toBe(201);
   expect(f.store.getSession((await override.json()).id)).toMatchObject({ modelProvider:"cloud", model:"cloud-model", permissionMode:"confirm" });
 });
+
+test("accepts a 50 MiB Workspace attachment and rejects a combined upload one byte larger", async () => {
+  const f = await fixture();
+  await f.login();
+  const limit = 50 * 1024 * 1024;
+  const file = { name: "large.bin", data: Buffer.alloc(limit, 0xab).toString("base64") };
+  const prompt = { action: "send", task: "task-a", request: randomUUID(), text: "读取文件", files: [file] };
+  const rejected = await f.post("/operation", { ...prompt, files: [file, { name: "extra.bin", data: "AQ==" }] });
+  expect(rejected.status).toBe(413);
+  expect(await rejected.text()).toContain("50 MiB");
+  expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
+  const response = await f.post("/operation", prompt);
+  expect(await response.json()).toMatchObject({ status: "accepted" });
+  const saved = f.controller.controlSendTaskPrompt.mock.calls[0]![2]!.files![0]!;
+  expect(fs.statSync(saved.filePath).size).toBe(limit);
+  const original = f.turn(prompt.task, "large-attachment");
+  original.promptRequestId = prompt.request;
+  f.store.saveTurnSnapshot(original.turnId, prompt.task, original);
+  const edit = await f.post("/prompt-edit", { task: prompt.task, turn: original.turnId, head: original.turnId,
+    request: randomUUID(), text: "重发", attachments: {keepFiles:[0], keepImages:[], files:[{name:"extra.bin", data:"AQ=="}]} });
+  expect(edit.status).toBe(413);
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledOnce();
+}, 30_000);
 
 test("uploads arbitrary file bytes with a Prompt and exposes a task-scoped download in history", async () => {
   const f = await fixture();
@@ -1016,7 +1115,7 @@ test("persists directory panel tabs per task across logins and keeps closed-tab 
   const changes = await (await f.get(`/directory?task=task-a&directory=${directory}&api=changes`)).json();
   expect(changes.entries).toMatchObject([{ path: "notes.txt", untracked: true }]);
   const preview = (task: string) => f.get(`/directory?task=${task}&directory=${directory}&api=file&entry=notes.txt`);
-  expect((await (await preview("task-a")).json()).html).toContain("workspace notes");
+  expect(renderFileDocument((await (await preview("task-a")).json()).document)).toContain("workspace notes");
   expect((await preview("task-b")).status).toBe(404);
   const closed = await (await change({ action: "close", directory })).json();
   expect(closed.tabs).toEqual(registered.tabs);
@@ -1036,8 +1135,8 @@ test("keeps rendered HTML inside the authenticated task directory", async () => 
   await f.login();
   const response = await f.get(`/directory?task=task-a&directory=${directory}&api=file&entry=page.html`);
   expect(response.status).toBe(200);
-  const { html } = await response.json();
-  const frame = parseHTML(html).document.querySelector("iframe")!;
+  const { document: value } = await response.json();
+  const frame = parseHTML(renderFileDocument(value)).document.querySelector("iframe")!;
   const target = new URL(frame.getAttribute("src")!, f.base);
   expect(target.pathname).toBe(new URL(f.base + "/directory").pathname);
   expect(target.searchParams.get("directory")).toBe(directory);
@@ -1076,10 +1175,15 @@ test("ends a task directory live stream when its registration is removed", async
   } finally { await reader.cancel(); }
 }, 10_000);
 
+test("an empty direct access policy disables unauthenticated Workspace even on loopback", async () => {
+  const f = await fixture({ directAccess: { allowFrom: [] } });
+  expect(await (await f.get("/session")).json()).toMatchObject({ available: false });
+  expect((await f.post("/login", {})).status).toBe(503);
+  expect((await f.get("/tasks")).status).toBe(401);
+});
+
 test.each([
   ["loopback", undefined, undefined],
-  ["LAN address", "http://192.168.4.20:1423/work", DEFAULT_TERMINAL_PASSWORD],
-  ["HTTPS reverse proxy", "https://workspace.example.test/work", DEFAULT_TERMINAL_PASSWORD],
 ])("logs in automatically through %s with no password while preserving CSRF and origin checks", async (_label, publicBaseUrl, password) => {
   const f = await fixture({ publicBaseUrl }); f.setPassword(password);
   const status = await f.get("/session");
@@ -1114,34 +1218,42 @@ test("keeps direct listener access on its own origin when a public origin is con
   const project = new URL(task.task.workspace);
   expect(project.origin).toBe(direct);
   expect(project.pathname).toBe("/custom/workspace");
-  expect(await (await requestWithHost(project.href, "GET", {})).text()).toContain(`data-workspace-url="${project.href.replaceAll("&","&amp;")}"`);
+  const page = parseHTML(await (await requestWithHost(project.href, "GET", {})).text()).document;
+  expect(JSON.parse(page.getElementById("workspace-bootstrap")!.textContent!).workspaceUrl).toBe(project.href);
   expect((await f.get("/tasks", false, { Cookie: cookie })).status).toBe(401);
   expect((await requestWithHost(f.base + "/session", "GET", { Host: "unrecognized.example.test" })).status).toBe(403);
 });
 
 test.each([
   { label: "omitted", password: undefined },
-  { label: "default", password: DEFAULT_TERMINAL_PASSWORD, publicBaseUrl: "https://workspace.example.test/work" },
+  { label: "default", password: DEFAULT_TERMINAL_PASSWORD },
   { label: "custom", password: " 共有密码 " },
-])("an embedded terminal uses only the Workspace session with a $label password", async ({ password, publicBaseUrl }) => {
-  const f = await fixture({ publicBaseUrl }); f.setPassword(password);
+])("an embedded terminal uses only the Workspace session with a $label password", async ({ password }) => {
+  const f = await fixture(); f.setPassword(password);
   const t = await f.mountTerminal();
   expect((await t.locator()).status).toBe(401);
-  const { sessionCookie } = await f.login(!password || password === DEFAULT_TERMINAL_PASSWORD ? {} : { password });
-  expect(sessionCookie).toContain(`Path=${publicBaseUrl ? "/work/" : "/"};`);
-  expect((await t.locator({ "Sec-Fetch-Site": "same-site" })).status).toBe(401);
+  const { sessionCookie } = await f.login({});
+  expect(sessionCookie).toContain("Path=/;");
+  expect((await t.locator({ "Sec-Fetch-Site": "same-site" })).status).toBe(403);
   const link = await t.locator(); expect(link.status).toBe(200);
   const url = new URL((await link.json()).url);
   expect(url.origin).toBe(f.origin);
   expect((await t.getPage(url, { Cookie: "" })).status).toBe(401);
   const page = await t.getPage(url); expect(page.status).toBe(200);
-  expect(await page.text()).not.toMatch(/id="(?:password|welcome)"|<header>/u);
+  const document = parseHTML(await page.text()).document;
+  // Check the first paint, before the deferred terminal script can change the DOM.
+  expect(document.body.dataset.workspace).toBe("true");
+  expect(document.querySelector("header, #welcome, button, input[type=password]")).toBeNull();
+  expect(document.querySelector('#terminal[tabindex="0"]')?.getAttribute("aria-label")).toBe("终端");
+  expect(JSON.parse(document.getElementById("terminal-bootstrap")!.textContent!)).toMatchObject({ workspace: true, directAccess: true });
   expect(page.headers.get("x-frame-options")).toBe("SAMEORIGIN");
   const launch = url.pathname, browserKey = randomBytes(32).toString("hex");
   expect((await t.postTerminal("request", { launch, browserKey }, { Cookie: "" })).status).toBe(401);
   expect((await t.postTerminal("request", { launch, browserKey }, { Origin: "https://elsewhere.invalid" })).status).toBe(403);
   const standalone = new URL(t.terminal.createUrl("00000000-0000-4000-8000-000000000001")!).pathname;
-  expect((await t.postTerminal("request", { launch: standalone, browserKey })).status).toBe(401);
+  const commandPage = await t.getPage(new URL(standalone, f.origin));
+  expect(commandPage.status).toBe(200);
+  expect(parseHTML(await commandPage.text()).document.querySelector("#welcome-connect")?.textContent).toBe("连接");
   const response = await t.postTerminal("request", { launch, browserKey });
   expect(response.status).toBe(200);
   expect(response.headers.has("set-cookie")).toBe(false);
@@ -1165,7 +1277,7 @@ test.each([
   const secondSocket = await t.connect({...await second.json(),browserKey:secondKey});
   await vi.waitFor(() => expect(secondSocket.messages[0]?.type).toBe("ready"));
   expect(t.spawn).toHaveBeenCalledTimes(2);
-  const otherLogin = await f.post("/login", !password || password === DEFAULT_TERMINAL_PASSWORD ? {} : { password }, { Cookie: "" });
+  const otherLogin = await f.post("/login", {}, { Cookie: "" });
   expect(otherLogin.status).toBe(200);
   const otherCookie = otherLogin.headers.get("set-cookie")!.split(";")[0]!;
   expect((await t.postTerminal("status", access, { Cookie: otherCookie })).status).toBe(401);
@@ -1250,21 +1362,21 @@ test("a terminal locator cannot survive a changed owner or a replaced project ro
   expect(t.spawn).not.toHaveBeenCalled();
 });
 
-test("enabling a password revokes automatic sessions and invalid settings never fall back to automatic login", async () => {
-  const f = await fixture(); f.setPassword(); await f.login({});
-  f.setPassword("short");
+test("local trust is independent of legacy password configuration and fails closed without an owner", async () => {
+  const f = await fixture(); await f.login();
+  f.setPassword("custom-password");
+  expect((await f.get("/tasks")).status).toBe(200);
+  expect(await (await f.get("/session")).json()).toMatchObject({ available: true, auth: "automatic" });
+  f.setOwner();
   expect((await f.get("/tasks")).status).toBe(401);
-  expect(await (await f.get("/session")).json()).toEqual({ available: true, auth: "password" });
-  expect((await f.post("/login", {})).status).toBe(400);
-  expect((await f.post("/login", { password: "wrong-password" })).status).toBe(401);
-  await f.login(); expect((await f.get("/tasks")).status).toBe(200);
-  for (const password of ["", "bad\npassword", "bad\0password", "a".repeat(257)]) {
-    f.setPassword(password);
-    expect(await (await f.get("/session")).json()).toMatchObject({ available: false, auth: "disabled" });
-    expect((await f.post("/login", {})).status).toBe(503);
-  }
-  f.setPassword(); f.setOwner();
   expect(await (await f.get("/session")).json()).toMatchObject({ available: false, auth: "disabled" });
+});
+
+test.each(["http://192.168.4.20:1423/work", "https://workspace.example.test/work"])("requires cloud authentication for %s", async publicBaseUrl => {
+  const f = await fixture({ publicBaseUrl });
+  expect(await (await f.get("/session")).json()).toMatchObject({ available: false, auth: "disabled" });
+  expect((await f.post("/login", {})).status).toBe(503);
+  expect((await f.get("/tasks")).status).toBe(401);
 });
 
 test("pages the current branch without including reset siblings and protects turn details", async () => {
@@ -1284,7 +1396,7 @@ test("pages the current branch without including reset siblings and protects tur
     .toEqual({head:"new-branch",turnCount:25,totalTokens:1_250_000,storageBytes:12 * 1024 * 1024});
   expect(data.turns.at(-1).id).toBe("new-branch");
   expect(data.turns.some((turn: { id: string }) => turn.id === "abandoned")).toBe(false);
-  const html = data.turns.at(-2).answer.html as string;
+  const html = rendered(data.turns.at(-2).answer) as string;
   expect(html).toContain('<strong>answer</strong>'); expect(html).toContain('data-chat-file="file.txt"');
   expect(html).toContain('data-tooltip="file.txt:1"');
   expect(html).not.toMatch(/<script>|<img/u);
@@ -1305,10 +1417,13 @@ test("renders sibling worktree file links with their source line for the workspa
   f.store.saveTurnSnapshot(state.turnId, "task-a", state);
   await f.login();
   const data = await (await f.get("/task?task=task-a")).json();
-  const { document } = parseHTML(data.turns[0].answer.html);
+  const { document } = parseHTML(rendered(data.turns[0].answer));
   const links = document.querySelectorAll("a");
   expect(links[0]?.getAttribute("data-chat-file")).toBe(file);
-  expect(links[0]?.getAttribute("href")).toBe("#L6");
+  const fileUrl = new URL(links[0]!.getAttribute("href")!);
+  expect(fileUrl.pathname).toMatch(/\/preview\/[A-Za-z0-9_-]+$/u);
+  expect(path.resolve(fileUrl.searchParams.get("path")!)).toBe(file);
+  expect(fileUrl.hash).toBe("#L6");
   expect(links[1]?.getAttribute("href")).toBeNull();
 
   const resolved = await f.post("/directory", { address: file, task: "task-a" });
@@ -1322,7 +1437,51 @@ test("renders sibling worktree file links with their source line for the workspa
   expect(restored.task.directoryPanel.tabs).toEqual([]);
   expect((await f.get(route.replace("task-a", "task-b") + "&api=file&entry=" + entry)).status).toBe(404);
   const preview = await (await f.get(route + "&api=file&entry=" + entry)).json();
-  expect(parseHTML(preview.html).document.querySelector("#L6 .line-text")?.textContent).toBe("constexpr int kRuntimeLimit = 42;");
+  expect(parseHTML(renderFileDocument(preview.document)).document.querySelector("#L6 .line-text")?.textContent).toBe("constexpr int kRuntimeLimit = 42;");
+});
+
+test("identifies the exact fork source across history pages and later turns in either task", async () => {
+  const f = await fixture();
+  f.turn("task-a", "root");
+  f.turn("task-a", "point", "root");
+  f.store.audit("chat_id:private", "session_forked", {
+    sourceLocalSessionId: "task-a", sourceRemoteSessionId: "task-a-remote", sourceTurnId: "point",
+    sourceTurnPrompt: "not part of the source label", forkedLocalSessionId: "task-b",
+  });
+  f.store.updateRuntimeSession("task-b", { lastTurnId: "point", lastTurnStatus: "completed" });
+  await f.login();
+  const read = async (task: string) => (await f.get("/task?task=" + task)).json();
+  expect((await read("task-a")).task.forkSource).toBeUndefined();
+  const fresh = await read("task-b");
+  expect(fresh.task.forkSource).toEqual({ turn: "point", task: "task-a", title: "task-a" });
+  expect(fresh.turns.at(-1).id).toBe("point");
+  f.turn("task-a", "source-next", "point");
+  f.turn("task-b", "branch-next", "point");
+  f.store.updateRuntimeSession("task-a", { title: "原会话" });
+  const branch = await read("task-b");
+  expect(branch.task.forkSource).toEqual({ turn: "point", task: "task-a", title: "原会话" });
+  expect(branch.turns.map((turn: { id: string }) => turn.id)).toEqual(["root", "point", "branch-next"]);
+  const older = await read("task-b&before=branch-next");
+  expect(older.task.forkSource).toEqual(branch.task.forkSource);
+  expect(older.turns.at(-1).id).toBe("point");
+});
+
+test("uses the external fork source from the catalogue without fetching a remote history or guessing a task", async () => {
+  const remote = { id: "desktop", title: "Desktop chat", cwd: "/external", source: "vscode", status: "idle" as const };
+  const readRemoteHistoryPage = vi.fn(async () => ({ turns: [] }));
+  const f = await fixture({ appServers: new Map([["test-agent", {
+    listRemoteSessions: async () => ({ sessions: [remote] }), readRemoteHistoryPage,
+  }]]) });
+  f.turn("task-b", "inherited");
+  f.store.audit("chat_id:private", "session_forked", {
+    sourceRemoteSessionId: remote.id, sourceTurnId: "inherited", forkedLocalSessionId: "task-b",
+  });
+  await f.login();
+  const readSource = async () => (await (await f.get("/task?task=task-b")).json()).task.forkSource;
+  expect(await readSource()).toEqual({ turn: "inherited", title: remote.id });
+  await f.get("/tasks");
+  expect(await readSource()).toEqual({ turn: "inherited", title: remote.title, task: expect.stringMatching(/^app_/) });
+  expect(readRemoteHistoryPage).not.toHaveBeenCalled();
 });
 
 test("pages the removed turns from repeated resets separately from the current branch", async () => {
@@ -1434,12 +1593,12 @@ test("renders Mermaid fences in chat answers and progress without interpreting d
   f.store.saveTurnSnapshot(turn.turnId, "task-a", turn);
   await f.login();
   const data = (await (await f.get("/task?task=task-a")).json()).turns[0];
-  const { document } = parseHTML(data.answer.html);
+  const { document } = parseHTML(rendered(data.answer));
   expect(document.querySelectorAll("[data-diagram]")).toHaveLength(1);
   expect(document.querySelector(".diagram-source code")?.textContent).toBe(flow);
   expect(document.querySelector("script")).toBeNull();
   expect(document.querySelector("pre .hljs-keyword")?.textContent).toBe("const");
-  expect(parseHTML(data.timeline[0].rich.html).document.querySelector(".diagram-source code")?.textContent)
+  expect(parseHTML(rendered(data.timeline[0].rich)).document.querySelector(".diagram-source code")?.textContent)
     .toBe("graph TD\nX --> Y\n");
 });
 
@@ -1453,7 +1612,7 @@ test("renders each conversation table inside its own keyboard-accessible scroll 
   f.store.saveTurnSnapshot(turn.turnId, "task-a", turn);
   await f.login();
   const data = await (await f.get("/task?task=task-a")).json();
-  const { document } = parseHTML(data.turns[0].answer.html);
+  const { document } = parseHTML(rendered(data.turns[0].answer));
   const regions = [...document.querySelectorAll('.markdown-table-scroll[role="region"][tabindex="0"]')];
   expect(regions).toHaveLength(2);
   expect(regions[0]!.querySelectorAll("table tr")).toHaveLength(2);
@@ -1492,12 +1651,12 @@ test("renders local images across task directories in prompts, steering, comment
   await f.login();
   const data = (await (await f.get("/task?task=task-a")).json()).turns[0];
   const route = (src: string) => src.slice(new URL(f.base).pathname.length);
-  const { document } = parseHTML(data.answer.html);
+  const { document } = parseHTML(rendered(data.answer));
   const image = (alt: string) => route(document.querySelector(`img[alt="${alt}"]`)!.getAttribute("src")!);
   expect(data.promptImages).toHaveLength(2);
   expect(data.timeline[0]).toMatchObject({ id: "steer-image", kind: "user", text: "", images: [expect.any(String), data.promptImages[1]] });
-  expect(parseHTML(data.timeline[1].rich.html).document.querySelector('img[alt="进度"]')?.getAttribute("src")).toBe(data.promptImages[1]);
-  expect(data.answer.html).not.toContain('src="https://example.test/');
+  expect(parseHTML(rendered(data.timeline[1].rich)).document.querySelector('img[alt="进度"]')?.getAttribute("src")).toBe(data.promptImages[1]);
+  expect(rendered(data.answer)).not.toContain('src="https://example.test/');
   expect(document.querySelector('img[alt="内嵌"]')?.getAttribute("src")).toBe(`data:image/png;base64,${png}`);
   expect(image("项目外")).toBe(route(data.promptImages[1]));
   expect(image("生成图片 1")).toBe(image("项目外"));
@@ -1538,7 +1697,7 @@ test("only an authenticated Workspace follows external local links in Markdown f
   const doc = new URL(f.viewer.createWorkspaceUrl(f.cwd)!);
   doc.searchParams.set("api", "file");
   doc.searchParams.set("entry", "doc.md");
-  const render = async (headers?: Record<string, string>) => parseHTML((await (await fetch(doc, { headers })).json()).html).document;
+  const render = async (headers?: Record<string, string>) => parseHTML(renderFileDocument((await (await fetch(doc, { headers })).json()).document)).document;
   expect((await render()).querySelector("img[src],a[data-workspace-entry]")).toBeNull();
   const { sessionCookie } = await f.login();
   const Cookie = sessionCookie.split(";")[0]!;
@@ -1671,7 +1830,7 @@ test("preserves message and execution order without sending reasoning bodies or 
   expect(turn.timeline[1]).toMatchObject({ title: "Review the changes", tools: [{ id: "tool-a", title: "git status", status: "completed", startedAt: 1_000, completedAt: 3_400 }, { id: "tool-b", status: "failed" }] });
   expect(turn.timeline[4]).toMatchObject({ title: "工具执行", tools: [{ id: "tool-c" }] });
   expect(turn.timeline[6]).toMatchObject({ title: "工具执行", tools: [{ id: "tool-d" }] });
-  expect(turn.answer.html).toContain("Final result");
+  expect(rendered(turn.answer)).toContain("Final result");
   expect(turn.hasDetails).toBe(true);
   const summary = await (await f.get("/detail" + params)).json();
   expect(summary).toMatchObject({ plan: state.plan, changes: [{ name: "file.txt", entry: "file.txt" }] });
@@ -1719,10 +1878,10 @@ test.each([false, true])("keeps every activity in a long turn (journal: %s) and 
   expect(turn.timeline.map(({ id }: { id: string }) => id)).toEqual([
     "commentary:first", "tools:early-tool", "steer:early", "tools:tool-0", "commentary:last",
   ]);
-  expect(turn.timeline[0].rich.html).toContain("End of first commentary.");
+  expect(rendered(turn.timeline[0].rich)).toContain("End of first commentary.");
   expect(turn.timeline[3].tools).toHaveLength(82);
   expect(turn.timeline[3].tools.at(-1).id).toBe("tool-81");
-  expect(turn.answer.html).toContain("End of final answer.");
+  expect(rendered(turn.answer)).toContain("End of final answer.");
   const detail = await (await f.get(`/tool?task=task-a&turn=${row.turnId}&tool=early-tool`)).json();
   expect(detail).toMatchObject({ command: "git status", output: toolOutput, partial: false });
 });
@@ -1794,6 +1953,27 @@ test("uses the latest native heading in each execution group as reasoning sectio
   expect((await timeline())[2]).toMatchObject({ id:"tools:second", title:"Verify delivery" });
 });
 
+test("projects queue position and the original wait start from live Bridge events", async () => {
+  const f = await fixture(), row = f.turn("task-a","live-queue",undefined,"running");
+  const timestampMs = Date.now() - 85_000;
+  f.store.previews.seed(row);
+  for (const [offset,position] of [128,85].entries()) {
+    f.store.previews.event({ type:"model_queue_updated",sessionId:"task-a",turnId:row.turnId,
+      queue:{state:"waiting",position},timestampMs:timestampMs+offset*1000 });
+  }
+  f.store.previews.flush(row.turnId);
+  f.store.saveTurnSnapshot(row.turnId,"task-a",{...row,previewJournal:true});
+  await f.login();
+  const latest = async () => (await (await f.get("/task?task=task-a")).json()).turns[0];
+  expect((await latest()).modelQueue).toMatchObject({label:"模型排队中 · 第 85 位",startedAt:timestampMs});
+  f.store.previews.event({type:"model_queue_updated",sessionId:"task-a",turnId:row.turnId,
+    queue:{state:"ready"},timestampMs:timestampMs+85_000,reason:"output"});
+  f.store.previews.flush(row.turnId);
+  const done = await latest();
+  expect(done.modelQueue).toBeUndefined();
+  expect(done.timeline).toMatchObject([{kind:"system",text:"模型排队结束 · 耗时 01:25，继续处理。"}]);
+});
+
 test("streams the latest thinking title and its summary detail before the first tool starts", async () => {
   const f = await fixture(), row = f.turn("task-a","live-thinking",undefined,"running");
   const thinking = (text: string) => ({id:"reasoning:r:0",kind:"reasoning" as const,text});
@@ -1818,7 +1998,7 @@ test("streams the latest thinking title and its summary detail before the first 
     expect(focused.turns[0].timeline).toEqual([{id:"workspace:thinking",kind:"reasoning",title:"Inspect"}]);
     row.activities = [thinking("**Inspect the project**\n\nCheck the existing fixture.")];
     f.store.saveTurnSnapshot(row.turnId,"task-a",row);
-    const update = await next("Check the existing fixture.</p>");
+    const update = await next("Check the existing fixture.");
     expect(update).toContain('"id":"workspace:thinking"');
     expect(update).toContain('"title":"Inspect the project"');
     expect(update).not.toContain("Raw reasoning remains private.");
@@ -1980,13 +2160,13 @@ test.each([false, true])("returns a tool's own file paths and highlights availab
   expect(response.status).toBe(200);
   const details = (await response.json()).files;
   expect(details).toEqual([
-    { name: "file.ts", entry: "file.ts", additions: 1, deletions: 1, patch, patchHtml: expect.any(String), patchId: expect.stringMatching(/^[a-f0-9]{32}$/u) },
-    { name: "deleted.txt", entry: "deleted.txt", additions: 0, deletions: 3, patch: "one\ntwo\nthree", patchHtml: expect.any(String),
+    { name: "file.ts", entry: "file.ts", additions: 1, deletions: 1, patch, patchPath: path.join(f.cwd, "file.ts"), patchOriginalPath: path.join(f.cwd, "file.ts"), patchId: expect.stringMatching(/^[a-f0-9]{32}$/u) },
+    { name: "deleted.txt", entry: "deleted.txt", additions: 0, deletions: 3, patch: "one\ntwo\nthree", patchPath: path.join(f.cwd, "deleted.txt"), patchOriginalPath: "deleted.txt",
       patchTruncated: true, patchId: expect.stringMatching(/^[a-f0-9]{32}$/u) },
     { name: "renamed.txt", entry: "renamed.txt", original: "previous.txt", additions: 1, deletions: 1 },
     { name: path.resolve(f.cwd, "../outside.txt") },
   ]);
-  const { document } = parseHTML(`<pre><code>${details[0].patchHtml}</code></pre>`);
+  const { document } = parseHTML(`<pre><code>${highlightRecordedPatch(details[0].patch, details[0].patchPath, details[0].patchOriginalPath)}</code></pre>`);
   expect(document.querySelector("code")?.textContent).toBe(patch);
   expect(document.querySelector(".hljs-meta")?.textContent).toBe("@@ -1 +1 @@");
   expect(document.querySelector(".hljs-deletion .hljs-keyword")?.textContent).toBe("const");
@@ -1995,12 +2175,12 @@ test.each([false, true])("returns a tool's own file paths and highlights availab
   expect(await (await f.get(url + "&offset=1")).json()).not.toHaveProperty("files");
   fs.writeFileSync(path.join(f.cwd, "file.ts"), "Both versions have been replaced");
   const preview = await (await f.get(url + "&patch=" + details[0].patchId)).json();
-  const recorded = parseHTML(preview.html).document;
+  const recorded = parseHTML(rendered(preview)).document;
   expect(recorded.querySelector("#D1 .diff-text")?.textContent).toBe('const message = "old";');
   expect(recorded.querySelector("#L1 .hljs-string")?.textContent).toBe('"<img src=x>"');
   expect(recorded.querySelector("img")).toBeNull();
-  expect(preview.html).not.toContain("Both versions have been replaced");
-  const deletion = parseHTML((await (await f.get(url + "&patch=" + details[1].patchId)).json()).html).document;
+  expect(rendered(preview)).not.toContain("Both versions have been replaced");
+  const deletion = parseHTML(rendered(await (await f.get(url + "&patch=" + details[1].patchId)).json())).document;
   expect(deletion.querySelectorAll(".diff-deletion")).toHaveLength(3);
   expect(deletion.querySelector(".workspace-notice")?.textContent).toContain("补丁开头");
   expect((await f.get(url + "&patch=" + "0".repeat(32))).status).toBe(404);
@@ -2119,7 +2299,7 @@ test("reconstructs older reasoning groups from their saved summary activities", 
   await f.login();
   const turn = (await (await f.get("/task?task=task-a")).json()).turns[0];
   expect(turn.timeline).toMatchObject([
-    { id: "commentary:legacy", rich: { html: expect.stringContaining("Visible progress") } },
+    { id: "commentary:legacy", rich: { text: expect.stringContaining("Visible progress") } },
     { id: "tools:read", title: "Explore", tools: [{ id: "read" }] },
     { id: "model-queue:old", kind: "system", text: "Queue ended" },
   ]);
@@ -2300,7 +2480,7 @@ test.each([false,true])("streams journal text in batches without waiting for the
     append(prefix);
     append(" of the reply");
     const first = await nextTail();
-    expect(first).toMatchObject({ generation: 1, value: { turn: { answer: { html: "<p>"+prefix+" of the reply</p>\n" } } } });
+    expect(first).toMatchObject({ generation: 1, value: { turn: { answer: { text: prefix+" of the reply" } } } });
     append(" is ready.");
     const second = await nextTail();
     if (delta) {
@@ -2309,10 +2489,10 @@ test.each([false,true])("streams journal text in batches without waiting for the
       expect(JSON.stringify(second).length).toBeLessThan(500);
     }
     const result = delta ? applyWorkspaceTailEdit(first.value, second.patch) : second.value;
-    expect(result).toMatchObject({ turn: { answer: { html: "<p>"+prefix+" of the reply is ready.</p>\n" } } });
+    expect(result).toMatchObject({ turn: { answer: { text: prefix+" of the reply is ready." } } });
     expect((await f.post("/focus", {page,task:"task-a",generation:2})).status).toBe(200);
     append(" Done.");
-    expect(await nextTail()).toMatchObject({generation:2,value:{turn:{answer:{html:expect.stringContaining("Done.")}}}});
+    expect(await nextTail()).toMatchObject({generation:2,value:{turn:{answer:{text:expect.stringContaining("Done.")}}}});
   } finally {
     await reader?.cancel();
     vi.useRealTimers();
@@ -2522,7 +2702,7 @@ test("ignores legacy Workspace pins without removing tasks from projects or Rece
   const groups = async (query = "") => (await f.get(`/tasks${query}`)).json();
   const before = await groups();
   expect(before).not.toHaveProperty("pinned");
-  expect(before.recent).toMatchObject([{ id: "task-a", title: "task-a" }]);
+  expect(before.recent).toContainEqual(expect.objectContaining({ id: "task-a", title: "task-a" }));
   const project = encodeURIComponent(before.groups[0].id);
   const projectTasks = async (extra = "") => (await groups(`?project=${project}${extra}`)).items as { id: string }[];
   expect(await projectTasks()).toEqual(expect.arrayContaining([expect.objectContaining({ id: "task-a" })]));
@@ -2530,7 +2710,7 @@ test("ignores legacy Workspace pins without removing tasks from projects or Rece
   expect(f.store.getTaskMetadata("task-a", "workspace-task-pin", "pinned")).toBe(savedPin);
 
   const assertHasQueuedPrompts = async (hasQueuedPrompts: boolean) => {
-    expect((await groups()).recent).toMatchObject([{ id: "task-a", hasQueuedPrompts }]);
+    expect((await groups()).recent).toContainEqual(expect.objectContaining({ id: "task-a", hasQueuedPrompts }));
     expect((await projectTasks()).find(task => task.id === "task-a")).toMatchObject({ hasQueuedPrompts });
   };
   f.store.enqueuePrompt({promptId:"list-queue",localSessionId:"task-a",contextKey:"chat_id:private",text:"Queued prompt"});
@@ -2541,61 +2721,96 @@ test("ignores legacy Workspace pins without removing tasks from projects or Rece
   await assertHasQueuedPrompts(false);
 
   f.store.archiveSession("task-a");
-  expect((await groups()).recent).toEqual([]);
+  expect((await groups()).recent).toMatchObject([{id:"task-b"}]);
   expect((await groups("?archived=1"))).not.toHaveProperty("pinned");
   expect((await projectTasks("&archived=1")).find(task => task.id === "task-a")).toMatchObject({ status: "closed" });
 });
 
-test("ranks recently used tasks by actual messages and returns more on request within the seven-day window", async () => {
+test("orders Recently used by task update time even with no prompts or frequent messages", async () => {
   const f = await fixture();
   await f.login();
   const catalog = async (query = "") => (await (await f.get(`/tasks${query}`)).json()) as {
-    recent: { id: string; lastUsedAt: string }[]; recentMore: boolean;
+    recent: { id: string; updatedAt: string }[]; recentMore: boolean;
   };
-  const rows = async (query = "") => (await catalog(query)).recent;
-  const recent = async (query = "") => (await rows(query)).map(item => item.id);
-  expect(await recent()).toEqual([]);
-
-  const now = Date.now(), day = 24 * 60 * 60_000, hour = day / 24;
+  const ids = async (query = "") => (await catalog(query)).recent.map(item => item.id);
+  const now = Date.now(), day = 24 * 60 * 60_000;
   vi.useFakeTimers({ toFake: ["Date"] });
   try {
-    for (const id of ["heavy", "frequent", "fresh", "one", "extra", "sixth", "expired", "archived"]) {
+    for (const [index, id] of ["expired", "sixth", "fifth", "fourth", "third", "frequent"].entries()) {
+      vi.setSystemTime(now - (index === 0 ? 8 : 7 - index) * day);
       f.store.createSession({ localSessionId: id, contextKey: "chat_id:private", agentName: "test-agent", cwd: path.join(f.root, "another"), status: "ready" });
       f.store.updateRuntimeSession(id, { runtimeKind: "codex", title: id });
     }
-    const record = (task: string, times: number, at: number) => {
-      vi.setSystemTime(at);
-      for (let i = 0; i < times; i++) f.store.audit("chat_id:private", "task_prompt_sent", { localSessionId: task, source: "cli" });
-    };
-    record("expired", 8, now - 7 * day - 1);
-    record("heavy", 40, now - 2 * day);
-    record("archived", 4, now);
-    record("frequent", 3, now - 2 * hour);
-    record("extra", 1, now - 5 * day);
-    record("sixth", 1, now - 6 * day);
-    record("one", 1, now - 6 * hour);
-    record("fresh", 1, now - hour);
-    record("hidden-acp", 10, now);
+    vi.setSystemTime(now - day);
+    f.store.updateRuntimeSession("task-a", { title: "Updated yesterday" });
+    f.store.archiveSession("task-b");
     vi.setSystemTime(now);
-    f.store.archiveSession("archived");
-    f.store.setTaskMetadata("task-a", "workspace-task-usage", "owner", JSON.stringify(Array(20).fill(now)));
-    expect((await f.get("/task?task=task-a&initial=1")).ok).toBe(true);
-    const ranked = ["frequent", "fresh", "one", "heavy", "extra"];
-    expect(await recent()).toEqual(ranked);
+    f.store.createSession({localSessionId:"new",contextKey:"workspace:new",agentName:"test-agent",cwd:f.cwd,status:"ready"});
+    f.store.updateRuntimeSession("new", { runtimeKind: "codex" });
+    for (let i = 0; i < 40; i++) f.store.audit("chat_id:private", "task_prompt_sent", { localSessionId: "frequent", source: "cli" });
+    const activity = vi.spyOn(f.store, "listTaskMessageActivity");
+    const initial = ["new", "task-a", "frequent", "third", "fourth"];
+    expect(await ids()).toEqual(initial);
     expect((await catalog()).recentMore).toBe(true);
-    expect(await recent("?recent=all")).toEqual([...ranked,"sixth"]);
+    expect(await ids("?recent=all")).toEqual([...initial, "fifth", "sixth"]);
     expect((await catalog("?recent=all")).recentMore).toBe(false);
-    expect((await rows())[0]).toMatchObject({ id: "frequent", lastUsedAt: new Date(now - 2 * hour).toISOString() });
     expect(await catalog("?recent=all&q=task-a")).toMatchObject({recent:[],recentMore:false});
     expect(await catalog("?recent=all&archived=1")).toMatchObject({recent:[],recentMore:false});
+    expect(activity).not.toHaveBeenCalled();
+    vi.setSystemTime(now + 1);
+    f.store.updateRuntimeSession("sixth", { title: "Updated now" });
+    expect(await ids()).toEqual(["sixth", ...initial.slice(0, 4)]);
     await f.post("/logout", {});
     await f.login();
-    expect(await recent()).toEqual(ranked);
-    vi.setSystemTime(now + 2 * day + 1);
+    expect(await ids()).toEqual(["sixth", ...initial.slice(0, 4)]);
+    vi.setSystemTime(now + 3 * day + 1);
     await f.login();
-    expect(await recent()).toEqual(ranked.slice(0, -1));
+    expect(await ids()).toEqual(["sixth", "new", "task-a", "frequent", "third"]);
     expect((await catalog()).recentMore).toBe(false);
   } finally { vi.useRealTimers(); }
+});
+
+test("keeps running tasks visible in chronological order without displacing newer tasks", async () => {
+  const f = await fixture();
+  await f.login();
+  const now = Date.now();
+  const ids = async (query = "") => (await (await f.get("/tasks" + query)).json()).recent.map((row: {id:string}) => row.id);
+  vi.useFakeTimers({toFake:["Date"]});
+  try {
+    vi.setSystemTime(now - 8 * 24 * 60 * 60_000);
+    f.store.updateSession("task-a", {status:"running"});
+    f.store.updateSession("hidden-acp", {status:"running"});
+    vi.setSystemTime(now - 10_000);
+    f.store.updateRuntimeSession("task-b", {lastTurnStatus:"waiting_for_approval"});
+    const newest: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      vi.setSystemTime(now - i * 1000);
+      const id = "recent-" + i;
+      newest.push(id);
+      f.store.createSession({localSessionId:id,contextKey:"workspace:"+id,agentName:"test-agent",cwd:f.cwd,status:"ready"});
+      f.store.updateRuntimeSession(id,{runtimeKind:"codex"});
+    }
+    vi.setSystemTime(now);
+    expect(await ids()).toEqual([...newest.slice(0, 5), "task-b", "task-a"]);
+    expect(await ids("?recent=all")).toEqual([...newest, "task-b", "task-a"]);
+    vi.setSystemTime(now + 1);
+    f.store.updateSession("task-a", {status:"ready"});
+    expect(await ids()).toEqual(["task-a", ...newest.slice(0, 4), "task-b"]);
+  } finally {vi.useRealTimers();}
+});
+
+test("merges external and local tasks in Recently used by update time without importing them", async () => {
+  const now = Math.floor(Date.now()/1000);
+  const f = await fixture({appServers:new Map([["desktop",{listRemoteSessions:async()=>({sessions:[
+    {id:"active-external",cwd:"/external",source:"vscode",status:"active" as const,updatedAt:123},
+    {id:"idle-external",cwd:"/external",source:"vscode",status:"idle" as const,updatedAt:now-60},
+  ]})}]])});
+  await f.login();
+  const {recent,recentMore} = await (await f.get("/tasks")).json();
+  expect(recent).toHaveLength(4);
+  expect(recentMore).toBe(false);
+  expect(recent.slice(2)).toMatchObject([{remoteId:"idle-external",external:true},{remoteId:"active-external",external:true,status:"running"}]);
+  expect(f.store.getSession(recent[2].id)).toBeUndefined();
 });
 
 test("reports the latest reply on the current branch to the task list and chat", async () => {
@@ -2651,7 +2866,7 @@ test("keeps Workspace read positions per owner and rejects stale branch or forei
   expect(await (await read(older.turnId)).json()).toEqual({ readReplyAt: stamp + 50 });
 });
 
-test("refreshes Recently used after messages, completed replies and read positions without task metadata changes", async () => {
+test("refreshes Recently used after task updates, completed replies and read position changes", async () => {
   const f = await fixture(); await f.login();
   const response = await f.get(`/events?page=${randomUUID()}`);
   const reader = response.body!.getReader();
@@ -2673,20 +2888,19 @@ test("refreshes Recently used after messages, completed replies and read positio
   };
   try {
     await nextCatalogue();
+    f.store.updateRuntimeSession("task-b", { title: "Updated task" });
     const updatedAt = f.store.getSession("task-b")?.updatedAt;
-    f.store.audit("chat_id:private", "task_prompt_sent", { localSessionId: "task-b", source: "cli" });
     await nextCatalogue();
-    expect((await (await f.get("/tasks")).json()).recent).toMatchObject([{ id: "task-b", updatedAt, lastUsedAt: expect.any(String) }]);
+    const first = async () => (await (await f.get("/tasks")).json()).recent[0];
+    expect(await first()).toMatchObject({ id: "task-b", updatedAt, title: "Updated task" });
     const completedAt = Date.now();
     const reply = createTurnViewState("task-b", "new-reply", completedAt - 100);
     f.store.saveTurnSnapshot(reply.turnId, "task-b", { ...reply, status: "completed", finalResponse: "Final answer", completedAt });
     await nextCatalogue();
-    expect((await (await f.get("/tasks")).json()).recent).toMatchObject([
-      { id: "task-b", updatedAt, latestReply: { id: reply.turnId, completedAt } },
-    ]);
+    expect(await first()).toMatchObject({ id: "task-b", updatedAt, latestReply: { id: reply.turnId, completedAt } });
     expect((await f.post("/task-reply/read", { task: "task-b", turn: reply.turnId })).status).toBe(200);
     await nextCatalogue();
-    expect((await (await f.get("/tasks")).json()).recent).toMatchObject([{ id: "task-b", updatedAt, readReplyAt: completedAt }]);
+    expect(await first()).toMatchObject({ id: "task-b", updatedAt, readReplyAt: completedAt });
   } finally { await reader.cancel(); }
 }, 12_000);
 
@@ -3076,10 +3290,10 @@ test("keeps the task Prompt preview across standalone TraeX notifications", asyn
     const focused = await (await f.post("/focus", { page, task, generation: 1 })).json();
     expect(focused).toMatchObject({ head: "second-notice", headStatus: "running", task: expected });
     expect(focused.turns.map((turn: { id: string }) => turn.id)).toEqual(["original", "first-notice", "second-notice"]);
-    expect(focused.turns[1]).toMatchObject({ answer: { html: "<p>通知回复</p>\n" } });
+    expect(focused.turns[1]).toMatchObject({ answer: { text: "通知回复" } });
     expect(focused.turns[2].prompt).toBeUndefined();
     const firstList = await (await f.get("/tasks")).json();
-    expect(firstList.recent).toMatchObject([{ id: task, status: "running", ...expected }]);
+    expect(firstList.recent).toContainEqual(expect.objectContaining({ id: task, status: "running", ...expected }));
     const project = encodeURIComponent(focused.task.project.id);
     const readRow = async () => (await (await f.get(`/tasks?project=${project}`)).json()).items.find((row: { id: string }) => row.id === task);
     expect(await readRow()).toMatchObject({ status: "running", ...expected });

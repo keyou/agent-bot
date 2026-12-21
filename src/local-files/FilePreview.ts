@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { readWorkspaceAsset } from "./WorkspacePage.js";
 
 export const VIDEO_CONTENT_TYPES = new Map([
   [".mp4", "video/mp4"], [".m4v", "video/mp4"], [".webm", "video/webm"],
@@ -11,10 +12,7 @@ export const VIDEO_CONTENT_TYPES = new Map([
 export const ZIP_EXTENSIONS = [".zip", ".zipx", ".whl", ".egg", ".pyz", ".jar", ".war", ".ear", ".apk", ".aab", ".aar", ".ipa",
   ".xpi", ".vsix", ".nupkg", ".epub", ".cbz", ".kmz", ".odt", ".ods", ".odp", ".docx", ".xlsx", ".pptx", ".npz"];
 
-export const FILE_PREVIEW_SCRIPT = `\nconst workspaceVideoTypes = new Map(${JSON.stringify([...VIDEO_CONTENT_TYPES])});
-const workspaceZipExtensions = new Set(${JSON.stringify(ZIP_EXTENSIONS)});\n`
-  + fs.readFileSync(new URL("../../assets/archive-preview.js", import.meta.url), "utf8") + "\n"
-  + fs.readFileSync(new URL("../../assets/file-preview.js", import.meta.url), "utf8") + "\n";
+export const FILE_PREVIEW_SCRIPT = readWorkspaceAsset("assets/preview.js").toString("utf8") + "\n";
 export const FILE_PREVIEW_CSS = fs.readFileSync(new URL("../../assets/file-preview.css", import.meta.url), "utf8");
 
 export function hasZipSignature(bytes: Buffer): boolean {

@@ -1,10 +1,16 @@
+import fs from "node:fs";
 import { webcrypto } from "node:crypto";
 import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, expect, test, vi } from "vitest";
-import { terminalPage, TERMINAL_SCRIPT } from "../../src/terminal/TerminalPage.js";
+import { terminalPage } from "../../src/terminal/TerminalPage.js";
+import { reconnectDelay, retryAfterMs } from '../../src/protocol/RetryPolicy.js';
 
+const prepare = fs.readFileSync(new URL("../../web/terminal-bootstrap.js", import.meta.url), "utf8").replace("export function", "function")
+  + ';prepareTerminal(JSON.parse(document.getElementById("terminal-bootstrap").textContent));';
+const TERMINAL_SCRIPT = fs.readFileSync(new URL("../../web/terminal-controller.js", import.meta.url), "utf8").replace(/^import .*;\r?\n/gmu, '').replace("export function", "function")
+  + ';mountTerminal({Terminal, FitAddon: FitAddon.FitAddon, workspaceClient:{fetch,socket:(url)=>new WebSocket(url)}});';
 const { Terminal: Xterm } = createRequire(import.meta.url)("@xterm/xterm") as typeof import("@xterm/xterm");
 const terminals: InstanceType<typeof Xterm>[] = [];
 afterEach(() => { for (const term of terminals.splice(0)) term.dispose(); vi.useRealTimers(); });
@@ -37,7 +43,7 @@ test("the embedded Workspace terminal forwards file and command search shortcuts
   expect(f.parentMessage).toHaveBeenCalledTimes(2);
 });
 
-test("a Workspace terminal connects on an explicit same-origin launch without a password prompt", async () => {
+test("a Workspace terminal connects directly on an explicit same-origin launch and checks saved grants on reconnect", async () => {
   const origin = "https://preview.example";
   const f = page(false, origin, undefined, false, false, undefined, false, true, true);
   expect(f.document.getElementById("password")).toBeNull();
@@ -52,14 +58,16 @@ test("a Workspace terminal connects on an explicit same-origin launch without a 
   expect(f.fetch).not.toHaveBeenCalled();
   launch(true, true); launch(true, true);
   await vi.waitFor(() => expect(f.sockets).toHaveLength(1));
-  const starts = f.fetch.mock.calls.filter(([url]) => url.endsWith("/request"));
-  expect(starts).toHaveLength(1);
-  expect(starts[0]![1]?.credentials).toBe("same-origin");
-  expect(JSON.parse(starts[0]![1]?.body as string)).not.toHaveProperty("password");
+  expect(f.fetch.mock.calls.map(([url]) => url.split("/").at(-1))).toEqual(["request"]);
+  expect(f.fetch.mock.calls[0]![1]?.credentials).toBe("same-origin");
+  expect(JSON.parse(f.fetch.mock.calls[0]![1]?.body as string)).not.toHaveProperty("password");
   f.sockets[0]!.receive({ type: "ready", cwd: "/project" });
   expect(f.document.body.classList.contains("connected")).toBe(true);
   expect(f.instances[0]?.options.fontFamily).toContain("monospace");
-  f.sockets[0]!.receive({ type: "exit", clear: true, message: "工作台会话已失效，终端已关闭。" });
+  f.event("offline"); f.event("online");
+  await vi.waitFor(() => expect(f.sockets).toHaveLength(2));
+  expect(f.fetch.mock.calls.map(([url]) => url.split("/").at(-1))).toEqual(["request", "status"]);
+  f.sockets[1]!.receive({ type: "exit", clear: true, message: "工作台会话已失效，终端已关闭。" });
   expect(f.document.body.classList.contains("connected")).toBe(false);
   expect(f.stored.has(f.key)).toBe(false);
   f.event("pagehide");
@@ -81,29 +89,36 @@ test("closing an embedded Workspace terminal during launch releases its grant wi
   expect(f.sockets).toHaveLength(0);
 });
 
-test("empty passwords do not request a terminal and Enter submits the entered password", async () => {
+test("local terminal launch needs no password and never persists account credentials", async () => {
   const f = page();
-  const input = f.document.querySelector<HTMLInputElement>("#password")!;
-  expect(input.getAttribute("type")).toBe("password");
-  expect(input.getAttribute("autocomplete")).toBe("current-password");
-  input.value = "";
+  expect(f.document.querySelector("#password")).toBeNull();
   f.document.getElementById("welcome-connect")!.click();
-  expect(f.fetch).not.toHaveBeenCalled();
-  expect(f.document.getElementById("status")!.textContent).toBe("请输入终端密码");
-  input.value = "entered-secret";
-  input.dispatchEvent(Object.assign(new f.document.defaultView!.Event("keydown"), { key: "Enter" }));
   await vi.waitFor(() => expect(f.sockets).toHaveLength(1));
-  expect(JSON.parse(f.fetch.mock.calls[0]![1]!.body as string).password).toBe("entered-secret");
-  expect(f.stored.get(f.key)).not.toContain("entered-secret");
+  expect(JSON.parse(f.fetch.mock.calls[0]![1]!.body as string)).not.toHaveProperty("password");
   f.event("pagehide");
 });
 
-test("wrong passwords display the server error without saving a grant or automatically retrying", async () => {
+test('terminal recovery honors server cooldown across visibility changes without replaying input', async () => {
+  vi.useFakeTimers(); const f = page(true);
+  await vi.advanceTimersByTimeAsync(0); const first = f.sockets[0]!; first.receive({type:'ready',cwd:'/project'});
+  f.input('once'); expect(first.send.mock.calls.filter(([value]) => JSON.parse(value as string).type === 'input')).toHaveLength(1);
+  f.fetch.mockResolvedValueOnce({ok:false,status:503,headers:new Headers({'retry-after':'10'}),json:async()=>({error:'busy'})});
+  first.onclose?.({code:1006}); await vi.advanceTimersByTimeAsync(2000);
+  expect(f.fetch).toHaveBeenCalledTimes(2);
+  f.visibility(true); f.visibility(false); f.event('online');
+  await vi.advanceTimersByTimeAsync(13_999); expect(f.fetch).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(1); expect(f.sockets).toHaveLength(2);
+  f.sockets[1]!.receive({type:'ready',cwd:'/project'});
+  expect(f.sockets[1]!.send.mock.calls.filter(([value]) => JSON.parse(value as string).type === 'input')).toHaveLength(0);
+  f.event('pagehide');
+});
+
+test("revoked sessions display the server error without saving a grant or automatically retrying", async () => {
   vi.useFakeTimers(); const f = page();
-  f.fetch.mockImplementationOnce(async () => ({ ok: false, status: 401, json: async () => ({ error: "终端密码错误，请重新输入。" }) }));
+  f.fetch.mockImplementationOnce(async () => ({ ok: false, status: 401, json: async () => ({ error: "工作台会话已失效，请重新登录。" }) }));
   f.document.getElementById("welcome-connect")!.click();
   await vi.advanceTimersByTimeAsync(60_000);
-  expect(f.document.getElementById("status")!.textContent).toContain("终端密码错误");
+  expect(f.document.getElementById("status")!.textContent).toContain("工作台会话已失效");
   expect(f.fetch).toHaveBeenCalledOnce(); expect(f.stored.has(f.key)).toBe(false); expect(f.sockets).toHaveLength(0);
   f.event("pagehide");
 });
@@ -134,8 +149,7 @@ test.each([
 function page(saved = false, origin = "https://preview.example", pathname = "/proxy/terminal/A7k2M9qR", recovery = false, autoResume = false,
   requestFailure?: { status: number; error: string }, defaultPassword = false, embedded = false, workspace = false) {
   const base = "/proxy/terminal";
-  const { document } = parseHTML(terminalPage(base, recovery, autoResume, defaultPassword, workspace));
-  if (!defaultPassword && !workspace) document.querySelector<HTMLInputElement>("#password")!.value = "test-password";
+  const { document } = parseHTML(terminalPage(base, recovery, autoResume, workspace));
   const windowEvents = new Map<string, (event?: unknown) => void>();
   const documentEvents = new Map<string, () => void>();
   document.addEventListener = ((name: string, listener: () => void) => { documentEvents.set(name, listener); }) as typeof document.addEventListener;
@@ -143,7 +157,7 @@ function page(saved = false, origin = "https://preview.example", pathname = "/pr
   const key = "agentbot-terminal:" + pathname;
   if (saved) stored.set(key, JSON.stringify({ requestId: "saved", browserKey: "a".repeat(64) }));
   const sessionStorage = { getItem: (key: string) => stored.get(key), setItem: (key: string, value: string) => stored.set(key, value), removeItem: (key: string) => stored.delete(key) };
-  const fetch = vi.fn(async (url: string, _options?: RequestInit): Promise<{ ok: boolean; status?: number; json(): Promise<unknown> }> => {
+  const fetch = vi.fn(async (url: string, _options?: RequestInit): Promise<{ ok: boolean; status?: number; headers?: Headers; json(): Promise<unknown> }> => {
     if (url.endsWith("/request") && requestFailure) return { ok: false, status: requestFailure.status, json: async () => ({ error: requestFailure.error }) };
     return { ok: true, json: async () => url.endsWith("/request") ? { requestId: "request", code: "123456" } : { state: "approved" } };
   });
@@ -175,14 +189,22 @@ function page(saved = false, origin = "https://preview.example", pathname = "/pr
     onResize(listener: typeof onResize) { onResize = listener; }
   }
   const confirm = vi.fn((_message: string) => true);
-  const browserWindow: { parent?: unknown; agentbotCloseWorkspaceTerminal?: () => Promise<void>; isSecureContext: boolean; addEventListener(name: string, listener: (event?: unknown) => void): void } = { isSecureContext: origin.startsWith("https:"), addEventListener: (name, listener) => { windowEvents.set(name, listener); } };
+  const browserWindow: { parent?: unknown; agentbotCloseWorkspaceTerminal?: () => Promise<void>; isSecureContext: boolean; addEventListener(name: string, listener: (event?: unknown) => void): void; removeEventListener(name: string, listener: (event?: unknown) => void): void; dispatchEvent(event: Event): void } = {
+    isSecureContext: origin.startsWith("https:"),
+    addEventListener: (name, listener) => { windowEvents.set(name, listener); },
+    removeEventListener: (name, listener) => { if (windowEvents.get(name) === listener) windowEvents.delete(name); },
+    dispatchEvent: event => { windowEvents.get(event.type)?.(event); },
+  };
   const parentMessage = vi.fn();
   browserWindow.parent = embedded ? { postMessage: parentMessage } : browserWindow;
+  const ready = runInNewContext(prepare, { document, window: browserWindow, location: { origin }, MessageEvent });
   runInNewContext(TERMINAL_SCRIPT, { document, window: browserWindow,
     location: { pathname, origin, protocol: new URL(origin).protocol },
-    sessionStorage, crypto: webcrypto, fetch, URL, WebSocket: Socket, Terminal,
+    sessionStorage, crypto: webcrypto, fetch: async (url: string, options?: RequestInit) => ({headers: new Headers(), ...await fetch(url, options)}), URL, WebSocket: Socket, Terminal,
     FitAddon: { FitAddon: class { fit() {} } }, ResizeObserver: class { observe() {} disconnect() {} },
-    setTimeout, clearTimeout, AbortController, confirm });
+    setTimeout, clearTimeout, AbortController, confirm, Date, retryAfterMs,
+    reconnectDelay: (attempt: number, delay?: number) => reconnectDelay(attempt, delay, () => 0) });
+  ready();
   return { document, fetch, sockets, stored, key, write, reset, instances, keyHandlers, confirm, select: (text: string) => { selection = text; },
     parent: browserWindow.parent, parentMessage, closeWorkspaceTerminal: browserWindow.agentbotCloseWorkspaceTerminal,
     message: (event: unknown) => windowEvents.get("message")?.(event),
@@ -192,15 +214,14 @@ function page(saved = false, origin = "https://preview.example", pathname = "/pr
   };
 }
 
-test.each(["connect", "welcome-connect"])("%s submits the password, streams input and closes independently", async (buttonId) => {
+test.each(["connect", "welcome-connect"])("%s requests a local grant, streams input and closes independently", async (buttonId) => {
   const f = page();
   expect(f.document.querySelector("footer")).toBeNull();
   expect(f.document.getElementById("close")!.title).toContain("后台空闲或网页断开 30 分钟后关闭");
   expect(f.fetch).not.toHaveBeenCalled();
   f.document.getElementById(buttonId)!.click();
   await vi.waitFor(() => expect(f.sockets).toHaveLength(1));
-  expect(JSON.parse(f.fetch.mock.calls[0]![1]!.body as string).password).toBe("test-password");
-  expect(f.document.querySelector<HTMLInputElement>("#password")!.value).toBe("");
+  expect(JSON.parse(f.fetch.mock.calls[0]![1]!.body as string)).not.toHaveProperty("password");
   expect(f.stored.get(f.key)).not.toContain("test-password");
   expect(f.document.getElementById("code")).toBeNull();
   const ws = f.sockets[0]!; ws.onopen?.();
@@ -284,7 +305,7 @@ test("reconnecting reattaches the clipboard handler and stale input cannot reach
   f.event("pagehide");
 });
 
-test("welcome and header actions share their pending state and cannot duplicate password requests", async () => {
+test("welcome and header actions share their pending state and cannot duplicate launch requests", async () => {
   vi.useFakeTimers(); const f = page();
   const header = f.document.getElementById("connect")!;
   const welcome = f.document.querySelector<HTMLButtonElement>("#welcome #welcome-connect")!;
@@ -302,7 +323,6 @@ test("welcome and header actions share their pending state and cannot duplicate 
     expect(button.textContent).toBe("重新连接");
     expect(button.hasAttribute("disabled")).toBe(true);
   }
-  expect(f.document.querySelector<HTMLInputElement>("#password")!.value).toBe("");
   expect(f.sockets).toHaveLength(1);
   expect(f.fetch.mock.calls.filter(([url]) => url.endsWith("/request"))).toHaveLength(1);
   f.event("pagehide");
@@ -360,7 +380,7 @@ test("a hung status request times out then reconnects without duplicate approval
   f.document.getElementById("connect")!.click();
   await vi.advanceTimersByTimeAsync(10_000);
   expect(f.document.getElementById("status")!.textContent).toContain("请求超时");
-  await vi.advanceTimersByTimeAsync(1000);
+  await vi.advanceTimersByTimeAsync(2000);
   expect(f.sockets).toHaveLength(1);
   expect(f.fetch.mock.calls.filter(([url]) => url.endsWith("/request"))).toHaveLength(1);
   f.event("pagehide");
@@ -378,7 +398,7 @@ test("offline and stalled WebSocket retries are single-flight and never re-reque
   expect(f.sockets).toHaveLength(2);
   await vi.advanceTimersByTimeAsync(15_000);
   expect(f.document.getElementById("status")!.textContent).toContain("WebSocket 连接超时");
-  await vi.advanceTimersByTimeAsync(1000);
+  await vi.advanceTimersByTimeAsync(2000);
   expect(f.sockets).toHaveLength(3);
   expect(f.fetch.mock.calls.every(([url]) => url.endsWith("/status"))).toBe(true);
   f.event("pagehide");
@@ -397,6 +417,7 @@ test.each(["connect", "welcome-connect"])("manual reconnect via %s preserves the
   expect(f.document.getElementById("status")!.textContent).toContain("已连接");
   ws.onclose?.({ code: 1006 });
   f.document.getElementById(buttonId)!.click(); await vi.advanceTimersByTimeAsync(0);
+  expect(f.sockets).toHaveLength(1); await vi.advanceTimersByTimeAsync(2000);
   expect(f.sockets).toHaveLength(2);
   expect(f.fetch.mock.calls.filter(([url]) => url.endsWith("/request"))).toHaveLength(1);
   expect(f.fetch.mock.calls.some(([url]) => url.endsWith("/close"))).toBe(false);
@@ -552,14 +573,14 @@ test("a query split at the replay/live boundary is answered only when its live s
   f.event("pagehide");
 });
 
-test("server-selected recovery mode requests password access to the exact terminal", async () => {
+test("server-selected recovery mode requests access to the exact terminal", async () => {
   const pathname = "/proxy/terminal/B8j3N2pS";
   const f = page(false, "https://preview.example", pathname, true);
   expect(f.document.querySelector("#welcome h1")!.textContent).toBe("恢复已有终端");
   expect(f.document.getElementById("connect")!.textContent).toBe("恢复连接");
   expect(f.document.getElementById("welcome-connect")!.textContent).toBe("恢复连接");
   expect(f.document.getElementById("close")!.title).toContain("原会话的终端管理卡");
-  expect(f.document.getElementById("welcome")!.textContent).toContain("终端密码");
+  expect(f.document.querySelector("#password")).toBeNull();
   expect(f.fetch).not.toHaveBeenCalled();
   f.document.getElementById("welcome-connect")!.click();
   await vi.waitFor(() => expect(f.sockets).toHaveLength(1));
@@ -618,37 +639,17 @@ test("close-button help replaces the footer and cancelling closure preserves the
   expect(f.fetch.mock.calls.filter(([url]) => url.endsWith("/close"))).toHaveLength(1);
 });
 
-test("the default password is prefilled and connects exactly once after a five-second countdown", async () => {
+test("opening a standalone terminal waits for a deliberate connect action", async () => {
   vi.useFakeTimers(); const f = page(false, undefined, undefined, false, false, undefined, true);
-  expect(f.document.querySelector<HTMLInputElement>("#password")!.value).toBe("123456");
-  expect(f.document.getElementById("password-hint")!.textContent).toContain("/setting → 高级 → 工作台 / 终端密码");
-  expect(f.document.getElementById("status")!.textContent).toContain("5 秒后自动连接");
-  await vi.advanceTimersByTimeAsync(1000);
-  expect(f.document.getElementById("status")!.textContent).toContain("4 秒后自动连接");
-  await vi.advanceTimersByTimeAsync(3999); expect(f.fetch).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(1);
-  expect(f.sockets).toHaveLength(1);
-  expect(JSON.parse(f.fetch.mock.calls[0]![1]!.body as string).password).toBe("123456");
-  expect(f.document.querySelector<HTMLInputElement>("#password")!.value).toBe("");
-  expect(f.stored.get(f.key)).not.toContain("123456");
-  await vi.advanceTimersByTimeAsync(5000);
-  expect(f.fetch.mock.calls.filter(([url]) => url.endsWith("/request"))).toHaveLength(1);
-  f.event("pagehide");
+  expect(f.document.querySelector("#password")).toBeNull();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.fetch).not.toHaveBeenCalled();
+  f.document.getElementById("welcome-connect")!.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.sockets).toHaveLength(1); f.event("pagehide");
 });
 
-test("editing the default password cancels auto-connect and preserves manual login", async () => {
-  vi.useFakeTimers(); const f = page(false, undefined, undefined, false, false, undefined, true);
-  await vi.advanceTimersByTimeAsync(2000);
-  const input = f.document.querySelector<HTMLInputElement>("#password")!; input.value = "edited-password";
-  input.dispatchEvent(new f.document.defaultView!.Event("input"));
-  await vi.advanceTimersByTimeAsync(10_000);
-  expect(f.fetch).not.toHaveBeenCalled(); expect(f.document.getElementById("status")!.textContent).toBe("已取消自动连接");
-  f.document.getElementById("welcome-connect")!.click(); await vi.advanceTimersByTimeAsync(0);
-  expect(JSON.parse(f.fetch.mock.calls[0]![1]!.body as string).password).toBe("edited-password");
-  f.event("pagehide");
-});
-
-test.each(["connect", "welcome-connect"])("manual %s cancels the countdown without a duplicate login", async (buttonId) => {
+test.each(["connect", "welcome-connect"])("manual %s creates only one local grant", async (buttonId) => {
   vi.useFakeTimers(); const f = page(false, undefined, undefined, false, false, undefined, true);
   await vi.advanceTimersByTimeAsync(2000); f.document.getElementById(buttonId)!.click();
   await vi.advanceTimersByTimeAsync(10_000);
@@ -656,7 +657,7 @@ test.each(["connect", "welcome-connect"])("manual %s cancels the countdown witho
   expect(f.sockets).toHaveLength(1); f.event("pagehide");
 });
 
-test.each(["pagehide", "offline", "hidden"])("%s cancels countdown and returning never creates a delayed Shell", async (event) => {
+test.each(["pagehide", "offline", "hidden"])("%s and returning never creates an unsolicited Shell", async (event) => {
   vi.useFakeTimers(); const f = page(false, undefined, undefined, false, false, undefined, true);
   await vi.advanceTimersByTimeAsync(2000);
   if (event === "hidden") f.visibility(true); else f.event(event);
@@ -664,14 +665,6 @@ test.each(["pagehide", "offline", "hidden"])("%s cancels countdown and returning
   if (event === "hidden") f.visibility(false); else f.event(event === "offline" ? "online" : "pageshow");
   await vi.advanceTimersByTimeAsync(10_000);
   expect(f.fetch).not.toHaveBeenCalled(); expect(f.sockets).toHaveLength(0); f.event("pagehide");
-});
-
-test("a password changed before automatic login reports the error without retrying", async () => {
-  vi.useFakeTimers();
-  const f = page(false, undefined, undefined, false, false, { status: 401, error: "终端密码错误，请重新输入。" }, true);
-  await vi.advanceTimersByTimeAsync(60_000);
-  expect(f.document.getElementById("status")!.textContent).toContain("终端密码错误");
-  expect(f.fetch).toHaveBeenCalledOnce(); expect(f.sockets).toHaveLength(0); f.event("pagehide");
 });
 
 test.each(["saved", "running-recovery"])("%s connects immediately without a default-password countdown", async (mode) => {

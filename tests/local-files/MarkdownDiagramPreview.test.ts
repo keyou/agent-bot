@@ -1,3 +1,4 @@
+import { browserStream } from "./BrowserStream.js";
 /// <reference lib="dom" />
 import fs from "node:fs";
 import os from "node:os";
@@ -6,6 +7,9 @@ import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
+import { renderBrowserPage } from "./BrowserDocument.js";
+import { renderFileDocument } from "../../src/rendering/FileDocument.js";
+import type { ViewerDocument } from "../../src/protocol/WorkspaceContent.js";
 
 const directories: string[] = [];
 const servers: LocalFileViewerServer[] = [];
@@ -34,7 +38,7 @@ async function fixture(sources: string[], extension = ".md", basePath = "") {
   const pages: string[] = [];
   for (const source of sources) {
     fs.writeFileSync(filePath, source);
-    pages.push(await (await fetch(url)).text());
+    pages.push(renderBrowserPage(await (await fetch(url)).text()));
   }
   const script = await (await fetch(new URL(basePath + "/assets/viewer.js", url))).text();
   return { pages, script, url, filePath };
@@ -46,13 +50,10 @@ function client(pages: string[], script: string, options: { invalid?: boolean; l
   const render = vi.fn(async (_id: string, _source: string) => ({ svg: '<svg viewBox="0 0 300 100"><text>Rendered</text></svg>' }));
   if (options.invalid) render.mockRejectedValueOnce(new Error("Syntax error"));
   const initialize = vi.fn();
-  const window = { mermaid: { render, initialize }, location: { hash: "" }, scrollX: 0, scrollY: 0,
+  document.querySelector('script[src]')!.setAttribute('src', 'https://viewer.test/assets/viewer.js');
+  const window = { mermaid: { render, initialize }, location: new URL(document.body.dataset.eventsUrl!), scrollX: 0, scrollY: 0,
     innerHeight: 600, scrollTo: vi.fn(), addEventListener: vi.fn() };
-  const listeners = new Map<string, (event: { data: string }) => void>();
-  class EventSource {
-    close() {}
-    addEventListener(name: string, callback: (event: { data: string }) => void) { listeners.set(name, callback); }
-  }
+  const network = browserStream("https://viewer.test/");
   const append = document.head.appendChild.bind(document.head);
   const loads = vi.spyOn(document.head, "appendChild").mockImplementation((node) => {
     const result = append(node);
@@ -61,13 +62,14 @@ function client(pages: string[], script: string, options: { invalid?: boolean; l
     }
     return result;
   });
-  runInNewContext(script, { document, window, EventSource, setTimeout, clearTimeout,
-    requestAnimationFrame: (fn: () => void) => fn() });
+  runInNewContext(script, Object.assign(window, { ...network.globals, self: window, URL,
+    TextEncoder, TextDecoder, atob, btoa, AbortController, document, window, setTimeout, clearTimeout,
+    requestAnimationFrame: (fn: () => void) => fn() }));
   const blocks = () => Array.from(document.querySelectorAll<HTMLElement>("[data-diagram]"));
   const click = (selector: string) => document.querySelector<HTMLElement>(selector)!.click();
   const update = (index: number) => {
     const next = parseHTML(pages[index]!).document;
-    listeners.get("update")!({ data: JSON.stringify({
+    network.emit("update", { data: JSON.stringify({
       content: next.querySelector("#viewer-content")!.innerHTML,
       metadata: next.querySelector("#viewer-metadata")!.innerHTML,
       viewMode: "markdown",
@@ -181,6 +183,7 @@ describe("Markdown file diagrams", () => {
     expect(c.blocks()).toHaveLength(1);
     expect(c.render).toHaveBeenCalledOnce();
     c.update(2);
+    await c.flush();
     expect(c.blocks()).toHaveLength(0);
     expect(c.document.querySelector("#viewer-content")?.textContent).toContain("Removed diagram");
   });
@@ -243,7 +246,7 @@ describe("Markdown file diagrams", () => {
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
       let buffered = "";
-      const next = async (): Promise<{ content: string; viewMode: string }> => {
+      const next = async (): Promise<ViewerDocument> => {
         while (true) {
           const boundary = buffered.indexOf("\n\n");
           if (boundary >= 0) {
@@ -256,11 +259,11 @@ describe("Markdown file diagrams", () => {
           }
         }
       };
-      expect((await next()).content).not.toContain("data-diagram");
+      expect(renderFileDocument((await next()).document)).not.toContain("data-diagram");
       fs.writeFileSync(f.filePath, fence());
       const update = await next();
       expect(update.viewMode).toBe("markdown");
-      expect(update.content).toContain('data-diagram-mode="preview"');
+      expect(renderFileDocument(update.document)).toContain('data-diagram-mode="preview"');
     } finally { abort.abort(); }
   }, 10_000);
 });

@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
-import { type DiffLine, renderDiffRows } from "./GitDiffPreview.js";
+import type { DiffRow as DiffLine, DiffRowsDocument } from "../protocol/WorkspaceContent.js";
 import { inlineDiff } from "./InlineDiff.js";
-import { highlightTextLines } from "./PreviewSyntaxHighlight.js";
 import { createWorkspaceDiff, WorkspaceError } from "./WorkspaceFiles.js";
 import type { WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
 import type { WorkspaceFindOptions } from "./WorkspaceFindPattern.js";
@@ -128,7 +127,7 @@ export class WorkspaceDiffPreview {
     });
   }
 
-  render(file: string, view: View, emptyNotice?: string) {
+  document(file: string, view: View, emptyNotice?: string) {
     const {blocks,extra} = layout(this.edits,view.diffOpen ? view.diffOpen === "1" : view.diffStyle !== "file",view.diffFolds);
     const total = this.after.length + extra;
     const target = view.diffTarget ? locate(blocks,view.diffTarget) : view.diffRow ?? blocks[0]?.[4] ?? 1;
@@ -167,9 +166,6 @@ export class WorkspaceDiffPreview {
     const end = last === total ? last : last - Math.min(OVERLAP,Math.floor(trailing.length / 2));
     const range: WorkspaceSourceRange = {start,end,total:Math.max(total,1),contextStart:first,contextEnd:last,
       previous:start > 1 ? start - 1 : undefined,next:end < total ? end + 1 : undefined};
-    const highlight = (kind: "deletion" | "addition") =>
-      highlightTextLines(rows.filter(row => row.kind !== kind).map(row => row.text).join("\n"),file);
-    const after = highlight("deletion"), before = rows.some(row => row.kind === "deletion") ? highlight("addition") : [];
     // Edits are immutable for this revision. Retain only the current window for overlapping pages and fold changes.
     const currentChanges = new Map<number, ReturnType<typeof inlineDiff>>();
     for (const [old, removed, line, added, row, visible] of blocks) {
@@ -185,16 +181,12 @@ export class WorkspaceDiffPreview {
       }
     }
     this.inlineChanges = currentChanges;
-    let l = 0, r = 0;
-    const html = renderDiffRows(rows,Math.max(2,String(this.before.length).length),Math.max(2,String(this.after.length).length),"Git diff",row => {
-      const left = row.oldNumber ? before[l++] : undefined;
-      return row.newNumber ? after[r++] : left;
-    });
     const notices = [];
     if (!blocks.length) notices.push(emptyNotice ?? "这个范围内没有内容差异。");
     if (clipped) notices.push("当前分段中的超长行仅显示开头部分。");
-    const notice = notices.map(message => '<div class="workspace-notice">' + message + "</div>").join("");
-    return {html:notice + html,sourceRange:range,diffWindow:{revision:this.revision,blocks,center}};
+    const document: DiffRowsDocument = { kind: "diff-rows", rows, path: file,
+      oldNumberWidth: Math.max(2, String(this.before.length).length), newNumberWidth: Math.max(2, String(this.after.length).length), notices };
+    return {document,sourceRange:range,diffWindow:{revision:this.revision,blocks,center}};
   }
 
   async find(query: string, page: number, signal: AbortSignal, options: WorkspaceFindOptions, target?: string, column?: number) {

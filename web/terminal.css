@@ -1,0 +1,13 @@
+
+#welcome-connect{padding:10px 20px;font:inherit}
+#welcome{width:100%}.password-row{display:flex;gap:12px;margin-top:8px;max-width:440px}#password{min-width:0;flex:1;background:#191f2b;border:1px solid #415775;border-radius:6px;padding:10px 12px;color:inherit;font:inherit}#password:focus{outline:2px solid #84c1ff;outline-offset:2px}
+:root{color-scheme:dark;font:14px system-ui,sans-serif;background:#10141b;color:#dbe4f1}*{box-sizing:border-box}body{margin:0;height:100dvh;display:flex;flex-direction:column}header{display:flex;gap:12px;align-items:center;padding:12px 18px;background:#191f2b;border-bottom:1px solid #303a4d;flex-wrap:wrap}header strong{font-size:17px}header strong span{font-weight:400;color:#9aacc7}#status{flex:1;color:#adbfdb;font-size:13px}button{background:#25334a;border:1px solid #415775;border-radius:7px;padding:8px 12px;color:#e5efff;cursor:pointer}button:hover{background:#304661}button:disabled{opacity:.45;cursor:default}#close{border-color:#86505a}#welcome{margin:40px auto;max-width:780px;padding:0 24px;line-height:1.8}h1{font-size:25px}#terminal{flex:1;min-height:0;padding:12px 14px;display:none}.xterm{height:100%}body.connected #welcome{display:none}body.connected #terminal{display:block}
+@media(max-width:650px){header{padding:4px 6px;gap:6px;flex-shrink:0}header strong{display:none}#status{flex:0 0 100%;min-width:0;font-size:12px;line-height:1.4;overflow-wrap:anywhere}#status:has(.terminal-directory){flex:1}.terminal-directory{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}header button{flex-shrink:0;min-height:44px;padding:6px 8px;font-size:12px}#terminal{padding:6px}}
+body[data-workspace=true]{overflow:hidden}body[data-workspace=true] #terminal{display:block;min-width:0;padding:5px 5px 5px 8px;overflow:hidden;outline:none;font:13px/1.5 ui-monospace,"Cascadia Mono",Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+body[data-workspace=true] .xterm-scrollable-element > .scrollbar.vertical > .slider{background:transparent}
+body[data-workspace=true] .xterm-scrollable-element > .scrollbar.vertical > .slider::after{content:"";position:absolute;inset:0 1px 0 auto;width:4px;border-radius:4px;background-color:var(--workspace-scrollbar,rgb(162 165 174 / 38%));transition:width .12s ease;pointer-events:none}
+body[data-workspace=true] .xterm-scrollable-element > .scrollbar.vertical:is(:hover,.active) > .slider::after,
+body[data-workspace=true] .xterm-scrollable-element > .scrollbar.vertical > .slider.active::after{width:8px}
+.terminal-mount{height:100%;min-width:0}
+/* xterm uses its own scrollbar. Keep the backing viewport transparent below the last full row. */
+.terminal-mount .xterm-viewport{overflow:hidden;background:transparent}

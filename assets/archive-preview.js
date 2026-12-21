@@ -1,3 +1,4 @@
+import { FilePreview } from "./file-preview.js";
 class ArchivePreview {
   static script = document.currentScript?.src;
   static library() {
@@ -171,3 +172,5 @@ class ArchivePreview {
     }
   }
 }
+
+export { ArchivePreview };

@@ -1,3 +1,5 @@
+import { browserStream } from "./BrowserStream.js";
+import { renderBrowserPage } from "./BrowserDocument.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,7 +7,7 @@ import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
-import { renderTurnPreviewPage, renderTurnPreviewSnapshot, TURN_PREVIEW_CLIENT_SCRIPT } from "../../src/local-files/TurnPreviewPage.js";
+import { renderTurnPreviewPage, renderTurnPreviewSnapshot, TURN_PREVIEW_CLIENT_SCRIPT } from "./TurnPresentation.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
 
 const flow = 'flowchart LR\n  A[开始] --> B{通过?}\n  B -->|是| C[完成]\n';
@@ -27,13 +29,9 @@ function client(initial = state(), render = vi.fn(async (_id: string, _source: s
 })), libraryFails = false) {
   vi.useFakeTimers();
   const { document } = parseHTML(renderTurnPreviewPage({ state: initial, eventsUrl: "/events", scriptPath: "/client.js", diagramScriptPath: "/assets/mermaid.js" }));
-  const listeners = new Map<string, (event: { data: string }) => void>();
-  class EventSource {
-    close() {}
-    addEventListener(name: string, callback: (event: { data: string }) => void) { listeners.set(name, callback); }
-  }
+  const network = browserStream("https://viewer.test/turn");
   const initialize = vi.fn();
-  const window = { mermaid: { initialize, render }, scrollY: 0, innerHeight: 700, scrollTo: vi.fn(), addEventListener: vi.fn() };
+  const window = { location: new URL("https://viewer.test/turn"), mermaid: { initialize, render }, scrollY: 0, innerHeight: 700, scrollTo: vi.fn(), addEventListener: vi.fn() };
   const append = document.head.appendChild.bind(document.head);
   const loads = vi.spyOn(document.head, "appendChild").mockImplementation((node) => {
     const appended = append(node);
@@ -42,11 +40,12 @@ function client(initial = state(), render = vi.fn(async (_id: string, _source: s
     }
     return appended;
   });
-  runInNewContext(TURN_PREVIEW_CLIENT_SCRIPT, { document, window, EventSource, setInterval: vi.fn(),
-    setTimeout, clearTimeout, requestAnimationFrame: (fn: () => void) => fn() });
+  runInNewContext(TURN_PREVIEW_CLIENT_SCRIPT, Object.assign(window, { ...network.globals, self: window,
+    URL, TextEncoder, TextDecoder, atob, btoa, AbortController, document, window, setInterval: vi.fn(),
+    setTimeout, clearTimeout, requestAnimationFrame: (fn: () => void) => fn() }));
   const block = () => document.querySelector<HTMLElement>("[data-diagram]")!;
   const click = (mode: string) => block().querySelector<HTMLElement>(`[data-diagram-mode="${mode}"]`)!.click();
-  const update = (text: string) => listeners.get("update")!({ data: JSON.stringify(renderTurnPreviewSnapshot(state(text))) });
+  const update = (text: string) => network.emit("update", { data: JSON.stringify(renderTurnPreviewSnapshot(state(text))) });
   const flush = () => vi.advanceTimersByTimeAsync(200);
   return { document, window, block, click, update, flush, initialize, render, loads };
 }
@@ -57,7 +56,7 @@ describe("Turn Preview diagrams", () => {
     const page = renderTurnPreviewSnapshot(state(`\`\`\`${language}\n${source}\n\`\`\``), undefined, "en").content;
     expect(page).toContain('data-diagram-mode="preview" aria-pressed="true">Preview');
     expect(page).toContain('data-diagram-mode="source" aria-pressed="false">Source');
-    expect(page).toContain('class="diagram-source" hidden');
+    expect(parseHTML(page).document.querySelector(".diagram-source")?.hasAttribute("hidden")).toBe(true);
     expect(page).toContain('&lt;script&gt;');
     expect(page).not.toContain('<script>alert');
     expect(renderTurnPreviewSnapshot(state('```js\nA --> B\n```')).content).not.toContain('data-diagram');
@@ -196,11 +195,21 @@ describe("Turn Preview diagrams", () => {
     expect(c.render).not.toHaveBeenCalled();
   });
 
-  test.each(['%%{init: {"securityLevel":"loose"}}%%\n' + flow, '---\nconfig:\n  securityLevel: loose\n---\n' + flow, flow + ' '.repeat(50_000)])("rejects unsafe renderer configuration and oversized input", async (source) => {
+  test.each(['%%{init: {"securityLevel":"loose"}}%%\n' + flow, '---\nconfig:\n  securityLevel: loose\n---\n' + flow])("rejects unsafe renderer configuration", async (source) => {
     const c = client(state(diagram(source)));
     await c.flush();
     expect(c.render).not.toHaveBeenCalled();
     expect(c.block().querySelector<HTMLElement>(".diagram-source")!.hidden).toBe(false);
+  });
+
+  test("oversized Markdown remains escaped text without loading the diagram renderer", async () => {
+    const source = diagram(flow + ' '.repeat(50_000) + '<script>unsafe()</script>');
+    const c = client(state(source));
+    await c.flush();
+    expect(c.block()).toBeNull();
+    expect(c.render).not.toHaveBeenCalled();
+    expect(c.document.querySelector('.result .markdown')!.textContent).toContain(source);
+    expect(c.document.querySelector('.result script')).toBeNull();
   });
 
   test("does not insert obsolete render results after SSE changes", async () => {
@@ -240,7 +249,7 @@ describe("Turn Preview diagrams", () => {
     const port = fs.readFileSync(path.join(directory, "port"), "utf8").trim();
     const local = new URL(url.pathname + url.search, `http://127.0.0.1:${port}`);
     const response = await fetch(local);
-    const page = await response.text();
+    const page = renderBrowserPage(await response.text());
     expect(page).toContain('data-diagram-script="/bot/assets/mermaid.js"');
     expect(response.headers.get("Content-Security-Policy")).toContain("script-src 'self'");
     const asset = new URL("/bot/assets/mermaid.js", local);

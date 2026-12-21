@@ -40,7 +40,14 @@
     "SECURITY.md",
     "skills/agent-bot/",
     "src/",
-    "tsconfig.json"
+    "tsconfig.json",
+    "cloud.example.yaml",
+    "docs/workspace-deployment.md",
+    "docs/workspace-compatibility.md",
+    "docs/workspace-communication.md",
+    "docs/public-deployment.md",
+    "admin.example.yaml",
+    "docs/account-administration.md"
   ],
   "publishConfig": {
     "access": "public",
@@ -49,16 +56,18 @@
   "scripts": {
     "dev": "tsx src/index.ts",
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
-    "build": "npm run clean && tsc -p tsconfig.json",
+    "build": "npm run clean && npm run build:web && npm run build:server",
     "start": "node dist/supervisor.js",
     "start:once": "node dist/index.js",
     "cli": "node dist/cli.js",
     "pet:simulate": "tsx tests/pet/simulate.ts",
     "pet:typecheck": "tsc -p src/pet/tsconfig.json",
     "pet:test": "vitest run tests/pet --maxWorkers=1",
-    "test": "npm run test:unit && npm run test:process && npm run test:render",
+    "test": "npm run test:unit && npm run test:integration && npm run test:process && npm run test:render",
+    "pretest:core": "npm run build:web",
     "test:core": "node scripts/test-core.mjs",
-    "test:unit": "vitest run --exclude tests/shell/ShellCommandJobManager.test.ts --exclude tests/scripts/prepare-release.test.ts --exclude tests/feishu/GroupAvatarGenerator.test.ts --exclude tests/terminal/TerminalPty.process.test.ts",
+    "test:unit": "vitest run --exclude tests/shell/ShellCommandJobManager.test.ts --exclude tests/scripts/prepare-release.test.ts --exclude tests/feishu/GroupAvatarGenerator.test.ts --exclude tests/terminal/TerminalPty.process.test.ts --exclude tests/cloud/Relay.integration.test.ts",
+    "test:integration": "vitest run tests/cloud/Relay.integration.test.ts --maxWorkers=1",
     "test:process": "vitest run tests/shell/ShellCommandJobManager.test.ts tests/scripts/prepare-release.test.ts tests/terminal/TerminalPty.process.test.ts --maxWorkers=1",
     "test:render": "vitest run tests/feishu/GroupAvatarGenerator.test.ts --maxWorkers=1",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
@@ -69,7 +78,13 @@
     "package:smoke": "node scripts/smoke-package.mjs",
     "release": "node scripts/prepare-release.mjs",
     "release:alpha": "node scripts/prepare-release.mjs alpha",
-    "release:stable": "node scripts/prepare-release.mjs stable"
+    "release:stable": "node scripts/prepare-release.mjs stable",
+    "build:web": "rsbuild build",
+    "build:server": "tsc -p tsconfig.json",
+    "build:public": "node scripts/build-public.mjs",
+    "dev:web": "rsbuild dev",
+    "pretest": "npm run build:web",
+    "test:browser": "npm run build:web && tsx tests/browser/admin-product.mjs && tsx tests/browser/native-login.mjs && tsx tests/browser/workspace-product.mjs && tsx tests/browser/workspace-account.mjs && tsx tests/browser/workspace-share.mjs && tsx tests/browser/workspace-svg.mjs && tsx tests/browser/workspace-install.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.2.1",
@@ -85,27 +100,34 @@
     "cron-parser": "5.10.2",
     "dotenv": "17.4.2",
     "highlight.js": "11.12.0",
-    "markdown-it": "15.0.1",
-    "mermaid": "11.17.2",
-    "minimatch": "10.2.5",
+    "jose": "6.3.1",
+    "markdown-it": "15.1.0",
+    "mermaid": "12.4.1",
+    "minimatch": "11.0.18",
+    "openid-client": "6.9.1",
+    "otpauth": "9.6.0",
     "pino": "10.3.1",
-    "ws": "8.21.3",
+    "sharp": "0.35.6",
+    "werift": "0.29.4",
+    "ws": "8.23.4",
     "yaml": "2.9.0",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   },
   "devDependencies": {
+    "@rsbuild/core": "2.3.10",
     "@types/better-sqlite3": "7.6.13",
     "@types/node": "22.18.11",
     "@types/ws": "8.18.1",
-    "eslint": "10.6.0",
+    "eslint": "10.17.0",
     "linkedom": "0.18.13",
+    "playwright-core": "1.58.2",
     "prettier": "3.9.5",
     "tsx": "4.23.0",
     "typescript": "7.0.2",
-    "vitest": "4.1.10"
+    "vitest": "4.1.12"
   },
   "overrides": {
-    "axios": "1.18.1"
+    "axios": "1.20.0"
   },
   "engines": {
     "node": ">=22"

@@ -244,3 +244,5 @@ class WorkspaceImagePreview {
     this.touchTap = false;
   };
 }
+
+export { WorkspaceImagePreview };

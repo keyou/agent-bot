@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { renderGitFileDiff } from "./GitDiffPreview.js";
 
 const runFile = promisify(execFile);
 const PAGE_SIZE = 100;
@@ -797,12 +796,8 @@ export async function createWorkspaceDiff(root: string, before: string, after: s
     const diff = gitText(result.stdout);
     if (!indexOnly && (Buffer.byteLength(diff, "utf8") > 1024 * 1024 || diff.split("\n").length > 10_000))
       throw new WorkspaceError("改动超过 Diff 预览上限（1 MiB 或 10000 行），请在本地 Git 工具中查看。", 413);
-    return diff;
+    const hunks = diff.search(/^@@ /mu);
+    // The temporary filenames are an implementation detail, not part of the content revision.
+    return hunks < 0 ? diff : "diff --git a/file b/file\n--- a/file\n+++ b/file\n" + diff.slice(hunks);
   } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
-}
-
-export function renderWorkspaceDiff(diff: string, currentText: string, highlight?: (text: string) => string[], emptyNoticeHtml?: string): string {
-  const html = renderGitFileDiff(diff || "diff --git a/file b/file\n", currentText, highlight);
-  if (!html) throw new WorkspaceError("无法合并完整文件与改动，请刷新后重试。", 409);
-  return (diff ? "" : '<div class="workspace-notice">' + (emptyNoticeHtml ?? "这个范围内没有内容差异。暂存和未暂存改动可能互相抵消，请切换范围查看。") + '</div>') + html;
 }

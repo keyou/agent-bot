@@ -35,6 +35,7 @@
       }
       const find = selector => this.bar.querySelector(selector);
       this.controls = new Map([
+        ['account',find('.workspace-account-toggle')],
         ['background',find('.pet-background-button')],['weather',find('.pet-sky-button')],['pet',find('.workspace-pet-toggle')],
         ...[...this.bar.querySelectorAll('.quota-toggle')].map(button => ['quota:'+button.dataset.agent,button]),
         ['network',find('.workspace-network')],['panes',find('.workspace-nav')],

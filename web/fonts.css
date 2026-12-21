@@ -1,0 +1,8 @@
+@font-face { font-family: "Roboto Mono"; src: url("../assets/roboto-mono-latin.woff2") format("woff2"); font-style: normal; font-weight: 400; font-display: swap; }
+:root {
+  --preview-code-font: Consolas, "Cascadia Mono", "Roboto Mono", Menlo, "Liberation Mono", "Noto Sans Mono CJK SC", "Microsoft YaHei", monospace;
+  --preview-code-size: 14px;
+  --preview-code-row: 23px;
+}
+@media (max-width: 800px) { :root { --preview-code-size: 13px; } }
+@media (max-width: 600px) { :root { --preview-code-size: 12px; } }

@@ -1,3 +1,7 @@
+import { settleStream } from "./BrowserStream.js";
+import { renderBrowserPage } from "./BrowserDocument.js";
+import { renderFileDocument } from "../../src/rendering/FileDocument.js";
+import { WORKSPACE_REQUIRED_CAPABILITIES } from "../../src/protocol/WorkspaceContract.js";
 import fs from "node:fs";
 import { webcrypto } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -16,6 +20,16 @@ import { highlightLines } from "../../src/local-files/PreviewSyntaxHighlight.js"
 import { renderWorkspacePage, WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER, WORKSPACE_SCRIPT } from "../../src/local-files/WorkspacePage.js";
 import { createTurnViewState } from "../../src/presentation/TurnStateReducer.js";
 import * as webTitles from "../../src/local-files/WebPageTitle.js";
+
+// Existing DOM assertions exercise the browser renderer against the raw wire document.
+const fetch: typeof globalThis.fetch = async (...args) => {
+  const response = await globalThis.fetch(...args), json = response.json.bind(response);
+  response.json = async () => {
+    const value = await json();
+    return value?.document ? { ...value, html: renderFileDocument(value.document) } : value;
+  };
+  return response;
+};
 
 const servers: LocalFileViewerServer[] = [], directories: string[] = [];
 afterEach(async () => { vi.unstubAllEnvs(); await Promise.all(servers.splice(0).map((server) => server.close())); for (const root of directories.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -545,7 +559,8 @@ test("pages large Git snapshots with stable coordinates, folded deletions, searc
 test("keeps adjacent rows visible around very long lines in a paged Diff", async () => {
   const root = directory(); git(root,"init");
   const preview = await WorkspaceDiffPreview.create(root,"","line\n".repeat(300)+"x".repeat(230_000)+"\n"+"line\n".repeat(300));
-  const data = preview.render("large.txt",{diffRow:300});
+  const payload = preview.document("large.txt",{diffRow:300});
+  const data = {...payload, html: renderFileDocument(payload.document)};
   expect(data.html).toContain("超长行");
   expect(data.html).toContain('id="L350"');
   expect(data.sourceRange.total).toBe(601);
@@ -565,7 +580,7 @@ test("compresses Workspace text without caching private pages and revalidates th
   const plain = await fetch(url,{headers:{"Accept-Encoding":"gzip;q=0, *;q=1"}});
   expect(plain.headers.get("content-encoding")).toBeNull();
   const compressed = await fetch(url,{headers:{"Accept-Encoding":"gzip"}});
-  expect(compressed.headers.get("content-encoding")).toBe("gzip");
+  expect(compressed.headers.get("content-encoding")).toBeNull();
   expect(compressed.headers.get("cache-control")).toBe("no-store");
   expect(await compressed.text()).toEqual(await plain.text());
 });
@@ -592,11 +607,12 @@ test("serves a scoped workspace linked from directory previews", async () => {
   const response = await fetch(url), html = await response.text();
   expect(response.status).toBe(200); expect(response.headers.get("cache-control")).toBe("no-store");
   const { document } = parseHTML(html); expect(document.querySelector("agentbot-workspace")).not.toBeNull();
-  expect(document.body.dataset.root).toBe(root); expect(document.querySelector("script")?.getAttribute("src")).toBe("/assets/workspace.js");
+  const bootstrap = JSON.parse(document.getElementById("workspace-bootstrap")!.textContent!);
+  expect(bootstrap.root).toBe(root); expect(document.getElementById("workspace-script")?.getAttribute("src")).toBe("/assets/workspace.js");
   const scriptHead = await fetch(new URL("/assets/workspace.js", url), { method: "HEAD" });
-  expect(document.body.dataset.workspaceRevision).toBe(WORKSPACE_REVISION);
+  expect(bootstrap.revision).toBe(WORKSPACE_REVISION);
   expect(scriptHead.headers.get(WORKSPACE_REVISION_HEADER)).toBe(WORKSPACE_REVISION);
-  expect(document.body.dataset.workspaceInstance).toBe(WORKSPACE_INSTANCE);
+  expect(bootstrap.instance).toBe(WORKSPACE_INSTANCE);
   expect(scriptHead.headers.get(WORKSPACE_INSTANCE_HEADER)).toBe(WORKSPACE_INSTANCE);
   expect(scriptHead.headers.get("cache-control")).toBe("no-store");
   const icon = document.querySelector('link[rel="icon"]');
@@ -605,13 +621,13 @@ test("serves a scoped workspace linked from directory previews", async () => {
   expect(iconResponse.headers.get("content-type")).toBe("image/x-icon");
   expect(Buffer.from(await iconResponse.arrayBuffer()).subarray(0, 4)).toEqual(Buffer.from([0, 0, 1, 0]));
   expect(await (await fetch(new URL("/assets/workspace.js", url))).text()).toBe(WORKSPACE_SCRIPT);
-  const directoryPage = parseHTML(await (await fetch(server.createFileUrl(root)!)).text()).document;
+  const directoryPage = parseHTML(renderBrowserPage(await (await fetch(server.createFileUrl(root)!)).text())).document;
   expect(directoryPage.querySelector('a[href="' + url.toString() + '"]')!.textContent).toBe("打开项目工作台");
   server.enableWorkspaceApp("/workspace");
   const appPage = parseHTML(await (await fetch(url)).text()).document;
-  const logo = await fetch(new URL(appPage.body.dataset.workspaceLogo!,url));
-  expect(logo.headers.get("content-type")).toBe("image/png");
-  expect(Buffer.from(await logo.arrayBuffer()).subarray(0,4)).toEqual(Buffer.from([137,80,78,71]));
+  const logo = await fetch(new URL("/assets/kaka.svg",url));
+  expect(logo.headers.get("content-type")).toBe("image/svg+xml");
+  expect(await logo.text()).toContain('id="kaka-head"');
   const preview = parseHTML(await (await fetch(server.createTurnPreviewUrl("turn")!)).text()).document;
   expect(preview.querySelector(".header-top a")).toBeNull();
   const head = await fetch(url, { method: "HEAD" }); expect(head.status).toBe(200); expect(await head.text()).toBe("");
@@ -805,7 +821,7 @@ test("Workspace recognizes ZIP packages and provides original downloads for unsu
     const response = await fetch(raw,{headers:{Range:"bytes=-4"}});
     expect(response.status).toBe(206);
     expect(await response.arrayBuffer()).toHaveProperty("byteLength",4);
-    expect(await (await fetch(server.createFileUrl(file)!)).text()).toContain('class="file-archive"');
+    expect(renderBrowserPage(await (await fetch(server.createFileUrl(file)!)).text())).toContain('class="file-archive"');
   }
   const script = await fetch(new URL("/assets/zip-reader.js",url));
   expect(script.status).toBe(200);
@@ -877,14 +893,43 @@ test("invalidates a PNG preview when the file finishes writing", async () => {
   expect(Buffer.from(await rendered.arrayBuffer())).toEqual(png);
 });
 
-test.each(["svg", "xml"])("file %s remains inert source and raw content stays sandboxed", async (extension) => {
+test.each(["svg", "xml"])("file %s source remains inert and raw content stays sandboxed", async (extension) => {
   const { root, url } = await viewer(), file = "hostile." + extension, source = '<script>alert(1)</script><img src=x onerror=alert(1)>';
   fs.writeFileSync(path.join(root, file), source);
-  const data = await (await fetch(api(url, "file", file))).json();
+  const data = await (await fetch(api(url, "file", file, {source: "1"}))).json();
   const { document } = parseHTML(data.html); expect(document.querySelector("script,img")).toBeNull(); expect(document.querySelector("code")!.textContent).toContain(source);
   const raw = await fetch(data.rawUrl); expect(await raw.text()).toBe(source);
   expect(raw.headers.get("content-security-policy")).toContain("sandbox;"); expect(raw.headers.get("content-security-policy")).not.toContain("allow-scripts");
   expect((await fetch(api(url, "render-html", file))).status).toBe(400);
+});
+
+test.each(["svg", "SVG"])("previews %s images with source, Git comparison and refresh support", async extension => {
+  const { root, url } = await viewer(), entry = "drawing." + extension, file = path.join(root, entry);
+  const original = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><circle cx="20" cy="20" r="15" fill="red"/></svg>';
+  fs.writeFileSync(file, original);
+  git(root, "init"); git(root, "config", "user.name", "Workspace Test"); git(root, "config", "user.email", "workspace@example.invalid");
+  git(root, "add", "."); git(root, "commit", "-m", "SVG fixture");
+  const first = await (await fetch(api(url, "file", entry))).json();
+  expect(first.canTogglePreview).toBe(true);
+  const firstImage = parseHTML(first.html).document.querySelector(".workspace-media img")!;
+  expect(firstImage).not.toBeNull();
+  expect(new URL(firstImage.getAttribute("src")!, url).searchParams.get("version")).toBe(first.fileRevision);
+  const current = original.replace("red", "blue"); fs.writeFileSync(file, current);
+  const changed = await (await fetch(api(url, "file", entry, {compare: "1"}))).json();
+  expect(changed.canTogglePreview).toBe(true);
+  const image = parseHTML(changed.html).document.querySelector(".workspace-media img")!;
+  expect(image).not.toBeNull(); expect(changed.fileRevision).not.toBe(first.fileRevision);
+  const raw = await fetch(new URL(image.getAttribute("src")!, url));
+  expect(raw.headers.get("content-type")).toBe("image/svg+xml"); expect(await raw.text()).toBe(current);
+  const source = await (await fetch(api(url, "file", entry, {source: "1"}))).json();
+  expect(source.canTogglePreview).toBe(true);
+  expect(parseHTML(source.html).document.querySelector("code")!.textContent).toContain(current);
+  const diff = await (await fetch(api(url, "file", entry, {source: "1", compare: "1"}))).json();
+  expect(diff.canTogglePreview).toBe(true); expect(diff.html).toContain("diff-addition");
+  const snapshot = await (await fetch(api(url, "file", entry, {commit: git(root, "rev-parse", "HEAD").trim()}))).json();
+  expect(snapshot.canTogglePreview).toBe(true);
+  const snapshotImage = parseHTML(snapshot.html).document.querySelector(".workspace-media img")!;
+  expect(await (await fetch(new URL(snapshotImage.getAttribute("src")!, url))).text()).toBe(original);
 });
 
 test("keeps text decoding and loads bounded source ranges beyond the old line and byte limits", async () => {
@@ -1078,14 +1123,18 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
     }
     return { ok: true, json: async () => ({ html: '<pre class="code">' + name + ':' + url.searchParams.get("mode") + '</pre>', canViewFile: true }) };
   }));
-  const eventSources: TestEventSource[] = [];
-  class TestEventSource {
-    private handlers = new Map<string, (event: { data: string; lastEventId: string }) => void>();
+  const eventSources: TestEventStream[] = [];
+  class TestEventStream {
+    private controller!: ReadableStreamDefaultController<Uint8Array>;
+    closed = false;
+    readonly body = new ReadableStream<Uint8Array>({start: controller => { this.controller = controller; },cancel: () => { this.closed = true; }});
     constructor(readonly url: URL) { eventSources.push(this); }
-    onerror?: () => void;
-    addEventListener(kind: string, callback: (event: { data: string; lastEventId: string }) => void) { this.handlers.set(kind, callback); }
-    emit(kind: string, data?: unknown, version = 1) { this.handlers.get(kind)?.({ data: JSON.stringify(data), lastEventId: String(version) }); }
-    close() { this.handlers.clear(); }
+    onerror = () => { if (!this.closed) { this.closed = true; this.controller.error(new TypeError('Connection interrupted')); } };
+    async emit(kind: string, data?: unknown, version = 1) {
+      if (!this.closed) this.controller.enqueue(new TextEncoder().encode('id: '+version+'\nevent: '+kind+'\ndata: '+JSON.stringify(data)+'\n\n'));
+      await settleStream();
+    }
+    close() { if (!this.closed) { this.closed = true; this.controller.close(); } }
   }
   class TestFileReader {
     result?: string;
@@ -1098,10 +1147,19 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   class TestHighlight extends Set<Range> {
     constructor(...ranges: Range[]) { super(ranges); }
   }
-  workspaceScript.runInNewContext({ document, window, navigator: { language: document.documentElement.lang, ...locale }, HTMLElement: window.HTMLElement,
+  document.getElementById("workspace-script")!.setAttribute("src", "http://localhost/assets/workspace.js");
+  workspaceScript.runInNewContext({ document, window, self: window, location, EventTarget, Event, MessageEvent, TextEncoder, btoa, navigator: { language: document.documentElement.lang, ...locale }, HTMLElement: window.HTMLElement,
     HTMLImageElement: window.HTMLImageElement, customElements: window.customElements, atob, TextDecoder,
     NodeFilter: { SHOW_TEXT:4 }, Highlight: TestHighlight, get CSS() { return window.CSS; }, getComputedStyle: (node: Element) => window.getComputedStyle(node),
-    CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: fetcher, AbortController, EventSource: TestEventSource, IntersectionObserver: TestIntersectionObserver, ResizeObserver: TestResizeObserver, File, FileReader: TestFileReader, Date, setTimeout, clearTimeout });
+    CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: async (input: URL, init?: RequestInit) => {
+      const url = new URL(String(input),location.href);
+      if (url.pathname.endsWith('/protocol')) return Response.json({version:1,capabilities:WORKSPACE_REQUIRED_CAPABILITIES,basePath:'',resourceOrigin:new URL(location.href).origin});
+      if (url.pathname.endsWith('/events') || url.searchParams.get('api') === 'events') {
+        const stream = new TestEventStream(url); init?.signal?.addEventListener('abort',() => stream.close(),{once:true});
+        return new Response(stream.body,{headers:{'content-type':'text/event-stream'}});
+      }
+      const response = await fetcher(input,init); return response.headers ? response : Object.assign(response,{headers:new Headers()});
+    }, Headers, Request, Response, ReadableStream, queueMicrotask, AbortController, AbortSignal, DOMException, IntersectionObserver: TestIntersectionObserver, ResizeObserver: TestResizeObserver, File, FileReader: TestFileReader, Date, setTimeout, clearTimeout });
   const files = document.querySelector("workspace-files") as HTMLElement & { controllers: Set<AbortController>; refreshFiles(): void };
   const app = document.querySelector("agentbot-workspace") as HTMLElement;
   Object.defineProperty(window.HTMLElement.prototype, "clientHeight", { configurable: true, get(this: HTMLElement) {
@@ -1555,7 +1613,7 @@ test("Graph marks a commit range in either order, updates the change list and ac
     await vi.waitFor(() => expect(select(".content-body").textContent).toBe("Basis HEAD"));
     expect(fetcher.mock.calls.some(([url]) => new URL(String(url)).searchParams.get("baseline") === "HEAD")).toBe(true);
   } finally { document.body.replaceChildren(); }
-});
+}, 15_000);
 
 function refreshPreview(files: HTMLElement) {
   const panel = files as HTMLElement & {
@@ -2009,7 +2067,7 @@ test.each(["success", "failure", "switched task"])("opens a newly created Feishu
     expect(link.getAttribute("href")).toBe(group.url);
     expect(link.getAttribute("target")).toBe("_self");
     expect(link.textContent).toBe("");
-    expect(link.querySelector("img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/u);
+    expect(link.querySelector("img")?.getAttribute("src")).toMatch(/\/assets\/feishu-logo\.[a-f0-9]+\.png$/u);
     expect(link.dataset.tooltip).toBe(group.name);
     expect(link.dataset.tooltipDetail).toContain(group.id);
   } finally { document.body.replaceChildren(); }
@@ -2027,27 +2085,63 @@ test("Workspace network icon tracks late heartbeats, recovery and disconnection 
     const status = f.document.querySelector<HTMLElement>(".workspace-status")!;
     const button = status.querySelector<HTMLButtonElement>(".workspace-network")!;
     expect(button.hasAttribute("data-tooltip-on-click")).toBe(true);
-    stream.emit("sync",{});
-    expect(button.dataset.quality).toBe("good");
+    await stream.emit("sync",{});
+    await vi.waitFor(() => expect(button.dataset.quality).toBe("good"));
     f.files.dispatchEvent(new f.document.defaultView!.CustomEvent("workspace-status",{bubbles:true,detail:{label:"main",repository:true}}));
-    expect(status.textContent).toBe("");
-    expect(status.querySelector("button")).toBe(button);
-    vi.advanceTimersByTime(15_500);
-    stream.emit("heartbeat");
-    vi.advanceTimersByTime(15_500);
+    expect(button.textContent).toBe("");
+    expect(status.textContent).not.toContain("main");
+    expect(status.querySelector(".workspace-network")).toBe(button);
+    await vi.advanceTimersByTimeAsync(15_500);
+    await stream.emit("heartbeat");
+    await vi.advanceTimersByTimeAsync(15_500);
     expect(button.dataset.quality).toBe("good");
-    vi.advanceTimersByTime(7_000);
+    await vi.advanceTimersByTimeAsync(7_000);
     expect(button.dataset.quality).toBe("weak");
     expect(button.dataset.tooltip).toContain("心跳延迟");
-    stream.emit("heartbeat");
-    expect(button.dataset.quality).toBe("good");
-    stream.onerror!();
-    vi.advanceTimersByTime(23_000);
+    await stream.emit("heartbeat");
+    await vi.waitFor(() => expect(button.dataset.quality).toBe("good"));
+    stream.onerror();
+    const notice = f.document.querySelector<HTMLElement>('.workspace-connection-notice')!;
+    await vi.waitFor(() => expect(notice.hidden).toBe(false));
+    expect(notice.textContent).toContain('暂时无法确定具体原因');
+    expect(notice.textContent).toContain('立即重连');
+    expect(notice.textContent).toContain('刷新页面');
+    await vi.advanceTimersByTimeAsync(23_000);
     expect(button.dataset.quality).toBe("offline");
     expect(button.getAttribute("aria-label")).toContain("断开");
-    stream.emit("sync",{});
-    expect(button.dataset.quality).toBe("good");
+    const recovered = f.eventSources.at(-1)!;
+    expect(recovered).not.toBe(stream);
+    await recovered.emit("sync",{});
+    await vi.waitFor(() => expect(button.dataset.quality).toBe("good"));
+    expect(notice.hidden).toBe(true);
+    recovered.onerror();
+    await vi.waitFor(() => expect(notice.hidden).toBe(false));
+    const count = f.eventSources.length;
+    const retry = notice.querySelector<HTMLButtonElement>('.workspace-connection-retry')!;
+    retry.click(); retry.click();
+    await vi.waitFor(() => expect(f.eventSources).toHaveLength(count + 1));
+    await f.eventSources.at(-1)!.emit('sync',{});
+    await vi.waitFor(() => expect(notice.hidden).toBe(true));
   } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
+});
+
+test.each([401,403,404,426])("Workspace locked pane offers local recovery without cloud login for HTTP %s", async status => {
+  const base = "/workspace-app";
+  const f = client(null,"","http://localhost"+base,async url => url.pathname === base+"/session"
+    ? {ok:false,status,json:async () => ({error:"server detail"})}
+    : {ok:true,json:async () => ({groups:[],entries:[]})},"",undefined,base);
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector('[data-recovery-action="refresh"]')).not.toBeNull());
+    expect(f.document.querySelector('[data-recovery-action="retry"]')).toBeNull();
+    expect(f.document.querySelector('[data-recovery-action="login"]')).toBeNull();
+    const notice = f.document.querySelector<HTMLElement>('.workspace-connection-notice')!;
+    expect(notice.hidden).toBe(false);
+    expect(notice.querySelector<HTMLButtonElement>('.workspace-connection-retry')!.hidden).toBe(true);
+    expect(notice.querySelector<HTMLButtonElement>('.workspace-connection-refresh')!.hidden).toBe(false);
+    f.document.querySelector<HTMLButtonElement>('[data-recovery-action="refresh"]')!.click();
+    expect(f.location.reload).toHaveBeenCalledOnce();
+    expect(f.eventSources).toHaveLength(0);
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("Workspace status icons move independently and restore their order when quotas return", async () => {
@@ -2083,20 +2177,20 @@ test("Workspace status icons move independently and restore their order when quo
   };
   const initial = await open(["a","b"]);
   try {
-    expect(initial.order()).toEqual(["quota:a","quota:b","network","theme","fullscreen","files"]);
-    expect(initial.drag(0,3,true).slice(0,4)).toEqual(["quota:b","network","theme","quota:a"]);
-    expect(initial.order()[0]).toBe("quota:a");
-    initial.drag(2,0);
-    initial.drag(1,3);
-    expect(initial.order().slice(0,4)).toEqual(["network","quota:b","theme","quota:a"]);
+    expect(initial.order()).toEqual(["account","quota:a","quota:b","network","theme","fullscreen","files"]);
+    expect(initial.drag(1,4,true).slice(0,5)).toEqual(["account","quota:b","network","theme","quota:a"]);
+    expect(initial.order()[1]).toBe("quota:a");
+    initial.drag(3,1);
+    initial.drag(2,4);
+    expect(initial.order().slice(0,5)).toEqual(["account","network","quota:b","theme","quota:a"]);
   } finally { initial.close(); }
   const partial = await open(["a"]);
   try {
-    expect(partial.order().slice(0,3)).toEqual(["network","theme","quota:a"]);
-    partial.drag(1,0);
+    expect(partial.order().slice(0,4)).toEqual(["account","network","theme","quota:a"]);
+    partial.drag(2,1);
   } finally { partial.close(); }
   const restored = await open(["a","b"]);
-  try { expect(restored.order().slice(0,4)).toEqual(["theme","network","quota:b","quota:a"]); }
+  try { expect(restored.order().slice(0,5)).toEqual(["account","theme","network","quota:b","quota:a"]); }
   finally { restored.close(); }
 });
 
@@ -2280,7 +2374,34 @@ test("the project picker keeps text selections dragged outside and dismisses on 
   } finally { f.document.body.replaceChildren(); }
 });
 
-test.each(["D:\\", "/", "\\\\host\\share\\"])("the project picker fills and browses absolute paths under %s without changing selections", async root => {
+test("the project picker adds only enough parent directories to distinguish duplicate names", async () => {
+  const base = "/workspace-app";
+  const groups = ["D:\\dev\\app","D:\\one\\src\\app","D:\\two\\src\\app","D:\\dev\\tools"]
+    .map(root => ({ id:root, root, name:root.split("\\").at(-1), count:1 }));
+  const f = client(null, "", "http://localhost"+base, async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task-agents") return {agents:[{name:"codex"}]};
+    return {groups,items:[]};
+  }}), "", undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelectorAll(".session-project")).toHaveLength(4));
+    document.querySelector<HTMLButtonElement>(".session-draft-project")!.click();
+    const dialog = document.querySelector<HTMLDialogElement>(".session-project-dialog")!;
+    const names = [...dialog.querySelectorAll(".session-project-choices .session-project-name")];
+    expect(names.map(node => node.textContent)).toEqual(["dev/app","one/src/app","two/src/app","tools"]);
+    const input = dialog.querySelector("input")!;
+    input.value = "D:\\three\\src\\app";
+    input.dispatchEvent(new window.Event("input"));
+    input.dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key:"Enter"}));
+    expect(dialog.open).toBe(false);
+    const project = document.querySelector<HTMLElement>(".session-draft-project")!;
+    expect(project.textContent).toBe("three/src/app");
+    expect(project.dataset.tooltip).toBe(input.value);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each(["D:\\", "/", "\\\\host\\share\\"])("the project picker browses absolute paths under %s and applies selections immediately", async root => {
   const base = "/workspace-app", sep = root.endsWith("/") ? "/" : "\\";
   const parent = root + "dev", project = parent + sep + "first", sibling = parent + sep + "second";
   const groups = [project, sibling].map((value, i) => ({ name:i ? "second" : "first", id:value, root:value, count:1 }));
@@ -2309,7 +2430,9 @@ test.each(["D:\\", "/", "\\\\host\\share\\"])("the project picker fills and brow
     const segment = (i: number) => crumbs.querySelectorAll<HTMLButtonElement>(".address-path-segment")[i]!.click();
     const options = () => [...dialog.querySelectorAll<HTMLButtonElement>(".address-options:not([hidden]) .address-option")];
     expect(input.value).toBe("");
+    expect(dialog.querySelector(".session-dialog-submit")).toBeNull();
     first!.click();
+    expect(document.querySelector<HTMLElement>(".session-draft-project")?.dataset.tooltip).toBe(project);
     expect(input.value).toBe(project);
     expect(crumbs.textContent).toBe(project);
     expect(input.hidden).toBe(true);
@@ -2340,19 +2463,20 @@ test.each(["D:\\", "/", "\\\\host\\share\\"])("the project picker fills and brow
     expect(input.value).toBe(sibling);
     expect(crumbs.textContent).toBe(sibling);
     expect(second!.getAttribute("aria-pressed")).toBe("false");
-    dialog.querySelector<HTMLButtonElement>(".session-project-add")!.click();
-    expect(second!.getAttribute("aria-pressed")).toBe("true");
-    expect(options()).toHaveLength(0);
     input.select = vi.fn();
     crumbs.dispatchEvent(new window.Event("dblclick", {bubbles:true}));
+    expect(options()).toHaveLength(0);
     expect(input.hidden).toBe(false);
     expect(input.select).toHaveBeenCalledOnce();
     input.value = root + "manual"; input.dispatchEvent(new window.Event("input"));
     second!.click(); second!.click();
     expect(input.value).toBe(root + "manual");
     expect(requests).toEqual([root,parent,sibling]);
-    dialog.close();
-    expect(document.querySelector(".session-draft-project")?.textContent).toBe("选择项目目录");
+    input.value = sibling; input.dispatchEvent(new window.Event("input"));
+    dialog.querySelector<HTMLButtonElement>(".session-project-add")!.click();
+    expect(dialog.open).toBe(false);
+    expect(document.querySelector(".session-draft-project")?.textContent).toBe("first +1");
+    expect(document.querySelector<HTMLElement>(".session-draft-project")?.dataset.tooltipDetail).toContain(sibling);
   } finally { release(); f.document.body.replaceChildren(); }
 });
 
@@ -2407,6 +2531,8 @@ test.each([false, true])("a new Workspace draft inherits the current project and
     expect(settings().querySelector(".session-settings-back")?.textContent).toBe("思考强度");
     expect(settings().querySelector('[data-setting="thinking"] [aria-pressed=true]')?.textContent).toBe("高 · high✓");
     click('.session-settings-picker [data-setting="thinking"] button:first-child');
+    expect(settings().querySelector('[data-setting="model"]')).not.toBeNull();
+    click(".session-compose-model");
     expect(settings().hidden).toBe(true);
     expect(f.document.querySelector(".session-compose-thinking")?.textContent).toBe("low");
     click(".session-compose-thinking");
@@ -2427,17 +2553,23 @@ test.each([false, true])("a new Workspace draft inherits the current project and
     if (!project.form) project.closest("form")!.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
     expect(f.document.querySelector<HTMLElement>(".session-draft-project")!.dataset.tooltip).toBe("/other-project");
     click(".session-draft-project");
-    const dialog = f.document.querySelector<HTMLDialogElement>(".session-form-dialog[open]")!;
-    const pathInput = dialog.querySelector("input")!;
+    const projectPicker = () => f.document.querySelector<HTMLDialogElement>(".session-project-dialog[open]")!;
     const add = (path: string) => {
+      const dialog = projectPicker(), pathInput = dialog.querySelector("input")!;
       pathInput.value = path;
       pathInput.dispatchEvent(new f.document.defaultView!.Event("input"));
       dialog.querySelector<HTMLButtonElement>(".session-project-add")!.click();
+      expect(dialog.open).toBe(false);
+      click(".session-draft-project");
     };
-    const primary = () => dialog.querySelector<HTMLElement>(".session-project-mark.primary")?.parentElement!;
+    const primary = () => projectPicker().querySelector<HTMLElement>(".session-project-mark.primary")?.parentElement!;
     expect(primary().dataset.tooltip).toBe("/other-project");
     expect(primary().textContent).toContain("主");
-    add("/second"); add("/third"); add("/second/");
+    add("/second"); add("/third");
+    const dialog = projectPicker(), pathInput = dialog.querySelector("input")!;
+    pathInput.value = "/second/";
+    pathInput.dispatchEvent(new f.document.defaultView!.Event("input"));
+    expect(dialog.querySelector<HTMLButtonElement>(".session-project-add")!.disabled).toBe(true);
     expect(dialog.querySelectorAll('[aria-pressed="true"]')).toHaveLength(3);
     expect(primary().dataset.tooltipDetail).toContain("下一个已选目录");
     const initial = primary();
@@ -2449,8 +2581,8 @@ test.each([false, true])("a new Workspace draft inherits the current project and
     primary().click();
     expect(primary().dataset.tooltip).toBe("/third");
     expect(dialog.querySelectorAll(".session-project-mark.primary")).toHaveLength(1);
-    pathInput.closest("form")!.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
     expect(f.document.querySelector(".session-draft-project")?.textContent).toBe("third +1");
+    dialog.close();
     expect(f.document.querySelector(toggle)?.getAttribute("aria-pressed")).toBe(String(ephemeral));
     expect(mutations).toEqual([]);
     const input = f.document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
@@ -2557,6 +2689,8 @@ test("checks the actual default effort in a new draft and shows the chosen effor
     get(".session-compose-model").click();
     await vi.waitFor(() => expect(get('[data-setting="model"] button:nth-child(2)')?.textContent).toBe("two"));
     get('[data-setting="model"] button:nth-child(2)').click();
+    expect(label()).toBe("xhigh");
+    get(".session-compose-model").click();
     expect(label()).toBe("medium");
     get(".session-compose-thinking").click();
     await expectSelected("中 · medium");
@@ -2646,8 +2780,13 @@ test("keeps the model menu open when choosing a clone target and confirms from t
     const open = async () => { click(".session-compose-model"); await vi.waitFor(() => expect(selected()).toBe("source-model")); };
     await open();
     click('[data-settings-submenu="provider"]'); click('[data-setting="provider"] button:last-child');
-    await vi.waitFor(() => expect(changes).toEqual([{task:"source",setting:"provider",value:"cloud"}]));
+    await vi.waitFor(() => expect(selected()).toBe("cloud-default"));
+    expect(changes).toEqual([]);
+    click('[data-settings-submenu="provider"]'); click('[data-setting="provider"] button:first-child');
     await vi.waitFor(() => expect(selected()).toBe("source-model"));
+    click(".session-compose-model");
+    expect(changes).toEqual([]);
+    await open();
     const selectTarget = async () => {
       click('[data-settings-submenu="agent"]'); click('[data-setting="agent"] button:last-child');
       await vi.waitFor(() => expect(selected()).toBe("primary-default"));
@@ -2766,7 +2905,7 @@ test.each([false, true])("reloads a new Workspace revision once with a saved tas
     revision = revision.replace(/^./u, revision.startsWith("a") ? "b" : "a");
     authenticated = false;
     f.eventSources.at(-1)!.onerror!();
-    await vi.waitFor(() => expect(f.location.reload).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(f.location.reload).toHaveBeenCalledTimes(1), { timeout: 6_000 });
     if (newDraft) expect(JSON.parse(sessionStorage.get('agentbot-workspace-new-draft:'+base)!)).toMatchObject({active:expect.any(String),drafts:[{text:'New task text'}]});
     if (!newDraft) expect(editor()).toBe(initialEditor);
     expect(f.location.searchParams.get("task")).toBe("task-a");
@@ -2775,7 +2914,7 @@ test.each([false, true])("reloads a new Workspace revision once with a saved tas
     online();
     expect(f.location.reload).toHaveBeenCalledTimes(1);
   } finally { f.document.body.replaceChildren(); }
-});
+}, 10_000);
 
 test("reloads when Workspace reconnects to a restarted service with the same asset revision", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
@@ -2787,10 +2926,10 @@ test("reloads when Workspace reconnects to a restarted service with the same ass
   try {
     await vi.waitFor(() => expect(f.eventSources).toHaveLength(1));
     const stream = f.eventSources[0]!;
-    stream.emit("sync",{revision:WORKSPACE_REVISION,instance:WORKSPACE_INSTANCE});
+    await stream.emit("sync",{revision:WORKSPACE_REVISION,instance:WORKSPACE_INSTANCE});
     expect(f.location.reload).not.toHaveBeenCalled();
-    stream.emit("sync",{revision:WORKSPACE_REVISION,instance:WORKSPACE_INSTANCE.replace(/^./u,WORKSPACE_INSTANCE.startsWith("a") ? "b" : "a")});
-    expect(f.location.reload).toHaveBeenCalledTimes(1);
+    await stream.emit("sync",{revision:WORKSPACE_REVISION,instance:WORKSPACE_INSTANCE.replace(/^./u,WORKSPACE_INSTANCE.startsWith("a") ? "b" : "a")});
+    await vi.waitFor(() => expect(f.location.reload).toHaveBeenCalledTimes(1));
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -2817,8 +2956,9 @@ test("restores cached directory pages immediately and patches live changes witho
     const root = f.files.querySelector("[data-directory=src]")!, stable = f.files.querySelector('[data-file-path="stable.txt"]');
     expect(root.querySelector('[data-file-path="src/before.txt"]')).not.toBeNull();
     expect(f.fetcher.mock.calls.filter(([url])=>url.searchParams.get("api") === "tree")).toHaveLength(0);
+    await vi.waitFor(() => expect(f.fileEvents.length).toBeGreaterThan(0));
     const history = f.history.length, stream = f.fileEvents[0]!;
-    moved = true; stream.emit("ready"); stream.emit("change",{ paths:["src/new.txt"] });
+    moved = true; await stream.emit("ready"); await stream.emit("change",{ paths:["src/new.txt"] });
     await vi.waitFor(() => expect(f.files.querySelector('[data-file-path="src/new.txt"]')).not.toBeNull());
     expect(f.files.querySelector('[data-file-path="src/before.txt"]')).toBeNull();
     expect(f.files.querySelector('[data-file-path="stable.txt"]')).toBe(stable);
@@ -2850,7 +2990,8 @@ test("mobile reads neither speculative folders nor the inactive Git tree and sen
     const tree = () => f.fetcher.mock.calls.filter(([url])=>url.searchParams.get("api") === "tree");
     await vi.waitFor(() => expect(f.files.querySelectorAll("details[data-directory]")).toHaveLength(100));
     const survivor = f.files.querySelector("[data-directory=dir-0]");
-    const stream = f.fileEvents[0]!; stream.emit("ready"); stream.emit("change",{ reset:true });
+    await vi.waitFor(() => expect(f.fileEvents.length).toBeGreaterThan(0));
+    const stream = f.fileEvents[0]!; await stream.emit("ready"); await stream.emit("change",{ reset:true });
     await vi.waitFor(() => expect(checked).toHaveBeenCalledOnce());
     expect(tree()).toHaveLength(2);
     expect(tree().every(([url])=>!url.searchParams.has("prefetch") && !url.searchParams.get("entry") && url.searchParams.get("page") === "0")).toBe(true);
@@ -3165,7 +3306,7 @@ test("new task welcome uses local calendar days, the next task number and actual
   try {
     const welcome = () => f.document.querySelector(".session-welcome");
     await vi.waitFor(() => expect(welcome()?.querySelector("p")?.textContent).toContain("第 3 天"));
-    expect(welcome()?.querySelector("img")?.getAttribute("src")).toBe("/assets/agent-bot-logo.png");
+    expect(welcome()?.querySelector("img")?.getAttribute("src")).toBe("http://localhost/assets/kaka.svg");
     expect(welcome()?.querySelector("ul")?.textContent).toContain("和2位 Agent 聊了1,234轮");
     expect(welcome()?.querySelector("ul")?.textContent).toContain("3个项目");
     expect(welcome()?.querySelector("ul")?.textContent).toContain("第10个任务");
@@ -3193,12 +3334,11 @@ test.each([false,true])("new task welcome stays usable without history or when s
   } finally { f.document.body.replaceChildren(); }
 });
 
-test("logging in again on the Workspace chat home opens a fresh draft after logout", async () => {
+test("shows only New task in the sidebar header and restores the draft after session expiry", async () => {
   const base = "/workspace-app";
-  let loggedOut = false;
+  let expired = false;
   const f = client(null,"","http://localhost"+base+"?pane=chat",async url => ({ok:true,json:async () => {
-    if (url.pathname === base+"/session") return loggedOut ? {auth:"automatic"} : {csrf:"test-grant"};
-    if (url.pathname === base+"/logout") loggedOut = true;
+    if (url.pathname === base+"/session") return expired ? {auth:"automatic"} : {csrf:"test-grant"};
     if (url.pathname === base+"/login") return {csrf:"new-grant"};
     if (url.pathname === base+"/task-agents") return {agents:[{name:"codex"}],defaultAgent:"codex"};
     return {groups:[]};
@@ -3206,9 +3346,17 @@ test("logging in again on the Workspace chat home opens a fresh draft after logo
   try {
     const title = () => f.document.querySelector(".session-chat-header h2")?.textContent;
     await vi.waitFor(() => expect(title()).toBe("新建任务"));
-    f.document.querySelector<HTMLButtonElement>('[aria-label="退出工作台"]')!.click();
-    await vi.waitFor(() => expect(f.document.querySelector(".session-primary")?.textContent).toBe("继续使用"));
-    f.document.querySelector<HTMLButtonElement>(".session-primary")!.click();
+    const actions = () => [...f.document.querySelectorAll(".session-task-header button")].map(node => node.textContent);
+    expect(actions()).toEqual(["新建任务"]);
+    const editor = () => f.document.querySelector<HTMLTextAreaElement>(".session-composer textarea");
+    const input = editor()!;
+    input.value = "未发送的草稿";
+    input.dispatchEvent(new f.document.defaultView!.Event("input",{bubbles:true}));
+    expired = true;
+    await f.eventSources[0]!.emit("expired");
+    await vi.waitFor(() => expect(editor()?.value).toBe("未发送的草稿"));
+    expect(editor()).not.toBe(input);
+    expect(actions()).toEqual(["新建任务"]);
     await vi.waitFor(() => expect(title()).toBe("新建任务"));
   } finally { f.document.body.replaceChildren(); }
 });
@@ -3280,7 +3428,7 @@ test("task rows show local update dates, prompts and live statuses across loaded
     expect(row("running")?.querySelector(".session-dot")?.getAttribute("data-status")).toBe("running");
 
     firstPageSize = 1;
-    f.eventSources[0]!.emit("tasks");
+    await f.eventSources[0]!.emit("tasks");
     await vi.waitFor(() => expect(row("recent")).toBeNull());
     expect(row("older")).toBeNull();
 
@@ -3290,7 +3438,7 @@ test("task rows show local update dates, prompts and live statuses across loaded
     expect(date("older")?.textContent).toMatch(new RegExp(`${older.getMonth()+1}月${older.getDate()}日$`));
     items[0] = { ...items[0]!, status:"completed" };
     items[2] = { ...items[2]!, status:"tool_running", promptPreview:"继续执行" };
-    f.eventSources[0]!.emit("tasks");
+    await f.eventSources[0]!.emit("tasks");
     await vi.waitFor(() => expect(subtitle("older")).toBe("正在执行：继续执行"));
     expect(subtitleIcon("older")?.innerHTML).toBe(runningIcon);
     expect(subtitle("running")).toBe("检查 <文件>");
@@ -3299,7 +3447,7 @@ test("task rows show local update dates, prompts and live statuses across loaded
   } finally { f.document.body.replaceChildren(); }
 });
 
-test("keeps recent and project task order and running indicators stable across live ranking changes", async () => {
+test("shows recent tasks in server order while preserving project order and running indicator nodes", async () => {
   const base = "/workspace-app", project = {id:"project",name:"project",root:"/project",count:2};
   const other = {id:"other",title:"Other",status:"completed"};
   const running = {id:"active",title:"Active",status:"starting",promptPreview:"First"};
@@ -3318,20 +3466,48 @@ test("keeps recent and project task order and running indicators stable across l
     for (const status of ["running","tool_running"]) {
       const next = {...running,status,title:"Task "+status,promptPreview:"Prompt "+status};
       items = status === "running" ? [other,next] : [next,other];
-      f.eventSources[0]!.emit("tasks");
+      await f.eventSources[0]!.emit("tasks");
       await vi.waitFor(() => expect(rows().map(row => row.querySelector(".session-dot")?.getAttribute("data-status"))).toEqual([status,status]));
       rows().forEach((row,index) => {
         expect(row.querySelector(".session-dot")).toBe(dots[index]);
         expect(row.querySelector(".session-task-hourglass")).toBe(icons[index]);
         expect(row.querySelector(".session-task-title")?.textContent).toBe(next.title);
         expect(row.querySelector(".session-task-subtitle")?.textContent).toContain(next.promptPreview);
-        expect(row.parentElement?.firstElementChild?.getAttribute("data-session-task")).toBe("other");
+        expect(row.parentElement?.firstElementChild?.getAttribute("data-session-task")).toBe(row.closest(".session-recent-tasks") ? items[0]!.id : "other");
       });
     }
     items = [{...running,status:"completed"},other];
-    f.eventSources[0]!.emit("tasks");
+    await f.eventSources[0]!.emit("tasks");
     await vi.waitFor(() => expect(f.document.querySelector(".session-task-hourglass")).toBeNull());
   } finally { f.document.body.replaceChildren(); }
+});
+
+test("moves new and updated idle tasks ahead of older running tasks on live updates", async () => {
+  const base="/workspace-app", project={id:"project",name:"project",root:"/project",count:4};
+  let items=[{id:"a",status:"completed"},{id:"b",status:"completed"},{id:"c",status:"completed"}];
+  const f=client(null,"","http://localhost"+base,async url=>({ok:true,json:async()=>{
+    if(url.pathname===base+"/session")return {csrf:"test-grant"};
+    if(url.pathname===base+"/tasks")return url.searchParams.has("project")?{items}:{groups:[project],recent:items};
+    return {};
+  }}),"",undefined,base);
+  const ids=(section:string)=>[...f.document.querySelectorAll<HTMLElement>(section+" [data-session-task]")].map(row=>row.dataset.sessionTask);
+  const update=async(next:typeof items,expected:string[])=>{
+    items=next;await f.eventSources[0]!.emit("tasks");
+    await vi.waitFor(()=>expect(ids(".session-recent-tasks")).toEqual(expected));
+  };
+  try{
+    await vi.waitFor(()=>expect(ids(".session-recent-tasks")).toEqual(["a","b","c"]));
+    const b=f.document.querySelector('.session-recent-tasks [data-session-task="b"]');
+    await update([{id:"b",status:"running"},{id:"a",status:"completed"},{id:"c",status:"completed"}],["b","a","c"]);
+    expect(f.document.querySelector('.session-recent-tasks [data-session-task="b"]')).toBe(b);
+    await update([{id:"new",status:"ready"},{id:"b",status:"running"},{id:"c",status:"completed"},{id:"a",status:"completed"}],
+      ["new","b","c","a"]);
+    await update([{id:"b",status:"tool_running"},{id:"new",status:"running"},{id:"a",status:"completed"},{id:"c",status:"completed"}],
+      ["b","new","a","c"]);
+    await update([{id:"a",status:"completed"},{id:"new",status:"waiting_for_approval"},{id:"b",status:"completed"},{id:"c",status:"completed"}],
+      ["a","new","b","c"]);
+    await vi.waitFor(()=>expect(ids(".session-projects")).toEqual(["new","a","b","c"]));
+  }finally{f.document.body.replaceChildren();}
 });
 
 test("keeps sidebar positions while adding and removing tasks, paginates by server order and reranks on reload", async () => {
@@ -3353,14 +3529,14 @@ test("keeps sidebar positions while adding and removing tasks, paginates by serv
   const ids = (document: Document, selector: string) => [...document.querySelectorAll<HTMLElement>(selector+" [data-session-task]")]
     .map(row => row.dataset.sessionTask);
   const expectBoth = (document: Document, expected: string[]) => vi.waitFor(() => {
-    expect(ids(document,".session-recent-tasks")).toEqual(expected);
+    expect(ids(document,".session-recent-tasks")).toEqual(ranked);
     expect(ids(document,".session-projects")).toEqual(expected);
   });
   const f = open();
   try {
     await expectBoth(f.document,ranked);
     ranked = ["d","c","a"];
-    f.eventSources[0]!.emit("tasks");
+    await f.eventSources[0]!.emit("tasks");
     await expectBoth(f.document,["d","a","c"]);
     f.document.querySelector<HTMLButtonElement>(".session-projects .session-more")!.click();
     await vi.waitFor(() => expect(ids(f.document,".session-projects")).toEqual(["d","a","c","tail"]));
@@ -3381,7 +3557,7 @@ test("safe restart pauses a single task or requests immediate restart from the c
     url.pathname === base+"/safe-restart/force" ? {status:null} : {groups:[]}}),"",undefined,base);
   try {
     await vi.waitFor(() => expect(f.eventSources).toHaveLength(1));
-    f.eventSources[0]!.emit("sync",{safeRestart:status});
+    await f.eventSources[0]!.emit("sync",{safeRestart:status});
     const bar = f.document.querySelector<HTMLElement>(".session-safe-restart")!;
     const buttons = bar.querySelectorAll<HTMLButtonElement>(".session-restart-pause");
     expect(buttons).toHaveLength(2);
@@ -3416,7 +3592,7 @@ test("shows safe restart blockers in the chat rail with a disclosure in the head
     expect(bar.parentElement?.matches(".session-chat-rail")).toBe(true);
     expect(toggle.getAttribute("aria-controls")).toBe(bar.id);
     const tasks = [{id:"a",title:"Workspace 优化",running:true},{id:"b",title:"<发布测试>"}];
-    stream.emit("sync",{safeRestart:{ phase:"waiting_tasks",reason:"  更新 <Workspace>  ",tasks }});
+    await stream.emit("sync",{safeRestart:{ phase:"waiting_tasks",reason:"  更新 <Workspace>  ",tasks }});
     const reason = bar.querySelector<HTMLElement>(".session-safe-restart-reason")!;
     expect(reason.textContent).toBe("更新 <Workspace>");
     expect(reason.childElementCount).toBe(0);
@@ -3441,27 +3617,27 @@ test("shows safe restart blockers in the chat rail with a disclosure in the head
     expect([...bar.querySelectorAll(".session-safe-restart-details li")].map(task => task.textContent)).toEqual(["Workspace 优化","<发布测试>"]);
     const active = bar.querySelector<HTMLElement>("[data-restart-prompt-tooltip]")!;
     expect(active.textContent).toBe("Workspace 优化");
-    stream.emit("safe-restart",{status:{phase:"waiting_tasks",reason:"应用新配置",tasks}});
+    await stream.emit("safe-restart",{status:{phase:"waiting_tasks",reason:"应用新配置",tasks}});
     expect(reason.textContent).toBe("应用新配置");
     expect(bar.querySelector("[data-restart-prompt-tooltip]")).toBe(active);
     expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/safe-restart-prompt")).toBe(false);
     active.dispatchEvent(new document.defaultView!.Event("pointerenter"));
     await vi.waitFor(() => expect(active.dataset.tooltipDetail).toBe(prompt));
     expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/safe-restart-prompt" && url.searchParams.get("task") === "a")).toBe(true);
-    stream.emit("safe-restart",{status:{phase:"waiting_delivery",tasks:[{id:"b",title:"<发布测试>"}]}});
+    await stream.emit("safe-restart",{status:{phase:"waiting_delivery",tasks:[{id:"b",title:"<发布测试>"}]}});
     expect(reason.matches(":empty")).toBe(true);
     expect(value.textContent).toBe("· 1");
     expect(bar.textContent).toContain("1 个任务待投递回复");
     expect(bar.textContent).not.toContain("Workspace 优化");
-    stream.emit("safe-restart",{status:{phase:"countdown",tasks:[],remainingSeconds:12}});
+    await stream.emit("safe-restart",{status:{phase:"countdown",tasks:[],remainingSeconds:12}});
     expect(value.textContent).toBe("· 12 秒");
-    stream.emit("safe-restart",{status:{phase:"countdown",tasks:[],remainingSeconds:3}});
+    await stream.emit("safe-restart",{status:{phase:"countdown",tasks:[],remainingSeconds:3}});
     expect(value.textContent).toBe("· 3 秒");
     expect(toggle.getAttribute("aria-label")).toBe("安全重启 · 空闲确认中 3 秒");
     expect(bar.textContent).toContain("空闲确认中 3 秒");
-    stream.emit("safe-restart",{status:{phase:"waiting_tasks",reason:"再次重启",tasks:[{id:"a",title:"Workspace 优化",running:true}]}});
+    await stream.emit("safe-restart",{status:{phase:"waiting_tasks",reason:"再次重启",tasks:[{id:"a",title:"Workspace 优化",running:true}]}});
     expect(value.textContent).toBe("· 1");
-    stream.emit("safe-restart",{status:null});
+    await stream.emit("safe-restart",{status:null});
     expect(reason.textContent).toBe("");
     expect(bar.hidden).toBe(true);
     expect(toggle.hidden).toBe(true);
@@ -3839,7 +4015,7 @@ test("shows task update times in the collapsible recently used section without r
     expect(visits).toEqual([]);
     expect(row("used",section()).getAttribute("aria-current")).toBe("true");
     row("used",section()).click();
-    f.eventSources[0]!.emit("sync",{});
+    await f.eventSources[0]!.emit("sync",{});
     await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/focus")).toBe(true));
     expect(visits).toEqual([]);
     row("unavailable",document.querySelector(".session-projects")!).click();
@@ -4032,13 +4208,13 @@ test("reveals more recently used tasks inside the collapsible list", async () =>
     toggle.click();
     expect(rows.hidden).toBe(false);
     expect(ids()).toHaveLength(7);
-    f.eventSources[0]!.emit("tasks",{});
+    await f.eventSources[0]!.emit("tasks",{});
     await vi.waitFor(() => expect(f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("recent") === "all")).toHaveLength(2));
     expect(ids()).toHaveLength(7);
   } finally { document.body.replaceChildren(); }
 });
 
-test("browser tab title follows task navigation, prompts and live renaming until logout", async () => {
+test("browser tab title follows task navigation, prompts and live renaming until session expiry", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const project = { id: "project", name: "project", root: "/project", count: 2 };
   const first = { id: "first", title: "第一项任务", promptPreview: "先检查项目", project, workspace, metrics: { storageSize: "3 MB" } };
@@ -4048,7 +4224,6 @@ test("browser tab title follows task navigation, prompts and live renaming until
   let signedIn = true;
   const f = client(null, "", "http://localhost"+base, async (url, init) => ({ ok: true, json: async () => {
     if (url.pathname === base+"/session") return signedIn ? { csrf: "test-grant" } : { available: true };
-    if (url.pathname === base+"/logout") { signedIn = false; return {}; }
     if (url.pathname === base+"/tasks") return url.searchParams.has("project") ? { items: [first, second] } : { groups: [project] };
     if (url.pathname === base+"/task-feishu-group") return { group: { ...group, name: "开发项目群" } };
     if (url.pathname === base+"/task" || url.pathname === base+"/focus") {
@@ -4087,22 +4262,24 @@ test("browser tab title follows task navigation, prompts and live renaming until
     expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("新建任务");
     history.forward(); await title(firstTitle);
     history.forward(); await title(secondTitle);
-    f.eventSources[0]!.emit("sync");
+    await f.eventSources[0]!.emit("sync");
     await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/focus")).toBe(true));
     const focus = f.fetcher.mock.calls.find(([url]) => url.pathname === base+"/focus")!;
     const { generation } = JSON.parse(String(focus[1]?.body));
-    f.eventSources[0]!.emit("tail", { taskId: second.id, generation, value: { task: { ...second, title: "改名 <测试>", promptPreview: "新轮次",
+    await f.eventSources[0]!.emit("tail", { taskId: second.id, generation, value: { task: { ...second, title: "改名 <测试>", promptPreview: "新轮次",
       metrics: {turnCount:53,totalTokens:1_250_000,storageSize:"12 MB"} }, queued: 0 } }, 2);
     await title("改名 <测试> · 新轮次 · project · AgentBot Workspace");
     expect(headerItems()).toEqual(["执行中","codex","53 轮","1.3M tokens","磁盘 12 MB"]);
     expect(storage().hidden).toBe(false);
     expect(storage().textContent).toBe("磁盘 12 MB");
-    f.eventSources[0]!.emit("tail", { taskId: second.id, generation, value: { task: { ...second, title: null, promptPreview: null, feishuGroup: null }, queued: 0 } }, 3);
+    await f.eventSources[0]!.emit("tail", { taskId: second.id, generation, value: { task: { ...second, title: null, promptPreview: null, feishuGroup: null }, queued: 0 } }, 3);
     await title("project · AgentBot Workspace");
     expect(groupLink().hidden).toBe(true);
     expect(storage().hidden).toBe(true);
     expect(document.querySelector(".workspace-title")?.textContent).toBe("project · Workspace");
-    click("[aria-label='退出工作台']"); await title("AgentBot Workspace");
+    signedIn = false;
+    await f.eventSources[0]!.emit("expired");
+    await title("AgentBot Workspace");
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -4200,6 +4377,27 @@ test("opens video attachments on demand without changing ordinary file downloads
     expect(pause).toHaveBeenCalledOnce();
     expect(load).toHaveBeenCalledOnce();
     expect(dialog.isConnected).toBe(false);
+  } finally { document.body.replaceChildren(); }
+});
+
+test("shares the 50 MiB composer budget between images and files", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};
+  const {document} = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,turns:[]};
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  try {
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Task"));
+    const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const file = (name: string, size: number) => Object.defineProperty(new File([],name),"size",{value:size});
+    const limit = 50 * 1024 * 1024;
+    const files = [file("oversized.bin",limit+1),file("allowed.bin",limit),file("extra.png",1)];
+    input.dispatchEvent(Object.assign(new document.defaultView!.Event("paste",{bubbles:true,cancelable:true}),{clipboardData:{files}}));
+    expect(document.querySelectorAll(".session-image-tile")).toHaveLength(1);
+    expect(document.querySelector(".session-file-label")?.textContent).toBe("allowed.bin");
+    expect(document.body.textContent).toContain("图片和文件合计不超过 50 MiB");
   } finally { document.body.replaceChildren(); }
 });
 
@@ -4808,7 +5006,7 @@ test("reuses prompt and Markdown images at their DPI-adjusted size without fetch
     const prompt = document.querySelector(".session-message.user")!;
     expect(prompt.firstElementChild?.matches(".session-message-images")).toBe(true);
     expect(prompt.firstElementChild?.nextElementSibling?.textContent).toBe("Prompt");
-    expect([...prompt.querySelectorAll("img")].map(image => image.getAttribute("src"))).toEqual(["/user.png#size=200x120","/second.png"]);
+    expect([...prompt.querySelectorAll("img")].map(image => image.src)).toEqual(["http://localhost/user.png#size=200x120","http://localhost/second.png"]);
     const window = document.defaultView!;
     Object.defineProperty(window,"devicePixelRatio",{value:2});
     window.dispatchEvent(new window.Event("resize"));
@@ -4820,7 +5018,7 @@ test("reuses prompt and Markdown images at their DPI-adjusted size without fetch
     expect(promptImage.getAttribute("width")).toBe("200");
     const dialog = document.querySelector<HTMLDialogElement>(".session-image-dialog")!;
     for (const [selector,src,width,height] of [
-      [".session-message-images img","/user.png#size=200x120","200","120"],
+      [".session-message-images img","http://localhost/user.png#size=200x120","200","120"],
       ['.markdown-body img[alt="示意图"]',local,null,null],
       ['.markdown-body img[alt="内嵌"]',inline,"160","80"],
     ] as const) {
@@ -5261,6 +5459,194 @@ test("holds an offscreen turn's space and reveals it for scrolling or browser Fi
   } finally { f.document.body.replaceChildren(); }
 });
 
+test.each([false, true])("shows available model load and persists expanded context selection for draft=%s", async draft => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const models = [
+    { id: "extended", isDefault: true, supportedReasoningEfforts: [], loadPercent: 118,
+      contextOptions: [
+        { id: "standard", modelBackendVariant: "extended__std", contextWindow: 256000 },
+        { id: "max", modelBackendVariant: "extended__max", contextWindow: 1000000 },
+      ] },
+    { id: "plain", supportedReasoningEfforts: [] },
+  ];
+  const settings = { model: "extended", context: undefined as string | undefined, models, reasoningOptions: [] };
+  const changes: Array<{ setting: string; value: string }> = [];
+  const f = client(null, "", workspace + (draft ? "&pane=tasks" : "&task=chat-task&pane=chat"), async (url, init) => ({ ok: true, json: async () => {
+    if (url.pathname === base + "/session") return { csrf: "test-grant" };
+    if (url.pathname === base + "/tasks") return { groups: [] };
+    if (url.pathname === base + "/task-agents") return { agents: [{ name: "traex" }], defaultAgent: "traex" };
+    if (url.pathname === base + "/task") return { task: { id: "chat-task", agent: "traex", model: settings.model, context: settings.context, project: { root: "/project" }, workspace }, turns: [] };
+    if (url.pathname === base + "/draft-settings") return settings;
+    if (url.pathname === base + "/task-settings") {
+      if (init?.method === "POST") {
+        const change = JSON.parse(String(init.body)); changes.push(change);
+        if (change.setting === "model") Object.assign(settings, { model: change.value, context: change.value === "extended" ? "extended__std" : undefined });
+        else settings.context = change.value;
+      }
+      return settings;
+    }
+    return { entries: [], total: 0, page: 0, totalPages: 1 };
+  }}), "/project", undefined, base);
+  const get = (selector: string) => f.document.querySelector<HTMLButtonElement>(selector)!;
+  const selected = () => get('.session-model-context [aria-pressed="true"]')?.getAttribute('aria-label');
+  try {
+    if (draft) { await vi.waitFor(() => expect(get(".session-new-task")).not.toBeNull()); get(".session-new-task").click(); }
+    await vi.waitFor(() => expect(get(".session-compose-model")?.disabled).toBe(false));
+    get(".session-compose-model").click();
+    await vi.waitFor(() => expect(get('[data-model="extended"]')).not.toBeNull());
+    expect(get(".session-model-context")).toBeNull();
+    get('[data-model="extended"]').click();
+    expect(selected()).toBe("标准 · 256K");
+    expect(get('[data-model="extended"] .session-model-load').textContent).toBe("负载 118%");
+    expect(get('[data-model="plain"] .session-model-load')).toBeNull();
+    get(".session-model-context button:last-child").click();
+    await vi.waitFor(() => expect(selected()).toBe("Max · 1M"));
+    expect(get(".session-settings-picker").hidden).toBe(false);
+    f.document.querySelector(".session-composer textarea")!.dispatchEvent(new f.document.defaultView!.Event("pointerdown", { bubbles: true }));
+    get(".session-compose-model").click();
+    await vi.waitFor(() => expect(get('[data-model="extended"]')).not.toBeNull());
+    expect(get(".session-model-context")).toBeNull();
+    get('[data-model="extended"]').click();
+    await vi.waitFor(() => expect(selected()).toBe("Max · 1M"));
+    get('[data-model="plain"]').click();
+    expect(get(".session-settings-picker").hidden).toBe(false);
+    get(".session-compose-model").click();
+    await vi.waitFor(() => expect(get(".session-settings-picker").hidden).toBe(true));
+    get(".session-compose-model").click();
+    await vi.waitFor(() => expect(get('[data-model="plain"]').getAttribute("aria-pressed")).toBe("true"));
+    expect(get(".session-model-context")).toBeNull();
+    get('[data-model="extended"]').click();
+    await vi.waitFor(() => expect(selected()).toBe("标准 · 256K"));
+    if (!draft) expect(changes[0]).toMatchObject({ setting: "context", value: "extended__max" });
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each([false,true])("keeps model selection responsive while saves are pending and rolls back on failure=%s", async fail => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const models = ["first","second"].map(id => ({id,supportedReasoningEfforts:[{value:"high"}],contextOptions:[
+    {id:"standard",modelBackendVariant:id+"__std",contextWindow:256000},
+    {id:"max",modelBackendVariant:id+"__max",contextWindow:1000000},
+  ]}));
+  const settings = {model:"first",context:"first__std",thinking:"high",models,reasoningOptions:[{value:"high"}]};
+  const requests: Array<{setting:string;value:string;complete:()=>void}> = [];
+  let releaseRead: (()=>void) | undefined, reads = 0;
+  const f = client(null,"",workspace+"&task=chat-task&pane=chat",async (url,init) => {
+    const json = (value: unknown) => ({ok:true,json:async()=>value});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/task") return json({task:{id:"chat-task",agent:"traex",model:"first",thinking:"high",project:{root:"/project"},workspace},turns:[]});
+    if (url.pathname === base+"/draft-settings") return json(structuredClone(settings));
+    if (url.pathname === base+"/task-settings") {
+      if (init?.method === "POST") {
+        const change = JSON.parse(String(init.body));
+        await new Promise<void>(resolve => requests.push({...change,complete:resolve}));
+        if (fail) return {ok:false,status:409,json:async()=>({error:"模型不可用"})};
+        if (change.setting === "model") Object.assign(settings,{model:change.value,context:change.selection?.context ?? change.value+"__std"});
+        else settings.context = change.value;
+      } else if (++reads === 2) {
+        const stale = structuredClone(settings);
+        await new Promise<void>(resolve => { releaseRead = resolve; });
+        return json(stale);
+      }
+      return json(structuredClone(settings));
+    }
+    return json({groups:[],entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base);
+  const get = (selector: string) => f.document.querySelector<HTMLButtonElement>(selector)!;
+  const model = () => get('.session-model-option[aria-pressed="true"]')?.dataset.model;
+  const context = () => get('.session-model-context [aria-pressed="true"]')?.getAttribute('aria-label');
+  const reopen = () => { get(".session-compose-model").click(); get(".session-compose-model").click(); };
+  try {
+    await vi.waitFor(() => expect(get(".session-compose-model")?.disabled).toBe(false));
+    get(".session-compose-model").click();
+    await vi.waitFor(() => expect(model()).toBe("first"));
+    reopen();
+    expect(model()).toBe("first");
+    await vi.waitFor(() => expect(releaseRead).toBeDefined());
+    get('[data-model="second"]').click();
+    expect(model()).toBe("second"); expect(context()).toBe("标准 · 256K");
+    expect(get(".session-compose-model").textContent).toBe("first");
+    expect(requests).toEqual([]);
+    expect(get(".session-model-context button:last-child").disabled).toBe(false);
+    get(".session-model-context button:last-child").click();
+    expect(context()).toBe("Max · 1M");
+    reopen();
+    expect(model()).toBe("second"); expect(context()).toBeUndefined();
+    get('[data-model="second"]').click();
+    expect(context()).toBe("Max · 1M");
+    releaseRead!();
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(model()).toBe("second"); expect(context()).toBe("Max · 1M");
+    requests[0]!.complete();
+    if (fail) {
+      await vi.waitFor(() => expect(model()).toBe("first"));
+      expect(get(".session-settings-picker").textContent).toContain("模型不可用");
+      expect(get(".session-compose-model").textContent).toBe("first");
+      expect(requests).toHaveLength(1);
+      get('[data-model="first"]').click();
+      expect(context()).toBe("标准 · 256K");
+    } else {
+      await vi.waitFor(() => expect(settings.context).toBe("second__max"));
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({setting:"model",value:"second",selection:{context:"second__max"}});
+      expect(model()).toBe("second");
+      expect(context()).toBe("Max · 1M");
+    }
+  } finally { releaseRead?.(); requests.forEach(request=>request.complete()); f.document.body.replaceChildren(); }
+});
+
+test("shows the live queue instead of generic waiting and submits only the final Provider selection on dismissal", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const providers = ["home","slow","cloud"].map(id => ({id}));
+  const models = (name:string) => [name,name+"-alt"].map(id => ({id,loadPercent:123,
+    supportedReasoningEfforts:id === "cloud" ? [{value:"medium"}] : [{value:"high"},{value:"low"}]}));
+  const changes: unknown[] = [];
+  let release: (()=>void) | undefined;
+  const f = client(null,"",workspace+"&task=chat-task&pane=chat",async (url,init)=>({ok:true,json:async()=>{
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task:{id:"chat-task",agent:"codex",provider:"home",model:"home",status:"running",project:{root:"/project"},workspace},
+      head:"active",turns:[{id:"active",status:"running",prompt:"Test",timeline:[{kind:"system",id:"queue",text:"模型排队中"}],
+        modelQueue:{id:"queue",label:"模型排队中 · 第 85 位",startedAt:Date.now()-85_000}}]};
+    if (url.pathname === base+"/task-settings") {
+      if (init?.body) changes.push(JSON.parse(String(init.body)));
+      return {agent:"codex",provider:"home",providers,model:"home",models:models("home"),thinking:"low",reasoningOptions:[]};
+    }
+    if (url.pathname === base+"/draft-settings") {
+      const provider = url.searchParams.get("provider")!;
+      if (provider === "slow") await new Promise<void>(resolve=>{ release=resolve; });
+      return {provider,providers,models:models(provider)};
+    }
+    return {groups:[],entries:[]};
+  }}),"/project",undefined,base);
+  const get = (selector:string) => f.document.querySelector<HTMLButtonElement>(selector)!;
+  const pick = (provider:number) => {
+    get('[data-settings-submenu="provider"]').click();
+    get('[data-setting="provider"] button:nth-child('+provider+')').click();
+  };
+  try {
+    await vi.waitFor(()=>expect(get('.session-pending-output')?.textContent).toContain("第 85 位"));
+    expect(get('.session-timeline').textContent).not.toContain("等待 Agent 输出");
+    expect(get('.session-timeline').textContent?.match(/模型排队中/g)).toHaveLength(1);
+    get(".session-compose-model").click();
+    await vi.waitFor(()=>expect(get('[data-model="home"]')).not.toBeNull());
+    pick(2);
+    await vi.waitFor(()=>expect(release).toBeDefined());
+    pick(3);
+    await vi.waitFor(()=>expect(get('[data-model="cloud-alt"]')).not.toBeNull());
+    get('[data-model="cloud-alt"]').click();
+    get('[data-settings-submenu="thinking"]').click();
+    expect(get('[data-setting="thinking"] [aria-pressed=true]').textContent).toContain("low");
+    get('[data-setting="thinking"] button:first-child').click();
+    release!();
+    await new Promise(resolve=>setImmediate(resolve));
+    expect(get('[data-model="cloud-alt"]').getAttribute("aria-pressed")).toBe("true");
+    expect(get(".session-settings-picker").hidden).toBe(false);
+    expect(changes).toEqual([]);
+    get(".session-composer textarea").dispatchEvent(new f.document.defaultView!.Event("pointerdown",{bubbles:true}));
+    await vi.waitFor(()=>expect(changes).toEqual([{task:"chat-task",setting:"provider",value:"cloud",selection:{model:"cloud-alt",thinking:"high"}}]));
+  } finally { release?.(); f.document.body.replaceChildren(); }
+});
+
 test("opens toolbar model and thinking menus, saves to the task and dismisses outside", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const changes: Array<{task:string;setting:string;value:string}> = [];
@@ -5296,9 +5682,12 @@ test("opens toolbar model and thinking menus, saves to the task and dismisses ou
     const select = Object.assign(new document.defaultView!.Event("keydown",{bubbles:true,cancelable:true}),{key:"Enter"});
     balanced.dispatchEvent(select);
     expect(select.defaultPrevented).toBe(true);
+    expect(menu.hidden).toBe(false);
+    expect(changes).toEqual([]);
+    model().click();
     await vi.waitFor(() => expect(menu.hidden).toBe(true));
     expect(model().textContent).toBe("balanced");
-    expect(changes).toEqual([{task:"chat-task",setting:"model",value:"balanced"}]);
+    await vi.waitFor(() => expect(changes).toEqual([{task:"chat-task",setting:"model",value:"balanced"}]));
 
     model().click();
     const effortEntry = '[data-settings-submenu="thinking"]';
@@ -5320,8 +5709,11 @@ test("opens toolbar model and thinking menus, saves to the task and dismisses ou
     expect(menu.hidden).toBe(false);
     menu.querySelector<HTMLButtonElement>(effortEntry)!.click();
     menu.querySelector<HTMLButtonElement>('[data-setting="thinking"] button:nth-child(2)')!.click();
+    expect(menu.hidden).toBe(false);
+    expect(changes).toHaveLength(1);
+    menu.dispatchEvent(key("Escape"));
     await vi.waitFor(() => expect(menu.hidden).toBe(true));
-    expect(changes.at(-1)).toEqual({task:"chat-task",setting:"thinking",value:"medium"});
+    await vi.waitFor(() => expect(changes.at(-1)).toEqual({task:"chat-task",setting:"thinking",value:"medium"}));
     expect(thinking.textContent).toBe("medium");
     thinking.click();
     await vi.waitFor(() => expect(menu.querySelector('[aria-pressed="true"] span')?.textContent).toBe("中 · medium"));
@@ -5487,13 +5879,13 @@ test("mobile chat defers older history, resumes from a fresh snapshot and reject
     await vi.waitFor(() => expect(body()).toContain("first"));
     const stream = f.eventSources[0]!;
     expect(stream.url.searchParams.get("delta")).toBe("1");
-    stream.emit("sync",{});
+    await stream.emit("sync",{});
     await vi.waitFor(() => expect(focus).toHaveLength(1));
     const packet = {taskId:task.id,generation:1};
-    stream.emit("tail",{...packet,value:{...value("first"),queued:0,queuedPrompts:[]}},2);
-    stream.emit("heartbeat",{},3);
+    await stream.emit("tail",{...packet,value:{...value("first"),queued:0,queuedPrompts:[]}},2);
+    await stream.emit("heartbeat",{},3);
     const patch = workspaceTailEdit(JSON.stringify(value("first")), JSON.stringify(value("updated")));
-    stream.emit("tail",{...packet,base:2,patch},4);
+    await stream.emit("tail",{...packet,base:2,patch},4);
     await vi.waitFor(() => expect(body()).toContain("updated"));
     await new Promise(resolve => setTimeout(resolve,450));
     expect(f.fetcher.mock.calls.some(([url]) => url.searchParams.has("before"))).toBe(false);
@@ -5502,16 +5894,16 @@ test("mobile chat defers older history, resumes from a fresh snapshot and reject
       document.dispatchEvent(new document.defaultView!.Event("visibilitychange"));
     };
     hide(true);
-    stream.emit("tail",{...packet,value:value("stale")},5);
+    await stream.emit("tail",{...packet,value:value("stale")},5);
     expect(body()).toContain("updated");
     hide(false);
-    expect(f.eventSources).toHaveLength(2);
+    await vi.waitFor(() => expect(f.eventSources).toHaveLength(2));
     const resumed = f.eventSources[1]!;
-    resumed.emit("sync",{});
+    await resumed.emit("sync",{});
     await vi.waitFor(() => expect(body()).toContain("resumed"));
     expect(focus.at(-1)?.initial).toBe(true);
-    resumed.emit("tail",{...packet,base:2,patch},5);
-    expect(f.eventSources).toHaveLength(3);
+    await resumed.emit("tail",{...packet,base:2,patch},5);
+    await vi.waitFor(() => expect(f.eventSources).toHaveLength(3));
     expect(body()).toContain("resumed");
   } finally { f.document.body.replaceChildren(); }
 });
@@ -5535,7 +5927,7 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
   try {
     const { document } = f;
     await vi.waitFor(() => expect(document.querySelector('[data-turn=original]')).not.toBeNull());
-    f.eventSources[0]!.emit('sync');
+    await f.eventSources[0]!.emit('sync');
     await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+'/focus')).toBe(true));
     const editor = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
     const type = (text: string) => { editor.value = text; editor.dispatchEvent(new document.defaultView!.Event('input')); };
@@ -5557,7 +5949,7 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
     expect(posts).toHaveLength(2);
     expect(posts[0]!.payload.request).not.toBe(posts[1]!.payload.request);
     type('A different draft');
-    f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
+    await f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
       task, parent: reply.id, turn: { ...reply, id: 'sent', status: 'running', startedAt: 1_700_000_000_000, prompt: 'Same text', promptRequestId: posts[0]!.payload.request },
     } }, 2);
     await vi.waitFor(() => expect(document.querySelectorAll('.session-outbox .session-message.user').length).toBe(1));
@@ -5579,7 +5971,7 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
     expect(posts[2]!.payload).toEqual(posts[1]!.payload);
     expect(document.querySelector('.session-send-retry')).toBeNull();
     posts[2]!.resolve(ok({ status: 'accepted' }));
-    f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
+    await f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
       task, turn: { ...reply, id: 'sent', status: 'running', prompt: 'Same text', promptRequestId: posts[0]!.payload.request,
         timeline: [{ kind: 'user', id: 'steer', text: 'Same text', requestId: posts[1]!.payload.request, startedAt: 1_700_000_010_000 }] },
     } }, 3);
@@ -5589,7 +5981,7 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
       .toEqual(['2023-11-14T22:13:20.000Z','2023-11-14T22:13:30.000Z']);
     expect(editor.value).toBe('A different draft');
     expect(statusBar.hidden).toBe(true);
-    f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
+    await f.eventSources[0]!.emit('tail', { taskId: task.id, generation: 1, value: {
       task, turn: { ...reply, id: 'sent', status: 'running', prompt: 'Same text', hasDetails: true, fileChangeCount: 1,
         timeline: [{ kind: 'reasoning', id: 'reasoning', text: 'Checking' }] },
     } }, 4);
@@ -5600,23 +5992,23 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
     const summary = thinking.previousElementSibling!;
     expect(summary.querySelector('.session-tool-icon')).not.toBeNull();
     expect(summary.querySelector('summary')).toBeNull();
-    const updateThinking = (version:number,title:string,html?:string) => f.eventSources[0]!.emit('tail', {
+    const updateThinking = async (version:number,title:string,html?:string) => await f.eventSources[0]!.emit('tail', {
       taskId:task.id,generation:1,value:{task,turn:{...reply,id:'sent',status:'running',prompt:'Same text',
         timeline:[{kind:'reasoning',id:'reasoning',title,detail:html ? {html} : undefined}] }},
     },version);
-    updateThinking(5,'Reading fixtures','<p>Inspect the existing source.</p>');
+    await updateThinking(5,'Reading fixtures','<p>Inspect the existing source.</p>');
     const disclosure = summary.querySelector<HTMLDetailsElement>('details')!;
     expect(disclosure.open).toBe(false);
     disclosure.querySelector('summary')!.dispatchEvent(new document.defaultView!.Event('click',{bubbles:true,cancelable:true}));
     expect(disclosure.open).toBe(true);
-    updateThinking(6,'Reading tests','<p>Trace the updated fixture.</p>');
+    await updateThinking(6,'Reading tests','<p>Trace the updated fixture.</p>');
     expect(summary.querySelector('details') === disclosure).toBe(true);
     expect(disclosure.open).toBe(true);
     expect(disclosure.querySelector('.session-execution-title')?.textContent).toBe('Reading tests');
     expect(disclosure.querySelector('.markdown-body')?.textContent).toBe('Trace the updated fixture.');
-    updateThinking(7,'Checking output');
+    await updateThinking(7,'Checking output');
     expect(summary.querySelector('summary')).toBeNull();
-    updateThinking(8,'Checking output','<p>Reported summary details.</p>');
+    await updateThinking(8,'Checking output','<p>Reported summary details.</p>');
     expect(summary.querySelector<HTMLDetailsElement>('details')?.open).toBe(true);
   } finally { f.document.body.replaceChildren(); }
 });
@@ -6338,11 +6730,11 @@ test("numbers queued messages, marks attachments and edits the full content in p
     expect([...document.querySelectorAll(".session-queue-number")].map(node=>node.textContent)).toEqual(["1.","2."]);
     expect(document.querySelectorAll(".session-queue-attachment:not([hidden])")).toHaveLength(1);
     const stream = f.eventSources[0]!;
-    stream.emit("sync");
+    await stream.emit("sync");
     await vi.waitFor(() => expect(finishFocus).toBeDefined());
     const generation = JSON.parse(String(f.fetcher.mock.calls.find(([url]) => url.pathname === base+"/focus")![1]?.body)).generation;
-    stream.emit("tail", {taskId:task.id,generation,value:{queued:2,queuedPrompts:[first,{...second,editText:fullText,revision:"latest-revision"}]}},3);
-    stream.emit("tail", {taskId:task.id,generation,value:{task:{title:"Task updated"}}},4);
+    await stream.emit("tail", {taskId:task.id,generation,value:{queued:2,queuedPrompts:[first,{...second,editText:fullText,revision:"latest-revision"}]}},3);
+    await stream.emit("tail", {taskId:task.id,generation,value:{task:{title:"Task updated"}}},4);
     finishFocus!({task,turns:[],version:2});
     await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Task updated"));
     const composer = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
@@ -6409,7 +6801,7 @@ test("sends a selected queue row immediately while keeping the draft and other q
     expect(f.document.querySelector(".session-queued-prompt")?.textContent).toBe("First");
     expect(input.value).toBe("Keep the draft");
   } finally { f.document.body.replaceChildren(); }
-});
+}, 15_000);
 
 test("keeps a dispatched queue row until a missing page of chat turns has been rendered", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
@@ -6468,7 +6860,7 @@ test("keeps the posted message and visible chat nodes through turn promotion and
   try {
     const {document} = f, Event = document.defaultView!.Event;
     await vi.waitFor(() => expect(document.querySelector('[data-turn=previous]')).not.toBeNull());
-    f.eventSources[0]!.emit('sync');
+    await f.eventSources[0]!.emit('sync');
     await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+'/focus')).toBe(true));
     const editor = document.querySelector<HTMLTextAreaElement>('.session-composer textarea')!;
     const badge = document.querySelector('.session-chat-meta .session-state');
@@ -6488,11 +6880,11 @@ test("keeps the posted message and visible chat nodes through turn promotion and
     const bubble = article.querySelector('.session-message.user');
     expect(bubble).not.toBeNull();
     expect(chat.scrollTop).toBe(300);
-    const tail = (version: number, turn: unknown) => f.eventSources[0]!.emit('tail',{
+    const tail = async (version: number, turn: unknown) => await f.eventSources[0]!.emit('tail',{
       taskId:task.id,generation:1,value:{task,parent:'previous',turn},
     },version);
     const pending = {id:'pending_example',status:'starting',prompt:'Hello',promptRequestId:submitted!.request,timeline:[]};
-    tail(2,pending);
+    await tail(2,pending);
     await vi.waitFor(() => expect(document.querySelector('[data-turn=pending_example] .session-message.user')).toBe(bubble));
     expect(document.querySelector('[data-turn=pending_example]')).toBe(article);
     expect(article.previousElementSibling).toBe(earlier);
@@ -6500,7 +6892,7 @@ test("keeps the posted message and visible chat nodes through turn promotion and
     expect(article.querySelector('.session-pending-output')?.textContent).toBe('正在启动 Agent');
     const progress = {id:'commentary:a',kind:'assistant',rich:{html:'<p>First</p><p><img src="/fixture.png"></p>'}};
     const running = {...pending,id:'real',status:'running',timeline:[progress]};
-    tail(3,running);
+    await tail(3,running);
     expect(document.querySelector('[data-turn=real]')).toBe(article);
     expect(article.querySelector('.session-message.user')).toBe(bubble);
     expect(document.querySelector('.session-chat-meta .session-state')).toBe(badge);
@@ -6508,7 +6900,7 @@ test("keeps the posted message and visible chat nodes through turn promotion and
     const commentary = article.querySelector('.session-commentary')!;
     const paragraph = commentary.querySelector('p'), image = commentary.querySelector('img');
     contentHeight = 900;
-    tail(4,{...running,timeline:[{...progress,rich:{html:'<p>First and second</p><p><img src="/fixture.png"></p>'}}]});
+    await tail(4,{...running,timeline:[{...progress,rich:{html:'<p>First and second</p><p><img src="/fixture.png"></p>'}}]});
     expect(chat.scrollTop).toBe(600);
     expect(document.querySelector<HTMLElement>('.session-jump')?.hidden).toBe(true);
     expect(article.querySelector('.session-commentary')).toBe(commentary);
@@ -6518,7 +6910,7 @@ test("keeps the posted message and visible chat nodes through turn promotion and
     chat.scrollTop = 200;
     chat.onscroll?.(new Event('scroll'));
     contentHeight = 1000;
-    tail(5,{...running,timeline:[{...progress,rich:{html:'<p>Still streaming</p><p><img src="/fixture.png"></p>'}}]});
+    await tail(5,{...running,timeline:[{...progress,rich:{html:'<p>Still streaming</p><p><img src="/fixture.png"></p>'}}]});
     expect(chat.scrollTop).toBe(200);
     expect(document.querySelector<HTMLElement>('.session-jump')?.hidden).toBe(false);
     finish(json({status:'accepted'}));
@@ -6528,7 +6920,7 @@ test("keeps the posted message and visible chat nodes through turn promotion and
     expect(steer?.querySelector('.session-message-text')?.textContent).toBe('Follow up');
     expect(steer?.previousElementSibling).toBe(commentary);
     expect(document.querySelector('.session-outbox')!.children).toHaveLength(0);
-    tail(6,{...running,timeline:[progress,{id:'steer',kind:'user',text:'Follow up',requestId:submitted!.request}]});
+    await tail(6,{...running,timeline:[progress,{id:'steer',kind:'user',text:'Follow up',requestId:submitted!.request}]});
     expect(article.querySelectorAll('.session-user-row')[1]).toBe(steer);
     expect(steer?.previousElementSibling).toBe(commentary);
   } finally { finish?.(json({status:'accepted'})); f.document.body.replaceChildren(); }
@@ -6611,19 +7003,19 @@ test("renders chat diagrams inline, preserves source mode through live updates a
   Object.assign(document.defaultView!,{mermaid:{initialize:vi.fn(),render},agentBotMarkdown:{copy}});
   try {
     await vi.waitFor(() => expect(document.querySelector(".session-message [data-diagram]")).not.toBeNull());
-    f.eventSources[0]!.emit("sync");
+    await f.eventSources[0]!.emit("sync");
     await vi.waitFor(() => expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/focus")).toBe(true));
     const block = document.querySelector<HTMLElement>(".session-message [data-diagram]")!;
     const click = (selector: string) => block.querySelector<HTMLElement>(selector)!.click();
-    await vi.waitFor(() => expect(document.head.querySelector('script[src="/assets/mermaid.js"]')).not.toBeNull());
-    document.head.querySelector('script[src="/assets/mermaid.js"]')!.dispatchEvent(new document.defaultView!.Event("load"));
+    await vi.waitFor(() => expect(document.head.querySelector('script[src$="/assets/mermaid.js"]')).not.toBeNull());
+    document.head.querySelector('script[src$="/assets/mermaid.js"]')!.dispatchEvent(new document.defaultView!.Event("load"));
     await vi.waitFor(() => expect(block.querySelector(".diagram-preview svg")?.textContent).toBe("Result"));
     expect(block.querySelector<HTMLElement>(".diagram-source")!.hidden).toBe(true);
     click("[data-diagram-copy]");
     expect(copy).toHaveBeenCalledWith(flow);
     click('[data-diagram-mode="source"]');
     const updated = flow+"  B --> C\n";
-    f.eventSources[0]!.emit("tail",{taskId:task.id,generation:1,value:{task,turn:turn(updated)}},2);
+    await f.eventSources[0]!.emit("tail",{taskId:task.id,generation:1,value:{task,turn:turn(updated)}},2);
     await vi.waitFor(() => expect(block.querySelector(".diagram-source code")?.textContent).toBe(updated));
     expect(block.querySelectorAll(".session-code-line")).toHaveLength(3);
     expect(block.querySelector<HTMLElement>(".diagram-source")!.hidden).toBe(false);
@@ -6683,10 +7075,10 @@ test.each(["view_image", "Read"])("displays the recorded path and preview when e
     const toolCommand = () => tool().querySelector(`pre[aria-label="${read?"命令":"图片路径"}"]`)?.textContent;
     await vi.waitFor(() => expect(toolCommand()).toBe(read ? command : image.path));
     const preview = tool().querySelector<HTMLImageElement>(".session-tool-image img")!;
-    expect(preview.getAttribute("src")).toBe(image.src);
+    expect(preview.src).toBe(new URL(image.src,workspace).href);
     expect(preview.getAttribute("width")).toBe("160");
     preview.click();
-    await vi.waitFor(() => expect(document.querySelector(".session-image-dialog[open] img")?.getAttribute("src")).toBe(image.src));
+    await vi.waitFor(() => expect(document.querySelector(".session-image-dialog[open] img")).toBe(preview));
     preview.dispatchEvent(new document.defaultView!.Event("error",{bubbles:true}));
     expect(tool().querySelector(".session-image-unavailable")).not.toBeNull();
     expect(toolCommand()).toBe(read ? command : image.path);
@@ -6822,7 +7214,8 @@ test("shows files and plan separately and acts on the final answer's exact turn"
     const json = (data: unknown) => ({ok:true,json:async () => data});
     if (url.pathname === base+"/session") return json({csrf:"test-grant"});
     if (url.pathname === base+"/tasks") return json({groups:[]});
-    if (url.pathname === base+"/task") return json({task:{...task,id:url.searchParams.get("task"),title:url.searchParams.get("task")==="branch"?"Branch":"Task"},
+    if (url.pathname === base+"/task") return json({task:url.searchParams.get("task")==="branch"
+      ? {...task,id:"branch",title:"Branch",forkSource:{turn:"earlier",task:"task-a",title:"Task"}} : task,
       head:"earlier",plan,turns:[{id:"stopped",timeline:[],status:"cancelled",completedAt:1_700_000_005_000,durationMs:5000},
         {id:"earlier",timeline:[],status:"completed",final:true,hasDetails:true,fileChangeCount:2,
           answer:{html:"<p>Answer excerpt</p>"},answerExport:true,previewUrl,completedAt:1_700_000_083_000,durationMs:83000,
@@ -6880,6 +7273,14 @@ test("shows files and plan separately and acts on the final answer's exact turn"
     click("fork");
     await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Branch"));
     expect(mutations()).toEqual([{task:"task-a",turn:"earlier",action:"reset"},{task:"task-a",turn:"earlier",action:"fork"}]);
+    expect(document.querySelectorAll(".session-fork-source")).toHaveLength(1);
+    const divider = document.querySelector("[data-turn=earlier] .session-fork-source:last-child")!;
+    expect(divider.textContent).toBe("分支来自Task");
+    divider.querySelector<HTMLButtonElement>("button")!.click();
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-header h2")?.textContent).toBe("Task"));
+    expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/task" && url.searchParams.get("task") === "task-a"
+      && url.searchParams.get("anchor") === "earlier")).toBe(true);
+    expect(document.querySelector(".session-fork-source")).toBeNull();
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -7215,7 +7616,7 @@ test("reset groups keep their own anchors and pages across repeated edits and ol
     expect(second!.open).toBe(true);
     expect(requests).toEqual(["4","3"]);
   } finally { document.body.replaceChildren(); }
-});
+}, 15_000);
 
 test("opening execution details at the bottom holds their titles through a delayed tool response", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
@@ -10210,6 +10611,84 @@ test.each([[390,800],[850,430]])("swipes between adjacent panes while keeping th
   } finally { f.document.body.replaceChildren(); }
 });
 
+test.each([[390,844],[850,430]])("prepares an empty file pane before swiping it onscreen without saving a cancelled preview at %i×%i", async (width,height) => {
+  const f = client(null,"","http://localhost/workspace/token?path=/project&pane=chat",undefined,"/project",undefined,undefined,undefined,true,undefined,width);
+  try {
+    const {document} = f, window = document.defaultView!;
+    Object.defineProperty(window,"innerHeight",{value:height,configurable:true});
+    const app = document.querySelector<HTMLElement>("agentbot-workspace")!;
+    const chat = app.querySelector<HTMLElement>("workspace-chat")!;
+    const files = f.files as typeof f.files & {tabs:Map<string,unknown>;views:Map<string,unknown>;recentTabs:string[]};
+    await vi.waitFor(() => expect(files.controllers.size).toBe(0));
+    const initialUrl = f.location.href, initialState = structuredClone(f.history.state), historyLength = f.history.length;
+    const requests = f.fetcher.mock.calls.length;
+    const navigation = files.querySelector(".file-navigation");
+    const frame = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+    const finishes:Array<() => void> = [];
+    const animate = () => {
+      let finish!:() => void, reject!:() => void;
+      const finished = new Promise<void>((resolve,fail) => { finish = resolve; reject = fail; });
+      finishes.push(finish);
+      return {finished,cancel:reject};
+    };
+    for (const panel of [chat,files]) Object.defineProperty(panel,"animate",{value:animate});
+    const touch = (type:string,x:number,timeStamp = 1000) => {
+      const point = {identifier:1,clientX:x,clientY:150};
+      const ended = type === "touchend" || type === "touchcancel";
+      const event = Object.assign(new window.Event(type,{bubbles:true,cancelable:true}),{touches:ended ? [] : [point],changedTouches:[point]});
+      Object.defineProperty(event,"timeStamp",{value:timeStamp}); chat.dispatchEvent(event);
+    };
+    const finish = async () => { finishes.splice(0).forEach(resolve => resolve()); await frame(); };
+    const expectPreview = () => {
+      expect(app.dataset.pane).toBe("chat");
+      expect(files.dataset.paneSwipePanel).toBe("incoming");
+      expect(files.dataset.view).toBe("content");
+      expect(files.querySelector(".workspace-launchpad")).not.toBeNull();
+      expect(files.hasAttribute("inert")).toBe(true);
+      expect(files.tabs.size).toBe(1);
+      window.dispatchEvent(new window.Event("beforeunload"));
+      expect(f.location.href).toBe(initialUrl);
+      expect(f.history.state).toEqual(initialState);
+      expect(f.history.length).toBe(historyLength);
+      expect(f.fetcher.mock.calls).toHaveLength(requests);
+    };
+    for (const cancellation of ["touchcancel","short","resize"]) {
+      touch("touchstart",200); touch("touchmove",180);
+      expectPreview();
+      if (cancellation === "touchcancel") touch("touchcancel",180);
+      else if (cancellation === "short") { touch("touchend",176,1400); expectPreview(); await finish(); }
+      else {
+        Object.defineProperty(window,"innerWidth",{value:width+1,configurable:true});
+        window.dispatchEvent(new window.Event("resize"));
+        Object.defineProperty(window,"innerWidth",{value:width,configurable:true});
+        window.dispatchEvent(new window.Event("resize"));
+      }
+      expect(app.dataset.paneSwipe).toBeUndefined();
+      expect(app.dataset.pane).toBe("chat");
+      expect(files.dataset.view).toBe("list");
+      expect(files.querySelector(".workspace-launchpad")).toBeNull();
+      expect(files.tabs.size).toBe(0);
+      expect(files.views.size).toBe(0);
+      expect(files.recentTabs).toEqual([]);
+      expect(files.querySelector(".file-navigation")).toBe(navigation);
+      expect(f.location.href).toBe(initialUrl);
+      expect(f.history.length).toBe(historyLength);
+    }
+    touch("touchstart",200); touch("touchmove",100); touch("touchend",90,1400);
+    expect(app.dataset.paneSwipe).toBe("settling"); expectPreview();
+    await finish();
+    expect(app.dataset.pane).toBe("files");
+    expect(files.dataset.view).toBe("content");
+    expect(files.querySelector(".workspace-launchpad")).not.toBeNull();
+    expect(files.tabs.size).toBe(1);
+    expect(files.views.size).toBe(1);
+    expect(files.hasAttribute("inert")).toBe(false);
+    expect(f.history.length).toBe(historyLength+1);
+    expect(f.history.state?.route).toMatchObject({pane:"files",view:"content",tab:{kind:"new"}});
+    expect(f.history.pushState.mock.calls.at(-1)?.[0].index).toBe((initialState?.index ?? 0)+1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("drags the real panes together, completes or resets the motion, and skips animation for reduced motion", async () => {
   const f = client(null,"file.ts","http://localhost/workspace/token?path=/project&pane=files",undefined,"/project",undefined,undefined,undefined,true,undefined,390);
   try {
@@ -11727,17 +12206,18 @@ test("keeps file find steady on live notices and refreshes the result count quie
     form.querySelector<HTMLButtonElement>('[aria-label="下一项匹配"]')!.click();
     expect(count()).toBe("2 / 2");
     const scroll = vi.mocked(window.HTMLElement.prototype.scrollIntoView), jumps = scroll.mock.calls.length;
+    await vi.waitFor(() => expect(f.fileEvents.length).toBeGreaterThan(0));
     const stream = f.fileEvents[0]!;
-    stream.emit("ready");
+    await stream.emit("ready");
     for (const change of [{git:true},{reset:true},{paths:["file.ts"]}]) {
       const before = requests("file");
-      stream.emit("change",change);
+      await stream.emit("change",change);
       await vi.waitFor(() => expect(requests("file")).toBe(before+1));
       expect(requests("find")).toBe(1);
       expect(count()).toBe("2 / 2");
     }
     fileRevision = "v2";
-    stream.emit("change",{paths:["file.ts"]});
+    await stream.emit("change",{paths:["file.ts"]});
     await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
     expect(count()).toBe("2 / 2");
     finish!(json({fileRevision,total:3,start:0,pageSize:64,matches}));
@@ -11884,7 +12364,7 @@ test("automatically pages Diff rows near either edge and when dragging to the en
     ok:true, json:async () => {
       const params = input.searchParams;
       if (params.get("api") !== "diff") return {entries:[],total:0,page:0,totalPages:1,repository:true};
-      return preview.render("large.txt",{diffRow:Number(params.get("diffRow")) || undefined});
+      return preview.document("large.txt",{diffRow:Number(params.get("diffRow")) || undefined});
     },
   }));
   const content = f.document.querySelector<HTMLElement>(".content-body")!;

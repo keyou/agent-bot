@@ -3,7 +3,7 @@ import { parseHTML } from "linkedom";
 import hljs from "highlight.js/lib/common";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { highlightPreviewCode, highlightTextLines, MAX_PREVIEW_HIGHLIGHT_BYTES } from "../../src/local-files/PreviewSyntaxHighlight.js";
-import { renderTurnPreviewPage, renderTurnPreviewSnapshot } from "../../src/local-files/TurnPreviewPage.js";
+import { renderTurnPreviewPage, renderTurnPreviewSnapshot } from "./TurnPresentation.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
 
 function state(text: string): TurnViewState {
@@ -125,6 +125,11 @@ describe("Turn Preview syntax highlighting", () => {
     expect(html).toContain(".markdown pre .hljs-keyword");
     expect(html).toContain("@media (prefers-color-scheme:dark)");
     expect(html).toContain("--syntax-keyword:#ff7b72");
-    expect(html).toContain(".tool-content pre { max-width: none; max-height: none; padding: 0; overflow: visible; background: transparent; }");
+    const rule = html.match(/\.tool-content pre\{([^}]+)\}/u)?.[1];
+    expect(rule).toContain("max-width:none");
+    expect(rule).toContain("max-height:none");
+    expect(rule).toContain("padding:0");
+    expect(rule).toContain("overflow:visible");
+    expect(rule).toContain("background:0 0");
   });
 });

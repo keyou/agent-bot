@@ -1,3 +1,13 @@
+import { richHtml } from "../web/rendering/rich-content.js";
+import { highlightRecordedPatch } from "../src/rendering/Diff.js";
+import { workspaceClient } from "../web/client/WorkspaceClient.js";
+import { connectionError } from '../web/protocol/ProtocolError.js';
+import { workspaceLoginUrl } from '../web/client/WorkspaceLogin.js';
+import { reconnectDelay, retryAfterMs } from '../src/protocol/RetryPolicy.js';
+import { ATTACHMENT_LIMIT_MESSAGE, MAX_ATTACHMENT_BYTES, WORKSPACE_UPLOAD_TIMEOUT_MS } from '../src/protocol/WorkspaceAttachments.js';
+import { workspaceHighlightedLines, workspacePatchHunkHeader, workspacePngHeaderBytes, workspacePngDisplaySize, workspacePromptAnnotationInstruction, workspacePromptQuoteTextLength, workspacePromptQuoteTextLimit, workspaceApplyTailEdit } from "../web/shared/primitives.js";
+import { WorkspaceImagePreview } from "./workspace-image-preview.js";
+import { FilePreview } from "./file-preview.js";
 (() => {
   const make = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -14,6 +24,27 @@
   const projectName = root => root.split(/[\\/]/u).filter(Boolean).at(-1) || root;
   const projectKey = root => /^(?:[a-z]:[\\/]|\\\\)/iu.test(root)
     ? root.replaceAll('\\','/').replace(/\/+$/u,'').toLowerCase() : root.replace(/\/+$/u,'') || '/';
+  const draftProjectChoices = (projects,draft) => {
+    const choices = new Map();
+    const include = (root,name) => {
+      if (!root || choices.has(projectKey(root))) return;
+      const parents = root.replace(/[\\/]+$/u,'').split(/[\\/]/u);
+      parents.pop();
+      choices.set(projectKey(root),{root,label:name || projectName(root),parents});
+    };
+    for (const {group} of projects.values()) include(group?.root,group?.name);
+    include(draft.directory);
+    for (const root of draft.additionalDirectories || []) include(root);
+    // Only extend labels that still collide at the current depth.
+    let pending = [...choices.values()];
+    while (pending.length) {
+      const counts = new Map();
+      for (const {label} of pending) counts.set(label,(counts.get(label) || 0)+1);
+      pending = pending.filter(item => counts.get(item.label) > 1 && item.parents.length);
+      for (const item of pending) item.label = item.parents.pop()+'/'+item.label;
+    }
+    return choices;
+  };
   const temporaryHelp = '仅在本次 Agent Bot 运行期间保留对话，服务重启后清除。项目中的文件改动会保留。';
   const headerTokens = new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1});
   const localDateTime = (date,timeZone) => new Intl.DateTimeFormat('sv-SE',{
@@ -94,8 +125,6 @@
     const fallback = () => {
       if (logo.src) return;
       logo.src = document.body.dataset.workspaceLogo;
-      // The logo's transparent margin still has 3/255 alpha, visible on dark backgrounds.
-      logo.style.maskImage = 'url('+JSON.stringify(logo.src)+')';
     };
     art.append(logo,make('i'),make('i'),make('i'));
     const title = make('h3',null,welcomeGreeting(new Date())), note = make('p'), facts = make('ul');
@@ -135,7 +164,6 @@
   const noImages = [];
   const imageTypes = ['image/png','image/jpeg','image/gif','image/webp'];
   const imageTypesByExtension = {png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp'};
-  const imageLimit = 5 * 1024 * 1024, draftLimit = 12 * 1024 * 1024;
   const draftClipboardType = 'application/x-agentbot-workspace-draft';
   const draftClipboardId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
   const quoteLimitMessage = '文字附件合计不能超过 20,000 字符。';
@@ -219,8 +247,28 @@
   const cloneReasoningEffort = (model,thinking) => modelReasoningEffort(model,thinking) ?? model?.supportedReasoningEfforts?.[0]?.value;
   const settingsModel = (catalog,model) => catalog?.models?.find(item=>item.id === (model || catalog.model))
     ?? (!model ? catalog?.models?.find(item=>item.isDefault) : undefined);
-  const composerModel = (catalog,task) => !task.provider || task.provider === catalog?.provider ? settingsModel(catalog,task.model) : undefined;
+  const contextOption = (model,context) => model?.contextOptions?.find(option => context ? option.modelBackendVariant === context : option.id === 'standard');
+  const contextualModel = (model,context) => {
+    const option = contextOption(model,context);
+    return model && {...model,supportedReasoningEfforts:option?.supportedReasoningEfforts ?? model.supportedReasoningEfforts,
+      defaultReasoningEffort:option?.defaultReasoningEffort ?? model.defaultReasoningEffort};
+  };
+  const contextSize = tokens => tokens >= 1_000_000 ? tokens / 1_000_000 + 'M' : tokens / 1_000 + 'K';
+  const composerModel = (catalog,task) => !task.provider || task.provider === catalog?.provider ? contextualModel(settingsModel(catalog,task.model),task.context) : undefined;
   const taskSettingsEffort = data => data.thinking || supportedReasoningEffort(data.reasoningOptions,settingsModel(data,data.model)?.defaultReasoningEffort);
+  const applyTaskSetting = (data,{setting,value,preview}) => {
+    if (preview) return preview;
+    if (setting === 'provider') return {...data,loading:true};
+    const next = {...data,[setting]:value};
+    if (setting === 'model' || setting === 'context') {
+      const model = settingsModel(next,next.model);
+      if (setting === 'model') next.context = contextOption(model)?.modelBackendVariant;
+      const selected = contextualModel(model,next.context);
+      next.reasoningOptions = selected?.supportedReasoningEfforts ?? [];
+      next.thinking = modelReasoningEffort(selected,data.thinking) ?? next.reasoningOptions[0]?.value;
+    }
+    return next;
+  };
   const revokeAttachment = attachment => { if (attachment.src) URL.revokeObjectURL(attachment.src); };
   const draftAttachment = (file,metadata) => {
     const type = file.size && previewImageType(file);
@@ -488,7 +536,7 @@
       this.recentTasksOpenKey = 'agentbot-workspace-recent-tasks-open:'+this.storageBase;
       this.creatingChatGroups = new Set();
       this.archivingTasks = new Set();
-      this.drafts = new Map(); this.imageDrafts = new Map(); this.operations = new Map(); this.pendingSettings = new Set(); this.heading = make('h2','pane-heading','任务');
+      this.drafts = new Map(); this.imageDrafts = new Map(); this.operations = new Map(); this.pendingSettings = new Set(); this.taskSettingsCache = new Map(); this.heading = make('h2','pane-heading','任务');
       this.draftFiles = new window.AgentBotWorkspaceDraftFiles(this.storageBase,uuid);
       this.stashes = new Map(); this.stashRecords = new Map();
       this.stashJobs = new Map(); this.stashErrors = new Map();
@@ -520,8 +568,8 @@
         new Map(items.map(([id,payload,error,startedAt]) => [id,{payload,error,startedAt,images:noImages,restored:true}]))]));
       this.left.classList.add('session-task-pane'); this.chat.classList.add('session-chat-pane');
       this.locked('正在检查工作台会话…','checking'); void this.session();
-      this.offline = () => { if (this.csrf) this.disconnected('网络已断开'); };
-      this.online = () => { if (this.csrf) { this.connect(); this.refreshStashes(); } };
+      this.offline = () => { if (this.csrf) this.disconnected('网络已断开',undefined,'浏览器已离线，请检查当前设备的网络连接。'); };
+      this.online = () => { if (this.csrf && !this.stream) this.connect(); };
       this.visibility = () => {
         if (this.csrf && (this.suspended || document.hidden && this.app.conserveData())) this.connect();
         if (!document.hidden) { this.refreshStashes(); this.readVisibleReply(); }
@@ -534,36 +582,39 @@
     async fetch(route, options = {}) {
       const {params,body,signal} = options, url = new URL(this.base+route,window.location.href);
       for (const [name,value] of Object.entries(params || {})) if (value !== undefined) url.searchParams.set(name,value);
-      const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), options.timeout ?? (body?.images?.length || body?.files?.length ? 60_000 : 15_000));
+      const timeoutMs = options.timeout ?? (body?.images?.length || body?.files?.length ? WORKSPACE_UPLOAD_TIMEOUT_MS : 15_000);
+      const controller = new AbortController(), timeout = setTimeout(() => controller.abort(new DOMException('工作台请求超时','TimeoutError')), timeoutMs);
       const abort = () => controller.abort(); if (signal?.aborted) abort(); else signal?.addEventListener('abort',abort,{once:true});
       try {
-        const response = await fetch(url,{cache:'no-store',credentials:'same-origin',signal:controller.signal,
+        const {response,data} = await workspaceClient.readJson(url,{cache:'no-store',credentials:'same-origin',signal:controller.signal,
           ...(body === undefined ? {} : {method:'POST',headers:{'content-type':'application/json','x-workspace-csrf':this.csrf || ''},body:JSON.stringify(body)})});
         const reloading = (route === '/session' || response.status === 401)
           && this.app.reloadWorkspaceIfUpdated(response.headers?.get('X-AgentBot-Workspace-Revision'),response.headers?.get('X-AgentBot-Workspace-Instance'));
-        const data = await response.json();
         if (!response.ok) {
-          if (response.status === 401 && route !== '/login' && this.csrf && !reloading) this.expire();
-          throw Object.assign(new Error(data.error || `请求失败（HTTP ${response.status}）`),{status:response.status});
+          if (response.status === 401 && route !== '/login' && this.csrf && !reloading) this.expire(connectionError(401));
+          throw Object.assign(new Error(data.error || `请求失败（HTTP ${response.status}）`),{status:response.status,retryAfterMs:retryAfterMs(response.headers.get('retry-after'))});
         }
         return reloading ? {...data,reloading:true} : data;
       } finally { clearTimeout(timeout); signal?.removeEventListener('abort',abort); }
     }
-    session(autoLogin = true, note) {
-      return this.sessionCheck ??= this.checkSession(autoLogin,note).finally(() => { this.sessionCheck = undefined; });
+    session(note) {
+      return this.sessionCheck ??= this.checkSession(note).finally(() => { this.sessionCheck = undefined; });
     }
-    async checkSession(autoLogin, note) {
+    async checkSession(note) {
+      clearTimeout(this.sessionRetry);
       try {
         const data = await this.fetch('/session'); if (this.disposed || data.reloading) return;
         if (data.csrf) this.unlock(data);
-        else if (data.auth === 'automatic' && autoLogin) {
+        else if (data.auth === 'automatic') {
           const login = await this.fetch('/login',{body:{}});
           if (!this.disposed) this.unlock(login);
-        } else if (data.auth === 'automatic') this.locked(note || '点击继续使用工作台。','automatic');
-        else if (data.available) this.locked(note || '登录后可使用任务、聊天和终端。','password');
+        } else if (data.available) this.locked(note || '请通过本机地址或云端设备列表连接工作台。','retry');
         else this.locked('任务和聊天暂不可用。',undefined,data.hint);
       } catch (error) {
-        if (!this.disposed) this.locked('无法登录工作台。','retry',error.status ? error.message : '连接失败，请重试。文件浏览不受影响。');
+        if (!this.disposed) {
+          const recovery = this.connectionFailed(error);
+          if (recovery.retryable) this.sessionRetry = setTimeout(() => { void this.session(note); },reconnectDelay(this.sessionFailures = (this.sessionFailures || 0)+1,error.retryAfterMs));
+        }
       }
     }
     showLogin(afterLogin) {
@@ -574,23 +625,28 @@
       });
       this.left.querySelector('.session-login input,.session-primary')?.focus({preventScroll:true});
     }
-    locked(message, mode, hint) {
+    connectionFailed(error) {
+      const recovery = workspaceClient.recovery(error,{online:window.navigator?.onLine !== false});
+      this.connectionFailure = recovery.retryable ? undefined : error;
+      clearTimeout(this.sessionRetry);
+      this.retryNotBefore = Date.now()+(error.retryAfterMs || 0);
+      this.locked(recovery.title,'recovery',recovery.reason,recovery);
+      this.app.connectionNotice.show({error});
+      return recovery;
+    }
+    locked(message, mode, hint, recovery) {
       if (mode === 'checking') this.app.updateSessionStatus('pending','正在连接工作台');
-      else if (mode === 'retry') this.app.updateSessionStatus('offline','工作台连接失败');
+      else if (mode === 'retry' || mode === 'recovery') this.app.updateSessionStatus('offline',message);
       else this.app.updateSessionStatus('idle','未登录工作台');
       this.quota?.dispose(); this.quota = undefined;
       this.pet?.dispose(); this.pet = undefined;
       this.hideWelcome();
       if (mode === 'checking') this.homePaneOnLogin = this.app.homePane();
       clearTimeout(this.safeRestartHoverTimer);
+      this.planEvents?.abort();
       this.clearChatMotion();
       this.timelineObserver?.disconnect(); this.closeSettingsMenu();
       this.scheduleDialog?.close();
-      if (this.loggingOut) {
-        this.resetImageDrafts(); this.resetOutboxes(); this.saveOutboxes();
-        this.draftFiles.clear(); this.fileRecords.clear(); this.fileLoads.clear(); this.loadingDraftFiles.clear();
-        this.clipboardPastes.clear();
-      }
       this.clearImageInteractions();
       const box = make('div','session-empty'); box.append(make('strong',null,message));
       if (hint) box.append(make('p',null,hint));
@@ -598,30 +654,34 @@
       this.chat.replaceChildren(make('h2','pane-heading','聊天'));
       const view = make('div','chat-body session-chat-body session-empty');
       if (mode === 'checking') view.append(make('span',null,message));
+      else if (recovery) view.append(make('strong',null,message),make('p',null,hint));
       else view.append(make('strong',null,'在工作台继续任务'),make('p',null,'登录后查看 App Server 任务、执行过程与对话。文件链接保留原有只读权限。'));
       this.chat.append(view);
-      if (mode === 'automatic' || mode === 'retry') {
-        const action = button(mode === 'automatic' ? '继续使用' : '重试',() => this.session(),'session-primary');
+      if (recovery) {
+        for (const target of [box,view]) {
+          const actions = make('div','session-recovery-actions');
+          for (const [index,action] of recovery.actions.entries()) {
+            const control = button(action.label,() => {
+              if (action.id === 'retry') void this.reconnect();
+              else if (action.id === 'refresh') window.location.reload();
+              else window.location.assign(action.id === 'login' ? workspaceLoginUrl(window.location.href) : '/#workspace');
+            },index === 0 ? 'session-primary' : 'session-quiet');
+            control.dataset.recoveryAction = action.id; actions.append(control);
+          }
+          target.append(actions);
+        }
+        return;
+      }
+      if (mode === 'retry') {
+        const action = button('立即重连',() => this.reconnect(),'session-primary');
         box.append(action);
         view.append(button('前往任务栏',() => this.app.navigate(() => { this.app.selectPane('tasks'); action.focus({preventScroll:true}); }),'session-mobile-login'));
         return;
       }
-      if (mode !== 'password') return;
-      const form = make('form','session-login'), label = make('label',null,'工作台 / 终端密码'), input = make('input');
-      input.type = 'password'; input.required = true; input.maxLength = 256; input.autocomplete = 'current-password'; label.append(input);
-      const submit = make('button','session-primary','登录'); submit.type = 'submit';
-      const error = make('p','session-error'); error.setAttribute('role','alert');
-      form.append(label,submit,error); box.append(form);
-      form.onsubmit = async event => {
-        event.preventDefault(); if (submit.disabled || !input.value) return;
-        submit.disabled = true; error.textContent = '';
-        try { const data = await this.fetch('/login',{body:{password:input.value}}); input.value = ''; this.unlock(data); }
-        catch (failure) { error.textContent = failure.status ? failure.message : '连接失败，请重试。'; input.focus(); }
-        finally { submit.disabled = false; }
-      };
-      view.append(button('前往任务栏登录',() => this.app.navigate(() => { this.app.selectPane('tasks'); input.focus({preventScroll:true}); }), 'session-mobile-login'));
     }
     unlock({csrf,fileManager,serverStashes}) {
+      this.connectionFailure = undefined;
+      this.sessionFailures = 0;
       this.csrf = csrf;
       this.serverStashes = serverStashes;
       this.fileManager = fileManager;
@@ -648,23 +708,19 @@
         });
       }
     }
-    expire() {
+    expire(error) {
       if (!this.csrf) return;
       this.closeSentPromptEdit();
       this.agentClone = undefined;
       this.app.annotations?.cancel();
-      this.csrf = undefined; this.stream?.close(); clearTimeout(this.watchdog); clearTimeout(this.slowHeartbeat); this.connected = false;
+      this.csrf = undefined; this.stream?.close(); this.stream = undefined; clearTimeout(this.watchdog); clearTimeout(this.slowHeartbeat); this.connected = false;
       this.composerModelCatalog?.controller.abort(); this.composerModelCatalog = undefined;
       this.seenReplies.clear(); this.pendingReplyReads.clear();
       this.safeRestartStatus = undefined;
       clearTimeout(this.executionTimer); this.executionTimer = undefined; this.updateHead();
-      if (!this.loggingOut) {
-        if (this.newDraft) {
-          this.parkedDrafts.set(this.newDraft.sourceTask,this.newDraft);
-          this.resumeNewDraft = this.newDraft; this.newDraft = undefined;
-        }
-      } else {
-        this.parkedDrafts.clear(); this.newDraft = this.resumeNewDraft = undefined;
+      if (this.newDraft) {
+        this.parkedDrafts.set(this.newDraft.sourceTask,this.newDraft);
+        this.resumeNewDraft = this.newDraft; this.newDraft = undefined;
       }
       this.saveNewTaskDraft();
       this.selection?.abort(); this.groupRequest?.abort(); clearTimeout(this.catalogueTimer); this.resetNewer(); this.generation++;
@@ -672,8 +728,9 @@
       this.setRemovedHistory();
       this.app.releaseSessionPanels(); this.task = undefined; this.headPlan = []; this.projects.clear();
       this.selecting = false; this.refreshing = undefined; this.app.dataset.taskPending = 'false';
+      if (error) { this.connectionFailed(error); return; }
       this.locked('正在检查工作台会话…','checking');
-      void this.session(!this.loggingOut,this.loggingOut ? '已退出工作台。' : '登录已过期，请重新进入。');
+      void this.session('登录已过期，请重新进入。');
     }
     cancelSelection() {
       this.selection?.abort(); this.generation++; this.selecting = false; this.target = this.task?.id;
@@ -693,12 +750,14 @@
       if (this.connected) void this.fetch('/focus',{body:{page:this.page,generation:this.generation}}).catch(() => {});
     }
     dispose() {
+      clearTimeout(this.sessionRetry);
       this.quota?.dispose(); this.quota = undefined;
       this.pet?.dispose(); this.pet = undefined;
       this.hideWelcome();
       this.clearChatMotion();
       this.setRemovedHistory();
       this.timelineObserver?.disconnect(); this.turnVisibility?.disconnect(); this.turnVisibilityEvents?.abort();
+      this.planEvents?.abort();
       this.composerModelCatalog?.controller.abort();
       this.closeSettingsMenu(); this.resetImageDrafts(); this.resetOutboxes(); this.clearImageInteractions();
       this.chatImageResolution?.removeEventListener?.('change',this.syncChatImageDpr);
@@ -712,10 +771,31 @@
       window.removeEventListener('focus',this.replyFocus);
       document.removeEventListener('visibilitychange',this.visibility);
     }
-    disconnected(label) {
+    disconnected(label, error, reason) {
+      if (this.connectionFailure) return;
+      const recovery = workspaceClient.recovery(error);
+      if (!recovery.retryable) {
+        if (this.csrf) this.expire(error);
+        else this.connectionFailed(error);
+        return;
+      }
       clearTimeout(this.slowHeartbeat);
       this.connected = false;
       this.app.updateSessionStatus('offline',label);
+      this.retryNotBefore = Date.now()+(error?.retryAfterMs || 0);
+      this.app.connectionNotice.show({error,reason});
+    }
+    async reconnect() {
+      if (this.disposed || this.connectionFailure || this.manualReconnect || this.retryNotBefore > Date.now() || this.manualRetryAt > Date.now()) return;
+      this.manualReconnect = true; this.manualRetryAt = Date.now()+1000;
+      try {
+        if (!this.csrf) { await this.session(); return; }
+        if (this.stream?.reconnect && !this.stream.closed) this.stream.reconnect({manual:true});
+        else {
+          if (!this.disposed) this.connect();
+        }
+      } catch (error) { this.disconnected('工作台连接失败',error); }
+      finally { this.manualReconnect = false; }
     }
     connect() {
       this.stream?.close(); clearTimeout(this.watchdog); clearTimeout(this.slowHeartbeat); this.connected = false;
@@ -724,13 +804,14 @@
       if (this.suspended || this.disposed) return;
       const url = new URL(this.base+'/events',window.location.href); url.searchParams.set('page',this.page);
       url.searchParams.set('delta','1');
-      const stream = this.stream = new EventSource(url);
+      const stream = this.stream = workspaceClient.events(url,{status:true});
       let baseline;
       const watch = () => {
         if (this.stream !== stream || !this.csrf) return;
         clearTimeout(this.watchdog);
-        this.watchdog = setTimeout(() => { this.disconnected('连接已断开，正在重连'); this.connect(); },36_000);
+        this.watchdog = setTimeout(() => { this.disconnected('连接已断开，正在重连',undefined,'超过 36 秒未收到工作台心跳，连接可能已中断。'); this.connect(); },36_000);
         if (this.connected) {
+          workspaceClient.connection.update({lastHeartbeatAt:Date.now()});
           this.app.updateSessionStatus('good','已连接，连接质量良好');
           // Heartbeats normally arrive every 15s. Allow jitter before warning, then let the watchdog reconnect.
           clearTimeout(this.slowHeartbeat);
@@ -742,17 +823,21 @@
           for (const time of this.groupList.querySelectorAll('.session-task-time')) time.textContent = taskDateLabel(new Date(time.getAttribute('datetime')),today);
         }
       };
-      watch(); stream.addEventListener('heartbeat',watch);
+      watch(); stream.addEventListener('heartbeat',watch); stream.addEventListener('open',watch);
       stream.addEventListener('sync',event => {
         if (this.stream !== stream) return;
+        // Host grants are recreated after restart. Refresh CSRF before focus or other writes.
+        if (stream.session?.csrf) this.csrf = stream.session.csrf;
         baseline = undefined;
         try {
           const version = JSON.parse(event.data);
+          if (version?.csrf) this.csrf = version.csrf;
           if (this.app.reloadWorkspaceIfUpdated(version?.revision,version?.instance)) return;
           this.setSafeRestartStatus(version?.safeRestart);
-        } catch { /* Older servers may omit restart metadata. */ }
+        } catch { /* A later sync will refresh restart metadata. */ }
         const wasConnected = this.everConnected; this.connected = this.everConnected = true; this.connectionEpoch++;
         watch();
+        if (wasConnected) this.refreshStashes();
         if (wasConnected) this.pet?.reconnect();
         if (!this.selecting && this.task) void this.refreshConversation(true);
         if (wasConnected) void this.loadGroups(true);
@@ -795,27 +880,21 @@
       });
       stream.onerror = () => {
         if (this.stream !== stream || !this.csrf) return;
-        this.disconnected('连接已断开，正在重连');
-        this.app.scheduleWorkspaceVersionCheck(2000);
-        if (!this.probing) {
-          this.probing = true;
-          void this.fetch('/session').then(data => { if (this.stream === stream && !data.reloading && !data.csrf) this.expire(); })
-            .catch(() => {}).finally(() => { this.probing = false; });
+        clearTimeout(this.watchdog);
+        if (stream.failure?.retryable === false) {
+          clearTimeout(this.watchdog); clearTimeout(this.slowHeartbeat);
+          this.disconnected(stream.failure.message,stream.failure);
+          return;
         }
+        this.disconnected('连接已断开，正在重连',stream.failure);
+        this.app.scheduleWorkspaceVersionCheck(2000);
       };
     }
     renderSidebar() {
       this.taskOrders = new Map();
       const bar = make('div','session-task-header'), heading = make('h2',null,'任务');
-      const logout = button('退出',async () => {
-        logout.disabled = true; this.loggingOut = true;
-        try { await this.fetch('/logout',{body:{}}); this.expire(); }
-        catch (error) { if (this.csrf) this.listNote.textContent = error.message; }
-        finally { logout.disabled = false; this.loggingOut = false; }
-      },'session-quiet'); logout.setAttribute('aria-label','退出工作台');
-      const actions = make('div','session-task-actions');
       const create = button('新建任务',() => this.openNewTask(),'session-new-task');
-      actions.append(create,logout); bar.append(heading,actions);
+      bar.append(heading,create);
       const controls = make('div','session-task-controls'), field = this.search = make('input');
       field.type = 'search'; field.placeholder = '搜索任务或项目'; field.setAttribute('aria-label','搜索任务或项目'); field.maxLength = 160;
       const filter = this.filter = make('select'); filter.setAttribute('aria-label','任务筛选');
@@ -1391,7 +1470,7 @@
       const task = this.task, resume = this.newDraft || restored || this.parkedDrafts.get(task?.id);
       this.newDraft = resume || {
         id:uuid(),request:uuid(),text:'',sourceTask:task?.id,directory:task?.project.root || this.app.filesPanel?.projectRoot || undefined,
-        agent:task?.agent,provider:task?.provider,model:task?.model,thinking:task?.thinking,
+        agent:task?.agent,provider:task?.provider,model:task?.model,context:task?.context,thinking:task?.thinking,
       };
       const draft = this.newDraft;
       this.parkedDrafts.delete(draft.sourceTask);
@@ -1409,7 +1488,7 @@
         if (this.csrf !== grant || (this.newDraft !== draft && this.parkedDrafts.get(draft.sourceTask) !== draft)) return;
         draft.agents = data.agents;
         if (!data.agents.some(agent=>agent.name === draft.agent)) {
-          Object.assign(draft,{agent:data.defaultAgent ?? data.agents[0]?.name,provider:undefined,model:undefined,thinking:undefined,request:uuid()});
+          Object.assign(draft,{agent:data.defaultAgent ?? data.agents[0]?.name,provider:undefined,model:undefined,context:undefined,thinking:undefined,request:uuid()});
         }
         if (this.newDraft === draft) { this.updateDraftView(); if (!draft.agent) this.setChatError('未配置支持 Workspace 的 App Server Agent。'); }
       }).catch(error => { if (this.newDraft === draft && this.csrf === grant) this.setChatError(error.message); });
@@ -1431,8 +1510,8 @@
       if (this.newDraft && !this.newDraft.ephemeral) drafts.push(this.newDraft);
       if (drafts.length) {
         this.newDraftSaved = save(this.newDraftKey,{active:(this.newDraft ?? this.resumeNewDraft)?.id,
-          drafts:drafts.map(({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,thinking,creationTitle,directoryPrompt,filesCollapsed}) =>
-            ({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,thinking,creationTitle,directoryPrompt,filesCollapsed}))},'sessionStorage');
+          drafts:drafts.map(({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,context,thinking,creationTitle,directoryPrompt,filesCollapsed}) =>
+            ({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,context,thinking,creationTitle,directoryPrompt,filesCollapsed}))},'sessionStorage');
       } else if (this.newDraftSaved) {
         this.newDraftSaved = false;
         save(this.newDraftKey,null,'sessionStorage');
@@ -1480,22 +1559,26 @@
       this.draftTools.replaceChildren();
       if (draft) {
         const extra = draft.additionalDirectories || [];
+        const group = make('div','session-draft-directory');
         const project = button('',() => this.openDraftProject(draft),'session-draft-project');
-        project.append(make('span','session-project-name',draft.directory ? projectName(draft.directory) : '选择项目目录'));
+        const name = draft.directory ? draftProjectChoices(this.projects,draft).get(projectKey(draft.directory)).label : '选择项目目录';
+        project.setAttribute('aria-haspopup','dialog');
+        project.append(this.app.createIcon('folder'),make('span','session-project-name',name));
         if (draft.directory) project.dataset.tooltip = draft.directory;
         if (extra.length) {
-          project.append(' +'+extra.length);
+          project.append(make('span','session-project-extra',' +'+extra.length));
           project.dataset.tooltipDetail = '附加目录\n'+extra.join('\n');
         }
+        project.append(this.app.createIcon('chevronDown'));
         project.disabled = Boolean(draft.sending);
-        this.draftTools.append(project);
+        group.append(project);
         if (draft.directory) {
           const clear = iconButton('清除项目','M6 6l12 12M18 6 6 18','session-clear-project',() => {
             draft.directory = draft.additionalDirectories = undefined; draft.request = uuid(); this.updateDraftView();
           });
-          clear.disabled = project.disabled; this.draftTools.append(clear);
+          clear.disabled = project.disabled; group.append(clear);
         }
-        const temporary = iconButton('临时任务','M5 12l4 4L19 6','session-draft-temporary',() => {
+        const temporary = button('临时任务',() => {
           if (this.serverStashes) {
             if (this.stashes.get(draft.id)?.some(entry => !entry.saved)) {
               this.noticeImages('请等待暂存草稿保存完成，或先取回草稿。'); return;
@@ -1510,13 +1593,16 @@
           this.refreshStashes();
           this.updateComposer();
           this.renderChatHeader();
-        });
-        temporary.append('临时任务');
+        },'session-draft-temporary');
+        const toggle = make('span','session-temporary-switch');
+        toggle.setAttribute('aria-hidden','true');
+        temporary.append(toggle);
         temporary.dataset.tooltip = temporaryHelp;
+        temporary.setAttribute('aria-description',temporaryHelp);
         temporary.setAttribute('aria-pressed',String(Boolean(draft.ephemeral)));
         temporary.disabled = project.disabled;
         const cancel = button('取消草稿',() => this.leaveDraft(true),'session-quiet'); cancel.disabled = project.disabled;
-        this.draftTools.append(temporary,cancel);
+        this.draftTools.append(group,temporary,cancel);
       }
       this.renderChatHeader(); this.updateComposer();
     }
@@ -1525,18 +1611,27 @@
       const dialog = this.createDialog('选择项目目录',this.chat);
       dialog.classList.add('session-project-dialog');
       const form = make('form'), pathRow = make('div','session-project-path');
-      const selected = new Map(), choices = new Map();
+      const selected = new Map(), choices = draftProjectChoices(this.projects,draft);
+      for (const root of [draft.directory,...(draft.additionalDirectories || [])]) {
+        if (root) selected.set(projectKey(root),root);
+      }
       const add = iconButton('添加目录','M12 5v14M5 12h14','session-project-add',() => addPath());
       add.dataset.tooltip = '添加目录';
       const pathValue = () => input.value.trim().replace(/^"(.+)"$/u,'$1');
       const updateAdd = () => { add.disabled = !pathValue() || selected.has(projectKey(pathValue())); };
       const {address,input,setPath,dismiss} = this.app.filesPanel.createProjectAddress(
         (address,page,signal) => this.fetch('/project-directories',{body:{address,page},signal}),updateAdd);
-      const label = make('label',null,'目录路径'); label.htmlFor = input.id;
-      pathRow.append(label,address,add);
-      const projects = make('div','session-project-choices'), actions = make('div','session-project-actions');
-      const count = make('span'); count.setAttribute('aria-live','polite');
-      const apply = make('button','session-dialog-submit','选择目录'); apply.type = 'submit';
+      pathRow.append(address,add);
+      const projects = make('div','session-project-choices');
+      const count = make('span','session-project-count-label');
+      count.setAttribute('aria-live','polite');
+      dialog.querySelector('h2').after(count);
+      const applySelection = () => {
+        if (this.newDraft !== draft || draft.sending) return;
+        const [directory,...extra] = selected.values();
+        draft.directory = directory; draft.additionalDirectories = extra.length ? extra : undefined;
+        draft.request = uuid(); this.setChatError(''); this.updateDraftView();
+      };
       const refresh = () => {
         const primary = selected.keys().next().value;
         for (const [key,{choice,mark}] of choices) {
@@ -1548,11 +1643,11 @@
             ? '主目录，任务默认在这里执行。'+(selected.size > 1 ? '点击取消，由下一个已选目录接替。' : '再次点击取消选择。')
             : active ? '附加目录，点击取消选择。' : '点击选择，最先选中的目录为主目录。';
         }
-        count.textContent = selected.size ? '已选 '+selected.size+' 个目录' : '未选择目录';
+        count.textContent = selected.size ? '已选 '+selected.size : '可多选';
+        updateAdd();
       };
-      const addChoice = (root,name) => {
-        const key = projectKey(root);
-        if (choices.has(key)) return choices.get(key).choice;
+      for (const [key,item] of choices) {
+        const {root,label} = item;
         const choice = button('',() => {
           if (selected.delete(key)) {
             if (pathValue() && projectKey(pathValue()) === key) setPath(selected.values().next().value || '');
@@ -1560,40 +1655,31 @@
             selected.set(key,root);
             if (!pathValue()) setPath(root);
           }
-          refresh();
+          refresh(); applySelection();
         });
         const mark = make('span','session-project-mark');
         choice.dataset.tooltip = root;
-        choice.append(make('span','session-project-name',name || projectName(root)),mark);
-        choices.set(key,{choice,mark}); projects.append(choice);
-        return choice;
-      };
-      for (const { group:project } of this.projects.values()) {
-        if (project?.root) addChoice(project.root,project.name);
-      }
-      for (const root of [draft.directory,...(draft.additionalDirectories || [])]) {
-        if (root) { addChoice(root); selected.set(projectKey(root),root); }
+        choice.append(make('span','session-project-name',label),mark);
+        item.choice = choice; item.mark = mark; projects.append(choice);
       }
       const addPath = () => {
         const root = pathValue();
         if (!root || selected.has(projectKey(root))) return;
-        const choice = addChoice(root);
         selected.set(projectKey(root),root);
-        setPath(root); refresh();
-        choice.scrollIntoView?.({block:'nearest'});
+        applySelection(); dialog.close();
       };
       input.onkeydown = event => {
         if (event.key === 'Enter' && !event.isComposing && input.value.trim()) { event.preventDefault(); addPath(); }
       };
-      actions.append(count,apply); form.append(pathRow,projects,actions); dialog.append(form);
+      form.append(pathRow,projects); dialog.append(form);
       refresh();
-      form.onsubmit = event => {
-        event.preventDefault(); addPath();
-        const [directory,...extra] = selected.values();
-        draft.directory = directory; draft.additionalDirectories = extra.length ? extra : undefined;
-        draft.request = uuid(); dialog.close(); this.setChatError(''); this.updateDraftView();
-      };
-      dialog.addEventListener('close',() => { dismiss(); dialog.remove(); },{once:true});
+      form.onsubmit = event => { event.preventDefault(); addPath(); };
+      dialog.addEventListener('close',() => {
+        dismiss(); dialog.remove();
+        if (this.newDraft === draft && document.activeElement === document.body) {
+          this.draftTools.querySelector('.session-draft-project')?.focus({preventScroll:true});
+        }
+      },{once:true});
       dialog.showModal(); setPath(draft.directory || '');
       if (!input.hidden) input.focus();
     }
@@ -1618,7 +1704,7 @@
         if (controller.signal.aborted || !this.csrf) return;
         this.projectAfter = data.groups.at(-1)?.id;
         this.listNote.replaceChildren();
-        this.renderRecentTaskRows(data.recent ?? [],Boolean(data.recentMore),params);
+        this.renderRecentTaskRows(data.recent ?? [],Boolean(data.recentMore));
         if (!refresh && !more) { this.projectList.replaceChildren(); this.projects.clear(); }
         const ids = new Set(data.groups.map(group => group.id));
         if (refresh) for (const [id,view] of this.projects) if (!ids.has(id)) { view.node.remove(); this.projects.delete(id); }
@@ -1646,7 +1732,7 @@
         }
       }
     }
-    stableTaskOrder(view,items,params) {
+    stableProjectTaskOrder(view,items,params) {
       // Retain the order of surviving rows, leaving new arrivals in their server-ranked slots.
       const key = JSON.stringify([params.archived,view.group?.id]);
       const previous = params.q ? view.items.map(item => item.id) : this.taskOrders.get(key);
@@ -1660,15 +1746,14 @@
       if (!params.q) this.taskOrders.set(key,items.map(item => item.id));
       return items;
     }
-    renderRecentTaskRows(items,hasMore,params) {
+    renderRecentTaskRows(items,hasMore) {
       const view = this.recentView;
       if (this.taskRename?.view === view && this.taskRename.row.isConnected) return;
-      items = this.stableTaskOrder(view,items,params);
       const signature = JSON.stringify([items,hasMore]);
       if (view.signature === signature) return;
       const active = document.activeElement;
       const focused = active && view.rows.contains(active) ? active.dataset.sessionTask : undefined;
-      const previousCount = view.items.length, scroll = view.rows.scrollTop;
+      const previous = view.items, scroll = view.rows.scrollTop;
       view.items = items; view.signature = signature; view.hasMore = hasMore;
       const rows = this.renderTaskRows(view,items);
       if (scroll) view.rows.scrollTop = scroll;
@@ -1678,7 +1763,8 @@
         if (view.node.hidden) this.search.focus({preventScroll:true});
         else if (!view.more.hidden) view.more.focus({preventScroll:true});
         else {
-          const next = rows[previousCount];
+          const known = new Set(previous.map(item => item.id));
+          const next = rows.find(row => !known.has(row.dataset.sessionTask));
           (next ?? view.toggle).focus({preventScroll:true});
           if (next) view.rows.scrollTop = next.getBoundingClientRect().bottom - view.rows.firstElementChild.getBoundingClientRect().top - view.rows.clientHeight;
         }
@@ -1733,7 +1819,7 @@
           items = [...new Map([...view.items,...items].map(item => [item.id,item])).values()];
           if (items.length > view.items.length) view.pages++;
         } else if (!refresh) view.pages = 1;
-        items = this.stableTaskOrder(view,items,params);
+        items = this.stableProjectTaskOrder(view,items,params);
         const signature = JSON.stringify([items,hasMore]);
         if (signature !== view.signature) {
           const active = document.activeElement;
@@ -2068,7 +2154,7 @@
         if (!controller.signal.aborted && this.csrf) {
           if (nav.sentDraft && this.newDraft === nav.sentDraft) this.leaveDraft(true);
           if (error.status === 404 && (nav.initial || nav.history)) {
-            const home = new URL(this.base,window.location.href).href;
+            const home = workspaceClient.pageUrl(this.base).href;
             this.clearTask();
             window.history.replaceState(null,'',home);
             this.app.releaseSessionPanels(home);
@@ -2420,7 +2506,8 @@
         if (!link || !plainLinkClick(event)) return;
         event.preventDefault();
         const href = link.getAttribute('href');
-        this.app.openChatFile(link.dataset.chatFile,'file',href?.startsWith('#') && href.length > 1 ? href : undefined);
+        const hash = href ? new URL(href,window.location.href).hash : undefined;
+        this.app.openChatFile(link.dataset.chatFile,'file',hash || undefined);
       });
       body.addEventListener('keydown',event => {
         if (event.key === 'Enter' || event.key === ' ') this.previewChatImage(event);
@@ -2611,8 +2698,16 @@
       };
     }
     setPlanOpen(open) {
+      this.planEvents?.abort(); this.planEvents = undefined;
       this.chat.toggleAttribute('data-plan-open',open);
       this.planButton.setAttribute('aria-expanded',String(open));
+      if (!open) return;
+      const {signal} = this.planEvents = new AbortController();
+      const outside = event => {
+        if (!this.planPanel.contains(event.target) && !this.planButton.contains(event.target)) this.setPlanOpen(false);
+      };
+      document.addEventListener('pointerdown',outside,{capture:true,signal});
+      document.addEventListener('focusin',outside,{signal});
     }
     updatePlan(plan = []) {
       this.headPlan = plan;
@@ -2643,7 +2738,7 @@
     openComposerMenu(anchor,title,task,draft) {
       const grant = this.csrf;
       if (this.settingsMenuState?.anchor === anchor) { this.closeSettingsMenu(true,true); return; }
-      this.closeSettingsMenu();
+      this.closeSettingsMenu(false,true);
       const menu = this.settingsMenu, choices = make('div','session-settings-options');
       const note = make('div','session-dialog-status','正在读取…'); note.setAttribute('role','status');
       const view = this.settingsMenuState = {task,draft,anchor,events:new AbortController()};
@@ -2688,23 +2783,141 @@
       }));
       return container.querySelector('[aria-pressed=true]') || container.firstElementChild;
     }
+    modelOptions(container,models,selected,context,pick,pickContext,expandedModel) {
+      container.replaceChildren();
+      let focused;
+      for (const model of models) {
+        const active = model.id === selected, options = model.contextOptions;
+        const row = button('',() => pick(model.id),'session-settings-option session-model-option');
+        row.dataset.model = model.id;
+        row.setAttribute('aria-pressed',String(active));
+        row.append(make('span','session-model-name',model.displayName || model.id));
+        if (Number.isFinite(model.loadPercent)) {
+          const load = make('span','session-model-load','负载 '+Math.round(model.loadPercent)+'%');
+          row.append(load);
+        }
+        const mark = make('span','session-settings-check',active ? '✓' : ''); mark.setAttribute('aria-hidden','true'); row.append(mark);
+        container.append(row);
+        if (options?.length > 1) row.setAttribute('aria-expanded',String(active && expandedModel === model.id));
+        if (active) {
+          focused = row;
+          if (options?.length > 1 && expandedModel === model.id) {
+            const nested = make('div','session-model-context');
+            nested.dataset.setting = 'context';
+            nested.setAttribute('role','group'); nested.setAttribute('aria-label','上下文大小');
+            const controls = make('div','session-model-context-options');
+            for (const option of options) {
+              const label = option.id === 'standard' ? '标准' : 'Max';
+              const choice = button('',() => pickContext(option.modelBackendVariant),'session-settings-option session-model-context-choice');
+              choice.setAttribute('aria-pressed',String(contextOption(model,context)?.modelBackendVariant === option.modelBackendVariant));
+              choice.setAttribute('aria-label',label+' · '+contextSize(option.contextWindow));
+              choice.append(make('span',null,label),make('span','session-model-context-size',contextSize(option.contextWindow)));
+              controls.append(choice);
+            }
+            nested.append(make('span','session-model-context-label','上下文'),controls);
+            container.append(nested);
+          }
+        }
+      }
+      return focused || container.firstElementChild;
+    }
+    taskSettingsEntry(task,grant) {
+      let entry = this.taskSettingsCache.get(task);
+      if (entry?.grant !== grant) {
+        entry = {task,grant,changes:[],version:0};
+        this.taskSettingsCache.set(task,entry);
+      }
+      for (const [id,cached] of this.taskSettingsCache) {
+        if (this.taskSettingsCache.size <= 16) break;
+        if (cached !== entry && !cached.saving) this.taskSettingsCache.delete(id);
+      }
+      return entry;
+    }
+    async refreshTaskSettings(entry) {
+      if (entry.loading || entry.saving) return;
+      const {task,grant,version} = entry;
+      entry.loading = true;
+      try {
+        const data = await this.fetch('/task-settings',{params:{task},timeout:60_000});
+        if (this.csrf !== grant || this.disposed || entry.version !== version) return;
+        entry.confirmed = entry.data = data; entry.error = undefined;
+      } catch (error) {
+        if (this.csrf !== grant || this.disposed || entry.version !== version) return;
+        entry.error = error.message;
+      } finally {
+        entry.loading = false;
+        if (this.csrf === grant && !this.disposed && entry.version === version) entry.changed?.();
+      }
+    }
+    queueTaskSetting(entry,change) {
+      entry.version++; entry.error = undefined;
+      entry.changes.push(change); entry.data = applyTaskSetting(entry.data,change);
+      this.pendingSettings.add(entry.task); this.updateComposer();
+      if (!entry.saving) void this.saveTaskSettings(entry);
+    }
+    async saveTaskSettings(entry) {
+      const {task,grant} = entry;
+      const active = () => this.csrf === grant && !this.disposed;
+      entry.saving = true;
+      try {
+        while (entry.changes.length && active()) {
+          const {setting,value,selection} = entry.changes[0];
+          const data = await this.fetch('/task-settings',{body:{task,setting,value,selection},timeout:60_000});
+          if (!active()) return;
+          entry.confirmed = data; entry.changes.shift();
+          entry.data = entry.changes.reduce(applyTaskSetting,data);
+          if (!data.pending && this.task?.id === task) {
+            Object.assign(this.task,{model:data.model,context:data.context,provider:data.provider,thinking:data.thinking}); this.renderChatHeader();
+          }
+        }
+      } catch (error) {
+        entry.changes.length = 0; entry.data = entry.confirmed; entry.error = error.message;
+        if (active() && this.task?.id === task && !entry.changed) this.setChatError('设置未保存：'+error.message);
+      } finally {
+        entry.saving = false; this.pendingSettings.delete(task);
+        if (active()) {
+          if (this.task?.id === task) this.updateComposer();
+          entry.changed?.();
+        }
+      }
+    }
     openTaskSettings(preferred) {
       if (this.newDraft) { this.openDraftSettings(this.newDraft,preferred); return; }
       const task = this.task?.id, grant = this.csrf;
-      if (!task || !grant || this.selecting || this.task.status === 'closed' || this.pendingSettings.has(task)) return;
+      if (!task || !grant || this.selecting || this.task.status === 'closed') return;
       if (preferred === 'thinking' && this.settingsMenuState?.hasClone?.()) { this.closeSettingsMenu(true,true); return; }
       const view = this.openSettingsMenu(preferred,task);
       if (!view) return;
       const {menu,choices,current,showNote,signal} = view;
       const navigation = make('div','session-settings-navigation'); navigation.hidden = true; menu.prepend(navigation);
-      let state, submenu, target, targetRequest;
+      const entry = this.taskSettingsEntry(task,grant);
+      let state = entry.data, submenu, target, targetRequest, expandedModel, original, catalogRequest, chosenEffort;
       view.hasClone = () => Boolean(target);
       view.onClose = dismissed => {
+        entry.changed = undefined;
+        catalogRequest?.abort();
         if (dismissed && target && this.task?.id === task && this.task.status !== 'closed' && !this.newDraft && this.csrf === grant) {
           this.beginAgentClone(target);
           return true;
         }
         targetRequest?.abort();
+        if (dismissed && !target && original && this.task?.id === task && this.csrf === grant && !this.newDraft
+          && this.task.status !== 'closed') {
+          const selection = {model:state.model,context:state.context,thinking:state.thinking};
+          const effortChanged = taskSettingsEffort(original) !== taskSettingsEffort(state);
+          const contextChanged = original.context !== state.context;
+          if (state.provider !== original.provider) {
+            this.queueTaskSetting(entry,{setting:'provider',value:state.provider,
+              selection:state.loading ? undefined : selection,preview:state});
+          } else if (state.model !== original.model || contextChanged && effortChanged) {
+            this.queueTaskSetting(entry,{setting:'model',value:state.model,preview:state,
+              selection:state.context || effortChanged ? selection : undefined});
+          } else if (contextChanged) {
+            this.queueTaskSetting(entry,{setting:'context',value:state.context});
+          } else if (effortChanged) {
+            this.queueTaskSetting(entry,{setting:'thinking',value:state.thinking});
+          }
+        }
         return false;
       };
       const render = (error,focusSetting) => {
@@ -2712,7 +2925,7 @@
         const agents = (state.agents || []).map(item => [item.name,item.title || item.name]);
         const providers = (data.providers || []).map(item => [item.id,item.displayName || item.id]);
         const models = preferred === 'model';
-        const cloneModel = target?.models.find(item=>item.id === target.model);
+        const cloneModel = target && contextualModel(target.models.find(item=>item.id === target.model),target.context);
         const effort = target ? cloneReasoningEffort(cloneModel,target.thinking) : taskSettingsEffort(data);
         const levels = target ? cloneModel?.supportedReasoningEfforts : data.reasoningOptions;
         const efforts = (levels ?? []).map(item=>[item.value,effortLabel(item.value,' · ')]);
@@ -2729,11 +2942,14 @@
           : efforts);
         const group = make('div'); group.dataset.setting = section?.key ?? preferred;
         choices.replaceChildren(group);
-        const selectedOption = this.settingsOptions(group,items,section ? section.selected : models ? data.model : effort,value => {
+        const pick = value => {
           if (!current()) return;
+          if (entry.saving && section && section.key !== 'thinking') return;
           if (!section) {
+            if (models) expandedModel = expandedModel === value ? undefined : value;
             if (!target) { void saveSetting(preferred,value); return; }
-            target.model = value; render(); return;
+            if (target.model !== value) { target.model = value; target.context = contextOption(target.models.find(item=>item.id === value))?.modelBackendVariant; }
+            render(); return;
           }
           if (section.key === 'thinking') {
             if (!target) { void saveSetting('thinking',value); return; }
@@ -2742,25 +2958,35 @@
           if (value === section.selected) { back(); return; }
           if (section.key === 'provider') {
             if (target) void loadTarget(target,value);
-            else void saveSetting('provider',value);
+            else void previewProvider(value);
             return;
           }
           targetRequest?.abort();
+          catalogRequest?.abort();
+          if (original) { state = original; original = chosenEffort = undefined; }
           if (value === state.agent) { target = undefined; back(); return; }
           target = {task,request:uuid(),agent:value,title:items.find(([id]) => id === value)?.[1] || value,models:[],providers:[]};
           void loadTarget(target);
-        });
+        };
+        const selectedOption = models && !section
+          ? this.modelOptions(group,data.models,data.model,data.context,pick,value => {
+            if (!current()) return;
+            if (target) { target.context = value; render(); }
+            else void saveSetting('context',value);
+          },expandedModel) : this.settingsOptions(group,items,section ? section.selected : effort,pick);
         let focused;
         if (section) navigation.append(this.settingsBack(section.label,back));
         else for (const {key,label,items,selected} of sections) {
           const row = this.settingsSubmenu(key,label,items.find(([id]) => id === selected)?.[1] || selected || '默认',
             () => { submenu = key; render(); });
+          row.disabled = entry.saving && key !== 'thinking';
           navigation.append(row);
           if (key === focusSetting) focused = row;
         }
         navigation.hidden = !navigation.firstElementChild;
         showNote(error || (data.loading ? '正在读取…' : data.warning || (data.pending ? '当前轮次完成后生效。'
           : items.length ? '' : models ? '没有可选模型。' : '当前模型不支持切换思考强度。')),Boolean(error));
+        if (entry.changes.some(change => change.setting === 'provider')) for (const choice of menu.querySelectorAll('button')) choice.disabled = true;
         focused ??= selectedOption;
         (focused || navigation.firstElementChild || menu).focus({preventScroll:true});
         focused?.scrollIntoView({block:'nearest'});
@@ -2768,18 +2994,39 @@
       const back = () => {
         const setting = submenu; submenu = undefined; render(undefined,setting);
       };
+      const previewProvider = async provider => {
+        catalogRequest?.abort();
+        original ??= state;
+        expandedModel = undefined;
+        if (provider === original.provider) { state = original; chosenEffort = undefined; back(); return; }
+        const request = catalogRequest = new AbortController();
+        state = {...original,provider,loading:true,models:[],model:undefined,thinking:undefined,context:undefined,reasoningOptions:[]};
+        back();
+        try {
+          const data = await this.fetch('/draft-settings',{params:{agent:original.agent,provider},signal:request.signal,timeout:60_000});
+          if (!current() || request.signal.aborted) return;
+          const model = data.models.find(item=>item.id === original.model) ?? data.models.find(item=>item.isDefault) ?? data.models[0];
+          if (data.provider !== provider || !model) throw new Error(data.warning || '此 Provider 暂无可选模型。');
+          state = applyTaskSetting({...original,provider,models:data.models,warning:data.warning,
+            thinking:chosenEffort ?? original.thinking},{setting:'model',value:model.id});
+          render();
+        } catch (error) {
+          if (!current() || request.signal.aborted) return;
+          state = original; render(error.message);
+        }
+      };
       const loadTarget = async (selection,provider) => {
         targetRequest?.abort();
         const controller = targetRequest = new AbortController();
-        const previous = {provider:selection.provider,model:selection.model,models:selection.models};
+        const previous = {provider:selection.provider,model:selection.model,models:selection.models,context:selection.context};
         const active = () => !controller.signal.aborted && (current() && target === selection || this.agentClone === selection);
-        Object.assign(selection,{loading:true,provider,model:undefined,models:[],warning:undefined});
+        Object.assign(selection,{loading:true,provider,model:undefined,context:undefined,models:[],warning:undefined});
         back();
         try {
           const data = await this.fetch('/draft-settings',{params:{agent:selection.agent,provider},signal:controller.signal,timeout:60_000});
           if (!active()) return;
           const model = data.models.find(item=>item.id === data.model) ?? data.models.find(item=>item.isDefault) ?? data.models[0];
-          Object.assign(selection,{provider:data.provider,providers:data.providers,models:data.models,model:model?.id,thinking:data.thinking,warning:data.warning,loading:false});
+          Object.assign(selection,{provider:data.provider,providers:data.providers,models:data.models,model:model?.id,context:contextOption(model)?.modelBackendVariant,thinking:data.thinking,warning:data.warning,loading:false});
         } catch (error) {
           if (!active()) return;
           Object.assign(selection,previous,{loading:false,warning:error.message});
@@ -2788,37 +3035,32 @@
         else this.updateAgentCloneOptions(selection);
       };
       menu.addEventListener('keydown',event => {
-        if (this.pendingSettings.has(task)) return;
         const entry = event.target.closest('[data-settings-submenu]');
         if (submenu ? event.key === 'ArrowLeft' || event.key === 'Escape' : entry && event.key === 'ArrowRight') {
           event.preventDefault(); event.stopPropagation();
           if (submenu) back(); else entry.click();
         }
       },{signal});
-      const saveSetting = async (setting,value) => {
-        if (!current() || !value || this.pendingSettings.has(task)) return;
-        if (value === (setting === 'thinking' ? taskSettingsEffort(state) : state[setting])) { this.closeSettingsMenu(true); return; }
-        this.pendingSettings.add(task); this.updateComposer();
-        menu.focus({preventScroll:true});
-        for (const choice of menu.querySelectorAll('button')) choice.disabled = true;
-        showNote('正在保存…');
-        let saved = false;
-        try {
-          const data = await this.fetch('/task-settings',{body:{task,setting,value},timeout:60_000});
-          if (!data.pending && this.task?.id === task && this.csrf === grant) {
-            Object.assign(this.task,{model:data.model,provider:data.provider,thinking:data.thinking}); this.renderChatHeader();
-          }
-          if (current() && (data.pending || setting === 'provider')) { state = data; back(); }
-          saved = !data.pending && setting !== 'provider';
-        } catch (error) { if (current()) render(error.message); }
-        finally {
-          this.pendingSettings.delete(task); if (this.task?.id === task) this.updateComposer();
-          if (saved && current()) this.closeSettingsMenu(true);
+      const saveSetting = (setting,value) => {
+        if (!current() || !value || entry.changes.some(change => change.setting === 'provider')) return;
+        if (setting === 'thinking') chosenEffort = value;
+        if (value !== (setting === 'thinking' ? taskSettingsEffort(state) : state[setting])) {
+          original ??= state;
+          // Never inherit an intermediate model's automatic fallback effort.
+          const thinking = chosenEffort ?? original.thinking;
+          state = setting === 'model' && value === original.model && state.provider === original.provider
+            ? original : applyTaskSetting({...state,thinking},{setting,value});
         }
+        if (preferred === 'thinking') this.closeSettingsMenu(true,true);
+        else back();
       };
-      void this.fetch('/task-settings',{params:{task},signal,timeout:60_000}).then(data => {
-        if (current()) { state = data; render(); }
-      }).catch(error => { if (current()) showNote(error.message,true); });
+      entry.changed = () => {
+        if (!current() || original) return;
+        state = entry.data;
+        if (state) render(entry.error); else showNote(entry.error || '正在读取…',Boolean(entry.error));
+      };
+      if (state) render(entry.error);
+      void this.refreshTaskSettings(entry);
     }
     settingsBack(label,back) {
       const control = button(label,back,'session-settings-option session-settings-back');
@@ -2860,7 +3102,7 @@
       const position = this.position(true);
       const {controls,note,confirm} = clone;
       controls.replaceChildren(); controls.hidden = !clone.model;
-      const model = clone.models.find(item => item.id === clone.model);
+      const model = contextualModel(clone.models.find(item => item.id === clone.model),clone.context);
       const provider = clone.providers.find(item => item.id === clone.provider);
       clone.thinking = cloneReasoningEffort(model,clone.thinking);
       if (model) controls.append(
@@ -2875,13 +3117,13 @@
     }
     async confirmAgentClone(clone) {
       const grant = this.csrf;
-      const {task,request,agent,provider,model,thinking,cancel,confirm,note} = clone;
+      const {task,request,agent,provider,model,context,thinking,cancel,confirm,note} = clone;
       const current = () => this.csrf === grant && this.task?.id === task && this.agentClone === clone && !this.newDraft && !this.disposed;
       if (!grant || !current() || this.selecting || clone.sending || confirm.disabled || this.task.status === 'closed') return;
       clone.sending = cancel.disabled = confirm.disabled = true;
       note.classList.remove('session-error'); note.textContent = '正在创建任务…'; note.hidden = false;
       try {
-        const {id,warning} = await this.fetch('/task-clone',{body:{task,request,agent,provider,model,thinking},timeout:300_000});
+        const {id,warning} = await this.fetch('/task-clone',{body:{task,request,agent,provider,model,context,thinking},timeout:300_000});
         if (this.csrf === grant && !this.disposed) void this.loadGroups(true);
         if (current()) {
           await this.choose(id);
@@ -2918,15 +3160,22 @@
       void entry.result.catch(() => {});
       return entry;
     }
-    openDraftSettings(draft,preferred) {
-      if (!draft.agents?.length || !draft.agent || draft.sending) return;
-      const view = this.openSettingsMenu(preferred,draft.id,draft);
+    openDraftSettings(source,preferred) {
+      if (!source.agents?.length || !source.agent || source.sending) return;
+      const view = this.openSettingsMenu(preferred,source.id,source);
       if (!view) return;
+      const draft = {...source};
+      let chosenEffort = source.thinking;
       const {menu,choices,current,showNote,signal} = view;
       const thinkingOnly = preferred === 'thinking';
       const navigation = make('div','session-settings-navigation'); menu.prepend(navigation);
-      let catalog, submenu, loading;
-      const save = () => { draft.request = uuid(); this.saveNewTaskDraft(); this.updateComposer(); };
+      let catalog, submenu, loading, expandedModel;
+      const save = () => { draft.request = uuid(); };
+      view.onClose = dismissed => {
+        if (!dismissed || this.newDraft !== source || source.sending) return;
+        for (const key of ['agent','provider','model','context','thinking','defaultModel','request']) source[key] = draft[key];
+        this.saveNewTaskDraft(); this.updateComposer();
+      };
       const agents = draft.agents.map(item=>[item.name,item.title || item.name]);
       const back = () => {
         const setting = submenu; submenu = undefined; render(setting);
@@ -2951,29 +3200,40 @@
         const pick = value => {
           if (!current()) return;
           if (setting === 'thinking') {
+            chosenEffort = value;
             if (value !== chosen) { draft.thinking = value; save(); }
-            this.closeSettingsMenu(true); return;
+            if (thinkingOnly) this.closeSettingsMenu(true,true); else back();
+            return;
           }
           if (section) {
             if (value === chosen) { back(); return; }
-            Object.assign(draft,{provider:undefined,model:undefined,thinking:undefined,defaultModel:undefined,[setting]:value});
+            Object.assign(draft,{provider:undefined,model:undefined,context:undefined,thinking:undefined,defaultModel:undefined,[setting]:value});
             catalog = setting === 'provider' ? {providers,provider:value,models:[]} : undefined;
             save(); showNote('正在读取…'); back(); void load();
             return;
           }
+          expandedModel = expandedModel === value ? undefined : value;
           if (value !== chosen) {
             if (draft.provider && draft.provider !== catalog.provider) draft.provider = catalog.provider;
             draft.model = value;
-            if (!composerModel(catalog,draft)?.supportedReasoningEfforts.some(item=>item.value === draft.thinking)) draft.thinking = undefined;
+            draft.context = contextOption(settingsModel(catalog,value))?.modelBackendVariant;
+            draft.thinking = supportedReasoningEffort(composerModel(catalog,draft)?.supportedReasoningEfforts,chosenEffort);
             save();
           }
-          this.closeSettingsMenu(true);
+          render();
         };
         menu.setAttribute('aria-label',section ? '选择 '+label : thinkingOnly ? '选择思考强度' : '模型设置');
         const group = make('div'); group.dataset.setting = setting;
         group.setAttribute('role','group'); group.setAttribute('aria-label',label);
         choices.replaceChildren(group);
-        const option = this.settingsOptions(group,items,chosen,pick);
+        const option = setting === 'model' ? this.modelOptions(group,catalog?.models ?? [],chosen,draft.context,pick,value => {
+          if (!current()) return;
+          draft.context = value;
+          draft.model = chosen;
+          const model = composerModel(catalog,draft);
+          draft.thinking = supportedReasoningEffort(model?.supportedReasoningEfforts,chosenEffort);
+          save(); render();
+        },expandedModel) : this.settingsOptions(group,items,chosen,pick);
         navigation.replaceChildren();
         let focused;
         if (section) {
@@ -3003,19 +3263,20 @@
           const data = await pending.result;
           if (!current() || loading !== pending) return;
           const providers = data.providers ?? [], unavailable = requestedProvider && data.provider !== requestedProvider;
-          const {provider:oldProvider,model:oldModel,thinking:oldThinking} = draft;
+          const {provider:oldProvider,model:oldModel,thinking:oldThinking,context:oldContext} = draft;
           const task = this.task;
           const inherited = task && task.id === draft.sourceTask && task.agent === draft.agent && task.provider === draft.provider
-            && task.model === draft.model && task.thinking === draft.thinking;
+            && task.model === draft.model && task.context === draft.context && task.thinking === draft.thinking;
           if (!inherited) {
-            if (unavailable) Object.assign(draft,{provider:undefined,model:undefined,thinking:undefined});
+            if (unavailable) Object.assign(draft,{provider:undefined,model:undefined,context:undefined,thinking:undefined});
             if (providers.length === 1) draft.provider = data.provider;
             if (data.models.length && draft.model && !data.models.some(item=>item.id === draft.model)) draft.model = undefined;
           }
           const selected = composerModel(data,draft);
+          if (draft.context && !contextOption(selected,draft.context)) draft.context = contextOption(selected)?.modelBackendVariant;
           if (!inherited && selected && draft.thinking && !selected.supportedReasoningEfforts.some(item=>item.value === draft.thinking)) draft.thinking = undefined;
           draft.defaultModel = data.model;
-          if (oldProvider !== draft.provider || oldModel !== draft.model || oldThinking !== draft.thinking) save();
+          if (oldProvider !== draft.provider || oldModel !== draft.model || oldThinking !== draft.thinking || oldContext !== draft.context) save();
           else this.updateComposer();
           const empty = thinkingOnly ? !selected?.supportedReasoningEfforts.length : !data.models.length;
           catalog = data;
@@ -3271,11 +3532,13 @@
       const editable = !this.task.external && !this.task.ephemeral && !closed && !turn.removed && Boolean(this.head);
       const active = !closed && turn.id === this.head && !turn.final && (turn.status === 'starting' || turn.status === 'running' || turn.status === 'tool_running');
       const steerState = steers && JSON.stringify(steers.map(([id,message]) => [id,message.error,message.stale,message.accepted,message.restored]));
-      if (entry.turn === turn && entry.error === error && entry.closed === closed && entry.active === active && entry.steerState === steerState && entry.editable === editable) return entry.node;
-      const signature = JSON.stringify([turn,error,closed,active,steerState,editable]);
-      Object.assign(entry,{turn,error,closed,active,steerState,editable});
+      const forkSource = this.task.forkSource?.turn === turn.id ? this.task.forkSource : undefined;
+      if (entry.turn === turn && entry.error === error && entry.closed === closed && entry.active === active && entry.steerState === steerState && entry.editable === editable && entry.forkSource === forkSource) return entry.node;
+      const signature = JSON.stringify([turn,error,closed,active,steerState,editable,forkSource]);
+      Object.assign(entry,{turn,error,closed,active,steerState,editable,forkSource});
       if (entry.signature === signature) return entry.node;
       entry.signature = signature;
+      entry.node.classList.toggle('session-fork-point',Boolean(forkSource));
       setText(entry.meta,[['completed','starting','running','tool_running'].includes(turn.status) ? null : status(turn.status),turn.summary?'仅有摘要':null,turn.delivered === false?'飞书待投递':null].filter(Boolean).join(' · '));
       entry.meta.hidden = !entry.meta.textContent;
       const rows = new Map(), usedGroups = new Set();
@@ -3301,7 +3564,8 @@
         const animate = key === revealing && this.outputReveal.enabled && !this.newDraft && this.body.clientHeight;
         const before = animate ? outputBody(previous?.node)?.textContent ?? '' : undefined;
         if (before === undefined) this.outputReveal.finish(previous?.node);
-        const node = this.messageNode(role,text,images,answer,note,outgoing,files,startedAt,quotes,edit);
+        const imageUrls = images?.map(src => src && workspaceClient.resource(src));
+        const node = this.messageNode(role,text,imageUrls,answer,note,outgoing,files,startedAt,quotes,edit);
         if (previous?.node.localName === node.localName && !outgoing?.error && !previous.node.querySelector('.session-send-retry')) {
           if (role === 'user' && request) {
             const oldImages = previous.node.querySelectorAll('.session-message-images > *');
@@ -3326,15 +3590,16 @@
         if (edit) {
           // Live updates clone newly added controls. Bind to the row that survived the patch.
           const row = rows.get(key).node, control = row.querySelector('.session-edit-sent-message');
-          control.onclick = () => this.openSentPromptEdit(row,row.querySelector('.session-message.user'),control,{...edit,head:this.head,images,files,quotes});
+          control.onclick = () => this.openSentPromptEdit(row,row.querySelector('.session-message.user'),control,{...edit,head:this.head,images:imageUrls,files,quotes});
         }
-        if (answer?.html.includes('data-diagram')) bindChatDiagrams(rows.get(key).node);
+        if (richHtml(answer).includes('data-diagram')) bindChatDiagrams(rows.get(key).node);
         if (before !== undefined) this.outputReveal.update(rows.get(key).node,before);
       };
       let awaitingOutput = !turn.answer;
       if (turn.prompt || turn.promptImages?.length || turn.promptFiles?.length || turn.promptQuotes?.length)
         message('prompt','user',turn.prompt,turn.promptImages,undefined,undefined,op,turn.promptFiles,turn.promptRequestId,turn.startedAt,turn.promptQuotes,turn.editText);
       for (const item of turn.timeline) {
+        if (active && item.kind === 'system' && item.id === turn.modelQueue?.id) continue;
         const key = item.kind === 'user' && item.requestId ? 'steer:'+item.requestId : 'activity:'+item.id;
         if (item.kind === 'execution') {
           const exact = entry.rows.get(key);
@@ -3358,14 +3623,21 @@
         let label = '';
         if (outgoingSteer && !outgoingSteer.accepted) label = '正在发送';
         else if (outgoingSteer || awaitingOutput) label = turn.status === 'starting' ? '正在启动 Agent' : '等待 Agent 输出';
-        place('pending-output',label,() => this.pendingOutput(label));
+        const queue = turn.modelQueue;
+        place('pending-output',queue ?? label,() => {
+          if (!queue) return this.pendingOutput(label);
+          const node = this.pendingOutput(queue.label+' · 已等待 ');
+          const time = make('time',null,executionClock(Math.max(0,Math.floor((Date.now()-queue.startedAt)/1000))));
+          time.dataset.queueStart = queue.startedAt;
+          node.append(time); return node;
+        });
       }
       if (turn.hasDetails) rows.set('overview',this.executionOverview(turn,entry.rows.get('overview')));
       if (turn.compact) place('compact',true,() => make('p','session-muted session-compact','此轮的部分活动记录已不可用。'));
       if (turn.answer) message('answer','assistant',undefined,undefined,turn.answer);
       if (turn.error) place('error',turn.error,() => make('p','session-error session-turn-error',turn.error));
-      if (turn.status === 'waiting_for_approval' && !turn.workspaceOnly)
-        place('approval',true,() => make('p','session-waiting','请到任务原来的飞书会话确认。'));
+      if (turn.status === 'waiting_for_approval' && turn.approval)
+        place('approval',turn.approval,() => this.approvalNode(turn));
       const answerActions = Boolean(turn.final && turn.answerExport);
       if (answerActions || turn.completedAt != null || turn.durationMs != null || turn.usage?.length) {
         place('answer-actions',[turn.status,turn.previewUrl,closed,answerActions,turn.removed],
@@ -3379,6 +3651,7 @@
       }
       if (!rows.size) place('waiting',true,() => make('div','session-muted','正在等待 Agent 的输出…'));
       rows.set('meta',entry.rows.get('meta') ?? {node:entry.meta});
+      if (forkSource) place('fork-source',forkSource,() => this.forkSourceNode(forkSource));
       const displayed = keepOpenGroups(entry.rows,rows,visibleTools);
       if (displayed !== rows) {
         for (const [key,group] of displayed) {
@@ -3389,6 +3662,16 @@
       entry.rows = displayed;
       if (entry.searchIndex) entry.searchIndex.textContent = entry.content.textContent;
       return entry.node;
+    }
+    forkSourceNode(source) {
+      const row = make('div','session-fork-source');
+      const title = source.task
+        ? button(source.title,() => void this.choose(source.task,{position:{chat:{turn:source.turn,offset:0}}}),'session-fork-title')
+        : make('span','session-fork-title',source.title);
+      title.dataset.tooltip = source.title;
+      if (source.task) title.setAttribute('aria-label','打开来源会话 ' + source.title);
+      row.append(this.app.createIcon('branch'),make('span',null,'分支来自'),title);
+      return row;
     }
     answerActions(turn,closed,showActions) {
       const row = make('div','session-answer-actions'), feedback = make('span','session-muted');
@@ -3413,7 +3696,8 @@
       if (showActions) {
         const share = make(turn.previewUrl ? 'a' : 'button','session-answer-action');
         if (turn.previewUrl) {
-          share.href = turn.previewUrl; share.target = '_blank'; share.rel = 'noopener noreferrer';
+          share.href = workspaceClient.resource(turn.previewUrl);
+          share.target = '_blank'; share.rel = 'noopener noreferrer';
         } else { share.type = 'button'; share.disabled = true; }
         share.dataset.answerAction = 'share'; share.dataset.tooltip = '分享 · 打开 Turn Preview';
         labelButton(share,share.dataset.tooltip);
@@ -3778,7 +4062,7 @@
           }
           edit.payload = {task,turn:prompt.turn,message:prompt.message,head:prompt.head,request:uuid(),text:input.value.trim(),attachments};
         }
-        const result = await this.fetch('/prompt-edit',{body:edit.payload,timeout:300_000});
+        const result = await this.fetch('/prompt-edit',{body:edit.payload,timeout:WORKSPACE_UPLOAD_TIMEOUT_MS});
         if (!current()) return;
         if (result.status === 'accepted') {
           edit.saving = false; this.closeSentPromptEdit(); this.taskPages.delete(task);
@@ -3852,7 +4136,7 @@
       syncRows(this.outbox,this.outboxRows,entries); this.outboxRows = entries;
     }
     markdown(data) {
-      const rich = make('div','markdown-body'); rich.innerHTML = data.html;
+      const rich = make('div','markdown-body'); rich.innerHTML = richHtml(data);
       for (const code of rich.querySelectorAll('pre>code')) numberChatCode(code,code.classList.contains('language-diff'));
       for (const image of rich.querySelectorAll('img[src]')) this.prepareChatImage(image);
       return rich;
@@ -4022,6 +4306,27 @@
       };
       row.finishTitleChange = incomingAnimation.onfinish = finish;
     }
+    approvalNode(turn) {
+      const section = make('section','session-waiting'), approval = turn.approval;
+      section.setAttribute('aria-label','需要确认'); section.append(make('strong',null,approval.title));
+      if (approval.reason) section.append(make('p',null,approval.reason));
+      if (approval.command) section.append(make('pre',null,approval.command));
+      const controls = make('div','session-answer-actions'), note = make('p'); note.setAttribute('role','status');
+      const task = this.task.id;
+      for (const option of approval.options) {
+        const button = make('button','session-answer-action',option.label); button.type = 'button';
+        button.onclick = async () => {
+          for (const item of controls.children) item.disabled = true;
+          note.textContent = '正在提交确认…';
+          try {
+            await this.fetch('/approval',{body:{task,turn:turn.id,request:approval.id,decision:option.id}});
+            note.textContent = '已提交，等待任务继续。';
+          } catch (error) { note.textContent = error.message + ' 请等待状态更新或刷新任务后核实。'; }
+        };
+        controls.append(button);
+      }
+      section.append(controls,note); return section;
+    }
     thinkingSummary(item,existing) {
       let row = existing;
       if (!row) {
@@ -4029,7 +4334,7 @@
         node.setAttribute('aria-label','思考摘要');
         row = {node,label,viewport:this.rollingTitle(label),icon:this.app.toolIcon('think')};
       }
-      const html = item.detail?.html;
+      const html = richHtml(item.detail);
       if (!row.node.firstChild || Boolean(row.body) !== Boolean(html)) {
         row.open = row.details?.open ?? row.open;
         const heading = make(html?'summary':'div','session-thinking-heading');
@@ -4162,7 +4467,8 @@
           this.bindExecutionSummary(details,header);
           const patch = make('pre'); patch.tabIndex = 0; patch.setAttribute('aria-label','本次修改的补丁');
           const code = make('code');
-          if (file.patchHtml) code.innerHTML = file.patchHtml;
+          const highlighted = highlightRecordedPatch(file.patch, file.patchPath ?? file.name, file.patchOriginalPath ?? file.name);
+          if (highlighted) code.innerHTML = highlighted;
           else code.textContent = file.patch;
           numberChatCode(code,true);
           patch.append(code); preview.append(patch);
@@ -4247,7 +4553,7 @@
       const previews = (image ? [image] : first.images || []).map(image => {
         const preview = make('div','session-tool-image');
         if (image.src) {
-          const picture = make('img'); picture.alt = image.path.split(/[\\/]/u).at(-1) || '工具图片'; picture.decoding = 'async'; picture.src = image.src;
+          const picture = make('img'); picture.alt = image.path.split(/[\\/]/u).at(-1) || '工具图片'; picture.decoding = 'async'; picture.src = workspaceClient.resource(image.src);
           this.prepareChatImage(picture); preview.append(picture);
         } else preview.append(make('span','session-image-unavailable','图片不可用'));
         return preview;
@@ -4572,7 +4878,7 @@
           if (url.origin !== window.location.origin || url.pathname !== this.base+(item.preview ? '/image' : '/attachment')) {
             throw new Error('剪贴板附件不可用。');
           }
-          const response = await fetch(url,{cache:'no-store',credentials:'same-origin',redirect:'error'});
+          const response = await workspaceClient.fetch(url,{cache:'no-store',credentials:'same-origin',redirect:'error'});
           if (!response.ok) throw new Error('剪贴板附件不可用。');
           const blob = await response.blob();
           return {file:new File([blob],item.name,{type:blob.type}),preview:item.preview};
@@ -4602,8 +4908,8 @@
       const issues = new Set();
       for (const {file,preview,annotation,reference} of items) {
         if (file) {
-          if (file.size > imageLimit || total+file.size > draftLimit) {
-            issues.add('图片和文件单个不超过 5 MiB，合计不超过 12 MiB。'); continue;
+          if (total+file.size > MAX_ATTACHMENT_BYTES) {
+            issues.add(ATTACHMENT_LIMIT_MESSAGE); continue;
           }
           total += file.size;
           added.push(preview ? draftAttachment(file) : {id:uuid(),file});
@@ -4861,7 +5167,7 @@
           const quotes = (queued.quotes || []).map(draftQuote);
           const files = await Promise.all(sources.map(async ({url,name}) => {
             if (!url) throw new Error('排队消息中的附件已不可用。');
-            const response = await fetch(url,{cache:'no-store',credentials:'same-origin',signal:controller.signal});
+            const response = await workspaceClient.fetch(url,{cache:'no-store',credentials:'same-origin',signal:controller.signal});
             if (!response.ok) throw new Error('无法恢复排队消息中的附件。');
             const blob = await response.blob();
             return new File([blob],name,{type:blob.type});
@@ -4871,8 +5177,8 @@
           const useFullText = full !== optimistic && this.draft(task) === optimistic;
           if (useFullText && full.length > 24_000) throw new Error(tooLong);
           if (quotes.length && draftQuoteTextLength(previous) && exceedsQuoteLimit([...previous,...quotes])) throw new Error(quoteLimitMessage);
-          if (files.some(file => file.size > imageLimit) || files.reduce((total,file)=>total+file.size,0)
-            + previous.reduce((total,item)=>total+attachmentBytes(item),0) > draftLimit) {
+          if (files.reduce((total,file)=>total+file.size,0)
+            + previous.reduce((total,item)=>total+attachmentBytes(item),0) > MAX_ATTACHMENT_BYTES) {
             throw new Error('请先处理已有附件，合并后的消息超出附件大小限制。');
           }
           const position = visible() && this.position(true);
@@ -5051,7 +5357,7 @@
           try {
             body = await encodeStash(entry);
             if (!current()) return;
-            await this.fetch('/stashes',{params,body,timeout:60_000});
+            await this.fetch('/stashes',{params,body,timeout:WORKSPACE_UPLOAD_TIMEOUT_MS});
           } catch (error) {
             saveError = error;
             continue;
@@ -5096,7 +5402,7 @@
         let {text,attachments} = entry;
         if (!attachments) {
           view.showNote('正在取回草稿…');
-          const data = await this.fetch('/stashes',{params:{...stashParams(task,this.newDraft),id},timeout:60_000});
+          const data = await this.fetch('/stashes',{params:{...stashParams(task,this.newDraft),id},timeout:WORKSPACE_UPLOAD_TIMEOUT_MS});
           if (!ready()) return;
           text = data.text;
           attachments = decodeStash(data);
@@ -5358,6 +5664,8 @@
     updateElapsedTime() {
       clearTimeout(this.executionTimer); this.executionTimer = undefined;
       if (this.executionBar.hidden || this.disposed) return;
+      const waiting = this.timeline?.querySelector('time[data-queue-start]');
+      if (waiting) waiting.textContent = executionClock(Math.max(0,Math.floor((Date.now()-Number(waiting.dataset.queueStart))/1000)));
       const start = this.executionStart;
       if (!Number.isFinite(start) || start <= 0) {
         this.elapsedTime.removeAttribute('datetime'); this.elapsedTime.textContent = '未记录'; return;
@@ -5447,9 +5755,10 @@
       const savingSettings = this.pendingSettings.has(task?.id);
       const settings = this.settingsMenuState;
       if (settings && (blocked || settings.draft !== draft || settings.task !== task?.id)) this.closeSettingsMenu();
-      this.modelButton.disabled = this.thinkingButton.disabled = blocked || savingSettings || Boolean(draft && !draft.agents?.length);
-      this.modelButton.firstElementChild.textContent = task?.model || draft?.defaultModel || '模型';
-      let thinking = task?.thinking;
+      const selection = savingSettings ? this.taskSettingsCache.get(task?.id)?.data : task;
+      this.modelButton.disabled = this.thinkingButton.disabled = blocked || Boolean(selection?.loading) || Boolean(draft && !draft.agents?.length);
+      this.modelButton.firstElementChild.textContent = selection?.model || draft?.defaultModel || '模型';
+      let thinking = selection?.thinking;
       if (!thinking && !this.thinkingButton.disabled && task?.agent && this.csrf) {
         const catalog = this.readComposerModelCatalog(task.agent,task.provider).data;
         thinking = modelReasoningEffort(composerModel(catalog,task),draft ? catalog?.thinking : undefined);
@@ -5647,7 +5956,7 @@
           stashIds:this.serverStashes ? this.stashes.get(draft.id)?.filter(entry => entry.saved).map(entry => entry.id) : undefined,
           ...(draft.ephemeral ? {ephemeral:true} : {}),
           sourceTask:draft.sourceTask,agent:draft.agent,directory:draft.directory,additionalDirectories:draft.additionalDirectories,
-          provider:draft.provider,model:draft.model,thinking:draft.thinking},timeout:60_000});
+          provider:draft.provider,model:draft.model,context:draft.context,thinking:draft.thinking},timeout:60_000});
         await this.restoreDraftFiles(result.id);
         if (this.csrf !== grant) return;
         message.payload.task = result.id; message.encoded = encoded;
@@ -5784,3 +6093,4 @@
   }
   window.AgentBotSessionWorkspace = SessionWorkspace;
 })();
+import { workspaceFeishuLogo } from "../web/shared/primitives.js";

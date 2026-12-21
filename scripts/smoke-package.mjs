@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 const { values: { "pack-destination": destination } } = parseArgs({
@@ -15,6 +15,7 @@ const packageJson = JSON.parse(
 const temporaryRoot = fs.mkdtempSync(
   path.join(os.tmpdir(), "agent-bot-package-"),
 );
+let stopIsolatedServer;
 
 try {
   const packResult = runNpm(
@@ -101,8 +102,21 @@ try {
     for (const name of ['@xterm/xterm', '@xterm/addon-fit', 'ws', 'node-pty']) require(name);
     fs.readFileSync(path.join(path.dirname(require.resolve('@xterm/xterm')), '../css/xterm.css'));
   `], installRoot);
+  const webSmoke = path.join(searchFixture, "web-smoke.mjs");
+  fs.writeFileSync(webSmoke, [
+    'import {pathToFileURL} from "node:url";',
+    'import path from "node:path";',
+    'const root=process.argv[2];',
+    'const {readWorkspaceAsset,renderWorkspacePage}=await import(pathToFileURL(path.join(root,"dist/local-files/WorkspacePage.js")));',
+    'for(const name of ["workspace","preview","viewer","turn-preview","cloud","terminal"]){if(!readWorkspaceAsset("assets/"+name+".js").length)throw new Error("Missing browser entry: "+name);}',
+    'if(!renderWorkspacePage("/project","/workspace","/assets/workspace.js").includes("workspace-bootstrap"))throw new Error("Missing Workspace bootstrap");',
+    'const {CloudStore}=await import(pathToFileURL(path.join(root,"dist/cloud/CloudStore.js")));',
+    'const store=new CloudStore(":memory:");const owner=store.account("https://issuer.test","smoke","Smoke");const session=store.createSession(owner.id);if(!store.session(session.token))throw new Error("Cloud session storage failed");store.close();',
+    'await import(pathToFileURL(path.join(root,"dist/connection/RtcHost.js")));',
+  ].join("\n"));
+  run(process.execPath, [webSmoke, installedPackageRoot], installRoot);
   const helpResult = run(process.execPath, [cliEntry, "--help"], installRoot);
-  for (const expected of [packageJson.version, "agentbot server start", "-v, --version"]) {
+  for (const expected of [packageJson.version, "agentbot server start", "-v, --version", "cloud serve --settings", "device pair --server", "device status"]) {
     if (!helpResult.stdout.includes(expected)) {
       throw new Error(`Packaged CLI help is missing: ${expected}`);
     }
@@ -136,6 +150,20 @@ try {
   };
   delete initializationEnvironment.AGENT_BOT_CONFIG;
   delete initializationEnvironment.AGENT_BOT_EXPLICIT_PROFILE;
+  delete initializationEnvironment.FEISHU_APP_ID;
+  delete initializationEnvironment.FEISHU_APP_SECRET;
+  const { controlEndpoint } = await import(pathToFileURL(path.join(installedPackageRoot, "dist/cli/controlProtocol.js")));
+  const { isServerReachable, sendControlRequest } = await import(pathToFileURL(path.join(installedPackageRoot, "dist/cli/LocalControlClient.js")));
+  const isolatedEndpoint = controlEndpoint(path.join(homeRoot, "data", "agent-bot.sqlite"));
+  stopIsolatedServer = async () => {
+    if (!await isServerReachable(isolatedEndpoint)) return;
+    run(process.execPath, [cliEntry, "server", "stop"], installRoot, initializationEnvironment);
+    const deadline = Date.now() + 30_000;
+    while (await isServerReachable(isolatedEndpoint)) {
+      if (Date.now() >= deadline) throw new Error(`Isolated server did not stop; preserved ${temporaryRoot}.`);
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  };
   const initResult = run(
     process.execPath,
     [cliEntry, "init", "--skip-feishu", "--json"],
@@ -149,8 +177,16 @@ try {
       throw new Error(`Packaged CLI did not initialize ${key}.`);
     }
   }
-  if (initialized.server?.status !== "skipped") {
-    throw new Error("Console-only initialization unexpectedly started the server.");
+  if (initialized.server?.status !== "started") {
+    throw new Error(`Local Workspace initialization did not start the server: ${JSON.stringify(initialized.server)}`);
+  }
+  const localStatus = JSON.parse(run(process.execPath, [cliEntry, "server", "status", "--json"], installRoot, initializationEnvironment).stdout);
+  if (!localStatus.ready || !localStatus.workspaceUrl || !localStatus.profileId?.startsWith("profile:")) {
+    throw new Error(`Installed local service is not ready: ${JSON.stringify(localStatus)}`);
+  }
+  const workspaceResponse = await fetch(localStatus.workspaceUrl, { signal: AbortSignal.timeout(10_000) });
+  if (!workspaceResponse.ok || !(await workspaceResponse.text()).includes("workspace-bootstrap")) {
+    throw new Error("Installed local Workspace did not serve its browser entry.");
   }
   const installedSkillPath = initialized.skill?.status?.targetPath;
   if (
@@ -187,6 +223,8 @@ try {
   const installedResources = [
     ".env.example",
     "assets/agent-bot-logo.png",
+    "assets/kaka.svg",
+    "dist/web/assets/kaka.svg",
     "config.example.yaml",
     "skills/agent-bot/SKILL.md",
   ];
@@ -203,6 +241,16 @@ try {
     installRoot,
     initializationEnvironment,
   ).stdout);
+  if (refreshedInitialization.server?.status !== "restart-scheduled") {
+    throw new Error("Reinitialization did not schedule the isolated host restart.");
+  }
+  const restartDeadline = Date.now() + 30_000;
+  while (true) {
+    const status = await sendControlRequest(isolatedEndpoint, { action: "health" }, 1_000).catch(() => undefined);
+    if (status?.ok && status.data?.ready && status.data.pid !== localStatus.pid) break;
+    if (Date.now() >= restartDeadline) throw new Error("Isolated host did not recover after its safe restart.");
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
   if (
     refreshedInitialization.skill?.updated !== true
     || refreshedInitialization.skill?.status?.upToDate !== true
@@ -274,7 +322,8 @@ try {
     `Installed and initialized ${packageJson.name}@${packageJson.version} successfully.\n`,
   );
 } finally {
-  fs.rmSync(temporaryRoot, { recursive: true, force: true });
+  await stopIsolatedServer?.();
+  fs.rmSync(temporaryRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
 
 function runNpm(args, cwd, env = process.env) {
@@ -311,6 +360,7 @@ function run(command, args, cwd, env = process.env, shell = false) {
     env,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
+    windowsHide: true,
     shell,
   });
   if (result.error) throw result.error;

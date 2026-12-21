@@ -195,3 +195,5 @@ class WorkspacePagedComparison {
     this.onChange(block);
   }
 }
+
+export { comparisonFold, positionFold, trackFoldHover, WorkspaceComparison, WorkspacePagedComparison };
