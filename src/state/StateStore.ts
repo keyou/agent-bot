@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { ApprovalDecisionStore } from "./ApprovalDecisionStore.js";
 import { TurnPreviewJournal } from "./TurnPreviewJournal.js";
 import { compactTurnView } from "../presentation/TurnStateReducer.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
@@ -84,6 +85,7 @@ export interface SessionRecord {
   title?: string;
   modelProvider?: string;
   model?: string;
+  modelBackendVariant?: string;
   reasoningEffort?: string;
   permissionMode?: "auto" | "confirm";
   lastTurnId?: string;
@@ -261,6 +263,7 @@ interface SessionRow {
   remote_session_id: string | null;
   title: string | null;
   model_provider: string | null;
+  model_backend_variant: string | null;
   model: string | null;
   reasoning_effort: string | null;
   permission_mode: "auto" | "confirm" | null;
@@ -316,6 +319,8 @@ interface TurnAttemptRow {
 }
 
 export class StateStore {
+  readonly identity: ProfileIdentityStore;
+  readonly approvals: ApprovalDecisionStore;
   private readonly db: Database.Database;
   private readonly queuedPromptDispatches = new Map<string, QueuedPromptRecord>();
   private replyRevision = 0;
@@ -347,6 +352,8 @@ export class StateStore {
     this.ensureTurnAttemptColumns();
     this.ensureQueuedPromptColumns();
     this.ensureRecentContextReceiptColumns();
+    this.identity = new ProfileIdentityStore(this.db);
+    this.approvals = new ApprovalDecisionStore(this.db);
     this.schedules = new ScheduledTaskStore(this.db);
     this.provenance = new ExecutionProvenanceStore(this.db);
     this.inboundMessages = new InboundMessageStore(this.db);
@@ -1335,7 +1342,7 @@ export class StateStore {
         SessionRecord,
         "runtimeKind" | "remoteSessionId" | "title" | "modelProvider" | "model" | "reasoningEffort" | "permissionMode"
       >
-    > & { lastTurnId?: string | null; lastTurnStatus?: string | null },
+    > & { modelBackendVariant?: string | null; lastTurnId?: string | null; lastTurnStatus?: string | null },
   ): void {
     const existing = this.getSession(localSessionId);
     if (!existing) {
@@ -1346,7 +1353,7 @@ export class StateStore {
       .prepare(
         `
         UPDATE sessions
-        SET runtime_kind = ?, remote_session_id = ?, title = ?, model_provider = ?, model = ?, reasoning_effort = ?, permission_mode = ?,
+        SET runtime_kind = ?, remote_session_id = ?, title = ?, model_provider = ?, model = ?, model_backend_variant = ?, reasoning_effort = ?, permission_mode = ?,
             last_turn_id = ?, last_turn_status = ?, updated_at = ?
         WHERE local_session_id = ?
         `,
@@ -1357,6 +1364,7 @@ export class StateStore {
         patch.title ?? existing.title ?? null,
         patch.modelProvider ?? existing.modelProvider ?? null,
         patch.model ?? existing.model ?? null,
+        patch.modelBackendVariant === undefined ? existing.modelBackendVariant ?? null : patch.modelBackendVariant,
         patch.reasoningEffort ?? existing.reasoningEffort ?? null,
         patch.permissionMode ?? existing.permissionMode ?? null,
         patch.lastTurnId === undefined ? existing.lastTurnId ?? null : patch.lastTurnId,
@@ -3084,6 +3092,7 @@ export class StateStore {
       ["title", "TEXT"],
       ["model_provider", "TEXT"],
       ["model", "TEXT"],
+      ["model_backend_variant", "TEXT"],
       ["reasoning_effort", "TEXT"],
       ["permission_mode", "TEXT"],
       ["last_turn_id", "TEXT"],
@@ -3226,6 +3235,7 @@ function mapSession(row: SessionRow): SessionRecord {
     title: row.title ?? undefined,
     modelProvider: row.model_provider ?? undefined,
     model: row.model ?? undefined,
+    modelBackendVariant: row.model_backend_variant ?? undefined,
     reasoningEffort: row.reasoning_effort ?? undefined,
     permissionMode: row.permission_mode ?? undefined,
     lastTurnId: row.last_turn_id ?? undefined,
@@ -3319,3 +3329,4 @@ function numberValue(value: unknown): number | undefined {
 function isIncompleteTurnAttemptStatus(status: TurnAttemptStatus): boolean {
   return status === "accepted" || status === "running" || status === "recovering";
 }
+import { ProfileIdentityStore } from "../application/ProfileIdentity.js";

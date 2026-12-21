@@ -295,6 +295,12 @@ function reduceEvent(state: TurnViewState, event: AgentEvent, historical: boolea
         ...item, summary: [...event.summary], content: [...event.content], completed: true,
       }));
     case "progress": {
+      if (event.activityId === "subagents:" + event.turnId) {
+        const text = bound(event.text);
+        const activities = state.activities.filter(activity => activity.id !== event.activityId);
+        activities.push({ kind: "system", category: "subagents", id: event.activityId, text });
+        return { ...state, progressText: text, activities };
+      }
       const previewState = event.reasoning
         ? updateReasoningItem(state, event.reasoning.itemId, (item) => {
           if (item.completed) return item;

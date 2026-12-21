@@ -3,6 +3,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
 import { AppServerQuota } from "./SubscriptionQuota.js";
+import { modelContextMetadata, modelWithContext } from "../runtime/ModelContext.js";
 import type {
   AgentRuntime,
   AgentProcessInfo,
@@ -40,7 +41,8 @@ import { isResponseContinuationError } from "../runtime/responseErrors.js";
 import { TurnNotSubmittedError } from "../runtime/submissionErrors.js";
 import { AppServerRequestError } from "./AppServerConnection.js";
 import { workspaceSandboxFromConfig, workspaceSandboxFromResponse, type TurnSandboxPolicy, type WorkspaceSandboxPolicy } from "./AppServerPermissions.js";
-import { formatCodexError, mapCodexNotification } from "./CodexEventMapper.js";
+import { formatCodexError, mapCodexNotification, type MappedCodexNotification } from "./CodexEventMapper.js";
+import { SubagentTracker } from "./SubagentTracker.js";
 import { CodexLocalActivityDetector } from "./CodexLocalActivityDetector.js";
 import { hasCompletedTraePlanEntry } from "./TraePlanEntry.js";
 import { TraeTaskPlan } from "./TraeTaskPlan.js";
@@ -50,6 +52,7 @@ import { detectProjectlessWorkspace } from "./ProjectlessWorkspace.js";
 import { threadWriterLockPath } from "./ThreadWriterProcess.js";
 import { assertProviderSettingsApplied, PROVIDER_SWITCH_BUSY, PROVIDER_SWITCH_EMPTY, ProviderSwitchError, providerSwitchFailure } from "./ProviderSwitch.js";
 import { fetchProviderModels, type ProviderModelConfig } from "./ProviderModels.js";
+import { CodexProviderProxy, type ProviderRoute } from "./CodexProviderProxy.js";
 import { indexedRolloutStorageBytes, rolloutHistoryStorageBytes } from "./RolloutStorage.js";
 
 const WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS = [
@@ -63,6 +66,7 @@ const WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS = [
 
 const SESSION_REQUEST_TIMEOUT_MS = 60_000;
 const CONTROL_REQUEST_TIMEOUT_MS = 10_000;
+const MODEL_CATALOG_TTL_MS = 30_000;
 const SYNC_REQUEST_TIMEOUT_MS = 5_000;
 const FORK_SOURCE_TURN_PAGE_SIZE = 20;
 const FORK_SOURCE_REQUEST_TIMEOUT_MS = 15_000;
@@ -100,6 +104,7 @@ interface CodexSession extends RuntimeSession {
   runtimeWorkspaceRoots?: string[];
   activeTurnStartedAt?: number;
   modelQueue?: ModelQueueStatus;
+  providerQueues?: Map<symbol, ModelQueueStatus>;
   terminalTurnIds: Set<string>;
   modeChangeRequestIds: Set<string>;
   planContinuationTurnId?: string;
@@ -140,11 +145,15 @@ interface PendingModeChange {
 export class CodexRuntime implements AgentRuntime {
   readonly kind = "codex" as const;
   private readonly sessions = new Map<string, CodexSession>();
+  private readonly providerProxy = new CodexProviderProxy();
+  private readonly providerRoutes = new Map<string, ProviderRoute>();
+  private readonly subagents = new Map<string, SubagentTracker>();
   private readonly backgroundThreads = new Map<string, AbortController>();
   private readonly listeners = new Set<(event: RuntimeEvent) => void>();
   private readonly approvals = new Map<string, PendingApproval>();
   private readonly modeChanges = new Map<string, PendingModeChange>();
   private attachedClient?: AppServerClient;
+  private modelCatalog?: { client: AppServerClient; expiresAt: number; result: Promise<ModelOption[]> };
   private readonly quota = new AppServerQuota();
   private released = false;
   private unsubscribe?: () => void;
@@ -169,6 +178,9 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   forgetSession(localSessionId: string): void {
+    this.commitRoute(localSessionId, undefined);
+    this.subagents.get(localSessionId)?.dispose();
+    this.subagents.delete(localSessionId);
     this.sessions.delete(localSessionId);
   }
 
@@ -250,9 +262,105 @@ export class CodexRuntime implements AgentRuntime {
     };
   }
 
+  private commitRoute(sessionId: string, route: ProviderRoute | undefined): void {
+    const previous = this.providerRoutes.get(sessionId);
+    if (previous === route) return;
+    previous?.dispose();
+    if (!route) { this.providerRoutes.delete(sessionId); return; }
+    this.providerRoutes.set(sessionId, route);
+    route.onRequest = () => {
+      const session = this.sessions.get(sessionId);
+      if (!session) return;
+      let turnId = session.activeTurnId;
+      const key = Symbol();
+      return update => {
+        turnId ??= session.activeTurnId;
+        if (!turnId || turnId !== session.activeTurnId || this.sessions.get(sessionId) !== session
+          || this.providerRoutes.get(sessionId) !== route) return;
+        // Concurrent requests (including subagents) can share the same route.
+        // Keep showing the oldest waiter until its own response starts.
+        const queues = session.providerQueues ??= new Map<symbol, ModelQueueStatus>();
+        if (typeof update === "string") {
+          if (!queues.delete(key)) return;
+        } else {
+          queues.set(key, { state: "waiting", ...update });
+        }
+        const waiting = queues.values().next().value;
+        this.updateModelQueue(session, turnId, waiting ?? { state: "ready" },
+          !waiting && update === "disconnected" ? "bridge/disconnected" : !waiting ? "bridge/output" : "bridge/queue");
+      };
+    };
+  }
+
+  private async createRoute(provider: string | undefined, existing?: CodexThreadSnapshot): Promise<ProviderRoute | undefined> {
+    if (this.getAgentFamily() !== "codex" || !provider || provider === BUILT_IN_CODEX_PROVIDER_ID) return;
+    // A pre-existing native third-party thread cannot be rebound to openai.
+    if (existing && existing.modelProvider !== BUILT_IN_CODEX_PROVIDER_ID) return;
+    const { model_providers: providers } = await this.readConfig();
+    const config = isRecord(providers) && Object.hasOwn(providers, provider) ? providers[provider] : undefined;
+    if (!isRecord(config)) throw new Error("未找到目标 Provider 的配置：" + provider);
+    // Leave provider-specific login flows to Codex when starting a native thread.
+    if (!existing && (config.requires_openai_auth || config.auth || config.gateway_oauth || !config.base_url)) return;
+    return this.providerProxy.create(provider, config, name => this.provider.getEnvironmentVariable?.(name) ?? process.env[name]);
+  }
+
+  private async requestThread(
+    client: AppServerClient, method: "thread/start" | "thread/resume" | "thread/fork",
+    params: Record<string, unknown>, route?: ProviderRoute,
+  ): Promise<ThreadResponse> {
+    const request = route ? {
+      ...params, modelProvider: BUILT_IN_CODEX_PROVIDER_ID,
+      config: { ...(isRecord(params.config) ? params.config : {}), openai_base_url: route.baseUrl },
+    } : params;
+    const response = await client.request<ThreadResponse>(method, request,
+      method === "thread/fork" ? FORK_REQUEST_TIMEOUT_MS : SESSION_REQUEST_TIMEOUT_MS);
+    if (!route) return response;
+    assertProviderSettingsApplied(response, { modelProvider: BUILT_IN_CODEX_PROVIDER_ID, model: stringValue(params.model) });
+    return { ...response, modelProvider: route.provider };
+  }
+
+  private async openSessionThread(
+    client: AppServerClient, method: "thread/start" | "thread/resume" | "thread/fork",
+    input: CreateRuntimeSessionInput, params: Record<string, unknown>,
+  ): Promise<ThreadResponse> {
+    const id = input.localSessionId;
+    const previous = this.providerRoutes.get(id);
+    let route: ProviderRoute | undefined;
+    if (method === "thread/resume" && this.getAgentFamily() === "codex"
+      && input.modelProvider && input.modelProvider !== BUILT_IN_CODEX_PROVIDER_ID) {
+      const current = this.sessions.get(id);
+      if (previous?.provider === input.modelProvider && current?.remoteSessionId === params.threadId) {
+        route = previous;
+      } else {
+        const { thread } = await client.request<ThreadReadResponse>("thread/read",
+          { threadId: params.threadId, includeTurns: false }, SYNC_REQUEST_TIMEOUT_MS);
+        if (thread.id !== params.threadId) throw new Error("App Server 返回了不同的任务 ID，未恢复会话。");
+        // Rejoining a loaded thread can silently ignore config overrides.
+        if (thread.modelProvider === BUILT_IN_CODEX_PROVIDER_ID && thread.status?.type !== "notLoaded") {
+          throw new Error("原线程仍处于加载状态，无法确认 Provider 路由，请重新选择 Provider。");
+        }
+        route = await this.createRoute(input.modelProvider, thread);
+      }
+    } else if (method !== "thread/resume" && !input.ephemeral) {
+      route = await this.createRoute(input.modelProvider);
+    }
+    try {
+      const response = await this.requestThread(client, method, params, route);
+      if (method === "thread/resume" && response.thread.id !== params.threadId) {
+        throw new Error("App Server 返回了不同的任务 ID，未恢复会话。");
+      }
+      if (route && this.attachedClient !== client) throw new Error("App Server 连接已变化，请重试。");
+      this.commitRoute(id, route);
+      return response;
+    } catch (error) {
+      if (route !== previous) route?.dispose();
+      throw error;
+    }
+  }
+
   private async createSessionNow(input: CreateRuntimeSessionInput): Promise<RuntimeSession> {
     const client = await this.client();
-    const response = await client.request<ThreadResponse>("thread/start", {
+    const response = await this.openSessionThread(client, "thread/start", input, {
       cwd: input.cwd,
       ...(input.ephemeral ? { ephemeral: true } : {}),
       model: input.model,
@@ -260,7 +368,7 @@ export class CodexRuntime implements AgentRuntime {
       threadSource: "user",
       ...threadLifecycleParams(input),
       ...permissionParams(input.permissionMode),
-    }, SESSION_REQUEST_TIMEOUT_MS);
+    });
     if (input.ephemeral && response.thread.ephemeral !== true) {
       await this.unsubscribeThread(client, response.thread.id);
       throw new Error("当前 App Server 未确认临时对话，未发送消息。");
@@ -298,8 +406,13 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   private async resumeSessionNow(input: ResumeRuntimeSessionInput): Promise<RuntimeSession> {
+    const current = this.sessions.get(input.localSessionId);
+    if (current && this.subagents.get(input.localSessionId)?.waiting) {
+      if (current.remoteSessionId === input.remoteSessionId) return current;
+      throw new Error("正在等待子代理结束，无法替换会话。");
+    }
     const client = await this.client();
-    const response = await client.request<ThreadResponse>("thread/resume", {
+    const response = await this.openSessionThread(client, "thread/resume", input, {
       threadId: input.remoteSessionId,
       excludeTurns: true,
       cwd: input.cwd,
@@ -307,8 +420,7 @@ export class CodexRuntime implements AgentRuntime {
       ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}),
       ...threadLifecycleParams(input),
       ...permissionParams(input.permissionMode),
-    }, SESSION_REQUEST_TIMEOUT_MS);
-    if (response.thread.id !== input.remoteSessionId) throw new Error("App Server 返回了不同的任务 ID，未恢复会话。");
+    });
     const reasoningEffort = await this.resolveReasoningEffort(input, response);
     const session = this.makeSession(input, response, reasoningEffort);
     try {
@@ -338,10 +450,10 @@ export class CodexRuntime implements AgentRuntime {
       ...threadLifecycleParams(input),
       ...permissionParams(input.permissionMode),
     };
-    const response = await client.request<ThreadResponse>("thread/fork", {
+    const response = await this.openSessionThread(client, "thread/fork", input, {
       ...forkParams,
       excludeTurns: true,
-    }, FORK_REQUEST_TIMEOUT_MS);
+    });
     const requestedTitle = normalizeTaskTitle(input.title);
     if (requestedTitle) {
       await client.request("thread/name/set", {
@@ -397,6 +509,7 @@ export class CodexRuntime implements AgentRuntime {
 
   private async startTurnNow(sessionId: string, prompt: RuntimePrompt, responseContinuation = false): Promise<string> {
     const session = this.requireSession(sessionId);
+    if (this.subagents.get(sessionId)?.waiting) throw new TurnNotSubmittedError("正在等待子代理结束。");
     let { client, sandboxPolicy } = await (async () => {
       try {
         const client = await this.client();
@@ -413,6 +526,8 @@ export class CodexRuntime implements AgentRuntime {
       ...workspaceRootParams(session),
       model: session.model,
       effort: session.reasoningEffort,
+      ...(this.provider.getAgentFamily?.() === "traex" || session.modelBackendVariant
+        ? { modelBackendVariant: session.modelBackendVariant ?? null } : {}),
       ...(typeof prompt !== "string" && prompt.collaborationMode ? {
         collaborationMode: {
           mode: prompt.collaborationMode,
@@ -831,6 +946,7 @@ export class CodexRuntime implements AgentRuntime {
 
   async steerTurn(sessionId: string, turnId: string, prompt: RuntimePrompt): Promise<void> {
     const session = this.requireActiveTurn(sessionId, turnId);
+    if (this.subagents.get(sessionId)?.waiting) throw new TurnNotSubmittedError("正在等待子代理结束。");
     await (await this.client()).request("turn/steer", {
       threadId: session.remoteSessionId,
       expectedTurnId: turnId,
@@ -845,6 +961,11 @@ export class CodexRuntime implements AgentRuntime {
 
   async interruptRemoteTurn(remoteSessionId: string, turnId: string, sessionId?: string): Promise<void> {
     for (const session of this.sessions.values()) {
+      if (session.remoteSessionId === remoteSessionId && session.activeTurnId === turnId
+        && this.subagents.get(session.localSessionId)?.waiting) {
+        this.supersedeTurn(session, turnId);
+        return;
+      }
       if (session.remoteSessionId === remoteSessionId) session.planContinuationTurnId = undefined;
     }
     for (const pending of this.modeChanges.values()) {
@@ -898,7 +1019,7 @@ export class CodexRuntime implements AgentRuntime {
       this.logger.info({ remoteSessionId }, "Released an empty App Server task without a materialized rollout.");
     }
     for (const [localSessionId, session] of this.sessions) {
-      if (session.remoteSessionId === remoteSessionId) this.sessions.delete(localSessionId);
+      if (session.remoteSessionId === remoteSessionId) this.forgetSession(localSessionId);
     }
   }
 
@@ -992,10 +1113,11 @@ export class CodexRuntime implements AgentRuntime {
     return response.cleared;
   }
 
-  async setModel(sessionId: string, model: string): Promise<void> {
+  async setModel(sessionId: string, model: string, modelBackendVariant?: string): Promise<void> {
     await this.runSessionOperation(sessionId, async () => {
       const session = this.requireSession(sessionId);
       session.model = model;
+      session.modelBackendVariant = modelBackendVariant;
       session.responseFailureTurnId = undefined;
     });
   }
@@ -1057,42 +1179,46 @@ export class CodexRuntime implements AgentRuntime {
     const previous = { ...session };
     const restoreProvider = previous.modelProvider?.trim()
       || (metadata.thread.id === previous.remoteSessionId ? metadata.thread.modelProvider?.trim() : undefined);
+    const route = await this.createRoute(settings.modelProvider, metadata.thread);
     let detached = false;
     let resumeRequested = false;
     try {
       const params = {
         cwd: session.cwd, modelProvider: settings.modelProvider, model: settings.model,
-        ...threadLifecycleParams(session), ...permissionParams(settings.permissionMode),
+        ...threadLifecycleParams({ ...session, modelBackendVariant: settings.modelBackendVariant }), ...permissionParams(settings.permissionMode),
       };
       await this.detachThreadForSettings(client, session, () => { detached = true; });
       resumeRequested = true;
-      const response = await client.request<ThreadResponse>("thread/resume", {
+      const response = await this.requestThread(client, "thread/resume", {
         ...params, threadId: session.remoteSessionId, excludeTurns: true,
-      }, SESSION_REQUEST_TIMEOUT_MS);
+      }, route);
       assertProviderSettingsApplied(response, settings);
       if (response.thread.id !== session.remoteSessionId) {
         throw new Error("App Server 返回了不同的任务 ID，未保存设置。");
       }
-      const candidate = { ...session, ...settings,
+      const candidate = { ...session, ...settings, modelBackendVariant: settings.modelBackendVariant,
         workspaceSandboxPolicy: workspaceSandboxFromResponse(response.sandbox),
         needsResume: false, settingsRecoveryError: undefined };
       await persist?.(candidate);
-      Object.assign(session, settings);
+      if (this.attachedClient === client) this.commitRoute(sessionId, route);
+      else route?.dispose();
+      Object.assign(session, settings, { modelBackendVariant: settings.modelBackendVariant });
       session.workspaceSandboxPolicy = candidate.workspaceSandboxPolicy;
       session.needsResume = this.attachedClient !== client;
       session.settingsRecoveryError = undefined;
     } catch (error) {
+      route?.dispose();
       let recovery = "原任务设置未更改。";
       if (detached) {
         try {
           if (!restoreProvider) throw new Error("无法确认切换前的 Provider，不能验证原设置已恢复。");
           client = await this.client();
           if (resumeRequested) await this.detachThreadForSettings(client, previous);
-          const restored = await client.request<ThreadResponse>("thread/resume", {
+          const restored = await this.openSessionThread(client, "thread/resume", { ...previous, modelProvider: restoreProvider }, {
             threadId: previous.remoteSessionId, excludeTurns: true, cwd: previous.cwd,
             modelProvider: restoreProvider, model: previous.model,
             ...threadLifecycleParams(previous), ...permissionParams(previous.permissionMode),
-          }, SESSION_REQUEST_TIMEOUT_MS);
+          });
           assertProviderSettingsApplied(restored, {
             modelProvider: restoreProvider, model: previous.model,
           });
@@ -1139,13 +1265,14 @@ export class CodexRuntime implements AgentRuntime {
     persist?: (session: RuntimeSession, replacement?: RuntimeSettingsReplacement) => Promise<void>,
   ): Promise<RuntimeSession> {
     const oldId = session.remoteSessionId;
+    const route = await this.createRoute(settings.modelProvider);
     let replacementId: string | undefined;
     try {
       // Keep the original attachment until target verification and persistence both succeed.
-      const response = await client.request<ThreadResponse>("thread/start", {
+      const response = await this.requestThread(client, "thread/start", {
         cwd: session.cwd, modelProvider: settings.modelProvider, model: settings.model, threadSource: "user",
-        ...threadLifecycleParams(session), ...permissionParams(settings.permissionMode),
-      }, SESSION_REQUEST_TIMEOUT_MS);
+        ...threadLifecycleParams({ ...session, modelBackendVariant: settings.modelBackendVariant }), ...permissionParams(settings.permissionMode),
+      }, route);
       if (!response.thread.id || response.thread.id === oldId) throw new Error("App Server 未创建独立的空任务，未保存设置。");
       replacementId = response.thread.id;
       assertProviderSettingsApplied(response, settings);
@@ -1160,10 +1287,13 @@ export class CodexRuntime implements AgentRuntime {
       }, response, settings.reasoningEffort);
       candidate.title = session.title;
       await persist?.(candidate, { emptyRemoteSessionId: oldId });
+      if (this.attachedClient === client) this.commitRoute(session.localSessionId, route);
+      else route?.dispose();
       Object.assign(session, candidate, {
         needsResume: this.attachedClient !== client, settingsRecoveryError: undefined, remoteSummary: undefined,
       });
     } catch (error) {
+      route?.dispose();
       if (replacementId) await this.unsubscribeThread(client, replacementId);
       throw new ProviderSwitchError(`Provider 切换失败：${providerSwitchFailure(error)} 原会话和设置已保留。`,
         !session.needsResume && !session.settingsRecoveryError, { cause: error });
@@ -1346,17 +1476,35 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   private async listCatalogModels(): Promise<ModelOption[]> {
-    const response = await (await this.client()).request<{
+    const client = await this.client();
+    if (this.provider.getAgentFamily?.() !== "traex") return this.fetchCatalogModels(client);
+    const cached = this.modelCatalog;
+    if (cached?.client === client && Date.now() < cached.expiresAt) return cached.result;
+    const entry = { client, expiresAt: Infinity, result: this.fetchCatalogModels(client) };
+    this.modelCatalog = entry;
+    try {
+      const models = await entry.result;
+      entry.expiresAt = Date.now() + MODEL_CATALOG_TTL_MS;
+      return models;
+    } catch (error) {
+      if (this.modelCatalog === entry) this.modelCatalog = undefined;
+      throw error;
+    }
+  }
+
+  private async fetchCatalogModels(client: AppServerClient): Promise<ModelOption[]> {
+    const response = await client.request<{
       data: Array<{
         id: string;
         displayName?: string;
         isDefault?: boolean;
         supportedReasoningEfforts?: Array<{ reasoningEffort: string; description?: string }>;
         defaultReasoningEffort?: string;
+        businessMetadata?: unknown;
       }>;
     }>(
       "model/list",
-      {},
+      this.provider.getAgentFamily?.() === "traex" ? { forceRefresh: true } : {},
     );
     return response.data.filter((model) => model.id).map((model) => ({
       id: model.id,
@@ -1367,6 +1515,7 @@ export class CodexRuntime implements AgentRuntime {
         description: option.description,
       })),
       defaultReasoningEffort: model.defaultReasoningEffort,
+      ...modelContextMetadata(model.businessMetadata),
     }));
   }
 
@@ -1447,6 +1596,10 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   close(): void {
+    this.providerProxy.close();
+    this.providerRoutes.clear();
+    for (const tracker of this.subagents.values()) tracker.dispose();
+    this.subagents.clear();
     this.endBackgroundThreads();
     this.unsubscribe?.();
     this.unsubscribeDisconnect?.();
@@ -1467,6 +1620,7 @@ export class CodexRuntime implements AgentRuntime {
 
   private attachClient(client: AppServerClient): void {
     this.unsubscribe?.();
+    this.modelCatalog = undefined;
     this.quota.clear();
     this.released = false;
     this.attachedClient = client;
@@ -1521,6 +1675,17 @@ export class CodexRuntime implements AgentRuntime {
     }
     const mapped = mapCodexNotification(method, params);
     if (!mapped) return;
+    if ((mapped.kind === "turn_started" || mapped.kind === "terminal") && this.subagents.size) {
+      const turn = isRecord(params) && isRecord(params.turn) ? params.turn : undefined;
+      for (const tracker of this.subagents.values()) {
+        tracker.childTurn(mapped.threadId, {
+          id: mapped.turnId, status: mapped.kind === "turn_started" ? "inProgress"
+            : mapped.status === "cancelled" ? "interrupted" : mapped.status,
+          startedAt: typeof turn?.startedAt === "number" ? turn.startedAt : undefined,
+          completedAt: typeof turn?.completedAt === "number" ? turn.completedAt : undefined,
+        });
+      }
+    }
     const session = [...this.sessions.values()].find((candidate) => candidate.remoteSessionId === mapped.threadId);
     if (!session) return;
     if (session.terminalTurnIds.has(mapped.turnId)) {
@@ -1569,6 +1734,11 @@ export class CodexRuntime implements AgentRuntime {
       return;
     }
     const sessionId = session.localSessionId;
+    if (mapped.kind === "subagent_activity" || (mapped.kind === "tool" && mapped.collaboration)) {
+      this.observeCollaboration(session, mapped, Date.now());
+      return;
+    }
+    if (this.subagents.get(sessionId)?.waiting) return;
     if (mapped.kind === "model_queue") {
       this.updateModelQueue(session, mapped.turnId, mapped.queue);
     } else if (mapped.kind === "mode_change_requested") {
@@ -1731,6 +1901,9 @@ export class CodexRuntime implements AgentRuntime {
         delta: mapped.delta,
       });
     } else if (mapped.kind === "terminal") {
+      if (mapped.status === "completed" && isRecord(params) && isRecord(params.turn)) {
+        this.replayCollaborations(session, mapped.turnId, params.turn.items, session.activeTurnStartedAt);
+      }
       for (const activity of mapped.taskNotifications ?? []) {
         this.emit({ type: "progress", sessionId, turnId: mapped.turnId, ...activity, append: false });
       }
@@ -1739,13 +1912,11 @@ export class CodexRuntime implements AgentRuntime {
       }
       session.unphasedMessages.clear();
       session.unphasedFinalMessageId = undefined;
-      session.activeTurnId = undefined;
-      session.activeTurnStartedAt = undefined;
-      session.terminalTurnIds.add(mapped.turnId);
       session.messagePhases.clear();
       session.responseFailureTurnId = mapped.status === "failed" && mapped.error
         && this.provider.getAgentFamily?.() === "codex" && isResponseContinuationError(mapped.error)
         ? mapped.turnId : undefined;
+      if (mapped.status !== "completed") this.clearActiveTurn(session, mapped.turnId);
       if (mapped.status === "cancelled") {
         this.emit({ type: "turn_cancelled", sessionId, turnId: mapped.turnId });
       } else if (mapped.status === "failed") {
@@ -1755,16 +1926,70 @@ export class CodexRuntime implements AgentRuntime {
           appendGeneratedImageMarkdown(session.finalText || mapped.taskNotificationFinalResponse || "", session.generatedImagePaths),
           session.model,
         );
-        this.emit({
-          type: "turn_completed",
-          sessionId,
-          turnId: mapped.turnId,
-          finalResponse,
-          durationMs: mapped.durationMs,
-        });
+        this.completeAfterSubagents(session, mapped.turnId, finalResponse, mapped.durationMs);
       }
       session.generatedImagePaths = [];
     }
+  }
+
+  private observeCollaboration(session: CodexSession, mapped: Extract<MappedCodexNotification, { kind: "tool" | "subagent_activity" }>, since: number): void {
+    const { localSessionId: sessionId } = session;
+    const { turnId } = mapped;
+    let tracker = this.subagents.get(sessionId);
+    if (!tracker) {
+      tracker = new SubagentTracker(turnId, text => this.emit({
+        type: "progress", activityId: "subagents:" + turnId, text, sessionId, turnId, append: false,
+      }), async id => {
+        const client = this.attachedClient;
+        if (client) return (await this.readLatestThreadTurns(client, id, "summary"))[0];
+      });
+      this.subagents.set(sessionId, tracker);
+    }
+    if (mapped.kind === "subagent_activity") {
+      tracker.activity(mapped.agentThreadId, mapped.activity, since, mapped.eventId);
+    } else if (mapped.collaboration && tracker.observe(mapped.tool, mapped.collaboration, since)) {
+      if (mapped.phase === "started") {
+        this.clearPlanContinuation(session, turnId);
+        session.unphasedFinalMessageId = undefined;
+      }
+      this.emit({ type: mapped.phase === "started" ? "tool_started" : "tool_updated", sessionId, turnId, tool: mapped.tool });
+    }
+  }
+
+  private replayCollaborations(session: CodexSession, turnId: string, items: unknown, startedAt?: number): void {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (item?.type !== "collabAgentToolCall" && item?.type !== "subAgentActivity") continue;
+      const mapped = mapCodexNotification("item/completed", { threadId: session.remoteSessionId, turnId, item });
+      if (mapped?.kind === "tool" || mapped?.kind === "subagent_activity") {
+        this.observeCollaboration(session, mapped, startedAt ?? Date.now());
+      }
+    }
+  }
+
+  private clearActiveTurn(session: CodexSession, turnId: string): void {
+    session.activeTurnId = undefined;
+    session.activeTurnStartedAt = undefined;
+    session.terminalTurnIds.add(turnId);
+  }
+
+  private completeAfterSubagents(session: CodexSession, turnId: string, finalResponse: string, durationMs?: number): void {
+    const sessionId = session.localSessionId;
+    const tracker = this.subagents.get(sessionId);
+    const endedAt = Date.now();
+    const finish = (outcome: "completed" | "failed" | "unknown", extraMs = 0) => {
+      if (this.sessions.get(sessionId) !== session || session.activeTurnId !== turnId) return;
+      this.clearActiveTurn(session, turnId);
+      if (outcome === "unknown") {
+        this.emit({ type: "turn_status_unknown", sessionId, turnId, message: "无法确认子代理的执行结果，请检查子代理状态。" });
+      } else if (outcome === "failed") {
+        this.emit({ type: "turn_failed", sessionId, turnId, message: "子代理执行失败或已中断。" });
+      } else {
+        this.emit({ type: "turn_completed", sessionId, turnId, finalResponse,
+          durationMs: durationMs === undefined ? undefined : durationMs + extraMs });
+      }
+    };
+    if (!tracker?.wait(outcome => finish(outcome, Math.max(0, Date.now() - endedAt)))) finish("completed");
   }
 
   private handleApproval(params: unknown, id: string | number): Promise<{ decision: ApprovalDecision }> {
@@ -1818,8 +2043,8 @@ export class CodexRuntime implements AgentRuntime {
     if (response.reasoningEffort) return response.reasoningEffort;
     const model = input.model ?? response.model;
     const models = await this.listModels(input.modelProvider ?? response.modelProvider, model);
-    return models.find((item) => item.id === model)?.defaultReasoningEffort
-      ?? models.find((item) => item.isDefault)?.defaultReasoningEffort;
+    const selected = models.find((item) => item.id === model) ?? models.find((item) => item.isDefault);
+    return selected ? modelWithContext(selected, input.modelBackendVariant).defaultReasoningEffort : undefined;
   }
 
   private async ensureSessionResumed(session: CodexSession, client: AppServerClient): Promise<void> {
@@ -1831,7 +2056,7 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   private async resumeAppServerSession(session: CodexSession, client: AppServerClient): Promise<void> {
-    const response = await client.request<ThreadResponse>("thread/resume", {
+    const response = await this.openSessionThread(client, "thread/resume", session, {
       threadId: session.remoteSessionId,
       excludeTurns: true,
       cwd: session.cwd,
@@ -1839,8 +2064,7 @@ export class CodexRuntime implements AgentRuntime {
       ...(session.modelProvider ? { modelProvider: session.modelProvider } : {}),
       ...threadLifecycleParams(session),
       ...permissionParams(session.permissionMode),
-    }, SESSION_REQUEST_TIMEOUT_MS);
-    if (response.thread.id !== session.remoteSessionId) throw new Error("App Server 返回了不同的任务 ID，未恢复会话。");
+    });
     assertProviderSettingsApplied(response, { modelProvider: session.modelProvider });
     session.workspaceSandboxPolicy = workspaceSandboxFromResponse(response.sandbox);
     session.rolloutPath = stringValue(response.thread.path)?.trim() || session.rolloutPath;
@@ -1863,7 +2087,7 @@ export class CodexRuntime implements AgentRuntime {
   private async synchronizeSessionNow(sessionId: string): Promise<RuntimeSession> {
     const session = this.requireSession(sessionId);
     // Ephemeral threads have no rollout to reconcile. Their live notifications are authoritative.
-    if (session.ephemeral) return session;
+    if (session.ephemeral || this.subagents.get(sessionId)?.waiting) return session;
     const client = await this.client();
     const response = await client.request<ThreadReadResponse>(
       "thread/read",
@@ -1877,6 +2101,7 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   private reconcileThreadSnapshot(session: CodexSession, thread: ThreadReadResponse["thread"]): void {
+    if (this.subagents.get(session.localSessionId)?.waiting) return;
     session.rolloutPath = stringValue(thread.path)?.trim() || session.rolloutPath;
     const turns = Array.isArray(thread.turns) ? thread.turns : [];
     const latest = turns.at(-1);
@@ -1933,6 +2158,7 @@ export class CodexRuntime implements AgentRuntime {
     }
     session.activeTurnId = turnId;
     session.modelQueue = undefined;
+    session.providerQueues = undefined;
     session.responseFailureTurnId = undefined;
     session.activeTurnStartedAt = startedAt;
     session.planContinuationTurnId = undefined;
@@ -1946,6 +2172,10 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   private supersedeTurn(session: CodexSession, turnId: string): void {
+    if (this.subagents.get(session.localSessionId)?.waiting) {
+      this.emit({ type: "progress", sessionId: session.localSessionId, turnId, activityId: "subagents:" + turnId,
+        text: "已停止等待，子代理可能仍在执行。", append: false });
+    }
     if (session.activeTurnId === turnId) {
       session.activeTurnId = undefined;
       session.activeTurnStartedAt = undefined;
@@ -1957,6 +2187,9 @@ export class CodexRuntime implements AgentRuntime {
 
   private finishSnapshotTurn(session: CodexSession, turn: CodexTurnSnapshot): void {
     if (session.activeTurnId !== turn.id) return;
+    if (turn.status === "completed") {
+      this.replayCollaborations(session, turn.id, turn.items, remoteTurnStartedAt(turn) ?? session.activeTurnStartedAt);
+    }
     for (const activity of readTaskNotifications(turn.items)) {
       this.emit({ type: "progress", sessionId: session.localSessionId, turnId: turn.id, ...activity, append: false });
     }
@@ -1967,9 +2200,7 @@ export class CodexRuntime implements AgentRuntime {
     }
     session.unphasedMessages.clear();
     session.unphasedFinalMessageId = undefined;
-    session.activeTurnId = undefined;
-    session.activeTurnStartedAt = undefined;
-    session.terminalTurnIds.add(turn.id);
+    if (turn.status !== "completed") this.clearActiveTurn(session, turn.id);
     session.messagePhases.clear();
     const failure = formatCodexError(turn.error);
     session.responseFailureTurnId = turn.status === "failed" && failure
@@ -2000,13 +2231,7 @@ export class CodexRuntime implements AgentRuntime {
     );
     session.finalText = finalResponse;
     session.generatedImagePaths = [];
-    this.emit({
-      type: "turn_completed",
-      sessionId: session.localSessionId,
-      turnId: turn.id,
-      finalResponse,
-      durationMs: turn.durationMs ?? undefined,
-    });
+    this.completeAfterSubagents(session, turn.id, finalResponse, turn.durationMs ?? undefined);
   }
 
   private makeSession(
@@ -2028,6 +2253,8 @@ export class CodexRuntime implements AgentRuntime {
         ?? normalizeTaskTitle(response.thread.preview),
       modelProvider: input.modelProvider ?? response.modelProvider,
       model: input.model ?? response.model,
+      modelBackendVariant: Object.hasOwn(input, "modelBackendVariant")
+        ? input.modelBackendVariant : response.modelBackendVariant ?? undefined,
       reasoningEffort,
       permissionMode: input.permissionMode,
       activeTurnId: "activeTurnId" in input ? input.activeTurnId : undefined,
@@ -2094,7 +2321,7 @@ export class CodexRuntime implements AgentRuntime {
 
   private updateModelQueue(
     session: CodexSession, turnId: string, queue: ModelQueueStatus,
-    source: RuntimeEvent["type"] | "queue/status" = "queue/status",
+    source: RuntimeEvent["type"] | "queue/status" | "bridge/queue" | "bridge/output" | "bridge/disconnected" = "queue/status",
   ): void {
     const previous = session.modelQueue;
     const changed = previous?.state !== queue.state || previous?.position !== queue.position
@@ -2105,14 +2332,24 @@ export class CodexRuntime implements AgentRuntime {
       sessionId: session.localSessionId, turnId, state: queue.state, source,
       position: queue.position, operation: queue.operation,
     }, "App Server model queue status changed.");
-    const reason = source === "queue/status" ? undefined : source === "turn_status_unknown" ? "disconnected"
+    const reason = source === "queue/status" || source === "bridge/queue" ? undefined
+      : source === "turn_status_unknown" || source === "bridge/disconnected" ? "disconnected"
       : source === "turn_completed" || source === "turn_cancelled" || source === "turn_failed" ? "turn_ended" : "output";
     this.emit({ type: "model_queue_updated", sessionId: session.localSessionId, turnId, queue, timestampMs: Date.now(), reason });
   }
 
   private emit(event: RuntimeEvent): void {
     const session = this.sessions.get(event.sessionId);
-    if (session?.modelQueue && session.modelQueue.state !== "ready" && (
+    if (event.type === "turn_completed" || event.type === "turn_cancelled" || event.type === "turn_failed"
+        || event.type === "turn_status_unknown") {
+      session?.providerQueues?.clear();
+      const tracker = this.subagents.get(event.sessionId);
+      if (tracker?.turnId === event.turnId) {
+        tracker.dispose();
+        this.subagents.delete(event.sessionId);
+      }
+    }
+    if (session?.modelQueue && !session.providerQueues?.size && session.modelQueue.state !== "ready" && (
       event.type === "agent_text_delta" && event.text.trim().length > 0
       || event.type === "progress" && event.severity !== "warning"
         && !event.activityId?.startsWith(TASK_NOTIFICATION_ACTIVITY_PREFIX) && event.text.trim().length > 0
@@ -2165,6 +2402,9 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   private handleDisconnect(error: Error, intentionalRelease = false): void {
+    for (const route of this.providerRoutes.values()) route.dispose();
+    this.providerRoutes.clear();
+    this.modelCatalog = undefined;
     this.endBackgroundThreads();
     if (intentionalRelease) this.released = true;
     this.quota.clear();
@@ -2205,6 +2445,7 @@ interface ThreadResponse {
   thread: { id: string; name?: string | null; preview?: string; path?: string | null; ephemeral?: boolean };
   modelProvider?: string;
   model?: string;
+  modelBackendVariant?: string | null;
   reasoningEffort?: string | null;
   sandbox?: unknown;
 }
@@ -2226,6 +2467,7 @@ interface ThreadTurnsListResponse {
 interface CodexThreadSnapshot {
   id: string;
   model?: string | null;
+  modelBackendVariant?: string | null;
   reasoningEffort?: string | null;
   name?: string | null;
   preview?: string;
@@ -2287,9 +2529,14 @@ function workspaceRootParams({ runtimeWorkspaceRoots }: Pick<CreateRuntimeSessio
   return runtimeWorkspaceRoots?.length ? { runtimeWorkspaceRoots } : {};
 }
 
-function threadLifecycleParams(input: Pick<CreateRuntimeSessionInput, "cwd" | "runtimeWorkspaceRoots">) {
+function threadLifecycleParams(input: Pick<CreateRuntimeSessionInput, "cwd" | "runtimeWorkspaceRoots" | "modelBackendVariant">) {
+  const config = input.modelBackendVariant ? { config: { model_backend_variant: input.modelBackendVariant } } : {};
   const projectless = detectProjectlessWorkspace(input.cwd);
-  if (!projectless) return { ...workspaceRootParams(input), developerInstructions: WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS };
+  const developerInstructions = WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS + "\n\n"
+    + "When delegating work to subagents, wait for every dispatched task, including retries and follow-up inputs, "
+    + "to finish before giving a final answer. A submission receipt or wait timeout is not a result. "
+    + "Check the outcome and report failures accurately.";
+  if (!projectless) return { ...config, ...workspaceRootParams(input), developerInstructions };
   const projectlessInstructions = [
     "### Projectless Chat",
     "This projectless thread starts in a generated directory under the user's Documents/Codex folder.",
@@ -2299,8 +2546,9 @@ function threadLifecycleParams(input: Pick<CreateRuntimeSessionInput, "cwd" | "r
     "Do not write directly in the home directory unless the user explicitly asks.",
   ].join("\n");
   return {
+    ...config,
     ...workspaceRootParams(input),
-    developerInstructions: `${WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS}\n\n${projectlessInstructions}`,
+    developerInstructions: `${developerInstructions}\n\n${projectlessInstructions}`,
   };
 }
 
@@ -2324,7 +2572,9 @@ function fallbackProviderModel(
   if (!id) return undefined;
   const catalogModel = catalog.find((model) => model.id === id);
   return {
-    ...(catalogModel ?? { id, supportedReasoningEfforts: [] }),
+    displayName: catalogModel?.displayName,
+    supportedReasoningEfforts: catalogModel?.supportedReasoningEfforts ?? [],
+    defaultReasoningEffort: catalogModel?.defaultReasoningEffort,
     id,
     isDefault: true,
   };
@@ -2437,6 +2687,8 @@ function remoteSessionSummary(thread: CodexThreadSnapshot): RemoteSessionSummary
     source: codexSourceLabel(thread.source),
     status,
     modelProvider: thread.modelProvider,
+    model: thread.model ?? undefined,
+    modelBackendVariant: thread.modelBackendVariant ?? undefined,
     createdAt: thread.createdAt,
     updatedAt: thread.updatedAt,
     recencyAt: thread.recencyAt ?? undefined,

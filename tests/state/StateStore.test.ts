@@ -8,12 +8,62 @@ import { StateStore } from "../../src/state/StateStore.js";
 const tempDirectories: string[] = [];
 const stores: StateStore[] = [];
 
+test("retains a context variant across reopen and unrelated updates, with explicit clearing", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-model-context-"));
+  tempDirectories.push(directory);
+  const file = path.join(directory, "state.sqlite"), initial = new StateStore(file);
+  initial.createSession({ localSessionId: "context", contextKey: "workspace:context", agentName: "traex", cwd: directory, status: "ready" });
+  initial.updateRuntimeSession("context", { model: "model", modelBackendVariant: "model__max" });
+  initial.close();
+  const reopened = new StateStore(file); stores.push(reopened);
+  expect(reopened.getSession("context")?.modelBackendVariant).toBe("model__max");
+  reopened.updateRuntimeSession("context", { title: "Renamed" });
+  expect(reopened.getSession("context")?.modelBackendVariant).toBe("model__max");
+  reopened.updateRuntimeSession("context", { model: "plain", modelBackendVariant: null });
+  expect(reopened.getSession("context")?.modelBackendVariant).toBeUndefined();
+});
+
 afterEach(() => {
   for (const store of stores.splice(0)) {
     store.close();
   }
   for (const directory of tempDirectories.splice(0)) {
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test.each(["cancelled", "failed", "missing", "other-task", "self", "user"] as const)("repairs only a recorded restart continuation with a valid %s source on reopen", scenario => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-recovery-lineage-"));
+  tempDirectories.push(directory);
+  const file = path.join(directory,"state.sqlite"), initial = new StateStore(file);
+  const repaired = scenario === "cancelled" || scenario === "failed";
+  try {
+    for (const [id,owner,context,startedAt] of [
+      ["early","task","workspace:task",1], ["recent","task","chat_id:group",2],
+      ["interrupted",scenario === "other-task" ? "other" : "task","chat_id:group",3],
+      ["continuation","task","chat_id:group",4],
+    ] as const) {
+      if (id === "interrupted" && scenario === "missing") continue;
+      initial.saveTurnSnapshot(id,owner,{turnId:id,startedAt,status:id === "interrupted" ? scenario : "completed",prompt:id},context);
+    }
+    initial.saveTurnParent("early","task",null);
+    initial.saveTurnParent("recent","task","early");
+    initial.saveTurnParent("interrupted",scenario === "other-task" ? "other" : "task","recent");
+    initial.saveTurnParent("continuation","task","early");
+    const submission = initial.provenance.recordSubmission({attemptId:"recovery",localSessionId:"task",
+      trigger:scenario === "user" ? "user" : "recovery_continuation",
+      parentSourceTurnId:scenario === "self" ? "continuation" : "interrupted",
+      settings:{agentName:"traex",cwd:directory,permissionMode:"auto"}});
+    initial.provenance.bindTurn(submission.submissionId,"continuation");
+  } finally { initial.close(); }
+  for (let reopen = 0; reopen < 2; reopen++) {
+    const store = new StateStore(file);
+    try {
+      expect(store.getTurnParent("continuation","task")).toBe(repaired ? "interrupted" : "early");
+      expect(store.workspaceTurnPage("task","continuation").ids).toEqual(repaired
+        ? ["continuation","interrupted","recent","early"] : ["continuation","early"]);
+      expect(store.getTurnSnapshot("recent")).toMatchObject({prompt:"recent",startedAt:2,status:"completed"});
+    } finally { store.close(); }
   }
 });
 

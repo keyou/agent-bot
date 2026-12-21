@@ -1,4 +1,5 @@
 import { ProtocolLineWarning } from "../utils/ProtocolLineWarning.js";
+import { redactProviderRoute } from "./ProviderSwitch.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import type { Logger } from "pino";
@@ -151,7 +152,7 @@ export class AppServerConnection {
       pending.reject(new AppServerRequestError(
         pending.method,
         message.error.code,
-        message.error.message,
+        redactProviderRoute(message.error.message),
         message.error.data,
       ));
     } else {

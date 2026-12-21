@@ -3,6 +3,10 @@ import type { RuntimeExecutionSettings } from "../runtime/types.js";
 export const PROVIDER_SWITCH_BUSY = "当前任务正在执行，暂时不能切换 Provider。请等待任务完成，或停止任务后重试。";
 export const PROVIDER_SWITCH_EMPTY = "无法确认此会话不包含历史、分支或 Goal，未替换任务。请检查原会话状态后重试。";
 
+export function redactProviderRoute(text: string): string {
+  return text.replace(/\/r\/[0-9a-f]{48}\/v1\b/giu, "/r/[redacted]/v1");
+}
+
 export class ProviderSwitchError extends Error {
   constructor(message: string, readonly previousSettingsRestored: boolean, options?: ErrorOptions) {
     super(message, options);

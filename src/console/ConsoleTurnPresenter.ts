@@ -1,51 +1,52 @@
 import type { AgentEvent } from "../runtime/types.js";
 import type { FeishuOutbound } from "../feishu/types.js";
-import type { TurnPresenter } from "../presentation/OutboundRouter.js";
+import { TurnStateService, type TurnStateOptions, type TurnStateStore } from "../application/TurnStateService.js";
 
-export class ConsoleTurnPresenter implements TurnPresenter {
+export class ConsoleTurnPresenter extends TurnStateService {
   private readonly contexts = new Map<string, string>();
   private readonly agentLabels = new Map<string, string>();
   private readonly delivered = new Set<string>();
 
-  constructor(private readonly outbound: FeishuOutbound) {}
+  constructor(private readonly outbound: FeishuOutbound, store: TurnStateStore, options: TurnStateOptions = {}) {
+    super(store, options);
+  }
 
-  registerSession(
+  override registerSession(
     sessionId: string,
     contextKey: string,
-    _taskTitle?: string,
-    _projectCwd?: string,
+    taskTitle?: string,
+    projectCwd?: string,
     agentLabel?: string,
-    _model?: string,
+    model?: string,
+    modelProvider?: string,
+    reasoningEffort?: string,
   ): void {
+    super.registerSession(sessionId, contextKey, taskTitle, projectCwd, agentLabel, model, modelProvider, reasoningEffort);
     this.contexts.set(sessionId, contextKey);
     if (agentLabel) this.agentLabels.set(sessionId, agentLabel);
   }
 
-  updateSessionModel(): void {}
-
-  updateSessionTitle(): void {}
-
-  unregisterSession(sessionId: string): void {
+  override unregisterSession(sessionId: string): void {
+    super.unregisterSession(sessionId);
     this.contexts.delete(sessionId);
     this.agentLabels.delete(sessionId);
   }
 
-  async startPendingTurn(sessionId: string, contextKey: string): Promise<string | undefined> {
-    await this.outbound.sendText(contextKey, `Connecting to ${this.agentLabel(sessionId)}...`);
-    return undefined;
+  override async startPendingTurn(...args: Parameters<TurnStateService["startPendingTurn"]>): Promise<string | undefined> {
+    const id = await super.startPendingTurn(...args);
+    await this.outbound.sendText(args[1], `Connecting to ${this.agentLabel(args[0])}...`);
+    return id;
   }
 
-  async failPendingTurn(sessionId: string, message: string): Promise<boolean> {
+  override async failPendingTurn(sessionId: string, message: string): Promise<boolean> {
+    await super.failPendingTurn(sessionId, message);
     const contextKey = this.contexts.get(sessionId);
     if (contextKey) await this.outbound.sendText(contextKey, `${this.agentLabel(sessionId)} failed to start: ${message}`);
     return false;
   }
 
-  async interruptTurnForRecovery(): Promise<void> {}
-
-  async appendSteerMessage(): Promise<void> {}
-
-  async onEvent(event: AgentEvent): Promise<void> {
+  override async onEvent(event: AgentEvent): Promise<void> {
+    await super.onEvent(event);
     const contextKey = this.contexts.get(event.sessionId);
     if (!contextKey) return;
     if (event.type === "turn_started") {
@@ -55,7 +56,7 @@ export class ConsoleTurnPresenter implements TurnPresenter {
     } else if (event.type === "tool_started") {
       await this.outbound.sendText(contextKey, `> ${event.tool.title}`);
     } else if (event.type === "approval_requested") {
-      await this.outbound.sendText(contextKey, `Approval required: ${event.request.title}. Use Feishu's Permission settings card.`);
+      await this.outbound.sendText(contextKey, `Approval required: ${event.request.title}. Open Workspace to respond.`);
     } else if (event.type === "turn_completed" && !this.delivered.has(event.turnId)) {
       this.delivered.add(event.turnId);
       await this.outbound.sendMarkdown(contextKey, event.finalResponse || "(completed without text)");
@@ -68,17 +69,13 @@ export class ConsoleTurnPresenter implements TurnPresenter {
     }
   }
 
-  async showDetails(contextKey: string, turnId: string): Promise<void> {
-    await this.outbound.sendText(contextKey, `Turn details are available in Feishu (${turnId}).`);
+  override async showDetails(contextKey: string, turnId: string): Promise<void> {
+    await this.outbound.sendText(contextKey, `Turn details: ${this.getTurnPreviewUrl(turnId) ?? turnId}`);
   }
 
-  async showActivityPage(contextKey: string, turnId: string): Promise<void> {
-    await this.outbound.sendText(contextKey, `Turn activity pages are available in Feishu (${turnId}).`);
+  override async showActivityPage(contextKey: string, turnId: string): Promise<void> {
+    await this.showDetails(contextKey, turnId);
   }
-
-  async resumeDelivery(): Promise<void> {}
-
-  async flushAll(): Promise<void> {}
 
   private agentLabel(sessionId: string): string {
     return this.agentLabels.get(sessionId) ?? "Agent";

@@ -310,4 +310,36 @@ export const migrations = [
     completed_at INTEGER NOT NULL,
     PRIMARY KEY (local_session_id, owner_id)
   );`,
+  `CREATE TABLE IF NOT EXISTS local_profile (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    id TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS profile_identity_bindings (
+    provider TEXT NOT NULL, subject TEXT NOT NULL, profile_id TEXT NOT NULL REFERENCES local_profile(id),
+    PRIMARY KEY (provider, subject)
+  );`,
+  `CREATE TABLE IF NOT EXISTS approval_decisions (
+    session_id TEXT NOT NULL REFERENCES sessions(local_session_id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL, request_id TEXT NOT NULL, decision TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'complete', 'unknown')), updated_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, turn_id, request_id)
+  );`,
+  // Restart continuations have an explicit source; a context-scoped fallback could skip newer history.
+  `UPDATE turn_parent_links AS links
+    SET parent_turn_id = provenance.parent_source_turn_id
+    FROM execution_provenance AS provenance
+    JOIN turn_snapshots AS continuation ON continuation.turn_id = provenance.turn_id
+      AND continuation.local_session_id = provenance.local_session_id
+    JOIN turn_snapshots AS source ON source.turn_id = provenance.parent_source_turn_id
+      AND source.local_session_id = provenance.local_session_id
+    WHERE provenance.trigger = 'recovery_continuation'
+      AND provenance.turn_id <> provenance.parent_source_turn_id
+      AND links.turn_id = provenance.turn_id AND links.local_session_id = provenance.local_session_id
+      AND links.parent_turn_id IS NOT provenance.parent_source_turn_id
+      AND provenance.rowid = (SELECT max(latest.rowid) FROM execution_provenance latest
+        WHERE latest.turn_id = provenance.turn_id AND latest.local_session_id = provenance.local_session_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_fork_source_by_session
+    ON audit_events(json_extract(payload_json, '$.forkedLocalSessionId'), id DESC)
+    WHERE event_type IN ('session_forked', 'thread_forked');`,
 ] as const;

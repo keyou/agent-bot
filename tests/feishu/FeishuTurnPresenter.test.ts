@@ -931,6 +931,8 @@ describe("FeishuTurnPresenter", () => {
     expect(store.getTurnSnapshot(pendingId!)).toMatchObject({prompt:"Check this image",promptImagePaths:images,promptRequestId:request});
     const starting = presenter.onEvent({ type:"turn_started",sessionId:"s1",turnId:"turn_1",startedAt:Date.now() });
     expect(store.getTurnSnapshot("turn_1")).toMatchObject({status:"running",promptImagePaths:images,promptRequestId:request});
+    await presenter.appendSteerMessage("s1", "turn_1", "Also inspect the caption", "workspace:steer");
+    expect(JSON.stringify(store.getTurnSnapshot("turn_1"))).toContain("Also inspect the caption");
     failCard(new Error("Feishu card unavailable"));
     await starting;
     await presenter.onEvent(completed("The result is saved."));
@@ -1534,13 +1536,39 @@ describe("FeishuTurnPresenter", () => {
     expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
   });
 
-  test("sends the final answer but does not finalize reactions when the terminal card update fails permanently", async () => {
+  test("sends the final answer and clears the running reaction even when the terminal card update fails permanently", async () => {
     const { presenter, outbound } = createFixture();
     (outbound.updateInteractiveCard as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("bad card"));
     await presenter.onEvent({ type: "turn_started", sessionId: "s1", turnId: "turn_1", startedAt: Date.now() - 1_000 });
     await expect(presenter.onEvent(completed())).rejects.toThrow("bad card");
     expect(outbound.sendMarkdown).toHaveBeenCalledOnce();
-    expect(outbound.deleteReaction).not.toHaveBeenCalled();
+    expect(outbound.deleteReaction).toHaveBeenCalledWith("progress_1", "reaction_1");
+  });
+
+  test.each([230028, 230099])("preserves terminal status on the same card when detailed content is rejected (%i)", async code => {
+    const { presenter, outbound, store } = createFixture();
+    await presenter.onEvent({ type: "turn_started", sessionId: "s1", turnId: "turn_1", startedAt: Date.now() - 1_000 });
+    vi.mocked(outbound.updateInteractiveCard).mockRejectedValueOnce(Object.assign(new Error("content rejected"), { code }));
+    await expect(presenter.onEvent(completed())).resolves.toBeUndefined();
+    const card = vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1);
+    expect(card?.[0]).toBe("progress_1");
+    expect(JSON.stringify(card?.[1])).toContain("已完成");
+    expect(JSON.stringify(card?.[1])).toContain("飞书未接受");
+    expect(outbound.deleteReaction).toHaveBeenCalledWith("progress_1", "reaction_1");
+    expect(store.saveTurnSnapshot).toHaveBeenLastCalledWith("turn_1", "s1", expect.objectContaining({ finalResponse: "answer", status: "completed" }), "chat_id:c1");
+    await presenter.onEvent(completed());
+    await presenter.flushAll();
+    expect(outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+    expect(outbound.updateInteractiveCard).toHaveBeenCalledTimes(2);
+    expect(outbound.sendMarkdown).toHaveBeenCalledOnce();
+  });
+
+  test("clears the running reaction even when final answer delivery fails", async () => {
+    const { presenter, outbound } = createFixture();
+    await presenter.onEvent({ type: "turn_started", sessionId: "s1", turnId: "turn_1", startedAt: Date.now() });
+    vi.mocked(outbound.sendMarkdown).mockRejectedValue(new Error("answer rejected"));
+    await expect(presenter.onEvent(completed())).rejects.toThrow("answer rejected");
+    expect(outbound.deleteReaction).toHaveBeenCalledWith("progress_1", "reaction_1");
   });
 
   test("checkpoints final chunks and resumes only unsent chunks", async () => {

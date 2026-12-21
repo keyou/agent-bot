@@ -1,7 +1,9 @@
+import { modelContextOption, modelWithContext } from "../runtime/ModelContext.js";
 import { createHash } from "node:crypto";
 import { promises as fs, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ApprovalService } from "../application/ApprovalService.js";
 import type { Logger } from "pino";
 import { createProjectlessWorkspace, detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
 import { inheritTaskProjects, taskWorkspaceRoots } from "./TaskMetadata.js";
@@ -112,6 +114,7 @@ import {
   type TurnRuntimeOriginRecord,
 } from "../state/StateStore.js";
 import { SessionOperationQueue } from "./SessionOperationQueue.js";
+import type { PendingInboundMessage } from "../state/InboundMessageStore.js";
 import type { ExecutionTrigger } from "../state/ExecutionProvenanceStore.js";
 import { createId } from "../utils/id.js";
 import { formatStorageSize } from "../utils/formatStorageSize.js";
@@ -222,6 +225,8 @@ class PresentedRequestError extends Error {
   }
 }
 
+class InboundRecoverySupersededError extends Error {}
+
 const MESSAGE_RECEIVED_REACTION = "OnIt";
 const MESSAGE_COMPLETED_REACTION = "DONE";
 const MESSAGE_FAILED_REACTION = "ERROR";
@@ -312,6 +317,7 @@ interface ResetHistoryCardOptions {
 }
 
 interface ModelCardOptions {
+  selection?: { model: string; context?: string; thinking?: string };
   modelPage?: number;
   expectedProvider?: string;
   sessionId?: string;
@@ -328,7 +334,7 @@ interface ExecutionSettingsCardOptions extends ModelCardOptions {
   warning?: string;
 }
 
-type SessionExecutionSettings = AgentExecutionDefaults;
+type SessionExecutionSettings = AgentExecutionDefaults & { modelBackendVariant?: string };
 
 interface ProjectSessionReference {
   source?: SessionRecord;
@@ -349,6 +355,7 @@ interface ForkSessionPlan {
   forkTitle: string;
   modelProvider?: string;
   model?: string;
+  modelBackendVariant?: string;
   reasoningEffort?: string;
   permissionMode: PermissionMode;
   lastTurnStatus?: SessionRecord["lastTurnStatus"];
@@ -496,8 +503,9 @@ export class ProxySessionController {
   private startupRecovery?: Promise<void>;
   private queuedPromptsRestored = false;
   private inboundPaused = false;
-  private readonly inboundInFlight = new Set<string>();
+  private readonly inboundInFlight = new Map<string, { receiptId?: string; recovery?: PendingInboundMessage }>();
   private inboundActionsInFlight = 0;
+  private readonly approvals: ApprovalService;
 
   constructor(
     private readonly config: AppConfig,
@@ -514,6 +522,17 @@ export class ProxySessionController {
     private readonly threadWriterProcesses: ThreadWriterProcessController = new SystemThreadWriterProcessController(),
     private readonly referenceInstructionWindowMs = REFERENCE_INSTRUCTION_WINDOW_MS,
   ) {
+    this.store.identity.bindFeishuOwner(config.feishu.userOpenId);
+    this.approvals = new ApprovalService(sessionId => {
+      const task = this.store.getSession(sessionId), turnId = task?.lastTurnId;
+      const state = turnId ? this.store.getTurnSnapshot(turnId) as TurnViewState | undefined : undefined;
+      return state?.approval && state.status === "waiting_for_approval" ? { turnId: state.turnId, request: state.approval } : undefined;
+    }, async (sessionId, requestId, decision) => {
+      const task = this.store.getSession(sessionId);
+      if (!task || task.status === "closed") throw new Error("任务已结束。");
+      const loaded = await this.loadSession(task);
+      await loaded.runtime.respondToApproval(sessionId, requestId, decision);
+    }, this.store.approvals);
     for (const [, runtime] of this.runtimes.entries()) {
       this.unsubscribe.push(
         runtime.onEvent((event) => {
@@ -577,17 +596,18 @@ export class ProxySessionController {
     this.inboundPaused = false;
   }
 
-  private async processAcceptedMessage(message: IncomingMessage, recoveryGuard?: () => boolean): Promise<void> {
-    this.inboundInFlight.add(message.messageId);
+  private async processAcceptedMessage(message: IncomingMessage, recovery?: PendingInboundMessage): Promise<void> {
+    const processing = { receiptId: message.messageId, recovery };
+    this.inboundInFlight.set(message.messageId, processing);
     try {
-      await this.handleAcceptedMessage(message, recoveryGuard);
+      await this.handleAcceptedMessage(message, recovery);
     } finally {
       this.inboundInFlight.delete(message.messageId);
-      if (!this.recoveryClosed) this.store.inboundMessages.finish(message.messageId);
+      if (!this.recoveryClosed && processing.receiptId) this.store.inboundMessages.finish(processing.receiptId);
     }
   }
 
-  private async handleAcceptedMessage(message: IncomingMessage, recoveryGuard?: () => boolean): Promise<void> {
+  private async handleAcceptedMessage(message: IncomingMessage, recovery?: PendingInboundMessage): Promise<void> {
     let forwardedImages: Array<{ messageId: string; imageKey: string }> = [];
     let forwardedFiles: Array<{ messageId: string; fileKey: string; fileName: string }> = [];
     let coalescedForwardAttachment = false;
@@ -615,12 +635,14 @@ export class ProxySessionController {
         "Accepted a delayed Feishu message.",
       );
     }
-    const attachmentReservation = this.reserveReferenceInstruction(message);
-    const pendingReference = !attachmentReservation && isReferenceSource(message)
+    const attachmentReservation = !recovery && this.reserveReferenceInstruction(message);
+    const pendingReference = !recovery && !attachmentReservation && isReferenceSource(message)
       ? this.registerPendingReference(message)
       : undefined;
     try {
-      const reactionId = await this.outbound.addReaction(
+      const previous = recovery && this.store.getMessageReaction(message.messageId);
+      const acknowledged = previous?.status === "pending" && previous.emojiType === MESSAGE_RECEIVED_REACTION;
+      const reactionId = acknowledged ? undefined : await this.outbound.addReaction(
         message.contextKey,
         message.messageId,
         MESSAGE_RECEIVED_REACTION,
@@ -637,11 +659,10 @@ export class ProxySessionController {
     }
     await this.waitForCurrentSessionReset(message.contextKey);
     if (this.recoveryClosed) return;
-    if (recoveryGuard && !recoveryGuard()) {
+    if (recovery && !this.canRecoverInbound(recovery)) {
       await this.reportUnprocessedMessage(message, "已有后续指令或任务状态发生变化");
       return;
     }
-    this.store.inboundMessages.beginDispatch(message.messageId);
     if (attachmentReservation && this.completeReferenceInstruction(message, attachmentReservation)) {
       this.store.audit(message.contextKey, "referenced_message_coalesced", {
         messageId: message.messageId,
@@ -664,12 +685,12 @@ export class ProxySessionController {
       this.store.recordChatContext(chatContextKey, message.chatType);
       this.store.markChatActive(chatContextKey);
     }
-    if (pendingReference && !message.mergedForwardMessageId) {
+    const savedInstruction = recovery?.source ? message : undefined;
+    if (recovery?.source) message = recovery.source;
+    if ((pendingReference || savedInstruction) && !message.mergedForwardMessageId) {
       const sourceMessage = message;
-      const attachment = await this.waitForReferenceInstruction(
-        message.messageId,
-        pendingReference,
-      );
+      const attachment = savedInstruction ?? (pendingReference
+        ? await this.waitForReferenceInstruction(message.messageId, pendingReference) : undefined);
       if (this.recoveryClosed) return;
       if (attachment) {
         coalescedForwardAttachment = true;
@@ -707,7 +728,7 @@ export class ProxySessionController {
             message.messageId,
             pendingReference,
           )
-        : undefined;
+        : savedInstruction;
       if (attachment) {
         coalescedForwardAttachment = true;
         const instruction = normalizeFeishuPostText(attachment.displayText ?? attachment.text)
@@ -751,6 +772,7 @@ export class ProxySessionController {
     if (referencedMessageId) {
       try {
         const referenced = await this.resolveReferencedMessage(message.contextKey, referencedMessageId);
+        if (this.recoveryClosed) return;
         const instruction = normalizeFeishuPostText(message.displayText ?? message.text)
           || DEFAULT_REFERENCED_MESSAGE_INSTRUCTION;
         forwardedImages = [...referenced.images, ...forwardedImages];
@@ -761,6 +783,7 @@ export class ProxySessionController {
           text: referencedMessagePrompt(instruction, referenced.text),
         };
       } catch (error) {
+        if (this.recoveryClosed) return;
         const replyTarget = message.replyInThread
           ? { messageId: message.messageId, replyInThread: true as const }
           : undefined;
@@ -809,7 +832,9 @@ export class ProxySessionController {
       try {
         localImagePaths = await Promise.all(imageReferences.map((image) =>
           this.outbound.downloadImage(message.contextKey, image.messageId, image.imageKey)));
+        if (this.recoveryClosed) return;
       } catch (error) {
+        if (this.recoveryClosed) return;
         await this.finalizeStandaloneMessageReaction(message.messageId, "failed");
         await this.outbound.withReplyTarget(
           message.contextKey,
@@ -834,6 +859,7 @@ export class ProxySessionController {
             file.fileName,
           ),
         })));
+        if (this.recoveryClosed) return;
         const instruction = message.text.trim() || defaultResourcePromptFromCounts(imageCount, fileCount);
         message = {
           ...message,
@@ -841,6 +867,7 @@ export class ProxySessionController {
           text: appendDownloadedFiles(instruction, downloadedFiles),
         };
       } catch (error) {
+        if (this.recoveryClosed) return;
         await this.finalizeStandaloneMessageReaction(message.messageId, "failed");
         await this.outbound.withReplyTarget(
           message.contextKey,
@@ -874,6 +901,7 @@ export class ProxySessionController {
       return;
     }
     if (command.type !== "prompt") {
+      this.store.inboundMessages.beginDispatch(message.messageId);
       this.logger.info(
         {
           requestId: message.messageId,
@@ -889,7 +917,8 @@ export class ProxySessionController {
       await this.outbound.withReplyTarget(message.contextKey, replyTarget, async () => {
         try {
           await this.waitForCurrentSessionReset(message.contextKey);
-          if (recoveryGuard && !recoveryGuard()) {
+          if (this.recoveryClosed) return;
+          if (recovery && !this.canRecoverInbound(recovery)) {
             await this.reportUnprocessedMessage(message, "已有后续指令或任务状态发生变化");
             return;
           }
@@ -924,7 +953,8 @@ export class ProxySessionController {
       await this.waitForCurrentSessionReset(message.contextKey);
       return this.outbound.withReplyTarget(message.contextKey, replyTarget, async () => {
         try {
-          if (recoveryGuard && !recoveryGuard()) {
+          if (this.recoveryClosed) return;
+          if (recovery && !this.canRecoverInbound(recovery)) {
             await this.reportUnprocessedMessage(message, "已有后续指令或任务状态发生变化");
             return;
           }
@@ -943,6 +973,8 @@ export class ProxySessionController {
             executableMessage = { ...message, displayText: prepared.displayPrompt };
             injectedRootMessageId = prepared.injectedRootMessageId;
           }
+          if (this.recoveryClosed) return;
+          this.assertInboundRecoveryCurrent(message.messageId);
           await this.execute(
             message.contextKey,
             executableCommand,
@@ -979,6 +1011,11 @@ export class ProxySessionController {
             await this.finalizeStandaloneMessageReaction(message.messageId, "completed");
           }
         } catch (error) {
+          if (this.recoveryClosed) return;
+          if (error instanceof InboundRecoverySupersededError) {
+            await this.reportUnprocessedMessage(message, "已有后续指令或任务状态发生变化");
+            return;
+          }
           await this.finalizeStandaloneMessageReaction(message.messageId, "failed");
           await this.sendError(message.contextKey, error, {
             requestId: message.messageId,
@@ -1878,6 +1915,7 @@ export class ProxySessionController {
           ? {
               modelProvider: source.modelProvider,
               model: source.model,
+              modelBackendVariant: source.modelBackendVariant,
               reasoningEffort: source.reasoningEffort,
               permissionMode: source.permissionMode,
             }
@@ -1907,12 +1945,12 @@ export class ProxySessionController {
   }
 
   async controlCloneWorkspaceTask(sourceId: string, localSessionId: string, owner: string, agentName: string,
-    settings: Pick<SessionExecutionSettings, "modelProvider" | "model" | "reasoningEffort">): Promise<SessionRecord> {
+    settings: Pick<SessionExecutionSettings, "modelProvider" | "model" | "reasoningEffort" | "modelBackendVariant">): Promise<SessionRecord> {
     const source = this.requireControlSession(sourceId);
     const exported = await this.exportCloneConversation(source);
     const cwd = detectProjectlessWorkspace(source.cwd) ? undefined : source.cwd;
     const task = this.controlCreateWorkspaceTask(localSessionId, owner, this.cloneTitle(source), agentName, cwd,
-      settings.model, settings.reasoningEffort, settings.modelProvider, source.permissionMode ?? "auto");
+      settings.model, settings.reasoningEffort, settings.modelProvider, source.permissionMode ?? "auto", undefined, settings.modelBackendVariant);
     await this.startCloneImport(source, task, task.contextKey, exported);
     this.store.setCurrentSession(task.contextKey, task.localSessionId);
     return this.store.getSession(localSessionId) ?? task;
@@ -1976,6 +2014,7 @@ export class ProxySessionController {
       ? {
           modelProvider: source.modelProvider,
           model: source.model,
+          modelBackendVariant: source.modelBackendVariant,
           reasoningEffort: source.reasoningEffort,
           permissionMode: source.permissionMode,
         }
@@ -2028,7 +2067,7 @@ export class ProxySessionController {
   }
 
   controlCreateWorkspaceTask(localSessionId: string, _owner: string, title: string | undefined, agentName: string, cwd?: string,
-    model?: string, reasoningEffort?: string, provider?: string, permissionMode?: PermissionMode, directoryPrompt?: string): SessionRecord {
+    model?: string, reasoningEffort?: string, provider?: string, permissionMode?: PermissionMode, directoryPrompt?: string, modelBackendVariant?: string): SessionRecord {
     if (isTemporaryWorkspaceTask(localSessionId) !== Boolean(this.store.inMemory)) throw new Error("任务存储类型不匹配。");
     const agent = this.ensureAgent(agentName);
     if (agent.kind !== "app-server") throw new Error("请选择支持 Workspace 的 App Server Agent。");
@@ -2042,7 +2081,7 @@ export class ProxySessionController {
       : { prompt: initialTitle ?? normalizeTaskTitle(directoryPrompt) }).cwd;
     this.store.createSession({ localSessionId, contextKey, agentName, cwd: root, status: "ready" });
     const taskTitle = initialTitle ?? this.defaultNewTaskTitle();
-    this.store.updateRuntimeSession(localSessionId, { ...settings, title: taskTitle, runtimeKind: this.runtimes.forAgent(agentName).kind });
+    this.store.updateRuntimeSession(localSessionId, { ...settings, modelBackendVariant, title: taskTitle, runtimeKind: this.runtimes.forAgent(agentName).kind });
     // Workspace creates the local task before the first prompt. Keep a placeholder out of thread/name/set.
     if (!initialTitle) this.store.setTaskMetadata(localSessionId, "workspace-create", "fallback-title", taskTitle);
     return this.store.getSession(localSessionId)!;
@@ -2053,6 +2092,8 @@ export class ProxySessionController {
   }
 
   async controlCreateWorkspaceTaskGroup(localSessionId: string, owner: string): Promise<void> {
+    if (!this.store.identity.isOwner(owner) || !this.config.feishu.userOpenId) throw new Error("请先配置飞书所有者绑定。");
+    owner = this.config.feishu.userOpenId;
     const task = this.requireControlSession(localSessionId);
     if (this.controlWorkspaceFeishuContext(task)) return;
     if (!this.isCodexSession(task)) throw new Error("请选择支持 Workspace 的 App Server 任务。");
@@ -2336,15 +2377,14 @@ export class ProxySessionController {
 
   private createSchedule(input: ScheduleInput, localSessionId: string, contextKey: string, replyMessageId?: string, creationRequest?: string,
     upload?: { attachments?: ScheduledJob["attachments"]; fingerprint: string }): ScheduledJob {
-    if (!this.config.feishu.userOpenId) throw new Error("请先配置 Agent Bot 所有者，才能创建定时任务。");
     if (this.requireSession(contextKey, localSessionId).status === "closed") throw new Error("目标任务已关闭，不能创建计划。");
     if (isThreadContextKey(contextKey) && !replyMessageId) throw new Error("缺少话题回复位置，请在原话题中创建计划。");
     if (!this.outbound.canRoute(contextKey)) throw new Error("任务的原始会话不可用，无法创建定时计划。");
-    return this.store.schedules.create(input, { localSessionId, contextKey, replyMessageId, ownerId: this.config.feishu.userOpenId }, undefined, creationRequest, upload);
+    return this.store.schedules.create(input, { localSessionId, contextKey, replyMessageId, ownerId: this.store.identity.profile.id }, undefined, creationRequest, upload);
   }
 
   private assertScheduleTarget(job: ScheduledJob): void {
-    if (job.ownerId !== this.config.feishu.userOpenId) throw new Error("计划所有者已变化，请重新创建计划。");
+    if (!this.store.identity.isOwner(job.ownerId)) throw new Error("计划所有者已变化，请重新创建计划。");
     const session = this.store.getSession(job.localSessionId);
     if (!session || session.status === "closed") throw new Error("目标任务已关闭，不能执行该计划。");
     if (this.isWorkspaceTaskArchiving(job.localSessionId)) throw new Error("任务正在归档，请稍后重试。");
@@ -2376,7 +2416,7 @@ export class ProxySessionController {
     }
     const id = String(action.value.scheduleId ?? "");
     const job = id ? (["show", "history"].includes(operation) ? this.store.schedules.get(id) : this.store.schedules.require(id)) : undefined;
-    if (job && (job.contextKey !== action.contextKey || job.ownerId !== action.userId)) throw new Error("此会话无权操作该计划。");
+    if (job && (job.contextKey !== action.contextKey || !this.store.identity.isOwner(job.ownerId))) throw new Error("此会话无权操作该计划。");
     if (operation === "show" || operation === "history") {
       if (!job) throw new Error("计划不存在。");
       return this.showSchedule(job, messageId, operation === "history");
@@ -2486,9 +2526,9 @@ export class ProxySessionController {
 
   async controlTaskSettings(
     localSessionId: string,
-    setting?: "provider" | "model" | "thinking" | "permissions",
+    setting?: "provider" | "model" | "thinking" | "context" | "permissions",
     value?: string,
-    options: { quiet?: boolean } = {},
+    options: Pick<ModelCardOptions, "quiet" | "selection"> = {},
   ): Promise<{
     session: SessionRecord;
     providers: Awaited<ReturnType<NonNullable<AgentRuntime["listModelProviders"]>>>;
@@ -2503,10 +2543,11 @@ export class ProxySessionController {
     if (setting && nextValue) {
       const contextKey = this.controlSessionContextKey(record);
       await this.outbound.withReplyTarget(contextKey, this.controlSessionReplyTarget(record), async () => {
-        const target = { sessionId: record.localSessionId, quiet: options.quiet };
+        const target = { sessionId: record.localSessionId, ...options };
         if (setting === "provider") await this.selectProvider(contextKey, nextValue, target);
         else if (setting === "model") await this.model(contextKey, nextValue, target);
         else if (setting === "thinking") await this.thinking(contextKey, nextValue, target);
+        else if (setting === "context") await this.setModelContext(record.localSessionId, nextValue);
         else {
           if (nextValue !== "auto" && nextValue !== "confirm") throw new Error("task permissions accepts auto or confirm.");
           await this.permissions(contextKey, nextValue, target);
@@ -2529,9 +2570,35 @@ export class ProxySessionController {
         pendingProvider: pending,
         providers,
         models,
-        reasoningOptions: currentModel?.supportedReasoningEfforts ?? [],
+        reasoningOptions: currentModel ? modelWithContext(currentModel, selected.modelBackendVariant).supportedReasoningEfforts : [],
         permissionModes: ["auto", "confirm"],
       };
+    });
+  }
+
+  private async setModelContext(localSessionId: string, variant: string): Promise<void> {
+    await this.settingsOperations.run(localSessionId, async () => {
+      const record = this.requireControlSession(localSessionId);
+      const loaded = await this.loadSession(record, true);
+      const pending = this.store.getPendingProviderSettings(localSessionId);
+      const selected = pending?.settings ?? loaded.session;
+      const models = await loaded.runtime.listModels(selected.modelProvider, selected.model);
+      const model = models.find(item => item.id === selected.model) ?? models.find(item => item.isDefault);
+      if (!model || !modelContextOption(model, variant)) throw new Error("当前模型不支持选中的上下文大小，请重新选择模型。");
+      const contextual = modelWithContext(model, variant);
+      const effort = contextual.supportedReasoningEfforts.some(item => item.value === selected.reasoningEffort)
+        ? selected.reasoningEffort : contextual.defaultReasoningEffort ?? contextual.supportedReasoningEfforts[0]?.value;
+      if (pending) {
+        await this.savePendingProviderSelection(loaded, { ...pending.settings, modelBackendVariant: variant,
+          reasoningEffort: effort ?? pending.settings.reasoningEffort }, this.controlSessionContextKey(record), { quiet: true }, "model");
+        return;
+      }
+      await this.sessionHydrationOperations.run(localSessionId, async () => {
+        await loaded.runtime.setModel(localSessionId, model.id, variant);
+        if (effort && effort !== selected.reasoningEffort) await loaded.runtime.setReasoningEffort(localSessionId, effort);
+        this.store.updateRuntimeSession(localSessionId, { model: model.id, modelBackendVariant: variant, reasoningEffort: effort });
+        this.outbound.updateSessionModel(localSessionId, model.id, selected.modelProvider, effort);
+      });
     });
   }
 
@@ -2820,7 +2887,7 @@ export class ProxySessionController {
         const job = ["show", "history"].includes(command.command.operation)
           ? this.store.schedules.get(command.command.id ?? "") : this.store.schedules.require(command.command.id ?? "");
         if (!job) throw new Error("计划不存在。");
-        if (job.contextKey !== contextKey || job.ownerId !== userId) throw new Error("此会话无权操作该计划。");
+        if (job.contextKey !== contextKey || !this.store.identity.isOwner(job.ownerId)) throw new Error("此会话无权操作该计划。");
         await this.controlSchedule(command.command);
         if (command.command.operation === "edit") return;
         await this.showSchedule(this.store.schedules.get(job.id)!, undefined, command.command.operation === "history");
@@ -3090,7 +3157,7 @@ export class ProxySessionController {
 
   private async runStartupRecovery(updateRecoveryAttempts: Set<string>): Promise<void> {
     for (const pause of this.takeRestartPauses()) if (pause.attemptId) updateRecoveryAttempts.add(pause.attemptId);
-    await this.recoverUnprocessedMessages();
+    const resumedMessages = await this.recoverUnprocessedMessages();
     await this.finishPersistedCancellationRequests();
     await this.recoverShellCommandJobs();
     const recoveryCutoff = Date.now() - RECOVERY_ACTIVITY_WINDOW_MS;
@@ -3109,7 +3176,9 @@ export class ProxySessionController {
       }
     }
     this.backfillTurnAttemptsForUpgrade();
-    const attempts = this.store.listIncompleteTurnAttempts();
+    // These turns were just started by this worker, not interrupted by the previous one.
+    const attempts = this.store.listIncompleteTurnAttempts()
+      .filter(attempt => !attempt.messageId || !resumedMessages.has(attempt.messageId));
     const recentAttempts = attempts.filter((attempt) => updateRecoveryAttempts.has(attempt.attemptId) || isRecoveryAttemptRecent(attempt, recoveryCutoff));
     if (recentAttempts.length > 0) {
       this.logger.warn(
@@ -3143,9 +3212,36 @@ export class ProxySessionController {
     }
   }
 
-  private async recoverUnprocessedMessages(): Promise<void> {
+  private inboundSuperseded({ message, localSessionId, executionGeneration }: PendingInboundMessage): boolean {
+    const current = this.store.getUserContext(message.contextKey)?.currentSessionId;
+    return current !== localSessionId
+      || Boolean(current && this.store.executionGeneration(current) !== executionGeneration)
+      || this.store.inboundMessages.hasNewerMessage(message.messageId, message.contextKey, localSessionId);
+  }
+
+  private canRecoverInbound(pending: PendingInboundMessage): boolean {
+    const messageAt = Math.min(Date.parse(pending.createdAt), pending.message.createdAt ?? Infinity);
+    return messageAt >= Date.now() - RECOVERY_ACTIVITY_WINDOW_MS && !this.inboundSuperseded(pending);
+  }
+
+  private assertInboundRecoveryCurrent(messageId?: string): void {
+    const pending = messageId && this.inboundInFlight.get(messageId)?.recovery;
+    if (pending && !this.canRecoverInbound(pending)) throw new InboundRecoverySupersededError();
+  }
+
+  private bindInitialInboundSession(messageId: string, localSessionId: string, generation: number): void {
+    if (!this.store.inboundMessages.bindInitialSession(messageId, localSessionId, generation)) return;
+    const pending = this.inboundInFlight.get(messageId)?.recovery;
+    if (pending) {
+      pending.localSessionId = localSessionId;
+      pending.executionGeneration = generation;
+    }
+  }
+
+  private async recoverUnprocessedMessages(): Promise<Set<string>> {
+    const resumed = new Set<string>();
     for (const pending of this.store.inboundMessages.listPending()) {
-      if (this.recoveryClosed || this.inboundPaused) return;
+      if (this.recoveryClosed || this.inboundPaused) break;
       const message = pending.message;
       if (this.inboundInFlight.has(message.messageId) || !this.outbound.canRoute(message.contextKey)) continue;
       if (!this.store.inboundMessages.isPending(message.messageId)) continue;
@@ -3153,10 +3249,7 @@ export class ProxySessionController {
         this.store.inboundMessages.finish(message.messageId);
         continue;
       }
-      const currentId = this.store.getUserContext(message.contextKey)?.currentSessionId;
-      const superseded = currentId !== pending.localSessionId
-        || (currentId && this.store.executionGeneration(currentId) !== pending.executionGeneration)
-        || this.store.inboundMessages.hasNewerMessage(message.messageId, message.contextKey, pending.localSessionId);
+      const superseded = this.inboundSuperseded(pending);
       const messageAt = Math.min(Date.parse(pending.createdAt), message.createdAt ?? Infinity);
       const recent = messageAt >= Date.now() - RECOVERY_ACTIVITY_WINDOW_MS;
       const allowed = message.contextKey.startsWith("console:") || allowsFeishuUser(this.config, message.userId);
@@ -3166,16 +3259,12 @@ export class ProxySessionController {
         this.store.inboundMessages.finish(message.messageId);
         continue;
       }
+      if (pending.source) this.relatedReactionMessageIds.set(message.messageId, [pending.source.messageId]);
       const isStop = /^\/stop\s*$/iu.test(message.text.trim());
-      if (pending.status === "received" && recent && !superseded && (!message.text.trimStart().startsWith("/") || isStop)) {
+      if (pending.status === "received" && recent && !superseded && (!isCommandMessage(message) || isStop)) {
         this.logger.warn({ messageId: message.messageId, contextKey: message.contextKey }, "Recovering a received but unprocessed message.");
-        await this.processAcceptedMessage(message, () => {
-          const current = this.store.getUserContext(message.contextKey)?.currentSessionId;
-          return current === pending.localSessionId
-            && (!current || this.store.executionGeneration(current) === pending.executionGeneration)
-            && !this.store.inboundMessages.hasNewerMessage(message.messageId, message.contextKey, pending.localSessionId)
-            && messageAt >= Date.now() - RECOVERY_ACTIVITY_WINDOW_MS;
-        }).catch((error: unknown) => {
+        resumed.add(message.messageId);
+        await this.processAcceptedMessage(message, pending).catch((error: unknown) => {
           this.logger.warn({ error, messageId: message.messageId }, "Failed to recover an unprocessed message.");
         });
         continue;
@@ -3188,6 +3277,7 @@ export class ProxySessionController {
         this.logger.warn({ error, messageId: message.messageId }, "Failed to notify about an interrupted inbound message.");
       });
     }
+    return resumed;
   }
 
   private async reportUnprocessedMessage(message: IncomingMessage, reason: string): Promise<void> {
@@ -3868,11 +3958,13 @@ export class ProxySessionController {
         context.defaultAgent,
         this.inheritedNewTaskCwd(contextKey),
         false,
-        true,
+        { messageId },
         displayPrompt ?? text,
         replyTarget,
       );
     }
+    if (this.recoveryClosed) return;
+    this.assertInboundRecoveryCurrent(messageId);
     await this.promptSession(record, contextKey, text, messageId, replyTarget, localImagePaths, displayPrompt);
   }
 
@@ -3938,6 +4030,7 @@ export class ProxySessionController {
     let loaded: LoadedSession;
     try {
       loaded = await this.loadSession(record, Boolean(this.store.getPendingProviderSettings(record.localSessionId)));
+      if (this.recoveryClosed) return;
     } catch (error) {
       if (workspace && record.remoteSessionId && activeWriterThreadId(error) === record.remoteSessionId) {
         await this.outbound.failPendingTurn(record.localSessionId, "会话已在其他应用中打开。");
@@ -3963,6 +4056,8 @@ export class ProxySessionController {
         this.logger.warn({ error, sessionId: record.localSessionId }, "Failed to synchronize session before prompt.");
       }
     }
+    if (this.recoveryClosed) return;
+    this.assertInboundRecoveryCurrent(messageId);
     this.assertExecutionGeneration(record.localSessionId, executionGeneration);
     const activeTurnId = loaded.session.activeTurnId;
     assertWorkspaceSteerTurn(workspace?.expectedTurnId, activeTurnId);
@@ -3982,6 +4077,8 @@ export class ProxySessionController {
         if (notificationTurn) await this.presentPromptQueueCard(record.localSessionId, contextKey);
         return queued;
       }
+      // Steers have no durable attempt. From here a crash can leave the remote result unknown.
+      if (messageId) this.store.inboundMessages.beginDispatch(messageId);
       try {
         workspace?.onClaim?.();
         workspace?.onSubmitting();
@@ -4108,6 +4205,7 @@ export class ProxySessionController {
       replyMessageId: options.replyTarget?.messageId,
       displayPrompt: options.displayPrompt,
     });
+    if (options.messageId) this.store.inboundMessages.beginDispatch(options.messageId);
     if (options.messageId) this.store.audit(contextKey, "inbound_prompt_queued", {
       localSessionId, promptId: queued.promptId, messageId: options.messageId, queuedAt: queued.createdAt,
     });
@@ -4377,6 +4475,7 @@ export class ProxySessionController {
       title: forkTitle,
       modelProvider: source.modelProvider,
       model: source.model,
+      modelBackendVariant: source.modelBackendVariant,
       reasoningEffort: source.reasoningEffort,
       permissionMode: source.permissionMode ?? "auto",
     });
@@ -4403,6 +4502,7 @@ export class ProxySessionController {
         title: forkTitle,
         modelProvider: source.modelProvider,
         model: source.model,
+        modelBackendVariant: source.modelBackendVariant,
         reasoningEffort: source.reasoningEffort,
         permissionMode: source.permissionMode ?? "auto",
       });
@@ -4411,6 +4511,7 @@ export class ProxySessionController {
         lastTurnId: anchor.turnId,
         lastTurnStatus: forkedTurnStatus(snapshot?.status),
       });
+      this.bindInitialInboundSession(message.messageId, localSessionId, this.store.executionGeneration(localSessionId));
       this.store.audit(message.contextKey, "thread_forked", {
         threadId: message.threadId,
         sourceMessageId: message.rootMessageId ?? message.parentMessageId,
@@ -4569,8 +4670,9 @@ export class ProxySessionController {
     if (!cwd) throw new Error("指定的 App Server 任务没有可用的工作目录，暂时不能 fork。");
     const sourceTitle = remote?.title ?? source?.title ?? remote?.preview;
     const forkTitle = normalizeTaskTitle(requestedTitle) ?? this.store.nextForkTitle(sourceTitle);
-    const modelProvider = remote?.modelProvider ?? source?.modelProvider;
+    const modelProvider = logicalProvider(source?.modelProvider, remote?.modelProvider);
     const model = remote?.model ?? source?.model;
+    const modelBackendVariant = remote?.modelBackendVariant ?? source?.modelBackendVariant;
     const reasoningEffort = source?.reasoningEffort;
     const permissionMode = source?.permissionMode ?? "auto";
     const sourceTurnPrompt = truncateText(
@@ -4603,6 +4705,7 @@ export class ProxySessionController {
       forkTitle,
       modelProvider,
       model,
+      modelBackendVariant,
       reasoningEffort,
       permissionMode,
       lastTurnStatus: "completed",
@@ -4696,6 +4799,7 @@ export class ProxySessionController {
       forkTitle,
       modelProvider: source.modelProvider,
       model: source.model,
+      modelBackendVariant: source.modelBackendVariant,
       reasoningEffort: source.reasoningEffort,
       permissionMode: source.permissionMode ?? "auto",
       lastTurnStatus: forkedTurnStatus(snapshot?.status)
@@ -4730,6 +4834,7 @@ export class ProxySessionController {
       title: plan.forkTitle,
       modelProvider: plan.modelProvider,
       model: plan.model,
+      modelBackendVariant: plan.modelBackendVariant,
       reasoningEffort: plan.reasoningEffort,
       permissionMode: plan.permissionMode,
     });
@@ -4745,6 +4850,7 @@ export class ProxySessionController {
         title: plan.forkTitle,
         modelProvider: plan.modelProvider,
         model: plan.model,
+        modelBackendVariant: plan.modelBackendVariant,
         reasoningEffort: plan.reasoningEffort,
         permissionMode: plan.permissionMode,
       });
@@ -5109,8 +5215,9 @@ export class ProxySessionController {
       throw new Error("指定的 App Server 任务没有可用的工作目录，暂时不能按项目创建新任务。");
     }
     const executionSettings: SessionExecutionSettings = {
-      modelProvider: remote?.modelProvider ?? source?.modelProvider,
+      modelProvider: logicalProvider(source?.modelProvider, remote?.modelProvider),
       model: remote?.model ?? source?.model,
+      modelBackendVariant: remote?.modelBackendVariant ?? source?.modelBackendVariant,
       reasoningEffort: remote?.reasoningEffort ?? source?.reasoningEffort,
       permissionMode: remote?.permissionMode ?? source?.permissionMode ?? "auto",
     };
@@ -5166,6 +5273,7 @@ export class ProxySessionController {
       ?? (options.attemptId ? this.store.getTurnAttempt(options.attemptId)?.executionGeneration : undefined)
       ?? this.store.executionGeneration(loaded.record.localSessionId);
     if (!this.acceptingInboundMessages) throw new TurnNotSubmittedError("服务正在重启，请稍后重试。");
+    this.assertInboundRecoveryCurrent(options.messageId);
     this.assertExecutionGeneration(loaded.record.localSessionId, executionGeneration);
     this.assertTaskAcceptsWork(loaded.record.localSessionId);
     const currentRecord = this.store.getSession(loaded.record.localSessionId);
@@ -5194,6 +5302,7 @@ export class ProxySessionController {
         replyMessageId: replyTarget?.messageId,
         executionGeneration,
       }, options.onWorkspaceClaim);
+      if (options.messageId) this.store.inboundMessages.beginDispatch(options.messageId);
     }
     let turnId: string;
     let runtimeText = text;
@@ -5397,7 +5506,7 @@ export class ProxySessionController {
     agentName: string,
     cwd: string | undefined,
     announce: boolean,
-    prepareTurn: boolean,
+    prepareTurn: false | { messageId?: string },
     prompt?: string,
     replyTarget?: MessageReplyTarget,
     requestedTitle?: string,
@@ -5419,11 +5528,15 @@ export class ProxySessionController {
         title: initialTitle,
         modelProvider: resolvedExecutionSettings.modelProvider,
         model: resolvedExecutionSettings.model,
+        modelBackendVariant: resolvedExecutionSettings.modelBackendVariant,
         reasoningEffort: resolvedExecutionSettings.reasoningEffort,
         permissionMode: resolvedExecutionSettings.permissionMode,
       });
     }
     if (activate) this.store.setCurrentSession(contextKey, localSessionId);
+    if (prepareTurn && prepareTurn.messageId) {
+      this.bindInitialInboundSession(prepareTurn.messageId, localSessionId, executionGeneration);
+    }
     this.outbound.registerSession(
       localSessionId,
       contextKey,
@@ -5438,6 +5551,7 @@ export class ProxySessionController {
     try {
       if (prepareTurn) {
         await this.outbound.startPendingTurn(localSessionId, contextKey, initialTitle, replyTarget, prompt);
+        if (this.recoveryClosed) return record;
       }
       const session = await runtime.createSession({
         localSessionId,
@@ -5446,9 +5560,11 @@ export class ProxySessionController {
         title: initialTitle,
         modelProvider: resolvedExecutionSettings.modelProvider,
         model: resolvedExecutionSettings.model,
+        modelBackendVariant: resolvedExecutionSettings.modelBackendVariant,
         reasoningEffort: resolvedExecutionSettings.reasoningEffort,
         permissionMode: resolvedExecutionSettings.permissionMode ?? "auto",
       });
+      if (prepareTurn && this.recoveryClosed) return record;
       this.persistRuntimeSession(record, session, session.activeTurnId ? "running" : "ready");
       this.outbound.updateSessionModel(localSessionId, session.model, session.modelProvider, session.reasoningEffort);
       const saved = this.store.getSession(localSessionId) ?? record;
@@ -5483,6 +5599,7 @@ export class ProxySessionController {
       ? {
           modelProvider: source.modelProvider,
           model: source.model,
+          modelBackendVariant: source.modelBackendVariant,
           reasoningEffort: source.reasoningEffort,
           permissionMode: source.permissionMode,
         }
@@ -5956,7 +6073,7 @@ export class ProxySessionController {
       this.assertTaskAcceptsWork(record.localSessionId);
       const latest = this.store.getSession(record.localSessionId);
       if (latest) record = {
-        ...record, modelProvider: latest.modelProvider, model: latest.model,
+        ...record, modelProvider: latest.modelProvider, model: latest.model, modelBackendVariant: latest.modelBackendVariant,
         reasoningEffort: latest.reasoningEffort, permissionMode: latest.permissionMode,
       };
       const current = runtime.getSession(record.localSessionId);
@@ -5990,6 +6107,7 @@ export class ProxySessionController {
           title: record.title,
           modelProvider: record.modelProvider,
           model: record.model,
+          modelBackendVariant: record.modelBackendVariant,
           reasoningEffort: record.reasoningEffort,
           permissionMode,
           activeTurnId: agent.kind === "app-server" && record.status === "running" && record.lastTurnStatus === "running"
@@ -6015,6 +6133,7 @@ export class ProxySessionController {
           ...(fallbackTitle ? { fallbackTitle } : {}),
           modelProvider: record.modelProvider,
           model: record.model,
+          modelBackendVariant: record.modelBackendVariant,
           reasoningEffort: record.reasoningEffort,
           permissionMode,
         });
@@ -6045,6 +6164,7 @@ export class ProxySessionController {
       title: session.title,
       modelProvider: session.modelProvider,
       model: session.model,
+      modelBackendVariant: session.modelBackendVariant ?? null,
       reasoningEffort: session.reasoningEffort,
       permissionMode: session.permissionMode,
     });
@@ -6599,6 +6719,10 @@ export class ProxySessionController {
   }
 
   private parentTurnId(source: SessionRecord | undefined, turnId: string): string | undefined {
+    const provenance = source && this.store.provenance.forTurn(turnId, source.localSessionId);
+    if (provenance?.trigger === "recovery_continuation" && provenance.parentSourceTurnId !== turnId) {
+      return provenance.parentSourceTurnId;
+    }
     if (!source?.lastTurnId || source.lastTurnId === turnId) return undefined;
     if (source.lastTurnStatus === "completed") return source.lastTurnId;
     const snapshot = turnViewSnapshot(this.store.getTurnSnapshot(source.lastTurnId));
@@ -6669,6 +6793,13 @@ export class ProxySessionController {
     if (!parentMessageId || reservation.sourceMessageId !== parentMessageId) return false;
     if (this.pendingMessageReferences.get(parentMessageId) !== reservation.pending) return false;
     if (reservation.pending.attachmentMessageId !== message.messageId) return false;
+    const source = this.inboundInFlight.get(parentMessageId);
+    const instruction = this.inboundInFlight.get(message.messageId);
+    if (!source || !instruction) return false;
+    // The source handler continues the work, but only the newer instruction may be recovered.
+    this.store.inboundMessages.coalesce(parentMessageId, message.messageId);
+    source.receiptId = message.messageId;
+    instruction.receiptId = undefined;
     reservation.pending.resolveAttachment(message);
     return true;
   }
@@ -6996,6 +7127,7 @@ export class ProxySessionController {
       title: current.title,
       modelProvider: current.modelProvider,
       model: current.model,
+      modelBackendVariant: current.modelBackendVariant,
       reasoningEffort: current.reasoningEffort,
       permissionMode: current.permissionMode ?? "auto" as const,
     };
@@ -7041,8 +7173,12 @@ export class ProxySessionController {
     if (!(["accept", "acceptForSession", "decline", "cancel"] as string[]).includes(decision)) {
       throw new Error("无效的确认选项。");
     }
-    const loaded = await this.loadSession(this.requireSession(action.contextKey, sessionId));
-    await loaded.runtime.respondToApproval(sessionId, requestId, decision);
+    const task = this.requireSession(action.contextKey, sessionId);
+    await this.controlResolveApproval(sessionId, String(action.value.turnId ?? task.lastTurnId ?? ""), requestId, decision);
+  }
+
+  controlResolveApproval(sessionId: string, turnId: string, requestId: string, decision: ApprovalDecision): Promise<void> {
+    return this.approvals.resolve(sessionId, turnId, requestId, decision);
   }
 
   private async openExecutionSettings(
@@ -7114,7 +7250,7 @@ export class ProxySessionController {
         providerSupported,
         models,
         warning,
-        reasoningOptions: currentModel?.supportedReasoningEfforts ?? [],
+        reasoningOptions: currentModel ? modelWithContext(currentModel, selected.modelBackendVariant).supportedReasoningEfforts : [],
       };
     }
     const card = this.cardRenderer.renderExecutionSettings({
@@ -7163,9 +7299,10 @@ export class ProxySessionController {
     const selected = this.store.getPendingProviderSettings(record.localSessionId)?.settings ?? loaded.session;
     await this.assertModelProvider(loaded, modelProvider);
     const models = await loaded.runtime.listModels(modelProvider, selected.model);
-    const model = selectProviderModel(models, selected.model);
+    const choice = options.selection;
+    const model = choice ? models.find(item => item.id === choice.model) : selectProviderModel(models, selected.model);
     if (!model) throw new Error("当前运行时没有可用于 Provider 切换的模型。");
-    const effort = selectProviderReasoningEffort(model, selected.reasoningEffort);
+    const effort = choice?.thinking ?? selectProviderReasoningEffort(modelWithContext(model, choice?.context), selected.reasoningEffort);
     await this.applyProviderSettingsNow(contextKey, {
       provider: modelProvider,
       model: model.id,
@@ -7282,9 +7419,11 @@ export class ProxySessionController {
       ? this.requireSession(contextKey, options.sessionId)
       : this.requireCurrentSession(contextKey);
     const loaded = await this.loadSession(record, true);
-    const warning = await this.assertProviderModelSettings(loaded, settings.provider, settings.model, settings.effort);
+    const variant = options.selection?.context;
+    const warning = await this.assertProviderModelSettings(loaded, settings.provider, settings.model, settings.effort, variant);
     const next: RuntimeExecutionSettings = {
       modelProvider: settings.provider, model: settings.model,
+      ...(variant ? { modelBackendVariant: variant } : {}),
       reasoningEffort: settings.effort, permissionMode: settings.mode,
     };
     await this.reconcilePreparedSettingsSession(loaded);
@@ -7292,7 +7431,7 @@ export class ProxySessionController {
       await this.savePendingProviderSelection(loaded, next, contextKey, options, "provider");
       return;
     }
-    if (announceStart) await this.outbound.sendText(contextKey, `正在切换到 Provider ${settings.provider}，请稍后。`);
+    if (announceStart && !options.quiet) await this.outbound.sendText(contextKey, `正在切换到 Provider ${settings.provider}，请稍后。`);
     const previous = { ...loaded.session };
     let session: RuntimeSession;
     try {
@@ -7326,7 +7465,7 @@ export class ProxySessionController {
         updateMessageId: options.updateMessageId,
         notice,
       });
-    } else {
+    } else if (!options.quiet) {
       await this.outbound.sendText(contextKey, [notice.replaceAll("`", ""), warning].filter(Boolean).join("\n"));
     }
   }
@@ -7355,6 +7494,7 @@ export class ProxySessionController {
         remoteSessionId: candidate.remoteSessionId,
         modelProvider: candidate.modelProvider,
         model: candidate.model,
+        modelBackendVariant: candidate.modelBackendVariant ?? null,
         reasoningEffort: candidate.reasoningEffort,
         permissionMode: candidate.permissionMode,
       });
@@ -7377,7 +7517,7 @@ export class ProxySessionController {
   private providerSettingsRestored(loaded: LoadedSession, previous: RuntimeSession, error: unknown): boolean {
     const restored = loaded.runtime.getSession(loaded.record.localSessionId);
     const saved = this.store.getSession(loaded.record.localSessionId);
-    const keys = ["remoteSessionId", "modelProvider", "model", "reasoningEffort", "permissionMode"] as const;
+    const keys = ["remoteSessionId", "modelProvider", "model", "modelBackendVariant", "reasoningEffort", "permissionMode"] as const;
     return error instanceof ProviderSwitchError && error.previousSettingsRestored
       && Boolean(restored && saved && keys.every((key) => restored[key] === previous[key] && saved[key] === previous[key]));
   }
@@ -7503,11 +7643,14 @@ export class ProxySessionController {
     modelProvider: string,
     model: string,
     effort: string,
+    variant?: string,
   ): Promise<string | undefined> {
     await this.assertModelProvider(loaded, modelProvider);
     const { models, warning } = await this.modelOptions(loaded.runtime, modelProvider, model);
-    const selected = models.find((candidate) => candidate.id === model);
-    if (!selected) throw new Error(`未知模型：${model}`);
+    const found = models.find((candidate) => candidate.id === model);
+    if (!found) throw new Error(`未知模型：${model}`);
+    if (variant && !modelContextOption(found, variant)) throw new Error("当前模型不支持选中的上下文大小。");
+    const selected = modelWithContext(found, variant);
     if (selected.supportedReasoningEfforts.length > 0
       && !selected.supportedReasoningEfforts.some((option) => option.value === effort)) {
       const supported = selected.supportedReasoningEfforts.map((option) => option.value).join("、") || "无";
@@ -7561,25 +7704,32 @@ export class ProxySessionController {
       throw new Error("Provider 已发生变化，请重新打开运行设置后选择。");
     }
     const models = await loaded.runtime.listModels(selectedSettings.modelProvider, selectedSettings.model);
-    const selected = models.find((item) => item.id === model);
-    if (!selected) throw new Error(`未知模型：${model}`);
+    const catalogModel = models.find((item) => item.id === model);
+    if (!catalogModel) throw new Error(`未知模型：${model}`);
+    const variant = modelContextOption(catalogModel, options.selection?.context)?.modelBackendVariant;
+    if (options.selection?.context && !variant) throw new Error("当前模型不支持选中的上下文大小。");
+    const selected = modelWithContext(catalogModel, variant);
     const currentEffort = selectedSettings.reasoningEffort;
     const compatible = currentEffort
       ? selected.supportedReasoningEfforts.length === 0
         || selected.supportedReasoningEfforts.some((option) => option.value === currentEffort)
       : false;
-    const nextEffort = compatible ? currentEffort : selected.defaultReasoningEffort;
+    const nextEffort = options.selection?.thinking ?? (compatible ? currentEffort : selected.defaultReasoningEffort);
+    if (options.selection?.thinking && selected.supportedReasoningEfforts.length
+      && !selected.supportedReasoningEfforts.some(option => option.value === nextEffort)) {
+      throw new Error("当前模型不支持选中的思考强度。");
+    }
 
     if (pending) {
-      await this.savePendingProviderSelection(loaded, { ...pending.settings, model, reasoningEffort: selectProviderReasoningEffort(selected, nextEffort) }, contextKey, options, "model");
+      await this.savePendingProviderSelection(loaded, { ...pending.settings, model, modelBackendVariant: variant, reasoningEffort: selectProviderReasoningEffort(selected, nextEffort) }, contextKey, options, "model");
       return;
     }
     await this.sessionHydrationOperations.run(loaded.record.localSessionId, async () => {
-      await loaded.runtime.setModel(loaded.record.localSessionId, model);
+      await loaded.runtime.setModel(loaded.record.localSessionId, model, variant);
       if (nextEffort && nextEffort !== currentEffort) {
         await loaded.runtime.setReasoningEffort(loaded.record.localSessionId, nextEffort);
       }
-      this.store.updateRuntimeSession(loaded.record.localSessionId, { model, reasoningEffort: nextEffort });
+      this.store.updateRuntimeSession(loaded.record.localSessionId, { model, modelBackendVariant: variant ?? null, reasoningEffort: nextEffort });
       this.outbound.updateSessionModel(loaded.record.localSessionId, model, loaded.session.modelProvider, nextEffort);
     });
     const effortMessage = nextEffort && nextEffort !== currentEffort
@@ -8065,7 +8215,7 @@ export class ProxySessionController {
     if (options.expectedModel && currentModel.id !== options.expectedModel) {
       throw new Error("模型已发生变化，请重新打开 /model。");
     }
-    const supported = currentModel.supportedReasoningEfforts;
+    const supported = modelWithContext(currentModel, selectedSettings.modelBackendVariant).supportedReasoningEfforts;
 
     if (!supported.some((option) => option.value === effort)) {
       const options = supported.map((option) => option.value).join("、") || "无";
@@ -9792,6 +9942,7 @@ export class ProxySessionController {
     return {
       modelProvider: current.modelProvider,
       model: current.model,
+      modelBackendVariant: current.modelBackendVariant,
       reasoningEffort: current.reasoningEffort,
       permissionMode: current.permissionMode,
     };
@@ -10409,6 +10560,7 @@ function mergeExecutionSettings(
   return {
     modelProvider: overrides.modelProvider ?? defaults.modelProvider,
     model: overrides.model ?? defaults.model,
+    modelBackendVariant: overrides.modelBackendVariant,
     reasoningEffort: overrides.reasoningEffort ?? defaults.reasoningEffort,
     permissionMode: overrides.permissionMode ?? defaults.permissionMode,
   };
@@ -10898,6 +11050,11 @@ function mapRemoteTurnStatus(status?: RemoteSessionSummary["lastTurnStatus"]): s
   return status;
 }
 
+// For routed Codex threads the remote "openai" identifies the transport, not the user's selection.
+function logicalProvider(saved?: string, remote?: string): string | undefined {
+  return remote === "openai" && saved ? saved : remote ?? saved;
+}
+
 function mergeRemoteTaskStatus(record: SessionRecord, remote?: RemoteSessionSummary): SessionRecord {
   if (!remote) return record;
   if (record.lastTurnStatus === "unknown"
@@ -10914,7 +11071,7 @@ function mergeRemoteTaskStatus(record: SessionRecord, remote?: RemoteSessionSumm
     ...record,
     title: remote.title ?? record.title,
     cwd: remote.cwd || record.cwd,
-    modelProvider: remote.modelProvider ?? record.modelProvider,
+    modelProvider: logicalProvider(record.modelProvider, remote.modelProvider),
     model: remote.model ?? record.model,
     reasoningEffort: remote.reasoningEffort ?? record.reasoningEffort,
     permissionMode: remote.permissionMode ?? record.permissionMode,
@@ -11267,7 +11424,7 @@ function defaultResourcePrompt(message: IncomingMessage): string {
 
 function isCommandMessage(message: IncomingMessage): boolean {
   const text = normalizeFeishuPostText(message.text).trimStart();
-  return text.startsWith("/") || text.startsWith("!");
+  return text.startsWith("/") || text.startsWith("!") || text.startsWith("！");
 }
 
 function isReferenceSource(message: IncomingMessage): boolean {

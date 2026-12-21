@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { ModelQueueStatus, PlanStep, ToolState } from "../runtime/types.js";
 import type { TraeTaskPlanStep } from "./TraeTaskPlan.js";
 import { toolTimestamp } from "../utils/toolTimestamp.js";
+import { collaborationTool, type Collaboration } from "./SubagentTracker.js";
+import { redactProviderRoute } from "./ProviderSwitch.js";
 import { readTaskNotification, readTaskNotifications, type TaskNotificationActivity } from "./TraeTaskNotification.js";
 
 // Optional TraeX extension; ordinary Codex notifications need no queue fields.
@@ -71,7 +73,8 @@ export type MappedCodexNotification =
   | ({ kind: "mode_change_requested"; threadId: string; turnId: string } & z.infer<typeof modeChangeRequest>)
   | ({ kind: "mode_change_resolved"; threadId: string; turnId: string } & z.infer<typeof modeChangeResolution>)
   | { kind: "plan"; threadId: string; turnId: string; steps: TraeTaskPlanStep[]; source?: "taskV2" }
-  | { kind: "tool"; phase: "started" | "updated"; threadId: string; turnId: string; tool: ToolState }
+  | { kind: "tool"; phase: "started" | "updated"; threadId: string; turnId: string; tool: ToolState; collaboration?: Collaboration }
+  | { kind: "subagent_activity"; threadId: string; turnId: string; agentThreadId: string; activity: string; eventId?: string }
   | { kind: "tool_output_delta"; threadId: string; turnId: string; toolId: string; delta: string }
   | {
       kind: "terminal";
@@ -239,6 +242,17 @@ export function mapCodexNotification(method: string, params: unknown): MappedCod
       return { kind: "agent_message_phase", threadId, turnId, itemId, phase };
     }
     const phase = method === "item/started" ? "started" : "updated";
+    if (params.item.type === "collabAgentToolCall") {
+      const mapped = collaborationTool(params.item, threadId, phase === "started",
+        toolTimestamp(params.startedAtMs), toolTimestamp(params.completedAtMs));
+      return mapped && { kind: "tool", phase, threadId, turnId, ...mapped };
+    }
+    if (params.item.type === "subAgentActivity") {
+      const agentThreadId = nonEmptyString(params.item.agentThreadId);
+      const activity = stringValue(params.item.kind);
+      if (!agentThreadId || agentThreadId === threadId || !activity || activity === "interacted") return;
+      return { kind: "subagent_activity", threadId, turnId, agentThreadId, activity, eventId: nonEmptyString(params.item.id) };
+    }
     const tool = mapTool(params.item, phase, toolTimestamp(params.startedAtMs), toolTimestamp(params.completedAtMs));
     if (!tool) return undefined;
     return {
@@ -286,8 +300,8 @@ function reasoningSections(value: unknown): string[] | undefined {
 
 export function formatCodexError(error: unknown): string | undefined {
   if (!isRecord(error)) return undefined;
-  const message = stringValue(error.message)?.trim();
-  const details = stringValue(error.additionalDetails)?.trim();
+  const message = redactProviderRoute(stringValue(error.message)?.trim() ?? "");
+  const details = redactProviderRoute(stringValue(error.additionalDetails)?.trim() ?? "");
   if (!message) return details || undefined;
   if (!details || message.includes(details)) return message;
   return details.includes(message) ? details : `${message}\n\n${details}`;

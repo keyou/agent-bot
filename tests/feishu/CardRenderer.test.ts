@@ -8,6 +8,22 @@ import { COMMAND_NAMES, CommandRouter } from "../../src/commands/CommandRouter.j
 import { CardRenderer } from "../../src/feishu/CardRenderer.js";
 import type { TurnViewState } from "../../src/presentation/turnViewTypes.js";
 
+test("renders terminal delivery fallback without rejected content or execution controls", () => {
+  const renderer = new CardRenderer();
+  for (const [status, title] of [["completed", "已完成"], ["failed", "执行失败"], ["cancelled", "已停止"]] as const) {
+    const input = { ...state(), status, prompt: "rejected prompt", taskTitle: "rejected title", error: "rejected error",
+      activities: [{ kind: "assistant" as const, id: "a", text: "rejected content" }] };
+    const card = renderer.renderTurnDeliveryFallback(input, "https://preview.test/turn", "https://preview.test/workspace");
+    expect(card).toMatchObject({ header: { title: { content: expect.stringContaining(title) } } });
+    const serialized = JSON.stringify(card);
+    expect(serialized).toContain("https://preview.test/turn");
+    expect(serialized).toContain("https://preview.test/workspace");
+    expect(serialized).not.toContain("rejected");
+    expect(serialized).not.toContain("turn_cancel");
+    expect(serialized).not.toContain("turn_reset");
+  }
+});
+
 test("shows model queue positions on the same running card without changing Codex status or controls", () => {
   const renderer = new CardRenderer();
   const input = { ...state(), status: "running" as const };

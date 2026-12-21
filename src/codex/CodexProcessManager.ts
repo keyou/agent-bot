@@ -13,6 +13,7 @@ import {
 import type { AgentProcessInfo } from "../runtime/types.js";
 import { spawnStdioCommand } from "../utils/spawnCommand.js";
 import { assertSupportedCodexVersion } from "./CodexVersion.js";
+import { redactProviderRoute } from "./ProviderSwitch.js";
 import { resolveUserPath } from "../config/paths.js";
 
 export class CodexProcessManager implements AppServerClientProvider {
@@ -72,7 +73,7 @@ export class CodexProcessManager implements AppServerClientProvider {
     const client = new AppServerConnection(child, this.logger.child({ component: "codex-app-server" }));
     this.client = client;
     readline.createInterface({ input: child.stderr, crlfDelay: Infinity }).on("line", (line) => {
-      this.logger.debug({ line }, "App Server stderr.");
+      this.logger.debug({ line: redactProviderRoute(line) }, "App Server stderr.");
     });
     child.once("error", (error) => this.logger.error({ error }, "App Server process error."));
     child.once("exit", (code, signal) => {

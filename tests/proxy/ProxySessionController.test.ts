@@ -1,3 +1,4 @@
+import { browserFetch } from "../local-files/BrowserDocument.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +17,7 @@ import * as agentExecutionDefaultsStore from "../../src/config/AgentExecutionDef
 import { generateGroupAvatarPng, resolveGroupAvatarProjectName } from "../../src/feishu/GroupAvatarGenerator.js";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
 import { FeishuTurnPresenter } from "../../src/feishu/FeishuTurnPresenter.js";
+import { FeishuMessageClient } from "../../src/feishu/FeishuMessageClient.js";
 import { renderMergedForwardPrompt, renderReferencedMessage } from "../../src/feishu/MergedForwardMessage.js";
 import type { CardAction, FeishuOutbound, IncomingMessage } from "../../src/feishu/types.js";
 import type { TurnPresenter } from "../../src/presentation/OutboundRouter.js";
@@ -461,8 +463,9 @@ function fixture(
       return goal;
     }),
     clearGoal: vi.fn(async (sessionId) => goals.delete(sessionId)),
-    setModel: vi.fn(async (sessionId, model) => {
+    setModel: vi.fn(async (sessionId, model, modelBackendVariant) => {
       sessions.get(sessionId)!.model = model;
+      sessions.get(sessionId)!.modelBackendVariant = modelBackendVariant;
     }),
     setReasoningEffort: vi.fn(async (sessionId, effort) => {
       sessions.get(sessionId)!.reasoningEffort = effort;
@@ -1071,6 +1074,35 @@ describe("scheduled prompt integration", () => {
     expect(f.runtime.startTurn).toHaveBeenCalledWith(f.id,{text:expect.stringContaining(file),localImagePaths:[image]});
     expect(f.store.schedules.getRun(run.id)?.status).toBe("running");
     expect(f.store.getTurnAttempt(run.id)?.localImagePaths).toEqual([image]);
+  });
+
+  test("a scheduled Workspace prompt runs with its original image even when it is too large for Feishu", async () => {
+    const f = await scheduledFixture();
+    f.store.recordChatContext("chat_id:c1", "group");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-large-prompt-"));
+    tempDirs.push(root);
+    const image = path.join(root, "large.png");
+    fs.writeFileSync(image, "");
+    fs.truncateSync(image, 50 * 1024 * 1024);
+    const job = f.controller.controlCreateWorkspaceSchedule(f.id, {prompt:"Review", cron:"0 10 * * *", timeZone:"Asia/Singapore"},
+      "86187120-8877-4ae3-a72a-a0b7dc9ee198", {fingerprint:"image", attachments:{images:[image], files:[]}});
+    const run = f.store.schedules.dispatch(job, Date.now(), Date.now(), {manual:true})!;
+    const client = new FeishuMessageClient(f.config, f.logger);
+    f.config.feishu.appId = "test";
+    f.config.feishu.appSecret = "secret";
+    f.outbound.sendPromptImages = client.sendPromptImages.bind(client);
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("Unexpected Feishu request"))
+      .mockResolvedValueOnce(Response.json({code:0, tenant_access_token:"token", expire:7200}))
+      .mockResolvedValueOnce(Response.json({code:0, data:{message_id:"om_notice"}}));
+    try {
+      await f.controller.drainScheduledPrompts(f.id);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(String(fetchMock.mock.calls[1]![1]!.body)).toContain("未上传到飞书");
+      expect(f.runtime.startTurn).toHaveBeenCalledExactlyOnceWith(f.id, {text:"Review", localImagePaths:[image]});
+      expect(f.store.schedules.getRun(run.id)?.status).toBe("running");
+      expect(f.store.schedules.get(job.id)?.status).toBe("enabled");
+    } finally { fetchMock.mockRestore(); }
   });
 
   test("a failed scheduled prompt delivery pauses the plan without creating a card or submitting work", async () => {
@@ -1780,6 +1812,12 @@ describe("crash recovery", () => {
   test.each(["codex", "traex"])("automatically continues a verified interrupted %s turn on the same task without replaying its prompt", async (agentName) => {
     const f = recoveryFixture("not_loaded", "chat_id:c1", agentName);
     try {
+      // The task started in one conversation and later moved to a Feishu group.
+      for (const [id,context,startedAt] of [["earlier","chat_id:c1",1000],["recent","chat_id:group",2000]] as const) {
+        f.store.saveTurnSnapshot(id,"crashed",{...createTurnViewState("crashed",id,startedAt),status:"completed"},context);
+      }
+      f.store.saveTurnParent("recent","crashed","earlier");
+      f.store.saveTurnParent("old-turn","crashed","recent");
       vi.mocked(f.runtime.synchronizeSession).mockImplementation(async (id) => {
         const session = f.sessions.get(id)!;
         session.activeTurnId = undefined;
@@ -1795,6 +1833,7 @@ describe("crash recovery", () => {
       expect(f.store.provenance.forTurn("turn_1", "crashed")).toMatchObject({
         trigger: "recovery_continuation", parentSourceTurnId: "old-turn",
       });
+      expect(f.store.getTurnParent("turn_1","crashed")).toBe("old-turn");
       for (const listener of f.listeners) listener({ type: "turn_cancelled", sessionId: "crashed", turnId: "old-turn" });
       await f.controller.recoverInterruptedTasks();
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -2257,6 +2296,31 @@ describe("crash recovery", () => {
 });
 
 describe("ProxySessionController", () => {
+  test("persists context choices, validates reasoning per variant and clears Max when switching models", async () => {
+    const { controller, runtime, store } = fixture();
+    const models = await runtime.listModels();
+    models[0]!.contextOptions = [
+      { id: "standard", modelBackendVariant: "test__std", contextWindow: 256000,
+        supportedReasoningEfforts: [{ value: "low" }], defaultReasoningEffort: "low" },
+      { id: "max", modelBackendVariant: "test__max", contextWindow: 1000000,
+        supportedReasoningEfforts: [{ value: "high" }], defaultReasoningEffort: "high" },
+    ];
+    vi.mocked(runtime.listModels).mockResolvedValue(models);
+    await controller.onMessage(message("/new Context"));
+    const id = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const max = await controller.controlTaskSettings(id, "context", "test__max", { quiet: true });
+    expect(max.session).toMatchObject({ modelBackendVariant: "test__max", reasoningEffort: "high" });
+    expect(max.reasoningOptions).toEqual([{ value: "high" }]);
+    await expect(controller.controlTaskSettings(id, "thinking", "low", { quiet: true })).rejects.toThrow("不支持");
+    await expect(controller.controlTaskSettings(id, "context", "other__max", { quiet: true })).rejects.toThrow("不支持");
+    const standard = await controller.controlTaskSettings(id, "context", "test__std", { quiet: true });
+    expect(standard.session).toMatchObject({ modelBackendVariant: "test__std", reasoningEffort: "low" });
+    await controller.controlTaskSettings(id, "model", "gpt-next", { quiet: true });
+    expect(store.getSession(id)?.modelBackendVariant).toBeUndefined();
+    expect(runtime.getSession(id)?.modelBackendVariant).toBeUndefined();
+    await controller.controlTaskSettings(id, "model", "gpt-test", { quiet: true });
+    expect(store.getSession(id)).toMatchObject({ modelBackendVariant: "test__std", reasoningEffort: "low" });
+  });
   test("opens update choices without a task and routes explicit selections within their topic", async () => {
     const { controller, showUpdates, selectUpdate, runtime, store } = fixture();
     const incoming = { ...threadMessage("c1", "group", "topic-update", "root", "/update"), userId: "ou_owner" };
@@ -5092,6 +5156,91 @@ describe("ProxySessionController", () => {
     } finally { replacement.close(); reopened.close(); }
   });
 
+  test.each(["image", "file", "resume", "create", "paired reply"])(
+    "recovers an acknowledged inbound message interrupted during %s preparation exactly once", async (phase) => {
+      const { controller, runtime, outbound, outboundRouter, store, sessions, config, logger } = fixture();
+      const source = phase === "paired reply" ? { ...message(""), images: [{ imageKey: "first" }, { imageKey: "second" }] } : undefined;
+      const incoming = {
+        ...message("check both screenshots"),
+        ...(source ? { parentMessageId: source.messageId } : { images: [{ imageKey: "first" }, { imageKey: "second" }] }),
+        files: [{ fileKey: "log", fileName: "issue.log" }],
+      };
+      if (phase !== "create") await controller.onMessage(message("/new"));
+      sessions.clear();
+      vi.mocked(outbound.addReaction!).mockClear().mockResolvedValue("received");
+      let release!: () => void;
+      const barrier = new Promise<void>((resolve) => { release = resolve; });
+      if (phase === "image" || phase === "paired reply") {
+        vi.mocked(outbound.downloadImage!).mockResolvedValueOnce("first.png")
+          .mockImplementationOnce(async () => { await barrier; return "second.png"; });
+      } else if (phase === "file") {
+        vi.mocked(outbound.downloadFile!).mockImplementationOnce(async () => { await barrier; return "issue.log"; });
+      } else if (phase === "resume") {
+        vi.mocked(runtime.resumeSession).mockImplementationOnce(async (input) => {
+          await barrier;
+          return { ...input, runtimeKind: "codex" };
+        });
+      } else {
+        vi.mocked(runtime.createSession).mockImplementationOnce(async (input) => {
+          await barrier;
+          return { ...input, remoteSessionId: "thr_created", runtimeKind: "codex" };
+        });
+      }
+      const processing = Promise.all([source && controller.onMessage(source), controller.onMessage(incoming)]);
+      if (phase === "image" || phase === "paired reply") await vi.waitFor(() => expect(outbound.downloadImage).toHaveBeenCalledTimes(2));
+      if (phase === "file") await vi.waitFor(() => expect(outbound.downloadFile).toHaveBeenCalled());
+      if (phase === "resume") await vi.waitFor(() => expect(runtime.resumeSession).toHaveBeenCalled());
+      if (phase === "create") await vi.waitFor(() => expect(runtime.createSession).toHaveBeenCalled());
+      const sessionId = store.getUserContext(incoming.contextKey)!.currentSessionId!;
+      controller.close();
+      release();
+      await processing;
+      expect(runtime.startTurn).not.toHaveBeenCalled();
+      expect(store.inboundMessages.listPending()).toMatchObject([{
+        message: incoming, status: "received", localSessionId: sessionId, ...(source ? { source } : {}),
+      }]);
+      store.close();
+      sessions.clear();
+      const reopened = new StateStore(config.storage.sqlitePath);
+      const replacement = new ProxySessionController(
+        config, reopened, new AgentRuntimeRegistry({ codex: runtime }), outboundRouter, logger,
+        undefined, undefined, undefined, undefined, undefined, 0,
+      );
+      try {
+        await replacement.recoverInterruptedTasks();
+        await replacement.onMessage(incoming);
+        expect(runtime.startTurn).toHaveBeenCalledExactlyOnceWith(sessionId, {
+          text: expect.stringContaining(path.join(process.cwd(), "issue.log")),
+          localImagePaths: ["first", "second"].map(key => path.join(process.cwd(), key + ".png")),
+        });
+        expect(runtime.steerTurn).not.toHaveBeenCalled();
+        expect(outbound.sendText).not.toHaveBeenCalledWith(incoming.contextKey, expect.stringContaining("重启前存在未完成任务"));
+        expect(reopened.findIncompleteTurnAttemptForSession(sessionId)).toMatchObject({ status: "running", turnId: "turn_1" });
+        expect(outbound.addReaction).toHaveBeenCalledTimes(source ? 2 : 1);
+        expect(outbound.addReaction).toHaveBeenCalledWith(incoming.messageId, "OnIt");
+        if (source) expect(reopened.findTurnAnchorByMessageId(source.messageId)?.turnId).toBe("turn_1");
+        expect(outbound.readReferencedMessage).not.toHaveBeenCalled();
+        expect(reopened.getMessageReaction(incoming.messageId)).toMatchObject({ reactionId: "received", turnId: "turn_1" });
+        expect(reopened.inboundMessages.listPending()).toEqual([]);
+      } finally { replacement.close(); reopened.close(); }
+    },
+  );
+
+  test("marks an inbound steer non-replayable before calling the runtime", async () => {
+    const { controller, runtime, store } = fixture();
+    await controller.onMessage(message("running"));
+    const incoming = message("additional input");
+    let pending: string | undefined;
+    vi.mocked(runtime.steerTurn).mockImplementationOnce(async () => {
+      pending = store.inboundMessages.listPending().find(row => row.message.messageId === incoming.messageId)?.status;
+      throw new Error("connection lost");
+    });
+    await controller.onMessage(incoming);
+    expect(pending).toBe("dispatching");
+    expect(runtime.steerTurn).toHaveBeenCalledOnce();
+    expect(runtime.startTurn).toHaveBeenCalledOnce();
+  });
+
   test("retains an acknowledgement interrupted by close for the replacement controller", async () => {
     const { controller, runtime, outbound, store } = fixture();
     let release!: (value: string) => void;
@@ -5106,13 +5255,14 @@ describe("ProxySessionController", () => {
     expect(store.inboundMessages.listPending()).toMatchObject([{ message: incoming, status: "received" }]);
   });
 
-  test.each(["dispatching", "stale", "delayed", "command", "superseded", "stop", "binding"])(
+  test.each(["dispatching", "stale", "delayed", "command", "! echo", "！echo", "superseded", "stop", "binding"])(
     "does not replay an unsafe interrupted inbound message: %s", async (kind) => {
       const { controller, runtime, outbound, store, restart } = fixture();
       await controller.onMessage(message("/new"));
       const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
       const incoming = {
-        messageId: "pending_original", contextKey: "chat_id:c1", text: kind === "command" ? "/restart" : "old work",
+        messageId: "pending_original", contextKey: "chat_id:c1",
+        text: kind === "command" ? "/restart" : kind.endsWith("echo") ? kind : "old work",
         ...(kind === "delayed" ? { createdAt: Date.now() - 21 * 60_000 } : {}),
       };
       store.inboundMessages.claim(incoming, sessionId, store.executionGeneration(sessionId));
@@ -5143,18 +5293,25 @@ describe("ProxySessionController", () => {
     expect(store.inboundMessages.listPending()).toEqual([]);
   });
 
-  test.each(["acknowledgement", "download", "stop"])("rechecks recovery boundaries after waiting for %s", async (kind) => {
-    const { controller, runtime, outbound, store } = fixture();
+  test.each(["acknowledgement", "download", "resume", "stop"])("rechecks recovery boundaries after waiting for %s", async (kind) => {
+    const { controller, runtime, outbound, store, sessions } = fixture();
     await controller.onMessage(message("/new"));
     const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
     const incoming = { ...message("old pending image"), images: [{ imageKey: "old_image" }] };
     store.inboundMessages.claim(incoming, sessionId, store.executionGeneration(sessionId));
     let release!: (value: string) => void;
     const barrier = new Promise<string>((resolve) => { release = resolve; });
-    if (kind === "download") vi.mocked(outbound.downloadImage!).mockReturnValueOnce(barrier);
+    if (kind === "resume") {
+      sessions.clear();
+      vi.mocked(runtime.resumeSession).mockImplementationOnce(async input => {
+        await barrier;
+        return { ...input, runtimeKind: "codex" };
+      });
+    } else if (kind === "download") vi.mocked(outbound.downloadImage!).mockReturnValueOnce(barrier);
     else vi.mocked(outbound.addReaction!).mockReturnValueOnce(barrier);
     const recovery = controller.recoverInterruptedTasks();
-    if (kind === "download") await vi.waitFor(() => expect(outbound.downloadImage).toHaveBeenCalled());
+    if (kind === "resume") await vi.waitFor(() => expect(runtime.resumeSession).toHaveBeenCalled());
+    else if (kind === "download") await vi.waitFor(() => expect(outbound.downloadImage).toHaveBeenCalled());
     else await vi.waitFor(() => expect(outbound.addReaction).toHaveBeenCalledWith(incoming.messageId, "OnIt"));
     if (kind === "stop") store.requestSessionExecutionStop(sessionId);
     else {
@@ -11740,6 +11897,11 @@ describe("ProxySessionController", () => {
     const { controller, runtime, store } = fixture();
     await controller.onMessage(message("prepare a plan"));
     const task = store.listSessions("chat_id:c1")[0]!;
+    const pending = createTurnViewState(task.localSessionId, "turn_1", Date.now());
+    pending.status = "waiting_for_approval";
+    pending.approval = { id: "mode:thr_1:r1", kind: "mode_change", title: "确认方案",
+      options: [{ id: "accept", label: "执行" }, { id: "decline", label: "修改" }, { id: "cancel", label: "取消" }] };
+    store.saveTurnSnapshot("turn_1", task.localSessionId, pending);
     await controller.onCardAction({
       actionId: `plan-${decision}`, contextKey: "chat_id:c1",
       value: { action: "approval", sessionId: task.localSessionId, turnId: "turn_1", requestId: "mode:thr_1:r1", decision },
@@ -11984,7 +12146,7 @@ describe("ProxySessionController", () => {
       expect(html).toContain("Full external answer");
       expect(read).toHaveBeenCalledExactlyOnceWith(remote.id, remote.lastTurnId);
       const detail = new URL(url); detail.searchParams.set("detail", "tool:cmd");
-      const body = await (await fetch(detail)).json() as { content: string };
+      const body = await (await browserFetch(detail)).json() as { content: string };
       expect(body.content).toContain(output);
       expect(body.content).toContain(command);
       expect(store.previews.load(remote.lastTurnId!)?.promptImagePaths).toEqual([image]);
@@ -12600,13 +12762,17 @@ describe("ProxySessionController", () => {
       value: { action: "settings_permission_select", sessionId, contextKey: "chat_id:c1", permissionMode: "confirm" },
     });
     await controller.onCardAction({ actionId: "a1", contextKey: "chat_id:c1", value: { action: "turn_details", turnId: "turn_1" } });
+    const pending = createTurnViewState(sessionId, "turn_1", Date.now());
+    pending.status = "waiting_for_approval";
+    pending.approval = { id: "req_1", title: "确认执行", options: [{ id: "accept", label: "允许" }] };
+    store.saveTurnSnapshot("turn_1", sessionId, pending);
     await controller.onCardAction({
       actionId: "a2",
       contextKey: "chat_id:c1",
       value: { action: "approval", sessionId, requestId: "req_1", decision: "accept" },
     });
 
-    expect(runtime.setModel).toHaveBeenCalledWith(sessionId, "gpt-test");
+    expect(runtime.setModel).toHaveBeenCalledWith(sessionId, "gpt-test", undefined);
     expect(runtime.setPermissionMode).toHaveBeenCalledWith(sessionId, "confirm");
     expect(presenter.showDetails).toHaveBeenCalledWith("chat_id:c1", "turn_1");
     expect(runtime.respondToApproval).toHaveBeenCalledWith(sessionId, "req_1", "accept");
@@ -13161,7 +13327,8 @@ describe("ProxySessionController", () => {
   });
 
   test("binds a single Feishu group to an existing Workspace task without starting an Agent session", async () => {
-    const { controller, runtime, store, outbound } = fixture();
+    const { config, controller, runtime, store, outbound } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const task = controller.controlCreateWorkspaceTask("sess_link_group", "ou_owner", "Link this task", "codex", process.cwd());
     const creation = controller.controlCreateWorkspaceTaskGroup(task.localSessionId, "ou_owner");
     await expect(controller.controlCreateWorkspaceTaskGroup(task.localSessionId, "ou_owner")).rejects.toThrow("正在为此任务创建群聊");
@@ -13177,7 +13344,8 @@ describe("ProxySessionController", () => {
   });
 
   test("renames the linked Agent Bot group from Workspace without echoing a truncated name back into the task", async () => {
-    const { controller, runtime, store, outbound, config } = fixture();
+    const { config, controller, runtime, store, outbound } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     config.feishu.appId = "cli_bot";
     config.feishu.groupNameFormat.project = "{agent} | {project} | {taskname}";
     const task = controller.controlCreateWorkspaceTask("sess_rename", "ou_owner", "Original", "codex", process.cwd());
@@ -13206,7 +13374,8 @@ describe("ProxySessionController", () => {
   });
 
   test("Workspace skips manual groups, other apps, private chats, topics and non-current tasks", async () => {
-    const { controller, store, outbound, config } = fixture();
+    const { config, controller, store, outbound } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     config.feishu.appId = "cli_bot";
     await controller.onMessage(groupMessage("oc_manual", "/new Task"));
     const task = store.getUserContext("chat_id:oc_manual")!.currentSessionId!;
@@ -13228,7 +13397,8 @@ describe("ProxySessionController", () => {
 
   test.each(["workspace_task_group_created", "session_switch_group", "welcome", "unknown", "switched"])(
     "verifies old groups and rechecks the current task before renaming (%s)", async (evidence) => {
-      const { controller, store, config, outbound } = fixture();
+      const { config, controller, store, outbound } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
       config.feishu.appId = "cli_bot";
       const key = "chat_id:oc_legacy";
       await controller.onMessage(groupMessage("oc_legacy", "/new Original"));
@@ -13263,7 +13433,8 @@ describe("ProxySessionController", () => {
   );
 
   test("Workspace saves the task title without waiting for a failing Feishu rename", async () => {
-    const { controller, runtime, store, outbound, config, logger } = fixture();
+    const { config, controller, runtime, store, outbound, logger } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     config.feishu.appId = "cli_bot";
     const task = controller.controlCreateWorkspaceTask("sess_group_failure", "ou_owner", "Original", "codex");
     await controller.controlCreateWorkspaceTaskGroup(task.localSessionId, "ou_owner");
@@ -13293,7 +13464,8 @@ describe("ProxySessionController", () => {
   });
 
   test("a group lookup failure cannot turn a saved Workspace rename into an error", async () => {
-    const { controller, store, logger } = fixture();
+    const { config, controller, store, logger } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const task = controller.controlCreateWorkspaceTask("sess_lookup_failure", "ou_owner", "Original", "codex");
     const failure = new Error("Group lookup failed");
     vi.spyOn(store, "listSessionContextKeys").mockImplementationOnce(() => { throw failure; });
@@ -13303,7 +13475,8 @@ describe("ProxySessionController", () => {
   });
 
   test("loads a linked Workspace task from Feishu without retargeting its previous final answer", async () => {
-    const { controller, runtime, store, presenter, remoteSessions } = fixture();
+    const { config, controller, runtime, store, presenter, remoteSessions } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const task = controller.controlCreateWorkspaceTask("sess_link_history", "ou_owner", "Link history", "codex", process.cwd());
     const previous = "workspace-turn";
     store.updateRuntimeSession(task.localSessionId, {
@@ -13327,7 +13500,8 @@ describe("ProxySessionController", () => {
   });
 
   test.each(["automatic", "manual"])("keeps a pre-link queued Prompt local on %s dispatch", async (dispatch) => {
-    const { controller, runtime, outbound, store, sessions, remoteSessions, presenter } = fixture();
+    const { config, controller, runtime, outbound, store, sessions, remoteSessions, presenter } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const task = controller.controlCreateWorkspaceTask("sess_link_queue", "ou_owner", "Link queue", "codex", process.cwd());
     await controller.controlSendTaskPrompt(task.localSessionId, "Active Workspace turn", {
       requestId: "first-local", onSubmitting() {}, onPosted() {},
@@ -13356,7 +13530,8 @@ describe("ProxySessionController", () => {
   });
 
   test("uses the selected Workspace Agent for subscription quota without creating a task", async () => {
-    const { controller, runtime } = fixture();
+    const { config, controller, runtime, store } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const read = vi.fn(async () => ({ buckets: [{ windows: [{ remaining: 80 }] }] }));
     Object.assign(runtime, { readSubscriptionQuota: read });
     expect(await controller.controlWorkspaceQuota("codex", "task", "azure")).toEqual({ buckets: [{ windows: [{ remaining: 80 }] }] });
@@ -13413,7 +13588,8 @@ describe("ProxySessionController", () => {
   });
 
   test("reserves a Workspace task without starting the runtime until its first Prompt", async () => {
-    const { controller, runtime, outbound } = fixture();
+    const { config, controller, runtime, outbound, store } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-workspace-draft-"));
     tempDirs.push(directory);
     expect(await controller.controlWorkspaceDraftSettings("codex", "azure")).toMatchObject({ provider: "azure", model: "gpt-test" });
@@ -13433,7 +13609,8 @@ describe("ProxySessionController", () => {
   });
 
   test("starts a multi-project Workspace task with its explicit roots in selection order", async () => {
-    const { controller, runtime, store } = fixture();
+    const { config, controller, runtime, store } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const cwd = process.cwd(), additional = [path.join(cwd, "tests"), path.join(cwd, "src")];
     const task = controller.controlCreateWorkspaceTask("sess_projects", "owner", "Projects", "codex", cwd);
     saveAdditionalProjects(store, task.localSessionId, additional);
@@ -13446,7 +13623,8 @@ describe("ProxySessionController", () => {
   });
 
   test("uses the unprefixed Feishu group task title in Workspace until App Server supplies a name", async () => {
-    const { controller, runtime, store, listeners, config, outbound } = fixture();
+    const { config, controller, runtime, store, listeners, outbound } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     config.feishu.groupNameFormat.dateFormat = "yyyy/MM/dd";
     await controller.onMessage({
       messageId: "group-for-title", contextKey: "chat_id:c1", chatId: "c1",
@@ -13473,7 +13651,8 @@ describe("ProxySessionController", () => {
   });
 
   test("keeps the default Workspace task name for an image-only first turn", async () => {
-    const { controller, store, runtime } = fixture();
+    const { config, controller, store, runtime } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const task = controller.controlCreateWorkspaceTask("sess_image_title", "owner", undefined, "codex", process.cwd());
     await controller.controlSendTaskPrompt(task.localSessionId, "", {
       requestId: "image-title", localImagePaths: ["screenshot.png"], onSubmitting() {}, onPosted() {},
@@ -13484,7 +13663,8 @@ describe("ProxySessionController", () => {
   });
 
   test("sends locations for whole lines and carries excerpts for partial selections", async () => {
-    const { controller, runtime } = fixture();
+    const { config, controller, runtime, store } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const task = controller.controlCreateWorkspaceTask("sess_inline_quotes", "owner", "Inline quotes", "codex", process.cwd());
     await controller.controlSendTaskPrompt(task.localSessionId, "", {
       requestId: "request-quotes", onSubmitting() {}, onPosted() {},
@@ -13503,7 +13683,8 @@ describe("ProxySessionController", () => {
   });
 
   test("starts a Workspace turn even if its Feishu copy fails", async () => {
-    const { controller, runtime, outbound, store } = fixture();
+    const { config, controller, runtime, outbound, store } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const task = controller.controlCreateWorkspaceTask("sess_local_first", "owner", "Local first", "codex", process.cwd());
     store.recordChatContext("chat_id:origin", "group");
     store.attachSessionToContext("chat_id:origin", task.localSessionId);
@@ -13519,7 +13700,8 @@ describe("ProxySessionController", () => {
   });
 
   test("reuses an existing private-chat binding for Workspace delivery without creating a group", async () => {
-    const { controller, runtime, outbound, presenter, store } = fixture();
+    const { config, controller, runtime, outbound, presenter, store } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const context = "chat_id:oc_private";
     await controller.onMessage({ ...message("/new Private task"), contextKey: context, chatId: "oc_private", chatType: "p2p", userId: "ou_owner" });
     const task = store.getUserContext(context)!.currentSessionId!;
@@ -13540,7 +13722,8 @@ describe("ProxySessionController", () => {
   });
 
   test.each(["Feishu", "Agent"])("can finish the Workspace Prompt delivery to %s first", async (first) => {
-    const { controller, runtime, outbound, store } = fixture();
+    const { config, controller, runtime, outbound, store } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const task = controller.controlCreateWorkspaceTask("sess_parallel_send", "owner", "Parallel delivery", "codex", process.cwd());
     const group = "chat_id:workspace-group";
     store.recordChatContext(group, "group");
@@ -13582,7 +13765,8 @@ describe("ProxySessionController", () => {
   });
 
   test("supports targeted CLI new, queue, fork, and switch controls", async () => {
-    const { controller, runtime, sessions, remoteSessions, store, listeners } = fixture();
+    const { config, controller, runtime, sessions, remoteSessions, store, listeners } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const project = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-cli-task-project-"));
     tempDirs.push(project);
     await controller.onMessage(groupMessage("origin", `/new Source --dir "${project}"`));
@@ -13618,7 +13802,8 @@ describe("ProxySessionController", () => {
   });
 
   test("forks a Workspace task at the selected historical turn without switching the Feishu conversation", async () => {
-    const { controller, runtime, outbound, store } = fixture();
+    const { config, controller, runtime, outbound, store } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const sourceGroup = "chat_id:oc_origin";
     await controller.onMessage(groupMessage("oc_origin", "/new Source"));
     const source = store.getSession(store.getUserContext(sourceGroup)!.currentSessionId!)!;
@@ -14124,7 +14309,7 @@ describe("ProxySessionController", () => {
     expect(runtime.startTurn).not.toHaveBeenCalled();
     const selection = sessionOverflowActions(second).find((action) => action.action === "settings_model_select" && action.model === "model-25")!;
     await controller.onCardAction({ actionId: "models-select", contextKey: "chat_id:c1", messageId: "model-card", value: selection });
-    expect(runtime.setModel).toHaveBeenLastCalledWith(id, "model-25");
+    expect(runtime.setModel).toHaveBeenLastCalledWith(id, "model-25", undefined);
     const selected = vi.mocked(outbound.updateInteractiveCard).mock.calls.at(-1)![1];
     expect(JSON.stringify(selected)).toContain("第 2/3 页");
     expect(sessionOverflowActions(selected).some((action) => action.action === "settings_model_select" && action.model === "model-25")).toBe(false);
@@ -14405,7 +14590,7 @@ describe("ProxySessionController", () => {
         model: "gpt-next",
       },
     });
-    expect(runtime.setModel).toHaveBeenLastCalledWith(sessionId, "gpt-next");
+    expect(runtime.setModel).toHaveBeenLastCalledWith(sessionId, "gpt-next", undefined);
     expect(runtime.setReasoningEffort).toHaveBeenLastCalledWith(sessionId, "medium");
 
     await controller.onCardAction({
@@ -14495,7 +14680,7 @@ describe("ProxySessionController", () => {
       },
     });
 
-    expect(runtime.setModel).toHaveBeenCalledWith(sessionId, "gpt-next");
+    expect(runtime.setModel).toHaveBeenCalledWith(sessionId, "gpt-next", undefined);
     expect(runtime.setReasoningEffort).toHaveBeenCalledWith(sessionId, "medium");
     expect(store.getSession(sessionId)).toMatchObject({
       model: "gpt-next",
@@ -14685,7 +14870,7 @@ describe("ProxySessionController", () => {
         model: "gpt-next",
       },
     });
-    expect(runtime.setModel).toHaveBeenCalledWith(expect.any(String), "gpt-next");
+    expect(runtime.setModel).toHaveBeenCalledWith(expect.any(String), "gpt-next", undefined);
     expect(runtime.setReasoningEffort).toHaveBeenCalledWith(expect.any(String), "medium");
     expect(store.listSessions("chat_id:c1")[0]).toMatchObject({
       model: "gpt-next",
@@ -15272,6 +15457,20 @@ describe("task setting isolation", () => {
 });
 
 describe("deferred Provider settings", () => {
+  test("accepts a single Workspace selection without applying intermediate Provider defaults", async () => {
+    const f = fixture();
+    await f.controller.onMessage(message("/new"));
+    const id = f.store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const selection = { model: "gpt-next", thinking: "xhigh" };
+    await expect(f.controller.controlTaskSettings(id, "provider", "azure",
+      { quiet: true, selection: { ...selection, context: "bad" } })).rejects.toThrow("上下文");
+    expect(f.runtime.setExecutionSettings).not.toHaveBeenCalled();
+    await f.controller.controlTaskSettings(id, "provider", "azure", { quiet: true, selection });
+    expect(f.runtime.setExecutionSettings).toHaveBeenCalledExactlyOnceWith(id, {
+      modelProvider: "azure", model: "gpt-next", reasoningEffort: "xhigh", permissionMode: "auto",
+    }, expect.any(Function));
+  });
+
   async function runningFixture() {
     const f = fixture();
     await f.controller.onMessage(message("work"));

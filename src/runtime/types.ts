@@ -194,6 +194,7 @@ export interface RemoteSessionSummary {
   status: RemoteSessionStatus;
   modelProvider?: string;
   model?: string;
+  modelBackendVariant?: string;
   reasoningEffort?: string;
   permissionMode?: PermissionMode;
   createdAt?: number;
@@ -239,6 +240,7 @@ export interface RuntimeSession {
   title?: string;
   modelProvider?: string;
   model?: string;
+  modelBackendVariant?: string;
   reasoningEffort?: string;
   permissionMode: PermissionMode;
   activeTurnId?: string;
@@ -258,6 +260,7 @@ export interface CreateRuntimeSessionInput {
   fallbackTitle?: string;
   modelProvider?: string;
   model?: string;
+  modelBackendVariant?: string;
   reasoningEffort?: string;
   permissionMode: PermissionMode;
 }
@@ -280,6 +283,16 @@ export interface ModelOption {
   isDefault?: boolean;
   supportedReasoningEfforts: ReasoningEffortOption[];
   defaultReasoningEffort?: string;
+  loadPercent?: number;
+  contextOptions?: ModelContextOption[];
+}
+
+export interface ModelContextOption {
+  id: "standard" | "max";
+  modelBackendVariant: string;
+  contextWindow: number;
+  supportedReasoningEfforts?: ReasoningEffortOption[];
+  defaultReasoningEffort?: string;
 }
 
 export interface ModelListResult {
@@ -296,6 +309,7 @@ export interface ModelProviderOption {
 export interface RuntimeExecutionSettings {
   modelProvider: string;
   model: string;
+  modelBackendVariant?: string;
   reasoningEffort: string;
   permissionMode: PermissionMode;
 }
@@ -364,7 +378,7 @@ export interface AgentRuntime {
   getGoal?(sessionId: string): Promise<RuntimeGoal | undefined>;
   setGoal?(sessionId: string, update: RuntimeGoalUpdate): Promise<RuntimeGoal>;
   clearGoal?(sessionId: string): Promise<boolean>;
-  setModel(sessionId: string, model: string): Promise<void>;
+  setModel(sessionId: string, model: string, modelBackendVariant?: string): Promise<void>;
   setReasoningEffort(sessionId: string, effort: string): Promise<void>;
   setPermissionMode(sessionId: string, mode: PermissionMode): Promise<void>;
   setExecutionSettings?(

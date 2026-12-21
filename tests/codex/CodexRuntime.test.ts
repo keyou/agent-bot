@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -9,8 +10,234 @@ import { CodexRuntime, type AppServerClientProvider } from "../../src/codex/Code
 import { CodexLocalActivityDetector } from "../../src/codex/CodexLocalActivityDetector.js";
 import * as traePlanEntry from "../../src/codex/TraePlanEntry.js";
 import { PROVIDER_SWITCH_EMPTY, ProviderSwitchError } from "../../src/codex/ProviderSwitch.js";
+import { CardRenderer } from "../../src/feishu/CardRenderer.js";
+import { createTurnViewState, reduceTurnEvent } from "../../src/presentation/TurnStateReducer.js";
+
+describe("subagent completion", () => {
+  const parent = { threadId: "thr_1", turnId: "turn_1" };
+  const dispatch = { type: "collabAgentToolCall", tool: "sendInput", id: "retry", senderThreadId: "thr_1",
+    status: "completed", receiverThreadIds: ["child"], agentsStates: { child: { status: "running" } } };
+  const timeout = { ...dispatch, id: "wait", tool: "wait", receiverThreadIds: [], agentsStates: {} };
+  const end = { threadId: parent.threadId, turn: { id: parent.turnId, status: "completed", durationMs: 200 } };
+
+  async function fixture(family: "traex" | "codex" = "traex") {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => family }, logger());
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.createSession({ localSessionId: "s", agentName: family, cwd: process.cwd(), permissionMode: "auto" });
+    await runtime.startTurn("s", "delegate");
+    const item = (value: unknown) => client.emit("item/completed", { ...parent, item: value });
+    const card = () => {
+      let state = createTurnViewState("s", parent.turnId, Date.now());
+      for (const event of events) if (event.type !== "session_metadata_updated") state = reduceTurnEvent(state, event);
+      return JSON.stringify(new CardRenderer().renderTurn(state));
+    };
+    return { client, runtime, events, item, card };
+  }
+
+  test.each(["codex", "traex"] as const)("holds %s output across a wait timeout and a retried dispatch until the new turn finishes", async family => {
+    vi.useFakeTimers();
+    const { client, runtime, events, item, card } = await fixture(family);
+    try {
+      item({ ...dispatch, id: "spawn", tool: "spawnAgent", agentsStates: { child: { status: "pendingInit" } } });
+      item({ ...timeout, id: "first-result", agentsStates: { child: { status: "completed" } } });
+      item({ ...dispatch, agentsStates: { child: { status: "completed" } } });
+      item(timeout);
+      const now = Math.floor(Date.now() / 1000);
+      client.turnListResults.push({ data: [{ id: "old", completedAt: now - 10, status: "completed" }] },
+        { data: [{ id: "new", status: "inProgress" }] }, { data: [{ id: "new", status: "completed", completedAt: now + 10 }] });
+      client.emit("item/started", { ...parent, item: { type: "agentMessage", id: "answer", phase: "final_answer" } });
+      client.emit("item/agentMessage/delta", { ...parent, itemId: "answer", delta: "final" });
+      client.emit("turn/completed", end);
+      client.emit("thread/status/changed", { threadId: "thr_1", status: { type: "idle" } });
+      client.emit("turn/completed", end);
+      expect((await runtime.synchronizeSession("s")).activeTurnId).toBe("turn_1");
+      expect(card()).toContain("已派发 1 个子代理");
+      expect(card()).toContain("正在等待 1 个子代理结束");
+      expect(card()).toContain("等待子代理");
+      expect(events.filter(e => e.type === "tool_updated")).toHaveLength(4);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(events.some(e => e.type === "turn_completed")).toBe(false);
+      await expect(runtime.steerTurn("s", "turn_1", "more")).rejects.toThrow("等待子代理");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(events.filter(e => e.type === "turn_completed")).toEqual([
+        expect.objectContaining({ finalResponse: "final", durationMs: 10_200 }),
+      ]);
+      expect(runtime.getSession("s")?.activeTurnId).toBeUndefined();
+      expect(card()).toContain("全部完成");
+      expect(client.requests.filter(r => r.method === "thread/turns/list")).toEqual(Array(3).fill({
+        method: "thread/turns/list", params: { threadId: "child", limit: 1, itemsView: "summary", sortDirection: "desc" },
+      }));
+    } finally { runtime.close(); vi.useRealTimers(); }
+  });
+
+  test("joins multiple children from a snapshot and does not publish a premature success after failure", async () => {
+    const { client, runtime, events, card } = await fixture();
+    try {
+      client.turnListResults.push({ data: [{ ...end.turn, items: [dispatch,
+        { type: "subAgentActivity", id: "b", kind: "started", agentThreadId: "other" },
+        { type: "agentMessage", text: "done", phase: "final_answer" }] }] });
+      await runtime.synchronizeSession("s");
+      expect(card()).toContain("正在等待 2 个子代理结束");
+      client.emit("turn/completed", { threadId: "child", turn: { id: "child-turn", status: "failed" } });
+      expect(runtime.getSession("s")?.activeTurnId).toBe("turn_1");
+      client.emit("item/completed", { ...parent, item: { type: "subAgentActivity", kind: "completed", agentThreadId: "other" } });
+      expect(events.at(-1)).toMatchObject({ type: "turn_failed", turnId: "turn_1", message: expect.stringContaining("子代理") });
+      expect(events.some(e => e.type === "turn_completed")).toBe(false);
+    } finally { runtime.close(); }
+  });
+
+  test("an explicit wait result settles a child; a failed submission or inherited call does not block", async () => {
+    const { client, runtime, item, events } = await fixture();
+    try {
+      item(dispatch);
+      item({ ...timeout, agentsStates: { child: { status: "completed" } } });
+      item({ ...dispatch, id: "failed", status: "failed" });
+      item({ ...dispatch, id: "inherited", senderThreadId: "another" });
+      client.emit("turn/completed", { ...end, turn: { ...end.turn, items: [dispatch, timeout] } });
+      expect(events.at(-1)?.type).toBe("turn_completed");
+      expect(client.requests.some(r => r.method === "thread/turns/list")).toBe(false);
+    } finally { runtime.close(); }
+  });
+
+  test("Stop while waiting cancels the hold and ignores late child results", async () => {
+    const { client, runtime, item, events, card } = await fixture();
+    try {
+      item(dispatch);
+      item({ ...dispatch, id: "list", tool: "listAgents", agentsStates: { child: { status: "completed" } } });
+      client.emit("turn/completed", end);
+      await runtime.cancelTurn("s", "turn_1");
+      client.emit("turn/completed", { threadId: "child", turn: { id: "late", status: "completed" } });
+      expect(events.at(-1)).toMatchObject({ type: "turn_cancelled", turnId: "turn_1" });
+      expect(card()).toContain("已停止等待，子代理可能仍在执行");
+      expect(card()).not.toContain("正在等待 1 个子代理结束");
+      expect(runtime.getSession("s")?.activeTurnId).toBeUndefined();
+    } finally { runtime.close(); }
+  });
+
+  test("missing results become unverified, but a confirmed running child has no two-minute deadline", async () => {
+    vi.useFakeTimers();
+    const { client, runtime, item, events } = await fixture();
+    try {
+      client.readResult = { thread: { turns: [{ id: "active", status: "inProgress" }] } };
+      item(dispatch);
+      client.emit("turn/completed", end);
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(runtime.getSession("s")?.activeTurnId).toBe("turn_1");
+      client.readResult = { thread: { turns: [] } };
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(events.at(-1)).toMatchObject({ type: "turn_status_unknown", message: expect.stringContaining("子代理") });
+      expect(events.some(e => e.type === "turn_completed")).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { runtime.close(); vi.useRealTimers(); }
+  });
+
+  test("old child notifications replayed at parent completion do not settle a retry", async () => {
+    const { client, runtime, item, events } = await fixture();
+    try {
+      const first = { ...dispatch, tool: "spawnAgent", id: "first" };
+      const activity = { type: "subAgentActivity", agentThreadId: "child", id: "old-end", kind: "completed" };
+      item(first);
+      item(activity);
+      item(dispatch);
+      client.emit("turn/completed", { ...end, turn: { ...end.turn, items: [first, activity, dispatch] } });
+      expect(runtime.getSession("s")?.activeTurnId).toBe("turn_1");
+      item({ ...activity, id: "new-end" });
+      expect(events.at(-1)?.type).toBe("turn_completed");
+    } finally { runtime.close(); }
+  });
+});
 
 describe("CodexRuntime", () => {
+  test("coalesces TraeX model requests and reuses load metadata for thirty seconds", async () => {
+    const client = new FakeAppServerClient();
+    let complete!: (value: unknown) => void;
+    client.modelListResult = new Promise(resolve => { complete = resolve; });
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    try {
+      const first = runtime.listModels(), second = runtime.listModels("trae");
+      await vi.waitFor(() => expect(client.requests.filter(item => item.method === "model/list")).toHaveLength(1));
+      complete({ data: [{ id: "fast", businessMetadata: { load: { load_percent: 17 } } }] });
+      expect(await first).toEqual(await second);
+      now.mockReturnValue(30_999);
+      expect(await runtime.listModels()).toMatchObject([{ id: "fast", loadPercent: 17 }]);
+      expect(client.requests.filter(item => item.method === "model/list")).toHaveLength(1);
+      client.modelListResult = { data: [{ id: "fast", businessMetadata: { load: { load_percent: 24 } } }] };
+      now.mockReturnValue(31_000);
+      expect(await runtime.listModels()).toMatchObject([{ id: "fast", loadPercent: 24 }]);
+      expect(client.requests.filter(item => item.method === "model/list")).toHaveLength(2);
+      await runtime.release();
+      await runtime.listModels();
+      expect(client.requests.filter(item => item.method === "model/list")).toHaveLength(3);
+    } finally { now.mockRestore(); runtime.close(); }
+  });
+
+  test("retries a failed TraeX catalog and invalidates cached models for a new client", async () => {
+    let client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getClient: async () => client, getAgentFamily: () => "traex" }, logger());
+    try {
+      client.modelListResult = Promise.reject(new Error("offline"));
+      await expect(runtime.listModels()).rejects.toThrow("offline");
+      client.modelListResult = { data: [{ id: "recovered" }] };
+      expect(await runtime.listModels()).toMatchObject([{ id: "recovered" }]);
+      expect(client.requests.filter(item => item.method === "model/list")).toHaveLength(2);
+      client = new FakeAppServerClient();
+      client.modelListResult = { data: [{ id: "new-client" }] };
+      expect(await runtime.listModels()).toMatchObject([{ id: "new-client" }]);
+    } finally { runtime.close(); }
+  });
+
+  test("does not restore a stale remote Max variant after a locally saved model change", async () => {
+    const client = new FakeAppServerClient();
+    client.resumeResult = { thread: { id: "thr_1" }, model: "plain", modelBackendVariant: "old__max", reasoningEffort: "high" };
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    const session = await runtime.resumeSession({ localSessionId: "s", remoteSessionId: "thr_1", agentName: "traex",
+      cwd: process.cwd(), permissionMode: "auto", model: "plain", modelBackendVariant: undefined });
+    expect(session.modelBackendVariant).toBeUndefined();
+    await runtime.startTurn("s", "test");
+    expect(client.requests.at(-1)).toMatchObject({ method: "turn/start", params: { model: "plain", modelBackendVariant: null } });
+    runtime.close();
+  });
+  test("maps model load and context variants without inventing missing data", async () => {
+    const client = new FakeAppServerClient();
+    client.modelListResult = { data: [
+      { id: "extended", businessMetadata: { load: { load_percent: 118 }, variants: {
+        standard_key: "extended__std", max_key: "extended__max", standard_context_window: 256000, max_context_window: 1000000,
+      } } }, { id: "plain" },
+    ] };
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    const models = await runtime.listModels();
+    expect(models[0]).toMatchObject({ loadPercent: 118, contextOptions: [
+      { id: "standard", modelBackendVariant: "extended__std", contextWindow: 256000 },
+      { id: "max", modelBackendVariant: "extended__max", contextWindow: 1000000 },
+    ] });
+    expect(models[1]).not.toHaveProperty("loadPercent");
+    expect(models[1]).not.toHaveProperty("contextOptions");
+    expect(client.requests).toContainEqual({ method: "model/list", params: { forceRefresh: true } });
+    runtime.close();
+  });
+
+  test.each(["create", "resume", "fork"] as const)("passes a context variant through %s and the next turn, then clears it on model change", async method => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    const input = { localSessionId: "context-task", agentName: "traex", cwd: process.cwd(), permissionMode: "auto" as const,
+      model: "gpt-test", modelBackendVariant: "gpt-test__max" };
+    const session = method === "create" ? await runtime.createSession(input) : method === "resume"
+      ? await runtime.resumeSession({ ...input, remoteSessionId: "thr_1" })
+      : await runtime.forkSession({ ...input, remoteSessionId: "source", lastTurnId: "complete-turn" });
+    expect(session.modelBackendVariant).toBe("gpt-test__max");
+    expect(client.requests).toContainEqual({ method: "thread/" + (method === "create" ? "start" : method),
+      params: expect.objectContaining({ config: { model_backend_variant: "gpt-test__max" } }) });
+    await runtime.startTurn(input.localSessionId, "test");
+    expect(client.requests.at(-1)).toMatchObject({ method: "turn/start", params: { modelBackendVariant: "gpt-test__max" } });
+    client.emit("turn/completed", { threadId: session.remoteSessionId, turn: { id: "turn_1", status: "completed" } });
+    await runtime.setModel(input.localSessionId, "gpt-next");
+    await runtime.startTurn(input.localSessionId, "test again");
+    expect(client.requests.at(-1)).toMatchObject({ method: "turn/start", params: { model: "gpt-next", modelBackendVariant: null } });
+    runtime.close();
+  });
   test("starts an ephemeral thread without persisted title or history requests", async () => {
     const client = new FakeAppServerClient();
     client.startResult = { thread: { id: "tmp-thread", ephemeral: true }, model: "test", reasoningEffort: "medium" };
@@ -1778,7 +2005,7 @@ describe("CodexRuntime", () => {
         displayName: "Current Model", isDefault: false, defaultReasoningEffort: "high",
         supportedReasoningEfforts: [{ value: "high", description: "Thorough" }],
       });
-      expect(client.requests).toEqual([{ method: "model/list", params: {} }]);
+      expect(client.requests).toEqual([{ method: "model/list", params: family === "traex" ? { forceRefresh: true } : {} }]);
       expect(fetchMock).not.toHaveBeenCalled();
       expect(log.warn).not.toHaveBeenCalled();
     } finally {
@@ -3042,6 +3269,99 @@ describe("Provider switching", () => {
   }
 
   describe("Codex thread unloading", () => {
+    test("reports Bridge SSE queue positions on the active turn and tracks concurrent requests independently", async () => {
+      const streams: ServerResponse[] = [];
+      const server = createServer((req, res) => {
+        req.resume();
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(': trae-queue {"pos');
+        streams.push(res);
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const { client, runtime } = await setupCodex("idle");
+      const events: RuntimeEvent[] = [];
+      runtime.onEvent(event => events.push(event));
+      const queues = () => events.filter(e => e.type === "model_queue_updated");
+      try {
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("missing address");
+        client.configResult = { config: { model_providers: { azure: { base_url: "http://127.0.0.1:" + address.port + "/v1" } } } };
+        client.readResult = { thread: { id: "thr_1", modelProvider: "openai", status: { type: "idle" } } };
+        client.resumeResult = oldResponse;
+        await runtime.setExecutionSettings("s", target);
+        const base = (client.requests.find(req => req.method === "thread/resume")!.params as {config:{openai_base_url:string}}).config.openai_base_url;
+        const turnId = await runtime.startTurn("s", "hello");
+        const call = () => fetch(base + "/responses", {method:"POST",body:JSON.stringify({model:"test",input:[]})}).then(r => r.text());
+        const first = call();
+        await vi.waitFor(() => expect(streams).toHaveLength(1));
+        streams[0].write('ition":128}\r\n\r\n: trae-queue invalid\n\ndata: {"type":"response.created"}\n\n');
+        streams[0].write(': trae-queue {"position":85}\n\n: trae-queue {"position":85}\n\ndata: {"type":"response.in_progress"}\n\n');
+        await vi.waitFor(() => expect(queues().map(e => e.queue.position)).toEqual([128, 85]));
+        const other = fetch(base + "/responses", {method:"POST",body:JSON.stringify({model:"test",input:[]})});
+        await vi.waitFor(() => expect(streams).toHaveLength(2));
+        streams[1].write('ition":12}\n\n');
+        const second = await other;
+        expect(queues()[0]).toMatchObject({sessionId:"s",turnId});
+        streams[0].end('data: {"type":"response.output_item.added"}\n\n');
+        expect(await first).toContain(': trae-queue {"position":85}');
+        await vi.waitFor(() => expect(queues().at(-1)?.queue.position).toBe(12));
+        streams[1].end('data: {"type":"response.output_text.delta","delta":"OK"}\n\n');
+        await second.text();
+        expect(queues().map(e => e.queue.state)).toEqual(["waiting", "waiting", "waiting", "ready"]);
+        expect(queues().at(-1)?.reason).toBe("output");
+        const interrupted = call();
+        await vi.waitFor(() => expect(streams).toHaveLength(3));
+        streams[2].end('ition":0}\n\n');
+        await interrupted;
+        expect(queues().at(-2)?.queue.position).toBe(0);
+        expect(queues().at(-1)?.reason).toBe("disconnected");
+      } finally {
+        await runtime.release();
+        server.closeAllConnections(); server.close();
+      }
+    });
+
+    test("routes only third-party requests and keeps the logical provider through rollback and reconnect", async () => {
+      const { client, runtime, session } = await setupCodex("idle");
+      const metadata = { id: "thr_1", modelProvider: "openai", preview: "prior history" };
+      client.readResult = { thread: { ...metadata, status: { type: "idle" } } };
+      client.unsubscribeResponse = async () => {
+        client.readResult = { thread: { ...metadata, status: { type: "notLoaded" } } };
+      };
+      client.configResult = { config: { model_providers: { azure: { base_url: "http://127.0.0.1:1/v1" } } } };
+      client.resumeResult = oldResponse;
+      const resumes = () => client.requests.filter(r => r.method === "thread/resume").map(r => r.params as {
+        modelProvider: string; threadId: string; config?: { openai_base_url?: string };
+      });
+      const direct = { ...target, modelProvider: "openai" };
+      try {
+        const save = vi.fn();
+        await runtime.setExecutionSettings("s", target, save);
+        expect(session.modelProvider).toBe("azure");
+        expect(save).toHaveBeenCalledWith(expect.objectContaining({ ...target, remoteSessionId: "thr_1" }));
+        const base = resumes()[0].config?.openai_base_url;
+        expect(base).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/r\/[a-f0-9]{48}\/v1$/);
+        expect(JSON.stringify(session)).not.toContain(base!);
+        await expect(runtime.setExecutionSettings("s", direct, async () => { throw new Error("disk full"); }))
+          .rejects.toMatchObject({ previousSettingsRestored: true });
+        expect(resumes().at(-1)?.config?.openai_base_url).toBe(base);
+        expect(session.modelProvider).toBe("azure");
+        await runtime.release();
+        await runtime.resumeSession({ localSessionId: "s", agentName: "codex", remoteSessionId: "thr_1",
+          cwd: process.cwd(), ...target });
+        const fresh = resumes().at(-1)?.config?.openai_base_url;
+        expect(fresh).toBeTruthy();
+        expect(fresh).not.toBe(base);
+        expect(runtime.getSession("s")?.modelProvider).toBe("azure");
+        await runtime.setExecutionSettings("s", direct);
+        expect(resumes().at(-1)?.config?.openai_base_url).toBeUndefined();
+        expect(runtime.getSession("s")?.modelProvider).toBe("openai");
+        expect(resumes().every(r => r.modelProvider === "openai" && r.threadId === "thr_1")).toBe(true);
+        expect(client.requests.some(r => ["thread/start", "thread/fork", "turn/start"].includes(r.method))).toBe(false);
+        expect((await fetch(fresh + "/responses", { method: "POST" })).status).toBe(404);
+      } finally { runtime.close(); }
+    });
+
     async function setupCodex(status = "systemError") {
       const client = new FakeAppServerClient();
       client.startResult = oldResponse;

@@ -1,4 +1,4 @@
-import type { MessageReplyTarget } from "../feishu/types.js";
+import type { MessageReplyTarget } from "../application/MessageRoute.js";
 import type { ApprovalRequest, ModelQueueStatus, PlanStep, ToolState } from "../runtime/types.js";
 
 export type TurnViewStatus =
@@ -17,7 +17,7 @@ export interface FileSummary {
   deletions?: number;
 }
 
-export type SystemActivityCategory = "context_compaction" | "model_queue";
+export type SystemActivityCategory = "context_compaction" | "model_queue" | "subagents";
 
 export type TurnActivity =
   | { kind: "assistant"; id: string; text: string }
