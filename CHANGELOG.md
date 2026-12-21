@@ -6,6 +6,13 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Keep the Workspace model menu open while browsing Providers, models, context sizes and reasoning levels. Apply only the final selection when the menu closes. Show reported model load and TraeX Bridge queue position and elapsed time.
+- Route supported third-party Codex Providers through a per-session local proxy. Keep OpenAI direct and preserve the original thread and history when switching back.
+- Show subagent dispatch and wait progress separately from commentary. Wait for tracked subagents before delivering the final answer.
+- Add remote Workspace access through registered devices, with relay and WebRTC connections, browser sign-in, invitations, separate administration and Docker deployment tools. Public Workspace hosts must also update their web application to serve the new interface.
+- Improve local Workspace navigation, session ordering, file and image previews, terminal access and installation on supported browsers.
+- Report Feishu connection readiness separately from the local service. Improve startup Agent version detection, refresh local links when network addresses change, and retry messages rejected for email-like text.
+
 ## [0.1.29-alpha.2] - 2026-12-18
 
 - Continue external TraeX sessions from Workspace, preserve paged conversation history and cancelled turns, and refuse to take over a session held by another live writer. Show the latest user prompt in external task summaries.

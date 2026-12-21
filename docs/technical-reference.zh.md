@@ -6,6 +6,8 @@
 
 ## 运行架构
 
+应用层独立管理 Profile 身份、持久化审批与 Turn 状态；飞书适配器负责卡片及投递账本。web/ 与 src/rendering/ 负责浏览器视图，src/protocol/ 定义原始数据及传输协议，src/cloud/ 管理账号/会话/设备授权，src/connection/ 负责本机主动连接中继与 WebRTC。Rsbuild 产出的 dist/web 同时用于本机与云端。详见[部署架构](workspace-deployment.md)。
+
 Agent Bot 是基于 Node.js 22+、ESM 和 TypeScript 的应用，主要组件如下：
 
 - Supervisor 负责常驻服务和 worker 自动重启
@@ -108,7 +110,7 @@ https://open.feishu.cn/app/<appId>/auth?q=im%3Amessage.group_msg&op_from=openapi
 
 `agentbot --profile <目录> init --reset` 会完整重置显式指定的 Profile。执行前必须先停止该 Profile 的 Server。命令会把当前 `config.yaml`、`.env`、`data/` 和 `logs/` 移入 `<profile>/.reset-backups/` 下唯一的时间戳目录，从随包模板创建干净的新文件和目录，再继续正常初始化。已有重置备份及其他无关文件会保留。备份中可能含有旧 App Secret 和会话数据，应妥善保护 Profile 目录。远端旧飞书应用不会被删除。`--reset --skip-feishu` 可创建干净的 Console-only Profile，`--reset` 不能与 `--reconfigure-feishu` 同时使用。
 
-飞书初始化成功后，CLI 会先释放初始化锁，再通过与 `agentbot server start` 相同的就绪检查流程启动后台 Supervisor，并等待最多 45 秒，直到 Worker 连接飞书并进入就绪状态。如果当前 Profile 的服务已经运行，不会创建第二个 Supervisor，而是安排安全重启，在活动任务和最终结果投递完成后加载当前安装的代码及更新后的配置；JSON 结果将其表示为 `server.status: "restart-scheduled"`。`--skip-feishu` 会跳过自动启动；`--json` 会把结果写入 `server.status`，不会混入非 JSON 文本。
+初始化成功后，CLI 会先释放初始化锁，再通过与 `agentbot server start` 相同的就绪检查流程启动后台 Supervisor，并等待最多 45 秒，直到 Worker 报告就绪。如果当前 Profile 的服务已经运行，不会创建第二个 Supervisor，而是安排安全重启，在活动任务和最终结果投递完成后加载当前安装的代码及更新后的配置；JSON 结果将其表示为 `server.status: "restart-scheduled"`。`--skip-feishu` 跳过飞书配置，仍会启动本机服务；`--json` 会把结果写入 `server.status`，不会混入非 JSON 文本。
 
 Server 成功启动或安全重启成功安排后，`init` 会直接向 `feishu.userOpenId` 发送 Card 2.0 私聊欢迎卡。无论 CLI 使用什么系统语言，欢迎卡都固定显示中文；卡片会上传随包提供的 `assets/agent-bot-logo.png`，并显示当前安装版本、默认 Agent 和已配置 Agent。如果安全重启仍在等待，卡片会明确说明刷新后的版本将在重启完成后生效，而不会声称新版已经接管。`<profile>/data/initialization.json` 会记录上次成功初始化的包版本，用于区分首次初始化、版本升级和同版本配置刷新。JSON 输出通过 `welcome` 对象报告发送结果。缺少用户 Open ID 或卡片发送失败时会明确警告，但不会撤销已完成的配置，也不会停止已经就绪的 Server；`--skip-feishu` 会记录欢迎卡已跳过。
 
@@ -242,7 +244,9 @@ HTML 文本文件（`.html`、`.htm`，不区分大小写）支持预览与代�
 
 以 `!` 开头的飞书本地命令会写入 SQLite 文件同级的 `command-jobs/` 目录，并由脱离 Worker 的独立 Runner 进程执行。命令没有运行超时，提交成功后立即释放当前会话消息队列；不同命令可以并发运行。Runner 将状态持久化到任务目录，并把 stdout 和 stderr 数据块按照观察到的到达顺序写入同一个 `output.log`；日志达到 8 MiB 后保留头尾并压缩中间内容。Worker 只轮询这些文件并更新原卡片，重启后通过未完成状态重新接管监控。运行卡片的 `Cancel` 操作写入持久化取消请求，由 Runner 终止命令进程树。该后台模式仅用于飞书 `!` 命令；CLI 的同步 `agentbot task shell` 行为保持不变。
 
-`agentbot server start` 要求同时配置飞书 `appId` 和 `appSecret`。Worker 启动 SDK 长连接时不读取 SDK 日志或私有连接状态，随后通过发送启动状态卡片检查出站能力。每张启动卡片都会显示从已安装包元数据读取的 Agent Bot 版本。每次启动都会向所有已知私聊发送卡片，不受最近活跃时间影响；同时向本次 Worker 启动前 1 分钟内活跃的非话题群聊发送卡片。安全重启后，还会向所有已加入本次重启通知范围的会话发送，不受活跃时间限制；话题路由及其原始消息锚点会完整经过替换 Supervisor，启动卡以回复形式返回原话题，不会在父群创建新的根话题。安全重启进度卡的范围更窄：只有明确触发本次安全重启的会话会收到并持续更新，最近活跃会话不会被自动加入。数据库里尚无符合条件的会话时，启动卡改用 `feishu.userOpenId`，按 `open_id` 私聊发送。存在启动通知目标时，至少一张卡片发送成功后 Server 才报告就绪，单个目标发送失败仍相互隔离。如果既没有已知会话，也没有 `feishu.userOpenId`，启动会跳过出站检查并继续；仅当 `respondToOwnerOnly: false` 时，之后收到的第一条私聊消息可以补全用户 Open ID，供后续启动通知和 CLI 建群使用。默认的仅拥有者模式要求先配置拥有者 Open ID。缺少凭据时仍会启动失败并提示先初始化。`agentbot console` 是明确的纯本地入口，不需要飞书凭据。
+`agentbot server start` 在飞书凭据均未设置时直接启动本地服务，只配置其中一项时会提示配置不完整。两项都已配置时，Worker 最多尝试 3 次连接，每次限时 8 秒，重试间隔依次为 1 秒和 2 秒。首次连接全部失败后，本地服务仍会报告就绪，`agentbot server status --json` 中的 `feishu.state` 为 `failed`。检查网络和日志后，可用 `agentbot server restart` 再次连接。已建立的连接断开后仍由 SDK 自动重连。
+
+连接成功后，Worker 异步发送启动卡片。每张启动卡片都会显示从已安装包元数据读取的 Agent Bot 版本。每次启动都会向所有已知私聊发送卡片，不受最近活跃时间影响；同时向本次 Worker 启动前 1 分钟内活跃的非话题群聊发送卡片。安全重启后，还会向所有已加入本次重启通知范围的会话发送，不受活跃时间限制；话题路由及其原始消息锚点会完整经过替换 Supervisor，启动卡以回复形式返回原话题，不会在父群创建新的根话题。安全重启进度卡的范围更窄：只有明确触发本次安全重启的会话会收到并持续更新，最近活跃会话不会被自动加入。数据库里尚无符合条件的会话时，启动卡改用 `feishu.userOpenId`，按 `open_id` 私聊发送。不同目标的通知互不影响，发送失败不会延迟服务就绪。如果既没有已知会话，也没有 `feishu.userOpenId`，启动会跳过出站检查并继续；仅当 `respondToOwnerOnly: false` 时，之后收到的第一条私聊消息可以补全用户 Open ID，供后续启动通知和 CLI 建群使用。默认的仅拥有者模式要求先配置拥有者 Open ID。`agentbot console` 是明确的纯本地入口，不需要飞书凭据。
 
 必须至少配置一个 Agent，`defaults.agent` 必须指向已配置的 Agent。
 
@@ -260,38 +264,11 @@ Git 不经过 Shell，Windows 隐藏控制台，使用单文件 literal pathspec
 
 ## 交互式网页终端
 
-飞书 `!` 命令卡片的 Open Terminal 打开密码表单。POST 先校验 `terminal.password`，未配置时默认 `123456`；通过后才读取命令任务、发送管理卡和签发浏览器凭证，不再需要飞书 Allow/Deny 审批。持有链接和密码的人可运行完整主机用户权限的 Shell，向其他设备开放前应更换默认密码。所有者可在 `/settings` → 高级 → 工作台 / 终端密码修改；密码保存在本机 Profile YAML，安全重启后生效，设置快照与卡片不回显已保存值，留空保留原值。其他凭证仍仅在本机管理。
+终端与 Workspace 共用 `fileViewer.directAccess.allowFrom` 物理客户端 IP/CIDR 策略，默认仅允许回环地址；云端连接使用账号/设备/Profile 会话授权。terminal.password 不再读取；代理头不能赋予直连信任。页面、HTTP 请求和 socket 均经过授权，内嵌终端还绑定当前 Workspace grant；链接只定位命令、工作目录或运行中的 Shell。
 
-密码通过固定长度摘要进行恒定时间比较。同一连接来源地址一分钟内五次错误尝试，或全局五十次错误尝试后，暂时拒绝登录；不信任转发 IP 请求头。正确登录仍受每十秒一次、每小时二十次和最多三个终端的限制。恢复运行中的 Shell 跳过密码及十秒创建间隔，仍受每小时请求上限限制。密码仅在登录 POST 请求体中传递，不放入 URL、日志或浏览器存储。随机浏览器密钥仅放在 sessionStorage 与 POST/WebSocket 请求体，不使用 Cookie。新标签页仅在创建或首次启动 Shell 时输入密码，同标签页刷新复用已签发凭证。五分钟未连接的授权自动过期，所有者或密码变更会撤销会话。
+浏览器 xterm 通过 Client SDK 使用 WebSocket 或 WebRTC 中的显式消息帧，只有授权连接才能启动 PTY。cwd、命令来源和管理卡路由来自服务端记录。输入绝不自动重放；刷新恢复原会话及输出，历史输出恢复期间禁止终端查询回写。后台空闲/断线各 30 分钟、绝对八小时的限制保留。安全重启等待活动命令，服务重启后旧 PTY 不可恢复。设置 terminal.enabled: false 可禁用。
 
-工作台内嵌终端复用工作台登录会话；未配置密码或使用默认密码时，工作台自动登录。终端链接只定位签名项目目录，不授予权限；终端页面、HTTP 请求及 WebSocket 均校验同一个工作台会话，会话撤销时关闭对应 Shell，不依赖或发送飞书管理卡。独立命令卡终端的密码页提示 `/setting` → 高级 → 工作台 / 终端密码。服务端只下发是否使用默认密码的标志，绝不下发自定义密码。实际密码为 `123456` 时回填公开默认值，倒计时五秒后走正常密码登录。编辑/自动填充、手动连接、切到后台/离开页面或离线取消这次倒计时，返回页面不自动重启倒计时。已有凭证与运行中 Shell 恢复跳过倒计时。后端密码校验、限流及重启保护仍生效，自动登录失败不重复提交密码。
-
-cwd、contextKey 和原命令卡片 ID 均取自服务端 Shell job，不接受浏览器指定。终端管理卡发往原会话，话题使用 reply_in_thread=true；任务移动后恢复仍保留原路由，投递失败不降级发往其他会话，也不启动 Shell。仅所有者可通过原始卡片 ID 和操作令牌关闭或刷新。管理卡展示稳定的八位终端 token 和打开/重开链接，不展示密码或浏览器密钥。
-
-原命令链接用于创建独立 Shell，管理链接用于恢复同一个终端。服务端仅对仍在运行的 Shell 标记自动恢复，新网页无需再次输入密码；签发恢复凭证且管理卡投递成功后，撤销旧浏览器凭证并复用原 PTY 与输出。尚未启动的 Shell 仍需密码；首次启动密码错误或投递失败不影响原 Shell 与访问权。页面加载和密码校验本身不创建进程，仅 WebSocket 鉴权成功后最多启动一个 Shell。安全重启等待期间允许启动、重连或关闭终端。服务开始重启后，新终端可以在服务恢复后打开。已结束或上次进程的终端不能恢复。
-
-WebSocket 就绪帧提供有界输出快照和回放标志。首次连接正常回应启动查询，重连只恢复画面；异步回放解析完成前禁用输入和自动响应。每次连接使用独立 xterm 实例，旧回调不能向新连接写入。Ctrl+C 复制选中文字，Ctrl+V 通过浏览器原生事件粘贴，工具栏保留显式中断按钮。
-
-切换后台标签保留现有 WebSocket；pagehide/离线断开并暂停重试，pageshow、visibilitychange、online/focus 恢复原凭证。状态请求十秒超时，暂时性错误使用 1/2/4/8/10 秒上限退避，WebSocket 就绪等待十五秒。重试保持单次在途，不回放输入或重复提交密码。过期、关闭或 Shell 错误终止重试；日志只记录生命周期 ID 和失败阶段，不记录密码、凭证或输入输出。
-
-```yaml
-fileViewer:
-  enabled: true
-  host: "0.0.0.0"
-  port: 1423
-  # publicBaseUrl: "https://agentbot.example.com/bot"
-terminal:
-  enabled: true
-  # password: "replace-with-a-strong-password" # 未配置时：123456
-```
-
-终端挂载于 Preview 路径前缀加 `/terminal`，共用 `fileViewer` 的协议、主机、端口和代理路径，无独立监听器或端口文件。命令和恢复链接统一使用 `/terminal/<8位token>`，区分大小写的 base64url 命令 token 只定位，仍需密码。恢复链接可直接重连运行中的 Shell，必须保密，但不能用于创建替代 Shell。持久化命令映射保存在 `<data>/terminal/open-links/<SHA256(token)>.json`；命令 token 使用密钥生成，冲突时重试而不覆盖。恢复 token 随机生成并在同一命名空间永久占位，只能定位当前进程内的终端。`<data>/terminal/secret` 用于生成命令引用；关闭 Preview 或 `terminal.enabled` 后隐藏终端入口。
-
-HTTP 仅适合可信网络，密码和终端流量均为明文。不可信网络使用 HTTPS，反向代理保留 Host/Origin 并支持 WebSocket。终端拒绝不透明的 `null` origin，校验请求来源和负载上限；Preview 路由保持只读，HTML/原始文件使用响应级沙箱，防止预览文档访问终端存储和同源 API。共用地址不等于共用授权。
-
-`node-pty` 是可选原生依赖，缺失时提示 Shell 启动失败而不阻止安装。Windows 使用 ConPTY（Windows 10 1903/Server 2022 或更新版本），按 pwsh、Windows PowerShell、cmd.exe 顺序选择并保留 profile；Unix 使用配置/登录/平台 Shell。语法高亮由 Shell 提供，xterm 只渲染。仅继承卡片 cwd，不继承原命令或进程状态；终端不受 Agent 沙箱限制。输出仅在内存保留最后 256 Ki 字符，不写入持久日志。
-
-页面关闭开始独立三十分钟断开计时，输出、状态查询和恢复请求不延长时限。WebSocket 重连成功才取消计时并重置三十分钟输入/输出空闲时间。前台每三十秒上报可见性、有效九十秒，持续前台不因空闲关闭；后台空闲或断开超时任一满足均结束 Shell，累计寿命最多八小时。“关闭终端”立即结束 Shell，脱离终端的后台进程可能继续运行；生命周期说明放在按钮提示与关闭确认中，不再常驻页脚。工作台终端标签会在确认关闭请求后移除视图。安全重启跳过已确认空闲的 Shell，等待正在启动或退出、执行命令或命令状态未知的终端。Worker 重启会结束 Shell。原后台 `!` 命令与终端相互独立。
+Workspace 不依赖飞书账号。OIDC 登录、DPAPI/文件权限保护的设备密钥、SQLite 迁移、连接撤销及 TURN 部署详见 [Workspace 部署与架构](workspace-deployment.md)。
 
 ## Agent Runtime
 
@@ -393,6 +370,8 @@ Agent Bot 内部保留本地路由键以关联飞书卡片和投递状态，但�
 分支使用最新可用的已完成 turn，不会中断来源任务的活动 turn。
 
 ### 保留历史的 Provider 切换
+
+Codex 的底层 `openai` 连接与任务实际选择的 Provider 可能不同。对支持的第三方 Responses 请求，运行时通过线程级 `openai_base_url` 设置随机回环路由，校验底层 Provider 和模型，但只保存逻辑 Provider。重连时重建路由，任务内不保存代理地址或密钥。切回 OpenAI 时不再覆盖地址。原生认证头和私有推理状态不跨 Provider 传递。详见[路由设计](plans/2026-12-21-codex-provider-routing.md)。
 
 已有历史的任务切换只使用现有线程 ID，不隐式调用 thread/start、thread/fork，不改写历史、不制造轮次。确认没有继承历史或 Goal 的空任务可使用 thread/start 创建指定 Provider/模型的底层线程，保存前再次读取元信息和一条 Turn 摘要验证。运行时向持久化回调传递被替换的空线程 ID；控制器独立核对已保存 ID、本地任务标识，以及不存在提交尝试、最后轮次和 Fork 来源后，原子保存新远端 ID 和运行设置。创建或持久化失败只释放候选线程订阅并保留原会话，成功后再释放原空线程订阅。设置专用加载不依赖旧 Provider 的恢复成功，但执行前仍必须验证恢复结果。thread/unsubscribe 是订阅操作，不代表已卸载，也不能据此断言其他客户端占用；notSubscribed 按幂等结果处理，超时必须恢复验证而非报告成功。失败回退在同一线程验证原 Provider/模型，不写入或回退 Agent 默认值。异步持久化期间断线会保留下一次请求前重新验证的标记。切设置不会偷偷发送模型 Prompt 测连，配置成功不等于端点认证或服务可用。
 
