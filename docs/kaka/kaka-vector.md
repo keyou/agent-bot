@@ -13,4 +13,4 @@
 node scripts/export-kaka-svg.mjs
 ```
 
-导出脚本直接调用原有的身体、头部绘制方法，并将几何图形和渐变记录为 SVG。文件注释保存了源码路径和 SHA-256，便于核对来源。导出同步更新官网的 `site/assets/kaka.svg`。Web 构建使用此 SVG，并直接按目标尺寸生成 PNG、ICO、Apple touch 和 maskable 兼容图标。运行中的咔咔仍沿用原有 Canvas 动画。
+导出脚本直接调用原有的身体、头部绘制方法，并将几何图形和渐变记录为 SVG。文件注释保存了源码路径和 SHA-256，便于核对来源。导出同步更新官网的 `site/assets/kaka.svg` 和 512px 透明 PNG。网页和 PWA manifest 使用透明 SVG，Web 构建按目标尺寸生成透明的 PNG、ICO 和 Apple touch 图标。运行中的咔咔仍沿用原有 Canvas 动画。

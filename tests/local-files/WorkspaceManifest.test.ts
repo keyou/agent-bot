@@ -22,6 +22,13 @@ async function freePort(): Promise<number> {
   const port = (server.address() as AddressInfo).port; await new Promise<void>(resolve => server.close(() => resolve()));
   return isBrowserPortAllowed(port) ? port : freePort();
 }
+
+async function expectTransparentIcon(bytes: Buffer) {
+  const { data, info: { width, height } } = await sharp(bytes).ensureAlpha().extractChannel("alpha").raw().toBuffer({ resolveWithObject: true });
+  expect([data[0], data[width - 1], data[data.length - width], data.at(-1)]).toEqual([0, 0, 0, 0]);
+  expect(data[Math.floor(height / 2) * width + Math.floor(width / 2)]).toBe(255);
+}
+
 async function manifestAt(origin: string, scope: string, start: string) {
   const url = origin + scope + "manifest.webmanifest", response = await fetch(url);
   expect(response.status).toBe(200);
@@ -30,8 +37,10 @@ async function manifestAt(origin: string, scope: string, start: string) {
   expect(response.headers.get("set-cookie")).toBeNull();
   const manifest = await response.json() as ReturnType<typeof workspaceManifest>;
   expect(manifest).toMatchObject({ id: start, start_url: start, scope, display: "standalone" });
-  expect(manifest.icons.filter(icon => icon.purpose === "any").map(icon => icon.sizes))
-    .toEqual(["48x48", "96x96", "128x128", "192x192", "256x256", "384x384", "512x512", "1024x1024", "any"]);
+  expect(manifest.icons[0]).toMatchObject({ type: "image/svg+xml", sizes: "any" });
+  expect(manifest.icons.every(icon => icon.purpose === "any")).toBe(true);
+  expect(manifest.icons.map(icon => icon.sizes))
+    .toEqual(["any", "48x48", "96x96", "128x128", "192x192", "256x256", "384x384", "512x512", "1024x1024"]);
   expect(new URL(manifest.start_url, url).search).toBe("");
   const head = await fetch(url, { method: "HEAD" });
   expect(head.status).toBe(200);
@@ -42,6 +51,7 @@ async function manifestAt(origin: string, scope: string, start: string) {
     expect(image.status).toBe(200);
     expect(image.headers.get("content-type")).toBe(icon.type);
     const bytes = Buffer.from(await image.arrayBuffer());
+    await expectTransparentIcon(bytes);
     const metadata = await sharp(bytes).metadata();
     if (icon.type === "image/svg+xml") {
       expect(icon.sizes).toBe("any"); expect(metadata.format).toBe("svg");
@@ -49,7 +59,9 @@ async function manifestAt(origin: string, scope: string, start: string) {
     } else expect(`${metadata.width}x${metadata.height}`).toBe(icon.sizes);
   }
   const touch = await fetch(origin + scope + "assets/app-icon-touch.png");
-  expect((await sharp(Buffer.from(await touch.arrayBuffer())).metadata()).width).toBe(180);
+  const touchBytes = Buffer.from(await touch.arrayBuffer());
+  expect((await sharp(touchBytes).metadata()).width).toBe(180);
+  await expectTransparentIcon(touchBytes);
   const responseIcon = await fetch(origin + scope + "assets/agent-bot.ico");
   expect(responseIcon.status).toBe(200);
   expect(responseIcon.headers.get("content-type")).toBe("image/x-icon");
@@ -57,7 +69,9 @@ async function manifestAt(origin: string, scope: string, start: string) {
   expect(ico.readUInt16LE(2)).toBe(1);
   for (let index = 0; index < ico.readUInt16LE(4); index++) {
     const entry = 6 + index * 16, size = ico[entry] || 256, offset = ico.readUInt32LE(entry + 12);
-    const metadata = await sharp(ico.subarray(offset, offset + ico.readUInt32LE(entry + 8))).metadata();
+    const frame = ico.subarray(offset, offset + ico.readUInt32LE(entry + 8));
+    await expectTransparentIcon(frame);
+    const metadata = await sharp(frame).metadata();
     expect(metadata.width).toBe(size);
     expect(metadata.height).toBe(size);
     sizes.push(size);
@@ -65,8 +79,22 @@ async function manifestAt(origin: string, scope: string, start: string) {
   expect(sizes).toEqual([16, 24, 32, 48, 64, 128, 256]);
 }
 
+test("the static site uses the same transparent SVG and a transparent PNG fallback", async () => {
+  const url = new URL("../../site/manifest.webmanifest", import.meta.url);
+  const { icons } = JSON.parse(await fs.readFile(url, "utf8")) as ReturnType<typeof workspaceManifest>;
+  expect(icons[0]).toMatchObject({ type: "image/svg+xml", sizes: "any" });
+  expect(icons[1]).toMatchObject({ type: "image/png", sizes: "512x512" });
+  for (const icon of icons) {
+    const bytes = await fs.readFile(new URL(icon.src, url));
+    await expectTransparentIcon(bytes);
+    if (icon.type === "image/svg+xml") expect(bytes).toEqual(await fs.readFile(new URL("../../assets/kaka.svg", import.meta.url)));
+    else expect((await sharp(bytes).metadata()).width).toBe(512);
+  }
+});
+
 function shortcutIcons(html: string, scope: string) {
   const { document } = parseHTML(html);
+  expect(document.querySelector('link[rel="icon"][href$=".ico"]')).toBeNull();
   const vector = document.querySelector('link[rel="icon"][type="image/svg+xml"]');
   expect(vector?.getAttribute("sizes")).toBe("any");
   expect(new URL(vector!.getAttribute("href")!, "https://test.example/").pathname).toBe(scope + "assets/kaka.svg");

@@ -615,11 +615,8 @@ test("serves a scoped workspace linked from directory previews", async () => {
   expect(bootstrap.instance).toBe(WORKSPACE_INSTANCE);
   expect(scriptHead.headers.get(WORKSPACE_INSTANCE_HEADER)).toBe(WORKSPACE_INSTANCE);
   expect(scriptHead.headers.get("cache-control")).toBe("no-store");
-  const icon = document.querySelector('link[rel="icon"]');
-  expect(icon?.getAttribute("href")).toBe("/assets/agent-bot.ico");
-  const iconResponse = await fetch(new URL(icon!.getAttribute("href")!, url));
-  expect(iconResponse.headers.get("content-type")).toBe("image/x-icon");
-  expect(Buffer.from(await iconResponse.arrayBuffer()).subarray(0, 4)).toEqual(Buffer.from([0, 0, 1, 0]));
+  const icon = document.querySelector('link[rel="icon"][type="image/svg+xml"]');
+  expect(icon?.getAttribute("href")).toBe("/assets/kaka.svg");
   expect(await (await fetch(new URL("/assets/workspace.js", url))).text()).toBe(WORKSPACE_SCRIPT);
   const directoryPage = parseHTML(renderBrowserPage(await (await fetch(server.createFileUrl(root)!)).text())).document;
   expect(directoryPage.querySelector('a[href="' + url.toString() + '"]')!.textContent).toBe("打开项目工作台");

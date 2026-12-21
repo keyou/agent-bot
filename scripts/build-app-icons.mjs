@@ -5,20 +5,18 @@ import sharp from 'sharp';
 export const appIconSizes = [32, 48, 64, 96, 128, 192, 256, 384, 512, 1024];
 const faviconSizes = [16, 24, 32, 48, 64, 128, 256];
 
+export function rasterizeAppIcon(source, size) {
+  return sharp(source, { density: 72 * size / 200 }).resize(size, size).png();
+}
+
 export async function buildAppIcons(directory) {
-  const source = 'assets/kaka.svg', background = '#f4f6fa';
-  const rasterize = size => sharp(source, { density: 72 * size / 200 }).resize(size, size);
+  const rasterize = size => rasterizeAppIcon('assets/kaka.svg', size);
   await fs.mkdir(directory, { recursive: true });
-  await Promise.all([...appIconSizes, 180].map(size => rasterize(size).flatten({ background }).png()
+  await Promise.all([...appIconSizes, 180].map(size => rasterize(size)
     .toFile(path.join(directory, 'app-icon-' + (size === 180 ? 'touch' : size) + '.png'))));
-  await Promise.all([512, 1024].map(async size => {
-    const mark = await rasterize(Math.round(size * 350 / 512)).png().toBuffer();
-    await sharp({ create: { width: size, height: size, channels: 4, background } }).composite([{ input: mark, gravity: 'centre' }])
-      .png().toFile(path.join(directory, 'app-icon-maskable' + (size === 512 ? '' : '-' + size) + '.png'));
-  }));
 
   // Rasterize each compatibility size directly from the vector artwork.
-  const frames = await Promise.all(faviconSizes.map(size => rasterize(size).png().toBuffer()));
+  const frames = await Promise.all(faviconSizes.map(size => rasterize(size).toBuffer()));
   const header = Buffer.alloc(6 + frames.length * 16);
   header.writeUInt16LE(1, 2);
   header.writeUInt16LE(frames.length, 4);

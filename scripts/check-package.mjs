@@ -128,7 +128,7 @@ const requiredFiles = [
   "dist/web/assets/kaka-canvas.html",
   "dist/web/assets/agent-bot.ico",
   "dist/web/assets/kaka.svg",
-  ...["32", "48", "64", "96", "128", "192", "256", "384", "512", "1024", "maskable", "maskable-1024", "touch"].map(size => "dist/web/assets/app-icon-" + size + ".png"),
+  ...["32", "48", "64", "96", "128", "192", "256", "384", "512", "1024", "touch"].map(size => "dist/web/assets/app-icon-" + size + ".png"),
   "dist/local-files/WorkspaceManifest.js",
   "dist/cli.js",
   "dist/deprecated-cli.js",

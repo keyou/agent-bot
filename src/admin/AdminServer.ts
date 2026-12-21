@@ -70,11 +70,11 @@ export class AdminServer {
       json(response, result.status, result.value); return;
     }
     if (method !== "GET" && method !== "HEAD") throw new HttpError(405, "Method not allowed.");
-    const name = route === "/" ? "admin.html" : /^\/assets\/(?:admin\.(?:js|css)|agent-bot\.(?:ico|png))$/u.test(route) ? route.slice(1) : undefined;
+    const name = route === "/" ? "admin.html" : /^\/assets\/(?:admin\.(?:js|css)|agent-bot\.(?:ico|png)|kaka\.svg|app-icon-32\.png)$/u.test(route) ? route.slice(1) : undefined;
     if (!name) throw new HttpError(404, "Not found.");
     const packaged = new URL("../web/", import.meta.url), directory = fileURLToPath(fs.existsSync(new URL("admin.html", packaged)) ? packaged : new URL("../../dist/web/", import.meta.url));
     let bytes; try { bytes = fs.readFileSync(path.join(directory, name)); } catch { throw new HttpError(404, "Not found."); }
-    const mime: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".ico": "image/x-icon", ".png": "image/png" };
+    const mime: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".ico": "image/x-icon", ".png": "image/png", ".svg": "image/svg+xml" };
     response.writeHead(200, { "Content-Type": mime[path.extname(name)]!, "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" }); response.end(method === "HEAD" ? undefined : bytes);
   }
 }

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { rasterizeAppIcon } from './build-app-icons.mjs';
 
 const sourceUrl = new URL('../assets/pet/workspace-pet-rig.js', import.meta.url);
 const outputUrl = new URL('../assets/kaka.svg', import.meta.url);
@@ -99,5 +100,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const svg = createKakaSvg();
   fs.writeFileSync(outputUrl, svg);
   fs.writeFileSync(new URL('../site/assets/kaka.svg', import.meta.url), svg);
+  await rasterizeAppIcon(Buffer.from(svg), 512).toFile(fileURLToPath(new URL('../site/assets/agent-bot-logo.png', import.meta.url)));
   console.log('Exported ' + fileURLToPath(outputUrl));
 }

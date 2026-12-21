@@ -63,6 +63,9 @@ try {
       const { primaryIcon } = await cdp.send('Page.getManifestIcons');
       assert(primaryIcon, label + ' install icon');
       const iconBytes = Buffer.from(primaryIcon, 'base64'), icon = await sharp(iconBytes).metadata();
+      assert(icon.hasAlpha, label + ' install icon must preserve transparency');
+      const alpha = await sharp(iconBytes).extractChannel('alpha').raw().toBuffer();
+      assert.equal(alpha[0], 0, label + ' install icon background');
       assert(icon.width >= 128 && icon.height >= 128, label + ' install icon dimensions: ' + icon.width + 'x' + icon.height);
       fs.writeFileSync(path.join(root, label + '-' + width + '-icon.png'), iconBytes);
       assert(await page.evaluate(() => isSecureContext));
@@ -81,6 +84,7 @@ try {
         const response = await context.request.get(shortcut.href);
         assert.equal(response.status(), 200);
         const metadata = await sharp(await response.body()).metadata();
+        assert(metadata.hasAlpha, label + ' transparent shortcut icon ' + shortcut.size);
         assert.equal(metadata.width, shortcut.size);
         assert.equal(metadata.height, shortcut.size);
       }

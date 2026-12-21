@@ -20,6 +20,13 @@ test("independent admin service enforces MFA, sessions, CSRF and signed cloud ma
   const admin = new AdminServer({ origin: adminOrigin, cloudOrigin: origin, host: "127.0.0.1", port: adminPort, development: true, sqlitePath: path.join(directory, "admin.sqlite"), signingKey, encryptionKey, managementUrl: "http://127.0.0.1:" + managementPort });
   try {
     const setup = await admin.store.bootstrap("admin@example.com"); await cloud.start(); await admin.start();
+    const page = await (await fetch(adminOrigin + "/")).text();
+    for (const [icon, type] of [["kaka.svg", "image/svg+xml"], ["app-icon-32.png", "image/png"]]) {
+      expect(page).toContain('href="./assets/' + icon + '"');
+      const response = await fetch(adminOrigin + "/assets/" + icon);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe(type);
+    }
     const post = (base: string, target: string, body: unknown, headers: Record<string, string> = {}) => fetch(base + target, { method: "POST", headers: { Origin: base, "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
     expect((await fetch(adminOrigin + "/api/manage/users")).status).toBe(401);
     expect((await fetch("http://127.0.0.1:" + managementPort + "/users")).status).toBe(401);
