@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.4] - 2026-12-21
+
 - Sign in and out of the online account from the local Workspace menu without changing device registration. Local sign-in and CLI enrollment default to `https://agentkaka.com` and support a custom `connection.server`.
 - Review active browser sessions and 90 days of successful logins in the cloud Workspace Security Center. Sign out a single browser without unpairing the computer or ending other logins.
 - Open the registered computer's cloud Workspace from Feishu cards, falling back to the local address for unregistered devices.
