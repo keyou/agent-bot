@@ -1,0 +1,119 @@
+@media (prefers-reduced-motion:no-preference) {
+  /* Both illustrations share the same 1672 x 941 canvas. Crop each moving part
+     in that coordinate space so the original artwork scales as a single scene. */
+  .kaka-scene { --u:calc(100cqw / 1672) }
+  .kaka-head,.kaka-scene::before,.kaka-scene::after,.kaka-laptop,.kaka-eye::after,.kaka-steam,
+  [data-workspace-theme=light] .kaka-sky {
+    content:""; position:absolute;
+    left:calc(var(--x) * var(--u)); top:calc(var(--y) * var(--u));
+    background:var(--scene) no-repeat calc(-1 * var(--x) * var(--u)) calc(-1 * var(--y) * var(--u)) / 100cqw auto;
+  }
+  .kaka-head {
+    --x:1118; --y:316; width:calc(404 * var(--u)); height:calc(352 * var(--u));
+    mask-image:radial-gradient(ellipse closest-side,#000 86%,transparent);
+    transform-origin:50% 87%; animation:kaka-nod 7.2s ease-in-out infinite;
+  }
+  .kaka-head::before {
+    content:""; position:absolute; left:calc(337 * var(--u)); top:calc(166 * var(--u));
+    width:calc(25 * var(--u)); height:calc(54 * var(--u)); border-radius:50%;
+    background:#caffff; box-shadow:0 0 calc(20 * var(--u)) calc(9 * var(--u)) #40fbff;
+    animation:kaka-pulse 3.2s ease-in-out infinite alternate;
+  }
+  .kaka-eye {
+    --x:1214; --y:491; position:absolute; color:#158dde;
+    left:calc((var(--x) - 1118) * var(--u)); top:calc((var(--y) - 316) * var(--u));
+    width:calc(68 * var(--u)); height:calc(54 * var(--u));
+    mask-image:radial-gradient(ellipse 55% 51%,#000 85%,transparent);
+    background:linear-gradient(light-dark(#ffebd2,#fbc8a2) 30%,light-dark(#fee9ce,#fbc8a0) 55%,light-dark(#ffdabb,#febb90));
+    animation:kaka-lids 6.4s linear infinite;
+  }
+  .kaka-eye + .kaka-eye {
+    --x:1307; --y:483; width:calc(74 * var(--u)); color:#fa6a0f;
+    background:linear-gradient(light-dark(#ffe8cc,#fcc6a0),light-dark(#fdd6b7,#feb78b));
+  }
+  .kaka-eye::before {
+    content:""; position:absolute; inset:45% 24%; background:currentColor;
+    border-radius:999px; transform:rotate(-4deg);
+  }
+  .kaka-eye::after {
+    inset:0; animation:kaka-blink 6.4s ease-in-out infinite;
+  }
+  .kaka-scene::before,.kaka-scene::after {
+    --x:1206; --y:632; width:calc(62 * var(--u)); height:calc(56 * var(--u));
+    mask-image:radial-gradient(ellipse closest-side,#000 72%,transparent);
+    animation:kaka-type 3.6s ease-in-out infinite;
+  }
+  .kaka-scene::after { --x:1298; --y:643; animation-delay:-1.55s }
+  /* Keep the foreground screen in front of the left hand and headphones. */
+  .kaka-laptop {
+    --x:1090; --y:556; width:calc(160 * var(--u)); height:calc(140 * var(--u));
+    clip-path:polygon(0 3%,60% 8%,65% 12%,87% 100%,0 100%);
+  }
+  .kaka-steam {
+    --x:1405; --y:585; width:calc(52 * var(--u)); height:calc(64 * var(--u));
+    mask-image:radial-gradient(ellipse closest-side,#000 72%,transparent);
+    transform-origin:50% 100%; animation:kaka-steam 3.8s ease-in-out infinite;
+  }
+  [data-workspace-theme=light] .kaka-sky {
+    --x:675; --y:28; width:calc(401 * var(--u)); height:calc(247 * var(--u));
+    mask-image:radial-gradient(ellipse closest-side,#000 48%,transparent);
+    animation:kaka-drift 15s ease-in-out infinite alternate;
+  }
+  [data-workspace-theme=dark] .kaka-sky i {
+    position:absolute; left:calc(813 * var(--u)); top:calc(91 * var(--u));
+    width:calc(16 * var(--u)); aspect-ratio:1; background:#e4fbff;
+    clip-path:polygon(50% 0,59% 41%,100% 50%,59% 59%,50% 100%,41% 59%,0 50%,41% 41%);
+    animation:kaka-twinkle 4.6s ease-in-out infinite;
+  }
+  [data-workspace-theme=dark] .kaka-sky i:nth-child(2) {
+    left:calc(974 * var(--u)); top:calc(198 * var(--u)); animation-delay:-1.7s;
+  }
+  [data-workspace-theme=dark] .kaka-sky i:nth-child(3) {
+    left:calc(874 * var(--u)); top:calc(237 * var(--u)); animation-delay:-3.2s;
+  }
+  .kaka-blossoms i {
+    --drift:1; position:absolute; left:89%; top:12%;
+    width:calc(15 * var(--u)); height:calc(10 * var(--u)); border-radius:85% 12% 75% 30%;
+    background:linear-gradient(140deg,#fff0ec,#ffafba 55%,#e6698b);
+    animation:kaka-fall 12s linear infinite;
+  }
+  .kaka-blossoms i:nth-child(2) { --drift:.26; left:97%; top:15%; animation-delay:-4.3s; animation-duration:14s }
+  .kaka-blossoms i:nth-child(3) { --drift:.8; left:86%; top:10%; animation-delay:-8.2s; animation-duration:15s }
+}
+@keyframes kaka-nod {
+  0%,100% { transform:none }
+  26% { transform:translateY(1.5%) rotate(-1.4deg) }
+  47% { transform:translateY(.4%) rotate(-.6deg) }
+  62% { transform:translateY(1.2%) rotate(-1deg) }
+  83% { transform:translateY(-.5%) rotate(1.1deg) }
+}
+@keyframes kaka-pulse { from { opacity:0 } to { opacity:.62 } }
+@keyframes kaka-lids {
+  0%,17%,22%,71%,76%,100% { opacity:0 }
+  18%,21%,72%,75% { opacity:1 }
+}
+@keyframes kaka-blink {
+  0%,18%,21%,72%,75%,100% { transform:none }
+  19.3%,19.7%,73.3%,73.7% { transform:scaleY(0) }
+}
+@keyframes kaka-type {
+  0%,9%,18%,30%,53%,65%,74%,100% { transform:none }
+  5%,14%,26%,60%,70% { transform:translateY(-10%) rotate(-4deg) }
+}
+@keyframes kaka-steam {
+  0%,100% { transform:skewX(-4deg) scaleY(.97) }
+  50% { transform:skewX(6deg) scaleY(1.14) }
+}
+@keyframes kaka-drift { to { transform:translateX(-4%) } }
+@keyframes kaka-twinkle {
+  0%,50%,100% { transform:translate(-50%,-50%) scale(.35); opacity:0 }
+  24% { transform:translate(-50%,-50%) scale(1.2); opacity:1 }
+}
+@keyframes kaka-fall {
+  0% { opacity:0; transform:none }
+  7%,49% { opacity:.94 }
+  15% { transform:translate(calc(-950% * var(--drift)),1050%) rotate(100deg) scaleY(.45) }
+  29% { transform:translate(calc(-1370% * var(--drift)),2260%) rotate(203deg) }
+  45% { transform:translate(calc(-2370% * var(--drift)),3080%) rotate(328deg) scaleY(.5) }
+  62%,100% { opacity:0; transform:translate(calc(-2670% * var(--drift)),4500%) rotate(450deg) }
+}

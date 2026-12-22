@@ -120,8 +120,10 @@
     "@types/ws": "8.18.1",
     "eslint": "10.17.0",
     "linkedom": "0.18.13",
+    "lucide": "1.94.0",
     "playwright-core": "1.58.2",
     "prettier": "3.9.5",
+    "three": "0.180.0",
     "tsx": "4.23.0",
     "typescript": "7.0.2",
     "vitest": "4.1.12"

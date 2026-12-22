@@ -85,7 +85,7 @@ export function createKakaSvg() {
   if (context.stack.length) throw new Error('Unbalanced rig save.');
   const hash = createHash('sha256').update(source).digest('hex');
   return '<?xml version="1.0" encoding="UTF-8"?>\n' +
-    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200" role="img" aria-labelledby="kaka-title kaka-description" stroke-linecap="round" stroke-linejoin="round" color-interpolation="sRGB">\n' +
+    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200" role="img" aria-labelledby="kaka-title kaka-description" stroke-linecap="round" stroke-linejoin="round" color-interpolation="sRGB" style="color-scheme: only light">\n' +
     '  <title id="kaka-title">咔咔</title>\n' +
     '  <desc id="kaka-description">AgentBot 咔咔默认站姿，青色耳机灯、终端与代码符号眼睛，透明背景。</desc>\n' +
     '  <!-- Export: node scripts/export-kaka-svg.mjs\n' +

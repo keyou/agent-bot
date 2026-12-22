@@ -1,4 +1,5 @@
 import { accountClient } from './client/AccountClient.js';
+import { icon } from './CloudAppearance.js';
 import './browser-logins.css';
 
 const methods = { password: '密码登录', oidc: '外部账号登录', register: '注册登录', recover: '账号恢复' };
@@ -18,6 +19,7 @@ export function setupBrowserLogins(onLogout, onExpired) {
 
   function row(item) {
     const li = el('li'), details = el('div'), title = el('strong', item.client || '未知浏览器');
+    title.prepend(icon(/iPhone|iPad|Android|Mobile/iu.test(item.client) ? 'Smartphone' : 'Monitor'));
     if (item.current) title.append(el('span', '当前登录'));
     const source = [item.maskedIp, item.host, methods[item.method]].filter(Boolean).join(' · ');
     details.append(title, el('small', source || '旧版登录记录'));

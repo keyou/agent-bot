@@ -1,5 +1,7 @@
+import { setupAppearance } from './CloudAppearance.js';
 import './admin.css';
 import { AdminClient } from './client/AdminClient.js';
+setupAppearance();
 const client = new AdminClient(), $ = id => document.getElementById(id);
 const titles = { users: '用户', devices: '设备', invitations: '邀请码', audit: '审计记录' };
 let tab = 'users', offset = 0, search = '', policy;

@@ -9,44 +9,198 @@
 <link rel="icon" type="image/png" sizes="512x512" href="./assets/app-icon-512.png">
 <link rel="icon" type="image/png" sizes="1024x1024" href="./assets/app-icon-1024.png">
 <link rel="icon" type="image/svg+xml" sizes="any" href="./assets/kaka.svg">
-<title>AgentBot · 我的设备</title><link rel="stylesheet" href="./assets/cloud.css">
+<title>AgentKaka · 你的随身 AI 工作台</title><link rel="stylesheet" href="./assets/cloud.css">
 <script defer src="./assets/cloud.js"></script></head>
-<body><main><header><a class="brand" href="/">AgentBot <span>Workspace</span></a><div class="account-menu"><span id="current-account"></span><a id="security-link" href="#security" hidden>安全中心</a><button id="logout" hidden>退出登录</button></div></header>
+<body>
+<header class="topbar">
+  <a class="brand" href="/"><img width="36" height="36" src="./assets/kaka.svg" alt="">AgentKaka</a>
+  <nav id="navigation" aria-label="账号导航" hidden>
+    <a href="#workspace" data-icon="Monitor">我的设备</a>
+    <a id="security-link" href="#security" data-icon="ShieldCheck">安全中心</a>
+    <a href="#account-tools" data-icon="UserRound">个人资料</a>
+    <a href="#invited-users" data-icon="Gift">邀请朋友</a>
+  </nav>
+  <div class="account-menu">
+    <button class="guest-link" type="button" aria-haspopup="dialog" aria-controls="privacy" data-icon="ShieldCheck">隐私与安全</button>
+    <a class="guest-link" href="https://keyou.github.io/agent-bot/" target="_blank" rel="noopener noreferrer" data-icon="BookOpen" title="使用指南" aria-label="使用指南"><span>使用指南</span></a>
+    <button type="button" id="theme" class="icon-button" aria-label="切换外观"></button>
+    <a href="#account-tools" id="account-link" aria-label="查看个人资料" hidden><span class="portrait" id="avatar"></span><span id="current-account"></span></a>
+    <button id="logout" class="icon-button" aria-label="退出登录" title="退出登录" data-icon="LogOut" hidden></button>
+  </div>
+</header>
+<main>
+<p id="notice" role="status" aria-live="polite">正在检查登录状态…</p>
+<section id="welcome" hidden>
+  <div class="scenery" aria-hidden="true">
+    <div id="kaka-stage"></div>
+  </div>
+  <div class="auth-content">
+    <h1 id="auth-title">你的随身 AI 工作台</h1>
+    <p id="auth-copy">出门了，任务还没跑完？用手机看看进度，查查改动，接着和 Codex 或 TraeX 聊。</p>
+    <div id="password-auth" hidden>
+      <div class="auth-tabs" role="group" aria-label="账号访问">
+        <button id="show-login" type="button">登录</button>
+        <button id="show-register" hidden type="button">注册</button>
+      </div>
+      <form id="account-form">
+        <label for="email">邮箱</label>
+        <div class="field" data-icon="Mail"><input id="email" name="email" placeholder="你的邮箱地址" type="email" autocomplete="username" required maxlength="254" autocapitalize="none" spellcheck="false" aria-describedby="email-help"></div>
+        <p class="hint" id="email-help"></p>
+        <div id="recovery-label" hidden>
+          <label for="recovery-code">恢复码</label>
+          <div class="field" data-icon="KeyRound"><input id="recovery-code" name="recoveryCode" placeholder="注册时保存的恢复码" autocomplete="off" maxlength="43"></div>
+        </div>
+        <div class="label-line"><label id="password-label" for="password">密码</label><button class="link" type="button" id="show-recover">忘记密码？</button></div>
+        <div class="field" data-icon="LockKeyhole">
+          <input id="password" name="password" placeholder="输入密码" type="password" autocomplete="current-password" required minlength="15" maxlength="128">
+          <button id="reveal" class="icon-button" type="button" data-icon="Eye" title="显示密码" aria-label="显示密码"></button>
+        </div>
+        <div id="registration-fields" hidden>
+          <label for="invitation" id="invitation-label">邀请码</label>
+          <div class="field" data-icon="Ticket"><input id="invitation" name="invitation" autocomplete="off" maxlength="43" spellcheck="false" placeholder="输入邀请码"></div>
+          <p class="hint" id="invitation-help"></p>
+          <details class="optional"><summary>设置昵称与头像（可选）</summary>
+            <label for="display-name">昵称</label><input id="display-name" placeholder="默认使用邮箱 @ 前的名字" maxlength="80" autocomplete="nickname">
+            <label for="registration-avatar">头像 · 最大 1 MB</label><input id="registration-avatar" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif">
+          </details>
+        </div>
+        <button class="primary submit" id="submit-account" type="submit"><span id="submit-label">登录</span><i data-icon="ArrowRight"></i></button>
+      </form>
+    </div>
+    <a class="primary" id="oidc-login" href="/auth/login" hidden>使用外部账号登录</a>
+    <ul class="auth-privacy" aria-label="隐私与安全">
+      <li data-icon="Laptop">任务在你的电脑上跑，绑定电脑不上传项目文件</li>
+      <li data-icon="Waypoints">加密直连时，文件和消息不经过云端</li>
+      <li data-icon="CloudOff">需要中转时，服务器不保存文件、对话和终端内容</li>
+      <li data-icon="CodeXml"><span>客户端和服务端都开源</span><a href="https://github.com/keyou/agent-bot" target="_blank" rel="noopener noreferrer" data-icon="ArrowUpRight">查看源码</a></li>
+      <li data-icon="ShieldCheck"><span>随时可以撤销电脑授权</span><button type="button" class="link" aria-haspopup="dialog" aria-controls="privacy">了解详情</button></li>
+    </ul>
+  </div>
+</section>
+<section id="recovery-saved" class="narrow" hidden>
+  <div class="heading"><h1 data-icon="KeyRound">先收好你的恢复码</h1></div>
+  <p>这串码只显示一次，请存到密码管理器里。万一忘了密码，就靠它找回账号。重置密码后，旧的恢复码就不能用了。</p>
+  <code id="new-recovery-code"></code><button class="primary" id="continue-account">已保存，继续</button>
+</section>
+<section id="pairing" hidden>
+  <h1 data-icon="ShieldCheck">授权设备登录</h1>
+  <p>请核对命令行中的设备名称和密钥指纹，仅批准你本人发起的登录。</p>
+  <dl id="pairing-details"></dl><p id="login-method-hint"></p>
+  <div class="login-actions">
+    <button class="primary" id="approve">授权并返回本机</button><button id="approve-remote">在其他设备上授权</button>
+    <button id="deny-login">取消授权</button><button class="link" id="switch-account">换一个账号</button>
+  </div>
+</section>
+<section id="workspace" hidden>
+  <div class="heading">
+    <h1>我的设备</h1>
+    <div class="actions">
+      <button class="icon-button" id="refresh" data-icon="RefreshCw" title="刷新设备" aria-label="刷新设备"></button>
+      <a class="primary" href="#register-device" data-icon="Plus">注册设备</a>
+    </div>
+  </div>
+  <p id="device-count" role="status"></p>
+  <div id="devices"></div>
+  <div id="empty" hidden><img src="./assets/kaka.svg" width="72" height="72" alt=""><div><strong>连接你的第一台电脑</strong><p>电脑上线后，就能在这里打开 Workspace。</p></div></div>
+  <div id="register-device" class="device-registration" aria-labelledby="device-registration-title">
+    <h2 id="device-registration-title" data-icon="Terminal">注册设备</h2>
+    <p>在目标电脑的终端逐行执行。需要 Node.js 22+ 和支持设备登录的 AgentBot 客户端。</p>
+    <div class="registration-snippet">
+      <div class="registration-toolbar"><strong>终端命令</strong><button id="copy-device-commands" type="button" data-icon="Copy">复制命令</button></div>
+      <pre><code id="device-registration-commands"></code></pre>
+      <p class="registration-copy-status" id="copy-device-commands-status" role="status" aria-live="polite"></p>
+    </div>
+    <details class="registration-agent"><summary>让 Agent 帮我注册</summary>
+      <p>复制下面的 Prompt，发给运行在目标电脑上的 Agent。</p>
+      <div class="registration-snippet"><div class="registration-toolbar"><strong>Agent Prompt</strong><button id="copy-device-prompt" type="button" data-icon="Copy">复制 Prompt</button></div>
+      <pre><code id="device-registration-prompt"></code></pre><p class="registration-copy-status" id="copy-device-prompt-status" role="status" aria-live="polite"></p></div>
+    </details>
+    <details><summary>授权与连接排查</summary>
+      <p>打开命令输出的链接，核对账号和设备指纹。本机选择「授权并返回本机」，在回调页确认；手机或其他电脑选择「在其他设备上授权」。授权完成前请保持命令运行。</p>
+      <p>运行 <code>agentbot device status</code> 确认 <code>valid: true</code>。登录后，已运行的服务会自动连接，无需重启。没有 login 命令时，请升级客户端。</p>
+    </details>
+  </div>
+</section>
 <section id="security" hidden aria-labelledby="security-title">
-  <div class="heading"><h1 id="security-title">安全中心</h1><a href="#workspace">返回我的设备</a></div>
+  <div class="heading"><h1 id="security-title">安全中心</h1><a class="back" href="#workspace" data-icon="ArrowLeft">返回我的设备</a></div>
+  <p>查看登录过此账号的浏览器，退出不再使用的登录。</p>
   <div class="login-toolbar">
     <div class="login-views" role="group" aria-label="登录管理">
-      <button id="login-active" aria-pressed="true">登录设备</button>
-      <button id="login-history" aria-pressed="false">登录历史</button>
+      <button id="login-active" aria-pressed="true" data-icon="MonitorSmartphone">登录设备</button>
+      <button id="login-history" aria-pressed="false" data-icon="History">登录历史</button>
     </div>
-    <button id="login-refresh">刷新</button>
+    <button id="login-refresh" class="icon-button" data-icon="RefreshCw" title="刷新" aria-label="刷新"></button>
   </div>
   <p id="login-status" role="status"></p>
   <ul id="login-list" aria-label="登录设备"></ul>
   <div id="login-pages" hidden><button id="login-prev">上一页</button><span id="login-page"></span><button id="login-next">下一页</button></div>
 </section>
-<section id="welcome"><p class="eyebrow">你的工作空间，随处可达</p><h1 id="auth-title">登录你的账号</h1><p>在自己的电脑运行 AgentBot，在这里访问任务、文件和终端。</p>
-<div id="password-auth" hidden><form id="account-form">
-<label>邮箱<input id="email" name="email" type="email" autocomplete="username" required maxlength="254" autocapitalize="none" spellcheck="false"></label>
-<p class="field-help" id="email-help">邮箱注册的账号仅支持使用当前主邮箱登录。</p>
-<div id="registration-fields" hidden><label>邀请码<input id="invitation" name="invitation" autocomplete="off" maxlength="43" spellcheck="false"></label><p class="field-help" id="invitation-help"></p><label>用户名（选填，仅用于展示）<input id="display-name" maxlength="80" autocomplete="nickname"></label><p class="field-help">默认使用邮箱 @ 前的名字，用户名不能用于登录。</p><label>头像（选填）<input id="registration-avatar" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif"></label><p class="field-help">图片不超过 1 MB。</p></div>
-<label id="recovery-label" hidden>恢复码<input id="recovery-code" name="recoveryCode" autocomplete="off" maxlength="43"></label>
-<label><span id="password-label">密码</span><input id="password" name="password" type="password" autocomplete="current-password" required minlength="15" maxlength="128"></label>
-<p class="field-help">密码至少 15 个字符，支持粘贴及密码管理器。</p><button class="primary" id="submit-account" type="submit">登录</button></form>
-<div class="auth-switch"><button id="show-login" hidden>已有账号，登录</button><button id="show-register" hidden>注册新账号</button><button id="show-recover">使用恢复码重置密码</button></div></div>
-<a class="primary" id="oidc-login" href="/auth/login" hidden>使用外部账号登录</a></section>
-<section id="recovery-saved" hidden><h1>保存账号恢复码</h1><p>请将恢复码保存在密码管理器中。忘记密码时需要使用它；服务器仅保存它的哈希，之后无法再次显示。重置密码后旧恢复码会失效。</p><code id="new-recovery-code"></code><div><button class="primary" id="continue-account">已保存，继续</button></div></section>
-<section id="pairing" hidden><h1>授权设备登录</h1><p>设备将关联到下方账号。请核对命令行显示的设备名称和密钥指纹，仅授权你自己发起登录的设备。</p><p id="login-method-hint"></p><dl id="pairing-details"></dl><div class="login-actions"><button class="primary" id="approve">授权并返回本机</button><button id="approve-remote">在其他设备上授权</button><button id="deny-login">取消授权</button><button id="switch-account">换一个账号</button></div></section>
-<section id="workspace" hidden>
-<div class="heading"><h1>我的设备</h1><button id="refresh">刷新</button></div><p>打开在线设备，继续你的任务。</p><div id="devices"></div><p id="empty" hidden>还没有连接设备，按下方步骤注册你的电脑。</p>
-<div class="device-registration" aria-labelledby="device-registration-title">
-<h2 id="device-registration-title">注册设备</h2>
-<p>在要注册的电脑上打开 PowerShell、Bash 或 Zsh，逐行执行。需要 Node.js 22+，以及支持 <code>login --server</code> 的 AgentBot 客户端。</p>
-<div class="registration-snippet"><div class="registration-toolbar"><strong>终端命令</strong><button id="copy-device-commands" type="button">复制命令</button></div><pre><code id="device-registration-commands"></code></pre><p class="registration-copy-status" id="copy-device-commands-status" role="status" aria-live="polite"></p></div>
-<p class="registration-note">打开命令输出的授权链接，核对账号和设备。在这台电脑上选择“授权并返回本机”，并在回调页确认；在另一台电脑或手机上选择“在其他设备上授权”。保持命令运行，等待授权完成。</p>
-<p class="registration-note"><code>device status</code> 返回 <code>valid: true</code> 后，等待设备显示“在线”，即可打开 Workspace。登录会为已运行的服务安排安全重启。</p>
-<p class="registration-note">若找不到 <code>login</code> 命令，需使用支持设备登录的客户端构建；可用 <code>agentbot --help</code> 检查。</p>
-<details class="registration-agent"><summary>让 Agent 帮我注册</summary><p>复制下面的 Prompt，发给运行在目标电脑上的 Agent。</p><div class="registration-snippet"><div class="registration-toolbar"><strong>Agent Prompt</strong><button id="copy-device-prompt" type="button">复制 Prompt</button></div><pre><code id="device-registration-prompt"></code></pre><p class="registration-copy-status" id="copy-device-prompt-status" role="status" aria-live="polite"></p></div></details>
-</div></section>
-<section id="account-tools" hidden><div class="heading"><h2>个人资料</h2><img id="profile-avatar-preview" width="48" height="48" alt="我的头像" hidden></div><form id="profile-form"><div class="account-details"><div>用户 ID<code id="profile-id"></code></div><div>关联邮箱<div id="profile-emails"></div></div><div>第三方账号<p id="profile-identities"></p><button id="link-identity" type="button" hidden>关联外部账号</button></div></div><label>用户名<input id="profile-name" required maxlength="80" autocomplete="nickname"></label><label>更换头像<input id="profile-avatar" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif"></label><div class="login-actions"><button id="save-profile" type="submit">保存资料</button><button id="remove-avatar" type="button">移除头像</button></div></form><hr><h2>邀请朋友</h2><p>每个邀请链接 7 天内有效，最多可邀请 100 人注册。生成新链接不会使之前的有效链接失效。</p><button id="share-invitation" type="button">生成邀请链接</button><div id="share-result" hidden><label>邀请链接<input id="share-url" readonly></label><button id="copy-invitation" type="button">复制链接</button><p id="share-expiry"></p></div><hr><div class="heading"><h2>邀请成功的用户</h2><button id="refresh-invited" type="button">刷新列表</button></div><p id="invited-count" role="status"></p><ul id="invited-users" aria-label="邀请成功的用户"></ul><div id="invited-pagination" class="login-actions" hidden><button id="invited-previous" type="button">上一页</button><button id="invited-next" type="button">下一页</button></div></section>
-<p id="notice" role="status" aria-live="polite">正在检查登录状态…</p></main></body></html>
+<section id="account-tools" hidden>
+  <h1>个人资料</h1>
+  <form id="profile-form">
+    <div class="profile-photo"><span class="portrait" id="profile-initial"></span><img id="profile-avatar-preview" width="64" height="64" alt="我的头像" hidden>
+      <div><label for="profile-avatar">更换头像 · 最大 1 MB</label><input id="profile-avatar" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif"></div>
+      <button id="remove-avatar" type="button" class="link">移除头像</button>
+    </div>
+    <label for="profile-name">用户名</label><input id="profile-name" required maxlength="80" autocomplete="nickname">
+    <button id="save-profile" class="primary" type="submit" data-icon="Check">保存资料</button>
+  </form>
+  <h2>账号信息</h2>
+  <dl class="account-details">
+    <dt>用户 ID</dt><dd><code id="profile-id"></code></dd>
+    <dt>关联邮箱</dt><dd id="profile-emails"></dd>
+    <dt>第三方账号</dt><dd><span id="profile-identities"></span><button id="link-identity" type="button" hidden>关联外部账号</button></dd>
+  </dl>
+  <a class="back" href="#invited-users" data-icon="Gift">邀请朋友与邀请记录</a>
+</section>
+<section id="invites" hidden>
+  <h1>邀请朋友</h1>
+  <p>每个链接 7 天内有效，最多邀请 100 人注册。生成新链接不会使旧链接失效。</p>
+  <button id="share-invitation" class="primary" type="button" data-icon="Link">生成邀请链接</button>
+  <div id="share-result" hidden>
+    <label for="share-url">邀请链接</label>
+    <div class="actions"><input id="share-url" readonly><button id="copy-invitation" type="button" data-icon="Copy">复制链接</button></div>
+    <p id="share-expiry"></p>
+  </div>
+  <div class="heading"><h2>邀请记录</h2><button id="refresh-invited" type="button" class="icon-button" data-icon="RefreshCw" title="刷新列表" aria-label="刷新列表"></button></div>
+  <p id="invited-count" role="status"></p>
+  <ul id="invited-users" aria-label="邀请成功的用户"></ul>
+  <div id="invited-pagination" class="login-actions" hidden><button id="invited-previous" type="button">上一页</button><button id="invited-next" type="button">下一页</button></div>
+</section>
+</main>
+<dialog id="privacy" aria-labelledby="privacy-title">
+  <header>
+    <h2 id="privacy-title" data-icon="ShieldCheck">隐私与安全</h2>
+    <form method="dialog"><button class="icon-button" aria-label="关闭" title="关闭" data-icon="X" autofocus></button></form>
+  </header>
+  <div class="privacy-body">
+    <h3>连上电脑，项目就会传到云端吗？</h3>
+    <p>不会。绑定电脑时，AgentKaka 不会上传项目文件，也不会在云端留一份副本。你在手机上接着聊，任务还是在那台电脑上跑。</p>
+    <h3>那我在手机上看的代码，服务器能看到吗？</h3>
+    <p>这要看连接方式。登录、授权和建立连接需要云端帮忙。打开文件、看对话或用终端时，工作台会优先使用 WebRTC。点开 Workspace 顶栏的网络图标，就能看到当前走的是哪条路。</p>
+    <dl>
+      <dt>点对点直连</dt><dd>浏览器和电脑直接通信，内容用 DTLS 加密，不经过云端。</dd>
+      <dt>TURN 中继</dt><dd>服务器帮你转发加密的数据包，看不到里面的内容。</dd>
+      <dt>云端转发</dt><dd>刚连上或 WebRTC 不可用时，内容可能经过云端。公网服务用 HTTPS / WSS 分段加密，<strong>服务器能读到转发的内容。</strong></dd>
+    </dl>
+    <p>即使走云端转发，AgentKaka 也只在传输时处理这些内容，不会把文件、对话或终端内容写进服务器文件、数据库或审计日志。<a href="https://github.com/keyou/agent-bot/blob/master/src/cloud/DeviceRelayHub.ts" target="_blank" rel="noopener noreferrer">查看中继源码</a></p>
+    <h3>用在线模型和飞书呢？</h3>
+    <p>为了完成任务，Agent 可能把你的提问、相关代码和工具结果发给你选的模型服务。通过飞书收发的消息和附件会由飞书处理。这些服务各有自己的隐私政策。</p>
+    <h3>云端会保存什么？</h3>
+    <p>云端会保存账号资料、设备名称、公钥和授权信息。设备私钥留在电脑上，每次连接都会校验签名和授权。用邮箱注册时，密码用 scrypt 加盐哈希保存，不存明文。</p>
+    <p>审计记录保留 90 天，包含操作时间、类型和相关账号、设备的标识，不记录提问正文或密码。</p>
+    <h3>在别人的电脑上忘了退出，怎么办？</h3>
+    <p>打开「安全中心」，找到那台电脑上的浏览器，单独退出就好。这里也能查到近 90 天的成功登录记录，包括浏览器、时间和隐藏了部分数字的 IP 地址。</p>
+    <p>想让某台电脑不再接受远程连接？在「我的设备」撤销授权，已有连接也会断开。</p>
+    <h3>想自己看看代码？</h3>
+    <p>AgentBot 客户端、云端服务和管理后台都按 GPL-3.0 开源。你可以查阅源码，也可以把服务部署在自己的服务器上。</p>
+    <div class="privacy-links">
+      <a href="https://github.com/keyou/agent-bot/tree/master/web" target="_blank" rel="noopener noreferrer" data-icon="ArrowUpRight">网页客户端</a>
+      <a href="https://github.com/keyou/agent-bot/tree/master/src/connection" target="_blank" rel="noopener noreferrer" data-icon="ArrowUpRight">本机连接</a>
+      <a href="https://github.com/keyou/agent-bot/tree/master/src/cloud" target="_blank" rel="noopener noreferrer" data-icon="ArrowUpRight">云端服务</a>
+      <a href="https://github.com/keyou/agent-bot/tree/master/src/admin" target="_blank" rel="noopener noreferrer" data-icon="ArrowUpRight">管理后台</a>
+      <a href="https://github.com/keyou/agent-bot/blob/master/docs/workspace-deployment.md" target="_blank" rel="noopener noreferrer" data-icon="ArrowUpRight">自部署指南</a>
+    </div>
+  </div>
+</dialog>
+</body></html>

@@ -55,7 +55,7 @@ export class OidcLogin {
       }
       if (this.store.session(token)?.accountId !== transaction.linkAccountId) throw new HttpError(401, "登录已过期，请重新登录。");
       this.store.accounts.linkIdentity(transaction.linkAccountId, { provider: "oidc", issuer: claims.iss, subject: claims.sub, email, emailVerified: claims.email_verified === true });
-      response.writeHead(303, { Location: "/", "Cache-Control": "no-store", "Set-Cookie": this.cookie(this.loginCookie, "", 0) });
+      response.writeHead(303, { Location: "/#account-tools", "Cache-Control": "no-store", "Set-Cookie": this.cookie(this.loginCookie, "", 0) });
       response.end(); return;
     }
     let account = this.store.accounts.byIdentity("oidc", claims.iss, claims.sub);

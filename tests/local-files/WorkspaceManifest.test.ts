@@ -87,8 +87,11 @@ test("the static site uses the same transparent SVG and a transparent PNG fallba
   for (const icon of icons) {
     const bytes = await fs.readFile(new URL(icon.src, url));
     await expectTransparentIcon(bytes);
-    if (icon.type === "image/svg+xml") expect(bytes).toEqual(await fs.readFile(new URL("../../assets/kaka.svg", import.meta.url)));
-    else expect((await sharp(bytes).metadata()).width).toBe(512);
+    if (icon.type === "image/svg+xml") {
+      expect(bytes).toEqual(await fs.readFile(new URL("../../assets/kaka.svg", import.meta.url)));
+      const { document } = parseHTML(bytes.toString("utf8"));
+      expect(document.querySelector("svg")?.style.getPropertyValue("color-scheme")).toBe("only light");
+    } else expect((await sharp(bytes).metadata()).width).toBe(512);
   }
 });
 

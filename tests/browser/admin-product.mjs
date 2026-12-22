@@ -98,11 +98,13 @@ try {
   for (const width of [1280, 390]) await capture(a, 'invitations', width);
   const denied = await context.request.post(origin + '/auth/accounts/register', { headers: { Origin: origin }, data: { email: tag + '@qq.com', password } }); assert.equal(denied.status(), 400);
   await page.goto(link); await page.locator('#registration-fields').waitFor(); assert.equal(await page.locator('#invitation').inputValue(), new URL(link).searchParams.get('invite'));
-  await page.locator('#email').fill(tag + '@qq.com'); await page.locator('#password').fill(password); await page.locator('#display-name').fill('受邀用户');
+  await page.locator('#email').fill(tag + '@qq.com'); await page.locator('#password').fill(password);
+  await page.locator('#registration-fields summary').click(); await page.locator('#display-name').fill('受邀用户');
   const avatar = path.join(root, 'avatar.png'); await sharp({ create: { width: 300, height: 300, channels: 3, background: '#315ad1' } }).png().toFile(avatar);
   await page.locator('#registration-avatar').setInputFiles(avatar);
   for (const width of [1280, 390]) await capture(page, 'signup', width);
-  await page.locator('#submit-account').click(); await page.locator('#continue-account').click(); await page.locator('#account-tools').waitFor();
+  await page.locator('#submit-account').click(); await page.locator('#continue-account').click();
+  await page.locator('nav a[href="#account-tools"]').click(); await page.locator('#account-tools').waitFor();
   const session = await (await context.request.get(origin + '/auth/session')).json(); temporaryUsers.push(session.accountId); assert.equal(session.account.name, '受邀用户'); assert.equal(session.account.hasAvatar, true);
   assert.equal(await page.locator('#profile-id').textContent(), session.accountId);
   if (!external) {
@@ -118,12 +120,20 @@ try {
     await loginPage.goto(origin); await loginPage.locator('#email').fill(tag + '@qq.com'); await loginPage.locator('#password').fill(password); await loginPage.locator('#submit-account').click();
     await loginPage.locator('#notice').getByText('邮箱或密码不正确。', { exact: true }).waitFor();
     await loginPage.locator('#email').fill('test-user@gmail.com'); await loginPage.locator('#password').fill(password); await loginPage.locator('#submit-account').click();
+    await loginPage.locator('nav a[href="#account-tools"]').click();
     await loginPage.locator('#account-tools').waitFor(); assert.equal(await loginPage.locator('#profile-id').textContent(), session.accountId);
     await loginPage.locator('#logout').click(); await loginContext.close();
   }
   for (const width of [1280, 390]) { await page.setViewportSize({ width, height: 900 }); await page.locator('#account-tools').scrollIntoViewIfNeeded(); await capture(page, 'account', width); }
-  await page.locator('#profile-name').fill('更新后的用户名'); await page.locator('#save-profile').click(); await page.locator('#notice').getByText('个人资料已保存。').waitFor();
+  await page.locator('#profile-name').fill('更新后的用户名');
+  await page.locator('nav a[href="#workspace"]').click();
+  await page.locator('#workspace').waitFor();
+  await page.locator('nav a[href="#account-tools"]').click();
+  await page.locator('#account-tools').waitFor();
+  assert.equal(await page.locator('#profile-name').inputValue(), '更新后的用户名');
+  await page.locator('#save-profile').click(); await page.locator('#notice').getByText('个人资料已保存。').waitFor();
   assert.equal((await (await context.request.get(origin + '/auth/session')).json()).account.name, '更新后的用户名');
+  await page.locator('nav a[href="#invited-users"]').click();
   await page.locator('#share-invitation').click(); await page.locator('#share-result').waitFor(); const old = await page.locator('#share-url').inputValue();
   await page.locator('#share-invitation').click(); await page.waitForFunction(value => document.getElementById('share-url').value !== value, old); const shared = await page.locator('#share-url').inputValue();
   const registerExtra = async (url, email) => {
@@ -134,7 +144,7 @@ try {
     } finally { await extra.close(); }
   };
   await registerExtra(old, tag + '-old@163.com');
-  await b.goto(shared); await b.locator('#registration-fields').waitFor(); await b.locator('#email').fill(tag + '-friend@163.com'); await b.locator('#password').fill(password); await b.locator('#submit-account').click(); await b.locator('#continue-account').click(); await b.locator('#account-tools').waitFor();
+  await b.goto(shared); await b.locator('#registration-fields').waitFor(); await b.locator('#email').fill(tag + '-friend@163.com'); await b.locator('#password').fill(password); await b.locator('#submit-account').click(); await b.locator('#continue-account').click(); await b.locator('#workspace').waitFor();
   temporaryUsers.push((await (await other.request.get(origin + '/auth/session')).json()).accountId);
   await registerExtra(shared, tag + '-reused@sina.com');
   await page.locator('#refresh-invited').click(); await page.locator('#invited-count').getByText('已成功邀请 3 人', { exact: true }).waitFor();

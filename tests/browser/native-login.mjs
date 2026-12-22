@@ -5,6 +5,11 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { once } from 'node:events';
+import { controlEndpoint } from '../../src/cli/controlProtocol.ts';
+import { isServerRunning, sendControlRequest } from '../../src/cli/LocalControlClient.ts';
+import { StateStore } from '../../src/state/StateStore.ts';
 import { chromium } from 'playwright-core';
 import { CloudServer } from '../../src/cloud/CloudServer.ts';
 import { DeviceCredentialStore } from '../../src/connection/DeviceCredentialStore.ts';
@@ -22,7 +27,36 @@ const port = await freePort(), origin = 'http://localhost:' + port;
 const cloud = new CloudServer({ origin, host: '127.0.0.1', port, sqlitePath: path.join(root, 'cloud.sqlite'), development: true,
   accounts: { enabled: true, registration: 'open' } });
 const controllers = [], pending = [], errors = [], screenshots = [];
-let browser;
+let browser, host;
+const profile = path.join(root, 'cli-profile'), sqlite = path.join(profile, 'data', 'agent-bot.sqlite');
+const endpoint = controlEndpoint(sqlite);
+async function startHost() {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:AGENT_BOT|FEISHU_)/iu.test(key)));
+  host = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+    windowsHide: true, env: { ...env, AGENT_BOT_HOME: profile }, stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  const deadline = Date.now() + 15000;
+  while (!await isServerRunning(endpoint)) {
+    assert(host.exitCode === null && Date.now() < deadline, 'Isolated host failed to start');
+    await delay(100);
+  }
+  const store = new StateStore(sqlite);
+  try {
+    store.createSession({ localSessionId: 'active', contextKey: 'workspace:active', agentName: 'test', status: 'running', cwd: root });
+  } finally { store.close(); }
+}
+async function checkHost() {
+  const { data } = await sendControlRequest(endpoint, { action: 'health' });
+  assert.equal(data.pid, host.pid);
+  assert.equal(data.safeRestartScheduled, false);
+  assert.equal(data.activity.runningSessions, 1);
+}
+async function checkOnline(id) {
+  const deadline = Date.now() + 5000;
+  while (!cloud.relay.online(id) && Date.now() < deadline) await delay(50);
+  assert(cloud.relay.online(id));
+  await checkHost();
+}
 const password = randomBytes(24).toString('base64url');
 async function native(name) {
   let verified; const ready = new Promise(resolve => { verified = resolve; });
@@ -34,12 +68,12 @@ async function native(name) {
   return { completion, credentials, review: await ready, cancel: () => abort.abort() };
 }
 async function nativeCli(name, useConfig = false) {
-  const profile = path.join(root, 'cli-profile');
   fs.mkdirSync(profile, { recursive: true });
   fs.writeFileSync(path.join(profile, 'config.yaml'), JSON.stringify({ agents: { test: { title: 'Isolated test', command: process.execPath } },
+    console: { enabled: false }, terminal: { enabled: false }, updates: { enabled: false },
     connection: { server: useConfig ? origin : 'https://unused.example.test', development: true },
     storage: { sqlitePath: './data/agent-bot.sqlite' } }));
-  const args = useConfig ? ['login'] : ['device', 'pair', '--server', origin];
+  const args = useConfig ? ['login'] : ['login', '--server', origin];
   const child = spawn(process.execPath, ['--import', 'tsx', 'src/cli.ts', '--profile', profile, ...args, '--name', name],
     { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const abort = new AbortController(); controllers.push(abort); abort.signal.addEventListener('abort', () => { if (child.exitCode === null) child.kill(); });
@@ -91,6 +125,7 @@ try {
   const a = await alice.newPage(), b = await bob.newPage();
   for (const page of [a, b]) page.on('pageerror', error => errors.push(String(error)));
   const first = await nativeCli('Alice laptop');
+  await startHost();
   await a.goto(first.review.url); await a.locator('#show-register').click();
   for (const width of [1280, 390]) await capture(a, 'signup', width);
   async function register(page, username) {
@@ -115,9 +150,10 @@ try {
   assert.equal(new URL(a.url()).origin, origin);
   for (const width of [1280, 390]) await capture(a, 'authorized', width);
   const firstDevice = await first.completion;
+  await checkOnline(firstDevice.deviceId);
   assert.equal(firstDevice.accountId, aSession.accountId);
   assert.equal((await first.credentials.load()).credential.accountId, aSession.accountId);
-  await a.locator('#refresh').click(); await a.locator('#devices').getByText('Alice laptop', { exact: true }).waitFor();
+  await a.locator('#devices .device.online').getByText('Alice laptop', { exact: true }).waitFor({ timeout: 4000 });
   for (const width of [1280, 390]) await capture(a, 'devices', width);
   await alice.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
   for (const width of [1280, 390]) {
@@ -135,6 +171,7 @@ try {
     assert(prompt.includes('agentbot login --server "' + origin + '"'));
     assert(prompt.includes('valid 为 true'));
     assert(prompt.includes('在其他设备上授权'));
+    assert(prompt.includes('无需重启'));
     assert(!prompt.includes(new URL(first.review.url).search));
     await a.locator('.registration-agent summary').evaluate(element => element.scrollIntoView({ block: 'start' }));
     await capture(a, 'registration-prompt', width);
@@ -173,6 +210,8 @@ try {
   assert.equal(await locallyCancelled.credentials.exists(), false);
   assert.equal(cloud.store.devices(secondDevice.accountId).length, 1);
   await first.logout(); assert.equal(await first.credentials.exists(), false); assert(cloud.store.device(firstDevice.deviceId).revokedAt);
+  assert(!cloud.relay.online(firstDevice.deviceId));
+  await checkHost();
   const callbackContext = await browser.newContext(), c = await callbackContext.newPage();
   c.on('pageerror', error => errors.push(String(error)));
   const callbackLogin = await nativeCli('Callback laptop', true);
@@ -183,9 +222,14 @@ try {
   assert.equal(cloud.store.devices(secondDevice.accountId).length, 1);
   for (const width of [1280, 390]) await capture(c, 'confirm', width);
   await c.getByRole('button', { name: '确认并完成登录' }).click();
+  await c.getByRole('link', { name: '返回我的设备' }).click();
   const callbackDevice = await callbackLogin.completion;
+  await checkOnline(callbackDevice.deviceId);
+  await c.locator('#devices .device.online').getByText('Callback laptop', { exact: true }).waitFor({ timeout: 4000 });
   assert.equal(callbackDevice.accountId, secondDevice.accountId); assert.equal(cloud.store.devices(secondDevice.accountId).length, 2);
   await callbackLogin.logout(); assert.equal(await callbackLogin.credentials.exists(), false);
+  assert(!cloud.relay.online(callbackDevice.deviceId));
+  await checkHost();
   const callbackCancelled = await native('Callback cancelled'); await c.goto(callbackCancelled.review.url);
   await c.locator('#approve').click(); await c.getByRole('button', { name: '取消', exact: true }).click();
   await assert.rejects(callbackCancelled.completion, /cancelled locally/u);
@@ -197,6 +241,11 @@ try {
     registrationGuide: true, commandAndPromptClipboard: true, deniedClipboardFallback: true, screenshots }));
 } finally {
   for (const abort of controllers) abort.abort();
+  if (host?.exitCode === null) {
+    const exited = once(host, 'exit');
+    await sendControlRequest(endpoint, { action: 'server_stop' });
+    await exited;
+  }
   await Promise.allSettled(pending); await browser?.close(); await cloud.close();
   assert(root.startsWith(path.resolve('.tmp') + path.sep)); fs.rmSync(root, { recursive: true, force: true });
 }

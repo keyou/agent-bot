@@ -114,7 +114,11 @@ try {
     assert.equal(new URL(page.url()).searchParams.get('device'), other.id);
     report.push({ width, avatar: true, settings: true, devicesInNewTab: true, invitationCopied: true, switchedDeviceInSameTab: true });
   }
-  await page.goto(origin + '/#account-tools'); await page.locator('#invited-users li').first().waitFor();
+  await page.goto(origin + '/#account-tools');
+  await page.locator('#profile-name').waitFor();
+  assert.equal(await page.locator('#devices').isVisible(), false);
+  await page.locator('nav a[href="#invited-users"]').click();
+  await page.locator('#invited-users li').first().waitFor();
   assert.equal(await page.locator('#invited-users li').count(), 2);
   assert((await page.locator('#invited-users').innerText()).includes('受邀用户 1280'));
   await page.locator('#invited-users').scrollIntoViewIfNeeded(); await capture(page, 'invited-users');
@@ -150,10 +154,39 @@ try {
   report.push({ logoutRetriesAfterFailure: true, logoutRevokesSession: true, deviceRegistrationPreserved: true });
   const destination = '/workspace?device=' + enrolled.id + '&profile=' + encodeURIComponent(profile)
     + '#workspace=' + encodeURIComponent(JSON.stringify({v:1,layout:{filesCollapsed:true}}));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto(origin + destination);
   await page.getByRole('link', { name: '重新登录', exact: true }).click();
   await page.locator('#password-auth').waitFor({ state: 'visible' });
   await page.locator('#email').fill(email); await page.locator('#password').fill('deliberately-incorrect-password');
+  const privacy = page.getByRole('dialog', { name: '隐私与安全' });
+  await page.getByRole('button', { name: '隐私与安全' }).click();
+  await privacy.getByRole('link', { name: '自部署指南' }).scrollIntoViewIfNeeded();
+  await page.keyboard.press('Escape');
+  await page.locator('.auth-privacy button').click();
+  assert.equal(await privacy.locator('.privacy-body').evaluate(node => node.scrollTop), 0);
+  await privacy.getByRole('button', { name: '关闭' }).click();
+  assert.equal(await page.locator('#email').inputValue(), email);
+  assert.equal(await page.locator('#password').inputValue(), 'deliberately-incorrect-password');
+  await page.locator('#reveal').click();
+  assert.equal(await page.locator('#password').getAttribute('type'), 'text');
+  await page.locator('#reveal').click();
+  assert.equal(await page.locator('#password').getAttribute('type'), 'password');
+  const theme = await page.locator('html').getAttribute('data-workspace-theme');
+  const checkStill = async theme => {
+    const stage = page.locator('#kaka-stage');
+    assert.equal(await stage.locator('canvas').count(), 0);
+    const background = await stage.evaluate(el => getComputedStyle(el).backgroundImage);
+    assert.match(background, theme === 'dark' ? /orbit\.[\w.]+webp/ : /studio\.[\w.]+webp/);
+  };
+  await checkStill(theme);
+  await page.locator('#theme').click();
+  const nextTheme = theme === 'dark' ? 'light' : 'dark';
+  assert.equal(await page.locator('html').getAttribute('data-workspace-theme'), nextTheme);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('agentbot-workspace-theme'))), nextTheme);
+  await checkStill(nextTheme);
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.locator('#theme').click();
   await page.locator('#submit-account').click();
   await page.locator('#notice').getByText('邮箱或密码不正确。', { exact: true }).waitFor();
   await page.locator('#password').fill(password); await page.locator('#submit-account').click();
@@ -225,7 +258,8 @@ try {
   await login.waitFor();
   await popup(login);
   await avatar.click(); await logout.waitFor();
-  const status = page.waitForResponse(res => res.url() === origin + '/auth/login-state' && res.request().method() === 'POST');
+  const status = page.waitForResponse(res => res.request().isNavigationRequest())
+    .then(() => page.waitForResponse(res => res.url() === origin + '/auth/login-state' && res.request().method() === 'POST'));
   await page.reload();
   assert.deepEqual(await (await status).json(), { active: true });
   await avatar.click(); await logout.waitFor();
