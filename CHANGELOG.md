@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.6] - 2026-12-22
+
 - Register the local Workspace device from a single online consent tab. The local menu follows the host's registration independently of browser sign-in.
 - Use the online account menu in signed-in local Workspaces, with the linked profile, device switcher, security center and invitations.
 
