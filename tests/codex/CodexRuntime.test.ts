@@ -9,6 +9,7 @@ import { AppServerRequestError } from "../../src/codex/AppServerConnection.js";
 import { CodexRuntime, type AppServerClientProvider } from "../../src/codex/CodexRuntime.js";
 import { CodexLocalActivityDetector } from "../../src/codex/CodexLocalActivityDetector.js";
 import * as traePlanEntry from "../../src/codex/TraePlanEntry.js";
+import * as agentHistory from "../../src/codex/AgentMessageHistory.js";
 import { PROVIDER_SWITCH_EMPTY, ProviderSwitchError } from "../../src/codex/ProviderSwitch.js";
 import { CardRenderer } from "../../src/feishu/CardRenderer.js";
 import { createTurnViewState, reduceTurnEvent } from "../../src/presentation/TurnStateReducer.js";
@@ -3269,6 +3270,44 @@ describe("Provider switching", () => {
   }
 
   describe("Codex thread unloading", () => {
+    test("rebuilds a verified repair on switch and reconnect without replacing the thread or a custom endpoint", async () => {
+      const client = new FakeAppServerClient();
+      client.resumeResult = oldResponse;
+      client.readResult = { thread: { id: "thr_1", modelProvider: "openai", preview: "prior history", status: { type: "notLoaded" } } };
+      client.configResult = { config: { model_providers: { azure: { base_url: "http://127.0.0.1:1/v1" } } } };
+      const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "codex",
+        getCodexHome: () => "missing-test-home" }, logger());
+      const history = vi.spyOn(agentHistory, "agentMessageRepairs").mockResolvedValue(new Map([
+        ["amsg_1", { author: "/root/child", recipient: "/root", text: "example" }],
+      ]));
+      const args = { localSessionId: "s", agentName: "codex", remoteSessionId: "thr_1", cwd: process.cwd(), ...target };
+      const direct = { ...target, modelProvider: "openai" };
+      const resumes = () => client.requests.filter(r => r.method === "thread/resume").map(r => r.params as {
+        threadId: string; config?: { openai_base_url?: string };
+      });
+      const route = () => resumes().at(-1)?.config?.openai_base_url;
+      try {
+        await runtime.resumeSession(args);
+        const thirdParty = route();
+        await runtime.setExecutionSettings("s", direct);
+        const repaired = route();
+        expect(history).toHaveBeenCalledWith("missing-test-home", "thr_1");
+        expect(repaired).toMatch(/^http:\/\/127\.0\.0\.1:/);
+        expect(repaired).not.toBe(thirdParty);
+        expect(runtime.getSession("s")?.modelProvider).toBe("openai");
+        await runtime.release();
+        await runtime.resumeSession({ ...args, ...direct });
+        expect(route()).toBeTruthy();
+        expect(route()).not.toBe(repaired);
+        await runtime.release();
+        client.configResult = { config: { openai_base_url: "https://custom.example/v1" } };
+        await runtime.resumeSession({ ...args, ...direct });
+        expect(route()).toBeUndefined();
+        expect(resumes().every(r => r.threadId === "thr_1")).toBe(true);
+        expect(client.requests.some(r => ["thread/start", "thread/fork", "turn/start"].includes(r.method))).toBe(false);
+      } finally { history.mockRestore(); runtime.close(); }
+    });
+
     test("reports Bridge SSE queue positions on the active turn and tracks concurrent requests independently", async () => {
       const streams: ServerResponse[] = [];
       const server = createServer((req, res) => {
@@ -4530,6 +4569,7 @@ class FakeAppServerClient {
       return this.listResult as T;
     }
     if (method === "config/read") return this.configResult as T;
+    if (method === "account/read") return { account: { type: "chatgpt" } } as T;
     if (method === "thread/goal/get") return { goal: this.goalResult } as T;
     if (method === "thread/goal/set") {
       const update = params as Partial<RuntimeGoal>;

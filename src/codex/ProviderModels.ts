@@ -8,6 +8,7 @@ export interface ProviderModelConfig {
   requires_openai_auth?: unknown;
   auth?: unknown;
   gateway_oauth?: unknown;
+  capabilities?: unknown;
   env_key?: unknown;
   experimental_bearer_token?: unknown;
   query_params?: unknown;

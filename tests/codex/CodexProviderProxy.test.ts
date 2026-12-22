@@ -86,6 +86,44 @@ test("separates same-model routes, replaces authentication and preserves tools, 
   expect(calls).toHaveLength(3);
 });
 
+test("keeps Bridge metadata stable across tools and reconnects while isolating tasks, providers and subagents", async () => {
+  const base_url = await listen() + "/one";
+  const create = (localSessionId = "private-task", provider = "traex_bridge") =>
+    proxy.create(provider, { base_url }, () => undefined, { localSessionId });
+  const sendTurn = async (base: string, headers: Record<string, string>, metadata: Record<string, unknown> = {}) => {
+    const response = await fetch(base + "/responses", { method: "POST", headers,
+      body: JSON.stringify({ ...input, client_metadata: { ...metadata, installation_id: "private-install" } }) });
+    await response.text();
+    expect(response.ok).toBe(true);
+    const sent = calls.at(-1)!;
+    const id = sent.headers.session_id;
+    expect(id).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.parse(String(sent.headers["x-codex-turn-metadata"]))).toEqual({ session_id: id });
+    expect(sent.body.prompt_cache_key).toBe(id);
+    expect(sent.body.client_metadata).toBeUndefined();
+    expect(JSON.stringify(sent)).not.toMatch(/private|from-openai/);
+    return id;
+  };
+  const route = await create();
+  const thread = "private-parent";
+  const parent = await sendTurn(route.baseUrl, { "thread-id": thread, "session-id": "private-session" });
+  const turn = { thread_id: thread, turn_id: "private-turn", workspaces: ["private-path"] };
+  expect(await sendTurn(route.baseUrl, { "x-codex-turn-metadata": JSON.stringify(turn) })).toBe(parent);
+  expect(await sendTurn(route.baseUrl, {}, { ...turn, turn_id: "private-next" })).toBe(parent);
+  const child = { thread_id: "private-child", parent_thread_id: thread };
+  const other = await sendTurn(route.baseUrl, {}, { "x-codex-turn-metadata": JSON.stringify(child) });
+  expect(other).not.toBe(parent);
+  expect(await sendTurn(route.baseUrl, { "thread-id": child.thread_id })).toBe(other);
+  route.dispose();
+  const resumed = await create();
+  expect(resumed.baseUrl).not.toBe(route.baseUrl);
+  expect(await sendTurn(resumed.baseUrl, {}, turn)).toBe(parent);
+  expect(await sendTurn((await create("private-task-2")).baseUrl, {}, turn)).not.toBe(parent);
+  expect(await sendTurn((await create("private-task", "alternate")).baseUrl, {}, turn)).not.toBe(parent);
+  const fallback = await sendTurn(resumed.baseUrl, {});
+  expect(await sendTurn(resumed.baseUrl, { "x-codex-turn-metadata": "malformed" })).toBe(fallback);
+});
+
 test("handles split UTF-8, split SSE lines and a final incomplete delimiter", async () => {
   async function* chunks() { for (const byte of Buffer.from(sse.trimEnd())) yield Buffer.from([byte]); }
   let output = "";

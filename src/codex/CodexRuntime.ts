@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
@@ -53,7 +53,8 @@ import { threadWriterLockPath } from "./ThreadWriterProcess.js";
 import { assertProviderSettingsApplied, PROVIDER_SWITCH_BUSY, PROVIDER_SWITCH_EMPTY, ProviderSwitchError, providerSwitchFailure } from "./ProviderSwitch.js";
 import { fetchProviderModels, type ProviderModelConfig } from "./ProviderModels.js";
 import { CodexProviderProxy, type ProviderRoute } from "./CodexProviderProxy.js";
-import { indexedRolloutStorageBytes, rolloutHistoryStorageBytes } from "./RolloutStorage.js";
+import { agentMessageRepairs } from "./AgentMessageHistory.js";
+import { hasProviderSummary, indexedRolloutStorageBytes, rolloutHistoryStorageBytes } from "./RolloutStorage.js";
 
 const WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS = [
   "When capturing any screenshot on Windows, use one fresh process and make it Per-Monitor DPI Aware V2 before loading System.Windows.Forms, System.Drawing, or UI Automation, and before calling any screen, window, or bounds API.",
@@ -292,16 +293,39 @@ export class CodexRuntime implements AgentRuntime {
     };
   }
 
-  private async createRoute(provider: string | undefined, existing?: CodexThreadSnapshot): Promise<ProviderRoute | undefined> {
-    if (this.getAgentFamily() !== "codex" || !provider || provider === BUILT_IN_CODEX_PROVIDER_ID) return;
+  private async createRoute(localSessionId: string, provider: string | undefined, existing?: CodexThreadSnapshot,
+    historyId = existing?.id): Promise<ProviderRoute | undefined> {
+    if (this.getAgentFamily() !== "codex" || !provider) return;
     // A pre-existing native third-party thread cannot be rebound to openai.
     if (existing && existing.modelProvider !== BUILT_IN_CODEX_PROVIDER_ID) return;
+    const repairs = this.codexHome && historyId ? await agentMessageRepairs(this.codexHome, historyId) : undefined;
+    if (provider === BUILT_IN_CODEX_PROVIDER_ID) {
+      if (!repairs || !this.codexHome || !historyId) return;
+      const localSummary = existsSync(this.providerProxy.summaries.keyFile) && await hasProviderSummary(this.codexHome, historyId);
+      if (!repairs.size && !localSummary) return;
+      // Only use the built-in endpoints. Never silently replace a custom OpenAI deployment.
+      const config = await this.readConfig();
+      const native = isRecord(config.model_providers) ? config.model_providers.openai : undefined;
+      const custom = config.openai_base_url || isRecord(native) || this.provider.getEnvironmentVariable?.("OPENAI_BASE_URL");
+      if (custom) {
+        if (localSummary) throw new Error("当前线程包含本地压缩摘要，暂不支持切换到自定义 OpenAI 地址。");
+        return;
+      }
+      const { account } = await (await this.client()).request<{ account?: { type: string } | null }>(
+        "account/read", { refreshToken: false }, CONTROL_REQUEST_TIMEOUT_MS);
+      if (account?.type !== "chatgpt" && account?.type !== "apiKey") {
+        if (localSummary) throw new Error("当前线程包含本地压缩摘要，请先登录 OpenAI 再恢复。");
+        return;
+      }
+      return this.providerProxy.repairOpenAI(account.type, repairs);
+    }
     const { model_providers: providers } = await this.readConfig();
     const config = isRecord(providers) && Object.hasOwn(providers, provider) ? providers[provider] : undefined;
     if (!isRecord(config)) throw new Error("未找到目标 Provider 的配置：" + provider);
     // Leave provider-specific login flows to Codex when starting a native thread.
     if (!existing && (config.requires_openai_auth || config.auth || config.gateway_oauth || !config.base_url)) return;
-    return this.providerProxy.create(provider, config, name => this.provider.getEnvironmentVariable?.(name) ?? process.env[name]);
+    return this.providerProxy.create(provider, config, name => this.provider.getEnvironmentVariable?.(name) ?? process.env[name],
+      { localSessionId, repairs });
   }
 
   private async requestThread(
@@ -326,23 +350,21 @@ export class CodexRuntime implements AgentRuntime {
     const id = input.localSessionId;
     const previous = this.providerRoutes.get(id);
     let route: ProviderRoute | undefined;
-    if (method === "thread/resume" && this.getAgentFamily() === "codex"
+    if (method === "thread/resume" && previous && previous.provider === input.modelProvider
+      && this.sessions.get(id)?.remoteSessionId === params.threadId) {
+      route = previous;
+    } else if (method === "thread/resume" && this.getAgentFamily() === "codex"
       && input.modelProvider && input.modelProvider !== BUILT_IN_CODEX_PROVIDER_ID) {
-      const current = this.sessions.get(id);
-      if (previous?.provider === input.modelProvider && current?.remoteSessionId === params.threadId) {
-        route = previous;
-      } else {
-        const { thread } = await client.request<ThreadReadResponse>("thread/read",
-          { threadId: params.threadId, includeTurns: false }, SYNC_REQUEST_TIMEOUT_MS);
-        if (thread.id !== params.threadId) throw new Error("App Server 返回了不同的任务 ID，未恢复会话。");
-        // Rejoining a loaded thread can silently ignore config overrides.
-        if (thread.modelProvider === BUILT_IN_CODEX_PROVIDER_ID && thread.status?.type !== "notLoaded") {
-          throw new Error("原线程仍处于加载状态，无法确认 Provider 路由，请重新选择 Provider。");
-        }
-        route = await this.createRoute(input.modelProvider, thread);
+      const { thread } = await client.request<ThreadReadResponse>("thread/read",
+        { threadId: params.threadId, includeTurns: false }, SYNC_REQUEST_TIMEOUT_MS);
+      if (thread.id !== params.threadId) throw new Error("App Server 返回了不同的任务 ID，未恢复会话。");
+      // Rejoining a loaded thread can silently ignore config overrides.
+      if (thread.modelProvider === BUILT_IN_CODEX_PROVIDER_ID && thread.status?.type !== "notLoaded") {
+        throw new Error("原线程仍处于加载状态，无法确认 Provider 路由，请重新选择 Provider。");
       }
-    } else if (method !== "thread/resume" && !input.ephemeral) {
-      route = await this.createRoute(input.modelProvider);
+      route = await this.createRoute(id, input.modelProvider, thread);
+    } else if (!input.ephemeral) {
+      route = await this.createRoute(id, input.modelProvider, undefined, stringValue(params.threadId));
     }
     try {
       const response = await this.requestThread(client, method, params, route);
@@ -1179,7 +1201,7 @@ export class CodexRuntime implements AgentRuntime {
     const previous = { ...session };
     const restoreProvider = previous.modelProvider?.trim()
       || (metadata.thread.id === previous.remoteSessionId ? metadata.thread.modelProvider?.trim() : undefined);
-    const route = await this.createRoute(settings.modelProvider, metadata.thread);
+    const route = await this.createRoute(sessionId, settings.modelProvider, metadata.thread);
     let detached = false;
     let resumeRequested = false;
     try {
@@ -1265,7 +1287,7 @@ export class CodexRuntime implements AgentRuntime {
     persist?: (session: RuntimeSession, replacement?: RuntimeSettingsReplacement) => Promise<void>,
   ): Promise<RuntimeSession> {
     const oldId = session.remoteSessionId;
-    const route = await this.createRoute(settings.modelProvider);
+    const route = await this.createRoute(session.localSessionId, settings.modelProvider);
     let replacementId: string | undefined;
     try {
       // Keep the original attachment until target verification and persistence both succeed.

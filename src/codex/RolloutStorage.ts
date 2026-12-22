@@ -1,6 +1,8 @@
 import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { open } from "node:fs/promises";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { SUMMARY_PREFIX } from "./ProviderCompaction.js";
 
 const MAX_HEADER_BYTES = 256 * 1024;
 const MAX_FORK_DEPTH = 64;
@@ -69,6 +71,40 @@ function indexedRolloutPath(database: Database.Database, threadId: string): stri
   const row = database.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(threadId) as
     { rollout_path?: string } | undefined;
   return row?.rollout_path;
+}
+
+// A fork may inherit a checkpoint from a bounded prefix of its parent's rollout.
+// Scan chunks instead of parsing multi-MiB records, stopping at the newest reset.
+export async function hasProviderSummary(home: string, threadId: string): Promise<boolean> {
+  const checkpoint = Buffer.from('"encrypted_content":"' + SUMMARY_PREFIX);
+  const reset = Buffer.from('"type":"compacted"');
+  const chunk = Buffer.allocUnsafe(1024 * 1024 + checkpoint.length);
+  let cursor: HistoryBase | undefined = { threadId, endByteOffset: Number.MAX_SAFE_INTEGER };
+  for (let depth = 0; cursor && depth <= MAX_FORK_DEPTH; depth++) {
+    let file: string | undefined;
+    try {
+      const db = new Database(path.join(home, "state_5.sqlite"), { readonly: true, fileMustExist: true, timeout: 0 });
+      try { file = indexedRolloutPath(db, cursor.threadId); } finally { db.close(); }
+    } catch { return false; }
+    if (!file) return false;
+    const handle = await open(file, "r");
+    try {
+      const length = Math.min((await handle.stat()).size, cursor.endByteOffset);
+      let end = length;
+      while (end > 0) {
+        const size = Math.min(end, chunk.length - checkpoint.length);
+        const overlap = Math.min(length - end, checkpoint.length);
+        end -= size;
+        if ((await handle.read(chunk, 0, size + overlap, end)).bytesRead !== size + overlap) break;
+        const data = chunk.subarray(0, size + overlap);
+        const marker = data.lastIndexOf(checkpoint);
+        const compacted = data.lastIndexOf(reset);
+        if (marker >= 0 || compacted >= 0) return marker > compacted;
+      }
+      cursor = readHistoryBase(file, cursor.threadId, length);
+    } finally { await handle.close(); }
+  }
+  return false;
 }
 
 function rolloutStateDbPath(filePath: string): string | undefined {

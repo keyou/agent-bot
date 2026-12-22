@@ -17,7 +17,7 @@ TraeX Bridge / DeepSeek，再恢复 GPT 直连。三轮使用同一线程 ID，�
   沿用原生路径，不假装能更换其底层 Provider。不隐式 Fork，不替换有历史的线程。
 - Agent Bot 持久化的是用户选择的 Provider、模型和思考强度。底层 openai 线程的
   modelProvider 始终不变。不能用 thread/read 返回的 openai 覆盖用户的选择。
-- 使用 OpenAI 时不设置代理地址，保留用户原有直连、订阅认证和 WebSocket。
+- 使用 OpenAI 时默认保留用户原有直连、订阅认证和 WebSocket。
   第三方按会话分配随机路由，在该线程的启动或恢复配置中设置 openai_base_url。
   不修改全局配置。模型名不是路由键。
 - 运行时切换仍等到本轮结束。先验证目标配置，再卸载当前线程、恢复同一 ID，
@@ -30,7 +30,7 @@ TraeX Bridge / DeepSeek，再恢复 GPT 直连。三轮使用同一线程 ID，�
 
 1. 仅监听 127.0.0.1 的随机端口，限定随机路径、方法及目标接口。只允许来自
    Codex 配置的目标地址，禁止按客户端提供的 URL 转发，禁止跟随重定向。
-2. 不透传来自 Codex 的认证、Cookie、账号头或上游续接标识。用目标 Provider
+2. 第三方路由不透传来自 Codex 的认证、Cookie、账号头或上游续接标识。用目标 Provider
    的 env_key、Bearer、固定头、环境变量头和 query_params 重新构造请求。
    保留普通消息、图片、工具定义、调用和结果；只转换发出的请求，不修改历史。
 3. 第三方返回的私有推理正文或加密状态不得写入 Codex 可回放的输入。处理流式
@@ -39,6 +39,28 @@ TraeX Bridge / DeepSeek，再恢复 GPT 直连。三轮使用同一线程 ID，�
 4. 转发应支持流式返回、背压和断开取消；拒绝超限输入。错误和日志不得打印
    路由密钥、认证信息或对话正文。只支持 HTTP Responses 的本地转发时明确拒绝
    WebSocket 升级，让 Codex 降级到 HTTP 流。
+
+## 子代理消息兼容
+
+Codex 可能在收到第三方工具调用之后，将本地生成的子代理消息正文写入
+`encrypted_content`。仅过滤第三方返回的推理内容无法处理这种历史记录。
+同一路由内可用工具调用的收件人和正文指纹识别刚发出的消息。恢复线程时，
+只读核对父子线程关系、发送方路径和 `collaboration.send_message` 的收件人及原文。
+仅对核实过的消息 ID 和内容，将请求中的对应部分改为 `input_text`，保留原始历史。
+
+## 缓存与压缩
+
+第三方请求使用任务、Provider、目标地址和当前线程生成的匿名标识。将该标识放入
+`x-codex-turn-metadata` 的 `session_id` 和同名独立请求头，保持已有 `prompt_cache_key`
+与其一致。工具调用和重连复用同一标识，子代理按线程隔离。
+
+对于未声明远程压缩 v2 的第三方 Provider，代理把 `compaction_trigger` 换成无工具的摘要请求。
+收到完整摘要后，代理返回一个包含本地加密摘要的 `compaction`，供 Codex 保存。
+密钥保存在 Agent Bot 数据目录的 `codex-compaction.key`。后续请求在代理内恢复摘要。
+
+线程包含本地摘要或已核实的子代理异常记录且使用 OpenAI 默认接口时，恢复线程会使用独立的本机 HTTP 路由。
+该路由仅受理 Responses 和压缩请求，按账号类型向固定的 OpenAI HTTPS 接口
+传递原生认证，拒绝重定向。自定义接口保持原配置。
 
 ## 验收
 
