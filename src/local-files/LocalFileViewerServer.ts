@@ -7,7 +7,6 @@ import { IpAllowList, LOOPBACK_NETWORKS } from "../utils/IpAllowList.js";
 import { TurnPreviewProjection, type TurnPreviewJournal } from "../state/TurnPreviewJournal.js";
 import type { WorkspaceDocument, MarkdownDocument, MediaDocument, ViewerDocument, DirectoryDocument } from "../protocol/WorkspaceContent.js";
 import { RemoteRequestRegistry, remoteWorkspacePrincipal } from "../connection/RemoteRequestRegistry.js";
-import { DEFAULT_CLOUD_SERVER } from "../config/connection.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -1593,8 +1592,7 @@ export class LocalFileViewerServer {
     // External frame redirects must not expose privileged viewer documents.
     response.setHeader("X-Frame-Options", "DENY");
     if (workspace) {
-      const presence = new URL("/auth/login-state", this.options.cloudServer ?? DEFAULT_CLOUD_SERVER);
-      response.setHeader("Content-Security-Policy", `default-src 'none'; manifest-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self' ${presence.href}; font-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
+      response.setHeader("Content-Security-Policy", "default-src 'none'; manifest-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'self'; frame-src 'self' http: https:; script-src 'self'; connect-src 'self'; font-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
     }
     else response.setHeader("Content-Security-Policy", String(response.getHeader("Content-Security-Policy")).replace("frame-ancestors 'self'", "frame-ancestors 'none'"));
     response.statusCode = status;

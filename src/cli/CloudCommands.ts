@@ -8,7 +8,7 @@ import { loadConfig } from "../config/loadConfig.js";
 import { cloudServerOrigin } from "../config/connection.js";
 import { DeviceCredentialStore } from "../connection/DeviceCredentialStore.js";
 import { enrollDevice } from "../connection/DeviceEnrollment.js";
-import { revokeDeviceRegistration } from "../connection/DeviceLogout.js";
+import { logoutDevice } from "../connection/DeviceLogout.js";
 import { StateStore } from "../state/StateStore.js";
 import { controlEndpoint } from "./controlProtocol.js";
 import { sendControlRequest } from "./LocalControlClient.js";
@@ -71,11 +71,7 @@ export async function deviceCommand(entry: "login" | "logout" | "device", args: 
     process.stdout.write("Verified the current registration and updated the server address.\n");
   } else if (command === "logout") {
     if (!await credentials.exists()) { process.stdout.write("This Profile is not signed in.\n"); return; }
-    const { credential, key } = await credentials.loadForAccountCommand();
-    await revokeDeviceRegistration(credential, key, values.development || config.connection?.development);
-    if (!await credentials.remove(credential) && await credentials.exists()) {
-      throw new Error("The local login changed during logout. The new login was preserved. Run agentbot device status to check it.");
-    }
+    await logoutDevice(credentials, values.development || config.connection?.development);
     process.stdout.write("Signed out. This device is no longer linked to the account.\n");
   }
   // The host reads its own Profile's credential. Only notify it after the change is durable.

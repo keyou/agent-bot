@@ -1,4 +1,5 @@
-import { deviceChallengeSchema, deviceStatusResponseSchema, type DeviceAuthorizationStatus } from "../protocol/DeviceStatusProtocol.js";
+import { DEVICE_PROFILE_HEADER, deviceChallengeSchema, deviceStatusWithProfileSchema,
+  type DeviceAuthorizationStatus, type DeviceDisplayProfile } from "../protocol/DeviceStatusProtocol.js";
 import { requireSecureUrl } from "../cloud/HttpSecurity.js";
 import { DeviceCredentialStore, LegacyDeviceCredentialError, signDeviceProof } from "./DeviceCredentialStore.js";
 import { retryAfterMs } from '../protocol/RetryPolicy.js';
@@ -7,7 +8,7 @@ import type { JWK } from "jose";
 
 type Identity = Awaited<ReturnType<DeviceCredentialStore["load"]>>;
 type StoredIdentity = Awaited<ReturnType<DeviceCredentialStore["loadForAccountCommand"]>>;
-export interface DeviceVerificationOptions { development?: boolean; signal?: AbortSignal; timeoutMs?: number }
+export interface DeviceVerificationOptions { development?: boolean; signal?: AbortSignal; timeoutMs?: number; includeProfile?: boolean }
 export type DeviceVerification = { status: DeviceAuthorizationStatus; valid: boolean }
   | { status: "unreachable" | "verification_failed"; valid: null; message: string; retryAfterMs?: number };
 class VerificationHttpError extends Error { constructor(readonly status: number, readonly retryAfterMs: number) { super("Device status request failed."); } }
@@ -39,25 +40,28 @@ export async function deviceChallenge(origin: string, publicKey: JWK, signal: Ab
   return { nonce, server: verifyCloud(server, { audience, clientNonce: random, nonce }, pinned, development) };
 }
 
-type Resolution = { origin: string; server?: CloudIdentity; verification: DeviceVerification };
+type Resolution = { origin: string; server?: CloudIdentity; verification: DeviceVerification; account?: DeviceDisplayProfile };
 async function checkAddress(identity: StoredIdentity, origin: string, options: DeviceVerificationOptions): Promise<Resolution> {
   const { credential, key } = identity;
   const signal = AbortSignal.any([options.signal ?? new AbortController().signal, AbortSignal.timeout(options.timeoutMs ?? 10_000)]);
   try {
     if (requireSecureUrl(origin, options.development).origin !== origin) throw new Error("Invalid device server address.");
-    const request = async (route: string, body: unknown) => readResponse(await fetch(origin + "/auth/device/" + route, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), redirect: "error", signal,
-    }));
     const pinned = credential.version === 2 ? credential.server : undefined;
     const { nonce, server } = await deviceChallenge(origin, credential.publicKey, signal, pinned, options.development);
-    const response = deviceStatusResponseSchema.parse(await request("status", {
+    const audience = origin + "/auth/device/status";
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (options.includeProfile) headers[DEVICE_PROFILE_HEADER] = "1";
+    const body = JSON.stringify({
       publicKey: credential.publicKey, deviceId: credential.deviceId, accountId: credential.accountId, profileId: credential.profileId, nonce,
-      proof: await signDeviceProof(key, origin + "/auth/device/status", credential.deviceId, nonce),
-    }));
+      proof: await signDeviceProof(key, audience, credential.deviceId, nonce),
+    });
+    const raw = await readResponse(await fetch(audience, { method: "POST", headers, body, redirect: "error", signal }), options.includeProfile ? 524288 : 8192);
+    const response = deviceStatusWithProfileSchema.parse(raw);
     if (response.nonce !== nonce || response.deviceId !== credential.deviceId || response.accountId !== credential.accountId || response.profileId !== credential.profileId) {
       throw new Error("Device status response binding mismatch.");
     }
-    return { origin, server, verification: { status: response.status, valid: response.status === "valid" } };
+    const account = options.includeProfile && response.status === "valid" ? response.account : undefined;
+    return { origin, server, account, verification: { status: response.status, valid: response.status === "valid" } };
   } catch (error) {
     options.signal?.throwIfAborted();
     if (signal.aborted || error instanceof TypeError || (error instanceof VerificationHttpError && (error.status >= 500 || error.status === 429))) {

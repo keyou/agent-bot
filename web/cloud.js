@@ -3,13 +3,11 @@ import { icon, setupAppearance } from './CloudAppearance.js';
 import './cloud.css';
 import { accountClient } from './client/AccountClient.js';
 import { WorkspaceLoginReturn } from './client/WorkspaceLogin.js';
-import { localLoginReturn } from './client/LocalWorkspaceLogin.js';
 import { setupDeviceRegistrationGuide } from './DeviceRegistrationGuide.js';
 import { setupBrowserLogins } from './BrowserLogins.js';
 setupAppearance();
 setupDeviceRegistrationGuide();
 const workspaceReturn = new WorkspaceLoginReturn(window.location.href, sessionStorage);
-const finishLocalLogin = localLoginReturn();
 const byId = id => document.getElementById(id);
 const loginTitle = byId('auth-title').textContent;
 const loginCopy = byId('auth-copy').textContent;
@@ -163,7 +161,6 @@ async function start() {
   setMode(mode === 'register' && !authOptions.registration ? 'login' : mode);
   const previous = currentSession?.accountId;
   const session = currentSession = await accountClient.session();
-  if (!sessionStorage.getItem('agentbot-native-login') && await finishLocalLogin(session, accountClient)) { showLogin(); return; }
   if (!session.authenticated) { showLogin(); return; }
   if (previous !== session.accountId) {
     editingName = false;
@@ -225,11 +222,12 @@ async function navigate() {
       byId('approve-remote').hidden = !currentLogin.callbackAvailable;
       byId('login-method-hint').textContent = currentLogin.callbackAvailable
         ? '在运行 AgentBot 的电脑上打开时，选择“授权并返回本机”；在另一台电脑或手机上打开时，选择“在其他设备上授权”。'
-        : '可在任意电脑或手机上授权，AgentBot 会自动完成登录。';
+        : '授权后，AgentBot 会自动注册这台电脑。你可以用当前账号远程访问它的 Workspace。';
       const details = byId('pairing-details'); details.replaceChildren();
       for (const [label, value] of [['登录账号', session.account.name], ['主邮箱', session.account.email || '未设置主邮箱'], ['账号标识', session.account.id], ['设备名称', currentLogin.name], ['密钥指纹', currentLogin.thumbprint]]) {
         const key = document.createElement('dt'), text = document.createElement('dd'); key.textContent = label; text.textContent = value; details.append(key, text);
       }
+      if (!currentLogin.callbackAvailable) { showSection('pairing'); return; }
     } catch (error) { sessionStorage.removeItem('agentbot-native-login'); notice(error.message, true); }
   }
   await refresh();
@@ -269,6 +267,7 @@ const authorize = async (allow, method = 'device') => {
   }
   if (result.status === 'approved') { waitingFor = login.thumbprint; waitUntil = Date.now() + 10_000; }
   sessionStorage.removeItem('agentbot-native-login'); currentLogin = undefined; byId('pairing').hidden = true;
+  showSection('workspace');
   notice(result.status === 'approved' ? '已授权。设备会自动完成登录；上线后即可打开 Workspace。' : '已取消授权，设备不会关联到此账号。');
   await refresh();
 };

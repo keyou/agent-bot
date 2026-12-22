@@ -1,24 +1,76 @@
+import { hostname } from "node:os";
+import { cloudServerOrigin } from "../config/connection.js";
 import { DeviceClient, type DeviceClientOptions } from "./DeviceClient.js";
+import { enrollDevice, type DeviceLoginResult } from "./DeviceEnrollment.js";
+import { logoutDevice } from "./DeviceLogout.js";
 
 /** A running Profile can change registrations. Each relay client owns one login and its retries. */
 export class DeviceConnection {
   private client?: DeviceClient;
   private pending = Promise.resolve();
   private closed = false;
+  private enrollment?: { owner: AbortSignal; url: Promise<string>; cancel: AbortController; done: Promise<void> };
+  private signingOut?: Promise<void>;
 
-  constructor(private readonly options: DeviceClientOptions) {}
+  constructor(private readonly options: DeviceClientOptions & { server?: string }) {}
 
   get workspaceUrl(): string | undefined {
     return this.client?.workspaceUrl;
   }
 
-  reload(): Promise<void> {
+  get loginState() {
+    const account = this.client?.account;
+    return { signedIn: !!this.client?.registeredDeviceId, pending: !!this.enrollment, ...(account && { account }) };
+  }
+
+  async beginLogin(owner: AbortSignal): Promise<string> {
+    await this.pending;
+    owner.throwIfAborted();
+    if (this.closed || this.signingOut) throw new Error("设备正在断开连接，请稍后重试。");
+    if (this.enrollment) {
+      if (this.enrollment.owner === owner) return this.enrollment.url;
+      throw new Error("另一工作台正在登录，请在原页面完成授权或取消。");
+    }
+    if (this.loginState.signedIn) throw new Error("本机已登录，请先退出登录。");
+    const { server, profileId, credentials, development } = this.options;
+    const cancel = new AbortController();
+    // Return only the consent link. Polling and credential storage stay on this host.
+    let ready!: (url: string) => void;
+    let fail!: (error: Error) => void;
+    const url = new Promise<string>((resolve, reject) => { ready = resolve; fail = reject; });
+    const done = enrollDevice({
+      origin: cloudServerOrigin(server, development), profileId, credentials, development, source: "workspace",
+      name: hostname().slice(0, 100), signal: AbortSignal.any([owner, cancel.signal]),
+      onVerification: value => ready(value.url),
+    }).then(async result => {
+      if (result.warning) this.options.onError?.(new Error(result.warning));
+      await this.reload(result);
+    }).catch(error => {
+      fail(new Error("无法发起设备登录，请检查服务地址和本机登录状态。"));
+      if (!cancel.signal.aborted && !owner.aborted) this.options.onError?.(error);
+    }).finally(() => { this.enrollment = undefined; });
+    this.enrollment = { owner, url, cancel, done };
+    return url;
+  }
+
+  async logout(): Promise<void> {
+    await this.pending;
+    if (this.signingOut) return this.signingOut;
+    if (this.closed || this.enrollment) throw new Error("设备正在切换登录状态，请稍后重试。");
+    const id = this.client?.registeredDeviceId;
+    if (!id) return;
+    this.signingOut = logoutDevice(this.options.credentials, this.options.development, id)
+      .then(() => this.reload()).finally(() => { this.signingOut = undefined; });
+    return this.signingOut;
+  }
+
+  reload(login?: DeviceLoginResult): Promise<void> {
     const change = this.pending.then(async () => {
       await this.client?.close();
       this.client = undefined;
       if (this.closed || !await this.options.credentials.exists()) return;
       const client = new DeviceClient(this.options);
-      await client.start();
+      await client.start(login);
       this.client = client;
     });
     // Return the error to this caller without blocking a subsequent login.
@@ -28,6 +80,9 @@ export class DeviceConnection {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.enrollment?.cancel.abort();
+    await this.enrollment?.done;
+    await this.signingOut?.catch(() => undefined);
     await this.pending;
     await this.client?.close();
     this.client = undefined;

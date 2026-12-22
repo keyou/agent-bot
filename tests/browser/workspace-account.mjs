@@ -16,6 +16,7 @@ import { LocalFileViewerServer } from '../../src/local-files/LocalFileViewerServ
 import { WorkspaceSessions } from '../../src/local-files/WorkspaceSessions.ts';
 import { StateStore } from '../../src/state/StateStore.ts';
 import { DeviceClient } from '../../src/connection/DeviceClient.ts';
+import { DeviceConnection } from '../../src/connection/DeviceConnection.ts';
 import { deviceChallenge } from '../../src/connection/DeviceStatus.ts';
 import { DeviceCredentialStore, generateDeviceKey } from '../../src/connection/DeviceCredentialStore.ts';
 import { isBrowserPortAllowed } from '../../src/utils/browserPort.ts';
@@ -25,13 +26,17 @@ const store = new StateStore(path.join(root, 'local.sqlite'));
 const cloudPort = await port(), origin = 'http://127.0.0.1:' + cloudPort;
 const viewer = new LocalFileViewerServer({ host: '127.0.0.1', port: 0, stateDirectory: path.join(root, 'viewer'), cloudServer: origin });
 const models = [{ id: 'test-model', isDefault: true, supportedReasoningEfforts: [] }];
-const service = new WorkspaceSessions(viewer, { store, owner: () => store.identity.profile.id, canSubmit: () => true,
+const address = await viewer.start();
+const localCredentials = new DeviceCredentialStore(path.join(root, 'local-device.json'));
+const localDevice = new DeviceConnection({ credentials: localCredentials, server: origin, development: true,
+  profileId: store.identity.profile.id, ...viewer.connectionEndpoint(), registry: viewer.remoteRequests });
+const service = new WorkspaceSessions(viewer, { store, deviceConnection: localDevice, owner: () => store.identity.profile.id, canSubmit: () => true,
   controller: { controlWorkspaceAgents: () => ({ agents: [{ name: 'test', title: 'Test' }], defaultAgent: 'test' }),
     controlWorkspaceDraftSettings: async () => ({ model: 'test-model', models, providers: [] }), controlWorkspaceQuota: async () => ({ buckets: [] }) },
   pet: { request: async () => ({}), chatStarted() {}, close() {} }, inboundImageDirectory: path.join(root, 'images'), logger: pino({ level: 'silent' }) });
 let cloud, device, otherDevice, browser; const errors = [], report = [];
 try {
-  const address = await viewer.start(), base = service.start(); viewer.enableWorkspaceApp(base);
+  const base = service.start(); viewer.enableWorkspaceApp(base);
   const debugPort = await port();
   cloud = new CloudServer({ origin, host: '127.0.0.1', port: cloudPort, development: true, sqlitePath: path.join(root, 'cloud.sqlite'), accounts: { enabled: true, registration: 'open' } });
   await cloud.start();
@@ -69,6 +74,7 @@ try {
     await promisify(execFile)('python', ['tests/browser/capture.py', 'ws://127.0.0.1:' + debugPort + '/devtools/page/' + targetInfo.targetId, path.join(root, label + '.png'), String(size.width), String(size.height)], { windowsHide: true });
     await cdp.detach();
   };
+  let onlineItems;
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto(origin + '/workspace?device=' + enrolled.id + '&profile=' + encodeURIComponent(profile));
@@ -77,6 +83,7 @@ try {
     assert.equal(await avatar.locator('img').evaluate(async image => { await image.decode(); return image.naturalWidth; }), 64);
     assert(await page.evaluate(() => { const user = document.querySelector('.workspace-account-toggle'), background = document.querySelector('.pet-background-button'); return !background || Number(user.style.order) < Number(background.style.order); }));
     await avatar.click(); const menu = page.getByRole('menu', { name: '用户菜单' }); await menu.waitFor({ state: 'visible' });
+    onlineItems = await menu.getByRole('menuitem').allTextContents();
     assert(await menu.evaluate(menu => { const rect = menu.getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth; }));
     await capture(page, 'menu-' + width);
     await menu.getByRole('menuitem', { name: '工作台设置' }).click();
@@ -242,44 +249,104 @@ try {
   assert.equal(await page.getByRole('menuitem', { name: '安全中心', exact: true }).count(), 0);
   const login = menu.getByRole('menuitem', { name: '登录', exact: true });
   const logout = menu.getByRole('menuitem', { name: '退出登录', exact: true });
-  const localOrigin = new URL(page.url()).origin;
-  const confirm = async dialog => {
-    assert(dialog.message().includes(localOrigin));
-    await dialog.accept();
-  };
-  context.on('dialog', confirm);
-  const popup = async item => {
+  const localPage = page.url();
+  context.on('dialog', async dialog => { errors.push('Unexpected login confirmation'); await dialog.dismiss(); });
+  context.on('request', req => { if (req.url().includes('/login-state')) errors.push('Unexpected browser login sync'); });
+  const popup = async () => {
     const opened = context.waitForEvent('page');
-    await item.click();
+    await login.click();
     const tab = await opened;
+    await tab.waitForURL(url => url.origin === origin);
     assert.equal(new URL(tab.url()).origin, origin);
+    assert(await tab.evaluate(() => !window.opener));
     return tab;
   };
-  await login.waitFor();
-  await popup(login);
-  await avatar.click(); await logout.waitFor();
-  const status = page.waitForResponse(res => res.request().isNavigationRequest())
-    .then(() => page.waitForResponse(res => res.url() === origin + '/auth/login-state' && res.request().method() === 'POST'));
-  await page.reload();
-  assert.deepEqual(await (await status).json(), { active: true });
-  await avatar.click(); await logout.waitFor();
-  assert.equal(await login.count(), 0);
-  await popup(logout);
-  await avatar.click(); await login.waitFor();
-  assert.equal((await (await context.request.get(origin + '/auth/session')).json()).authenticated, false);
-  const signin = await popup(login);
-  await signin.locator('#email').fill(email); await signin.locator('#password').fill(password);
-  await signin.locator('#submit-account').click();
-  await avatar.click(); await logout.waitFor();
-  assert.equal((await (await context.request.get(origin + '/auth/session')).json()).authenticated, true);
-  await avatar.click();
+  const consent = async tab => {
+    await tab.locator('#approve').waitFor();
+    assert.equal(await tab.locator('#approve').innerText(), '确认账号并授权');
+    assert(await tab.locator('#approve-remote').isHidden());
+    assert(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await tab.locator('#approve').click();
+    await tab.locator('#notice').getByText('已授权。', { exact: false }).waitFor();
+    await avatar.click(); await logout.waitFor();
+    const { credential } = await localCredentials.load();
+    assert.equal(credential.accountId, account.id);
+    assert.equal(credential.profileId, profile);
+    await tab.locator('#devices .device.online').getByText(credential.name, { exact: true }).waitFor();
+    assert(cloud.relay.online(credential.deviceId));
+    await tab.close();
+    return credential.deviceId;
+  };
+  const unlink = async id => {
+    await logout.click();
+    await page.getByRole('dialog', { name: '退出本机登录？' }).getByRole('button', { name: '退出登录' }).click();
+    await avatar.click(); await login.waitFor();
+    assert.equal(await menu.locator('.workspace-account-name').innerText(), '本机用户');
+    assert(await menu.getByRole('menuitem', { name: '分享邀请链接' }).isDisabled());
+    assert.equal(await menu.getByRole('menuitem', { name: '安全中心' }).count(), 0);
+    assert.equal(await localCredentials.exists(), false);
+    assert(cloud.store.device(id).revokedAt);
+    assert.equal((await (await context.request.get(origin + '/auth/session')).json()).authenticated, true);
+  };
+  const first = await consent(await popup());
+  await page.reload(); await avatar.click(); await logout.waitFor();
+  assert.deepEqual(await menu.getByRole('menuitem').allTextContents(), onlineItems);
+  assert.equal(await menu.locator('.workspace-account-name').innerText(), account.name);
+  assert.equal(await avatar.locator('img').evaluate(async image => { await image.decode(); return image.naturalWidth; }), 64);
+  for (const [name, hash, target] of [['设备管理', '#workspace', '#devices'], ['安全中心', '#security', '#login-list'],
+    ['分享邀请链接', '#invited-users', '#share-invitation']]) {
+    const opened = context.waitForEvent('page');
+    await menu.getByRole('menuitem', { name, exact: true }).click();
+    const tab = await opened;
+    await tab.locator(target).waitFor();
+    assert.equal(tab.url(), origin + '/' + hash);
+    assert(await tab.evaluate(() => !window.opener));
+    if (hash === '#invited-users') {
+      await tab.locator('#share-invitation').click();
+      await tab.locator('#share-url').waitFor();
+      const invite = await tab.locator('#share-url').inputValue();
+      assert(new URL(invite).searchParams.get('invite'));
+      await tab.locator('#copy-invitation').click();
+      await tab.getByText('邀请链接已复制。').waitFor();
+      assert.equal(await tab.evaluate(() => navigator.clipboard.readText()), invite);
+    }
+    await tab.close(); await page.bringToFront(); await avatar.click();
+  }
+  await menu.getByRole('menuitem', { name: '切换设备' }).click();
+  await page.waitForURL(origin + '/#workspace');
+  await page.goBack(); await avatar.click(); await logout.waitFor();
+  report.push({ sameAccountMenu: true, localProfileAvatar: true, localDevices: true, localSwitch: true, localSecurity: true, localInviteCopied: true });
+  const isolated = await browser.newContext(), independent = await isolated.newPage();
+  await independent.goto(localPage);
+  await independent.locator('.workspace-account-toggle').click();
+  await independent.getByRole('menuitem', { name: '退出登录', exact: true }).waitFor();
+  assert.equal(await independent.locator('.workspace-account-name').innerText(), account.name);
+  const inviteTab = isolated.waitForEvent('page');
+  await independent.getByRole('menuitem', { name: '分享邀请链接' }).click();
+  const inviteLogin = await inviteTab;
+  await inviteLogin.locator('#email').fill(email);
+  await inviteLogin.locator('#password').fill(password);
+  await inviteLogin.locator('#submit-account').click();
+  await inviteLogin.locator('#share-invitation').waitFor();
+  assert.equal(inviteLogin.url(), origin + '/#invited-users');
+  assert.equal((await localCredentials.load()).credential.deviceId, first);
+  await isolated.close();
+  await unlink(first);
+  const denied = await popup();
+  await denied.locator('#deny-login').click();
+  await page.getByRole('dialog', { name: '设备未登录' }).getByRole('button', { name: '关闭' }).click();
+  assert.equal(await localCredentials.exists(), false);
+  await denied.close();
   const active = (await context.cookies(origin)).find(cookie => cookie.name === 'agentbot-dev-session');
   cloud.store.revokeSession(active.value);
-  await avatar.click(); await login.waitFor();
-  assert.equal(await logout.count(), 0);
+  await avatar.click();
+  const signin = await popup();
+  await signin.setViewportSize({ width: 390, height: 844 });
+  await signin.locator('#email').fill(email); await signin.locator('#password').fill(password);
+  await signin.locator('#submit-account').click();
+  await unlink(await consent(signin));
   assert(cloud.relay.online(enrolled.id));
   assert.equal(cloud.store.device(enrolled.id).revokedAt, null);
-  context.off('dialog', confirm);
-  report.push({ localLogin: true, localLogout: true, localRevocation: true, localLoginPreservesDevice: true });
+  report.push({ localDeviceLogin: true, localDeviceLogout: true, independentBrowser: true, declinedLogin: true, singleConsent: true });
   assert.deepEqual(errors, []); console.log(JSON.stringify({ passed: true, report, artifacts: root }, null, 2));
-} finally { await browser?.close(); await otherDevice?.close(); await device?.close(); await cloud?.close(); await viewer.close(); store.close(); }
+} finally { await browser?.close(); await localDevice.close(); await otherDevice?.close(); await device?.close(); await cloud?.close(); await viewer.close(); store.close(); }

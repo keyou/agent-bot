@@ -32,7 +32,7 @@ export class NativeLoginService {
     for (const [nonce, entry] of this.challenges) if (entry.expiresAt <= now) this.challenges.delete(nonce);
     for (const [hash, expiry] of this.proofs) if (expiry <= now) this.proofs.delete(hash);
   }
-  async client(route: string, input: unknown): Promise<unknown> {
+  async client(route: string, input: unknown, includeProfile = false): Promise<unknown> {
     if (route === "challenge") {
       const { publicKey, clientNonce } = z.object({ publicKey: devicePublicKeySchema, clientNonce: clientNonceSchema }).strict().parse(input);
       const { thumbprint } = await validateDeviceKey(publicKey); this.prune();
@@ -60,7 +60,11 @@ export class NativeLoginService {
       else if (device.revokedAt !== null) status = "revoked";
       else if (!this.store.accounts.active(device.accountId)) status = "account_disabled";
       else status = "valid";
-      return { status, deviceId: data.deviceId, accountId: data.accountId, profileId: data.profileId, nonce: data.nonce };
+      const response = { status, deviceId: data.deviceId, accountId: data.accountId, profileId: data.profileId, nonce: data.nonce };
+      // Older clients strictly validate the status envelope. Only disclose display fields on explicit opt-in.
+      if (status !== "valid" || !includeProfile) return response;
+      const account = this.store.accountById(data.accountId)!;
+      return { ...response, account: { name: account.name, avatar: this.store.accounts.avatar(data.accountId)?.toString("base64") } };
     }
     if (route === "revoke") {
       const data = z.object({ deviceId: z.uuid(), nonce: opaqueSchema, proof: z.string().max(4096) }).strict().parse(input);

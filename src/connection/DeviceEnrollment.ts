@@ -25,6 +25,7 @@ const pollSchema = z.discriminatedUnion("status", [
 export interface DeviceLoginResult { deviceId: string; accountId: string; accountName: string; warning?: string }
 export interface DeviceEnrollmentOptions {
   origin: string; profileId: string; name: string; credentials: DeviceCredentialStore; development?: boolean; signal?: AbortSignal;
+  source?: "cli" | "workspace";
   onVerification(value: { url: string; requestId: string; thumbprint: string; expiresAt: number }): void | Promise<void>;
 }
 export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<DeviceLoginResult> {
@@ -59,7 +60,8 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
       publicKey: keys.publicKey as { kty: "EC"; crv: "P-256"; x: string; y: string } }, key, options.development, previous?.credential)
       .then(() => ({ deviceId: device.id, accountId: device.accountId, accountName: account.name }));
   };
-  const callback = new NativeLoginCallback({ origin, state, name: options.name, exchange: async code => {
+  // A Workspace browser may be on another computer. Its loopback is not the AgentBot host.
+  const callback = options.source === "workspace" ? undefined : new NativeLoginCallback({ origin, state, name: options.name, exchange: async code => {
     const grant = grantSchema.parse(await request("exchange", { requestId: started!.requestId, code, verifier, redirectUri,
       proof: await proof("exchange", code) }));
     if (grant.account.id !== grant.accountId) throw new Error("Account identity mismatch.");
@@ -70,14 +72,14 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
       return persist(device, grant.account);
     } };
   } });
-  const cancelCallback = () => callback.cancel(new Error("Device login cancelled or timed out."));
+  const cancelCallback = () => callback?.cancel(new Error("Device login cancelled or timed out."));
   lifetime.addEventListener("abort", cancelCallback, { once: true });
   let result: DeviceLoginResult;
   try {
     lifetime.throwIfAborted();
-    redirectUri = await callback.start();
+    if (callback) redirectUri = await callback.start();
     started = startedSchema.parse(await request("start", { publicKey: keys.publicKey, name: options.name, profileId: options.profileId,
-      nonce, proof: await proof("start", nonce), callback: { redirectUri, state, codeChallenge: createHash("sha256").update(verifier).digest("base64url") } }));
+      nonce, proof: await proof("start", nonce), callback: callback ? { redirectUri, state, codeChallenge: createHash("sha256").update(verifier).digest("base64url") } : undefined }));
     const verification = new URL(started.verificationUri);
     if (verification.origin !== origin || verification.pathname !== "/" || verification.searchParams.get("login") !== started.requestId) throw new Error("Invalid login URL.");
     await options.onVerification({ url: verification.href, requestId: started.requestId, thumbprint, expiresAt: started.expiresAt });
@@ -103,7 +105,7 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
         return persist(device, account);
       }
     })();
-    result = await Promise.race([polling, callback.result]);
+    result = await (callback ? Promise.race([polling, callback.result]) : polling);
   } catch (error) {
     if (started) {
       try {
@@ -116,8 +118,8 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
     throw error;
   } finally {
     stopPolling.abort(); lifetime.removeEventListener("abort", cancelCallback);
-    callback.cancel(new Error("Device login finished."));
-    await Promise.allSettled(polling ? [polling] : []); await callback.close();
+    callback?.cancel(new Error("Device login finished."));
+    await Promise.allSettled(polling ? [polling] : []); await callback?.close();
   }
   // Only retire the old registration after the new login is durable. Never send the old identity to a new server.
   if (previous?.credential.version === 1) {

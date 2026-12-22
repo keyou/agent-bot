@@ -683,6 +683,7 @@ import { FilePreview } from "./file-preview.js";
       this.connectionFailure = undefined;
       this.sessionFailures = 0;
       this.csrf = csrf;
+      void this.app.accountMenu?.localLogin?.refresh();
       this.serverStashes = serverStashes;
       this.fileManager = fileManager;
       this.quota ??= new window.AgentBotWorkspaceQuota(this);

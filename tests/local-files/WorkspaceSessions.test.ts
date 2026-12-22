@@ -61,6 +61,7 @@ function rendered(value: MarkdownDocument | RecordedDiffDocument): string {
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { await Promise.all(cleanup.splice(0).map((close) => close())); });
 async function fixture(options: {
+  deviceConnection?: ConstructorParameters<typeof WorkspaceSessions>[1]["deviceConnection"];
   appServers?: ConstructorParameters<typeof WorkspaceSessions>[1]["appServers"];
   temporary?: StateStore;
   pet?: ConstructorParameters<typeof WorkspaceSessions>[1]["pet"];
@@ -181,6 +182,7 @@ async function fixture(options: {
   const browserPassword = () => password ?? DEFAULT_TERMINAL_PASSWORD;
   let acceptingInbound = true;
   const service = new WorkspaceSessions(viewer, { store, controller, pet: options.pet, inboundImageDirectory: images, owner: () => owner,
+    deviceConnection: options.deviceConnection,
     appServers: options.appServers,
     fileManager: options.fileManager,
     temporary: options.temporary && { store: options.temporary, controller: {
@@ -2513,6 +2515,29 @@ test("edits queued messages in place while retaining files, images and the origi
   f.store.takeNextQueuedPrompt("task-a");
   expect((await f.post("/queue/edit", body)).status).toBe(404);
   expect(f.store.listQueuedPrompts("task-a").map(item => item.promptId)).toEqual(["following"]);
+});
+
+test("only a direct Workspace grant can request the host's own device login or logout", async () => {
+  const deviceConnection = { loginState: { signedIn: false, pending: false },
+    beginLogin: vi.fn(async () => "https://example.com/?login=test"), logout: vi.fn(async () => {}) };
+  const f = await fixture({ deviceConnection });
+  const login = { action: "login" };
+  expect((await f.get("/device-login")).status).toBe(401);
+  await f.login();
+  expect(await (await f.get("/device-login")).json()).toEqual({ enabled: true, signedIn: false, pending: false });
+  expect((await f.post("/device-login", login, { "x-workspace-csrf": "wrong" })).status).toBe(403);
+  expect((await f.post("/device-login", { ...login, server: "https://elsewhere.invalid" })).status).toBe(400);
+  const remote = { accountId: "test", profileId: "owner", sessionId: "test", origin: "https://example.com",
+    signal: new AbortController().signal, expiresAt: Date.now() + 60_000 };
+  const relay = () => ({ Origin: remote.origin, "x-agentbot-relay-authorization": f.viewer.remoteRequests.issue(remote) });
+  const session = await (await f.get("/session", false, relay())).json();
+  expect(session.csrf).toBeTruthy();
+  expect((await f.get("/device-login", false, relay())).status).toBe(403);
+  expect((await f.post("/device-login", { action: "logout" }, { ...relay(), "x-workspace-csrf": session.csrf })).status).toBe(403);
+  expect(deviceConnection.beginLogin).not.toHaveBeenCalled();
+  expect(deviceConnection.logout).not.toHaveBeenCalled();
+  expect(await (await f.post("/device-login", login)).json()).toMatchObject({ url: "https://example.com/?login=test" });
+  expect(deviceConnection.beginLogin).toHaveBeenCalledOnce();
 });
 
 test("Workspace pet access requires a valid origin, login and CSRF token", async () => {

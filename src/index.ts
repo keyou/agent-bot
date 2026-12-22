@@ -390,7 +390,15 @@ if (localFileViewer) {
     store: memory, outbound: localOnly,
     controller: new ProxySessionController(config, memory, runtimes, localOnly, logger),
   };
+  if (config.connection?.enabled !== false) {
+    const credentials = new DeviceCredentialStore(path.join(path.dirname(config.storage.sqlitePath), "device.json"));
+    deviceConnection = new DeviceConnection({ credentials, profileId: profileOwner(), ...localFileViewer.connectionEndpoint(),
+      registry: localFileViewer.remoteRequests, development: config.connection?.development, server: config.connection?.server,
+      onStatus: status => logger.info({ status }, "Cloud device connection changed."),
+      onError: error => logger.warn({ error }, "Cloud device connection failed.") });
+  }
   workspaceSessions = new WorkspaceSessions(localFileViewer, {
+    deviceConnection,
     store, controller, logger, temporary: temporaryWorkspace,
     appServers: new Map(runtimes.entries("codex")),
     pet: workspacePet(config, logger, runtimes),
@@ -416,13 +424,6 @@ if (localFileViewer) {
     canSubmit: canDispatchWork,
   });
   localFileViewer.enableWorkspaceApp(workspaceSessions.start());
-  if (config.connection?.enabled !== false) {
-    const credentials = new DeviceCredentialStore(path.join(path.dirname(config.storage.sqlitePath), "device.json"));
-    deviceConnection = new DeviceConnection({ credentials, profileId: profileOwner(), ...localFileViewer.connectionEndpoint(),
-      registry: localFileViewer.remoteRequests, development: config.connection?.development,
-      onStatus: status => logger.info({ status }, "Cloud device connection changed."),
-      onError: error => logger.warn({ error }, "Cloud device connection failed.") });
-  }
 }
 
 if (feishuOutbound) {

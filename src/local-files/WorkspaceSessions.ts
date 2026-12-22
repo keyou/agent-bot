@@ -1,6 +1,7 @@
 import { modelContextOption, modelWithContext } from "../runtime/ModelContext.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { remoteWorkspacePrincipal } from "../connection/RemoteRequestRegistry.js";
+import type { DeviceConnection } from "../connection/DeviceConnection.js";
 import { WORKSPACE_API_VERSION, WORKSPACE_REQUIRED_CAPABILITIES, WORKSPACE_API_HEADER } from "../protocol/WorkspaceContract.js";
 import { ATTACHMENT_LIMIT_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_OPERATION_BYTES } from "../protocol/WorkspaceAttachments.js";
 import { readPackageVersion } from "../cli/packageVersion.js";
@@ -248,6 +249,7 @@ function isExternal(task: SessionRecord): task is ExternalSession {
   return "external" in task && task.external === true;
 }
 interface WorkspaceSessionOptions {
+  deviceConnection?: Pick<DeviceConnection, "loginState" | "beginLogin" | "logout">;
   appServers?: ReadonlyMap<string, WorkspaceAppServer>;
   fileManager?: WorkspaceFileManager;
   pet?: { request(input: unknown, context?: PetContext): Promise<unknown>; chatStarted(): void; close(): void };
@@ -516,6 +518,23 @@ export class WorkspaceSessions implements LocalFileViewerService {
       return;
     }
     if (request.method === "POST" && request.headers["x-workspace-csrf"] !== grant.csrf) throw new RequestError(403, "工作台会话已变更，请刷新页面。");
+    if (route === "/device-login" && (request.method === "GET" || request.method === "POST")) {
+      if (grant.remote || remoteWorkspacePrincipal(request) || !this.viewer.allowsDirectAccess(request)) {
+        throw new RequestError(403, "只能通过本机直连工作台管理设备登录。");
+      }
+      const device = this.options.deviceConnection;
+      if (request.method === "GET") {
+        this.json(response, 200, { enabled: !!device, ...device?.loginState }); return;
+      }
+      if (!device) throw new RequestError(403, "本机未启用云端连接。");
+      const { action } = parse(z.object({ action: z.enum(["login", "logout"]) }).strict(), await this.body(request, 1024));
+      await this.controlAction(grant, async () => {
+        const url = action === "login" ? await device.beginLogin(grant.signal) : undefined;
+        if (action === "logout") await device.logout();
+        this.json(response, 200, { enabled: true, ...device.loginState, url });
+      });
+      return;
+    }
     if (route === "/approval" && request.method === "POST") {
       const input = parse(z.object({ task: id, turn: id, request: id, decision: z.enum(["accept", "acceptForSession", "decline", "cancel"]) }).strict(), await this.body(request));
       const task = this.task(input.task);

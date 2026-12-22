@@ -6,6 +6,9 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Register the local Workspace device from a single online consent tab. The local menu follows the host's registration independently of browser sign-in.
+- Use the online account menu in signed-in local Workspaces, with the linked profile, device switcher, security center and invitations.
+
 ## [0.1.29-alpha.5] - 2026-12-22
 
 - Use `agentbot login` to sign in and link the computer to the approved account, and `agentbot logout` to revoke access and sign out. Running hosts apply login, logout and device server changes immediately without restarting or interrupting tasks. These replace the separate device pairing and local key removal commands. Older device credentials can be replaced by signing in again.

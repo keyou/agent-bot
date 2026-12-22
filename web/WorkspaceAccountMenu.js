@@ -25,22 +25,25 @@ export class WorkspaceAccountMenu {
     };
     action('工作台设置', () => this.settings());
     const devices = node('a', '设备管理'); devices.setAttribute('role', 'menuitem');
-    devices.href = '/#workspace'; devices.target = '_blank'; devices.rel = 'noopener noreferrer';
-    devices.onclick = event => { if (!workspaceClient.features.accountAccess) event.preventDefault(); this.close(); };
+    devices.target = '_blank'; devices.rel = 'noopener noreferrer';
+    devices.onclick = event => { if (!this.account) event.preventDefault(); this.close(); };
     this.menu.append(devices); this.devices = devices;
     const switchDevice = this.switchDevice = node('a', '切换设备'); switchDevice.setAttribute('role', 'menuitem');
-    switchDevice.href = '/#workspace'; switchDevice.onclick = () => this.close(); this.menu.append(switchDevice);
+    switchDevice.onclick = () => this.close(); this.menu.append(switchDevice);
     const security = this.security = node('a', '安全中心'); security.setAttribute('role', 'menuitem');
-    security.href = '/#security'; security.target = '_blank'; security.rel = 'noopener noreferrer';
+    security.target = '_blank'; security.rel = 'noopener noreferrer';
     security.onclick = () => this.close(); this.menu.append(security);
     this.share = action('分享邀请链接', () => void this.invitation());
-    this.signIn = action('登录', () => this.openOnline('login'));
-    this.signOut = action('退出登录', () => this.localLogin ? this.openOnline('logout') : void this.logout()); this.signOut.className = 'workspace-account-signout';
-    if (!workspaceClient.features.accountAccess && document.body.dataset.cloudServer) {
-      this.localLogin = new LocalWorkspaceLogin(document.body.dataset.cloudServer, signal, active => {
-        this.signIn.hidden = active;
-        this.signOut.hidden = !active;
-      });
+    this.signIn = action('登录', () => this.localLogin ? void this.localLogin.change('login') : window.location.assign('/'));
+    this.signOut = action('退出登录', () => this.localLogin ? this.confirmDeviceLogout() : void this.logout()); this.signOut.className = 'workspace-account-signout';
+    if (!workspaceClient.features.accountAccess && document.body.dataset.cloudServer && document.body.dataset.workspaceApp) {
+      this.signIn.hidden = this.signOut.hidden = true;
+      this.localLogin = new LocalWorkspaceLogin(app, signal, ({ enabled, signedIn, pending, account }) => {
+        this.renderAccount(signedIn ? account : undefined);
+        this.signIn.hidden = !enabled || signedIn;
+        this.signIn.textContent = pending ? '继续授权' : '登录';
+        this.signOut.hidden = !enabled || !signedIn;
+      }, (title, message) => this.dialog(title).append(node('p', message, 'workspace-account-hint')));
     }
     app.append(this.menu); this.renderAccount(workspaceClient.account);
     this.button.onclick = () => this.opened ? this.close() : this.open();
@@ -57,27 +60,38 @@ export class WorkspaceAccountMenu {
     window.addEventListener('focus', () => { if (workspaceClient.features.accountAccess) void this.refreshAccount(); }, { signal });
   }
   renderAccount(account) {
-    this.account = account; this.button.replaceChildren();
+    if (this.localLogin && this.account && account && this.account.name === account.name
+        && this.account.avatar === account.avatar && this.account.origin === account.origin) return;
+    this.account = account;
+    this.accountOrigin = this.localLogin ? account?.origin : location.origin;
+    this.button.replaceChildren();
     const initial = node('span', [...(account?.name || '本机')][0]); initial.setAttribute('aria-hidden', 'true'); this.button.append(initial);
-    if (account?.hasAvatar) {
-      const image = node('img'); image.alt = ''; image.src = '/api/profile/avatar?t=' + Date.now();
+    if (account?.hasAvatar || account?.avatar) {
+      const image = node('img'); image.alt = '';
+      image.src = account.avatar ? 'data:image/webp;base64,' + account.avatar : '/api/profile/avatar?t=' + Date.now();
       image.onload = () => { initial.hidden = true; }; image.onerror = () => image.remove(); this.button.append(image);
     }
     this.label.textContent = account?.name || '本机用户';
-    this.share.disabled = !account; this.devices.setAttribute('aria-disabled', String(!workspaceClient.features.accountAccess));
-    const hint = !account ? '请在云端工作台登录后使用' : '';
+    this.share.disabled = !account; this.devices.setAttribute('aria-disabled', String(!account));
+    const hint = !account ? '请先登录' : '';
     this.share.title = hint; this.devices.title = hint;
-    this.security.hidden = this.switchDevice.hidden = !workspaceClient.features.accountAccess;
+    this.security.hidden = this.switchDevice.hidden = !account;
+    if (account) {
+      this.devices.href = this.switchDevice.href = new URL('/#workspace', this.accountOrigin).href;
+      this.security.href = new URL('/#security', this.accountOrigin).href;
+    } else {
+      for (const link of [this.devices, this.switchDevice, this.security]) link.removeAttribute('href');
+    }
     if (!this.localLogin) {
       this.signIn.hidden = !workspaceClient.features.accountAccess || !!account;
       this.signOut.hidden = !account;
     }
   }
-  openOnline(action) {
-    if (!this.localLogin) { window.location.assign('/'); return; }
-    if (!this.localLogin.open(action)) {
-      this.dialog('无法打开登录页面').append(node('p', '请允许此网站打开新窗口后重试。', 'workspace-account-hint'));
-    }
+  confirmDeviceLogout() {
+    const dialog = this.dialog('退出本机登录？'), confirm = node('button', '退出登录');
+    confirm.type = 'button';
+    confirm.onclick = () => { dialog.close(); void this.localLogin.change('logout'); };
+    dialog.append(node('p', '退出后，账号将无法再远程访问这台电脑。浏览器中的网站登录不受影响。'), confirm);
   }
   async refreshAccount() {
     try { const session = await accountClient.session(); if (!this.events.signal.aborted) this.renderAccount(session.authenticated ? session.account : undefined); } catch { /* Keep the last known avatar during reconnection. */ }
@@ -115,9 +129,13 @@ export class WorkspaceAccountMenu {
     font.value = String(this.app.previewFontSize || 12); font.setAttribute('aria-label', '文件预览字号');
     font.onchange = () => { if (font.checkValidity()) this.app.setPreviewFontSize(Number(font.value)); }; fontLabel.append(font); dialog.append(fontLabel);
     dialog.append(node('p', '设置会自动保存在当前浏览器。', 'workspace-account-hint'));
-    if (this.account) { const link = node('a', '管理个人资料与邀请记录'); link.href = '/#account-tools'; link.target = '_blank'; link.rel = 'noopener noreferrer'; dialog.append(link); }
+    if (this.account) { const link = node('a', '管理个人资料与邀请记录'); link.href = new URL('/#account-tools', this.accountOrigin).href; link.target = '_blank'; link.rel = 'noopener noreferrer'; dialog.append(link); }
   }
   async invitation() {
+    if (this.localLogin) {
+      window.open(new URL('/#invited-users', this.accountOrigin).href, '_blank', 'noopener,noreferrer');
+      return;
+    }
     const dialog = this.dialog('分享邀请链接'), status = node('p', '正在生成邀请链接…'); status.setAttribute('role', 'status'); dialog.append(status);
     try {
       const session = await accountClient.session();

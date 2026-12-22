@@ -102,6 +102,11 @@ test("moving to a completely new address requires the same server key and a vali
 
 test("online status authenticates the device and reports revoked credentials without deleting them", async () => {
   const f = await fixture();
+  const display = { "x-agentbot-device-profile": "1" };
+  expect(await (await f.post("status", await f.statusInput())).json()).not.toHaveProperty("account");
+  expect((await (await f.post("status", await f.statusInput(), display)).json()).account).toEqual({ name: "Alice" });
+  const mismatch = { ...await f.statusInput(), profileId: "different-profile" };
+  expect(await (await f.post("status", mismatch, display)).json()).not.toHaveProperty("account");
   const saved = await fs.readFile(f.credentials.filename);
   expect(await inspectDeviceRegistration(f.credentials, { development: true })).toMatchObject({ paired: true, valid: true, status: "valid", credentialPresent: true });
   const response = await fetch(f.origin + "/api/devices/" + f.device.id + "/revoke", { method: "POST",
@@ -109,6 +114,7 @@ test("online status authenticates the device and reports revoked credentials wit
   expect(response.status).toBe(200);
   const status = await inspectDeviceRegistration(f.credentials, { development: true });
   expect(status).toMatchObject({ paired: false, valid: false, status: "revoked", credentialPresent: true });
+  expect(await (await f.post("status", await f.statusInput(), display)).json()).not.toHaveProperty("account");
   expect(JSON.stringify(status)).not.toMatch(/protectedKey|publicKey|proof/u);
   expect(await fs.readFile(f.credentials.filename)).toEqual(saved);
   expect(await inspectDeviceRegistration(f.credentials, { development: true })).toMatchObject({ paired: false, valid: false, status: "revoked", credentialPresent: true });
@@ -222,6 +228,7 @@ test("the running host picks up login, server changes and logout without restart
   await expect.poll(() => f.cloud.relay.online(f.device.id)).toBe(true);
   const entry = "/workspace?device=" + f.device.id + "&profile=profile%3Atest";
   expect(host.workspaceUrl).toBe(f.origin + entry);
+  expect(host.loginState).toEqual({ signedIn: true, pending: false, account: { name: "Alice", origin: f.origin } });
 
   expect(await run("device", "status")).toMatchObject({ code: 0 });
   expect(requests).toEqual([]);
@@ -229,12 +236,33 @@ test("the running host picks up login, server changes and logout without restart
   expect(await run("device", "set-server", "--server", alias)).toMatchObject({ code: 0 });
   expect(host.workspaceUrl).toBe(alias + entry);
   await expect.poll(() => f.cloud.relay.online(f.device.id)).toBe(true);
+  expect(host.loginState.account?.origin).toBe(alias);
   expect(await run("logout")).toMatchObject({ code: 0 });
   expect(requests).toEqual([{ action: "device_reload" }, { action: "device_reload" }]);
+  expect(host.loginState).toEqual({ signedIn: false, pending: false });
   expect(host.workspaceUrl).toBeUndefined();
   expect(f.cloud.relay.online(f.device.id)).toBe(false);
   expect(await f.credentials.exists()).toBe(false);
 }, 30_000);
+
+test("Workspace can reopen its own consent link, and shutdown cancels the outstanding request", async () => {
+  const f = await fixture();
+  await f.credentials.remove(f.identity.credential);
+  const host = new DeviceConnection({ credentials: f.credentials, profileId: f.device.profileId, server: f.origin,
+    target: new URL("http://127.0.0.1:1"), basePath: "", registry: new RemoteRequestRegistry(), development: true });
+  cleanup.push(() => host.close());
+  const owner = new AbortController();
+  const link = await host.beginLogin(owner.signal);
+  const requestId = new URL(link).searchParams.get("login")!;
+  expect(new URL(link).origin).toBe(f.origin);
+  expect(f.cloud.store.nativeLogins.get(requestId)?.redirectUri).toBeFalsy();
+  expect(host.loginState).toEqual({ signedIn: false, pending: true });
+  expect(await host.beginLogin(owner.signal)).toBe(link);
+  await expect(host.beginLogin(new AbortController().signal)).rejects.toThrow("另一工作台");
+  await host.close();
+  expect(f.cloud.store.nativeLogins.authorize(requestId, f.account.id, f.session.token, true, "device")).toBe(false);
+  expect(await f.credentials.exists()).toBe(false);
+});
 
 test("a failed reload can recover and closing the host stops outstanding retries", async () => {
   const f = await fixture(), statuses: string[] = [];
@@ -363,6 +391,7 @@ test("a host starting with a revoked credential stops cloud retries and can star
   cleanup.push(() => host.close()); await host.start();
   await expect.poll(() => statuses.includes("revoked"), { timeout: 5000 }).toBe(true);
   expect(host.workspaceUrl).toBeUndefined();
+  expect(host.registeredDeviceId).toBeUndefined();
   expect(statuses).toEqual(["connecting", "revoked"]);
   expect(await f.credentials.exists()).toBe(true);
   const saved = await fs.readFile(f.credentials.filename);
