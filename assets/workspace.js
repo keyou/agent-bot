@@ -179,7 +179,16 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       || typeof ref[2] !== 'string' || !/^[a-f0-9]{32}$/u.test(ref[2])) throw new Error('补丁标识无效。');
     return JSON.stringify(ref);
   };
-  const localAddress = value => /^(?:file:|[a-z]:[\\/]|\\\\|\/(?!\/))/iu.test(value);
+  const homeAddress = value => /^~(?:[\\/]|$)/u.test(value);
+  const localAddress = value => homeAddress(value) || /^(?:file:|[a-z]:[\\/]|\\\\|\/(?!\/))/iu.test(value);
+  const unquotePath = value => value.trim().replace(/^"(.+)"$/u,'$1');
+  const hostPath = (value,base) => localAddress(value) ? value
+    : (base || '~').replace(/[\\/]+$/u,'')+'/'+value.replaceAll('\\','/');
+  const hostParts = (value,base) => {
+    const path = hostPath(value,base);
+    const split = Math.max(path.lastIndexOf('/'),path.lastIndexOf('\\'))+1;
+    return path === '~' ? {address:path,query:''} : {address:path.slice(0,split),query:path.slice(split)};
+  };
   const webAddress = value => {
     const url = new URL(value);
     if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.origin === window.location.origin || value.length > 4096) throw new Error('仅支持不含账号密码的外部 HTTP / HTTPS 网址。');
@@ -187,6 +196,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
   };
   const addressTarget = value => {
     if (/^https?:/iu.test(value)) return webAddress(value);
+    if (homeAddress(value)) throw new Error('请登录工作台后打开主机用户目录中的文件。');
     if (!value.startsWith('//') && /^file:|^[a-z]:[\\/]|^[\\/]/iu.test(value)) throw new Error('未找到对应的项目文件，请输入 HTTP / HTTPS 网址。');
     const authority = value.replace(/^\/\//u,'').split(/[/?#]/u)[0], host = authority.replace(/:[0-9]+$/u,'');
     const local = /^localhost$|[.]localhost$|^\[[a-f0-9:]+\]$|^[0-9]+(?:[.][0-9]+){3}$/iu.test(host);
@@ -199,6 +209,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     if (Number.isSafeInteger(line) && line > 0) return {path:value.slice(0,suffix.index),hash:'#L'+line};
   };
   const fileAddress = (value, root) => {
+    if (homeAddress(value)) return;
     const windowsRoot = isWindowsRoot(root);
     if (/^https?:|^\/\/|^\[[a-f0-9:]+\](?::[0-9]+)?(?:[/?#]|$)/iu.test(value)) return;
     const hashIndex = value.indexOf('#'), line = hashIndex < 0 && !value.startsWith(':') ? parseAddressLine(value) : undefined;
@@ -4385,17 +4396,14 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       this.directoryChooser = element('section',undefined,'explorer-directory-chooser');
       this.directoryChooser.hidden = true; this.directoryChooser.setAttribute('aria-label','选择目录');
       const form = element('form',undefined,'explorer-directory-form');
-      this.directoryInput = element('input'); this.directoryInput.placeholder = '输入绝对目录路径'; this.directoryInput.maxLength = 4096; this.directoryInput.required = true;
-      this.directoryInput.autocomplete = 'off'; this.directoryInput.spellcheck = false;
-      this.directoryInput.setAttribute('aria-label','目录路径');
+      this.directoryPicker = this.createExplorerAddress(form);
       this.directorySubmit = element('button','打开'); this.directorySubmit.type = 'submit';
-      form.append(this.directoryInput,this.directorySubmit);
-      form.onsubmit = event => { event.preventDefault(); const address = this.directoryInput.value.trim().replace(/^"(.+)"$/u,'$1'); if (address) void this.directoryAction('open-path',{address}); };
+      form.append(this.directorySubmit);
       this.directoryError = element('div',undefined,'explorer-directory-error'); this.directoryError.setAttribute('role','status'); this.directoryError.hidden = true;
       this.directoryChoices = element('div',undefined,'explorer-directory-choices');
       this.directoryChooser.append(form,this.directoryError,element('h3','任务关联目录'),this.directoryChoices);
       this.directoryChooser.onkeydown = event => {
-        if (event.key === 'Escape' && this.treeApi && !this.directoryPending) {
+        if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && this.treeApi && !this.directoryPending) {
           event.preventDefault(); this.showDirectoryChooser(false); this.restoreScroll(); this.addDirectory.focus();
         }
       };
@@ -4403,12 +4411,14 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     }
     showDirectoryChooser(show, focus = false) {
       if (!this.directoryPanel) return;
+      const entering = show && !this.choosingDirectory;
       this.choosingDirectory = show;
       this.directoryChooser.hidden = !show; this.directoryError.hidden = true;
       this.dataset.directoryChooser = String(show);
       for (const button of this.querySelectorAll('.file-list-switch button')) button.disabled = show;
       this.renderDirectoryPanel();
-      if (show && focus) this.directoryInput.focus();
+      if (!show) this.directoryPicker.dismiss();
+      else if (entering || focus) this.directoryPicker.reset(focus);
     }
     renderDirectoryPanel() {
       if (!this.directoryPanel) return;
@@ -4440,7 +4450,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         !this.choosingDirectory && !this.explorerDirectory,() => activate(null));
       for (const tab of tabs) appendTab(tab,!this.choosingDirectory && tab.id === this.explorerDirectory,
         () => activate(tab.id),() => this.directoryAction('close',{directory:tab.id}));
-      if (this.choosingDirectory) appendTab({name:'选择目录'},true,() => this.directoryInput.focus(),
+      if (this.choosingDirectory) appendTab({name:'选择目录'},true,() => this.directoryPicker.edit(),
         this.treeApi ? () => { this.showDirectoryChooser(false); this.restoreScroll(); } : undefined);
       strip.scrollLeft = left;
       const active = strip.querySelector('.is-active');
@@ -4479,11 +4489,12 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       const app = this.closest('agentbot-workspace');
       this.directoryPending = true; this.directoryError.hidden = true; this.renderDirectoryPanel();
       try {
-        const panel = await app.sessions.fetch('/directory-panel',{body:{task:this.taskId,action,...params}});
+        const {preview,...panel} = await app.sessions.fetch('/directory-panel',{body:{task:this.taskId,action,...params}});
         if (!this.isConnected) return false;
         this.setDirectoryPanel(panel);
-        if (action === 'open-path') this.directoryInput.value = '';
+        if (action === 'open-path') this.directoryPicker.input.value = '';
         if (action !== 'close' || !this.treeApi) this.showDirectoryChooser(!this.treeApi);
+        if (preview) this.openFile(preview.entry,'file',undefined,preview.hash,this.activeKey,preview.source);
         this.restoreScroll(); this.queuePersist();
         return true;
       } catch (error) {
@@ -4545,6 +4556,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       this.removeEventListener('mousedown',this.startTreeToggle,true);
       this.removeEventListener('keydown',this.clearTreePointerFocus,true);
       this.removeEventListener('scroll',this.trimTreeScroll,true);
+      this.directoryPicker?.dismiss();
       this.disposeAddressPicker(); window.removeEventListener('resize',this.diffResize);
       window.removeEventListener('keydown',this.terminalPanelShortcut);
       window.removeEventListener('message',this.bindHtmlLinks);
@@ -5638,11 +5650,11 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       if (kind === 'file') void this.revealCurrentFile(true,true,true);
     }
     async resolveLocalDirectory(address,signal,locateDirectory) {
-      const {entry,...directory} = await this.closest('agentbot-workspace').sessions.fetch('/directory',{body:{address,task:this.taskId,locateDirectory},signal});
+      const {entry,hash,...directory} = await this.closest('agentbot-workspace').sessions.fetch('/directory',{body:{address,task:this.taskId,locateDirectory},signal});
       const source = this.taskId ? directory.id : localDirectoryPrefix+directory.id;
       this.resolvedDirectories.set(source,directory);
       const primary = this.fileApi && projectPath(this.projectRoot,directory.path) === projectPath(directory.path,directory.path);
-      return {directory:directory.id,source:primary?undefined:source,entry};
+      return {directory:directory.id,source:primary?undefined:source,entry,hash};
     }
     async revealQuotedDirectory(address,active) {
       if (!localAddress(address)) {
@@ -5707,7 +5719,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       const active = () => this.addressPicker === picker && picker.submission === submission && picker.input.isConnected && picker.input.value === value && this.activeKey === tabKey && this.tabs.get(tabKey) === current && this.dataset.view === view && this.closest('agentbot-workspace').dataset.pane === pane;
       this.hideAddressSuggestions(picker);
       try {
-        const input = value.trim().replace(/^"(.+)"$/u,'$1'); if (!input) throw new Error('请输入本地文件、目录路径或 HTTP / HTTPS 网址。');
+        const input = unquotePath(value); if (!input) throw new Error('请输入本地文件、目录路径或 HTTP / HTTPS 网址。');
 
         const scope = this.addressSource(current), api = this.previewApi(scope);
         const base = this.previewRoot(scope);
@@ -5722,9 +5734,8 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
           }); return; }
         }
         if (input.startsWith('#') && current.kind === 'web') { this.navigateAddress(webAddress(new URL(input,current.path).toString()),'web',tabKey); return; }
-        const hostPath = localAddress(input) ? input : base && /^\.{1,2}(?:[\\/]|$)/u.test(input)
-          ? base.replace(/[\\/]+$/u,'')+'/'+input.replaceAll('\\','/') : undefined;
-        const canOpenLocal = Boolean(hostPath && appBase);
+        const local = localAddress(input) || /^\.{1,2}(?:[\\/]|$)/u.test(input);
+        const canOpenLocal = Boolean(local && appBase);
         let target;
         try { if (api && base) target = fileAddress(input,base); }
         catch (error) { if (!canOpenLocal) throw error; }
@@ -5747,9 +5758,9 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
           await sessions?.sessionCheck;
           if (!active()) return;
           if (!sessions?.csrf) throw Object.assign(new Error('登录工作台后即可打开外部路径。'),{login:true});
-          const {directory,entry,source} = await this.resolveLocalDirectory(hostPath,picker.lookupController.signal);
+          const {directory,entry,source,hash} = await this.resolveLocalDirectory(hostPath(input,base),picker.lookupController.signal);
           if (!active()) return;
-          if (entry) this.navigateAddress(entry,'file',tabKey,undefined,source);
+          if (entry) this.navigateAddress(entry,'file',tabKey,hash,source);
           else await this.openDirectoryInTree(directory);
           return;
         }
@@ -5776,6 +5787,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     hideAddressSuggestions(picker = this.addressPicker) {
       if (!picker) return;
       this.cancelAddressRequest(picker);
+      picker.matches = undefined;
       picker.list.hidden = true;
       for (const control of [picker.input,picker.breadcrumbs]) if (control) {
         control.setAttribute('aria-expanded','false'); control.removeAttribute('aria-activedescendant'); control.removeAttribute('aria-busy');
@@ -5789,6 +5801,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       if (this.addressPicker === picker && this.tabs.get(picker.key) === picker.tab) this.updateAddress();
     }
     setAddressPickerVisible(visible) {
+      if (!visible) this.directoryPicker?.dismiss();
       const picker = this.addressPicker; if (!picker) return;
       if (visible) document.addEventListener('pointerdown',picker.outside,true);
       else {
@@ -5812,50 +5825,119 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     }
     showAddressOptions(picker,items,message,choose,labels = {}) {
       const control = picker.browse ? picker.breadcrumbs : picker.input;
-      const rows = document.createDocumentFragment();
+      const selected = picker.items[picker.index]?.path;
+      const list = picker.list;
+      const existing = new Map(Array.from(list.children,row => [row.dataset.key,row]));
       for (const [index,item] of items.entries()) {
-        const option = element('button',undefined,'address-option'); option.type = 'button'; option.tabIndex = -1; option.id = picker.list.id+'-'+index;
-        option.setAttribute('role','option'); option.setAttribute('aria-selected','false');
-        if (item.path) { option.dataset.tooltip = item.path; option.dataset.tooltipOverflow = ':scope > span'; }
+        const text = labels.short ? item.name : item.path;
+        const key = JSON.stringify([item.path,item.directory,text]);
+        let option = existing.get(key);
+        if (!option) {
+          option = element('button',undefined,'address-option'); option.type = 'button'; option.tabIndex = -1;
+          option.dataset.key = key; option.setAttribute('role','option');
+          if (item.path) { option.dataset.tooltip = item.path; option.dataset.tooltipOverflow = ':scope > span'; }
+          option.append(item.directory ? icon('folder') : item.more ? icon('down') : fileIcon(item.path),element('span',text));
+          option.onpointerdown = event => { if (event.button === 0) event.preventDefault(); };
+        }
+        option.id = list.id+'-'+index;
+        option.setAttribute('aria-selected','false');
         if (item.path === labels.current && item.path !== undefined) option.setAttribute('aria-current','true');
-        option.append(item.directory ? icon('folder') : item.more ? icon('down') : fileIcon(item.path),element('span',labels.short ? item.name : item.path));
-        option.onpointerdown = event => { if (event.button === 0) event.preventDefault(); };
+        else option.removeAttribute('aria-current');
         option.onclick = () => { if (option.isConnected && !picker.list.hidden) choose(item); };
-        rows.append(option);
+        if (list.children[index] !== option) list.insertBefore(option,list.children[index] || null);
       }
-      if (message) { const status = element('div',message,'address-options-status'+(labels.error?' error':'')); status.setAttribute('role','status'); rows.append(status); }
+      while (list.children.length > items.length) list.lastElementChild.remove();
+      if (message) { const status = element('div',message,'address-options-status'+(labels.error?' error':'')); status.setAttribute('role','status'); list.append(status); }
       picker.items = items; picker.choose = choose; picker.index = -1;
-      picker.list.replaceChildren(rows); picker.list.hidden = false; control.setAttribute('aria-expanded','true');
+      list.hidden = false; control.setAttribute('aria-expanded','true');
       control.removeAttribute('aria-busy'); control.removeAttribute('aria-activedescendant');
+      if (selected) this.selectAddressOption(picker,items.findIndex(item => item.path === selected));
     }
-    async suggestAddress(picker, direction) {
-      this.hideAddressSuggestions(picker); const value = picker.input.value, input = value.trim();
-      const tab = this.tabs.get(picker.key), source = this.addressSource(tab), root = this.previewRoot(source), api = this.previewApi(source);
-      let target; try { target = api && root && input && !input.startsWith('#') ? fileAddress(input,root) : undefined; } catch { return; }
-      const query = target?.query; if (!query) return; try { relativePath(query); } catch { return; }
-      const sequence = picker.sequence, active = () => this.addressPicker === picker && sequence === picker.sequence && picker.input.isConnected && picker.input.value === value;
-      picker.value = value;
-      const show = (items, message, error = false) => {
-        if (!active()) return;
-        this.showAddressOptions(picker,items,message,item => { if (active()) this.openAddress(value,picker.hint,picker.key,item.path); },{error});
-        if (direction && items.length) this.selectAddressOption(picker,direction > 0?0:items.length-1);
+    matchAddress(picker,{scope,query,load,choose,short = false,direction,preloaded}) {
+      this.cancelAddressRequest(picker);
+      const sequence = picker.sequence, value = picker.value = picker.input.value;
+      const active = () => picker.sequence === sequence && picker.input.isConnected && picker.input.value === value;
+      const needle = query.toLowerCase();
+      const show = (items,truncated,more) => {
+        const message = truncated ? '还有更多匹配，请继续输入路径。' : items.length ? ''
+          : short ? '没有匹配的文件或目录。' : '没有匹配的文件；按回车打开输入地址。';
+        this.showAddressOptions(picker,more ? [...items,{more:true,name:'加载更多'}] : items,message,item => {
+          if (!active()) return;
+          if (item.more) void read(more,items);
+          else choose(item);
+        },{short});
+        if (direction && items.length) { this.selectAddressOption(picker,direction > 0?0:items.length-1); direction = 0; }
       };
-      if (query.length > 160) { show([],'路径较长，请输入完整路径后按回车。'); return; }
-      const preloaded = api === this.treeApi ? this.navigationViews.get('files')?.preloaded : undefined;
-      if (preloaded) {
-        const matches = preloaded.filter(item => !item.directory && !item.blocked && item.path.toLowerCase().includes(query.toLowerCase())).sort((a,b) => a.path.localeCompare(b.path,undefined,{numeric:true}));
-        show(matches.slice(0,20),matches.length > 20?'还有更多匹配，请继续输入路径。':matches.length?'':'没有匹配的文件；按回车打开输入地址。'); return;
-      }
-      show([],'正在匹配项目文件…'); picker.input.setAttribute('aria-busy','true');
-      picker.timer = setTimeout(async () => {
-        if (!active()) return;
+      const read = async (page = 0,previous = []) => {
+        if (!active() || picker.loading === sequence) return;
+        picker.loading = sequence;
         picker.controller = new AbortController();
         try {
-          const data = await this.request('address',{entry:query,query},picker.controller,undefined,undefined,api);
+          const data = await load(picker.controller,page);
           if (!active()) return;
-          show(data.entries,data.truncated?'匹配结果未完整显示，请继续输入路径。':data.entries.length?'':'没有匹配的文件；按回车打开输入地址。');
-        } catch (error) { if (active()) show([],'读取匹配文件失败：'+error.message,true); }
-      },180);
+          const more = page+1 < data.totalPages ? page+1 : 0;
+          const items = previous.concat(data.entries);
+          picker.matches = {scope,needle,items,complete:!more && !data.truncated};
+          show(items,data.truncated,more);
+          if (page && items.length > previous.length) this.selectAddressOption(picker,previous.length);
+        } catch (error) {
+          if (active()) this.showAddressOptions(picker,[],'读取匹配文件失败：'+error.message,undefined,{error:true});
+        } finally { if (active()) picker.loading = undefined; }
+      };
+      picker.input.removeAttribute('aria-activedescendant');
+      picker.input.removeAttribute('aria-busy');
+      if (preloaded) {
+        const matches = preloaded.filter(item => !item.directory && !item.blocked && item.path.toLowerCase().includes(needle)).sort((a,b) => a.path.localeCompare(b.path,undefined,{numeric:true}));
+        show(matches.slice(0,20),matches.length > 20); return;
+      }
+      // Reuse visible matches while we fetch a broader query or complete a partial page.
+      const cache = picker.matches;
+      if (cache?.scope === scope) {
+        const complete = cache.complete && needle.startsWith(cache.needle);
+        const matches = cache.items.filter(item => (short ? item.name : item.path).toLowerCase().includes(needle));
+        if (complete || matches.length) show(matches,false);
+        if (complete) return;
+      }
+      picker.input.setAttribute('aria-busy','true');
+      picker.timer = setTimeout(read,100);
+    }
+    hostEntries(address,page,query,signal) {
+      return this.closest('agentbot-workspace').sessions.fetch('/project-directories',{
+        body:{address,page,includeFiles:true,query:query || undefined},signal,
+      });
+    }
+    matchHostAddress(picker,value,base,direction,choose) {
+      const {address,query} = hostParts(value,base);
+      this.matchAddress(picker,{scope:'host:'+address,query,short:true,direction,choose,
+        load:(controller,page) => this.hostEntries(address,page,query,controller.signal)});
+    }
+    suggestAddress(picker, direction) {
+      const value = picker.input.value, input = unquotePath(value);
+      const tab = this.tabs.get(picker.key), source = this.addressSource(tab), root = this.previewRoot(source), api = this.previewApi(source);
+      if (appBase && !/^file:/iu.test(input) && (localAddress(input) || /^\.{1,2}(?:[\\/]|$)/u.test(input))) {
+        this.matchHostAddress(picker,input,root,direction,item => {
+          const separator = item.path.includes('\\') ? '\\' : '/';
+          const path = item.directory ? item.path.replace(/[\\/]+$/u,'')+separator : item.path;
+          picker.input.value = tab.draft = path;
+          if (item.directory) this.suggestAddress(picker);
+          else void this.openAddress(path,picker.hint,picker.key);
+        });
+        return;
+      }
+      let query;
+      try {
+        if (api && root && input && !input.startsWith('#')) query = fileAddress(input,root)?.query;
+        if (!query) return this.hideAddressSuggestions(picker);
+        relativePath(query);
+      } catch { return this.hideAddressSuggestions(picker); }
+      if (query.length > 160) {
+        this.hideAddressSuggestions(picker);
+        this.showAddressOptions(picker,[],'路径较长，请输入完整路径后按回车。'); return;
+      }
+      const preloaded = api === this.treeApi ? this.navigationViews.get('files')?.preloaded : undefined;
+      this.matchAddress(picker,{scope:api,query,direction,preloaded,
+        choose:item => this.openAddress(value,picker.hint,picker.key,item.path),
+        load:controller => this.request('address',{entry:query,query},controller,undefined,undefined,api)});
     }
     beginAddressBrowse(picker,directory) {
       // Keep the last page painted while its actions are invalidated by the new browse state.
@@ -5894,11 +5976,6 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         message,choose,{short:true,current:browse.current,error});
       browse.loading = true;
       picker.controller = new AbortController(); picker.breadcrumbs.setAttribute('aria-busy','true');
-      const pending = picker.list.hidden ? setTimeout(() => {
-        if (!active()) return;
-        this.showAddressOptions(picker,[],'正在读取目录…');
-        picker.breadcrumbs.setAttribute('aria-busy','true');
-      },180) : undefined;
       try {
         const data = await load(picker.controller);
         if (!active()) return;
@@ -5913,7 +5990,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         }
       } catch (error) {
         if (active()) show(true,'读取目录失败：'+error.message,true);
-      } finally { clearTimeout(pending); browse.loading = false; }
+      } finally { browse.loading = false; }
     }
     editAddress(picker) {
       if (this.addressPicker !== picker || !picker.input.isConnected) return;
@@ -5939,7 +6016,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     renderAddressSegments(picker,path,suffix,choose) {
       const {breadcrumbs} = picker;
       // Keep the drive or UNC share intact. Its parent is the root itself.
-      const root = path.match(/^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/]?|\/)/iu)?.[0] || '';
+      const root = path.match(/^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/]?|~(?:[\\/]|$)|\/)/iu)?.[0] || '';
       const segments = root ? [{name:root,parent:root,current:root}] : [];
       for (const match of path.slice(root.length).matchAll(/[^\\/]+/gu)) {
         const start = root.length+match.index, parent = segments.at(-1)?.current || '';
@@ -6314,6 +6391,106 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       };
       field.append(breadcrumbs);
     }
+    bindAddressInput(picker,{active,changed,suggest,submit,escape}) {
+      const {input,list} = picker;
+      input.oninput = changed;
+      input.addEventListener('compositionstart',() => { picker.composing = true; changed(); });
+      input.addEventListener('compositionend',event => { picker.composing = false; changed(event); });
+      input.onkeydown = event => {
+        if (!active() || picker.composing || event.isComposing) return;
+        if (event.key === 'Escape') {
+          event.preventDefault(); escape();
+        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          const direction = event.key === 'ArrowDown' ? 1 : -1;
+          if (list.hidden || !picker.items.length) suggest(direction);
+          else this.moveAddressOption(picker,direction);
+        } else if (event.key === 'Enter') {
+          event.preventDefault();
+          const item = !list.hidden && picker.value === input.value && picker.items[picker.index];
+          if (item) picker.choose(item);
+          else submit();
+        }
+      };
+    }
+    createExplorerAddress(form) {
+      const picker = this.createAddressPicker('文件或目录路径','文件或目录路径','匹配的文件和目录');
+      const {field,input,list} = picker;
+      const pencil = iconControl('button','pencil','编辑路径','edit-directory-path');
+      pencil.type = 'button';
+      const dismiss = () => {
+        this.hideAddressSuggestions(picker);
+        picker.browse = undefined;
+      };
+      const render = path => {
+        input.value = path;
+        input.hidden = !!path;
+        pencil.hidden = picker.breadcrumbs.hidden = !path;
+        if (path) this.renderAddressSegments(picker,path,'',browse);
+      };
+      const edit = () => {
+        dismiss();
+        picker.breadcrumbs.hidden = pencil.hidden = true;
+        input.hidden = false;
+        input.focus({preventScroll:true}); input.select();
+      };
+      const open = address => {
+        if (!address || this.directoryPending) return;
+        dismiss();
+        void this.directoryAction('open-path',{address});
+      };
+      const choose = item => {
+        this.directoryError.hidden = true;
+        if (!item.directory) { open(item.path); return; }
+        picker.base = item.path;
+        render(item.path);
+        browse(item.path);
+      };
+      const browse = (parent,current) => {
+        const state = this.beginAddressBrowse(picker,{current});
+        const active = () => this.choosingDirectory && input.isConnected && picker.browse === state;
+        void this.loadAddressPage(picker,active,controller => this.hostEntries(parent,state.page,'',controller.signal),
+          choose,'此目录没有可打开的文件或目录。');
+      };
+      const typed = () => unquotePath(input.value);
+      const submit = () => { if (typed()) open(hostPath(typed(),picker.base)); };
+      const suggest = direction => {
+        this.directoryError.hidden = true;
+        this.matchHostAddress(picker,typed(),picker.base,direction,choose);
+      };
+      this.attachAddressBreadcrumbs(picker,'浏览文件或目录路径',edit,dismiss);
+      const {breadcrumbs} = picker;
+      breadcrumbs.tabIndex = 0;
+      breadcrumbs.addEventListener('keydown',event => {
+        if (event.defaultPrevented || event.target !== breadcrumbs) return;
+        if (event.key === 'Enter') { event.preventDefault(); submit(); }
+        else if (event.key?.length === 1 && !event.altKey && !event.metaKey && !event.ctrlKey) edit();
+      });
+      breadcrumbs.addEventListener('paste',event => {
+        const value = event.clipboardData?.getData('text/plain');
+        if (value) { event.preventDefault(); edit(); input.value = value; suggest(); }
+      });
+      pencil.onclick = edit;
+      field.append(input,pencil,list); form.append(field);
+      field.addEventListener('focusout',event => {
+        if (field.contains(event.relatedTarget)) return;
+        dismiss();
+        if (!input.hidden && typed()) render(hostPath(typed(),picker.base));
+      });
+      this.bindAddressInput(picker,{
+        active:() => this.choosingDirectory && input.isConnected, suggest,submit,
+        changed:event => { if (picker.composing || event?.isComposing) dismiss(); else suggest(); },
+        escape:() => { dismiss(); render(picker.base); breadcrumbs.focus({preventScroll:true}); },
+      });
+      form.onsubmit = event => { event.preventDefault(); if (!picker.composing) submit(); };
+      const reset = focus => {
+        dismiss();
+        picker.base = this.treeRoot || '~';
+        render(picker.base);
+        if (focus) breadcrumbs.focus({preventScroll:true});
+      };
+      return {input,edit,dismiss,reset};
+    }
     createProjectAddress(loadDirectories,onChange) {
       const picker = this.createAddressPicker('目录路径','输入主机上的绝对目录路径','选择项目目录');
       const {address,field,input,list} = picker;
@@ -6371,21 +6548,14 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       Object.assign(picker,{hint,tab,fileAddress,key:tab.key});
       const active = () => input.isConnected && this.addressPicker === picker && this.activeKey === tab.key;
       picker.outside = event => { if (!field.contains(event.target)) this.dismissAddress(picker); }; if (!this.hidden) this.setAddressPickerVisible(true);
-      const changed = event => { if (!active()) return; picker.lookupController?.abort(); picker.submission = (picker.submission || 0)+1; this.tabs.get(tab.key).draft = input.value; this.hideAddressSuggestions(picker); if (!picker.composing && !event?.isComposing) this.suggestAddress(picker); };
-      input.oninput = changed; input.addEventListener('compositionstart',() => { picker.composing = true; changed(); }); input.addEventListener('compositionend',event => { picker.composing = false; changed(event); }); input.onfocus = () => { if (active() && !picker.composing) this.suggestAddress(picker); };
+      const changed = event => { if (!active()) return; picker.lookupController?.abort(); picker.submission = (picker.submission || 0)+1; this.tabs.get(tab.key).draft = input.value; if (picker.composing || event?.isComposing) this.hideAddressSuggestions(picker); else this.suggestAddress(picker); };
+      this.bindAddressInput(picker,{
+        active,changed,suggest:direction => this.suggestAddress(picker,direction),
+        submit:() => this.openAddress(input.value,hint,tab.key),
+        escape:() => { picker.lookupController?.abort(); picker.submission = (picker.submission || 0)+1; this.hideAddressSuggestions(picker); },
+      });
+      input.onfocus = () => { if (active() && !picker.composing) this.suggestAddress(picker); };
       field.addEventListener('focusout',event => { if (!field.contains(event.relatedTarget)) this.dismissAddress(picker); });
-      input.onkeydown = event => {
-        if (!active() || picker.composing || event.isComposing) return;
-        if (event.key === 'Escape') { event.preventDefault(); picker.lookupController?.abort(); picker.submission = (picker.submission || 0)+1; this.hideAddressSuggestions(picker); }
-        else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-          event.preventDefault(); const direction = event.key === 'ArrowDown'?1:-1;
-          if (list.hidden || !picker.items.length) this.suggestAddress(picker,direction);
-          else this.moveAddressOption(picker,direction);
-        } else if (event.key === 'Enter') {
-          event.preventDefault(); const item = !list.hidden && picker.value === input.value ? picker.items[picker.index] : undefined;
-          this.openAddress(input.value,hint,tab.key,item?.path);
-        }
-      };
       field.append(input);
       if (fileAddress && !absoluteFilePath(tab.path) && this.previewApi(tab.source)) {
         this.attachAddressBreadcrumbs(picker,'浏览文件路径',() => this.editAddress(picker),() => this.dismissAddress(picker));

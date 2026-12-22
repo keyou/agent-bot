@@ -72,9 +72,14 @@ workspace-task-list,workspace-chat,workspace-files{display:flex;flex-direction:c
   .file-navigation summary,.tree-file,.change-file{min-height:40px;padding:8px}.change-name{white-space:normal;overflow-wrap:anywhere}
   .content-body pre.code{--preview-gutter-padding:4px;--preview-gutter-gap:6px}
 }
-button,select,.file-navigation summary,.file-tab{transition:background-color .12s ease,color .12s ease,border-color .12s ease}
-@media(hover:hover){button:not(:disabled):not([aria-disabled=true]):where(:not(.tree-file,.change-file,.session-primary,.comparison-fold)):hover,select:not(:disabled):hover,.content-toolbar a:hover{background:var(--surface-hover)}.file-navigation summary:not([aria-disabled=true]):hover,.tree-file:not(:disabled):not([aria-disabled=true]):not(.is-current-file):hover,.change-file:not(:disabled):not([aria-disabled=true]):not(.is-current-file):hover{--tree-row-bg:var(--surface-hover)}.file-navigation .is-current-file:not(:disabled):hover{--tree-row-bg:var(--tree-selected-hover)}.file-tab:hover{background:var(--surface-hover)}.file-tab:hover button,.file-tab:hover button:hover{background:transparent}.file-tab:hover .close-tab:hover{background:var(--tab-close-hover)}}
-@media(prefers-reduced-motion:reduce){button,select,.file-navigation summary,.file-navigation summary::before,.file-navigation details>div::before,.file-navigation summary::after,.tree-file::after,.change-file::after,.file-tab,.scrollbar-x,.scrollbar-y{transition:none}}
+button,select,.file-navigation summary,.file-tab,.explorer-directory-tab,.workspace-panel-tab{transition:background-color .12s ease,color .12s ease,border-color .12s ease}
+@media(hover:hover){button:not(:disabled):not([aria-disabled=true]):where(:not(.tree-file,.change-file,.session-primary,.comparison-fold)):hover,select:not(:disabled):hover,.content-toolbar a:hover{background:var(--surface-hover)}.file-navigation summary:not([aria-disabled=true]):hover,.tree-file:not(:disabled):not([aria-disabled=true]):not(.is-current-file):hover,.change-file:not(:disabled):not([aria-disabled=true]):not(.is-current-file):hover{--tree-row-bg:var(--surface-hover)}.file-navigation .is-current-file:not(:disabled):hover{--tree-row-bg:var(--tree-selected-hover)}}
+@media(hover:hover){
+  :is(.file-tab,.explorer-directory-tab,.workspace-panel-tab):hover:has(>button:enabled){background:var(--surface-hover)}
+  :is(.file-tab,.explorer-directory-tab,.workspace-panel-tab):hover>button:hover{background:transparent}
+  :is(.file-tab,.explorer-directory-tab,.workspace-panel-tab):hover>.icon-control:enabled:hover{background:var(--tab-close-hover)}
+}
+@media(prefers-reduced-motion:reduce){button,select,.file-navigation summary,.file-navigation summary::before,.file-navigation details>div::before,.file-navigation summary::after,.tree-file::after,.change-file::after,.file-tab,.explorer-directory-tab,.workspace-panel-tab,.scrollbar-x,.scrollbar-y{transition:none}}
 .file-tab-strip{display:flex;min-width:0;flex-shrink:0;background:var(--surface-panel);border-bottom:1px solid var(--line)}.file-tab-strip .file-tabs{flex:1;min-width:0;border:0}.tab-actions{display:flex;align-items:center;gap:2px;padding:2px 4px;border-left:1px solid var(--line)}.tab-actions button{border:0;background:transparent}.mobile-new-tab{display:none}
 .workspace-separator{width:1px;min-height:0;cursor:col-resize;touch-action:none;background:var(--line);position:relative;z-index:2;transition:background-color .12s ease}.workspace-separator::before{content:"";position:absolute;inset:0 -1px;background:var(--accent);opacity:0;pointer-events:none;transition:opacity .12s ease}.workspace-separator::after{content:"";position:absolute;inset:0 -4px}.workspace-separator:focus-visible{background:var(--workspace-focus-border);outline:none}.workspace-separator:hover,.workspace-separator.is-dragging{background:var(--accent)}.workspace-separator:hover::before,.workspace-separator.is-dragging::before{opacity:.2}.is-resizing{user-select:none;cursor:col-resize}.is-resizing iframe{pointer-events:none}.workspace-header .toggle-sidebar,.workspace-header .toggle-files{border:0;background:transparent}
 .workspace-separator[data-panel=chat].is-dragging{z-index:19}
@@ -102,7 +107,7 @@ button,select,.file-navigation summary,.file-tab{transition:background-color .12
 .workspace-address .address-field-actions .icon-control{width:26px;height:26px;min-width:0;min-height:0;padding:4px;color:var(--muted)}
 .workspace-address .address-field-actions .reset-preview-zoom{color:var(--accent)}
 .address-breadcrumbs{display:flex;flex:1;align-items:center;min-width:0;padding:1px 6px;overflow:auto;scrollbar-width:none;cursor:text}
-.workspace-address .address-path-segment{flex:none;max-width:min(240px,100%);min-height:24px;padding:2px 3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.workspace-address-field .address-path-segment{flex:none;max-width:min(240px,100%);min-height:24px;padding:2px 3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .address-breadcrumbs,.address-breadcrumbs :is(.address-path-segment,.address-path-divider){-webkit-user-select:text;user-select:text}
 .address-path-divider{flex:none;color:var(--muted)}
 .address-option[aria-current=true]>span{color:var(--accent)}
@@ -403,7 +408,7 @@ workspace-markdown-rail button.comparison-fold:is(:hover,:focus-visible)::after{
 .workspace-panel-tabs{display:flex;flex:0 1 auto;overflow:auto hidden;min-width:0}
 .workspace-panel-tab{display:flex;flex:none;align-items:stretch;border-right:1px solid var(--line)}
 .workspace-panel-tab:has([aria-selected=true]){box-shadow:inset 0 -1px var(--accent);background:var(--surface-field)}
-.workspace-panel-tab-label{display:flex;align-items:center;gap:4px;padding:0 4px 0 7px;border:0;border-radius:0;background:transparent;font-size:11px;white-space:nowrap;color:var(--muted)}
+.workspace-panel-tab-label{display:flex;align-items:center;gap:4px;padding:0 2px 0 7px;border:0;border-radius:0;background:transparent;font-size:11px;white-space:nowrap;color:var(--muted)}
 .workspace-panel-tab-label[aria-selected=true]{background:transparent;color:var(--text)}
 .workspace-panel-tab-label svg{width:12px;height:12px}
 .workspace-terminal-divider{position:absolute;inset:-4px 0 auto;z-index:2;height:8px;cursor:ns-resize;touch-action:none}
@@ -651,7 +656,7 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 
 .workspace-address-field{position:relative;display:flex;flex:1;min-width:0;min-height:30px;border:1px solid var(--line);border-radius:5px;background:var(--surface-field)}
 .workspace-address-field:has(>input:focus,>.address-breadcrumbs:focus-visible:where(:not([data-palette-hide-focus-ring]))){border-color:var(--workspace-focus-border)}
-.address-options{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:21;max-height:min(300px,45vh);overflow:auto;scrollbar-width:thin;scrollbar-color:var(--scrollbar) transparent;border:1px solid var(--line);border-radius:7px;background:var(--bg);box-shadow:0 5px 18px var(--options-shadow);padding:3px}.workspace-address .address-option{display:grid;grid-template-columns:16px minmax(0,1fr);align-items:center;gap:7px;width:100%;min-height:32px;padding:6px 7px;text-align:left;border:0;border-radius:4px}.address-option span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.workspace-address .address-option[aria-selected=true]{background:var(--panel);color:var(--accent)}.address-options-status{padding:7px;font-size:12px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}.address-options-status.error{color:var(--session-error)}
+.address-options{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:21;max-height:min(300px,45vh);overflow:auto;scrollbar-width:thin;scrollbar-color:var(--scrollbar) transparent;border:1px solid var(--line);border-radius:7px;background:var(--bg);box-shadow:0 5px 18px var(--options-shadow);padding:3px}.workspace-address-field .address-option{display:grid;grid-template-columns:16px minmax(0,1fr);align-items:center;gap:7px;width:100%;min-height:32px;padding:6px 7px;text-align:left;border:0;border-radius:4px}.address-option span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.workspace-address-field .address-option[aria-selected=true]{background:var(--panel);color:var(--accent)}.address-options-status{padding:7px;font-size:12px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}.address-options-status.error{color:var(--session-error)}
 .workspace-header :is(.toggle-theme,.toggle-fullscreen,.open-command-palette,.workspace-network,.workspace-pet-toggle,.quota-toggle){border:0;background:transparent;color:var(--muted)}
 .workspace-status-bar{flex:none;max-width:calc(100% - 90px);gap:inherit;margin-left:auto;white-space:normal;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;reading-flow:flex-visual}
 .workspace-status-bar .workspace-nav{margin-left:0}
@@ -747,8 +752,8 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
   .command-palette-label{display:grid;gap:0}
   .command-palette-name{max-width:100%}
 }
-@media(hover:hover){.workspace-address .address-option:hover{background:var(--hover)}}
-@media(pointer:coarse),(max-width:650px){.workspace-address .address-option{min-height:40px;padding:8px}.address-option span{white-space:normal;overflow-wrap:anywhere}}
+@media(hover:hover){.workspace-address-field .address-option:hover{background:var(--hover)}}
+@media(pointer:coarse),(max-width:650px){.workspace-address-field .address-option{min-height:40px;padding:8px}.address-option span{white-space:normal;overflow-wrap:anywhere}}
 
 /* Task and conversation panes share the workspace's focus and color tokens. */
 .session-task-pane{overflow:hidden}.session-task-header,.session-chat-header{flex:none;display:flex;gap:8px;align-items:center;justify-content:space-between;padding:0 12px;border-bottom:1px solid var(--line);min-width:0}.session-task-header h2,.session-chat-header h2{font-size:14px;margin:0;font-weight:650}.session-chat-header{justify-content:flex-start;gap:6px}.session-chat-header h2{flex:none;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.session-chat-header:has(.session-chat-meta:not([hidden])) h2{max-width:45%}
@@ -815,6 +820,12 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .session-chat-body{display:block;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;overflow-anchor:none;padding:12px min(4%,20px) 24px}.session-chat-body.session-empty{display:grid;place-content:center}.session-timeline{max-width:760px;margin:auto;min-width:0}
 .session-chat-body[data-sending]{margin-bottom:calc(-1 * var(--send-overlap))}
 .session-chat-body:focus{outline:none}
+.session-chat-pane .workspace-visualization{display:block;width:100%;min-height:48px;margin:12px 0;border:0;border-radius:12px;background:var(--surface-panel);box-shadow:0 0 0 1px var(--line);box-sizing:border-box}
+.session-chat-pane .workspace-visualization:not([height]){height:260px}
+.session-chat-pane .visualization-unavailable{color:var(--muted);font-size:13px}
+@container (min-width:840px){
+  .session-chat-pane .workspace-visualization.wide{width:min(1024px,100cqw - 72px);max-width:none;margin-inline:calc((100% - min(1024px,100cqw - 72px))/2)}
+}
 .session-chat-body[data-sending]>.session-chat-history{overflow:clip;min-height:100%;padding-bottom:var(--send-overlap)}
 .session-chat-body[data-sending]>.session-chat-history>:is(.session-timeline,.session-outbox){position:relative;z-index:1;pointer-events:none}
 .session-chat-body[data-sending] :is(.session-pending-output,.session-thinking-progress){opacity:0;transition:none}
@@ -1171,12 +1182,19 @@ workspace-files[data-directory-chooser=true] .explorer-directory-tabs{min-width:
 .explorer-directory-tab{display:flex;align-items:center;flex:0 0 auto;max-width:min(128px,100%);border:1px solid transparent;border-radius:5px}
 .explorer-directory-tab.is-active{background:var(--surface-active-tab);border-color:var(--line);color:var(--accent)}
 .explorer-directory-tab button{min-width:0;min-height:28px;padding:2px 6px;border:0;background:transparent;color:inherit;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.explorer-directory-tab button:not(:last-child){padding-inline-end:2px}
 .explorer-directory-tab .close-explorer-directory{flex:none;min-width:22px;width:22px;padding:2px}.close-explorer-directory .workspace-icon{width:12px;height:12px}
 .file-toolbar .add-explorer-directory{border:0;background:transparent}
 .explorer-directory-tabs:not([hidden])~.locate-current-file{margin-left:0}
 .explorer-directory-chooser{flex:1;overflow:auto;padding:9px;min-height:0;min-width:0}
-.explorer-directory-form{display:flex;gap:5px;align-items:center}.explorer-directory-form input{flex:1;min-width:0;width:0;padding:6px 7px;border:1px solid var(--line);border-radius:5px;background:var(--surface-field);font:inherit}
-.explorer-directory-form button{flex:none;font-size:12px}.explorer-directory-chooser h3{font-size:13px;margin:14px 0 7px}
+.explorer-directory-form{position:relative;display:flex;gap:5px;align-items:center}
+.explorer-directory-form .workspace-address-field{position:static;min-height:34px;align-items:center}
+.explorer-directory-form input{flex:1;min-width:0;width:0;padding:6px 7px;border:0;background:transparent;font:inherit}
+.explorer-directory-form .workspace-address-field button{background:transparent;border:none}
+.explorer-directory-form .address-path-segment:hover,.explorer-directory-form .address-option:hover{background:var(--hover)}
+.explorer-directory-form .edit-directory-path{flex:none;min-height:26px;width:26px;padding:4px;margin-right:2px;color:var(--muted)}
+.explorer-directory-form .edit-directory-path:hover{color:var(--accent)}
+.explorer-directory-form>button{flex:none;font-size:12px}.explorer-directory-chooser h3{font-size:13px;margin:14px 0 7px}
 .explorer-directory-choices{display:grid;gap:5px}.explorer-directory-choices p{font-size:12px;color:var(--muted);margin:3px 0}
 .explorer-directory-choices .launch-directory{min-width:0;padding:6px;gap:5px}.explorer-directory-open{margin-left:auto;color:var(--muted);font-size:11px;flex:none}
 .explorer-directory-error{margin-top:6px;font-size:12px;color:var(--session-error);overflow-wrap:anywhere}

@@ -5,6 +5,7 @@ export interface MarkdownDocument {
   short?: boolean;
   context?: "file";
   notices?: string[];
+  visualizations?: Record<string, string>;
   references?: { link: Record<string, Record<string, string> | null>; image: Record<string, Record<string, string> | null> };
 }
 export interface SourceDocument {

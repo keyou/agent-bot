@@ -3148,6 +3148,10 @@ test("switching tasks keeps the outgoing chat still and restores the incoming ch
     const body = app.querySelector<HTMLElement>(".session-chat-body")!, input = app.querySelector(".session-composer textarea") as HTMLTextAreaElement;
     const older = app.querySelector<HTMLButtonElement>(".session-older")!, error = app.querySelector<HTMLElement>(".session-chat-error")!;
     const loading = app.querySelector<HTMLElement>(".session-chat-header .session-task-loading")!;
+    const focus = vi.mocked(input.focus);
+    expect(focus.mock.contexts.at(-1)).toBe(input);
+    expect(focus).toHaveBeenLastCalledWith({preventScroll:true});
+    focus.mockClear();
     const height = () => 500 - (input.value ? 100 : 0) - (error.hidden ? 0 : 28);
     const contentHeight = () => 1000 + (older.hidden ? 0 : 40);
     const writes: number[] = [];
@@ -3165,6 +3169,7 @@ test("switching tasks keeps the outgoing chat still and restores the incoming ch
     expect(error.hidden).toBe(true);
     expect(body.clientHeight).toBe(500);
     expect(body.scrollTop).toBe(370);
+    expect(focus.mock.contexts.includes(input)).toBe(false);
     expect(body.querySelector("[data-turn=task-a-turn]")).not.toBeNull();
     finish(json(conversation("task-b",true)));
     await switching;
@@ -3172,6 +3177,34 @@ test("switching tasks keeps the outgoing chat still and restores the incoming ch
     expect(body.querySelector("[data-turn=task-b-turn]")).not.toBeNull();
     expect(body.scrollTop).toBe(body.scrollHeight-body.clientHeight);
     expect(writes).toEqual([640]);
+    expect(focus.mock.contexts.at(-1)).toBe(input);
+    expect(focus).toHaveBeenLastCalledWith({preventScroll:true});
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("a pending task switch respects focus moved to search and skips archived composers", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const f = client(null,"",workspace+"&task=first&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") {
+      const id = url.searchParams.get("task");
+      return {task:{id,title:id,status:id === "archive" ? "closed" : "ready",project:{root:"/project"},workspace},turns:[]};
+    }
+    return {groups:[],entries:[],total:0,totalPages:1};
+  }}),"/project",undefined,base);
+  try {
+    const app = f.document.querySelector<HTMLElement & {sessions:{choose(id:string):Promise<void>}}>("agentbot-workspace")!;
+    await vi.waitFor(() => expect(app.querySelector(".session-chat-header h2")?.textContent).toBe("first"));
+    const input = app.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const focus = vi.mocked(input.focus).mockClear();
+    const switching = app.sessions.choose("second");
+    Object.defineProperty(f.document,"activeElement",{value:app.querySelector(".session-task-controls input"),configurable:true});
+    await switching;
+    expect(input.disabled).toBe(false);
+    expect(focus.mock.contexts.includes(input)).toBe(false);
+    await app.sessions.choose("archive");
+    expect(input.disabled).toBe(true);
+    expect(focus.mock.contexts.includes(input)).toBe(false);
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -3210,7 +3243,10 @@ test("opens a task without waiting for draft files and shows its cached page on 
     releaseDraft(undefined);
     await vi.waitFor(() => expect(send.disabled).toBe(false));
     await app.sessions.choose("task-a");
+    const focus = vi.mocked(input.focus).mockClear();
     const returning = app.sessions.choose("task-b");
+    expect(focus.mock.contexts.at(-1)).toBe(input);
+    focus.mockClear();
     await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
     expect(app.querySelector("[data-turn=task-b-turn]")?.textContent).toContain("Saved history for task-b");
     expect(app.querySelector<HTMLElement>(".session-task-loading")!.hidden).toBe(true);
@@ -3220,6 +3256,7 @@ test("opens a task without waiting for draft files and shows its cached page on 
     await returning;
     expect(app.querySelector("[data-turn=task-b-turn]")?.textContent).toContain("Refreshed history");
     expect(input.value).toBe("Draft");
+    expect(focus.mock.contexts.includes(input)).toBe(false);
   } finally { f.document.body.replaceChildren(); }
 });
 
@@ -3250,6 +3287,7 @@ test.each([
     expect(app.querySelector<HTMLElement>(".session-chat-body")?.hidden).toBe(true);
     const input = app.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
     expect(input.disabled).toBe(false);
+    expect(vi.mocked(input.focus).mock.contexts.at(-1)).toBe(input);
     expect(app.querySelector(".session-draft-project")?.textContent).toBe("选择项目目录");
     input.value = "Keep this draft";
     input.dispatchEvent(new first.document.defaultView!.Event("input"));
@@ -3261,6 +3299,8 @@ test.each([
   try {
     expect(drafts.has("agentbot-workspace-new-draft:/workspace-app")).toBe(true);
     await vi.waitFor(() => expect(reopened.document.querySelector<HTMLTextAreaElement>(".session-composer textarea")?.value).toBe("Keep this draft"));
+    const input = reopened.document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    expect(vi.mocked(input.focus).mock.contexts.at(-1)).toBe(input);
   } finally { reopened.document.body.replaceChildren(); }
   const linked = open(home+"?task=existing&pane=chat");
   try {
@@ -4437,7 +4477,11 @@ test("pastes images and ordinary clipboard files into the draft and sends them a
     expect(dialog.open).toBe(false);
     image.dispatchEvent(Object.assign(new Event("click"),{detail:0}));
     expect(dialog.open).toBe(true);
-    dialog.close();
+    const focus = vi.mocked(input.focus).mockClear();
+    dialog.querySelector<HTMLButtonElement>(".session-image-dismiss")!.click();
+    expect(dialog.open).toBe(false);
+    expect(focus.mock.contexts.at(-1)).toBe(input);
+    expect(focus).toHaveBeenLastCalledWith({preventScroll:true});
     expect(payload).toBeUndefined();
     input.closest("form")!.dispatchEvent(new Event("submit",{cancelable:true}));
     await vi.waitFor(() => expect(payload).toMatchObject({
@@ -5039,6 +5083,8 @@ test("reuses prompt and Markdown images at their DPI-adjusted size without fetch
     expect(fetcher.mock.calls.filter(([url]) => url.pathname === base+"/image")).toHaveLength(0);
 
     const preview = promptImage;
+    const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const focus = vi.mocked(input.focus);
     Object.defineProperties(dialog,{clientWidth:{value:800},clientHeight:{value:600}});
     Object.defineProperties(preview,{complete:{value:true},clientWidth:{value:150},clientHeight:{value:90}});
     const dispatch = (target: Element,type: string,properties: object = {}) => {
@@ -5046,7 +5092,15 @@ test("reuses prompt and Markdown images at their DPI-adjusted size without fetch
       target.dispatchEvent(event);
       return event;
     };
+    Object.defineProperty(document,"activeElement",{value:promptImage,configurable:true});
     dispatch(promptImage,"click");
+    focus.mockClear();
+    expect(dispatch(dialog,"keydown",{key:"Escape"}).defaultPrevented).toBe(true);
+    expect(dialog.open).toBe(false);
+    expect(focus.mock.contexts.at(-1)).toBe(input);
+    expect(focus).toHaveBeenLastCalledWith({preventScroll:true});
+    dispatch(promptImage,"click");
+    focus.mockClear();
     expect(dispatch(dialog,"wheel",{deltaY:-350,deltaMode:0,clientX:400,clientY:300}).defaultPrevented).toBe(true);
     expect(preview.style.transform).toMatch(/scale\(2\.01/u);
     const pointer = (type: string,pointerId: number,clientX: number,clientY: number) =>
@@ -5068,9 +5122,11 @@ test("reuses prompt and Markdown images at their DPI-adjusted size without fetch
     expect(dialog.open).toBe(true);
 
     dispatch(dialog,"pointerdown",{button:0,pointerId:4,clientX:0,clientY:0});
+    expect(focus.mock.contexts.includes(input)).toBe(false);
     dispatch(dialog,"pointerup",{pointerId:4});
     dispatch(dialog,"click",{detail:1});
     expect(dialog.open).toBe(false);
+    expect(focus.mock.contexts.at(-1)).toBe(input);
     expect(preview.style.transform || "").toBe("");
     dispatch(promptImage,"click");
     expect(preview.style.transform || "").toBe("");
@@ -8840,6 +8896,37 @@ test("browses each address segment and restores the current file until a new fil
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("address suggestions narrow in place and only refetch incomplete matches", async () => {
+  const nodes = ["src/a.ts", "src/b.ts"].map(path => ({ path, directory: false }));
+  const queries: string[] = [];
+  const f = client(null, "", undefined, async url => ({ ok: true, json: async () => {
+    if (url.searchParams.get("api") !== "address") return { entries: [], total: 0, totalChanges: 0, page: 0, totalPages: 1 };
+    const query = url.searchParams.get("query")!;
+    queries.push(query);
+    return { entries: nodes.filter(node => node.path.includes(query)), truncated: query === "src" };
+  } }));
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const input = f.document.querySelector<HTMLInputElement>(".workspace-address input")!;
+    const type = (value: string) => { input.value = value; input.dispatchEvent(new f.document.defaultView!.Event("input")); };
+    const rows = () => f.document.querySelectorAll(".workspace-address .address-option");
+    type("src");
+    expect(f.document.querySelector(".address-options-status")).toBeNull();
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    const retained = rows()[1];
+    type("src/b");
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toBe(retained);
+    expect(input.getAttribute("aria-busy")).toBe("true");
+    expect(f.document.querySelector(".address-options-status")).toBeNull();
+    await vi.waitFor(() => expect(input.hasAttribute("aria-busy")).toBe(false));
+    type("src/b.ts");
+    expect(input.hasAttribute("aria-busy")).toBe(false);
+    expect(rows()[0]).toBe(retained);
+    expect(queries).toEqual(["src", "src/b"]);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test.each([[true,'src/'],[true,'src'+String.fromCharCode(92)],[false,'src/'],[false,'src'+String.fromCharCode(92)]])("address suggestions match complete paths and selecting a candidate opens the current tab with cached=%s query=%s", async (cached,query) => {
   const nodes=[{name:'main.ts',path:'src/lib/main.ts',directory:false},{name:'main.ts',path:'docs/main.ts',directory:false},{name:'other.ts',path:'src2/other.ts',directory:false}];
   const f=client(null,'',undefined,async url=>({ok:true,json:async()=>url.searchParams.get('api')==='address'?{entries:nodes.filter(item=>item.path.includes(url.searchParams.get('query') || 'no-query')),truncated:false}:url.searchParams.get('api')==='file'?{html:'opened:'+url.searchParams.get('entry')}:{entries:[],...(cached?{preloaded:nodes}:{}),total:0,totalChanges:0,page:0,totalPages:1}}));
@@ -8961,6 +9048,47 @@ test("submitting an external file path uses the current top-level tab and restor
     await vi.waitFor(() => expect(restored.document.querySelector(".content-body")?.textContent).toBe("src/other.txt"));
     expect(restored.document.querySelector(".file-tab.is-active")?.textContent).toContain("other.txt");
   } finally { restored.document.body.replaceChildren(); }
+});
+
+test.each([
+  ["~/.agent-bot/data/device.json", "/project"],
+  [String.raw`~\.agent-bot\data\device.json`, "D:/project"],
+  [String.raw`C:\Users\Mock User\.agent-bot\data\device.json`, "D:/project"],
+  ["/home/mock user/.agent-bot/data/device.json", "/project"],
+])("opens the typed host address %s as a file, not a project suggestion or website", async (address,root) => {
+  const base = "/workspace", directory = {id:"f".repeat(32),name:"data",path:root.startsWith("D:") ? "C:/Users/Mock User/.agent-bot/data" : "/home/mock user/.agent-bot/data"};
+  const f = client(null,"","http://localhost/workspace/token?path="+encodeURIComponent(root),async (url,init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/directory" && init?.method === "POST") {
+      expect(JSON.parse(String(init.body))).toEqual({address});
+      return {...directory,entry:"device.json"};
+    }
+    if (url.searchParams.get("api") === "file" && url.searchParams.get("local") === directory.id) return {html:"<pre>fixture preview</pre>"};
+    return {entries:[],total:0,page:0,totalPages:1};
+  }}),root,undefined,base);
+  try {
+    f.document.querySelector<HTMLElement>(".new-tab")!.click();
+    const input = f.document.querySelector<HTMLInputElement>(".workspace-address input")!;
+    input.value = address; input.dispatchEvent(new f.document.defaultView!.Event("input"));
+    submitAddress(f.document);
+    await vi.waitFor(() => expect(f.document.querySelector(".content-body")?.textContent).toBe("fixture preview"));
+    expect(f.history.state?.route.tab).toMatchObject({kind:"file",path:"device.json",source:"local-"+directory.id});
+    expect(f.fetcher.mock.calls.some(([url]) => ["address","web-title"].includes(url.searchParams.get("api") ?? ""))).toBe(false);
+    expect(f.document.querySelector("iframe")).toBeNull();
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("a home address on a project-only share does not turn into a web URL", async () => {
+  const f = client();
+  try {
+    await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const input = f.document.querySelector<HTMLInputElement>(".workspace-address input")!;
+    const calls = f.fetcher.mock.calls.length;
+    input.value = "~/example.json"; submitAddress(f.document);
+    expect(f.document.querySelector(".workspace-address-error")?.textContent).toContain("工作台");
+    expect(f.fetcher.mock.calls).toHaveLength(calls);
+    expect(f.document.querySelector("iframe")).toBeNull();
+  } finally { f.document.body.replaceChildren(); }
 });
 
 test("opens an external Markdown file link at its line through the logged-in local directory", async () => {
@@ -9217,6 +9345,86 @@ test("restores regular file tabs from a URL that also contains a retired directo
     expect(f.history.state?.route).toMatchObject({ view: "list", tab: null });
     expect(f.document.querySelector("iframe")).toBeNull();
     await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("explorer directory chooser browses siblings, matches relative paths and previews the selected file", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const panel = { tabs: [], active: null, directories: [] };
+  const requests: object[] = [];
+  const f = client(null, "", workspace + "&task=task-a", async (url, init) => ({ ok: true, json: async () => {
+    if (url.pathname === base + "/session") return { csrf: "test-grant" };
+    if (url.pathname === base + "/tasks") return { groups: [] };
+    if (url.pathname === base + "/task") return {
+      task: { id: "task-a", title: "Task A", project: { id: "/project", name: "project", root: "/project" },
+        workspace, directoryPanel: panel }, turns: [],
+    };
+    if (url.pathname === base + "/project-directories") {
+      const data = JSON.parse(String(init?.body));
+      requests.push(data);
+      const entries = data.address === "/Sibling"
+        ? [{ name: "note.md", path: "/Sibling/note.md", directory: false }]
+        : [{ name: "Sibling", path: "/Sibling", directory: true }];
+      return { entries, page: 0, totalPages: 1 };
+    }
+    if (url.pathname === base + "/directory-panel") { requests.push(JSON.parse(String(init?.body))); return panel; }
+    return { entries: [], total: 0, page: 0, totalPages: 1 };
+  } }), "/project", undefined, base);
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector(".add-explorer-directory:not([hidden])")).not.toBeNull());
+    f.document.querySelector<HTMLButtonElement>(".add-explorer-directory")!.click();
+    const form = f.document.querySelector(".explorer-directory-form")!;
+    const option = () => form.querySelector<HTMLButtonElement>(".address-option");
+    form.querySelectorAll<HTMLButtonElement>(".address-path-segment")[1].click();
+    await vi.waitFor(() => expect(option()?.textContent).toBe("Sibling"));
+    expect(requests[0]).toMatchObject({ address: "/", includeFiles: true });
+    const input = form.querySelector("input")!;
+    input.select = vi.fn();
+    form.querySelector<HTMLButtonElement>(".edit-directory-path")!.click();
+    input.value = "../Sib";
+    input.dispatchEvent(new f.document.defaultView!.Event("input"));
+    await vi.waitFor(() => expect(requests[1]).toMatchObject({ address: "/project/../", query: "Sib", includeFiles: true }));
+    option()!.click();
+    await vi.waitFor(() => expect(option()?.textContent).toBe("note.md"));
+    option()!.click();
+    await vi.waitFor(() => expect(requests.at(-1)).toMatchObject({ action: "open-path", address: "/Sibling/note.md" }));
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test("the explorer opens home and absolute file paths in the same preview without switching directory tabs", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const folder = { id: "a".repeat(32), name: ".agent-bot", path: "/home/user/.agent-bot" };
+  const panel = { tabs: [], active: null, directories: [folder] };
+  const addresses: string[] = [];
+  const f = client(null, "", workspace + "&task=task-a", async (url, init) => ({ ok: true, json: async () => {
+    if (url.pathname === base + "/session") return { csrf: "test-grant" };
+    if (url.pathname === base + "/tasks") return { groups: [] };
+    if (url.pathname === base + "/task") return {
+      task: { id: "task-a", title: "Task A", project: { id: "/project", name: "project", root: "/project" },
+        workspace, directoryPanel: panel }, turns: [],
+    };
+    if (url.pathname === base + "/directory-panel") {
+      addresses.push(JSON.parse(String(init?.body)).address);
+      return { ...panel, preview: { entry: "config.yaml", source: folder.id, hash: "#L1" } };
+    }
+    if (url.searchParams.get("api") === "file" && url.searchParams.get("directory") === folder.id)
+      return { html: "<pre>sidebar preview</pre>" };
+    return { entries: [], total: 0, page: 0, totalPages: 1 };
+  } }), "/project", undefined, base);
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector(".add-explorer-directory:not([hidden])")).not.toBeNull());
+    for (const address of ["~/.agent-bot/config.yaml:1", folder.path + "/config.yaml"]) {
+      f.document.querySelector<HTMLButtonElement>(".add-explorer-directory")!.click();
+      const input = f.document.querySelector<HTMLInputElement>(".explorer-directory-form input")!;
+      input.value = address;
+      input.closest("form")!.dispatchEvent(new f.document.defaultView!.Event("submit", { cancelable: true }));
+      await vi.waitFor(() => expect(input.value).toBe(""));
+      await vi.waitFor(() => expect(f.document.querySelector(".content-body")?.textContent).toBe("sidebar preview"));
+      expect(f.history.state?.route.tab).toMatchObject({ kind: "file", path: "config.yaml", source: folder.id, hash: "#L1" });
+      expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
+      expect(f.document.querySelector(".explorer-directory-tabs")?.hasAttribute("hidden")).toBe(true);
+    }
+    expect(addresses).toEqual(["~/.agent-bot/config.yaml:1", folder.path + "/config.yaml"]);
   } finally { f.document.body.replaceChildren(); }
 });
 

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { resolveUserPath } from "../config/paths.js";
 
 const runFile = promisify(execFile);
 const PAGE_SIZE = 100;
@@ -62,7 +63,7 @@ function directoryNode(root: string, directory: string, name: string) {
   }
 }
 
-export async function listProjectDirectories(address: string, page: number) {
+export async function listProjectDirectories(address: string, page: number, { includeFiles = false, query = "" } = {}) {
   const { root } = await resolveWorkspaceDirectoryAddress(address, { directoryOnly: true });
   let directories: fs.Dirent[];
   try {
@@ -72,10 +73,14 @@ export async function listProjectDirectories(address: string, page: number) {
     if (code === "EPERM" || code === "EACCES") throw new WorkspaceError("没有读取该目录的权限。", 403);
     throw new WorkspaceError("无法读取该目录。", 404);
   }
-  const names = directories.filter((item) => item.isDirectory() && !gitInternal(root, path.join(root, item.name)))
-    .map((item) => item.name).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  const result = paginate(names, page);
-  return { ...result, entries: result.entries.map((name) => ({ name, directory: true, path: path.join(root, name) })) };
+  const needle = query.toLowerCase();
+  const entries = directories.filter(item => (item.isDirectory() || (includeFiles && item.isFile()))
+    && item.name.toLowerCase().includes(needle) && !gitInternal(root, path.join(root, item.name)))
+    .map(item => ({ name: item.name, directory: item.isDirectory(), path: path.join(root, item.name) }))
+    .sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const parent = path.dirname(root);
+  if (includeFiles && parent !== root && "..".includes(needle)) entries.unshift({ name: "..", directory: true, path: parent });
+  return paginate(entries, page);
 }
 
 export function readWorkspaceDirectory(root: string, entry: string, page: number) {
@@ -367,9 +372,28 @@ export async function readWorkspaceCommitVersions(root: string, entry: string, c
   return { before, after, beforeExists: beforeId !== undefined, afterExists: afterId !== undefined, beforeCommit: previousCommit, canViewFile: false };
 }
 
-export async function resolveWorkspaceDirectoryAddress(input: string, { directoryOnly = false, locateDirectory = false } = {}): Promise<{ root: string; entry?: string }> {
+type AddressOptions = { directoryOnly?: boolean; locateDirectory?: boolean; keepDirectory?: boolean };
+
+export async function resolveWorkspaceDirectoryAddress(input: string, options: AddressOptions = {}): Promise<{ root: string; entry?: string; hash?: string }> {
+  const suffix = !options.directoryOnly && !options.locateDirectory && /(:|#L)([1-9]\d*)$/u.exec(input);
+  if (!suffix || !Number.isSafeInteger(Number(suffix[2]))) return resolveExactAddress(input, options);
+
+  // A literal filename wins over a line reference when the host permits both.
+  const explicit = (process.platform === "win32" && suffix[1] === ":") || (/^file:/iu.test(input) && suffix[1] === "#L");
+  if (!explicit) {
+    try { return await resolveExactAddress(input, options); }
+    catch (error) { if (!(error instanceof WorkspaceError) || error.status !== 404) throw error; }
+  }
+  const file = await resolveExactAddress(input.slice(0, suffix.index), options);
+  if (!file.entry) throw new WorkspaceError("行号只能用于文件路径。");
+  return { ...file, hash: "#L" + suffix[2] };
+}
+
+async function resolveExactAddress(input: string, { directoryOnly, locateDirectory, keepDirectory }: AddressOptions): Promise<{ root: string; entry?: string }> {
   let requested = input;
-  if (/^file:/iu.test(requested)) {
+  if (/^~(?:[\\/]|$)/u.test(requested)) {
+    requested = resolveUserPath(requested.startsWith("~\\") ? requested.replaceAll("\\", "/") : requested);
+  } else if (/^file:/iu.test(requested)) {
     try { requested = fileURLToPath(requested); }
     catch { throw new WorkspaceError("本地文件网址无效。"); }
   }
@@ -399,7 +423,7 @@ export async function resolveWorkspaceDirectoryAddress(input: string, { director
     if (code === "EACCES" || code === "EPERM") throw new WorkspaceError("没有读取该路径的权限。", 403);
     throw error;
   }
-  if (directoryOnly) return { root: directory };
+  if (directoryOnly || (keepDirectory && !file)) return { root: directory };
   const target = locateDirectory ? directory : file;
   if (locateDirectory) directory = path.dirname(directory);
   let root = directory;

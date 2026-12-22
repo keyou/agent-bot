@@ -1,5 +1,6 @@
 import MarkdownIt from "markdown-it";
 import { enableDiagramFences } from "./Diagram.js";
+import { enableVisualizations, visualizationHtml, type Visualization } from "./Visualization.js";
 import { highlightPreviewCode, highlightLines, MAX_SYNTAX_HIGHLIGHT_BYTES } from "./Syntax.js";
 import type { MarkdownDocument } from "../protocol/WorkspaceContent.js";
 
@@ -11,6 +12,10 @@ const markdown: InstanceType<typeof MarkdownIt> = new MarkdownIt({ html: false, 
     + '>' + content + '</code></pre>';
 } : highlightPreviewCode });
 enableDiagramFences(markdown, { noscript: false });
+if (!file) {
+  enableVisualizations(markdown);
+  markdown.renderer.rules.visualize = (tokens, index) => tokens[index]!.content;
+}
 markdown.renderer.rules.table_open = (tokens, index, options, _env, renderer) =>
   '<div class="markdown-table-scroll" role="region" aria-label="Markdown 表格" tabindex="0">' + renderer.renderToken(tokens, index, options);
 markdown.renderer.rules.table_close = () => '</table></div>\n';
@@ -40,6 +45,11 @@ export function renderMarkdownDocument(document: MarkdownDocument, resource: (ur
   }
   const visit = (items: typeof tokens): void => {
     for (const item of items) {
+      if (item.type === "visualize") {
+        const value = item.meta!.visualization as Visualization;
+        const source = document.visualizations && Object.hasOwn(document.visualizations, value.path) ? document.visualizations[value.path] : undefined;
+        item.content = visualizationHtml(value, source, resource, language, markdown.utils.escapeHtml);
+      }
       const kind = item.type === "link_open" ? "link" : item.type === "image" ? "image" : undefined;
       if (kind) {
         const attribute = kind === "link" ? "href" : "src", source = String(item.attrGet(attribute) ?? "");

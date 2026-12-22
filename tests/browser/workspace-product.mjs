@@ -37,6 +37,9 @@ const attachment = path.join(images,'history.png');
 fs.writeFileSync(attachment,Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4AQAAAADkzUKKAAAACXBIWXMAABYlAAAWJQFJUiTwAAAAGklEQVR4nO3BMQEAAADCoPVPbQsvoAAAAOBnDogAARwZszIAAAAASUVORK5CYII=','base64'));
 turn.promptImagePaths=[attachment];
 turn.status='completed'; turn.finalResponse='## 已完成\n\n**本机与云端使用同一套前端。**\n\n查看 [项目说明](README.md) 与 [源文件](example.ts#L1)。';
+const chart = path.join(cwd,'chart.html');
+fs.writeFileSync(chart,'<button id="chart">Run</button><script>document.querySelector("#chart").onclick=()=>{document.querySelector("#chart").textContent=window.openai.theme}</script>');
+turn.finalResponse += '\n\n\uE200visualize\uE202'+JSON.stringify({path:chart,mode:'wide'})+'\uE201';
 turn.reasoningItems=[{itemId:'reasoning-1',summary:['**执行方案**\n\n验证浏览器中的结构化内容渲染。'],content:[]}];
 store.saveTurnSnapshot(turnId,task,turn,'workspace:'+task);
 let terminal, device, browser, cloud, issuer, turnServer, cleanupDevice, enrollment, outsideServer;
@@ -101,6 +104,13 @@ try {
     await page.locator('.session-chat-body .session-message').first().waitFor({timeout:15000});
     assert.equal(await page.locator('input[type=password]').count(),0);
     assert((await page.locator('.session-chat-body').innerText()).includes('本机与云端使用同一套前端'));
+    const widget=page.locator('iframe.workspace-visualization.wide');
+    await widget.scrollIntoViewIfNeeded();
+    const button=widget.contentFrame().locator('#chart');
+    await button.click();
+    assert.match(await button.textContent(),/^(light|dark)$/u);
+    assert.equal(await button.evaluate(()=>{try{return !parent.document;}catch(error){return error.name==='SecurityError';}}),true);
+    await page.locator('iframe.workspace-visualization[height]').waitFor();
     for(const [width,height] of [[1280,800],[390,844]]) {
       await page.setViewportSize({width,height}); await capture(page,mode+'-'+width,width,height);
       assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
@@ -132,12 +142,18 @@ try {
       assert(url.searchParams.get('proof'));
       assert.equal(url.hash,'#size=160x80');
       assert.deepEqual([source.width,source.height],[240,120]);
+      const draft=page.locator('.session-composer textarea');
+      await draft.fill('继续输入');
+      await draft.evaluate(input=>input.setSelectionRange(2,2));
+      await thumbnail.locator('img').click();
+      const dialog=page.getByRole('dialog',{name:'图片预览'});
+      assert.equal(await dialog.locator('img').evaluate(image=>image.currentSrc),source.url);
+      if (width===390) await dialog.locator('.session-image-dismiss').click();
+      else await page.keyboard.press('Escape');
+      await dialog.waitFor({state:'hidden',timeout:3000});
+      assert.deepEqual(await draft.evaluate(input=>[document.activeElement===input,input.selectionStart,input.selectionEnd]),[true,2,2]);
+      await draft.fill('');
       if (width===390) {
-        await thumbnail.locator('img').click();
-        const dialog=page.getByRole('dialog',{name:'图片预览'});
-        assert.equal(await dialog.locator('img').evaluate(image=>image.currentSrc),source.url);
-        await dialog.locator('.session-image-dismiss').click();
-        await dialog.waitFor({state:'hidden'});
         await page.getByRole('button',{name:'编辑消息',exact:true}).first().click();
         const editor=page.locator('.session-sent-prompt-edit');
         assert.equal(await editor.locator('img').evaluate(async image=>{await image.decode();return image.currentSrc;}),source.url);

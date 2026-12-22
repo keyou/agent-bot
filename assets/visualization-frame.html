@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<style>
+:root {
+  color-scheme:light dark;
+  --background:light-dark(#fff,#202124);--foreground:light-dark(#24272c,#e5e7eb);
+  --card:var(--background);--popover:var(--card);--card-foreground:var(--foreground);--popover-foreground:var(--foreground);
+  --primary:var(--foreground);--primary-foreground:var(--background);
+  --secondary:light-dark(#edf0f4,#30343a);--secondary-foreground:var(--foreground);
+  --muted:var(--secondary);--muted-foreground:light-dark(#656d79,#a9afbc);
+  --accent:var(--secondary);--accent-foreground:var(--foreground);
+  --border:light-dark(#dce0e6,#42464e);--input:var(--border);--ring:var(--blue);--radius:8px;
+  --blue:light-dark(#3476cb,#82b6fa);--green:light-dark(#168459,#64d6a3);--red:light-dark(#c03e50,#ff878f);
+  --orange:light-dark(#cc721d,#efac62);--purple:light-dark(#8858cb,#b9a0ff);--yellow:light-dark(#bc8b15,#f1ce62);
+  --viz-series-1:var(--blue);--viz-series-2:var(--purple);--viz-series-3:var(--green);
+  --viz-series-4:var(--orange);--viz-series-5:var(--red);--viz-series-6:light-dark(#178f9c,#62cad6);
+  --destructive:var(--red);--font-size-base:14px;--font-size-sm:12px;--font-size-xs:11px;
+  --font-sans:system-ui,sans-serif;--font-mono:ui-monospace,Consolas,monospace;
+  font:var(--font-size-base)/1.5 var(--font-sans);color:var(--foreground);
+}
+*{box-sizing:border-box}
+body{display:flow-root;margin:0;padding:14px;overflow-wrap:anywhere;background:var(--background)}
+h1,h2,h3,h4,p,figure{margin:0}
+h1{font-size:1.285rem}h2{font-size:1.14rem}h3,h4{font-size:1rem}
+h1,h2,h3,h4{font-weight:600;line-height:1.4}
+button,input,select,textarea{min-width:0;max-width:100%;accent-color:var(--blue);font:inherit;color:inherit}
+button,select,input:not([type=range],[type=checkbox],[type=radio]),textarea,.card{border:1px solid var(--border);border-radius:var(--radius);background:var(--card);padding:6px 9px}
+button,select,input[type=range]{cursor:pointer}
+button:hover,.btn-secondary{background:var(--secondary)}
+button.active,.btn-primary{color:var(--primary-foreground);background:var(--primary)}
+button:disabled{opacity:.5;cursor:default}
+.card{padding:12px}.text-muted{color:var(--muted-foreground)}.text-small,small{font-size:var(--font-size-sm)}
+.tabular-nums{font-variant-numeric:tabular-nums}.font-mono,code{font-family:var(--font-mono)}
+.viz-controls,.btn-group,.nav{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.viz-controls>.form-label{flex:1 1 165px;min-width:0;display:grid;gap:5px;color:var(--muted-foreground);font-size:var(--font-size-sm)}
+.form-select,.form-control{width:100%;color:var(--foreground);font-size:13px}
+img,svg,canvas{max-width:100%}table{border-collapse:collapse}td,th{padding:5px 8px;border-bottom:1px solid var(--border)}
+@media(max-width:460px){body{padding:10px}:root{--font-size-base:13px}}
+</style>
+<script>
+(() => {
+  const { port1: port, port2 } = new MessageChannel();
+  let widgetState = null, theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  window.openai = {
+    get theme() { return theme; },
+    get widgetState() { return widgetState; },
+    async setWidgetState(value) {
+      const json = JSON.stringify(value);
+      if (!json || json.length > 16384) throw new Error('Invalid widget state');
+      widgetState = JSON.parse(json);
+      port.postMessage({ state: json });
+    }
+  };
+  port.onmessage = ({data}) => {
+    const globals = {};
+    if (data.theme) {
+      theme = globals.theme = data.theme;
+      document.documentElement.style.colorScheme = theme;
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.classList.toggle('dark', theme === 'dark');
+    }
+    if (data.state && widgetState === null) globals.widgetState = widgetState = JSON.parse(data.state);
+    dispatchEvent(new CustomEvent('openai:set_globals', {detail:{globals}}));
+  };
+  if (parent !== window) parent.postMessage('agentbot-visualization', '*', [port2]);
+  addEventListener('DOMContentLoaded', () => {
+    new ResizeObserver(() => port.postMessage({ height: Math.ceil(document.body.getBoundingClientRect().height) })).observe(document.body);
+  });
+  document.addEventListener('pointerover', event => {
+    const item = event.target.closest('[data-tooltip]');
+    if (item && !item.hasAttribute('title')) item.setAttribute('title', item.dataset.tooltip);
+  });
+})();
+</script>
+</head>
+<body><!--fragment--></body>
+</html>

@@ -1,5 +1,6 @@
 import "./asset-path.js";
 import "./bootstrap.js";
+import "./rendering/visualizations.js";
 import "../web/shared/diagrams.js";
 import "../web/shared/markdown-export.js";
 import "../web/shared/live-markup.js";

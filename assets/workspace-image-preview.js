@@ -1,6 +1,7 @@
 class WorkspaceImagePreview {
-  constructor(dialog) {
+  constructor(dialog,restoreFocus) {
     this.dialog = dialog;
+    this.restoreFocus = restoreFocus;
     this.shade = dialog.querySelector('.session-image-shade');
     this.dismissButton = dialog.querySelector('.session-image-dismiss');
     this.topLayer = typeof dialog.showPopover === 'function';
@@ -34,7 +35,7 @@ class WorkspaceImagePreview {
     const origin = document.createElement('span');
     const style = window.getComputedStyle?.(image);
     this.fit = style?.objectFit;
-    this.restoreFocus = document.activeElement === image;
+    this.imageWasFocused = document.activeElement === image;
     // A streaming Markdown patch must not repurpose this slot for new text.
     origin.dataset.previewKey = 'image-preview-origin';
     origin.setAttribute('aria-hidden','true');
@@ -131,12 +132,12 @@ class WorkspaceImagePreview {
     void motion.finished.then(() => { if (this.motion === motion) this.close(); },() => {});
   }
 
-  close() {
+  close({restoreFocus = true} = {}) {
     if (this.dialog.open) this.dialog.close();
-    if (this.active) this.reset();
+    if (this.active) this.reset(restoreFocus);
   }
 
-  reset() {
+  reset(restoreFocus = true) {
     if (this.topLayer && this.dialog.matches(':popover-open')) this.dialog.hidePopover();
     this.cancelMotion();
     this.pointers.clear();
@@ -144,7 +145,7 @@ class WorkspaceImagePreview {
       this.image.style.removeProperty('transform');
       if (this.origin.parentNode) this.origin.replaceWith(this.image);
       else this.image.remove();
-      if (this.restoreFocus && this.image.isConnected) this.image.focus({preventScroll:true});
+      if (restoreFocus) this.restoreFocus(this.imageWasFocused ? this.image : undefined);
       this.image = this.origin = undefined;
     }
     this.dialog.removeAttribute('data-image-entering');

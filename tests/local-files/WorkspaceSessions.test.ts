@@ -717,6 +717,44 @@ test("opens typed local paths at their Git root or ordinary directory within the
   expect((await f.get(route + "&api=tree")).status).toBe(404);
 });
 
+test("resolves home-relative and absolute file addresses on the authenticated host", async () => {
+  const f = await fixture();
+  const home = path.join(f.root, "mock user"), parent = path.join(home, ".agent-bot", "data");
+  fs.mkdirSync(parent, { recursive: true });
+  const file = path.join(parent, "device.json");
+  fs.writeFileSync(file, '{"fixture":true}');
+  const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
+  try {
+    const resolve = (address: string) => f.post("/directory", { address });
+    const address = "~/.agent-bot/data/device.json";
+    expect((await resolve(address)).status).toBe(401);
+    await f.login();
+    const absolute = await (await resolve(file)).json();
+    expect(absolute).toMatchObject({ path: parent, entry: "device.json" });
+    for (const shorthand of [address, address.replaceAll("/", "\\")]) {
+      const response = await resolve(shorthand);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(absolute);
+    }
+    const preview = await f.get(`/directory?local=${absolute.id}&api=file&entry=device.json`);
+    expect(preview.status).toBe(200);
+    expect((await preview.json()).document).toMatchObject({ kind: "source", text: '{"fixture":true}' });
+    expect(await (await resolve(address + ":2")).json()).toEqual({ ...absolute, hash: "#L2" });
+    expect(await (await resolve(file + "#L2")).json()).toEqual({ ...absolute, hash: "#L2" });
+    fs.writeFileSync(file + "#L2", "literal");
+    expect(await (await resolve(file + "#L2")).json()).toEqual({ ...absolute, entry: "device.json#L2" });
+    const open = (address: string) => f.post("/directory-panel", { task: "task-a", action: "open-path", address });
+    const fromHome = await (await open(address)).json();
+    const directory = fromHome.preview.source;
+    expect(fromHome).toMatchObject({ tabs: [], active: null, directories: [{ path: parent, id: directory }],
+      preview: { entry: "device.json", source: directory } });
+    expect(await (await open(file)).json()).toEqual(fromHome);
+    const scoped = await f.get(`/directory?task=task-a&directory=${directory}&api=file&entry=device.json`);
+    expect((await scoped.json()).document).toMatchObject({ kind: "source", text: '{"fixture":true}' });
+    expect((await resolve("~/.agent-bot/data/missing.json")).status).toBe(404);
+  } finally { homedir.mockRestore(); }
+});
+
 test("recorded directories use the file and Git preview APIs within the authenticated task scope", async () => {
   const f = await fixture();
   const directory = "a".repeat(32), root = path.join(f.root, "other-project");
@@ -887,6 +925,13 @@ test("browses only direct project directories by absolute path, without opening 
   expect((await browse(path.join(parent, "file.txt"))).status).toBe(400);
   expect((await browse("relative")).status).toBe(400);
   expect((await browse(parent, -1)).status).toBe(400);
+  const match = async (query?: string) => (await f.post("/project-directories", {
+    address: path.join(parent, "repo1") + path.sep + "..", includeFiles: true, query,
+  })).json();
+  expect((await match()).entries[0]).toEqual({ name: "..", directory: true, path: f.cwd });
+  expect((await match("FILE")).entries).toEqual([{ name: "file.txt", directory: false, path: path.join(parent, "file.txt") }]);
+  expect((await match("repo100")).entries).toEqual([{ name: "repo100", directory: true, path: path.join(parent, "repo100") }]);
+  expect((await match(".git")).entries).toEqual([]);
   expect(f.controller.controlCreateWorkspaceTask).not.toHaveBeenCalled();
 });
 
@@ -1103,7 +1148,6 @@ test("persists directory panel tabs per task across logins and keeps closed-tab 
   expect((await change({ action: "open-path", address: notes })).status).toBe(401);
   await f.login();
   expect((await change({ action: "open-path", address: notes }, { "x-workspace-csrf": "invalid" })).status).toBe(403);
-  expect((await change({ action: "open-path", address: path.join(notes, "notes.txt") })).status).toBe(400);
   expect((await change({ action: "open-path", address: path.join(parent, ".git") })).status).toBe(403);
   const registered = await (await change({ action: "open-recorded", directory: "a".repeat(32) })).json();
   expect(registered.tabs).toMatchObject([{ path: parent }]);
@@ -1111,6 +1155,9 @@ test("persists directory panel tabs per task across logins and keeps closed-tab 
   expect(opened.tabs.map((tab: { path: string }) => tab.path)).toEqual([parent, notes]);
   const directory: string = opened.active;
   expect(opened.tabs[1].id).toBe(directory);
+  const filePanel = await (await change({ action: "open-path", address: path.join(notes, "notes.txt") + ":1" })).json();
+  expect(filePanel).toEqual({ ...opened, preview: { entry: "notes/notes.txt", source: registered.active, hash: "#L1" } });
+  expect(await panel("task-a")).toEqual(opened);
   expect(await (await change({ action: "open-path", address: notes })).json()).toEqual(opened);
   expect(await (await change({ action: "open-path", address: f.cwd })).json()).toEqual({ ...opened, active: null });
   expect(await (await change({ action: "activate", directory })).json()).toEqual(opened);
@@ -1587,6 +1634,68 @@ test("pages newer turns from the anchor in order through count and byte limits",
   expect((await f.get("/task?task=task-a&after=unused-sibling")).status).toBe(409);
   expect((await f.get("/task?task=task-a&after=other-task")).status).toBe(409);
   expect((await f.get("/task?task=task-a&after=turn-1&before=turn-2")).status).toBe(400);
+});
+
+test("visualize renders a signed standalone interactive fragment only inside the authenticated task sandbox", async () => {
+  const f = await fixture();
+  const turn = f.turn("task-a", "visualization");
+  const entry = path.join(f.cwd, "图表 & data.html").replaceAll("\\", "/");
+  fs.writeFileSync(entry, '<div id="sample"></div><script>document.getElementById("sample").textContent = "ready"</script>');
+  const marker = "\uE200visualize\uE202" + JSON.stringify({ path: entry, title: 'Chart" onload="bad()', mode: "wide" }) + "\uE201";
+  turn.finalResponse = ["Before", marker, "After"].join("\n");
+  f.store.saveTurnSnapshot(turn.turnId, "task-a", turn);
+  await f.login();
+  const { answer } = (await (await f.get("/task?task=task-a")).json()).turns[0];
+  const markup = rendered(answer);
+  const { document } = parseHTML(markup);
+  expect(markup).not.toContain("\uE200");
+  expect(markup).not.toContain("<script");
+  expect([...document.querySelectorAll("p")].map(p => p.textContent)).toEqual(["Before", "After"]);
+  const frame = document.querySelector("iframe.workspace-visualization.wide")!;
+  expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+  expect(frame.hasAttribute("onload")).toBe(false);
+  const url = new URL(frame.getAttribute("src")!, f.base);
+  expect(url.searchParams.get("entry")).toBe(entry);
+  expect(renderMarkdownDocument(answer, url => "/device" + url)).toContain('src="/device/workspace/visualization?');
+  expect((await f.get("/visualization" + url.search, false)).status).toBe(401);
+  const response = await f.get("/visualization" + url.search);
+  expect(response.status).toBe(200);
+  const csp = response.headers.get("content-security-policy");
+  expect(csp).toContain("sandbox allow-scripts");
+  expect(csp).not.toContain("allow-same-origin");
+  expect(csp).toContain("connect-src 'none'");
+  const html = await response.text();
+  expect(html).toContain('document.getElementById("sample")');
+  expect(html).toContain("window.openai");
+  expect(html).not.toContain(entry);
+  for (const [key, value] of [["entry", path.join(f.cwd, "other.html")], ["task", "task-b"], ["proof", "x".repeat(43)]] as const) {
+    const changed = new URL(url);
+    changed.searchParams.set(key, value);
+    expect((await f.get("/visualization" + changed.search)).status).toBe(403);
+  }
+  fs.writeFileSync(entry, Buffer.alloc(1024 * 1024 + 1, 65));
+  expect((await f.get("/visualization" + url.search)).status).toBe(404);
+  fs.unlinkSync(entry);
+  expect(await (await f.get("/visualization" + url.search)).text()).toContain("图表暂时无法预览");
+});
+
+test("visualize keeps examples literal and refuses non-project, non-HTML and untrusted frame sources", async () => {
+  const f = await fixture();
+  const turn = f.turn("task-a", "viz-examples");
+  const marker = (entry: string) => "\uE200visualize\uE202" + JSON.stringify({path: entry}) + "\uE201";
+  const example = marker(path.join(f.cwd, "example.html"));
+  turn.finalResponse = ["~~~text", example, "~~~", "", marker(path.resolve(f.cwd, "..", "outside.html")),
+    marker(path.join(f.cwd, "file.txt")), marker("https://example.com/test.html"), marker("relative.html")].join("\n");
+  f.store.saveTurnSnapshot(turn.turnId, "task-a", turn);
+  await f.login();
+  const { answer } = (await (await f.get("/task?task=task-a")).json()).turns[0];
+  expect(answer.visualizations).toBeUndefined();
+  const { document } = parseHTML(rendered(answer));
+  expect(document.querySelector("pre")?.textContent).toContain(example);
+  expect(document.querySelector("iframe")).toBeNull();
+  expect(document.querySelectorAll(".visualization-unavailable")).toHaveLength(4);
+  expect(renderMarkdownDocument({ kind:"markdown", text:example, context:"file" })).toContain("visualize");
+  expect(renderMarkdownDocument({ kind:"markdown", text:marker("a"), visualizations:{a:"//example.com/workspace/visualization?t"} })).not.toContain("<iframe");
 });
 
 test("renders Mermaid fences in chat answers and progress without interpreting diagram source as HTML", async () => {

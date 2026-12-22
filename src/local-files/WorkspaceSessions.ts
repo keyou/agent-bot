@@ -14,6 +14,8 @@ import type { Duplex } from "node:stream";
 import path from "node:path";
 import MarkdownIt from "markdown-it";
 import type { MarkdownDocument } from "../protocol/WorkspaceContent.js";
+import { enableVisualizations } from "../rendering/Visualization.js";
+import { serveWorkspaceVisualization } from "./WorkspaceVisualization.js";
 import { z } from "zod";
 import { detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
 import { baseChatContextKey } from "../feishu/contextKey.js";
@@ -176,6 +178,7 @@ const instruction = z.discriminatedUnion("action", [
   z.object({ action: z.literal("stop"), task: id, request: key, turn: id }).strict(),
 ]).refine((input) => input.action === "stop" || Boolean(input.text || hasPromptAttachments(input)));
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true });
+enableVisualizations(markdown);
 const validLink = markdown.validateLink.bind(markdown);
 markdown.validateLink = (value) => isFileUrl(value) || /^\/?[a-z]:[\\/]/iu.test(value) || validLink(value);
 const token = () => randomBytes(32).toString("base64url");
@@ -475,6 +478,17 @@ export class WorkspaceSessions implements LocalFileViewerService {
       throw new RequestError(401, "请登录工作台后继续。");
     }
     if (imageRequest) { this.serveImage(request, response, url.searchParams); return; }
+    if (route === "/visualization" && request.method === "GET") {
+      const { task: taskId, entry, proof } = parse(imageQuery.required(), Object.fromEntries(url.searchParams));
+      const task = this.external.get(taskId) ?? this.task(taskId);
+      const target = this.visualizationTarget(task, entry);
+      if (!target || !timingSafeEqual(Buffer.from(proof), Buffer.from(target.proof))) {
+        throw new RequestError(403, "图表链接无效。");
+      }
+      this.headers(response);
+      await serveWorkspaceVisualization(response, target.root, target.relative);
+      return;
+    }
     if (attachmentRequest) { this.serveAttachment(request, response, url.searchParams); return; }
     if (directoryRequest) {
       const { directory, task, root } = await this.resolveDirectory(grant, url);
@@ -540,10 +554,13 @@ export class WorkspaceSessions implements LocalFileViewerService {
       return;
     }
     if (route === "/project-directories" && request.method === "POST") {
-      const { address, page } = parse(z.object({ address: imageEntry, page: z.int().nonnegative().default(0) }).strict(),
+      const { address, page, includeFiles, query } = parse(z.object({
+        address: imageEntry, page: z.int().nonnegative().default(0),
+        includeFiles: z.boolean().optional(), query: imageEntry.optional(),
+      }).strict(),
         await this.body(request, 24_640));
       try {
-        const result = await listProjectDirectories(address, page);
+        const result = await listProjectDirectories(address, page, { includeFiles, query });
         if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
         this.json(response, 200, result);
       } catch (error) {
@@ -576,7 +593,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
           state.roots[directory] = root;
           this.backend(task).store.setTaskMetadata(task, directoryPanelKind, directoryPanelKey, JSON.stringify(state));
         }
-        this.json(response, 200, { ...this.describeDirectory(directory, root), entry });
+        this.json(response, 200, { ...this.describeDirectory(directory, root), entry, hash: resolved.hash });
         return;
       }
       const directory = createHmac("sha256", grant.csrf).update(fingerprint).digest("hex").slice(0, 32);
@@ -584,7 +601,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       grant.directories.delete(directory);
       grant.directories.set(directory, root);
       if (grant.directories.size > 128) grant.directories.delete(grant.directories.keys().next().value!);
-      this.json(response, 200, { ...this.describeDirectory(directory, root), entry });
+      this.json(response, 200, { ...this.describeDirectory(directory, root), entry, hash: resolved.hash });
       return;
     }
     if (route === "/logout" && request.method === "POST") {
@@ -1177,17 +1194,20 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private async updateDirectoryPanel(grant: Grant, input: z.infer<typeof directoryPanelCommand>) {
     const task = await this.viewTask(input.task);
     let opened: { id: string; root: string } | undefined;
+    let preview: { entry: string; source?: string; hash?: string } | undefined;
     if (input.action === "open-path" || input.action === "open-recorded") {
       const address = input.action === "open-path" ? input.address.trim() : this.directoryRoot(grant, input.directory, input.task);
       if (!address) throw new RequestError(404, "该目录未登记在当前任务中。");
       try {
-        const { root } = await resolveWorkspaceDirectoryAddress(address, { directoryOnly: true });
+        const { root, entry, hash } = await resolveWorkspaceDirectoryAddress(address,
+          input.action === "open-path" ? { keepDirectory: true } : { directoryOnly: true });
         const primary = this.project(task).root;
         const canonicalPrimary = primary
           ? await resolveWorkspaceDirectoryAddress(primary, { directoryOnly: true }).then(({ root }) => root, () => primary) : undefined;
         if (!canonicalPrimary || directoryFingerprint(canonicalPrimary) !== directoryFingerprint(root)) {
           opened = { id: directoryKey(root), root };
         }
+        if (entry) preview = { entry, source: opened?.id, hash };
       } catch (error) {
         if (error instanceof WorkspaceError) throw new RequestError(error.status, error.message);
         throw error;
@@ -1195,7 +1215,10 @@ export class WorkspaceSessions implements LocalFileViewerService {
     }
     if (grant.signal.aborted || !this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
     const state = this.readDirectoryPanel(input.task);
-    if (input.action === "activate") {
+    if (preview) {
+      // Retain the preview scope across reloads without opening or switching a tree tab.
+      if (opened) state.roots[opened.id] = opened.root;
+    } else if (input.action === "activate") {
       if (input.directory && !state.tabs.includes(input.directory)) throw new RequestError(404, "该目录标签已关闭。");
       state.active = input.directory;
     } else if (input.action === "close") {
@@ -1215,7 +1238,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
       state.active = null;
     }
     this.backend(input.task).store.setTaskMetadata(input.task, directoryPanelKind, directoryPanelKey, JSON.stringify(state));
-    return this.describeDirectoryPanel(input.task, state);
+    const panel = this.describeDirectoryPanel(input.task, state);
+    return preview ? { ...panel, preview } : panel;
   }
   private eligible(task: SessionRecord): boolean {
     return task.runtimeKind === "codex" || (task.runtimeKind === undefined && this.options.isAppServer?.(task.agentName) === true);
@@ -1992,6 +2016,19 @@ export class WorkspaceSessions implements LocalFileViewerService {
       throw error;
     }
   }
+  private visualizationTarget(task: SessionRecord, entry: string) {
+    if (!imageEntry.safeParse(entry).success || !path.isAbsolute(entry) || /^[\\/]{2}/u.test(entry)
+      || !/\.html?$/iu.test(entry) || entry.split(/[\\/]/u).includes("..")) return;
+    const roots = [task.cwd, ...Object.values(this.readDirectoryPanel(task.localSessionId).roots)];
+    for (const root of roots) {
+      if (!root || !path.isAbsolute(root)) continue;
+      const relative = this.relativeWorkspaceEntry(root, entry);
+      if (!relative) continue;
+      const proof = createHmac("sha256", this.imageSecret)
+        .update(JSON.stringify(["visualize", task.localSessionId, root, entry])).digest("base64url");
+      return { root, relative, proof };
+    }
+  }
   private render(task: SessionRecord, text: string, short = false): MarkdownDocument {
     const cacheKey = hash(`${task.localSessionId}\0${task.cwd}\0${short}\0${text}`), cached = this.rendered.get(cacheKey);
     if (cached && (!cached.fileOrigin || cached.fileOrigin === this.mount.publicOrigin)) return cached.document;
@@ -2046,6 +2083,14 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const attributes = (kind: "link" | "image") => Object.fromEntries(tracked.filter(item => item.kind === kind)
       .map(({ token, source }) => [source, token.type === "text" ? null : Object.fromEntries((token.attrs ?? []).map(([name, value]) => [name, String(value)]))]));
     const result: MarkdownDocument = { kind: "markdown", text, short, references: { link: attributes("link"), image: attributes("image") } };
+    if (!short) for (const token of tokens) {
+      if (token.type !== "visualize") continue;
+      const entry = token.content;
+      const target = this.visualizationTarget(task, entry);
+      if (!target) continue;
+      const params = new URLSearchParams({ task: task.localSessionId, entry, proof: target.proof });
+      (result.visualizations ??= {})[entry] = this.base.pathname + "/visualization?" + params;
+    }
     if (this.rendered.size >= 48) this.rendered.delete(this.rendered.keys().next().value!);
     this.rendered.set(cacheKey, { document: result, fileOrigin: fileLinks.size ? this.mount.publicOrigin : undefined });
     return result;

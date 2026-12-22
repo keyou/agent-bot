@@ -1461,6 +1461,10 @@ import { FilePreview } from "./file-preview.js";
       };
       return form;
     }
+    focusComposer(fallback) {
+      const available = !this.composer.hidden && !this.input.disabled && this.input.checkVisibility?.() !== false;
+      (available ? this.input : fallback)?.focus({preventScroll:true});
+    }
     openNewTask(restored,{showChat = true} = {}) {
       if (!this.csrf) return;
       this.agentClone = undefined;
@@ -1480,8 +1484,8 @@ import { FilePreview } from "./file-preview.js";
       this.input.value = draft.text; this.noticeImages(''); this.updateDraftView();
       if (showChat) {
         this.app.navigate(() => { this.app.selectPane('chat'); this.app.applyLayout(); });
-        this.input.focus();
       } else this.app.applyLayout();
+      if (showChat || !document.activeElement || document.activeElement === document.body) this.focusComposer();
       if (draft.agents) return;
       const grant = this.csrf;
       void this.fetch('/task-agents').then(data => {
@@ -2079,8 +2083,10 @@ import { FilePreview } from "./file-preview.js";
     }
     async choose(taskId, nav = {}) {
       if (this.newDraft && this.newDraft !== nav.sentDraft) this.leaveDraft();
-      if (!this.csrf || !taskId || this.task?.id === taskId && !nav.history && !this.selecting) {
-        if (this.task?.id === taskId) this.app.navigate(() => this.app.selectPane('chat'),true);
+      if (!this.csrf || !taskId) return;
+      if (this.task?.id === taskId && !nav.history && !this.selecting) {
+        this.app.navigate(() => this.app.selectPane('chat'),true);
+        this.focusComposer();
         return;
       }
       if (this.task?.id !== taskId) { this.closeSentPromptEdit(); this.agentClone = undefined; this.app.annotations?.cancel(); }
@@ -2102,12 +2108,16 @@ import { FilePreview } from "./file-preview.js";
       const draftFiles = this.restoreDraftFiles(taskId);
       this.syncStashes(taskId,undefined,{refresh:true});
       this.updateComposer();
+      const origin = nav.initial ? document.body : document.activeElement;
       const show = data => {
+        // Keep focus if the user moved to another control while the task was loading.
+        const active = document.activeElement;
+        const focus = !active || active === document.body || active === origin || active.dataset?.sessionTask === taskId;
         this.app.activateTaskPanel(data.task,nav,() => {
           this.clearChatMotion();
           if (nav.sentDraft && this.newDraft === nav.sentDraft) this.leaveDraft(true);
           if (this.task?.id !== data.task.id) this.app.scrollbars.resetChatScroll(this.body);
-          this.imageViewer?.close();
+          this.imageViewer?.close({restoreFocus:false});
           this.fileDialog?.close();
           this.imageNotice.hidden = true;
           this.task = {...data.task}; this.updateHead(data.head,data.headStatus,data.execution);
@@ -2126,7 +2136,7 @@ import { FilePreview } from "./file-preview.js";
           const project = this.projects.get(this.task.project.id);
           if (project && !project.node.open) project.node.open = true;
         });
-        if (!nav.history && !nav.initial && !this.left.clientHeight) this.chatTitle.focus({preventScroll:true});
+        if (focus) this.focusComposer();
         opened = true;
       };
       void draftFiles.then(() => {
@@ -2604,7 +2614,7 @@ import { FilePreview } from "./file-preview.js";
       const dismiss = iconButton('关闭图片预览','M6 6l12 12M18 6 6 18','session-image-dismiss',null);
       dismiss.autofocus = true; dismiss.setAttribute('aria-keyshortcuts','Escape');
       dialog.append(make('div','session-image-shade'),dismiss);
-      this.imageViewer = new WorkspaceImagePreview(dialog);
+      this.imageViewer = new WorkspaceImagePreview(dialog,fallback => this.focusComposer(fallback));
       dialog.addEventListener('close',() => this.pet?.invalidate());
       dialog.addEventListener('load',({target}) => {
         if (target !== this.imageViewer.image) return;
@@ -4852,7 +4862,7 @@ import { FilePreview } from "./file-preview.js";
       this.draftAttachmentPreviews.clear();
     }
     clearImageInteractions() {
-      this.imageViewer?.close();
+      this.imageViewer?.close({restoreFocus:false});
       this.fileDialog?.close();
       this.chat.ondragover = this.chat.ondragleave = this.chat.ondragend = this.chat.ondrop = null;
     }
@@ -5715,7 +5725,6 @@ import { FilePreview } from "./file-preview.js";
         const images = this.images(task).map(item => item.src ? draftAttachment(item.file,{id:item.id}) : {...item});
         if (images.length) this.replaceImages(id,images);
         await this.choose(id);
-        if (this.task?.id === id && !this.newDraft) this.input.focus({preventScroll:true});
       } catch (error) {
         if (current()) lock.note = error.message || '创建分支失败，请重试。';
       } finally {

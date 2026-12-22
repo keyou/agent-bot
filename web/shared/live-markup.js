@@ -40,6 +40,7 @@
     const preserveOpen = current.tagName === "DETAILS";
     for (const attribute of Array.from(current.attributes)) {
       if (preserveOpen && attribute.name === "open") continue;
+      if (attribute.name === "height" && current.tagName === "IFRAME" && current.classList.contains("workspace-visualization")) continue;
       if (!next.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
     }
     for (const attribute of Array.from(next.attributes)) {

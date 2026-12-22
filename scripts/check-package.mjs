@@ -43,6 +43,7 @@ const requiredFiles = [
   "assets/feishu-logo.png",
   "assets/workspace.js",
   "assets/workspace-sessions.js",
+  "assets/visualization-frame.html",
   "assets/workspace-drafts.js",
   "assets/workspace-image-preview.js",
   "assets/file-preview.js",

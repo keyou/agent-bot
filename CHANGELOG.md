@@ -6,6 +6,13 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Use `agentbot login` to sign in and link the computer to the approved account, and `agentbot logout` to revoke access and sign out. Running hosts apply login, logout and device server changes immediately without restarting or interrupting tasks. These replace the separate device pairing and local key removal commands. Older device credentials can be replaced by signing in again.
+- Refresh the AgentKaka sign-in and registration page, put online computers first, and separate device, security, profile and invitation views. The account and administrator pages now use the Workspace light and dark themes.
+- Browse folders by clicking path segments in Workspace. Type `../`, a home-relative path or an absolute path to find files as you type. Preview a file without switching directory tabs.
+- Display interactive visualizations in Workspace chat, restore the message box focus after closing an image, and highlight each file, folder or terminal tab together with its close button.
+- Fix Reset and folded history for imported turns, including histories with a cancelled turn.
+- Keep cache identities separate across Codex threads and Providers. Handle context compaction on third-party routes and restore verified subagent messages without rewriting the original history.
+
 ## [0.1.29-alpha.4] - 2026-12-21
 
 - Sign in and out of the online account from the local Workspace menu without changing device registration. Local sign-in and CLI enrollment default to `https://agentkaka.com` and support a custom `connection.server`.
