@@ -13956,6 +13956,39 @@ describe("ProxySessionController", () => {
     expect(reset).toMatchObject({ lastTurnId: "turn_old", lastTurnStatus: "completed" });
   });
 
+  test("resets to a completed shared Workspace turn before a cancelled import without accepting unrelated turns", async () => {
+    const { controller, runtime, store } = fixture();
+    await controller.onMessage(groupMessage("origin", "/new Imported"));
+    const sessionId = store.getUserContext("chat_id:origin")!.currentSessionId!;
+    const task = store.getSession(sessionId)!;
+    store.createSession({ localSessionId: "other", contextKey: "workspace:other", agentName: task.agentName, status: "ready", cwd: task.cwd });
+    const turns = ["earlier", "target", "cancelled", "unrelated"].map((turnId, index) => ({
+      turnId, updatedAt: new Date(100 + index).toISOString(),
+      snapshot: { turnId, sessionId: "other", startedAt: 100 + index, status: turnId === "cancelled" ? "cancelled" : "completed" },
+    }));
+    store.importCompletedTurnHistory({ localSessionId: "other", contextKey: "workspace:other", agentName: task.agentName,
+      remoteSessionId: "original-thread", turns });
+    store.importCompletedTurnHistory({ localSessionId: sessionId, contextKey: task.contextKey, agentName: task.agentName,
+      remoteSessionId: task.remoteSessionId!, workspacePage: {}, turns: turns.slice(0, 3) });
+    store.saveTurnSnapshot("latest", sessionId, { turnId: "latest", sessionId, status: "failed", startedAt: 200 }, task.contextKey);
+    store.saveTurnParent("latest", sessionId, "cancelled");
+    store.updateRuntimeSession(sessionId, { lastTurnId: "latest", lastTurnStatus: "failed" });
+    expect(store.workspaceTurnPage(sessionId, "latest").ids).toEqual(["latest", "cancelled", "target", "earlier"]);
+
+    const reset = (turn: string) => controller.controlResetTaskToTurn(sessionId, turn, { quiet: true });
+    await expect(reset("cancelled")).rejects.toThrow("已成功完成");
+    await expect(reset("unrelated")).rejects.toThrow("不属于当前任务");
+    expect(runtime.forkSession).not.toHaveBeenCalled();
+    await expect(reset("target")).resolves.toMatchObject({ localSessionId: sessionId, lastTurnId: "target", lastTurnStatus: "completed" });
+    expect(runtime.forkSession).toHaveBeenCalledWith(expect.objectContaining({
+      localSessionId: sessionId, remoteSessionId: "original-thread", lastTurnId: "target",
+    }));
+    expect(store.workspaceTurnPage(sessionId, "target").ids).toEqual(["target", "earlier"]);
+    expect(store.workspaceRemovedTurns(sessionId, "target")).toMatchObject([
+      { anchor: "target", ids: ["cancelled", "latest"] },
+    ]);
+  });
+
   test.each([false, true])("edits a historical Workspace prompt in the same task with first turn=%s", async (first) => {
     const { controller, runtime, store } = fixture();
     await controller.onMessage(groupMessage("origin", "/new Editable"));

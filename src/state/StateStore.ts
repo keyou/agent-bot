@@ -1621,9 +1621,11 @@ export class StateStore {
         previousHead: string | null; legacy: number; previousRemote: string | null }>;
     if (!resets.length) return [];
     const claimed = new Set(this.workspaceTurnChain(localSessionId, head));
-    const parent = this.db.prepare(`SELECT p.parent_turn_id FROM turn_parent_links p
-      JOIN turn_snapshots s ON s.turn_id = p.turn_id AND s.local_session_id = p.local_session_id
-      WHERE p.local_session_id = ? AND p.turn_id = ?`).pluck();
+    // Shared snapshots use the importing task's links, just as in workspaceTurnChain.
+    const parent = this.db.prepare(`SELECT coalesce(w.value, p.parent_turn_id) FROM turn_snapshots s
+      LEFT JOIN task_metadata w ON w.local_session_id = @task AND w.kind = 'workspace-app-parent' AND w.key = s.turn_id
+      LEFT JOIN turn_parent_links p ON p.turn_id = s.turn_id AND p.local_session_id = s.local_session_id
+      WHERE s.turn_id = @turn AND (w.value IS NOT NULL OR p.local_session_id = @task)`).pluck();
     // Older resets recorded the original runtime session but not its last turn.
     const legacyHead = this.db.prepare(`SELECT r.turn_id FROM turn_runtime_origins r
       JOIN turn_snapshots s ON s.turn_id = r.turn_id AND s.local_session_id = r.local_session_id
@@ -1645,7 +1647,7 @@ export class StateStore {
       const ids: string[] = [];
       const seen = new Set<string>();
       while (id && id !== anchor && !claimed.has(id) && !seen.has(id)) {
-        const next = parent.get(localSessionId, id) as string | null | undefined;
+        const next = parent.get({ task: localSessionId, turn: id }) as string | null | undefined;
         if (next === undefined) break;
         ids.push(id);
         seen.add(id);

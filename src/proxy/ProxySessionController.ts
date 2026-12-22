@@ -7091,10 +7091,13 @@ export class ProxySessionController {
       throw new Error("当前任务不是可 Reset 的 App Server 任务。");
     }
 
-    const snapshot = turnId && (workspaceEditRequest || this.store.listTaskTurnGraphIndex(current.localSessionId)
-      .some((turn) => turn.turnId === turnId)) ? this.store.getTurnPromptSummary(turnId) : undefined;
+    const snapshot = turnId ? this.store.getTurnPromptSummary(turnId) : undefined;
     if (turnId && (!snapshot?.status || (workspaceEditRequest ? !isTerminalTurnStatus(snapshot.status) : snapshot.status !== "completed"))) {
       throw new Error(workspaceEditRequest ? "上一轮尚未结束，无法从该轮之后重发。" : "只能将当前任务 Reset 到已成功完成的轮次。");
+    }
+    // Shared turns imported by Workspace can precede a cancelled turn in the completed-only graph.
+    if (turnId && !workspaceEditRequest && !this.store.hasTaskHistoryTurn(current.localSessionId, turnId)) {
+      throw new Error("该轮次不属于当前任务的历史，无法 Reset。");
     }
     if (turnId && current.lastTurnId === turnId && current.lastTurnStatus === "completed") {
       if (announce) await this.outbound.sendText(contextKey, "当前任务已经处于本轮完成后的对话状态，无需 Reset。");
