@@ -3,6 +3,7 @@ import { generateKeyPairSync, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import syncFs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 import { exportJWK, importJWK, SignJWT, type JWK } from "jose";
 import { z } from "zod";
@@ -10,10 +11,21 @@ import { devicePublicKeySchema } from "../cloud/DeviceProof.js";
 import { requireSecureUrl } from "../cloud/HttpSecurity.js";
 import { cloudIdentitySchema, type CloudIdentity } from "../protocol/CloudIdentity.js";
 
-const credentialSchema = z.object({ version: z.literal(2), origin: z.string().url(), server: cloudIdentitySchema, deviceId: z.uuid(), accountId: z.uuid(),
+const legacyCredentialSchema = z.object({ version: z.literal(1), origin: z.string().url(), deviceId: z.uuid(), accountId: z.uuid(),
   profileId: z.string().min(1), name: z.string(), publicKey: devicePublicKeySchema, protectedKey: z.string().min(1),
   protection: z.enum(["windows-dpapi", "posix-owner"]) }).strict();
+const credentialSchema = legacyCredentialSchema.extend({ version: z.literal(2), server: cloudIdentitySchema });
+const storedCredentialSchema = z.discriminatedUnion("version", [legacyCredentialSchema, credentialSchema]);
+export type StoredDeviceCredential = z.infer<typeof storedCredentialSchema>;
 export type DeviceCredential = z.infer<typeof credentialSchema>;
+export class LegacyDeviceCredentialError extends Error {
+  constructor() { super("This device uses an older login format. Run agentbot login to authorize it again."); }
+}
+
+function parseCredential(contents: string): StoredDeviceCredential {
+  try { return storedCredentialSchema.parse(JSON.parse(contents)); }
+  catch { throw new Error("Unrecognized device credential format. The local login was preserved."); }
+}
 
 async function dpapi(input: Buffer, decrypt: boolean): Promise<Buffer> {
   const operation = decrypt ? "Unprotect" : "Protect";
@@ -50,21 +62,32 @@ export class DeviceCredentialStore {
     try { await fs.access(this.filename); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
   }
   async load(): Promise<{ credential: DeviceCredential; key: Awaited<ReturnType<typeof importJWK>> }> {
+    const credential = await this.read();
+    if (credential.version === 1) throw new LegacyDeviceCredentialError();
+    return { credential, key: await this.unlock(credential) };
+  }
+  async loadForAccountCommand() {
+    const credential = await this.read();
+    return { credential, key: await this.unlock(credential) };
+  }
+  private async read(): Promise<StoredDeviceCredential> {
     await this.checkDirectory();
     const stat = await fs.lstat(this.filename);
     if (!stat.isFile()) throw new Error("Device credential must be a regular file.");
     if (process.platform !== "win32" && ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.())) throw new Error("Device credential must be owned by the current user with mode 0600.");
-    const credential = credentialSchema.parse(JSON.parse(await fs.readFile(this.filename, "utf8")));
+    return parseCredential(await fs.readFile(this.filename, "utf8"));
+  }
+  private async unlock(credential: StoredDeviceCredential) {
     const encrypted = Buffer.from(credential.protectedKey, "base64");
     if ((process.platform === "win32") !== (credential.protection === "windows-dpapi")) throw new Error("Device key protection does not match this operating system.");
     const bytes = credential.protection === "windows-dpapi" ? await dpapi(encrypted, true) : encrypted;
     try {
       const jwk = JSON.parse(bytes.toString("utf8")) as JWK;
       if (jwk.x !== credential.publicKey.x || jwk.y !== credential.publicKey.y || jwk.crv !== "P-256" || jwk.kty !== "EC" || !jwk.d) throw new Error("Device key does not match its registration.");
-      return { credential, key: await importJWK(jwk, "ES256") };
+      return await importJWK(jwk, "ES256");
     } finally { bytes.fill(0); }
   }
-  async save(input: Omit<DeviceCredential, "version" | "protectedKey" | "protection">, key: Awaited<ReturnType<typeof importJWK>>, development = false, previous?: DeviceCredential): Promise<void> {
+  async save(input: Omit<DeviceCredential, "version" | "protectedKey" | "protection">, key: Awaited<ReturnType<typeof importJWK>>, development = false, previous?: StoredDeviceCredential): Promise<void> {
     requireSecureUrl(input.origin, development);
     const directory = path.dirname(this.filename);
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
@@ -103,7 +126,7 @@ export class DeviceCredentialStore {
       return updated;
     });
   }
-  async remove(expected: DeviceCredential): Promise<boolean> {
+  async remove(expected: StoredDeviceCredential): Promise<boolean> {
     await this.checkDirectory();
     return this.mutate(() => {
       if (!this.matches(expected)) return false;
@@ -111,28 +134,15 @@ export class DeviceCredentialStore {
       return true;
     });
   }
-  async isCurrent(expected: DeviceCredential): Promise<boolean> {
+  async isCurrent(expected: StoredDeviceCredential): Promise<boolean> {
     await this.checkDirectory();
     return this.mutate(() => this.matches(expected));
   }
-  private matches(expected: DeviceCredential): boolean {
-    let current: DeviceCredential;
+  private matches(expected: StoredDeviceCredential): boolean {
     try {
       if (!syncFs.lstatSync(this.filename).isFile()) throw new Error("Device credential must be a regular file.");
-      current = credentialSchema.parse(JSON.parse(syncFs.readFileSync(this.filename, "utf8")));
+      return isDeepStrictEqual(parseCredential(syncFs.readFileSync(this.filename, "utf8")), expected);
     } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
-    return current.origin === expected.origin && JSON.stringify(current.server) === JSON.stringify(expected.server)
-      && current.deviceId === expected.deviceId && current.accountId === expected.accountId
-      && current.profileId === expected.profileId && current.publicKey.x === expected.publicKey.x && current.publicKey.y === expected.publicKey.y
-      && current.protectedKey === expected.protectedKey;
-  }
-  async clear(): Promise<void> {
-    if (!await this.exists()) return;
-    await this.checkDirectory();
-    this.mutate(() => {
-      try { syncFs.unlinkSync(this.filename); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    });
   }
   private mutate<T>(operation: () => T): T {
     // SQLite serializes CLI/worker file mutations and releases the lock if a process crashes.

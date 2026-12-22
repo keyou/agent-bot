@@ -371,7 +371,11 @@ Agent Bot 内部保留本地路由键以关联飞书卡片和投递状态，但�
 
 ### 保留历史的 Provider 切换
 
-Codex 的底层 `openai` 连接与任务实际选择的 Provider 可能不同。对支持的第三方 Responses 请求，运行时通过线程级 `openai_base_url` 设置随机回环路由，校验底层 Provider 和模型，但只保存逻辑 Provider。重连时重建路由，任务内不保存代理地址或密钥。切回 OpenAI 时不再覆盖地址。原生认证头和私有推理状态不跨 Provider 传递。详见[路由设计](plans/2026-12-21-codex-provider-routing.md)。
+Codex 的底层 `openai` 连接与任务实际选择的 Provider 可能不同。对支持的第三方 Responses 请求，运行时通过线程级 `openai_base_url` 设置随机回环路由，校验底层 Provider 和模型，但只保存逻辑 Provider。重连时重建路由，任务内不保存代理地址或密钥。原生认证头和私有推理状态不跨 Provider 传递。
+
+第三方请求使用按任务、线程和 Provider 地址隔离的匿名会话标识。未声明远程压缩 v2 的 Provider 由当前模型生成摘要。Agent Bot 将加密摘要交给 Codex 保存，并在后续请求中还原。
+
+OpenAI 默认直连。恢复线程或切换 Provider 时，如果最近一次压缩使用了本地摘要，或 `agent_message` 中误标为加密的内容与子线程 `collaboration.send_message` 记录的发送方、接收方和正文完全一致，运行时会为使用默认 OpenAI 接口的线程建立独立的 HTTP 回环路由。路由仅处理发出的请求副本，原生认证信息仅转发到账号类型对应的固定 HTTPS 地址，禁止重定向。详见[路由设计](plans/2026-12-21-codex-provider-routing.md)。
 
 已有历史的任务切换只使用现有线程 ID，不隐式调用 thread/start、thread/fork，不改写历史、不制造轮次。确认没有继承历史或 Goal 的空任务可使用 thread/start 创建指定 Provider/模型的底层线程，保存前再次读取元信息和一条 Turn 摘要验证。运行时向持久化回调传递被替换的空线程 ID；控制器独立核对已保存 ID、本地任务标识，以及不存在提交尝试、最后轮次和 Fork 来源后，原子保存新远端 ID 和运行设置。创建或持久化失败只释放候选线程订阅并保留原会话，成功后再释放原空线程订阅。设置专用加载不依赖旧 Provider 的恢复成功，但执行前仍必须验证恢复结果。thread/unsubscribe 是订阅操作，不代表已卸载，也不能据此断言其他客户端占用；notSubscribed 按幂等结果处理，超时必须恢复验证而非报告成功。失败回退在同一线程验证原 Provider/模型，不写入或回退 Agent 默认值。异步持久化期间断线会保留下一次请求前重新验证的标记。切设置不会偷偷发送模型 Prompt 测连，配置成功不等于端点认证或服务可用。
 

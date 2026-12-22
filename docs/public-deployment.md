@@ -52,11 +52,11 @@ init 生成默认 settings.json、独立密钥和配置，不启动长期服务�
 
 让各域名解析到服务器，再执行 validate、up 和 check。各入口共用账号、设备和在线连接，浏览器在新的主机名上需要单独登录。Cloud 对每个入口独立校验 Host 和请求来源。管理站点必须使用其他主机名。启用 OIDC 时，在身份服务登记各入口的 /auth/callback。自动签发模式支持一个 IP 和多个域名。自备证书必须覆盖所有入口。
 
-**设备协议升级**。客户端与服务端一同升级。旧版设备凭据不再适用。确认旧注册已删除或撤销后，在对应本机 Profile 运行 `agentbot device unlink`，再用 `agentbot login --server https://workspace.example.com` 重新授权一次。部署器不会自动删除设备。
+**设备协议升级**。客户端与服务端一同升级。使用旧版设备凭据的本机 Profile 直接运行 `agentbot login --server https://workspace.example.com` 重新授权。登录成功后会自动绑定当前账号，再尝试撤销同一地址的旧注册。如果更换了服务器地址或无法确认撤销，请按命令行提示检查旧服务器的设备列表。
 
 **后续换地址**。Cloud 把服务器身份密钥保存在 cloud.sqlite 中，迁移时必须连同数据库和配套密钥一起保留。新设备授权时记录该身份及服务器签名的入口列表，重连后更新。先添加新入口，保留至少一个设备已知的入口，待设备上线后再移除旧地址。单纯变更域名的 DNS 指向时保持同一域名和有效的 HTTPS 证书即可。使用内置 TURN 时同步更新公网地址及中继地址。
 
-如果设备离线期间所有已知入口都已下线，运行 `agentbot device set-server --server https://work.example.net`。客户端会验证服务器身份及原有授权，验证通过后只更新地址并安排安全重启。身份不符或授权失效时不写入。可用 `agentbot device status` 在线检查。
+如果设备离线期间所有已知入口都已下线，运行 `agentbot device set-server --server https://work.example.net`。客户端会验证服务器身份及原有授权，验证通过后更新地址，运行中的服务会立即重新连接，无需重启。身份不符或授权失效时不写入。可用 `agentbot device status` 在线检查。
 
 ## Caddy 自动申请和续期 HTTPS
 

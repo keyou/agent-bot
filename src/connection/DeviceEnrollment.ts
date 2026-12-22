@@ -2,7 +2,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { randomBytes, createHash } from "node:crypto";
 import { importJWK, calculateJwkThumbprint } from "jose";
 import { z } from "zod";
-import { DeviceCredentialStore, generateDeviceKey, signDeviceProof, type DeviceCredential } from "./DeviceCredentialStore.js";
+import { DeviceCredentialStore, generateDeviceKey, signDeviceProof } from "./DeviceCredentialStore.js";
+import { revokeDeviceRegistration } from "./DeviceLogout.js";
 import { HttpError, requireSecureUrl } from "../cloud/HttpSecurity.js";
 import { NativeLoginCallback } from "./NativeLoginCallback.js";
 import { deviceChallenge, verifyDeviceCredential } from "./DeviceStatus.js";
@@ -21,20 +22,20 @@ const pollSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("expired_token") }).strict(),
   z.object({ status: z.literal("authorized"), device: registrationSchema, account: accountSchema }).strict(),
 ]);
-export interface DeviceLoginResult { deviceId: string; accountId: string; accountName: string }
+export interface DeviceLoginResult { deviceId: string; accountId: string; accountName: string; warning?: string }
 export interface DeviceEnrollmentOptions {
   origin: string; profileId: string; name: string; credentials: DeviceCredentialStore; development?: boolean; signal?: AbortSignal;
   onVerification(value: { url: string; requestId: string; thumbprint: string; expiresAt: number }): void | Promise<void>;
 }
 export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<DeviceLoginResult> {
   const origin = requireSecureUrl(options.origin, options.development).origin;
-  let previous: DeviceCredential | undefined;
-  if (await options.credentials.exists()) {
-    const identity = await options.credentials.load();
-    const status = await verifyDeviceCredential(identity, { development: options.development, signal: options.signal });
-    if (status.valid === null) throw new Error("Existing device authorization could not be verified. Use device status to diagnose it, or device unlink to explicitly remove the local credential.");
-    if (!isDeviceCredentialInvalidated(status.status)) throw new Error("This Profile still has a device registration. Use device status to inspect it or logout before changing accounts.");
-    previous = identity.credential;
+  const previous = await options.credentials.exists() ? await options.credentials.loadForAccountCommand() : undefined;
+  if (previous?.credential.version === 2) {
+    const status = await verifyDeviceCredential({ credential: previous.credential, key: previous.key },
+      { development: options.development, signal: options.signal });
+    if (status.valid === null) throw new Error("Could not verify your current login. Run agentbot device status to diagnose it. Your login was preserved.");
+    if (status.status === "account_disabled") throw new Error("This account is disabled. Run agentbot logout before signing in to another account.");
+    if (!isDeviceCredentialInvalidated(status.status)) throw new Error("Already signed in. Run agentbot logout before changing accounts or servers.");
   }
   const keys = generateDeviceKey(), key = await importJWK(keys.privateKey, "ES256", { extractable: true });
   const thumbprint = await calculateJwkThumbprint(keys.publicKey);
@@ -55,7 +56,7 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
   const persist = (device: z.infer<typeof registrationSchema>, account: z.infer<typeof accountSchema>): Promise<DeviceLoginResult> => {
     if (device.profileId !== options.profileId || device.accountId !== account.id) throw new Error("Device registration identity mismatch.");
     return saving ??= options.credentials.save({ origin, server, deviceId: device.id, accountId: device.accountId, profileId: device.profileId, name: options.name,
-      publicKey: keys.publicKey as { kty: "EC"; crv: "P-256"; x: string; y: string } }, key, options.development, previous)
+      publicKey: keys.publicKey as { kty: "EC"; crv: "P-256"; x: string; y: string } }, key, options.development, previous?.credential)
       .then(() => ({ deviceId: device.id, accountId: device.accountId, accountName: account.name }));
   };
   const callback = new NativeLoginCallback({ origin, state, name: options.name, exchange: async code => {
@@ -71,6 +72,7 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
   } });
   const cancelCallback = () => callback.cancel(new Error("Device login cancelled or timed out."));
   lifetime.addEventListener("abort", cancelCallback, { once: true });
+  let result: DeviceLoginResult;
   try {
     lifetime.throwIfAborted();
     redirectUri = await callback.start();
@@ -101,7 +103,7 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
         return persist(device, account);
       }
     })();
-    return await Promise.race([polling, callback.result]);
+    result = await Promise.race([polling, callback.result]);
   } catch (error) {
     if (started) {
       try {
@@ -117,4 +119,13 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
     callback.cancel(new Error("Device login finished."));
     await Promise.allSettled(polling ? [polling] : []); await callback.close();
   }
+  // Only retire the old registration after the new login is durable. Never send the old identity to a new server.
+  if (previous?.credential.version === 1) {
+    if (previous.credential.origin !== origin) {
+      return { ...result, warning: "The old login used another server. Check its device list and revoke the old registration if it is still active." };
+    }
+    try { await revokeDeviceRegistration(previous.credential, previous.key, options.development); }
+    catch { return { ...result, warning: "Could not confirm removal of the old registration. Check the device list and revoke the old registration if it is still active." }; }
+  }
+  return result;
 }

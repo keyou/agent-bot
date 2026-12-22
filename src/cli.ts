@@ -174,9 +174,10 @@ async function main(input: string[]): Promise<void> {
   }
   if (command === "cloud") { await cloudCommand(rest); return; }
   if (command === "admin") { await adminCommand(rest); return; }
-  if (command === "device") { await deviceCommand(rest); return; }
-  if (command === "login") { await deviceCommand(["login", ...rest]); return; }
-  if (command === "logout") { await deviceCommand(["logout", ...rest]); return; }
+  if (command === "login" || command === "logout" || command === "device") {
+    await deviceCommand(command, rest);
+    return;
+  }
   if (command === "update") {
     await updateCommand(rest);
     return;

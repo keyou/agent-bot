@@ -22,13 +22,11 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
   cloud migrate-local-account --settings <文件> --credentials <旧凭据文件> --output <私密文件>  迁移旧本地账号
   admin serve --settings <文件>     启动独立的管理员服务和管理页面
   admin bootstrap --settings <文件> --email <邮箱> --output <私密文件>  初始化管理员和 MFA
-  login [--server <HTTPS地址>]       登录并关联本机；默认使用 connection.server 或 https://agentkaka.com
+  login [--server <HTTPS地址>]       登录账号并自动绑定本机，默认使用 connection.server 或 https://agentkaka.com
                                     示例：agentbot login --server https://workspace.example.com
-  logout                           撤销本机远程授权并退出登录
-  device pair [--server <HTTPS地址>] login 的兼容别名
+  logout                            退出账号并解除本机绑定
   device status                     在线验证当前设备凭据的有效性
   device set-server --server <地址>   验证同一服务器的新地址并保留设备授权
-  device unlink                     删除本机设备密钥并安排安全重启
   skills status                     显示内置 Skill 状态
   skills install                    安装内置 Skill
   schedule list                     列出定时计划（JSON）
@@ -139,13 +137,11 @@ Common commands:
   cloud migrate-local-account --settings <file> --credentials <legacy-login.json> --output <private-file>  Migrate the former local account
   admin serve --settings <file>     Start the independent administration service
   admin bootstrap --settings <file> --email <email> --output <private-file>  Bootstrap admin MFA
-  login [--server <HTTPS URL>]       Connect this device; defaults to connection.server or https://agentkaka.com
+  login [--server <HTTPS URL>]       Sign in and link this device to your account using connection.server or https://agentkaka.com by default
                                     Example: agentbot login --server https://workspace.example.com
-  logout                           Revoke this device and remove its login credentials
-  device pair [--server <HTTPS URL>] Compatibility alias for login
+  logout                            Sign out and revoke this device's account access
   device status                     Verify current device credentials online
   device set-server --server <URL>   Verify a new address for the same server and keep device authorization
-  device unlink                     Remove local key and schedule a safe restart
   skills status                     Show the built-in Skill status
   skills install                    Install the built-in Skill
   schedule list                     List scheduled jobs as JSON

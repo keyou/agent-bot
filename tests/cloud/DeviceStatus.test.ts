@@ -14,6 +14,9 @@ import { clientNonce } from "../../src/protocol/CloudIdentity.js";
 import { changeDeviceServer, deviceChallenge, inspectDeviceRegistration, verifyDeviceCredential } from "../../src/connection/DeviceStatus.js";
 import { enrollDevice } from "../../src/connection/DeviceEnrollment.js";
 import { DeviceClient } from "../../src/connection/DeviceClient.js";
+import { DeviceConnection } from "../../src/connection/DeviceConnection.js";
+import { LocalControlServer } from "../../src/cli/LocalControlServer.js";
+import { controlEndpoint, type ControlRequest } from "../../src/cli/controlProtocol.js";
 import { RemoteRequestRegistry } from "../../src/connection/RemoteRequestRegistry.js";
 import { confirmNativeLogin } from "./NativeLoginHelpers.js";
 import { isBrowserPortAllowed } from "../../src/utils/browserPort.js";
@@ -180,7 +183,7 @@ test("a verification result cannot describe a different login saved while the re
     if (!String(input).endsWith("/status")) return realFetch(input, init);
     f.cloud.store.revokeDevice(f.device.id, f.account.id);
     const response = await realFetch(input, init);
-    await f.credentials.clear();
+    await f.credentials.remove(f.identity.credential);
     await f.credentials.save({ ...f.identity.credential, deviceId: randomUUID() }, f.key, true);
     return response;
   });
@@ -188,28 +191,169 @@ test("a verification result cannot describe a different login saved while the re
   expect((await f.credentials.load()).credential.deviceId).not.toBe(f.device.id);
 });
 
-test("real CLI distinguishes valid, revoked, absent and unverified credentials", async () => {
-  const f = await fixture();
-  await fs.writeFile(path.join(f.root, "config.yaml"), JSON.stringify({ agents: { test: { title: "Test", command: process.execPath } },
+async function profileCli(root: string) {
+  await fs.writeFile(path.join(root, "config.yaml"), JSON.stringify({ agents: { test: { title: "Test", command: process.execPath } },
     storage: { sqlitePath: "./local.sqlite" }, connection: { development: true } }));
-  const cli = () => new Promise<{ code: number; output: Record<string, unknown> }>((resolve, reject) => {
-    execFile(process.execPath, ["--import", "tsx", "src/cli.ts", "--profile", f.root, "device", "status"], { windowsHide: true, timeout: 15_000 },
-      (error, stdout, stderr) => {
-        try { resolve({ code: Number(error?.code ?? 0), output: JSON.parse(stdout) as Record<string, unknown> }); }
-        catch { reject(new Error("Device status CLI did not return JSON: " + stderr)); }
-      });
+  return (...args: string[]) => new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
+    execFile(process.execPath, ["--import", "tsx", "src/cli.ts", "--profile", root, ...args], { windowsHide: true, timeout: 15_000 },
+      (error, stdout, stderr) => resolve({ code: Number(error?.code ?? 0), stdout, stderr }));
   });
+}
+
+test("the running host picks up login, server changes and logout without restarting", async () => {
+  const f = await fixture(true), run = await profileCli(f.root);
+  const host = new DeviceConnection({ credentials: f.credentials, profileId: f.device.profileId,
+    target: new URL("http://127.0.0.1:1"), basePath: "", registry: new RemoteRequestRegistry(), development: true });
+  cleanup.push(() => host.close());
+  const requests: ControlRequest[] = [];
+  const control = new LocalControlServer(controlEndpoint(path.join(f.root, "local.sqlite")), async request => {
+    requests.push(request);
+    if (request.action !== "device_reload") return { ok: false };
+    await host.reload();
+    return { ok: true };
+  });
+  await control.start();
+  cleanup.push(() => control.close());
+  await f.credentials.remove(f.identity.credential);
+  await host.reload();
+  expect(host.workspaceUrl).toBeUndefined();
+  await f.credentials.save(f.identity.credential, f.key, true);
+  await host.reload();
+  await expect.poll(() => f.cloud.relay.online(f.device.id)).toBe(true);
+  const entry = "/workspace?device=" + f.device.id + "&profile=profile%3Atest";
+  expect(host.workspaceUrl).toBe(f.origin + entry);
+
+  expect(await run("device", "status")).toMatchObject({ code: 0 });
+  expect(requests).toEqual([]);
+  const alias = f.origin.replace("127.0.0.1", "localhost");
+  expect(await run("device", "set-server", "--server", alias)).toMatchObject({ code: 0 });
+  expect(host.workspaceUrl).toBe(alias + entry);
+  await expect.poll(() => f.cloud.relay.online(f.device.id)).toBe(true);
+  expect(await run("logout")).toMatchObject({ code: 0 });
+  expect(requests).toEqual([{ action: "device_reload" }, { action: "device_reload" }]);
+  expect(host.workspaceUrl).toBeUndefined();
+  expect(f.cloud.relay.online(f.device.id)).toBe(false);
+  expect(await f.credentials.exists()).toBe(false);
+}, 30_000);
+
+test("a failed reload can recover and closing the host stops outstanding retries", async () => {
+  const f = await fixture(), statuses: string[] = [];
+  const host = new DeviceConnection({ credentials: f.credentials, profileId: f.device.profileId,
+    target: new URL("http://127.0.0.1:1"), basePath: "", registry: new RemoteRequestRegistry(), development: true,
+    onStatus: status => statuses.push(status) });
+  cleanup.push(() => host.close());
+  vi.spyOn(f.credentials, "load").mockRejectedValueOnce(new Error("could not unlock"));
+  await expect(host.reload()).rejects.toThrow("could not unlock");
+  await f.stop();
+  await host.reload();
+  await expect.poll(() => statuses.includes("offline")).toBe(true);
+  await Promise.all([host.reload(), host.close()]);
+  expect(host.workspaceUrl).toBeUndefined();
+  expect(statuses.at(-1)).toBe("stopped");
+  expect(statuses.filter(s => s === "connecting")).toHaveLength(1);
+}, 10_000);
+
+test("real CLI distinguishes valid, revoked, absent and unverified credentials", async () => {
+  const f = await fixture(), run = await profileCli(f.root);
+  const cli = async () => {
+    const { code, stdout } = await run("device", "status");
+    return { code, output: JSON.parse(stdout) as Record<string, unknown> };
+  };
   expect(await cli()).toMatchObject({ code: 0, output: { paired: true, valid: true, status: "valid" } });
   f.cloud.store.revokeDevice(f.device.id, f.account.id);
   expect(await cli()).toMatchObject({ code: 0, output: { paired: false, valid: false, status: "revoked", credentialPresent: true } });
   expect(await f.credentials.exists()).toBe(true);
-  await f.credentials.clear();
+  await f.credentials.remove(f.identity.credential);
   expect(await cli()).toMatchObject({ code: 0, output: { paired: false, status: "signed_out" } });
   const port = await unusedPort();
   const origin = "http://127.0.0.1:" + port;
   await f.credentials.save({ ...f.identity.credential, origin, server: { ...f.identity.credential.server, origins: [origin] } }, f.key, true);
   expect(await cli()).toMatchObject({ code: 2, output: { paired: null, valid: null, status: "unreachable", credentialPresent: true } });
 }, 20_000);
+
+test("the CLI exposes account login and logout only for binding and unbinding", async () => {
+  const f = await fixture(), run = await profileCli(f.root);
+  const help = await run("--help");
+  expect(help.stdout).toContain("login [--server");
+  expect(help.stdout).toContain("logout");
+  expect(help.stdout).not.toMatch(/device (pair|unlink)/u);
+  const saved = await fs.readFile(f.credentials.filename);
+  for (const command of ["unlink", "pair", "login", "logout"]) {
+    expect(await run("device", command)).toMatchObject({ code: 1, stderr: expect.stringContaining("agentbot logout") });
+  }
+  expect(await fs.readFile(f.credentials.filename)).toEqual(saved);
+  expect(f.cloud.store.device(f.device.id)?.revokedAt).toBeNull();
+  expect(await run("logout")).toMatchObject({ code: 0 });
+  expect(f.cloud.store.device(f.device.id)?.revokedAt).toBeTypeOf("number");
+  expect(await f.credentials.exists()).toBe(false);
+  expect(await run("logout")).toMatchObject({ code: 0, stdout: expect.stringContaining("not signed in") });
+}, 35_000);
+
+async function useLegacyLogin(f: Awaited<ReturnType<typeof fixture>>, origin = f.origin) {
+  const { server: _, ...record } = f.identity.credential;
+  const saved = JSON.stringify({ ...record, version: 1, origin });
+  await fs.writeFile(f.credentials.filename, saved);
+  return saved;
+}
+
+test("legacy login requires fresh consent, keeps the old key on cancellation and retires it after success", async () => {
+  const f = await fixture(), saved = await useLegacyLogin(f);
+  expect(await inspectDeviceRegistration(f.credentials)).toMatchObject({ status: "login_required", valid: null });
+  await expect(f.credentials.load()).rejects.toThrow("agentbot login");
+  const options = { origin: f.origin, credentials: f.credentials, profileId: f.device.profileId, name: f.device.name, development: true };
+  await expect(enrollDevice({ ...options, onVerification() { throw new Error("cancelled"); } })).rejects.toThrow("cancelled");
+  expect(await fs.readFile(f.credentials.filename, "utf8")).toBe(saved);
+  expect(f.cloud.store.device(f.device.id)?.revokedAt).toBeNull();
+  const result = await enrollDevice({ ...options, onVerification: ({ requestId, thumbprint }) =>
+    confirmNativeLogin(f.origin, "agentbot-dev-session=" + f.session.token, csrfToken(f.session.token), f.account.id, { requestId, thumbprint }) });
+  expect(result.warning).toBeUndefined();
+  expect(f.cloud.store.device(f.device.id)?.revokedAt).toBeTypeOf("number");
+  expect((await f.credentials.load()).credential).toMatchObject({ version: 2, deviceId: result.deviceId, accountId: f.account.id });
+  expect(await inspectDeviceRegistration(f.credentials, { development: true })).toMatchObject({ valid: true });
+}, 20_000);
+
+test("logout revokes a legacy login on its own server even when the login default changed", async () => {
+  const f = await fixture(), run = await profileCli(f.root);
+  await useLegacyLogin(f);
+  expect(await run("logout")).toMatchObject({ code: 0 });
+  expect(f.cloud.store.device(f.device.id)?.revokedAt).toBeTypeOf("number");
+  expect(await f.credentials.exists()).toBe(false);
+}, 15_000);
+
+test("a fresh login at another address never sends the legacy identity there or contacts the previous server", async () => {
+  const f = await fixture(), realFetch = globalThis.fetch;
+  const oldOrigin = "http://127.0.0.1:" + await unusedPort();
+  await useLegacyLogin(f, oldOrigin);
+  const requests = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    if (String(input).startsWith(oldOrigin + "/")) throw new Error("Unexpected legacy server request");
+    return realFetch(input, init);
+  });
+  const result = await enrollDevice({ origin: f.origin, profileId: f.device.profileId, name: f.device.name, credentials: f.credentials, development: true,
+    onVerification: ({ requestId, thumbprint }) =>
+      confirmNativeLogin(f.origin, "agentbot-dev-session=" + f.session.token, csrfToken(f.session.token), f.account.id, { requestId, thumbprint }) });
+  expect(result.warning).toContain("another server");
+  expect(result.deviceId).not.toBe(f.device.id);
+  for (const [input, init] of requests.mock.calls) {
+    expect(new URL(String(input)).origin).toBe(f.origin);
+    expect(String(init?.body)).not.toContain(f.identity.credential.publicKey.x);
+    expect(String(init?.body)).not.toContain(f.device.id);
+  }
+}, 15_000);
+
+test("logout preserves an unverified login for retry", async () => {
+  const f = await fixture(), run = await profileCli(f.root);
+  const saved = await fs.readFile(f.credentials.filename);
+  await f.stop();
+  expect(await run("logout")).toMatchObject({ code: 1, stderr: expect.stringContaining("retained") });
+  expect(await fs.readFile(f.credentials.filename)).toEqual(saved);
+}, 15_000);
+
+test("logout clears a login that the server has already revoked", async () => {
+  const f = await fixture(), run = await profileCli(f.root);
+  f.cloud.store.revokeDevice(f.device.id, f.account.id);
+  expect(await run("logout")).toMatchObject({ code: 0 });
+  expect(await f.credentials.exists()).toBe(false);
+}, 15_000);
 
 test("a host starting with a revoked credential stops cloud retries and can start login again", async () => {
   const f = await fixture(), statuses: string[] = [];

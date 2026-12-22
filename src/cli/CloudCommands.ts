@@ -11,7 +11,7 @@ import { enrollDevice } from "../connection/DeviceEnrollment.js";
 import { revokeDeviceRegistration } from "../connection/DeviceLogout.js";
 import { StateStore } from "../state/StateStore.js";
 import { controlEndpoint } from "./controlProtocol.js";
-import { isServerReachable, sendControlRequest } from "./LocalControlClient.js";
+import { sendControlRequest } from "./LocalControlClient.js";
 import { migrateLegacyLocalAccount } from "../cloud/LegacyLocalAccount.js";
 import { changeDeviceServer, inspectDeviceRegistration } from "../connection/DeviceStatus.js";
 
@@ -37,8 +37,12 @@ export async function cloudCommand(args: string[]): Promise<void> {
   try { process.stdout.write(JSON.stringify({ status: "ready", ...await server.start() }) + "\n"); }
   catch (error) { close(); throw error; }
 }
-export async function deviceCommand(args: string[]): Promise<void> {
-  const [command, ...rest] = args;
+export async function deviceCommand(entry: "login" | "logout" | "device", args: string[]): Promise<void> {
+  if (entry === "device" && args[0] !== "status" && args[0] !== "set-server") {
+    throw new Error("Usage: agentbot device status | device set-server --server <HTTPS URL>. Use agentbot login to connect this device or agentbot logout to disconnect it.");
+  }
+  const command = entry === "device" ? args[0] : entry;
+  const rest = entry === "device" ? args.slice(1) : args;
   const { values } = parseArgs({ args: rest, strict: true, options: { server: { type: "string" }, name: { type: "string", default: os.hostname() }, development: { type: "boolean", default: false } } });
   const config = loadConfig(), credentials = new DeviceCredentialStore(deviceCredentialPath(config.storage.sqlitePath));
   if (command === "status") {
@@ -47,7 +51,7 @@ export async function deviceCommand(args: string[]): Promise<void> {
     if (status.valid === null) process.exitCode = 2;
     return;
   }
-  if (command === "pair" || command === "login") {
+  if (command === "login") {
     const development = values.development || config.connection?.development;
     const origin = cloudServerOrigin(values.server?.trim() || config.connection?.server, development);
     const store = new StateStore(config.storage.sqlitePath);
@@ -56,8 +60,9 @@ export async function deviceCommand(args: string[]): Promise<void> {
     try {
       const result = await enrollDevice({ origin, name: values.name!, profileId, credentials, development,
         signal: abort.signal, onVerification: value => { process.stdout.write("Open this authorization link in a browser on any computer or phone:\n" + value.url + "\nDevice: " + values.name + "\nKey fingerprint: " + value.thumbprint + "\nCheck the account and device. On this computer, use the local callback; on another device, choose remote authorization. Both work with this command. The link expires in 10 minutes.\n"); } });
-      process.stdout.write("Signed in as " + result.accountName + " (" + result.accountId + ").\n");
+      process.stdout.write("Signed in as " + result.accountName + " (" + result.accountId + "). This device is linked to your account.\n");
       process.stdout.write(JSON.stringify({ paired: true, ...result }) + "\n");
+      if (result.warning) process.stderr.write(result.warning + "\n");
       if (values.development) process.stdout.write("Loopback development requires connection.development: true in the local Profile configuration.\n");
     } finally { process.removeListener("SIGINT", cancel); }
   } else if (command === "set-server") {
@@ -66,18 +71,23 @@ export async function deviceCommand(args: string[]): Promise<void> {
     process.stdout.write("Verified the current registration and updated the server address.\n");
   } else if (command === "logout") {
     if (!await credentials.exists()) { process.stdout.write("This Profile is not signed in.\n"); return; }
-    const { credential, key } = await credentials.load();
+    const { credential, key } = await credentials.loadForAccountCommand();
     await revokeDeviceRegistration(credential, key, values.development || config.connection?.development);
-    await credentials.remove(credential);
-    process.stdout.write("Device authorization revoked and local login credentials removed.\n");
-  } else if (command === "unlink") {
-    await credentials.clear();
-    process.stdout.write("Local device key removed. Revoke the device in the cloud device list to invalidate its registration.\n");
-  } else throw new Error("Usage: agentbot login [--server <HTTPS URL>] | logout | device status|set-server --server <HTTPS URL>|unlink");
-  const endpoint = controlEndpoint(config.storage.sqlitePath);
-  if (await isServerReachable(endpoint)) {
-    const response = await sendControlRequest(endpoint, { action: "server_restart", mode: "safe", reason: "Device registration changed" });
-    if (!response.ok) throw new Error("Could not schedule safe restart after changing device registration.");
-    process.stdout.write("Safe restart scheduled to apply the device registration.\n");
+    if (!await credentials.remove(credential) && await credentials.exists()) {
+      throw new Error("The local login changed during logout. The new login was preserved. Run agentbot device status to check it.");
+    }
+    process.stdout.write("Signed out. This device is no longer linked to the account.\n");
   }
+  // The host reads its own Profile's credential. Only notify it after the change is durable.
+  const response = await sendControlRequest(controlEndpoint(config.storage.sqlitePath), { action: "device_reload" }, 20_000)
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ECONNREFUSED") return undefined;
+      throw new Error("Device registration changed, but the running host could not confirm the change. " + error.message);
+    });
+  if (!response) {
+    if (command !== "logout") process.stdout.write("Run agentbot server start to connect this device.\n");
+    return;
+  }
+  if (!response.ok) throw new Error(response.message ?? "The running host could not apply the device registration.");
+  if (response.message) process.stdout.write(response.message + "\n");
 }

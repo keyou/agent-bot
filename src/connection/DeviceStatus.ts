@@ -1,11 +1,12 @@
 import { deviceChallengeSchema, deviceStatusResponseSchema, type DeviceAuthorizationStatus } from "../protocol/DeviceStatusProtocol.js";
 import { requireSecureUrl } from "../cloud/HttpSecurity.js";
-import { DeviceCredentialStore, signDeviceProof } from "./DeviceCredentialStore.js";
+import { DeviceCredentialStore, LegacyDeviceCredentialError, signDeviceProof } from "./DeviceCredentialStore.js";
 import { retryAfterMs } from '../protocol/RetryPolicy.js';
 import { clientNonce, serverProofSchema, verifyCloud, type CloudIdentity } from "../protocol/CloudIdentity.js";
 import type { JWK } from "jose";
 
 type Identity = Awaited<ReturnType<DeviceCredentialStore["load"]>>;
+type StoredIdentity = Awaited<ReturnType<DeviceCredentialStore["loadForAccountCommand"]>>;
 export interface DeviceVerificationOptions { development?: boolean; signal?: AbortSignal; timeoutMs?: number }
 export type DeviceVerification = { status: DeviceAuthorizationStatus; valid: boolean }
   | { status: "unreachable" | "verification_failed"; valid: null; message: string; retryAfterMs?: number };
@@ -39,7 +40,7 @@ export async function deviceChallenge(origin: string, publicKey: JWK, signal: Ab
 }
 
 type Resolution = { origin: string; server?: CloudIdentity; verification: DeviceVerification };
-async function checkAddress(identity: Identity, origin: string, options: DeviceVerificationOptions): Promise<Resolution> {
+async function checkAddress(identity: StoredIdentity, origin: string, options: DeviceVerificationOptions): Promise<Resolution> {
   const { credential, key } = identity;
   const signal = AbortSignal.any([options.signal ?? new AbortController().signal, AbortSignal.timeout(options.timeoutMs ?? 10_000)]);
   try {
@@ -47,7 +48,8 @@ async function checkAddress(identity: Identity, origin: string, options: DeviceV
     const request = async (route: string, body: unknown) => readResponse(await fetch(origin + "/auth/device/" + route, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), redirect: "error", signal,
     }));
-    const { nonce, server } = await deviceChallenge(origin, credential.publicKey, signal, credential.server, options.development);
+    const pinned = credential.version === 2 ? credential.server : undefined;
+    const { nonce, server } = await deviceChallenge(origin, credential.publicKey, signal, pinned, options.development);
     const response = deviceStatusResponseSchema.parse(await request("status", {
       publicKey: credential.publicKey, deviceId: credential.deviceId, accountId: credential.accountId, profileId: credential.profileId, nonce,
       proof: await signDeviceProof(key, origin + "/auth/device/status", credential.deviceId, nonce),
@@ -66,7 +68,9 @@ async function checkAddress(identity: Identity, origin: string, options: DeviceV
   }
 }
 
-export async function resolveDeviceServer(identity: Identity, options: DeviceVerificationOptions = {}, preferred?: string): Promise<Resolution> {
+export async function resolveDeviceServer(identity: StoredIdentity, options: DeviceVerificationOptions = {}, preferred?: string): Promise<Resolution> {
+  // A legacy key can only be retired at the exact origin that registered it.
+  if (identity.credential.version === 1) return checkAddress(identity, identity.credential.origin, options);
   const { origin, server } = identity.credential;
   const addresses = new Set([origin, ...server.origins]);
   const first = preferred && addresses.has(preferred) ? preferred : origin;
@@ -100,6 +104,7 @@ export async function inspectDeviceRegistration(credentials: DeviceCredentialSto
   try { identity = await credentials.load(); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { paired: false, valid: false, status: "signed_out" as const, credentialPresent: false };
+    if (error instanceof LegacyDeviceCredentialError) return { paired: null, valid: null, status: "login_required" as const, credentialPresent: true, message: error.message };
     return { paired: null, valid: null, status: "credential_error" as const, credentialPresent: true,
       message: "Cannot read or unlock the local device credential. No credentials were removed." };
   }

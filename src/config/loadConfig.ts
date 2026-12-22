@@ -37,7 +37,7 @@ terminal:
 connection:
   # Cloud login and device registration. An explicit --server takes precedence.
   # server: "${DEFAULT_CLOUD_SERVER}"
-  # Paired device connects outward to the cloud after startup.
+  # Connect to the cloud on login or startup and disconnect on logout.
   enabled: true
   # Development allows HTTP only for loopback cloud test services.
   development: false

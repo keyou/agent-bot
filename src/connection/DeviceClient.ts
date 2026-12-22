@@ -74,6 +74,7 @@ export class DeviceClient {
         }
         if (verification.status === "valid" && server) {
           credential = await this.options.credentials.rememberServer(credential, origin, server);
+          if (this.abort.signal.aborted) return;
           this.workspaceEntry = deviceWorkspaceUrl(credential);
           // HTTPS can work even while a proxy blocks the WebSocket upgrade.
           preferred = server.origins[(server.origins.indexOf(origin) + 1) % server.origins.length]!;

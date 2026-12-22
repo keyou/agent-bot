@@ -1,6 +1,6 @@
 import { TurnStateService } from "./application/TurnStateService.js";
 import type { ConnectorLifecycle } from "./application/ConnectorLifecycle.js";
-import { DeviceClient } from "./connection/DeviceClient.js";
+import { DeviceConnection } from "./connection/DeviceConnection.js";
 import { cloudServerOrigin } from "./config/connection.js";
 import { DeviceCredentialStore } from "./connection/DeviceCredentialStore.js";
 import path from "node:path";
@@ -103,7 +103,7 @@ let localFileViewer: LocalFileViewerServer | undefined;
 let workspaceSessions: WorkspaceSessions | undefined;
 let temporaryWorkspace: { store: StateStore; controller: ProxySessionController; outbound: OutboundRouter } | undefined;
 let terminalServer: TerminalServer | undefined;
-let deviceClient: DeviceClient | undefined;
+let deviceConnection: DeviceConnection | undefined;
 const shellCommandJobs = new ShellCommandJobManager(path.join(path.dirname(config.storage.sqlitePath), "command-jobs"));
 let loadTurnDetails: ((turnId: string) => Promise<unknown>) | undefined;
 if (config.fileViewer.enabled) {
@@ -157,7 +157,7 @@ let serverReady = false;
 
 const feishuOutbound = transport === "sdk" ? new FeishuMessageClient(config, logger) : undefined;
 const feishuWorkspaceUrl = (directory?: string, sessionId?: string) =>
-  localFileViewer?.createWorkspaceEntryUrl(directory, sessionId, deviceClient?.workspaceUrl);
+  localFileViewer?.createWorkspaceEntryUrl(directory, sessionId, deviceConnection?.workspaceUrl);
 if (feishuOutbound) {
   const renderer = new CardRenderer((filePath) => localFileViewer?.createFileUrl(filePath, undefined, { diff: true }));
   const presenter = new FeishuTurnPresenter(feishuOutbound, store, renderer, {
@@ -418,14 +418,10 @@ if (localFileViewer) {
   localFileViewer.enableWorkspaceApp(workspaceSessions.start());
   if (config.connection?.enabled !== false) {
     const credentials = new DeviceCredentialStore(path.join(path.dirname(config.storage.sqlitePath), "device.json"));
-    if (await credentials.exists()) {
-      deviceClient = new DeviceClient({ credentials, profileId: profileOwner(), ...localFileViewer.connectionEndpoint(),
-        registry: localFileViewer.remoteRequests, development: config.connection?.development,
-        onStatus: status => logger.info({ status }, "Cloud device connection changed."),
-        onError: error => logger.warn({ error }, "Cloud device connection failed.") });
-      try { await deviceClient.start(); }
-      catch (error) { logger.error({ error }, "Device registration could not be loaded; local Workspace remains available."); }
-    }
+    deviceConnection = new DeviceConnection({ credentials, profileId: profileOwner(), ...localFileViewer.connectionEndpoint(),
+      registry: localFileViewer.remoteRequests, development: config.connection?.development,
+      onStatus: status => logger.info({ status }, "Cloud device connection changed."),
+      onError: error => logger.warn({ error }, "Cloud device connection failed.") });
   }
 }
 
@@ -454,6 +450,9 @@ const startControlServer = async (): Promise<void> => {
 };
 
 await startControlServer();
+// Listen before the first read so a login during startup cannot miss both paths.
+try { await deviceConnection?.reload(); }
+catch (error) { logger.error({ error }, "Device registration could not be loaded; local Workspace remains available."); }
 if (feishuConnector && startupNotifier) {
   feishuLifecycle = createFeishuLifecycle(
     feishuConnector,
@@ -712,6 +711,13 @@ async function handleControlRequest(request: ControlRequest): Promise<ControlRes
           activity: serverActivity(),
         },
       };
+    case "device_reload": {
+      if (shuttingDown || restartRequested) return { ok: true, message: "The host will load the registration on its next start." };
+      if (!deviceConnection) return { ok: true, message: config.connection?.enabled === false
+        ? "Cloud connections are disabled for this Profile." : "The local Workspace is not running." };
+      await deviceConnection.reload();
+      return { ok: true, message: deviceConnection.workspaceUrl ? "Connecting this device to the cloud." : "Cloud device disconnected." };
+    }
     case "schedule":
       return { ok: true, data: await controller.controlSchedule(request.command, request.localSessionId) };
     case "server_restart": {
@@ -889,7 +895,7 @@ async function shutdown(
     delay(5_000),
   ]);
   await terminalServer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close terminals."));
-  await deviceClient?.close();
+  await deviceConnection?.close();
   runtimes.close();
   await controlServer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close local control endpoint."));
   await localFileViewer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close local file viewer."));
