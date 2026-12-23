@@ -59,6 +59,8 @@ The local Workspace user menu shows the same device registration as `agentbot de
 
 The menu and `agentbot login` default to `https://agentkaka.com`. For a private deployment set `connection.server` to its HTTPS origin in `~/.agent-bot/config.yaml`. An explicit CLI `--server` overrides it for that registration only.
 
+Email account passwords must be 8 to 128 characters long. Device login, status checks, reconnects and logout use server time for signing, falling back to the HTTPS `Date` header on older servers. Existing devices do not need to be paired again.
+
 In cloud Workspace, open **Security Center** (安全中心) in the account menu or on My Devices to review active browser sessions and the last 90 days of successful logins. Sign out one login at a time. Its live remote connections and web terminals close without unpairing a computer or stopping submitted Agent tasks. This does not manage direct local access.
 
 Workspace uses one Client SDK over separate protocol and transport layers. Local HTTP/WebSocket, cloud relay and WebRTC share request and event semantics; adapters own path selection and connection details. Live subscriptions migrate to WebRTC when available while preserving their event cursor. Writes and terminal input are never replayed automatically after a transport failure. Local direct access remains unencrypted HTTP/WS without account login. See [communication architecture](docs/workspace-communication.md) for module boundaries and extension contracts.

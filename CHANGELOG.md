@@ -6,6 +6,9 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Use server time for device sign-in, status checks, reconnects and logout so a computer clock that runs fast or slow no longer causes spurious HTTP 401 errors. Older clients have 15 seconds of clock tolerance, with replay protection throughout the proof lifetime.
+- Accept 8 to 128 characters for email account passwords during registration, sign-in and password recovery. Existing passwords still work.
+
 ## [0.1.29-alpha.6] - 2026-12-22
 
 - Register the local Workspace device from a single online consent tab. The local menu follows the host's registration independently of browser sign-in.

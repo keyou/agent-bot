@@ -59,6 +59,8 @@ Workspace 优先使用已建立的 WebRTC 通道。点对点直连时，该通�
 
 菜单和 `agentbot login` 默认使用 `https://agentkaka.com`。自建服务可在 `~/.agent-bot/config.yaml` 中设置 `connection.server`，例如 `https://workspace.example.com`。CLI 显式传入的 `--server` 只覆盖本次注册的地址。
 
+邮箱账号密码为 8 至 128 个字符。设备登录、状态检查、重连和退出使用服务器时间签名，旧服务端通过 HTTPS 响应的 `Date` 提供时间。无需更改本机时间或重新绑定已有设备。
+
 在云端 Workspace 的用户菜单或“我的设备”页打开**安全中心**，可查看登录设备和最近 90 天的成功登录记录。逐个退出登录会关闭对应的远程连接和网页终端，不解绑执行电脑，不停止已提交的 Agent 任务，也不影响本机直连。
 
 Workspace 通过统一 Client SDK 使用独立协议层与传输层。本机 HTTP/WebSocket、云端中继及 WebRTC 共用请求与事件语义，路径选择和连接细节由适配器负责；WebRTC 可用后，实时订阅携带事件游标迁移。写操作和终端输入不会因传输故障自动重放。本机直连保持免账号登录及未加密的 HTTP/WS。模块边界和扩展契约见[通信架构说明](docs/workspace-communication.md)。
