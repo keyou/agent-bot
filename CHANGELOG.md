@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.7] - 2026-12-23
+
 - Use server time for device sign-in, status checks, reconnects and logout so a computer clock that runs fast or slow no longer causes spurious HTTP 401 errors. Older clients have 15 seconds of clock tolerance, with replay protection throughout the proof lifetime.
 - Accept 8 to 128 characters for email account passwords during registration, sign-in and password recovery. Existing passwords still work.
 
