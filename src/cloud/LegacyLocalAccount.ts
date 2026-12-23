@@ -5,11 +5,11 @@ import Database from "better-sqlite3";
 import { z } from "zod";
 import { CloudStore, opaqueToken, tokenHash } from "./CloudStore.js";
 import { hashAccountPassword } from "../auth/PasswordHash.js";
-import { emailSchema } from "./EmailIdentity.js";
+import { accountPasswordSchema, emailSchema } from "./EmailIdentity.js";
 
 /** One-time migration of the former bundled identity service's static local user. */
 export async function migrateLegacyLocalAccount(sqlitePath: string, credentialsFile: string, output: string): Promise<{ migrated: boolean; accountId?: string; recoveryCreated?: boolean }> {
-  const input = z.object({ origin: z.string().url(), userId: z.uuid(), email: emailSchema, password: z.string().min(15).max(128) })
+  const input = z.object({ origin: z.string().url(), userId: z.uuid(), email: emailSchema, password: accountPasswordSchema })
     .parse(JSON.parse(credentialsFile === "-" ? readFileSync(0, "utf8") : await fs.readFile(credentialsFile, "utf8")));
   const issuer = new URL(input.origin).origin + "/identity";
   const id = Buffer.from(input.userId), connector = Buffer.from("local");

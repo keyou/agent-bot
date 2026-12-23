@@ -8,6 +8,19 @@ function fixture(registration: "open" | "closed" = "open") {
   const store = new CloudStore(":memory:"); stores.push(store);
   return { store, accounts: new PasswordAccounts(store, { enabled: true, registration }) };
 }
+test("registration, sign-in and recovery accept eight characters but reject seven", async () => {
+  const { accounts } = fixture();
+  const email = "length@qq.com", short = "x".repeat(7), minimum = "x".repeat(8);
+  await expect(accounts.authenticate("register", { email, password: short })).rejects.toThrow();
+  const registration = await accounts.authenticate("register", { email, password: minimum });
+  await expect(accounts.authenticate("login", { email, password: short })).rejects.toMatchObject({ name: "ZodError" });
+  expect((await accounts.authenticate("login", { email, password: minimum })).accountId).toBe(registration.accountId);
+  const recovery = { email, recoveryCode: registration.recoveryCode };
+  await expect(accounts.authenticate("recover", { ...recovery, password: short })).rejects.toThrow();
+  const next = "y".repeat(8);
+  await accounts.authenticate("recover", { ...recovery, password: next });
+  expect((await accounts.authenticate("login", { email, password: next })).accountId).toBe(registration.accountId);
+}, 15_000);
 test("self-service accounts are independent and credentials are salted hashes", async () => {
   const { store, accounts } = fixture();
   const alice = await accounts.authenticate("register", { email: "Alice@qq.com", password });

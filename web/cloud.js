@@ -131,7 +131,7 @@ function setMode(value) {
   byId('submit-label').textContent = registering ? '创建账号' : recovering ? '重置密码并登录' : '登录';
   byId('password-label').textContent = value === 'recover' ? '新密码' : '密码';
   byId('email-help').textContent = registering ? '支持飞书企业邮箱、QQ、163、Gmail、Outlook 等。' : '';
-  byId('password').placeholder = value === 'login' ? '输入密码' : '至少 15 个字符';
+  byId('password').placeholder = value === 'login' ? '输入密码' : '至少 ' + byId('password').minLength + ' 个字符';
   byId('password').autocomplete = value === 'login' ? 'current-password' : 'new-password';
   byId('recovery-label').hidden = value !== 'recover'; byId('recovery-code').required = value === 'recover';
   byId('registration-fields').hidden = value !== 'register'; byId('invitation').required = value === 'register' && !!authOptions?.invitations;

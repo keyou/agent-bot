@@ -3,6 +3,7 @@ import { z } from "zod";
 import { HttpError } from "./HttpSecurity.js";
 
 export const emailSchema = z.string().trim().toLowerCase().max(254).email();
+export const accountPasswordSchema = z.string().min(8).max(128);
 export const displayNameSchema = z.string().trim().min(1).max(80).refine(value => !/[\p{Cc}\p{Cf}]/u.test(value), "Invalid display name.");
 const domains = new Set([
   "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",

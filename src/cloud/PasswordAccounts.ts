@@ -2,13 +2,12 @@ import { DUMMY_PASSWORD_HASH, hashAccountPassword, verifyAccountPassword } from 
 import { z } from "zod";
 import { CloudStore, opaqueToken, tokenHash } from "./CloudStore.js";
 import { HttpError, RateLimiter } from "./HttpSecurity.js";
-import { EmailProviderPolicy, emailSchema, displayNameSchema } from "./EmailIdentity.js";
+import { accountPasswordSchema, EmailProviderPolicy, emailSchema, displayNameSchema } from "./EmailIdentity.js";
 import { normalizeAvatar } from "./AvatarImage.js";
 
 export const accountsSettingsSchema = z.object({ enabled: z.boolean().default(false), registration: z.enum(["open", "closed"]).default("closed"), invitations: z.boolean().optional() }).strict();
 export type AccountsSettings = z.infer<typeof accountsSettingsSchema>;
-const passwordSchema = z.string().min(15).max(128);
-const credentialsSchema = z.object({ email: emailSchema, password: passwordSchema }).strict();
+const credentialsSchema = z.object({ email: emailSchema, password: accountPasswordSchema }).strict();
 const registrationSchema = credentialsSchema.extend({ name: displayNameSchema.optional(), invitation: z.string().regex(/^[A-Za-z0-9_-]{43}$/u).optional(), avatar: z.string().max(1400_000).optional() }).strict();
 const recoverySchema = credentialsSchema.extend({ recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{43}$/u) }).strict();
 
