@@ -10,7 +10,7 @@ import { CloudServer } from "../../src/cloud/CloudServer.js";
 import { csrfToken } from "../../src/cloud/HttpSecurity.js";
 import { devicePublicKeySchema } from "../../src/cloud/DeviceProof.js";
 import { DeviceCredentialStore, generateDeviceKey, signDeviceProof } from "../../src/connection/DeviceCredentialStore.js";
-import { clientNonce } from "../../src/protocol/CloudIdentity.js";
+import { clientNonce, CLOUD_TIME_HEADER } from "../../src/protocol/CloudIdentity.js";
 import { changeDeviceServer, deviceChallenge, inspectDeviceRegistration, verifyDeviceCredential } from "../../src/connection/DeviceStatus.js";
 import { enrollDevice } from "../../src/connection/DeviceEnrollment.js";
 import { DeviceClient } from "../../src/connection/DeviceClient.js";
@@ -51,10 +51,36 @@ async function fixture(multiple = false) {
   const statusInput = async () => {
     const { nonce } = await (await post("challenge", { publicKey, clientNonce: clientNonce() })).json() as { nonce: string };
     return { deviceId: device.id, accountId: account.id, profileId: device.profileId, publicKey, nonce,
-      proof: await signDeviceProof(key, origin + "/auth/device/status", device.id, nonce) };
+      proof: await signDeviceProof(key, origin + "/auth/device/status", device.id, nonce, Date.now()) };
   };
   return { root, origin, cloud, stop, account, session, device, credentials, identity, key, post, statusInput };
 }
+
+test("challenges prefer signed server time, advance monotonically and support the legacy Date header", async () => {
+  const f = await fixture();
+  const legacyTime = Date.parse("2020-01-01T00:00:00Z");
+  const realFetch = globalThis.fetch;
+  let legacy = false;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options) => {
+    const headers = new Headers(options?.headers);
+    expect(headers.get(CLOUD_TIME_HEADER)).toBe("1");
+    if (legacy) headers.delete(CLOUD_TIME_HEADER);
+    const response = await realFetch(url, { ...options, headers });
+    const body = await response.json();
+    expect("serverTime" in body.server).toBe(!legacy);
+    return Response.json(body, { headers: { date: new Date(legacyTime).toUTCString() } });
+  });
+  const challenge = () => deviceChallenge(f.origin, f.identity.credential.publicKey, AbortSignal.timeout(5000), f.identity.credential.server, true);
+  const current = await challenge();
+  expect(Math.abs(current.serverNow() - Date.now())).toBeLessThan(5000);
+  legacy = true;
+  const old = await challenge();
+  expect(Math.abs(old.serverNow() - legacyTime)).toBeLessThan(5000);
+  const before = current.serverNow();
+  const later = performance.now() + 90_000;
+  vi.spyOn(performance, "now").mockReturnValue(later);
+  expect(current.serverNow() - before).toBeCloseTo(90_000, -2);
+});
 
 test("a second public entry cannot consume the device challenge from the original host", async () => {
   const f = await fixture(true), data = await f.statusInput();
@@ -150,9 +176,9 @@ test("status requires a fresh key-bound challenge and rejects replay and browser
   const fresh = await f.statusInput();
   expect((await f.post("status", fresh, { origin: f.origin })).status).toBe(403);
   const wrong = await importJWK(generateDeviceKey().privateKey, "ES256");
-  expect((await f.post("status", { ...fresh, proof: await signDeviceProof(wrong, f.origin + "/auth/device/status", f.device.id, fresh.nonce) })).status).toBe(401);
+  expect((await f.post("status", { ...fresh, proof: await signDeviceProof(wrong, f.origin + "/auth/device/status", f.device.id, fresh.nonce, Date.now()) })).status).toBe(401);
   const other = await f.statusInput();
-  expect((await f.post("status", { ...other, proof: await signDeviceProof(f.identity.key, f.origin + "/auth/device/revoke", f.device.id, other.nonce) })).status).toBe(401);
+  expect((await f.post("status", { ...other, proof: await signDeviceProof(f.identity.key, f.origin + "/auth/device/revoke", f.device.id, other.nonce, Date.now()) })).status).toBe(401);
   expect(f.cloud.store.device(f.device.id)?.revokedAt).toBeNull();
 });
 
@@ -280,6 +306,20 @@ test("a failed reload can recover and closing the host stops outstanding retries
   expect(statuses.at(-1)).toBe("stopped");
   expect(statuses.filter(s => s === "connecting")).toHaveLength(1);
 }, 10_000);
+
+test("a separate CLI verifies and revokes a device despite hour-scale server clock skew", async () => {
+  const f = await fixture(), run = await profileCli(f.root);
+  const now = Date.now;
+  const clock = vi.spyOn(Date, "now");
+  for (const offset of [-3_600_000, 3_600_000]) {
+    clock.mockImplementation(() => now() + offset);
+    const status = await run("device", "status");
+    expect(status.code).toBe(0);
+    expect(JSON.parse(status.stdout)).toMatchObject({ status: "valid", valid: true });
+  }
+  expect(await run("logout")).toMatchObject({ code: 0 });
+  expect(f.cloud.store.device(f.device.id)?.revokedAt).toBeTypeOf("number");
+}, 20_000);
 
 test("real CLI distinguishes valid, revoked, absent and unverified credentials", async () => {
   const f = await fixture(), run = await profileCli(f.root);

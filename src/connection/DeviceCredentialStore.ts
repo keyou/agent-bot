@@ -160,8 +160,9 @@ export function generateDeviceKey(): { publicKey: JWK; privateKey: JWK } {
   const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   return { publicKey: key.publicKey.export({ format: "jwk" }), privateKey: key.privateKey.export({ format: "jwk" }) };
 }
-export async function signDeviceProof(key: Awaited<ReturnType<typeof importJWK>>, audience: string, subject: string, nonce: string): Promise<string> {
+export async function signDeviceProof(key: Awaited<ReturnType<typeof importJWK>>, audience: string, subject: string, nonce: string, serverTime: number): Promise<string> {
+  const issuedAt = Math.floor(serverTime / 1000);
   return new SignJWT({ nonce }).setProtectedHeader({ alg: "ES256", typ: "agentbot-device-proof+jwt" })
     .setAudience(audience).setSubject(subject).setJti(randomBytes(16).toString("base64url"))
-    .setIssuedAt().setExpirationTime("60s").sign(key);
+    .setIssuedAt(issuedAt).setExpirationTime(issuedAt + 60).sign(key);
 }

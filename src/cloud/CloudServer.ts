@@ -14,6 +14,7 @@ import { PasswordAccounts, accountsSettingsSchema, type AccountsSettings } from 
 import { DeviceRelayHub } from "./DeviceRelayHub.js";
 import { WORKSPACE_PROTOCOL_VERSION } from "../protocol/WorkspaceProtocol.js";
 import { DEVICE_PROFILE_HEADER } from "../protocol/DeviceStatusProtocol.js";
+import { CLOUD_TIME_HEADER } from "../protocol/CloudIdentity.js";
 import { WORKSPACE_UPLOAD_TIMEOUT_MS } from "../protocol/WorkspaceAttachments.js";
 import { iceServers, iceConfigurationSchema, type IceConfiguration } from "./IceConfiguration.js";
 import { rtcDescriptionSchema } from "../protocol/WebRtcProtocol.js";
@@ -215,7 +216,10 @@ export class CloudServer {
       this.limit(request, deviceLogin[1] === "poll" ? "device-login-poll" : "device-login", deviceLogin[1] === "poll" ? 600 : 60);
       const release = this.handshakes.acquire();
       try {
-        json(response, 200, await nativeLogin.client(deviceLogin[1]!, await readJson(request), request.headers[DEVICE_PROFILE_HEADER] === "1"));
+        json(response, 200, await nativeLogin.client(deviceLogin[1]!, await readJson(request), {
+          includeProfile: request.headers[DEVICE_PROFILE_HEADER] === "1",
+          includeTime: request.headers[CLOUD_TIME_HEADER] === "1",
+        }));
       }
       finally { release(); }
       return;

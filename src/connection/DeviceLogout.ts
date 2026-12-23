@@ -23,7 +23,7 @@ export async function revokeDeviceRegistration(credential: StoredDeviceCredentia
     if (!response.ok) throw new Error("Device revocation failed (HTTP " + response.status + "). Credentials were retained; retry logout or revoke the device in the browser.");
     return response.json();
   };
-  const { nonce } = await deviceChallenge(origin, publicKey, AbortSignal.timeout(15_000), server, development);
-  const proof = await signDeviceProof(key, origin + "/auth/device/revoke", deviceId, nonce);
+  const { nonce, serverNow } = await deviceChallenge(origin, publicKey, AbortSignal.timeout(15_000), server, development);
+  const proof = await signDeviceProof(key, origin + "/auth/device/revoke", deviceId, nonce, serverNow());
   z.object({ revoked: z.literal(true) }).parse(await request("revoke", { deviceId, nonce, proof }));
 }

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { CloudStore, opaqueToken, tokenHash } from "./CloudStore.js";
 import { HttpError, secureEqual } from "./HttpSecurity.js";
-import { devicePublicKeySchema, validateDeviceKey, verifyDeviceProof } from "./DeviceProof.js";
+import { DEVICE_PROOF_REPLAY_TTL_MS, devicePublicKeySchema, validateDeviceKey, verifyDeviceProof } from "./DeviceProof.js";
 import { isBrowserPortAllowed } from "../utils/browserPort.js";
 import { clientNonceSchema } from "../protocol/CloudIdentity.js";
 import { deviceStatusRequestSchema, type DeviceAuthorizationStatus } from "../protocol/DeviceStatusProtocol.js";
@@ -32,13 +32,13 @@ export class NativeLoginService {
     for (const [nonce, entry] of this.challenges) if (entry.expiresAt <= now) this.challenges.delete(nonce);
     for (const [hash, expiry] of this.proofs) if (expiry <= now) this.proofs.delete(hash);
   }
-  async client(route: string, input: unknown, includeProfile = false): Promise<unknown> {
+  async client(route: string, input: unknown, options: { includeProfile?: boolean; includeTime?: boolean } = {}): Promise<unknown> {
     if (route === "challenge") {
       const { publicKey, clientNonce } = z.object({ publicKey: devicePublicKeySchema, clientNonce: clientNonceSchema }).strict().parse(input);
       const { thumbprint } = await validateDeviceKey(publicKey); this.prune();
       if (this.challenges.size >= 4096) throw new HttpError(429, "Device login is busy.");
       const nonce = opaqueToken(); this.challenges.set(nonce, { thumbprint, expiresAt: Date.now() + 60_000 });
-      return { nonce, server: this.sign({ audience: this.origin + "/auth/device/challenge", clientNonce, nonce }) };
+      return { nonce, server: this.sign({ audience: this.origin + "/auth/device/challenge", clientNonce, nonce }, options.includeTime) };
     }
     if (route === "start") {
       const data = startSchema.parse(input), { key, thumbprint } = await validateDeviceKey(data.publicKey);
@@ -62,7 +62,7 @@ export class NativeLoginService {
       else status = "valid";
       const response = { status, deviceId: data.deviceId, accountId: data.accountId, profileId: data.profileId, nonce: data.nonce };
       // Older clients strictly validate the status envelope. Only disclose display fields on explicit opt-in.
-      if (status !== "valid" || !includeProfile) return response;
+      if (status !== "valid" || !options.includeProfile) return response;
       const account = this.store.accountById(data.accountId)!;
       return { ...response, account: { name: account.name, avatar: this.store.accounts.avatar(data.accountId)?.toString("base64") } };
     }
@@ -83,7 +83,7 @@ export class NativeLoginService {
       const hash = tokenHash(data.proof);
       if (this.proofs.has(hash)) throw new HttpError(401, "Device proof was already used.");
       if (this.proofs.size >= 8192) throw new HttpError(429, "Device login is busy.");
-      this.proofs.set(hash, Date.now() + 70_000);
+      this.proofs.set(hash, Date.now() + DEVICE_PROOF_REPLAY_TTL_MS);
       if (route === "cancel") {
         const deviceId = this.store.nativeLogins.cancel(data.requestId);
         if (deviceId) this.onRevoke(deviceId);

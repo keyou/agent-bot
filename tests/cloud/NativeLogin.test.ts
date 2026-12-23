@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { importJWK, calculateJwkThumbprint } from "jose";
 import { CloudStore, tokenHash, opaqueToken } from "../../src/cloud/CloudStore.js";
 import { NativeLoginService, loopbackRedirectSchema } from "../../src/cloud/NativeLoginService.js";
@@ -7,7 +7,7 @@ import { generateDeviceKey, signDeviceProof } from "../../src/connection/DeviceC
 
 const stores: CloudStore[] = [];
 afterEach(() => { for (const store of stores.splice(0)) store.close(); });
-async function fixture(callback = false) {
+async function fixture(callback = false, clientSkewMs = 0) {
   const store = new CloudStore(":memory:"); stores.push(store);
   const origin = "https://cloud.example", revoked: string[] = [], service = new NativeLoginService(store, origin, id => revoked.push(id));
   const alice = store.account("https://idp.example", "alice", "Alice"), bob = store.account("https://idp.example", "bob", "Bob");
@@ -15,7 +15,7 @@ async function fixture(callback = false) {
   const keys = generateDeviceKey(), key = await importJWK(keys.privateKey, "ES256");
   const thumbprint = await calculateJwkThumbprint(keys.publicKey);
   const state = opaqueToken(), verifier = opaqueToken(), redirectUri = "http://127.0.0.1:49152/callback";
-  const proof = (route: string, nonce: string) => signDeviceProof(key, origin + "/auth/device/" + route, thumbprint, nonce);
+  const proof = (route: string, nonce: string) => signDeviceProof(key, origin + "/auth/device/" + route, thumbprint, nonce, Date.now() + clientSkewMs);
   const challenge = await service.client("challenge", { publicKey: keys.publicKey, clientNonce: opaqueToken() }) as { nonce: string };
   const start = { publicKey: keys.publicKey, name: "Alice laptop", profileId: "profile:test", nonce: challenge.nonce,
     proof: await proof("start", challenge.nonce), ...(callback ? { callback: { state, redirectUri, codeChallenge: pkceChallenge(verifier) } } : {}) };
@@ -60,9 +60,25 @@ test("a copied browser link cannot claim credentials or substitute another priva
   const f = await fixture(); f.authorize();
   await expect(f.service.client("poll", { ...await f.pollInput(), deviceCode: f.pending.requestId })).rejects.toThrow("credential");
   const wrongKey = await importJWK(generateDeviceKey().privateKey, "ES256");
-  const proof = await signDeviceProof(wrongKey, "https://cloud.example/auth/device/poll", f.thumbprint, f.pending.deviceCode);
+  const proof = await signDeviceProof(wrongKey, "https://cloud.example/auth/device/poll", f.thumbprint, f.pending.deviceCode, Date.now());
   await expect(f.service.client("poll", { ...await f.pollInput(), proof })).rejects.toThrow("proof rejected");
   expect(f.store.devices(f.alice.id)).toEqual([]);
+});
+
+test("legacy device login accepts 15 seconds ahead and rejects 16, with replay protection through expiry", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const now = Date.now();
+    await expect(fixture(false, 16_000)).rejects.toMatchObject({ status: 401, message: "Device proof rejected." });
+    const f = await fixture(false, 15_000);
+    f.authorize();
+    const input = await f.pollInput();
+    expect(await f.service.client("poll", input)).toMatchObject({ status: "authorized" });
+    vi.setSystemTime(now + 89_000);
+    await expect(f.service.client("poll", input)).rejects.toThrow("already used");
+    vi.setSystemTime(now + 90_000);
+    await expect(f.service.client("poll", input)).rejects.toThrow("proof rejected");
+  } finally { vi.useRealTimers(); }
 });
 
 test("poll proofs are audience-bound and cannot be replayed", async () => {
@@ -150,7 +166,7 @@ test("callback codes and grants require the original key, unexpired code and app
   if (!("redirectUri" in approval) || !approval.redirectUri) throw new Error("Expected callback");
   const code = new URL(approval.redirectUri).searchParams.get("code")!;
   const wrongKey = await importJWK(generateDeviceKey().privateKey, "ES256");
-  const proof = await signDeviceProof(wrongKey, "https://cloud.example/auth/device/exchange", f.thumbprint, code);
+  const proof = await signDeviceProof(wrongKey, "https://cloud.example/auth/device/exchange", f.thumbprint, code, Date.now());
   await expect(f.service.client("exchange", { requestId: f.pending.requestId, code, verifier: f.verifier, redirectUri: f.redirectUri, proof })).rejects.toThrow("proof rejected");
   expect(f.store.nativeLogins.exchange(f.pending.requestId, code, f.verifier, f.redirectUri, Date.now() + 61_000)).toBeUndefined();
   const grant = f.store.nativeLogins.exchange(f.pending.requestId, code, f.verifier, f.redirectUri)!;

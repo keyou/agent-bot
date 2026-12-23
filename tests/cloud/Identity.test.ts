@@ -83,7 +83,7 @@ test("device proof binds the challenge, service, identity and private key", asyn
   const { key } = await validateDeviceKey(generated.publicKey);
   const signer = await importJWK(generated.privateKey, "ES256");
   const expected = { audience: "https://cloud.test/device", subject: "device-a", nonce: "one-time-challenge" };
-  const proof = await signDeviceProof(signer, expected.audience, expected.subject, expected.nonce);
+  const proof = await signDeviceProof(signer, expected.audience, expected.subject, expected.nonce, Date.now());
   await expect(verifyDeviceProof(proof, key, expected)).resolves.toBeUndefined();
   for (const mismatch of [{ nonce: "other" }, { subject: "device-b" }, { audience: "https://other.test/device" }]) {
     await expect(verifyDeviceProof(proof, key, { ...expected, ...mismatch })).rejects.toThrow();

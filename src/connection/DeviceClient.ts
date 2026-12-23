@@ -74,7 +74,7 @@ export class DeviceClient {
       let onlineAt = 0;
       this.serverDelay = 0;
       try {
-        const { verification, origin, server, account } = await resolveDeviceServer({ credential, key },
+        const { verification, origin, server, serverNow, account } = await resolveDeviceServer({ credential, key },
           { development: this.options.development, signal: this.abort.signal, includeProfile: true }, preferred);
         if (verification.valid === null) this.serverDelay = verification.retryAfterMs ?? 0;
         if (verification.valid === false) { this.workspaceEntry = undefined; this.profile = undefined; }
@@ -83,14 +83,14 @@ export class DeviceClient {
           this.options.onStatus?.("revoked");
           return;
         }
-        if (verification.status === "valid" && server) {
+        if (verification.status === "valid" && server && serverNow) {
           credential = await this.options.credentials.rememberServer(credential, origin, server);
           if (this.abort.signal.aborted) return;
           this.workspaceEntry = deviceWorkspaceUrl(credential);
           this.profile = { name: "在线用户", ...(account ?? this.profile), origin: credential.origin };
           // HTTPS can work even while a proxy blocks the WebSocket upgrade.
           preferred = server.origins[(server.origins.indexOf(origin) + 1) % server.origins.length]!;
-          await this.connect(credential, key, () => { preferred = origin; onlineAt = Date.now(); this.options.onStatus?.("online"); });
+          await this.connect(credential, key, serverNow, () => { preferred = origin; onlineAt = Date.now(); this.options.onStatus?.("online"); });
         }
         else if (verification.status === "account_disabled") this.options.onStatus?.("account_disabled");
         else if (verification.valid === null) this.options.onError?.(new Error(verification.message));
@@ -107,7 +107,7 @@ export class DeviceClient {
     }
     this.options.onStatus?.("stopped");
   }
-  private async connect(credential: DeviceCredential, key: Awaited<ReturnType<typeof importJWK>>, online: () => void): Promise<void> {
+  private async connect(credential: DeviceCredential, key: Awaited<ReturnType<typeof importJWK>>, serverNow: () => number, online: () => void): Promise<void> {
     const url = new URL("/device/connect", credential.origin); url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const random = clientNonce();
     const socket = this.socket = new WebSocket(url, { headers: { [CLOUD_CHALLENGE_HEADER]: random },
@@ -127,7 +127,7 @@ export class DeviceClient {
     const value = challenge.parse(JSON.parse(String(bytes)));
     verifyCloud(value.server, { audience: credential.origin + "/device/connect", clientNonce: random, nonce: value.nonce },
       credential.server, this.options.development);
-    const proof = await signDeviceProof(key, credential.origin + "/device/connect", credential.deviceId, value.nonce);
+    const proof = await signDeviceProof(key, credential.origin + "/device/connect", credential.deviceId, value.nonce, serverNow());
     const authenticated = once(socket, "message", { signal: handshake });
     socket.send(JSON.stringify({ type: "authenticate", protocol: WORKSPACE_PROTOCOL_VERSION, deviceId: credential.deviceId, proof }));
     const [confirmation] = await authenticated;

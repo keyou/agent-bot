@@ -50,8 +50,8 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
     const text = await response.text(); if (text.length > 16_384) throw new Error("Device login response too large.");
     return JSON.parse(text) as unknown;
   };
-  const proof = (route: string, nonce: string) => signDeviceProof(key, origin + "/auth/device/" + route, thumbprint, nonce);
-  const { nonce, server } = await deviceChallenge(origin, keys.publicKey, AbortSignal.any([lifetime, AbortSignal.timeout(15_000)]), undefined, options.development);
+  const { nonce, server, serverNow } = await deviceChallenge(origin, keys.publicKey, AbortSignal.any([lifetime, AbortSignal.timeout(15_000)]), undefined, options.development);
+  const proof = (route: string, nonce: string) => signDeviceProof(key, origin + "/auth/device/" + route, thumbprint, nonce, serverNow());
   let started: z.infer<typeof startedSchema> | undefined;
   let saving: Promise<DeviceLoginResult> | undefined, polling: Promise<DeviceLoginResult> | undefined, redirectUri = "";
   const persist = (device: z.infer<typeof registrationSchema>, account: z.infer<typeof accountSchema>): Promise<DeviceLoginResult> => {
@@ -66,7 +66,7 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
       proof: await proof("exchange", code) }));
     if (grant.account.id !== grant.accountId) throw new Error("Account identity mismatch.");
     return { account: grant.account, complete: async () => {
-      if (grant.expiresAt <= Date.now()) throw new Error("Device login confirmation expired.");
+      if (grant.expiresAt <= serverNow()) throw new Error("Device login confirmation expired.");
       const device = registrationSchema.parse(await request("complete", { requestId: started!.requestId, grant: grant.grant,
         proof: await proof("complete", grant.grant) }));
       return persist(device, grant.account);
