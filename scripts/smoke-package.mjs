@@ -371,15 +371,23 @@ function runNpm(args, cwd, env = process.env) {
 
 function installMockCodex(directory) {
   fs.mkdirSync(directory);
+  const script = process.platform === "win32" ? "codex.cjs" : "codex";
+  fs.writeFileSync(path.join(directory, script), `#!/usr/bin/env node
+if (!process.argv.includes("app-server")) {
+  console.log("codex-cli 999.0.0");
+} else {
+  require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+    const { id, method } = JSON.parse(line);
+    if (id === undefined) return;
+    const result = method === "initialize" ? { userAgent: "codex-cli/999.0.0" }
+      : ["thread/list", "model/list"].includes(method) ? { data: [], nextCursor: null } : undefined;
+    console.log(JSON.stringify(result ? { id, result } : { id, error: { code: -32601, message: "Unknown method" } }));
+  });
+}
+`, { mode: 0o755 });
   if (process.platform === "win32") {
-    fs.writeFileSync(path.join(directory, "codex.cmd"), "@echo codex-cli 999.0.0\r\n");
-    return;
+    fs.writeFileSync(path.join(directory, "codex.cmd"), '@node "%~dp0codex.cjs" %*\r\n');
   }
-  fs.writeFileSync(
-    path.join(directory, "codex"),
-    "#!/bin/sh\nprintf 'codex-cli 999.0.0\\n'\n",
-    { mode: 0o755 },
-  );
 }
 
 function runInstalledCli(command, args, cwd) {

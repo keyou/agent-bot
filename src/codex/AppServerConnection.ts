@@ -56,6 +56,12 @@ export class AppServerConnection {
     private readonly logger: Logger,
   ) {
     this.bindOutput();
+    // A child can close its stdin before we receive its exit or close event.
+    this.process.stdin.on("error", (error: NodeJS.ErrnoException) => {
+      if (this.closed) return;
+      this.logger.warn({ code: error.code }, "App Server stdin failed; closing the connection.");
+      this.close();
+    });
     this.process.once("close", () => this.close());
   }
 
@@ -177,6 +183,7 @@ export class AppServerConnection {
   }
 
   private write(message: AppServerMessage): void {
+    if (this.closed) return;
     this.process.stdin.write(`${JSON.stringify(message)}\n`, "utf8");
   }
 }

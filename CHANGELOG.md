@@ -8,6 +8,7 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [0.1.29-alpha.8] - 2026-12-24
 
+- Keep Agent Bot running when an App Server closes its input pipe during startup or a request.
 - Use the same Workspace search palette from the toolbar and Ctrl+P. Search files by default, use @ for tasks, projects, prompts and final answers, or > for commands. Conversation search indexes the last 30 days of active tasks in the background.
 - Jump to individual turns, opt into draft suggestions, and hold Send on a narrow screen to queue a message. Open the bottom panel from a new tab.
 - Show model output speed and recent connection latency in Workspace. Add lightweight timing for task switches and sidebar resizing.

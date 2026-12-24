@@ -25,6 +25,20 @@ describe("AppServerConnection", () => {
     await expect(pending).resolves.toEqual({ userAgent: "codex" });
   });
 
+  test("rejects pending requests when the child closes stdin before exiting", async () => {
+    const process = fakeChildProcess();
+    const connection = new AppServerConnection(process.child, logger());
+    const pending = connection.request("initialize");
+    const brokenPipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    process.child.stdin.emit("error", brokenPipe);
+    await expect(pending).rejects.toThrow("App Server connection closed");
+    await expect(connection.request("model/list")).rejects.toThrow("after connection closed");
+    connection.notify("initialized");
+    process.child.emit("close", 1, null);
+    process.child.stdin.emit("error", brokenPipe);
+    expect(process.writtenJson()).toEqual([{ id: 1, method: "initialize" }]);
+  });
+
   test("preserves JSON-RPC error metadata", async () => {
     const process = fakeChildProcess();
     const connection = new AppServerConnection(process.child, logger());
