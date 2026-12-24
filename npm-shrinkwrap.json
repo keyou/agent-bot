@@ -1,12 +1,12 @@
 {
   "name": "@keyou007/agent-bot",
-  "version": "0.1.29-alpha.7",
+  "version": "0.1.29-alpha.8",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@keyou007/agent-bot",
-      "version": "0.1.29-alpha.7",
+      "version": "0.1.29-alpha.8",
       "license": "GPL-3.0-only",
       "dependencies": {
         "@clack/prompts": "1.7.0",
