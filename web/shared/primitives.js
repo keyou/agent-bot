@@ -204,6 +204,8 @@ export const workspaceVideoTypes = new Map([
   [".m2ts", "video/mp2t"],
   [".vob", "video/mpeg"],
 ]);
+export const narrowWorkspaceLayout = () => window.innerWidth <= 650 || window.innerWidth <= 950 && window.innerHeight <= 500;
+
 export const workspaceZipExtensions = new Set([
   ".zip",
   ".zipx",

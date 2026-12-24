@@ -8,7 +8,7 @@ import type { TurnViewState } from "../presentation/turnViewTypes.js";
 
 export type WorkspaceAppServer = Pick<AgentRuntime, "listRemoteSessions" | "readRemoteHistoryPage" | "readRemoteTurn"
   | "readRemoteSession" | "readRemoteLatestUserPrompt" | "getAgentFamily">;
-export type ExternalSession = SessionRecord & { remoteSessionId: string; external: true };
+export type ExternalSession = SessionRecord & { remoteSessionId: string; external: true; rolloutPath?: string };
 type LatestPrompt = { value?: string; expires: number; pending?: Promise<void> };
 type Catalogue = {
   agent: string;
@@ -32,7 +32,7 @@ function externalSessionId(agentName: string, remoteSessionId: string): string {
 function externalSession(agentName: string, remote: RemoteSessionSummary, archived: boolean): ExternalSession {
   return {
     external: true, localSessionId: externalSessionId(agentName, remote.id), remoteSessionId: remote.id, contextKey: "", runtimeKind: "codex",
-    agentName, cwd: remote.cwd, title: remote.title || remote.preview || remote.id,
+    agentName, cwd: remote.cwd, title: remote.title || remote.preview || remote.id, rolloutPath: remote.rolloutPath,
     modelProvider: remote.modelProvider, model: remote.model, modelBackendVariant: remote.modelBackendVariant, reasoningEffort: remote.reasoningEffort, permissionMode: remote.permissionMode,
     createdAt: timestamp(remote.createdAt), updatedAt: timestamp(remote.recencyAt ?? remote.updatedAt ?? remote.createdAt),
     status: archived ? "closed" : remote.status === "active" ? "running" : remote.status === "error" ? "failed" : "ready",
@@ -329,15 +329,32 @@ export class WorkspaceAppServerSessions {
     for (const turn of [...missing].reverse()) await this.importPage(store, task, turn);
   }
 
-  async history(task: ExternalSession, before?: string) {
+  async history(task: ExternalSession, before?: string, anchor?: string, abandoned?: () => boolean) {
     const key = (turn: string) => task.localSessionId + ":" + turn;
     const cursor = before && this.cursors.get(key(before))?.cursor;
     if (before && !cursor) return;
-    const { turns, cursor: next } = await this.readPage(task, cursor);
+    let { turns, cursor: next } = await this.readPage(task, cursor);
     if (!before) {
       const prompt = turns.map(turn => turn.activities.filter(item => item.kind === "user")
         .reverse().find(item => item.text.trim())?.text ?? turn.prompt).find(value => value?.trim());
       this.rememberLatestPrompt(task, prompt);
+      if (anchor && next && !turns.some(turn => turn.turnId === anchor)) {
+        // Use the opaque cursor after the hit, never the cursor after the latest page.
+        const target = await this.servers.get(task.agentName)?.readRemoteTurn?.(task.remoteSessionId, anchor);
+        if (target?.turnId === anchor) {
+          turns = [hydrateTurnViewState(createTurnViewState(task.localSessionId, anchor, target.startedAt ?? 0,
+            task.title, undefined, task.cwd), target)];
+          next = target.olderCursor;
+        } else {
+          const seen = new Set<string>();
+          while (next && !turns.some(turn => turn.turnId === anchor)) {
+            if (abandoned?.() || seen.has(next)) return;
+            seen.add(next);
+            ({ turns, cursor: next } = await this.readPage(task, next));
+          }
+          if (!turns.some(turn => turn.turnId === anchor)) return;
+        }
+      }
     }
     for (const state of turns) this.details.set(key(state.turnId), state);
     while (this.details.size > 32) this.details.delete(this.details.keys().next().value!);

@@ -2,7 +2,7 @@ import { DataChannelTransport } from '../../web/transport/DataChannelTransport.j
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { WorkspaceClient } from '../../web/client/WorkspaceClient.js';
 import { MultiplexConnection } from '../../web/protocol/MultiplexConnection.js';
-import { ConnectionState, connectionDetails, selectedRtcPath } from '../../web/transport/ConnectionState.js';
+import { ConnectionState, connectionDetails, requestBars, selectedRtcPath } from '../../web/transport/ConnectionState.js';
 import { TransportError } from '../../web/transport/TransportError.js';
 
 const connections = [];
@@ -57,6 +57,23 @@ test('rendered cloud links keep page routes and explicit device selection',() =>
   expect(new URL(c.resource(prefix+'/workspace?task=old')).pathname).toBe('/workspace');
   expect(c.resource('/workspace/image?id=file')).toBe('https://workspace.example'+prefix+'/workspace/image?id=file');
   expect(c.url('/workspace').pathname).toBe(prefix+'/workspace');
+});
+test('request signal uses four latency bands and distinguishes missing readings', () => {
+  expect([undefined, 0, 99, 100, 299, 300, 800, 801, 1781].map(requestBars)).toEqual([0, 4, 4, 3, 3, 2, 2, 1, 1]);
+});
+test('the latest request includes reading the body and ignores failed reads and open streams',async () => {
+  vi.useFakeTimers();
+  const c = client(async () => Response.json({serverMs:126}));
+  await c.readJson('/workspace/focus',{},() => vi.advanceTimersByTime(1781));
+  const sample = c.connection.value.lastRequest;
+  expect(sample).toEqual({ms:1781,serverMs:126,at:Date.now()});
+  expect(connectionDetails(c.connection.value)).toContain('最近请求延迟：1781 ms（服务端处理 126 ms）');
+  await c.fetch('/workspace/events');
+  c.transport.direct.channel.fetch.mockResolvedValueOnce(Response.json({}, {status:503}));
+  await c.readJson('/workspace/task');
+  expect(c.connection.value.lastRequest).toBe(sample);
+  await c.readJson('/workspace/session',{},() => vi.advanceTimersByTime(45));
+  expect(c.connection.value.lastRequest.ms).toBe(45);
 });
 test('a disconnected read falls back once while preserving its scope and caller signal',async () => {
   const c = client(async () => {throw new TransportError('closed');}), signal = new AbortController().signal;
@@ -128,6 +145,55 @@ test('thirty-day sessions keep channel streams alive and reconnect at the host l
   expect(f.connection.available).toBe(false);
   expect(f.closed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({code:'closed',retryable:true}));
   expect(stream.failure.code).toBe('closed');
+});
+test('HTTP uploads report bytes and preserve scoped POST headers, response status and cancellation',async () => {
+  const uploads = [], progress = vi.fn();
+  vi.stubGlobal('XMLHttpRequest',class {
+    upload = {};
+    headers = new Headers();
+    open(method,url) { this.method = method; this.responseURL = url; }
+    setRequestHeader(name,value) { this.headers.set(name,value); }
+    getAllResponseHeaders() { return 'Retry-After: 4\r\nContent-Type: application/json\r\n'; }
+    send(body) { this.body = body; uploads.push(this); }
+    abort() { this.onabort(); }
+  });
+  const c = new WorkspaceClient({mode:'cloud',prefix:'/api/devices/test/profiles/test'});
+  c.authorize('account');
+  const options = {method:'POST',body:'{"files":[]}',headers:{'x-workspace-csrf':'workspace'},onUploadProgress:progress};
+  const result = c.readJson('/workspace/operation',options);
+  const xhr = uploads[0];
+  expect(xhr.responseURL).toBe('https://workspace.example/api/devices/test/profiles/test/workspace/operation');
+  expect(xhr.method).toBe('POST');
+  expect(xhr.headers.get('x-agentbot-csrf')).toBe('account');
+  expect(xhr.headers.get('x-workspace-csrf')).toBe('workspace');
+  expect(xhr.body).toBe(options.body);
+  xhr.upload.onprogress({loaded:7});
+  expect(progress).toHaveBeenCalledExactlyOnceWith(7);
+  xhr.status = 429; xhr.response = new TextEncoder().encode('{"error":"busy"}').buffer; xhr.onload();
+  const {response,data} = await result;
+  expect(response.status).toBe(429);
+  expect(response.headers.get('retry-after')).toBe('4');
+  expect(data).toEqual({error:'busy'});
+  const controller = new AbortController();
+  const cancelled = c.readJson('/workspace/operation',{...options,signal:controller.signal});
+  controller.abort(new DOMException('timeout','TimeoutError'));
+  await expect(cancelled).rejects.toBe(controller.signal.reason);
+  expect(uploads).toHaveLength(2);
+  c.close();
+});
+test('direct file progress counts host credits and confirms the final bytes on success',async () => {
+  const {connection} = channel(), progress = vi.fn();
+  const result = connection.fetch('/workspace/operation',{method:'POST',body:'12345678',onUploadProgress:progress});
+  const stream = [...connection.streams.values()][0];
+  await vi.waitFor(() => expect(stream.sentEnd).toBe(true));
+  expect(progress).not.toHaveBeenCalled();
+  stream.receive({type:'credit',bytes:3});
+  stream.receive({type:'credit',bytes:4});
+  expect(progress.mock.calls).toEqual([[3],[7]]);
+  stream.receive({type:'headers',value:{status:200,headers:{}}});
+  stream.receive({type:'end'});
+  expect((await result).ok).toBe(true);
+  expect(progress.mock.calls).toEqual([[3],[7],[8]]);
 });
 test('a Workspace upload can exceed one minute without extending the timeout for ordinary reads',async () => {
   vi.useFakeTimers();

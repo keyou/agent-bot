@@ -20,7 +20,7 @@ export class WorkspaceClient {
   pageUrl(input) { return this.transport.endpoint.pageUrl(input); }
   resource(input) { return this.transport.endpoint.resource(input); }
   fetch(input, options) { return this.session.fetch(input,options); }
-  readJson(input, options) { return this.session.readJson(input,options); }
+  readJson(input, options, onHeaders) { return this.session.readJson(input,options,onHeaders); }
   events(input, options) { return this.session.events(input,options); }
   socket(input, protocols) { return this.session.socket(input,protocols); }
   negotiate(base) { return this.session.negotiate(base); }

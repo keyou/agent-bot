@@ -9,7 +9,6 @@ import type { WorkspaceDocument, MarkdownDocument, MediaDocument, ViewerDocument
 import { RemoteRequestRegistry, remoteWorkspacePrincipal } from "../connection/RemoteRequestRegistry.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import path from "node:path";
@@ -47,9 +46,6 @@ import {
   TURN_PREVIEW_CLIENT_SCRIPT,
 } from "./TurnPreviewPage.js";
 
-const require = createRequire(import.meta.url);
-let mermaidSource: string | undefined;
-let zipSource: string | undefined;
 const SECRET_FILE = "secret";
 const PORT_FILE = "port";
 const SHORT_TOKEN_BYTES = 12;
@@ -514,18 +510,8 @@ export class LocalFileViewerServer {
       this.sendJavascript(response, request.method === "HEAD");
       return;
     }
-    if (route === "/assets/zip-reader.js") {
-      zipSource ??= fs.readFileSync(path.join(path.dirname(require.resolve("@zip.js/zip.js/package.json")), "dist/zip-native.min.js"), "utf8");
-      this.sendJavascript(response, request.method === "HEAD", zipSource);
-      return;
-    }
     if (route === "/assets/turn-preview.js") {
       this.sendJavascript(response, request.method === "HEAD", TURN_PREVIEW_CLIENT_SCRIPT);
-      return;
-    }
-    if (route === "/assets/mermaid.js") {
-      mermaidSource ??= fs.readFileSync(require.resolve("mermaid/dist/mermaid.min.js"), "utf8");
-      this.sendJavascript(response, request.method === "HEAD", mermaidSource);
       return;
     }
     const turnPreviewMatch = new RegExp(`^/turn-preview/([A-Za-z0-9_-]{${SHORT_TOKEN_LENGTH}})$`, "u").exec(route);
@@ -1780,7 +1766,7 @@ function readTextPreview(
 
 export function classifyFileContent(filePath: string, size = fs.statSync(filePath).size): FileContentClassification {
   const ext = path.extname(filePath).toLowerCase();
-  if (ZIP_EXTENSIONS.includes(ext)) return { kind: "binary", archive: true };
+  if (ZIP_EXTENSIONS.includes(ext) || /\.(?:tgz|tar\.gz)$/iu.test(filePath)) return { kind: "binary", archive: true };
   if (VIDEO_CONTENT_TYPES.has(ext)) return { kind: "binary" };
   const length = Math.min(size, MAX_CONTENT_SAMPLE_BYTES);
   if (length === 0) return { kind: "text", encoding: "utf-8" };

@@ -25,7 +25,7 @@
     pieces: {name:'咔咔的作品',key:'hidePieces',initial:false,inverted:true},
     pet: {name:'咔咔',key:'hidePet',initial:false,inverted:true},
     routes: {name:'通行路线',key:'showRoutes',initial:false},
-    decorations: {name:'工作台装扮',key:'showDecorations',initial:true},
+    decorations: {name:'工作台装扮',key:'showDecorations',initial:false},
     weather: {name:'天气效果',key:'weatherStrength',last:'previousWeatherStrength',initial:40},
     background: {name:'背景',key:'backgroundStrength',last:'previousBackgroundStrength',initial:20},
   };
@@ -186,7 +186,11 @@
       },{capture:true,passive:true});
       on(document,'visibilitychange',this.resume);
       on(this.reduced,'change',this.resume);
-      this.observer=new ResizeObserver(()=>{
+      this.observer=new ResizeObserver(entries=>{
+        if (entries.some(entry=>entry.target===this.session.recentView?.node)) {
+          if (this.world.sky) this.world.sky.nextMeasure=0;
+          if (entries.length===1) return;
+        }
         if (!this.route?.sending && !this.drag && !writingDraft()) this.dock=this.route=null;
         this.invalidate();
       });
@@ -203,7 +207,7 @@
       if (!this.observer) return;
       this.observer.disconnect();
       const {chat,left,composer,jump,planButton}=this.session;
-      for (const el of [this.app,chat,left,composer,composer?.parentElement,jump,planButton,this.home,this.home?.parentElement,
+      for (const el of [this.app,chat,left,this.session.recentView?.node,composer,composer?.parentElement,jump,planButton,this.home,this.home?.parentElement,
         this.life?.sill.node,this.headerButton?.parentElement]) {
         if (el) this.observer.observe(el);
       }

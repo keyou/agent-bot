@@ -1,4 +1,68 @@
 import { workspaceClient } from "../web/client/WorkspaceClient.js";
+import { Bot, UserRound, createElement } from 'lucide';
+
+export function taskSearchFilters(change) {
+  const scopes = document.createElement('div');
+  scopes.className = 'task-search-scopes';
+  const toggle = (shape,label) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.tooltip = label;
+    button.setAttribute('aria-label',label);
+    button.setAttribute('aria-pressed','false');
+    button.append(createElement(shape,{width:16,height:16,'stroke-width':1.8,'aria-hidden':'true'}));
+    button.onclick = () => {
+      button.setAttribute('aria-pressed',String(button.getAttribute('aria-pressed') !== 'true'));
+      change();
+    };
+    scopes.append(button);
+    return button;
+  };
+  const prompts = toggle(UserRound,'搜索用户提问'), answers = toggle(Bot,'搜索最终回答');
+  const time = document.createElement('select');
+  time.className = 'task-search-time';
+  time.setAttribute('aria-label','任务最近活跃时间');
+  for (const [value,name] of [['','全部时间'],['1','今天'],['3','最近 3 天'],['7','最近一周'],['30','最近一月']]) {
+    const option = document.createElement('option');
+    option.value = value; option.textContent = name; time.append(option);
+  }
+  time.onchange = change;
+  const params = () => ({
+    prompts:prompts.getAttribute('aria-pressed') === 'true' ? '1' : undefined,
+    answers:answers.getAttribute('aria-pressed') === 'true' ? '1' : undefined,
+    days:time.value || undefined,
+  });
+  const restore = (saved = {}) => {
+    prompts.setAttribute('aria-pressed',String(saved.prompts === '1'));
+    answers.setAttribute('aria-pressed',String(saved.answers === '1'));
+    const selected = [...time.options].find(option => option.value === saved.days) ?? time.options[0];
+    selected.selected = true;
+  };
+  return {scopes,time,params,restore};
+}
+
+export async function readSearchEvents(response,signal,receive) {
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (!signal.aborted) {
+      const {value,done} = await reader.read();
+      if (done) break;
+      const lines = (buffer+decoder.decode(value,{stream:true})).split('\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (signal.aborted) return;
+        const event = JSON.parse(line);
+        receive(event);
+        if (event.type === 'done') return event.data;
+      }
+    }
+    if (!signal.aborted) throw new Error('搜索连接中断，结果可能不完整');
+  } finally {
+    reader.releaseLock?.();
+  }
+}
+
 class WorkspaceProjectSearchUI {
   constructor(files, box, ui) {
     this.files = files;
@@ -259,20 +323,7 @@ class WorkspaceProjectSearchUI {
       const data = await response.json();
       receive({...data,type:'paths'}); receive({type:'done'}); return;
     }
-    const reader = response.body.getReader(), decoder = new TextDecoder();
-    let buffer = '', finished = false;
-    while (!controller.signal.aborted) {
-      const {value,done} = await reader.read();
-      if (done) break;
-      const lines = (buffer+decoder.decode(value,{stream:true})).split('\n');
-      buffer = lines.pop();
-      for (const line of lines) {
-        const event = JSON.parse(line);
-        if (event.type === 'done') finished = true;
-        receive(event);
-      }
-    }
-    if (!finished && !controller.signal.aborted) throw new Error('搜索连接中断，结果可能不完整');
+    await readSearchEvents(response,controller.signal,receive);
   }
   // Keep the outgoing rows live until the next list has a batch to display.
   retainResults(previous,node,bar,list,status,stop) {

@@ -39,6 +39,7 @@ class ChannelStream {
     } else if (frame.type === 'credit') {
       if (this.credit + frame.bytes > STREAM_WINDOW_BYTES) throw new Error('Invalid stream credit.');
       this.credit += frame.bytes; this.wake?.(); this.wake = undefined;
+      this.onCredit?.(frame.bytes);
     } else if (frame.type === 'end') {
       if (this.receivedEnd || !this.head) throw new Error('Invalid stream end.');
       this.receivedEnd = true; this.flush(); this.finish();
@@ -104,6 +105,11 @@ export class MultiplexConnection {
     const request = new Request(new URL(path, location.origin), options);
     request.signal.throwIfAborted();
     const stream = this.open({kind:'http',method:request.method,path,headers:Object.fromEntries(request.headers)});
+    if (options.onUploadProgress) {
+      // Count bytes consumed by the host, not bytes buffered in the data channel.
+      let received = 0;
+      stream.onCredit = bytes => options.onUploadProgress(received += bytes);
+    }
     const cancel = () => stream.cancel(true,request.signal.reason); request.signal.addEventListener('abort',cancel,{once:true});
     const { timeoutMs } = workspaceRequestLimits(request.method,path);
     const headTimeout = setTimeout(() => stream.cancel(true,new TransportError('timeout')),timeoutMs);
@@ -127,6 +133,11 @@ export class MultiplexConnection {
     try {
       const head = await stream.headers;
       clearTimeout(headTimeout);
+      // The host stops granting credit once it sees the end of the request.
+      // A successful response confirms any final bytes still in the window.
+      if (stream.sentEnd && head.status >= 200 && head.status < 300 && stream.credit < STREAM_WINDOW_BYTES)
+        stream.onCredit?.(STREAM_WINDOW_BYTES-stream.credit);
+      stream.onCredit = undefined;
       const body = request.method === 'HEAD' || [204,205,304].includes(head.status) ? null : stream.body;
       if (!body) void stream.body.cancel();
       return new Response(body,{status:head.status,headers:head.headers});

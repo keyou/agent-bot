@@ -6,6 +6,15 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Use the same Workspace search palette from the toolbar and Ctrl+P. Search files by default, use @ for tasks, projects, prompts and final answers, or > for commands. Conversation search indexes the last 30 days of active tasks in the background.
+- Jump to individual turns, opt into draft suggestions, and hold Send on a narrow screen to queue a message. Open the bottom panel from a new tab.
+- Show model output speed and recent connection latency in Workspace. Add lightweight timing for task switches and sidebar resizing.
+- Browse TGZ archives, preview individual files with shared file icons, and switch between rendered Mermaid diagrams and source.
+- Add opt-in Windows crash capture for supervised workers. ProcDump records a local triage dump on unhandled native exceptions, with optional offline stack traces from CDB.
+- Add a shared anonymous Wish Wall beside the Workspace network icon. Post wishes and comments with up to three compressed images (5 MiB total), vote, mark your own wishes fulfilled and see unread administrator replies and status updates.
+- Reset and edit prompts in place on supported App Server threads. Hide obsolete Reset copies from task lists and recognize idle Windows writers launched through npm.
+- Split cloud and administration into the standalone `@keyou007/agent-bot-server` package. Keep local Workspace and device login in `agentbot`, and omit TypeScript sources and source maps from both packages.
+
 ## [0.1.29-alpha.7] - 2026-12-23
 
 - Use server time for device sign-in, status checks, reconnects and logout so a computer clock that runs fast or slow no longer causes spurious HTTP 401 errors. Older clients have 15 seconds of clock tolerance, with replay protection throughout the proof lifetime.

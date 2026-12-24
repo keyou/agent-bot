@@ -1,13 +1,15 @@
 import { workspaceClient } from "../web/client/WorkspaceClient.js";
-import { connectionDetails } from "../web/transport/ConnectionState.js";
+import { connectionDetails, requestBars } from "../web/transport/ConnectionState.js";
 import { ConnectionNotice } from '../web/ConnectionNotice.js';
 import { richHtml } from "../web/rendering/rich-content.js";
-import { workspaceFindPattern, workspaceFindOccurrences, workspacePromptQuoteTextLimit, workspaceFindRows, workspacePreviewRowHeight } from "../web/shared/primitives.js";
-import { WorkspaceProjectSearchUI } from "./workspace-search.js";
+import { narrowWorkspaceLayout as narrowFileLayout, workspaceFindPattern, workspaceFindOccurrences, workspacePromptQuoteTextLimit, workspaceFindRows, workspacePreviewRowHeight } from "../web/shared/primitives.js";
+import { taskSearchFilters, WorkspaceProjectSearchUI } from "./workspace-search.js";
+import { createIcon, fileIcon } from "../web/shared/file-icons.js";
 import { FilePreview } from "./file-preview.js";
 import { WorkspacePagedComparison, WorkspaceComparison } from "./workspace-comparison.js";
 import { WorkspaceMarkdownDiff } from "./workspace-markdown-diff.js";
 import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
+import { measureResize } from "./workspace-performance.js";
 (() => {
   // A proxy may forward its upstream Host. Keep signed file requests on the page origin.
   const workspaceFileApi = value => {
@@ -352,7 +354,6 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     chat: '<path d="M21 11a8 8 0 0 1-8 8H8l-5 3V11a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8Z"/>',
     annotation: '<path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M9 10h6m-3-3v6"/>',
     quote: '<path fill="currentColor" stroke="none" d="M10 6c-3.6.6-6 3.7-6 7.1V17a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-4H7.25C7.54 11.24 8.54 10.15 10 9.6V6Zm10 0c-3.6.6-6 3.7-6 7.1V17a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-4h-2.75c.29-1.76 1.29-2.85 2.75-3.4V6Z"/>',
-    folder: '<path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
     tree: '<rect x="3" y="2" width="6" height="5" rx="1"/><path d="M6 7v13h6M6 12h6"/><rect x="12" y="9" width="9" height="6" rx="1"/><rect x="12" y="17" width="9" height="6" rx="1"/>',
     list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
     zoomIn: '<circle cx="10" cy="10" r="6"/><path d="m14.5 14.5 5 5M7 10h6m-3-3v6"/>',
@@ -388,6 +389,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     pin: '<path d="M9 3h6m-1 0v5l3 4v2H7v-2l3-4V3m2 11v7"/>',
     unpin: '<path d="m3 3 18 18M9 3h6m-1 0v5l3 4m-8-2-2 2v2h7m-2 0v7"/>',
     moreTabs: '<path d="m7 10 5 5 5-5"/>',
+    ellipsis: '<g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></g>',
     check: '<path d="m5 12 4 4L19 6"/>',
     download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
     archive: '<path d="M5 3h14v18H5zM10 3v3h3v3h-3v3h3v3h-3v3h3v-3"/>',
@@ -398,7 +400,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     send: '<path d="m22 2-7 20-4-9-9-4Z M22 2 11 13"/>',
     lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V6a4 4 0 0 1 8 0v4M12 14v3"/>',
     branch: '<circle cx="6" cy="4" r="2"/><circle cx="6" cy="20" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 6v12M18 8a10 10 0 0 1-12 9"/>',
-    network: '<path d="M2 8a15 15 0 0 1 20 0M5.5 11.5a10 10 0 0 1 13 0M9 15a5 5 0 0 1 6 0"/><circle cx="12" cy="18.5" r="1.25" fill="currentColor" stroke="none"/>',
+    network: '<path d="M2 8a15 15 0 0 1 20 0"/><path d="M5.5 11.5a10 10 0 0 1 13 0"/><path d="M9 15a5 5 0 0 1 6 0"/><circle cx="12" cy="18.5" r="1.25" fill="currentColor" stroke="none"/>',
     paw: '<ellipse cx="9" cy="5.5" rx="1.65" ry="2.5"/><ellipse cx="15" cy="5.5" rx="1.65" ry="2.5"/><ellipse cx="4" cy="10" rx="1.65" ry="2.3" transform="rotate(-24 4 10)"/><ellipse cx="20" cy="10" rx="1.65" ry="2.3" transform="rotate(24 20 10)"/><path d="M12 11c-2.6 0-3.5 2.4-5.4 4.3-3 3.2-.6 6.9 3.1 5.4a6.5 6.5 0 0 1 4.6 0c3.7 1.5 6.1-2.2 3.1-5.4C15.5 13.4 14.6 11 12 11Z"/>',
     plus: '<path d="M12 4v16M4 12h16"/>',
     new: '<rect x="3" y="3" width="18" height="18" rx="2.5"/><path d="M3 8h18M7 5.5h.01M10 5.5h.01"/>',
@@ -423,44 +425,8 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/>',
     sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
     moon: '<path d="M21 14a9 9 0 0 1-11-11 9 9 0 1 0 11 11Z"/>',
-    'file-javascript': '<g stroke="none"><g transform="matrix(0.5 0 0 0.5 3 -16)"><g><path fill="currentColor" stroke="none" d="M 12.65625 59.96094 Q 12.65625 64.94141 10.1953125 67.70508 Q 7.734375 70.46875 3.6328125 70.46875 Q 1.7187501 70.46875 0.48828125 70.01953 L 0.48828125 65.64453 Q 1.6015626 66.40625 3.359375 66.40625 Q 8.0078125 66.40625 8.0078125 59.21875 L 8.0078125 41.992188 L 12.65625 41.992188 L 12.65625 59.96094 Z M 18.027344 68.88672 L 18.027344 64.10156 Q 18.671875 64.6875 19.560547 65.15625 Q 20.449219 65.625 21.445313 65.947266 Q 22.441406 66.26953 23.437498 66.44531 Q 24.433596 66.62109 25.27344 66.62109 Q 28.203125 66.62109 29.638672 65.64453 Q 31.074219 64.66797 31.074219 62.812496 Q 31.074219 61.816406 30.595705 61.083984 Q 30.117188 60.351566 29.257813 59.746094 Q 28.398438 59.140625 27.236328 58.58398 Q 26.074219 58.027348 24.746094 57.421875 Q 23.320313 56.660156 22.089844 55.878906 Q 20.859375 55.097656 19.951172 54.15039 Q 19.042969 53.203125 18.52539 52.01172 Q 18.007813 50.820313 18.007813 49.21875 Q 18.007813 47.246094 18.896484 45.791016 Q 19.785156 44.335938 21.240234 43.38867 Q 22.69531 42.441406 24.550781 41.98242 Q 26.406248 41.523438 28.339842 41.523438 Q 32.734375 41.523438 34.746094 42.51953 L 34.746094 47.109375 Q 32.36328 45.39062 28.613281 45.39062 Q 27.578125 45.39062 26.552734 45.585934 Q 25.527344 45.781246 24.716797 46.230465 Q 23.90625 46.679684 23.398438 47.382816 Q 22.890623 48.085938 22.890623 49.08203 Q 22.890623 50.01953 23.28125 50.703125 Q 23.671875 51.386723 24.423828 51.953125 Q 25.175783 52.51953 26.259766 53.05664 Q 27.34375 53.59375 28.769531 54.218754 Q 30.234375 54.98047 31.533201 55.820313 Q 32.83203 56.660156 33.81836 57.67578 Q 34.804688 58.691406 35.38086 59.931644 Q 35.95703 61.171875 35.95703 62.753906 Q 35.95703 64.88281 35.097656 66.34766 Q 34.23828 67.8125 32.783203 68.73047 Q 31.328125 69.64844 29.433596 70.05859 Q 27.539063 70.46875 25.429688 70.46875 Q 24.72656 70.46875 23.701172 70.36133 Q 22.675781 70.25391 21.601563 70.04883 Q 20.527344 69.84375 19.570313 69.55078 Q 18.613281 69.25781 18.027344 68.88672 Z" /></g></g></g>',
-    'file-typescript': '<g stroke="none"><g transform="matrix(0.46511627906976744 0 0 0.46511627906976744 2 -14.046511627906975)"><g><path fill="currentColor" stroke="none" d="M 21.425781 45.9375 L 13.378907 45.9375 L 13.378907 70 L 8.730469 70 L 8.730469 45.9375 L 0.70312494 45.9375 L 0.70312494 41.992188 L 21.425781 41.992188 L 21.425781 45.9375 Z M 24.238283 68.88672 L 24.238283 64.10156 Q 24.882813 64.6875 25.771484 65.15625 Q 26.660158 65.625 27.65625 65.947266 Q 28.652344 66.26953 29.648438 66.44531 Q 30.644531 66.62109 31.484375 66.62109 Q 34.414063 66.62109 35.84961 65.64453 Q 37.285156 64.66797 37.285156 62.812496 Q 37.285156 61.816406 36.80664 61.083984 Q 36.328125 60.351566 35.46875 59.746094 Q 34.609375 59.140625 33.447266 58.58398 Q 32.285156 58.027348 30.957031 57.421875 Q 29.531252 56.660156 28.300781 55.878906 Q 27.070313 55.097656 26.16211 54.15039 Q 25.253906 53.203125 24.736328 52.01172 Q 24.21875 50.820313 24.21875 49.21875 Q 24.21875 47.246094 25.107422 45.791016 Q 25.996094 44.335938 27.451172 43.38867 Q 28.90625 42.441406 30.761717 41.98242 Q 32.617188 41.523438 34.55078 41.523438 Q 38.945313 41.523438 40.95703 42.51953 L 40.95703 47.109375 Q 38.57422 45.39062 34.82422 45.39062 Q 33.789063 45.39062 32.76367 45.585934 Q 31.738281 45.781246 30.927734 46.230465 Q 30.117188 46.679684 29.609375 47.382816 Q 29.101563 48.085938 29.101563 49.08203 Q 29.101563 50.01953 29.492188 50.703125 Q 29.882813 51.386723 30.634766 51.953125 Q 31.386719 52.51953 32.470703 53.05664 Q 33.554688 53.59375 34.98047 54.218754 Q 36.445313 54.98047 37.74414 55.820313 Q 39.04297 56.660156 40.029297 57.67578 Q 41.015625 58.691406 41.591797 59.931644 Q 42.16797 61.171875 42.16797 62.753906 Q 42.16797 64.88281 41.308594 66.34766 Q 40.44922 67.8125 38.99414 68.73047 Q 37.539063 69.64844 35.64453 70.05859 Q 33.75 70.46875 31.640625 70.46875 Q 30.9375 70.46875 29.91211 70.36133 Q 28.88672 70.25391 27.8125 70.04883 Q 26.738281 69.84375 25.78125 69.55078 Q 24.824217 69.25781 24.238283 68.88672 Z" /></g></g></g>',
-    'file-cpp': '<g stroke="none"><g transform="matrix(0.5333333333333333 0 0 0.5333333333333333 1.8000000000000007 -17.866666666666667)"><g><path fill="currentColor" stroke="none" d="M 22.988281 68.828125 Q 19.824219 70.46875 15.1171875 70.46875 Q 9.0234375 70.46875 5.3515625 66.62109 Q 1.6796875 62.773438 1.6796875 56.523438 Q 1.6796875 49.804688 5.8105464 45.664063 Q 9.941406 41.523438 16.25 41.523438 Q 20.3125 41.523438 22.988281 42.67578 L 22.988281 47.285156 Q 20.15625 45.60547 16.738281 45.60547 Q 12.187499 45.60547 9.365234 48.515625 Q 6.5429688 51.42578 6.5429688 56.289066 Q 6.5429688 60.91797 9.1796875 63.66211 Q 11.816405 66.40625 16.113281 66.40625 Q 20.078125 66.40625 22.988281 64.53125 L 22.988281 68.828125 Z" /></g></g><path d="M16.3 10.2v4.2m-1.45-2.1h2.9M21.3 10.2v4.2m-1.45-2.1h2.9" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-cpp-header': '<g stroke="none"><g transform="matrix(0.5172413793103449 0 0 0.5172413793103449 2.249999999999999 -16.70689655172414)"><g><path fill="currentColor" stroke="none" d="M 25.957031 70 L 21.289063 70 L 21.289063 57.851563 L 8.105469 57.851563 L 8.105469 70 L 3.4570313 70 L 3.4570313 41.992188 L 8.105469 41.992188 L 8.105469 53.769535 L 21.289063 53.769535 L 21.289063 41.992188 L 25.957031 41.992188 L 25.957031 70 Z" /></g></g><path d="M19 8h3M19 12h3" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" opacity="0.7" /></g>',
-    'file-python': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M11.85 2.25c-3.33 0-4.83 1.02-4.83 3.15v1.48h5.18v1.14H5.31C2.86 8.02 1.9 9.73 1.9 12.87c0 3.02 1.08 4.65 3.38 4.65h1.33v-2.65c0-2.49 1.71-4.02 4.23-4.02h3.31c2.28 0 3.67-1.14 3.67-3.41V5.47c0-2.15-1.81-3.22-5.97-3.22Z M10.28 4.76a.86.86 0 1 1-1.72 0 .86.86 0 0 1 1.72 0Z"/><path fill="var(--file-icon-secondary,currentColor)" fill-rule="evenodd" transform="rotate(180 12 12)" d="M11.85 2.25c-3.33 0-4.83 1.02-4.83 3.15v1.48h5.18v1.14H5.31C2.86 8.02 1.9 9.73 1.9 12.87c0 3.02 1.08 4.65 3.38 4.65h1.33v-2.65c0-2.49 1.71-4.02 4.23-4.02h3.31c2.28 0 3.67-1.14 3.67-3.41V5.47c0-2.15-1.81-3.22-5.97-3.22Z M10.28 4.76a.86.86 0 1 1-1.72 0 .86.86 0 0 1 1.72 0Z"/></g>',
-    'file-go': '<g stroke="none"><g transform="matrix(0.32142857142857145 0 0 0.32142857142857145 4.678571428571429 -6.000000000000001)"><g><path fill="currentColor" stroke="none" d="M 25.3125 68.08594 Q 20.9375 70.46875 15.566406 70.46875 Q 9.355469 70.46875 5.5078125 66.60156 Q 1.6601564 62.73438 1.6601564 56.367188 Q 1.6601564 49.86328 5.8691406 45.69336 Q 10.078125 41.523438 16.5625 41.523438 Q 21.230469 41.523438 24.414063 42.890625 L 24.414063 47.67578 Q 21.191406 45.527344 16.738281 45.527344 Q 12.265626 45.527344 9.404297 48.476566 Q 6.5429688 51.42578 6.5429688 56.11328 Q 6.5429688 60.937496 9.003906 63.70117 Q 11.464844 66.46484 15.683595 66.46484 Q 18.574219 66.46484 20.683594 65.35156 L 20.683594 58.691406 L 14.785156 58.691406 L 14.785156 54.785156 L 25.3125 54.785156 L 25.3125 68.08594 Z M 42.890625 70.46875 Q 36.835938 70.46875 33.19336 66.54297 Q 29.550781 62.617184 29.550781 56.328125 Q 29.550781 49.570313 33.26172 45.546875 Q 36.972656 41.523438 43.339844 41.523438 Q 49.23828 41.523438 52.841793 45.429688 Q 56.445313 49.335938 56.445313 55.644535 Q 56.445313 62.5 52.753906 66.484375 Q 49.062504 70.46875 42.890625 70.46875 Z M 43.10547 45.60547 Q 39.257813 45.60547 36.845703 48.476566 Q 34.433594 51.347656 34.433594 56.035152 Q 34.433594 60.703125 36.777344 63.554688 Q 39.121094 66.40625 42.910156 66.40625 Q 46.933598 66.40625 49.257816 63.691406 Q 51.582027 60.976563 51.582027 56.093754 Q 51.582027 51.07422 49.32617 48.339844 Q 47.07031 45.60547 43.10547 45.60547 Z" /></g></g><path d="M1.5 8h2M.5 12h2M1.5 16h2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-rust': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M20.18 9.34L21.88 9.90L21.88 14.10L20.18 14.66L19.66 15.90L20.47 17.50L17.50 20.47L15.90 19.66L14.66 20.18L14.10 21.88L9.90 21.88L9.34 20.18L8.10 19.66L6.50 20.47L3.53 17.50L4.34 15.90L3.82 14.66L2.12 14.10L2.12 9.90L3.82 9.34L4.34 8.10L3.53 6.50L6.50 3.53L8.10 4.34L9.34 3.82L9.90 2.12L14.10 2.12L14.66 3.82L15.90 4.34L17.50 3.53L20.47 6.50L19.66 8.10Z M18.8 12a6.8 6.8 0 1 0-13.6 0a6.8 6.8 0 1 0 13.6 0Z" /><g transform="matrix(0.3793103448275862 0 0 0.3793103448275862 6.5 -9.051724137931034)"><g><path fill="currentColor" stroke="none" d="M 25.097656 70 L 19.667969 70 L 15.1953125 62.5 Q 14.589843 61.464844 14.013672 60.73242 Q 13.4375 60 12.841797 59.53125 Q 12.246094 59.062504 11.542969 58.847656 Q 10.839844 58.632813 9.9609375 58.632813 L 8.0859375 58.632813 L 8.0859375 70 L 3.4570313 70 L 3.4570313 41.992188 L 12.675781 41.992188 Q 14.6484375 41.992188 16.308594 42.460938 Q 17.96875 42.929688 19.199219 43.87695 Q 20.429688 44.82422 21.123047 46.240234 Q 21.816406 47.65625 21.816406 49.55078 Q 21.816406 51.035156 21.376953 52.27539 Q 20.9375 53.51563 20.126953 54.48242 Q 19.316406 55.449223 18.173828 56.132813 Q 17.03125 56.816406 15.605468 57.187504 L 15.605468 57.26562 Q 16.367188 57.695313 16.933594 58.21289 Q 17.5 58.73047 18.007813 59.277344 Q 18.515625 59.82422 19.013672 60.517574 Q 19.511719 61.210938 20.117188 62.128906 L 25.097656 70 Z M 8.0859375 45.76172 L 8.0859375 54.863285 L 11.953125 54.863285 Q 13.027344 54.863285 13.935547 54.53125 Q 14.84375 54.19922 15.507813 53.574223 Q 16.171875 52.94922 16.542969 52.05078 Q 16.914063 51.152344 16.914063 50.03906 Q 16.914063 48.027348 15.644531 46.89453 Q 14.375 45.76172 11.992187 45.76172 L 8.0859375 45.76172 Z" /></g></g></g>',
-    'file-markdown': '<g stroke="none"><g transform="matrix(0.41935483870967744 0 0 0.41935483870967744 0.24193548387096775 -11.2741935483871)"><g><path fill="currentColor" stroke="none" d="M 33.535156 70 L 28.925781 70 L 28.925781 51.875 Q 28.925781 49.648434 29.199219 46.425777 L 29.121094 46.425777 Q 28.691408 48.26172 28.359375 49.062504 L 20 70 L 16.796875 70 L 8.417969 49.21875 Q 8.066406 48.30078 7.6757813 46.425777 L 7.5976563 46.425777 Q 7.7539067 48.10547 7.7539067 51.914063 L 7.7539067 70 L 3.4570313 70 L 3.4570313 41.992188 L 10 41.992188 L 17.363281 60.64453 Q 18.203125 62.79297 18.457031 63.847656 L 18.554688 63.847656 Q 19.277344 61.64063 19.726563 60.566406 L 27.226563 41.992188 L 33.535156 41.992188 L 33.535156 70 Z" /></g></g><path d="M19.4 5v14m-2.8-2.8 2.8 2.8 2.8-2.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-json': '<g stroke="none"><path d="M8.5 3H7.4C6 3 5.2 4 5.2 5.4v3.3c0 1.8-1.1 3.3-3.2 3.3 2.1 0 3.2 1.5 3.2 3.3v3.3C5.2 20 6 21 7.4 21h1.1M15.5 3h1.1c1.4 0 2.2 1 2.2 2.4v3.3c0 1.8 1.1 3.3 3.2 3.3-2.1 0-3.2 1.5-3.2 3.3v3.3c0 1.4-.8 2.4-2.2 2.4h-1.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /><circle cx="12" cy="9" r=".8" fill="currentColor" /><circle cx="12" cy="15" r=".8" fill="currentColor" /></g>',
-    'file-html': '<g stroke="none"><path d="M4 3h16l-1.5 17L12 22l-6.5-2L4 3Z" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.5 7h8.9l-.2 2H9.8l.15 2.1h6.1l-.55 6.2L12 18.4l-3.7-1.05-.25-2.65h2.1l.12 1.08 1.74.48 1.7-.5 .2-2.6H8.25L7.5 7Z" fill="currentColor"/></g>',
-    'file-style': '<g stroke="none"><g transform="matrix(0.6296296296296297 0 0 0.6296296296296297 4.759259259259259 -22.314814814814817)"><g><path fill="currentColor" stroke="none" d="M 22.851564 49.511723 L 22.246094 52.246094 L 17.8125 52.246094 L 16.679688 57.63672 L 21.523438 57.63672 L 20.839844 60.371094 L 16.113281 60.371094 L 14.511719 67.59766 L 11.40625 67.59766 L 12.96875 60.371094 L 8.2421875 60.371094 L 6.71875 67.59766 L 3.6132813 67.59766 L 5.1367188 60.371094 L 0.6640625 60.371094 L 1.2109375 57.63672 L 5.7421875 57.63672 L 6.8164063 52.246094 L 2.0507813 52.246094 L 2.6171875 49.511723 L 7.382813 49.511723 L 8.9453125 41.992188 L 12.089843 41.992188 L 10.546875 49.511723 L 15.2734375 49.511723 L 16.875 41.992188 L 19.960938 41.992188 L 18.398438 49.511723 L 22.851564 49.511723 Z M 14.7265625 52.246094 L 9.9609375 52.246094 L 8.7890625 57.63672 L 13.574218 57.63672 L 14.7265625 52.246094 Z" /></g></g></g>',
-    'file-config': '<g stroke="none"><path d="M3 6h3.4m3.2 0H21M3 12h11.4m3.2 0H21M3 18h5.4m3.2 0H21" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /><path d="M6.4 4h3.2v4h-3.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" /><path d="M14.4 10h3.2v4h-3.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" /><path d="M8.4 16h3.2v4h-3.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" /></g>',
-    'file-shell': '<g stroke="none"><path d="M12.2 6.6c-1.2-1.1-2.8-1.4-4.1-1-1.7.5-2.4 2-1.5 3.2.8 1 2.3 1.4 3.7 1.9 1.8.6 3 1.3 2.8 3-.3 1.9-2.6 2.7-4.5 2.1-1-.3-1.8-.7-2.4-1.4M9.8 3.5v15.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.8 18h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>',
-    'file-image': '<g stroke="none"><rect x="2.7" y="4.5" width="18.6" height="15.5" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.5" /><circle cx="8" cy="9.5" r="1.4" fill="currentColor" /><path d="m4 18 5-5 4 4 3-5 4 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-pdf': '<g stroke="none"><path d="M7.5 17.5c2-3.7 3.8-8.7 4-12 .1-3.3-2.2-3.6-2.4-1.2-.4 5.2 4.5 10 8.8 11.1 4.1 1 5-.8 2.5-1.4-4.2-1.1-11.7.7-15.9 3.3-3.8 2.4-3.8 4.3-1.7 3.9 1.3-.3 2.8-2 4.7-5.7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-archive': '<g stroke="none"><path d="M9 3.5h6V8H9ZM12 8v13M9 11h3m0 3h3M9 17h3m0 3h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-database': '<g stroke="none"><ellipse cx="12" cy="5" rx="8" ry="3" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M4 5v13c0 4 16 4 16 0V5M4 11c0 4 16 4 16 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-git': '<g stroke="none"><path d="M7 6v12m0-10 8.4 6.4" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="1" /><circle cx="7" cy="4" r="2" fill="none" stroke="currentColor" stroke-width="1.5" /><circle cx="7" cy="20" r="2" fill="none" stroke="currentColor" stroke-width="1.5" /><circle cx="17" cy="16" r="2" fill="none" stroke="currentColor" stroke-width="1.5" /></g>',
-    'file-package': '<g stroke="none"><path d="m12 2.5 8.5 4.7v9.6L12 21.5l-8.5-4.7V7.2L12 2.5m-8.5 4.7 8.5 4.7 8.5-4.7M12 11.9v9.6m-4.2-16.7 8.5 4.7v4.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-docker': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M2 12.5h15.7c1-2.1 3-2.9 4.7-2.1-.2 2.2-1.8 3.9-3.6 4.2-1.4 4.8-6 6.3-10.4 5.8-3.3-.4-5.9-2.6-6.4-7.9Zm14.5 1.2a.7.7 0 1 0 0 1.4.7.7 0 0 0 0-1.4Z" /><rect x="5.2" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="8.3" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="11.4" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="14.5" y="8.7" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="8.3" y="5.5" width="2.4" height="2.4" rx=".25" fill="currentColor" /><rect x="11.4" y="5.5" width="2.4" height="2.4" rx=".25" fill="currentColor" /></g>',
-    'file-code': '<g stroke="none"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-file': '<g stroke="none"><path d="M14.5 2.5H6A1.5 1.5 0 0 0 4.5 4v16A1.5 1.5 0 0 0 6 21.5h12A1.5 1.5 0 0 0 19.5 20V7.5l-5-5v5h5M8 12h8M8 16h6" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" opacity="1" /></g>',
-    'file-cmake': '<g stroke="none"><path d="M11.65 2.7 2.3 21.1 10.05 17.15Z" fill="currentColor"/><path d="m12.75 2.7 9 18.4-7.4-5.35Z" fill="var(--file-icon-secondary,currentColor)"/><path d="m11.5 11.6-3.2 7.1 11.75 2.5-6.35-5.6Z" fill="var(--file-icon-tertiary,currentColor)"/></g>',
-    'file-make': '<g stroke="none"><g transform="rotate(-38 12 12)"><path d="M4.7 4.3h9.8l4.8 2.2-2.1 2.5-3.7-.7H9.6L7.5 9H4.7V4.3Z" fill="currentColor"/><rect x="9.5" y="8" width="3.5" height="13" rx=".8" fill="currentColor"/><path d="M10.5 16.8h1.5" fill="none" stroke="var(--file-icon-secondary,currentColor)" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></g></g>',
-    'file-gn': '<g stroke="none"><g transform="translate(0 -1.5)"><path d="M11.1 8.4v9.2c0 2.9-1.6 4.1-4.3 4.1-1.5 0-2.6-.4-3.4-1.1M11.1 11.7a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0M15 7.9v10.2M15 11.1c0-2 1.3-3.4 3.4-3.4 2.2 0 3.4 1.5 3.4 3.5v6.9" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/></g></g>',
-    'file-ninja': '<g stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M12 2.5l2.1 6.25 7.4 3.25-6.25 2.1L12 21.5l-2.1-6.25L2.5 12l6.25-2.1L12 2.5Z M13.7 12a1.7 1.7 0 1 1-3.4 0 1.7 1.7 0 0 1 3.4 0Z"/></g>',
-    'file-bazel': '<g stroke="none"><path d="m12 2.8 9.2 4.85L12 12.5 2.8 7.65Z" fill="currentColor"/><path d="m12 2.8 9.2 4.85L12 12.5Z" fill="var(--file-icon-secondary,currentColor)"/><path d="m2.8 11.3 9.2 4.85 9.2-4.85v4.2L12 20.35 2.8 15.5Z" fill="var(--file-icon-secondary,currentColor)"/><path d="m2.8 11.3 9.2 4.85v4.2L2.8 15.5Z" fill="currentColor"/></g>',
-    'file-license': '<g stroke="none"><path d="M12 4v16M7 21h10M4.5 7.2h15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="3.6" r="1.5" fill="currentColor"/><path d="m5 7.2-3 6.7m3-6.7 3 6.7m11-6.7-3 6.7m3-6.7 3 6.7" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.7 13.7h6.6a3.3 3.3 0 0 1-6.6 0Zm14 0h6.6a3.3 3.3 0 0 1-6.6 0Z" fill="currentColor"/></g>',
-    'file-agents': '<g stroke="none"><path d="M12 3.4v3.1M3.7 11.2H2v4.5h1.7m16.6-4.5H22v4.5h-1.7" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="2.9" r="1.25" fill="currentColor"/><rect x="4.2" y="6.6" width="15.6" height="13.2" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.65"/><rect x="7.5" y="10.4" width="2.3" height="3.2" rx="1.05" fill="currentColor"/><rect x="14.2" y="10.4" width="2.3" height="3.2" rx="1.05" fill="currentColor"/><path d="M9.2 16.7h5.6" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></g>',
-    'file-readme': '<g stroke="none"><path d="M12 6.3C9.7 4.6 6.6 4.3 3.1 5v14.4c3.5-.7 6.6-.4 8.9 1.3 2.3-1.7 5.4-2 8.9-1.3V5c-3.5-.7-6.6-.4-8.9 1.3Zm0 0v14.4M6.1 9.1l3 .5m5.8 0 3-.5M6.1 12.6l3 .5m5.8 0 3-.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></g>',
   };
-  const icon = name => {
-    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
-    svg.setAttribute('viewBox','0 0 24 24'); svg.setAttribute('fill','none'); svg.setAttribute('stroke','currentColor');
-    svg.setAttribute('stroke-width','1.7'); svg.setAttribute('stroke-linecap','round'); svg.setAttribute('stroke-linejoin','round');
-    svg.setAttribute('aria-hidden','true'); svg.setAttribute('focusable','false'); svg.setAttribute('class','workspace-icon');
-    svg.innerHTML = icons[name]; return svg;
-  };
+  const icon = name => createIcon(name,icons);
   const iconControl = (tag, name, label, className = '') => {
     const node = element(tag,undefined,'icon-control '+className); node.append(icon(name));
     node.dataset.tooltip = label; node.setAttribute('aria-label',label); return node;
@@ -546,7 +512,6 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     return {range,root};
   };
   const codeScrollRegion = '.workspace-code-layout,.workspace-code-scroll';
-  const narrowFileLayout = () => window.innerWidth <= 650 || window.innerWidth <= 950 && window.innerHeight <= 500;
   const workspacePanePanels = {tasks:'workspace-task-list',chat:'workspace-chat',files:'workspace-files'};
   const paneSwipeControls = 'input,textarea,select,[contenteditable]:not([contenteditable=false]),[draggable=true],dialog,[role=menu],[role=listbox],'
     +'.session-composer,.session-prompt-queue,.workspace-separator,.workspace-terminal-divider,.git-graph-divider,.session-recent-divider,'+codeGutter;
@@ -1765,7 +1730,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       node.hidden = false;
       if (anchor) node.style.maxWidth = `${Math.max(1,Math.min(360,maxRight-minLeft-2*gap))}px`;
       if (editing) {
-        const available = maxRight-minLeft;
+        const available = Math.min(420,maxRight-minLeft);
         if (this.editorWidth < available) {
           // Leave room for fractional glyph widths and for the next few keystrokes.
           const required = Math.ceil(this.measure.getBoundingClientRect().width)+this.actions.offsetWidth+26;
@@ -1797,15 +1762,6 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     command:'terminal',execute:'terminal',repl:'terminal',read:'file',edit:'pencil',write:'pencil',file_change:'diff',
     delete:'trash',move:'forward',search:'search',web_search:'search',fetch:'web',mcp:'plug',
     image_view:'file-image',image_generation:'file-image',think:'chat',switch_mode:'branch',hourglass:'hourglass',
-  };
-  const fileIcon = path => {
-    const name = path.replaceAll('\\','/').split('/').pop().toLowerCase(), extension = name.split('.').pop();
-    const names = {dockerfile:'docker','docker-compose.yml':'docker','compose.yaml':'docker','.gitignore':'git','.gitattributes':'git','.gitmodules':'git','package.json':'package','package-lock.json':'package','npm-shrinkwrap.json':'package','yarn.lock':'package','pnpm-lock.yaml':'package','cargo.toml':'package','go.mod':'package','cmakelists.txt':'cmake',makefile:'make',gnumakefile:'make','makefile.am':'make','makefile.in':'make','.gn':'gn',build:'bazel','build.bazel':'bazel',workspace:'bazel','workspace.bazel':'bazel','module.bazel':'bazel','agents.md':'agents'};
-    const extensions = {ts:'typescript',tsx:'typescript',mts:'typescript',cts:'typescript',js:'javascript',jsx:'javascript',mjs:'javascript',cjs:'javascript',py:'python',pyi:'python',pyw:'python',go:'go',rs:'rust',md:'markdown',markdown:'markdown',mdx:'markdown',mdown:'markdown',mkd:'markdown',mkdn:'markdown',json:'json',jsonc:'json',json5:'json',css:'style',scss:'style',sass:'style',less:'style',html:'html',htm:'html',vue:'html',svelte:'html',svg:'image',png:'image',jpg:'image',jpeg:'image',gif:'image',webp:'image',ico:'image',bmp:'image',pdf:'pdf',zip:'archive',tar:'archive',gz:'archive','7z':'archive',rar:'archive',sh:'shell',bash:'shell',zsh:'shell',ps1:'shell',bat:'shell',cmd:'shell',sql:'database',csv:'database',db:'database',sqlite:'database',yaml:'config',yml:'config',toml:'config',ini:'config',conf:'config',env:'config',xml:'config',cmake:'cmake',mk:'make',mak:'make',gn:'gn',gni:'gn',ninja:'ninja',bazel:'bazel',bzl:'bazel',c:'cpp',cc:'cpp',cpp:'cpp',cxx:'cpp','c++':'cpp',ixx:'cpp',cppm:'cpp',h:'cpp-header',hh:'cpp-header',hpp:'cpp-header',hxx:'cpp-header','h++':'cpp-header',inl:'cpp-header',inc:'cpp-header',cs:'code',java:'code',kt:'code',swift:'code',rb:'code',php:'code'};
-    const special = /^readme(?:[.-]|$)/.test(name)?'readme':/^(?:licen[cs]e|copying)(?:[.-]|$)/.test(name)?'license':undefined;
-    const type = Object.hasOwn(names,name)?names[name]:special ?? (Object.hasOwn(extensions,extension)?extensions[extension]:'file'), svg = icon('file-'+type);
-    svg.setAttribute('stroke','none'); svg.setAttribute('stroke-linecap','butt'); svg.setAttribute('stroke-linejoin','miter');
-    svg.classList.add('file-icon'); svg.dataset.type = type; return svg;
   };
   const gitStatus = (item, comparingCommits) => {
     const index = item.index || ' ', worktree = item.worktree || ' '; if (index === ' ' && worktree === ' ') return;
@@ -2060,6 +2016,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     }
   }
   const tooltipControls = '[data-tooltip], [data-tooltip-shortcut], [data-tooltip-overflow]';
+  const tooltipHoverDelay = node => node ? node.tooltipHoverDelay ?? 400 : 0;
   function tooltipShortcut(value) {
     const shortcuts = (value || '').split(/\s+/u).filter(Boolean);
     const preferred = applePlatform ? 'Meta' : 'Control', alternate = applePlatform ? 'Control' : 'Meta';
@@ -2179,7 +2136,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       if (target && target === this.visible) {
         clearTimeout(this.timer);
         if (wasOverTip) this.startAutoHide();
-      } else if (target) this.schedule(target,node ? 400 : 0);
+      } else if (target) this.schedule(target,tooltipHoverDelay(node));
       else { clearTimeout(this.timer); this.timer = setTimeout(this.dismiss,140); }
     };
     focus = event => {
@@ -2192,7 +2149,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       if (this.focused !== event.target) return;
       this.focused = undefined;
       if (this.pointed === this.tip || this.isSelecting()) return;
-      if (this.pointed) this.schedule(this.pointed,400);
+      if (this.pointed) this.schedule(this.pointed,tooltipHoverDelay(this.pointed));
       else this.dismiss();
     };
     click = event => {
@@ -2222,7 +2179,18 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     schedule(node,delay) {
       if (!this.hints.hidden) return;
       this.hide(); this.timer = setTimeout(() => {
-        this.visible = node; this.render();
+        this.visible = node;
+        if (node.tooltipRefreshMs) {
+          // Keep unrelated layout and mutation callbacks from refreshing live readings.
+          this.timedDetail = node.tooltipDetail();
+          this.detailTimer = window.setInterval(() => {
+            const detail = node.tooltipDetail();
+            if (detail === this.timedDetail) return;
+            this.timedDetail = detail;
+            this.render();
+          },node.tooltipRefreshMs);
+        }
+        this.render();
         if (this.visible) {
           this.size.observe(node);
           this.startAutoHide();
@@ -2240,7 +2208,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       const label = (node.dataset.tooltip || node.getAttribute('aria-label') || node.textContent).trim();
       if (!label) { this.dismiss(); return; }
       const shortcut = node.dataset.tooltipShortcut || tooltipShortcut(node.getAttribute('aria-keyshortcuts'));
-      const detail = node.tooltipDetail?.() || node.dataset.tooltipDetail || '', detailShortcut = detail ? tooltipShortcut(node.dataset.tooltipDetailShortcut) : '';
+      const detail = this.timedDetail ?? (node.tooltipDetail?.() || node.dataset.tooltipDetail || ''), detailShortcut = detail ? tooltipShortcut(node.dataset.tooltipDetailShortcut) : '';
       const note = node.tooltipNote?.() || '';
       const overflow = node.dataset.tooltipOverflow;
       if (!shortcut && !detail && !note && overflow !== undefined) {
@@ -2254,6 +2222,8 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       if (this.note.textContent !== note) this.note.textContent = note;
       this.tip.toggleAttribute('data-annotation',node.hasAttribute('data-annotation-tooltip'));
       this.tip.toggleAttribute('data-commit',node.hasAttribute('data-commit-tooltip'));
+      const directory = node.matches('.session-turn-choice') && node.closest('.session-turn-directory');
+      this.tip.toggleAttribute('data-turn-answer',Boolean(directory));
       this.tip.toggleAttribute('data-restart-prompt',node.hasAttribute('data-restart-prompt-tooltip'));
       this.tip.toggleAttribute('data-connection',node.hasAttribute('data-connection-tooltip'));
       this.detail.toggleAttribute('hidden',!detail);
@@ -2273,15 +2243,25 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         const ids = (node.getAttribute('aria-describedby') || '').split(/\s+/u).filter(Boolean);
         if (!ids.includes(this.tip.id)) node.setAttribute('aria-describedby',[...ids,this.tip.id].join(' '));
       }
-      const anchor = node.getBoundingClientRect(), bubble = this.tip.getBoundingClientRect();
-      const options = node.closest('.git-diff-range')?.getBoundingClientRect();
-      const beside = options && options.left >= bubble.width+15;
-      const left = beside ? options.left-bubble.width-7
+      const anchor = node.getBoundingClientRect();
+      const options = (directory || node.closest('.git-diff-range'))?.getBoundingClientRect();
+      const rightSpace = options && window.innerWidth-options.right;
+      if (directory) {
+        const space = Math.floor(Math.max(options.left,rightSpace))-15;
+        this.tip.style.setProperty('--turn-answer-width',(space >= 180 ? Math.min(320,space) : 320)+'px');
+      }
+      const bubble = this.tip.getBoundingClientRect();
+      const right = directory && rightSpace >= options.left && rightSpace >= bubble.width+15;
+      const beside = right || options && options.left >= bubble.width+15;
+      const left = right ? options.right+7 : beside ? options.left-bubble.width-7
         : Math.max(8,Math.min(window.innerWidth-bubble.width-8,anchor.left+(anchor.width-bubble.width)/2));
-      const above = (options?.top ?? anchor.top)-bubble.height-7, below = (options?.bottom ?? anchor.bottom)+7;
+      const bounds = directory && options.top < bubble.height+15 && window.innerHeight-options.bottom < bubble.height+15
+        ? anchor : options || anchor;
+      const above = bounds.top-bubble.height-7, below = bounds.bottom+7;
       const preferredTop = beside ? anchor.top : options && below+bubble.height <= window.innerHeight-8 ? below : above >= 8 ? above : anchor.bottom+7;
       const top = Math.max(8,Math.min(window.innerHeight-bubble.height-8,preferredTop));
       this.tip.toggleAttribute('data-beside',Boolean(beside));
+      this.tip.toggleAttribute('data-beside-right',Boolean(right));
       this.tip.toggleAttribute('data-above',!beside && top+bubble.height <= anchor.top);
       if (this.tip.style.left !== left+'px') this.tip.style.left = left+'px';
       if (this.tip.style.top !== top+'px') this.tip.style.top = top+'px';
@@ -2289,6 +2269,10 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     dismiss = () => { this.focused = undefined; this.hide(); };
     hide() {
       this.pauseAutoHide();
+      if (this.detailTimer !== undefined) {
+        window.clearInterval(this.detailTimer);
+        this.detailTimer = this.timedDetail = undefined;
+      }
       this.selectionGesture = undefined; this.textSelected = false;
       const node = this.visible;
       if (!node) return;
@@ -2369,6 +2353,8 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
   const commandPaletteFileLimit = 40;
   const recentCommandLimit = 5, recentCommandKey = 'agentbot-workspace-recent-commands';
   const commandPrefix = /^[>＞]/u;
+  const taskSearchPrefix = /^[@＠]/u;
+  const paletteHint = '搜索文件 · @ 任务与对话 · > 命令';
   const paletteShortcuts = {files:'P',commands:'Shift+P'};
   const normalizeCommandText = text => text.normalize('NFKC').trim().toLowerCase();
   class WorkspaceCommandPalette {
@@ -2382,7 +2368,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       close.setAttribute('aria-keyshortcuts','Escape'); close.onclick = () => this.close();
       const search = element('div',undefined,'command-palette-search');
       const input = this.input = element('input');
-      input.placeholder = '搜索文件名或路径'; input.maxLength = 160; input.autocomplete = 'off'; input.spellcheck = false;
+      input.placeholder = paletteHint; input.maxLength = 160; input.autocomplete = 'off'; input.spellcheck = false;
       input.setAttribute('autofocus','');
       input.setAttribute('role','combobox'); input.setAttribute('aria-label','搜索文件'); input.setAttribute('aria-autocomplete','list');
       const body = this.body = element('div',undefined,'command-palette-body');
@@ -2391,6 +2377,11 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       dialog.id = 'command-palette-'+instanceId(); results.id = dialog.id+'-results';
       const shortcuts = Object.values(paletteShortcuts).flatMap(keys => ['Control+'+keys,'Meta+'+keys]);
       dialog.setAttribute('aria-keyshortcuts',shortcuts.join(' ')); input.setAttribute('aria-controls',results.id);
+      this.taskFilters = taskSearchFilters(() => {
+        this.app.sessions?.updateTaskSearchFilters(this.taskFilters.params());
+        this.updateQuery();
+        input.focus({preventScroll:true});
+      });
       search.append(input,close);
       body.append(results,notice); dialog.append(search,body);
       dialog.addEventListener('cancel',event => { event.preventDefault(); this.close(); });
@@ -2398,6 +2389,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       dialog.onclick = event => { if (this.onBackdrop && event.target === dialog) this.close(); };
       window.visualViewport?.addEventListener('resize',this.updateViewport);
       input.oninput = event => { if (!event.isComposing) this.updateQuery(); };
+      input.oncompositionstart = () => { clearTimeout(this.timer); this.search?.abort(); };
       input.oncompositionend = () => this.updateQuery();
       input.onkeydown = this.onInputKey;
       app.append(dialog);
@@ -2414,7 +2406,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       }
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key?.toLowerCase() !== 'p') return;
       event.preventDefault(); event.stopPropagation();
-      if (!event.repeat) this.open(event.shiftKey ? 'commands' : 'files');
+      if (!event.repeat) this.open(event.shiftKey ? 'commands' : 'overview');
     };
     open(mode = 'files') {
       const opening = !this.dialog.open, commands = commandPrefix.test(this.input.value.trimStart());
@@ -2508,29 +2500,53 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         {items:all,label:allLabel,className:'command-palette-all'},
       ],all.length ? '' : (this.chinese ? '没有匹配的命令' : 'No matching commands'),true);
     }
-    describeMode(commands) {
+    describeMode(commands,tasks) {
+      const {time,scopes} = this.taskFilters;
+      if (tasks && !time.parentNode) {
+        this.taskFilters.restore(this.app.sessions?.taskFilters?.params());
+        this.closeButton.before(time,scopes);
+      }
+      if (!tasks && time.parentNode) { time.remove(); scopes.remove(); }
       const overview = this.mode === 'overview';
-      const dialogLabel = overview ? '命令面板' : '打开文件';
+      const dialogLabel = tasks ? '搜索任务与对话' : overview ? '命令面板' : '打开文件';
       this.dialog.setAttribute('aria-label',commands ? (this.chinese ? '搜索命令' : 'Search Commands') : dialogLabel);
-      this.results.setAttribute('aria-label',commands ? (this.chinese ? '命令列表' : 'Commands') : (overview ? '常用命令与文件' : '匹配文件'));
-      const searchLabel = commands ? (this.chinese ? '搜索命令' : 'Search commands') : '搜索文件';
+      this.results.setAttribute('aria-label',commands ? (this.chinese ? '命令列表' : 'Commands') : tasks ? '匹配任务与对话' : (overview ? '常用命令与文件' : '匹配文件'));
+      const searchLabel = commands ? (this.chinese ? '搜索命令' : 'Search commands') : tasks ? dialogLabel : '搜索文件';
       this.input.setAttribute('aria-label',searchLabel);
-      this.input.placeholder = commands ? searchLabel : '搜索文件名或路径';
+      this.input.placeholder = commands || tasks ? searchLabel : paletteHint;
       const closeLabel = commands && !this.chinese ? 'Close command palette' : '关闭命令面板';
       this.closeButton.dataset.tooltip = closeLabel; this.closeButton.setAttribute('aria-label',closeLabel);
       this.dialog.lang = commands && !this.chinese ? 'en' : document.documentElement.lang;
     }
     updateQuery() {
       clearTimeout(this.timer); this.search?.abort();
+      this.keyboardSelection = false;
       const input = this.input.value.trim(), commands = commandPrefix.test(input);
-      this.describeMode(commands);
+      const tasks = taskSearchPrefix.test(input);
+      this.describeMode(commands,tasks);
       if (commands) { this.searchCommands(input.slice(1).trim()); return; }
+      if (tasks) {
+        const sessions = this.app.sessions, q = input.slice(1).trim();
+        if (!sessions?.csrf) { this.render([],'请先连接工作台。'); return; }
+        const search = this.search = new AbortController();
+        const keyword = q.toLowerCase();
+        const scope = JSON.stringify(this.taskFilters.params());
+        const cached = scope === this.lastTaskScope ? this.items || [] : [];
+        this.lastTaskScope = scope;
+        this.renderMatches(cached.filter(({task,preview}) => task && [task.title,task.project.name,preview]
+          .some(text => text?.toLowerCase().includes(keyword))),'正在搜索…');
+        this.timer = setTimeout(() => this.searchTasks(sessions,q,search.signal),q ? 160 : 0);
+        return;
+      }
       const files = this.app.filesPanel, query = input.replaceAll('\\','/');
       if (!query) {
         const recent = files.readRecentFiles();
         if (this.mode === 'overview') {
           const common = this.commands().filter(command => command.common);
           common.splice(1,0,{zh:'显示并运行命令',shortcut:paletteShortcuts.commands,run:() => this.open('commands')});
+          if (this.app.sessions?.csrf) common.splice(1,0,{zh:'搜索任务、项目、提问或回答',prefix:'@',run:() => {
+            this.input.value = '@'; this.updateQuery(); this.input.focus({preventScroll:true});
+          }});
           this.render([{items:common,label:'常用命令',className:'command-palette-commands'},
             {items:recent,label:'最近打开的文件',className:'command-palette-recent'}],recent.length ? '' : '没有最近打开的文件');
         } else this.renderFiles(recent,recent.length ? '' : '没有最近打开的文件');
@@ -2539,34 +2555,71 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       const sources = [...new Set([files.explorerDirectory || undefined,undefined,...(files.directoryPanel?.tabs || []).map(tab => tab.id)])]
         .filter(source => files.previewApi(source));
       if (!sources.length) { this.renderFiles([],'请先打开一个项目或目录。'); return; }
-      this.renderFiles([],'正在搜索…');
+      const keyword = query.toLowerCase();
+      this.renderMatches((this.items || []).filter(item => item.path?.toLowerCase().includes(keyword)),'正在搜索…');
       const search = this.search = new AbortController();
       this.timer = setTimeout(() => this.searchFiles(files,sources,query,search),160);
     }
-    async searchFiles(files,sources,query,search) {
-      const items = [];
-      let failed = 0, truncated = false;
-      for (let start = 0; start < sources.length && !search.signal.aborted; start += 3) {
-        const batch = sources.slice(start,start+3);
-        const responses = await Promise.allSettled(batch.map(source => files.request(
-          'address',{query},undefined,undefined,undefined,files.previewApi(source),search.signal)));
-        if (search.signal.aborted || this.app.filesPanel !== files) return;
-        for (const [index,result] of responses.entries()) {
-          if (result.status === 'rejected' || !Array.isArray(result.value.entries)) { failed++; continue; }
-          truncated ||= result.value.truncated;
-          for (const entry of result.value.entries) items.push({path:entry.path,source:batch[index],kind:'file'});
+    async searchTasks(sessions,q,signal,previous = []) {
+      const show = (result,pending) => {
+        if (signal.aborted || this.app.sessions !== sessions || !sessions.csrf) return;
+        const items = previous.concat(result.items.map(task => ({task,preview:sessions.matchPreview(task.match),run:() => {
+          this.close(); void sessions.chooseResult(task);
+        }})));
+        const status = sessions.searchStatus(result);
+        if (!pending && result.more) {
+          const page = items.slice();
+          items.push({zh:'更多匹配',run:() => this.searchTasks(sessions,q,signal,page)});
         }
+        this.renderMatches(items,status || (pending ? '正在搜索…' : !items.length ? '没有匹配的任务或对话' : ''));
+        if (!pending && (result.indexing || result.syncing)) {
+          clearTimeout(this.timer);
+          this.timer = setTimeout(() => this.searchTasks(sessions,q,signal),1500);
+        }
+      };
+      try {
+        const params = {view:'search',q,...this.taskFilters.params(),offset:previous.length || undefined};
+        const result = await sessions.fetch('/tasks',{params,signal,onResults:q && !previous.length ? data => show(data,true) : undefined});
+        show(result,false);
+      } catch {
+        if (!signal.aborted && this.app.sessions === sessions) this.render([],'暂时无法搜索任务，请稍后重试。');
       }
+    }
+    async searchFiles(files,sources,query,search) {
+      const pages = [];
+      let failed = 0, truncated = false, remaining = sources.length;
       const normalized = query.toLowerCase();
       const rank = item => {
         const path = item.path.toLowerCase(), name = path.split('/').at(-1);
         return name === normalized || path === normalized ? 0 : name.startsWith(normalized) ? 1 : name.includes(normalized) ? 2 : 3;
       };
-      items.sort((a,b) => rank(a)-rank(b));
-      const incomplete = truncated || failed || items.length > commandPaletteFileLimit;
-      if (failed === sources.length) this.renderFiles([],'暂时无法搜索文件，请修改查询后重试。');
-      else if (!items.length) this.renderFiles([],incomplete ? '没有匹配的文件，请输入更具体的路径。' : '没有匹配的文件');
-      else this.renderFiles(items.slice(0,commandPaletteFileLimit),incomplete ? '结果可能不完整，请输入更具体的文件名或路径。' : '');
+      for (let start = 0; start < sources.length && !search.signal.aborted; start += 3) {
+        await Promise.all(sources.slice(start,start+3).map(async (source,index) => {
+          try {
+            const result = await files.request('address',{query},undefined,undefined,undefined,files.previewApi(source),search.signal);
+            pages[start+index] = result.entries.map(entry => ({path:entry.path,source,kind:'file'}));
+            truncated ||= result.truncated;
+          } catch { failed++; }
+          if (search.signal.aborted || this.app.filesPanel !== files) return;
+          remaining--;
+          const items = pages.flat().sort((a,b) => rank(a)-rank(b));
+          const incomplete = truncated || failed || items.length > commandPaletteFileLimit;
+          if (remaining) this.renderMatches(items.slice(0,commandPaletteFileLimit),'正在搜索…');
+          else if (failed === sources.length) this.renderFiles([],'暂时无法搜索文件，请修改查询后重试。');
+          else if (!items.length) this.renderFiles([],incomplete ? '没有匹配的文件，请输入更具体的路径。' : '没有匹配的文件');
+          else this.renderMatches(items.slice(0,commandPaletteFileLimit),incomplete ? '结果可能不完整，请输入更具体的文件名或路径。' : '');
+        }));
+      }
+    }
+    renderMatches(items,status) {
+      const previous = this.items?.[this.index], scroll = this.body.scrollTop;
+      this.render([{items}],status);
+      if (!previous) return;
+      const index = items.findIndex(item => previous.task ? item.task?.id === previous.task.id &&
+        item.task.match?.turn === previous.task.match?.turn && item.task.match?.row === previous.task.match?.row
+        : previous.path === item.path && previous.source === item.source);
+      this.body.scrollTop = scroll;
+      if (index >= 0 && this.keyboardSelection) this.select(index,true);
     }
     renderFiles(items,status) { this.render([{items}],status); }
     render(sections,status,localizeCommands = false) {
@@ -2594,7 +2647,15 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
     renderOption(item,index,localized) {
       const option = element('button',undefined,'command-palette-option');
       option.type = 'button'; option.tabIndex = -1; option.setAttribute('role','option'); option.id = this.results.id+'-'+index;
-      if (item.run) {
+      if (item.task) {
+        const task = item.task, label = element('span',undefined,'command-palette-task');
+        const heading = element('span',undefined,'command-palette-label');
+        heading.append(element('span',task.title || '未命名任务','command-palette-name'),
+          element('span',task.project.name,'command-palette-path'));
+        label.append(heading);
+        if (item.preview) label.append(element('span',item.preview,'command-palette-path'));
+        option.append(icon(item.preview ? 'chat' : 'tasks'),label);
+      } else if (item.run) {
         const label = element('span',undefined,'command-palette-command-label');
         const name = localized && !this.chinese ? item.en : item.zh;
         label.append(element('span',name,'command-palette-command-name'));
@@ -2603,6 +2664,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
           label.append(translation);
         }
         option.append(label);
+        if (item.prefix) option.append(element('kbd',item.prefix,'command-palette-shortcut'));
         if (item.shortcut) {
           const keys = this.applePlatform ? ('⌘'+item.shortcut).replace('⌘Shift+','⇧⌘') : 'Ctrl+'+item.shortcut;
           const badge = element('kbd',keys,'command-palette-shortcut'); badge.setAttribute('aria-hidden','true');
@@ -2641,6 +2703,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       if (event.key === 'Enter') { event.preventDefault(); this.accept(this.index); }
       else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && this.items.length) {
         event.preventDefault();
+        this.keyboardSelection = true;
         const direction = event.key === 'ArrowDown' ? 1 : -1;
         this.select((this.index+direction+this.items.length)%this.items.length,true);
       }
@@ -4569,7 +4632,8 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       for (const controller of this.controllers) controller.abort();
       this.controllers.clear();
       for (const view of this.navigationViews.values()) for (const observer of view.observers) observer.disconnect();
-      this.tabs.clear(); this.pinnedTabs.clear(); this.views.clear();
+      for (const key of this.views.keys()) this.closeViews(key);
+      this.tabs.clear(); this.pinnedTabs.clear();
       clearTimeout(this.syncTimer); clearTimeout(this.warmTimer);
     }
     navigate(action, replace = false) {
@@ -5514,7 +5578,9 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       this.renderTabs(); this.restoreScroll(); this.loadTab(tab);
     }
     closeViews(key) {
-      for (const tab of this.views.get(key)?.values() || []) { tab.titleController?.abort(); tab.frame?.remove(); tab.frame = tab.preview = undefined; }
+      for (const tab of this.views.get(key)?.values() || []) {
+        tab.titleController?.abort(); tab.archive?.cancel(); tab.frame?.remove(); tab.frame = tab.preview = undefined;
+      }
       this.views.delete(key); this.pinnedTabs.delete(key);
     }
     setDiffMode(tab,mode,patch = tab.patch) {
@@ -6082,7 +6148,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
           this.syncTerminalFrame(tab,!this.hidden && this.dataset.view === 'content' && !tab.frame.hidden);
         }
       }
-      this.syncTerminalPanel(fileTab);
+      this.syncTerminalPanel(fileTab || launcher);
       this.previewMatches.queue();
     }
     syncTerminalFrame(terminal,shown) {
@@ -6271,10 +6337,10 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       }).finally(() => { tab.closing = undefined; button.disabled = false; });
       return tab.closing;
     }
-    syncTerminalPanel(fileTab) {
+    syncTerminalPanel(supported) {
       // Switching explorer lists only hides the preview in the single-pane layout.
       const previewVisible = this.dataset.view === 'content' || !narrowFileLayout();
-      const open = Boolean(fileTab && previewVisible && this.terminalPanelOpen && this.fileApi);
+      const open = Boolean(supported && previewVisible && this.terminalPanelOpen && this.fileApi);
       const expanded = open && !this.terminalPanelCollapsed;
       this.terminalPanel.hidden = !open;
       this.terminalPanelBody.hidden = this.terminalPanelDivider.hidden = !expanded;
@@ -6600,7 +6666,8 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       button.replaceChildren(icon(expanded ? 'restoreFiles' : 'expandFiles'));
       button.dataset.tooltip = label; button.setAttribute('aria-label',label); button.setAttribute('aria-pressed',String(expanded));
     }
-    appendExplorerControls(actions) {
+    appendLayoutControls(actions) {
+      actions.append(this.terminalPanelButton);
       const expand = this.addressPicker?.expand;
       if (expand) actions.append(expand);
       actions.append(this.explorerToggle);
@@ -6721,7 +6788,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       const actions = element('div',undefined,'workspace-view-actions'); this.toolbar.append(actions);
       const list = iconControl('button','tree','返回文件列表','mobile-list'); list.onclick = () => this.showList(); actions.append(list);
       if (tab.kind === 'new') {
-        this.appendExplorerControls(actions);
+        this.appendLayoutControls(actions);
         if (!tab.launch) {
           const launch = element('div',undefined,'workspace-launchpad'), actions = element('div',undefined,'launch-actions');
           for (const [kind,label] of [['file','打开文件'],['web','打开网页'],['terminal','打开 Terminal']]) {
@@ -7311,7 +7378,8 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       const html = richHtml(data.document ?? data);
       const staging = element('div'); staging.innerHTML = html;
       const player = staging.querySelector(':scope > .workspace-video video');
-      FilePreview.mount(staging);
+      tab.archive?.cancel();
+      tab.archive = FilePreview.mount(staging);
       const code = staging.querySelector(':scope > pre.code'), sourceRange = data.sourceRange;
       // A line break gives the browser a caret position on an empty row without adding copied text.
       for (const text of code?.querySelectorAll('.line-text:empty,.diff-text:empty') ?? []) text.append(element('br'));
@@ -7638,7 +7706,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         }
       }
       this.syncComparisonControls(tab);
-      actions.append(this.terminalPanelButton); this.appendExplorerControls(actions);
+      this.appendLayoutControls(actions);
     }
     async loadTab(tab, forceRefresh = false, liveData) {
       this.deferredPreview = undefined;
@@ -7804,6 +7872,9 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       this.themeToggle.type = 'button';
       collapseFiles.before(this.themeToggle);
       this.installFullscreenToggle();
+      window.visualViewport?.addEventListener('resize',this.syncVisibleViewport);
+      window.visualViewport?.addEventListener('scroll',this.syncVisibleViewport);
+      window.navigator?.virtualKeyboard?.addEventListener('geometrychange',this.syncVisibleViewport);
       this.systemTheme = window.matchMedia?.('(prefers-color-scheme: dark)');
       this.themePreference = stored(themeKey);
       this.themeToggle.onclick = () => {
@@ -7838,9 +7909,12 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         this.networkButton.type = 'button';
         this.networkButton.dataset.tooltipOnClick = '';
         this.networkButton.dataset.connectionTooltip = '';
+        this.networkButton.tooltipRefreshMs = 1000;
         this.networkButton.tooltipDetail = () => connectionDetails(workspaceClient.connection.value);
-        this.connectionChanged = workspaceClient.connection.subscribe(() => {
-          if (this.tooltips.visible === this.networkButton) this.tooltips.render();
+        this.connectionChanged = workspaceClient.connection.subscribe(({lastRequest}) => {
+          if (this.networkButton.dataset.quality !== 'good' || !lastRequest || lastRequest === this.lastNetworkRequest) return;
+          this.lastNetworkRequest = lastRequest;
+          this.sampleNetworkDelay(lastRequest.ms);
         });
         status.replaceChildren(this.networkButton);
         this.accountMenu = new WorkspaceAccountMenu(this,status);
@@ -7869,7 +7943,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         const frame = tab?.kind === 'terminal' && files.dataset.view === 'content' ? tab.frame
           : !files.terminalPanelBody.hidden ? files.activePanelTab?.frame : undefined;
         if (!frame || event.source !== frame.contentWindow) return;
-        this.commandPalette.open(event.data.commands === true ? 'commands' : 'files');
+        this.commandPalette.open(event.data.commands === true ? 'commands' : 'overview');
       };
       if (appBase) window.addEventListener('message',this.handleTerminalShortcut);
       document.addEventListener('visibilitychange',this.resumeFileSync);
@@ -7902,6 +7976,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       this.statusBar?.dispose();
       this.accountMenu?.dispose();
       this.connectionChanged?.();
+      this.resetNetworkSamples();
       this.connectionNotice?.dispose();
       this.removeEventListener('workspace-status',this.statusChanged);
       this.sessions?.dispose(); this.stopFileEvents();
@@ -7909,6 +7984,9 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       this.commandPalette.disconnect();
       this.systemTheme?.removeEventListener?.('change',this.applyTheme);
       for (const event of ['fullscreenchange','webkitfullscreenchange']) document.removeEventListener(event,this.updateFullscreenButton);
+      window.visualViewport?.removeEventListener('resize',this.syncVisibleViewport);
+      window.visualViewport?.removeEventListener('scroll',this.syncVisibleViewport);
+      window.navigator?.virtualKeyboard?.removeEventListener('geometrychange',this.syncVisibleViewport);
       window.removeEventListener('storage',this.syncPreferences);
       window.removeEventListener('keydown',this.previewTextShortcut);
       clearTimeout(this.cacheSaveTimer); this.directoryCache.persist();
@@ -7961,7 +8039,23 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         } catch { button.dataset.tooltip = '浏览器未能切换全屏'; }
       };
     }
+    syncVisibleViewport = () => {
+      // Some fullscreen browsers pan to the caret without resizing the layout viewport.
+      const view = window.visualViewport;
+      if (!view) return;
+      const height = window.innerHeight;
+      const mobile = window.innerWidth <= 950 || window.matchMedia?.('(pointer: coarse)').matches;
+      const keyboard = window.navigator?.virtualKeyboard?.boundingRect;
+      const top = Math.max(0,Math.min(view.offsetTop,height-view.height));
+      const bottom = Math.min(height,top+view.height,keyboard?.height ? keyboard.top : height);
+      const fit = mobile && view.scale === 1 && bottom > top && bottom-top < height-1;
+      this.style.maxHeight = fit ? bottom+'px' : '';
+      this.style.paddingTop = fit && top ? top+'px' : '';
+      if (fit) this.style.setProperty('--workspace-visible-height',(bottom-top)+'px');
+      else this.style.removeProperty('--workspace-visible-height');
+    };
     updateFullscreenButton = () => {
+      this.syncVisibleViewport();
       const button = this.fullscreenToggle, active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
       const label = button.disabled ? '此浏览器不支持网页全屏' : active ? '退出全屏' : '进入全屏';
       button.replaceChildren(icon(active ? 'exitFullscreen' : 'fullscreen'));
@@ -8173,6 +8267,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       files.restoreScroll();
       this.restorePaneScrollers(scrollers);
       files.resizeTabs(); this.sessions?.restorePosition(); this.annotations?.refresh();
+      if (pane === 'chat') this.sessions?.suggestions.restore();
     }
     restorePaneScrollers(scrollers) {
       const files = this.filesPanel;
@@ -8396,11 +8491,40 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       if (document.title !== title) document.title = title;
     }
     updateSessionStatus(quality,label) {
-      if (quality === 'good') this.connectionNotice?.hide();
+      if (quality === 'good') {
+        this.connectionNotice?.hide();
+        if (this.networkButton.dataset.quality === 'good') return;
+      }
+      this.resetNetworkSamples();
+      this.lastNetworkRequest = workspaceClient.connection.value.lastRequest;
+      this.updateNetworkSignal(quality,label,this.lastNetworkRequest?.ms);
+    }
+    resetNetworkSamples() {
+      clearTimeout(this.networkSampleTimer);
+      this.networkSamples = undefined;
+    }
+    sampleNetworkDelay(ms) {
+      if (!this.networkSamples) {
+        this.networkSamples = [];
+        this.networkSampleTimer = setTimeout(() => {
+          const samples = this.networkSamples.sort((a,b) => a-b);
+          this.networkSamples = undefined;
+          const mid = Math.floor(samples.length/2);
+          const median = samples.length % 2 ? samples[mid] : (samples[mid-1]+samples[mid])/2;
+          this.updateNetworkSignal('good',undefined,median);
+        },2000);
+      }
+      if (this.networkSamples.length === 64) this.networkSamples.shift();
+      this.networkSamples.push(ms);
+    }
+    updateNetworkSignal(quality,label,ms) {
       const button = this.networkButton;
-      if (button.dataset.quality === quality && button.dataset.tooltip === label) return;
+      const bars = quality === 'good' ? requestBars(ms) : quality === 'weak' ? 1 : 0;
+      if (quality === 'good') label = bars ? '已连接，连接质量'+['','较差','一般','良好','优秀'][bars] : '已连接，暂无延迟数据';
+      if (button.dataset.quality === quality && button.dataset.bars === String(bars) && button.dataset.tooltip === label) return;
       this.dataset.liveConnection = String(quality === 'good' || quality === 'weak');
       button.dataset.quality = quality;
+      button.dataset.bars = String(bars);
       button.dataset.tooltip = label;
       button.setAttribute('aria-label',label);
     }
@@ -8533,6 +8657,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         : window.innerWidth > 950 && Boolean(this.layout.sidebarCollapsed);
     }
     layoutResize = () => {
+      this.syncVisibleViewport();
       const previousWidth = this.layoutWidth, pane = this.dataset.pane;
       this.layoutWidth = window.innerWidth;
       if (previousWidth !== this.layoutWidth || !narrowFileLayout()) this.cancelPaneSwipe();
@@ -8663,6 +8788,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
       node.onpointerdown = event => {
         if (event.button !== 0) return;
         event.preventDefault(); this.endDrag?.(); node.setPointerCapture(event.pointerId);
+        const timing = measureResize(panel,event.timeStamp);
         const resizeTasks = taskResizeMode(), startWidth = width(), startX = event.clientX, pointerId = event.pointerId;
         const resizeChat = panel === 'chat', minWidth = Number(node.getAttribute('aria-valuemin')), maxWidth = Number(node.getAttribute('aria-valuemax'));
         const shield = resizeChat ? element('div',undefined,'workspace-resize-shield') : undefined;
@@ -8672,7 +8798,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
         const chatBody = sessions?.body;
         let position = sessions?.position();
         if (resizeTasks) clearTimeout(this.taskPreviewTimer);
-        let frame, pendingX, chatWidth = startWidth;
+        let frame, pendingX, pendingTime, chatWidth = startWidth;
         if (shield) { shield.setAttribute('aria-hidden','true'); this.append(shield); }
         else this.classList.add('is-resizing');
         this.setAttribute('data-panel-resizing','');
@@ -8696,10 +8822,14 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
           if (next.pointerId !== pointerId) return;
           if (resizeTasks !== taskResizeMode()) { end(next); return; }
           pendingX = next.clientX;
-          if (frame === undefined) frame = window.requestAnimationFrame(() => {
+          if (frame !== undefined) return;
+          pendingTime = next.timeStamp;
+          frame = window.requestAnimationFrame(() => {
             frame = undefined;
-            if (resizeTasks === taskResizeMode()) resize();
-            else end();
+            if (resizeTasks !== taskResizeMode()) return end();
+            timing?.frame(pendingTime);
+            resize();
+            timing?.applied();
           });
         };
         const cancelResize = () => end();
@@ -8719,6 +8849,7 @@ import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
           if (resizeChat) window.removeEventListener('resize',cancelResize);
           if (node.hasPointerCapture?.(pointerId)) node.releasePointerCapture(pointerId);
           this.endDrag = undefined;
+          timing?.end(released,next?.timeStamp);
           if (!this.isConnected) return;
           this.filesPanel?.queueSourceWindow();
           if (resizeTasks) { storeTaskWidth(resizeTasks); this.deferTaskPreviewClose(); }

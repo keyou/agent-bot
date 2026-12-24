@@ -190,7 +190,6 @@
       if (w!==this.w || h!==this.h || scale!==this.scale) {
         this.w=w;this.h=h;this.scale=scale;
         this.canvas.width=Math.ceil(w*scale);this.canvas.height=Math.ceil(h*scale);
-        c.setTransform(scale,0,0,scale,0,0);c.lineJoin=c.lineCap='round';
         this.dirty=true;
       }
       this.dark=document.documentElement.dataset.workspaceTheme==='dark';
@@ -203,7 +202,7 @@
         this.canvas.style.clipPath=inset ? 'inset(0 0 '+inset+'px)' : '';
       }
       this.quiet=interacting || !!document.querySelector('dialog[open]:not(.session-image-dialog)') || pet.notices.size>0;
-      c.clearRect(0,0,w,h);
+      window.AgentBotPetRig.beginOverlayFrame(this);
       for (const layer of [this.sky,this.plant,this.visit]) {
         if (!layer) continue;
         if (layer===this.sky && !this.strength) continue;

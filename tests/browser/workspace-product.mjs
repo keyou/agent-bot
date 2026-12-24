@@ -62,6 +62,7 @@ const controller={
   controlSendTaskPrompt:async(id,text,hooks)=>{submissions.push({id,text,files:hooks.files});hooks.onSubmitting();hooks.onPosted();return 'accepted';},
 };
 const createService=()=>new WorkspaceSessions(viewer,{store,controller,owner:()=>profile,canSubmit:()=>true,
+  deviceConnection:{loginState:{signedIn:false,pending:false},wishes:async()=>({status:200,data:{hasUnread:false}})},
   pet:{request:async()=>({}),chatStarted(){},close(){}},inboundImageDirectory:images,logger});
 let service=createService();
 const unusedPort=async()=>{const s=net.createServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const p=s.address().port;await new Promise(r=>s.close(r));return isBrowserPortAllowed(p)?p:unusedPort();};
@@ -143,6 +144,42 @@ try {
       assert.equal(url.hash,'#size=160x80');
       assert.deepEqual([source.width,source.height],[240,120]);
       const draft=page.locator('.session-composer textarea');
+      if (width===390 && mode==='local') {
+        await page.evaluate(()=>document.documentElement.requestFullscreen());
+        await draft.fill('长草稿\n'.repeat(24));
+        await page.evaluate(()=>document.querySelector('agentbot-workspace').sessions.jumpToBottom());
+        // Headless Chrome has no IME. Simulate a keyboard that resizes and then pans only the visual viewport.
+        try {
+          for (const [event,height,offsetTop,scale] of [
+            ['resize',360,0,1],['scroll',360,240,1],['resize',844,0,1],['resize',420,0,1],['resize',390,80,2],
+          ]) {
+            const bounds=await draft.evaluate(async (input,view)=>{
+              const {event,...values}=view;
+              for (const [key,value] of Object.entries(values)) Object.defineProperty(visualViewport,key,{value,configurable:true});
+              visualViewport.dispatchEvent(new Event(event));
+              await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+              const chat=document.querySelector('.session-chat-body');
+              return {
+                top:document.querySelector('.workspace-header').getBoundingClientRect().top,
+                bottom:input.form.getBoundingClientRect().bottom,
+                focused:document.activeElement===input,
+                gap:chat.scrollHeight-chat.clientHeight-chat.scrollTop,
+                jumpHidden:document.querySelector('.session-jump').hidden,
+              };
+            },{event,height,offsetTop,scale});
+            const bottom=scale===1 ? height+offsetTop : 844;
+            assert(bounds.focused && bounds.top===(scale===1 ? offsetTop : 0));
+            assert(bounds.bottom<=bottom && bounds.bottom>=bottom-12);
+            assert(bounds.gap<=2 && bounds.jumpHidden,JSON.stringify(bounds));
+          }
+        } finally {
+          await page.evaluate(async ()=>{
+            for (const key of ['height','offsetTop','scale']) delete visualViewport[key];
+            visualViewport.dispatchEvent(new Event('resize'));
+            await document.exitFullscreen();
+          });
+        }
+      }
       await draft.fill('继续输入');
       await draft.evaluate(input=>input.setSelectionRange(2,2));
       await thumbnail.locator('img').click();
@@ -151,7 +188,7 @@ try {
       if (width===390) await dialog.locator('.session-image-dismiss').click();
       else await page.keyboard.press('Escape');
       await dialog.waitFor({state:'hidden',timeout:3000});
-      assert.deepEqual(await draft.evaluate(input=>[document.activeElement===input,input.selectionStart,input.selectionEnd]),[true,2,2]);
+      assert.deepEqual(await draft.evaluate(input=>[document.activeElement===input,input.selectionStart,input.selectionEnd]),[width!==390,2,2]);
       await draft.fill('');
       if (width===390) {
         await page.getByRole('button',{name:'编辑消息',exact:true}).first().click();
@@ -389,6 +426,12 @@ try {
   const network = page.locator('.workspace-network');
   for (const [width,height] of [[1280,800],[390,844]]) {
     await page.setViewportSize({width,height});
+    if (width === 390) {
+      await page.locator('.workspace-status-toggle').waitFor({state:'visible'});
+      assert(await network.isHidden());
+      assert(await page.locator('.workspace-account-toggle').isVisible());
+      await page.locator('.workspace-status-toggle').click();
+    }
     await network.click();
     const tooltip = page.locator('.workspace-tooltip[data-connection]:not([hidden])');
     await tooltip.waitFor();

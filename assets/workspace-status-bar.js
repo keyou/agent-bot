@@ -1,3 +1,6 @@
+import { narrowWorkspaceLayout } from '../web/shared/primitives.js';
+import { wishButton } from '../web/WorkspaceWishes.js';
+
 (() => {
   const preference = 'agentbot-workspace-status-order';
 
@@ -7,10 +10,28 @@
       this.bar = bar;
       this.read = read;
       this.save = save;
+      this.nav = app.querySelector('.workspace-nav');
+      this.account = app.accountMenu.button;
+      const toggle = this.toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'icon-control workspace-status-toggle';
+      toggle.append(app.createIcon('ellipsis'));
+      toggle.setAttribute('aria-label','工作台状态栏');
+      toggle.setAttribute('aria-expanded','false');
+      bar.id = 'workspace-status-bar';
+      toggle.setAttribute('aria-controls',bar.id);
+      bar.setAttribute('role','group');
+      bar.setAttribute('aria-label','工作台状态栏');
       bar.classList.add('workspace-status-bar');
-      bar.append(app.querySelector('.workspace-nav'),app.themeToggle,app.fullscreenToggle,app.querySelector('.toggle-files'));
+      bar.append(app.themeToggle,app.fullscreenToggle,app.querySelector('.toggle-files'));
       this.events = new AbortController();
       const {signal} = this.events;
+      app.networkButton.after(wishButton(app, () => {
+        this.setOpen(false);
+        return this.compact ? this.toggle : this.controls.get('wishes');
+      }, signal));
+      toggle.addEventListener('click',() => this.setOpen(bar.hidden),{signal});
+      window.addEventListener('resize',() => this.layout(),{signal});
       bar.addEventListener('pointerdown',event => this.begin(event),{signal});
       bar.addEventListener('click',event => {
         if (!this.blockClick || !event.detail) return;
@@ -19,14 +40,53 @@
         this.blockClick = false;
       },{capture:true,signal});
       bar.addEventListener('wheel',event => {
-        if (event.ctrlKey || event.metaKey || event.deltaX || bar.scrollWidth <= bar.clientWidth || event.target.closest('.quota-panel')) return;
+        if (this.compact || event.ctrlKey || event.metaKey || event.deltaX || bar.scrollWidth <= bar.clientWidth || event.target.closest('.quota-panel')) return;
         event.preventDefault();
         bar.scrollLeft += event.deltaY;
       },{passive:false,signal});
       window.addEventListener('storage',event => {
         if (event.key === preference || event.key === null) this.refresh();
       },{signal});
+      this.layout();
+    }
+    layout() {
+      const compact = narrowWorkspaceLayout();
+      if (compact === this.compact) return;
+      this.end(false);
+      this.blockClick = false;
+      this.compact = compact;
+      this.setOpen(false);
+      this.bar.classList.toggle('is-floating',compact);
+      if (compact) {
+        this.bar.before(this.nav,this.account,this.toggle);
+      } else {
+        this.toggle.remove();
+        this.bar.prepend(this.account);
+        this.bar.append(this.nav);
+      }
       this.refresh();
+    }
+    setOpen(open) {
+      this.popup?.abort();
+      this.toggle.setAttribute('aria-expanded',String(open));
+      this.bar.hidden = this.compact && !open;
+      this.app.tooltips.dismiss();
+      this.app.sessions?.quota?.close();
+      const pet = this.app.sessions?.pet;
+      if (pet?.menuAnchor && this.bar.contains(pet.menuAnchor)) pet.closeMenu();
+      if (!open) return;
+      this.popup = new AbortController();
+      const {signal} = this.popup;
+      const outside = ({target}) => {
+        if (this.toggle.contains(target) || this.bar.contains(target) || target.closest?.('.pet-header-menu,.workspace-tooltip')) return;
+        this.setOpen(false);
+      };
+      for (const type of ['pointerdown','focusin']) document.addEventListener(type,outside,{capture:true,signal});
+      document.addEventListener('keydown',event => {
+        if (event.key !== 'Escape') return;
+        this.setOpen(false);
+        this.toggle.focus({preventScroll:true});
+      },{signal});
     }
     refresh() {
       if (this.drag) {
@@ -35,14 +95,16 @@
       }
       const find = selector => this.bar.querySelector(selector);
       this.controls = new Map([
-        ['account',find('.workspace-account-toggle')],
+        ['account',this.account],
         ['background',find('.pet-background-button')],['weather',find('.pet-sky-button')],['pet',find('.workspace-pet-toggle')],
         ...[...this.bar.querySelectorAll('.quota-toggle')].map(button => ['quota:'+button.dataset.agent,button]),
-        ['network',find('.workspace-network')],['panes',find('.workspace-nav')],
+        ['network',this.app.networkButton],['wishes',find('.workspace-wishes-toggle')],['panes',this.nav],
         ['theme',find('.toggle-theme')],['fullscreen',find('.toggle-fullscreen')],['files',find('.toggle-files')],
       ]);
       const saved = this.read(preference);
-      const order = Array.isArray(saved) ? [...new Set(saved.filter(key => typeof key === 'string'))] : [];
+      const order = Array.isArray(saved) ? [...new Set(saved.filter(key => typeof key === 'string').map(key => key === 'feedback' ? 'wishes' : key))] : [];
+      const network = order.indexOf('network');
+      if (network !== -1 && !order.includes('wishes')) order.splice(network+1,0,'wishes');
       // Keep absent controls in the saved order. New Agents join the row as their quotas arrive.
       const defaults = [...this.controls.keys()];
       for (let i=defaults.length-1;i>=0;i--) {
@@ -55,11 +117,12 @@
     }
     render(order) {
       for (const [key,node] of this.controls) {
-        if (node) node.style.order = String(order.indexOf(key)+1);
+        if (!node) continue;
+        node.style.order = this.compact && (node === this.nav || node === this.account) ? '' : String(order.indexOf(key)+1);
       }
     }
     begin(event) {
-      if (this.drag || event.button !== 0 || event.isPrimary === false) return;
+      if (this.compact || this.drag || event.button !== 0 || event.isPrimary === false) return;
       this.blockClick = false;
       const button = event.target.closest('[data-status-key]');
       if (!button || button.disabled) return;
@@ -146,6 +209,7 @@
     }
     dispose() {
       this.end(false);
+      this.popup?.abort();
       this.events.abort();
     }
   };

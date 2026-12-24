@@ -39,10 +39,12 @@ export class WorkspaceAccountMenu {
     if (!workspaceClient.features.accountAccess && document.body.dataset.cloudServer && document.body.dataset.workspaceApp) {
       this.signIn.hidden = this.signOut.hidden = true;
       this.localLogin = new LocalWorkspaceLogin(app, signal, ({ enabled, signedIn, pending, account }) => {
+        this.deviceLoginState = { enabled, signedIn, pending };
         this.renderAccount(signedIn ? account : undefined);
         this.signIn.hidden = !enabled || signedIn;
         this.signIn.textContent = pending ? '继续授权' : '登录';
         this.signOut.hidden = !enabled || !signedIn;
+        app.dispatchEvent(new Event('workspace-device-login'));
       }, (title, message) => this.dialog(title).append(node('p', message, 'workspace-account-hint')));
     }
     app.append(this.menu); this.renderAccount(workspaceClient.account);
@@ -65,9 +67,9 @@ export class WorkspaceAccountMenu {
     this.account = account;
     this.accountOrigin = this.localLogin ? account?.origin : location.origin;
     this.button.replaceChildren();
-    const initial = node('span', [...(account?.name || '本机')][0]); initial.setAttribute('aria-hidden', 'true'); this.button.append(initial);
+    const initial = node('span', [...(account?.name || '本机')][0], 'workspace-icon'); initial.setAttribute('aria-hidden', 'true'); this.button.append(initial);
     if (account?.hasAvatar || account?.avatar) {
-      const image = node('img'); image.alt = '';
+      const image = node('img', '', 'workspace-icon'); image.alt = '';
       image.src = account.avatar ? 'data:image/webp;base64,' + account.avatar : '/api/profile/avatar?t=' + Date.now();
       image.onload = () => { initial.hidden = true; }; image.onerror = () => image.remove(); this.button.append(image);
     }
@@ -128,7 +130,8 @@ export class WorkspaceAccountMenu {
     const fontLabel = node('label', '文件预览字号'), font = node('input'); font.type = 'number'; font.min = '8'; font.max = '28'; font.step = '1';
     font.value = String(this.app.previewFontSize || 12); font.setAttribute('aria-label', '文件预览字号');
     font.onchange = () => { if (font.checkValidity()) this.app.setPreviewFontSize(Number(font.value)); }; fontLabel.append(font); dialog.append(fontLabel);
-    dialog.append(node('p', '设置会自动保存在当前浏览器。', 'workspace-account-hint'));
+    this.app.sessions?.renderSuggestionSettings(dialog);
+    dialog.append(node('p', '外观和字号保存在当前浏览器。', 'workspace-account-hint'));
     if (this.account) { const link = node('a', '管理个人资料与邀请记录'); link.href = new URL('/#account-tools', this.accountOrigin).href; link.target = '_blank'; link.rel = 'noopener noreferrer'; dialog.append(link); }
   }
   async invitation() {

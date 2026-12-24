@@ -81,7 +81,29 @@ try {
     const avatar = page.locator('.workspace-account-toggle'); await avatar.waitFor({ state: 'visible' });
     await page.waitForFunction(() => document.querySelector('.workspace-network')?.dataset.quality === 'good');
     assert.equal(await avatar.locator('img').evaluate(async image => { await image.decode(); return image.naturalWidth; }), 64);
-    assert(await page.evaluate(() => { const user = document.querySelector('.workspace-account-toggle'), background = document.querySelector('.pet-background-button'); return !background || Number(user.style.order) < Number(background.style.order); }));
+    const peer = page.locator(width === 390 ? '.workspace-status-toggle' : '.toggle-theme');
+    const size = locator => locator.evaluate(el => {
+      const { width, height } = el.getBoundingClientRect();
+      return [width, height];
+    });
+    assert.deepEqual(await size(avatar.locator('img')), [18, 18]);
+    assert.deepEqual(await size(avatar), await size(peer));
+    assert.equal(await avatar.evaluate(el => getComputedStyle(el).borderRadius), '50%');
+    if (width === 390) {
+      assert(await page.locator('.workspace-status-bar').isHidden());
+      assert(await page.locator('.workspace-header > .workspace-account-toggle').isVisible());
+    } else {
+      assert(await page.evaluate(() => { const user = document.querySelector('.workspace-account-toggle'), background = document.querySelector('.pet-background-button'); return !background || Number(user.style.order) < Number(background.style.order); }));
+    }
+    await peer.hover();
+    const hover = await peer.evaluate(async el => {
+      await Promise.all(el.getAnimations().map(animation => animation.finished));
+      return getComputedStyle(el).backgroundColor;
+    });
+    const background = await avatar.evaluate(button => getComputedStyle(button).backgroundColor);
+    assert.notEqual(hover, background);
+    await avatar.hover();
+    await page.waitForFunction(color => getComputedStyle(document.querySelector('.workspace-account-toggle')).backgroundColor === color, hover);
     await avatar.click(); const menu = page.getByRole('menu', { name: '用户菜单' }); await menu.waitFor({ state: 'visible' });
     onlineItems = await menu.getByRole('menuitem').allTextContents();
     assert(await menu.evaluate(menu => { const rect = menu.getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth; }));
@@ -252,22 +274,29 @@ try {
   const localPage = page.url();
   context.on('dialog', async dialog => { errors.push('Unexpected login confirmation'); await dialog.dismiss(); });
   context.on('request', req => { if (req.url().includes('/login-state')) errors.push('Unexpected browser login sync'); });
-  const popup = async () => {
+  const popup = async (control = login) => {
     const opened = context.waitForEvent('page');
-    await login.click();
+    await control.click();
     const tab = await opened;
     await tab.waitForURL(url => url.origin === origin);
     assert.equal(new URL(tab.url()).origin, origin);
     assert(await tab.evaluate(() => !window.opener));
     return tab;
   };
-  const consent = async tab => {
+  const consent = async (tab, draft) => {
     await tab.locator('#approve').waitFor();
     assert.equal(await tab.locator('#approve').innerText(), '确认账号并授权');
     assert(await tab.locator('#approve-remote').isHidden());
     assert(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await tab.locator('#approve').click();
     await tab.locator('#notice').getByText('已授权。', { exact: false }).waitFor();
+    await avatar.locator('img').waitFor();
+    if (draft) {
+      await draft.getByRole('button', { name: '许下愿望' }).waitFor();
+      assert.equal(await draft.getByLabel('愿望',{exact:true}).inputValue(), '登录前的草稿');
+      await draft.getByLabel('关闭').click();
+      assert.equal(cloud.store.wishes.adminList(new URLSearchParams({search:'登录前的草稿'})).total, 0);
+    }
     await avatar.click(); await logout.waitFor();
     const { credential } = await localCredentials.load();
     assert.equal(credential.accountId, account.id);
@@ -288,8 +317,199 @@ try {
     assert(cloud.store.device(id).revokedAt);
     assert.equal((await (await context.request.get(origin + '/auth/session')).json()).authenticated, true);
   };
-  const first = await consent(await popup());
-  await page.reload(); await avatar.click(); await logout.waitFor();
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1280, height: 844 });
+  const author = cloud.store.account('https://issuer.test','wish-author','私密许愿人');
+  await cloud.store.wishes.request({op:'create',title:'分屏预览',body:'请支持并排查看文件',images:[]}, author.id);
+  const wall = page.getByRole('button', { name: '许愿墙' });
+  await wall.click();
+  const draft = page.getByRole('dialog', { name: '许愿墙' });
+  await draft.getByRole('button',{name:'分屏预览'}).click();
+  await draft.getByText('请支持并排查看文件').waitFor();
+  assert(!(await draft.innerText()).includes(author.name));
+  assert.equal(await draft.getByRole('button',{name:'发送评论'}).count(),0);
+  assert.equal(await draft.getByRole('button',{name:'已实现',exact:true}).count(),0);
+  const back = draft.getByRole('button',{name:'返回'});
+  const createWish = draft.locator('[data-do="create"]');
+  const description = draft.getByLabel('补充说明');
+  await back.click();
+  await createWish.click();
+  await back.click();
+  assert.equal(await createWish.innerText(),'许个愿');
+  await createWish.click();
+  await draft.getByLabel('愿望',{exact:true}).fill('   ');
+  await description.fill('只写了补充说明');
+  await page.mouse.click(3, 3);
+  await draft.waitFor({state:'hidden'});
+  assert.equal(await wall.getAttribute('aria-expanded'), 'false');
+  await wall.click();
+  assert.equal(await createWish.innerText(),'继续许愿');
+  await draft.getByRole('button',{name:'继续许愿'}).click();
+  assert.equal(await description.inputValue(),'只写了补充说明');
+  await description.fill('  ');
+  await back.click();
+  assert.equal(await createWish.innerText(),'许个愿');
+  await createWish.click();
+  await draft.locator('input[type=file]').setInputFiles({
+    name:'wish.png', mimeType:'image/png',
+    buffer:await sharp({create:{width:24,height:16,channels:3,background:'#369'}}).png().toBuffer()
+  });
+  await draft.getByLabel('移除图片').waitFor();
+  await back.click();
+  assert.equal(await createWish.innerText(),'继续许愿');
+  await createWish.click();
+  await draft.getByLabel('移除图片').click();
+  await back.click();
+  assert.equal(await createWish.innerText(),'许个愿');
+  await draft.getByRole('button',{name:'许个愿',exact:true}).click();
+  await draft.getByLabel('愿望',{exact:true}).fill('登录前的草稿');
+  const first = await consent(await popup(draft.getByRole('button', { name: '登录' })), draft);
+  await page.reload(); await avatar.locator('img').waitFor();
+  for (const [width, remote] of [[1280, false], [390, false], [390, true]]) {
+    await page.setViewportSize({ width, height: 844 });
+    if (remote) {
+      await page.goto(origin + '/workspace?device=' + first + '&profile=' + encodeURIComponent(profile));
+      await page.waitForFunction(() => document.querySelector('.workspace-network')?.dataset.quality === 'good');
+    }
+    if (width === 390) await page.locator('.workspace-status-toggle').click();
+    const wishes = page.locator('.workspace-wishes-toggle');
+    assert.equal(await wishes.getAttribute('aria-label'),'许愿墙');
+    const iconColor = () => wishes.evaluate(async el => {
+      await Promise.all(el.getAnimations({subtree:true}).filter(a => a instanceof CSSTransition).map(a => a.finished));
+      return getComputedStyle(el.querySelector('svg')).color;
+    });
+    assert.equal(await iconColor(), 'rgb(218, 139, 6)');
+    await wishes.hover();
+    assert.equal(await iconColor(), 'rgb(218, 139, 6)');
+    const wifi = await page.locator('.workspace-network').boundingBox(), entry = await wishes.boundingBox();
+    assert(wifi && entry && Math.abs(wifi.y - entry.y) < 1 && entry.x >= wifi.x + wifi.width
+      && entry.x - wifi.x - wifi.width <= 10, 'Wishes should sit immediately to the right of the network icon');
+    await wishes.click();
+    const dialog = page.getByRole('dialog', { name: '许愿墙' });
+    await dialog.getByRole('button', { name: '大家的愿望' }).click();
+    const otherWish = dialog.locator('article').filter({hasText:'分屏预览'});
+    await otherWish.waitFor();
+    const tabs = dialog.locator('[data-tab]');
+    const boxes = await tabs.evaluateAll(buttons => buttons.map(b => b.getBoundingClientRect().toJSON()));
+    assert.equal(boxes.length, 3);
+    assert(boxes.every(box => box.y === boxes[0].y));
+    assert(boxes[1].left - boxes[0].right >= 4 && boxes[2].left - boxes[1].right >= 4);
+    const tabStyle = button => button.evaluate(async el => {
+      await Promise.all(el.getAnimations().map(animation => animation.finished));
+      const style = getComputedStyle(el);
+      return { background: style.backgroundColor, color: style.color, weight: style.fontWeight,
+        underline: getComputedStyle(el, '::before').height };
+    });
+    const selected = await tabStyle(tabs.first()), idle = await tabStyle(tabs.last());
+    assert.equal(selected.underline, '2px');
+    assert.notEqual(idle.color, selected.color);
+    await tabs.last().hover();
+    assert.deepEqual(await tabStyle(tabs.last()), { ...idle, color: selected.color });
+    assert.deepEqual(await tabStyle(tabs.first()), selected);
+    assert(!(await otherWish.innerText()).includes(author.name));
+    if (width === 1280) {
+      const up = otherWish.getByLabel('点赞'), down = otherWish.getByLabel('点踩');
+      await up.click(); await otherWish.locator('[data-do=up][aria-pressed=true]').waitFor();
+      await down.click(); await otherWish.locator('[data-do=down][aria-pressed=true]').waitFor();
+      assert.equal(await up.innerText(),'0');
+      assert.equal(await down.innerText(),'1');
+    }
+    await otherWish.getByRole('button',{name:'评论'}).click();
+    await dialog.getByText('请支持并排查看文件').waitFor();
+    assert.equal(await dialog.getByRole('button',{name:'已实现',exact:true}).count(),0);
+    const commentBox = dialog.getByLabel('评论内容');
+    const sendComment = dialog.getByRole('button',{name:'发送评论'});
+    assert(await sendComment.isDisabled());
+    const commentText = '也想要分屏 ' + width + (remote ? ' 远程' : ' 本地');
+    await commentBox.fill(commentText);
+    await dialog.locator('.ww-comment-form [type=file]').setInputFiles({
+      name:'comment.png',mimeType:'image/png',
+      buffer:await sharp({create:{width:64,height:48,channels:3,background:'red'}}).png().toBuffer()
+    });
+    await dialog.getByLabel('移除图片').waitFor();
+    assert(await dialog.locator('.ww-comment-form').evaluate(el => el.scrollWidth <= el.clientWidth));
+    await sendComment.click();
+    const posted = dialog.locator('[data-comment]').filter({hasText:commentText});
+    await posted.waitFor();
+    assert.equal(await commentBox.inputValue(),'');
+    assert.equal(await dialog.locator('.ww-reply').count(),0);
+    await posted.locator('img').click();
+    const imagePreview = page.getByRole('dialog',{name:'查看配图'});
+    assert.equal(await imagePreview.locator('img').evaluate(async img => { await img.decode(); return img.naturalWidth; }),64);
+    await imagePreview.click();
+    await dialog.getByRole('button',{name:'返回'}).click();
+    assert.equal(await otherWish.getByRole('button',{name:'评论'}).innerText(), remote ? '3' : width === 1280 ? '1' : '2');
+    assert.equal(await otherWish.getByRole('button',{name:'Kaka 的回应'}).count(),0);
+    await dialog.getByRole('button',{name:'许个愿',exact:true}).click();
+    const input = dialog.getByLabel('愿望',{exact:true});
+    const submit = dialog.getByRole('button', { name: '许下愿望' });
+    assert(await submit.isDisabled());
+    const message = (remote ? '远程' : '本机') + '测试愿望 ' + width;
+    await input.fill(message);
+    const sourceSize = await input.evaluate(async input => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 2560; canvas.height = 1650;
+      const ctx = canvas.getContext('2d'), data = ctx.createImageData(canvas.width,canvas.height);
+      const pixels = new Uint32Array(data.data.buffer);
+      for (let i=0; i<pixels.length; i++) pixels[i] = 0xff000000 | (Math.random()*0x1000000);
+      ctx.putImageData(data,0,0);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve));
+      const clipboardData = new DataTransfer();
+      for (let i=0;i<3;i++) clipboardData.items.add(new File([blob], 'paste.png', {type:'image/png'}));
+      input.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+      return blob.size;
+    });
+    assert(sourceSize > 2 * 1024 * 1024);
+    await dialog.getByText(/3 \/ 3 张/).waitFor();
+    await dialog.locator('[type=file]').setInputFiles({name:'extra.png',mimeType:'image/png',buffer:Buffer.from('x')});
+    await dialog.getByText(/最多添加 3 张/).waitFor();
+    assert.equal(await dialog.locator('img').count(),3);
+    if (remote) {
+      await dialog.getByLabel('移除图片').first().click();
+      assert.equal(await dialog.locator('img').count(),2);
+    }
+    assert(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth && d.getBoundingClientRect().right <= innerWidth && d.getBoundingClientRect().bottom <= innerHeight));
+    await submit.click();
+    await dialog.getByRole('button',{name:message,exact:true}).waitFor();
+    const saved = cloud.store.wishes.adminList(new URLSearchParams({search:message})).items[0];
+    assert.equal(saved.title, message);
+    assert.equal(saved.imageCount,remote ? 2 : 3);
+    let compressed = 0;
+    for(let i=0;i<saved.imageCount;i++){
+      const jpeg = cloud.store.wishes.image(saved.id,i);
+      assert.equal((await sharp(jpeg).metadata()).format,'jpeg');
+      compressed += jpeg.length;
+    }
+    assert(compressed <= 5 * 1024 * 1024);
+    await dialog.getByRole('button',{name:message,exact:true}).click();
+    const complete = dialog.getByRole('button',{name:'已实现',exact:true});
+    await complete.waitFor();
+    assert(await dialog.locator('.ww-actions').evaluate(el => el.scrollWidth <= el.clientWidth));
+    await complete.click();
+    await dialog.locator('article').filter({hasText:message}).getByText('如愿以偿').waitFor();
+    assert(!(await wishes.evaluate(el => el.classList.contains('ww-unread'))));
+    await dialog.getByRole('button',{name:/^已实现 /}).click();
+    await dialog.getByRole('button',{name:message,exact:true}).click();
+    await dialog.getByText('如愿以偿').waitFor();
+    assert.equal(await complete.count(),0);
+    await dialog.getByRole('button',{name:'返回'}).click();
+    await dialog.getByRole('button',{name:'我的愿望'}).click();
+    await dialog.getByRole('button',{name:message,exact:true}).waitFor();
+    cloud.store.wishes.moderate(saved.id,{op:'update',stage:'done',version:'v1',reply:'已经如愿'},'test');
+    await dialog.getByRole('button',{name:'我的愿望'}).click();
+    await dialog.getByLabel('未读').first().waitFor();
+    assert(await wishes.evaluate(el => el.classList.contains('ww-unread')));
+    const fulfilled = dialog.locator('article').filter({hasText:message});
+    assert(await fulfilled.evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert(await fulfilled.getByRole('button',{name:'Kaka 的回应'}).locator('img').evaluate(async img => { await img.decode(); return img.naturalWidth > 0; }));
+    await fulfilled.getByRole('button',{name:'Kaka 的回应'}).click();
+    await dialog.getByText('已经如愿').waitFor();
+    assert(!(await wishes.evaluate(el => el.classList.contains('ww-unread'))));
+    await dialog.getByLabel('关闭').click();
+    report.push({wishes:true,width,remote,sourceSize,compressed});
+    if (remote) { await page.goto(localPage); await avatar.locator('img').waitFor(); }
+  }
+  await avatar.click(); await logout.waitFor();
   assert.deepEqual(await menu.getByRole('menuitem').allTextContents(), onlineItems);
   assert.equal(await menu.locator('.workspace-account-name').innerText(), account.name);
   assert.equal(await avatar.locator('img').evaluate(async image => { await image.decode(); return image.naturalWidth; }), 64);

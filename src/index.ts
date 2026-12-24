@@ -400,6 +400,8 @@ if (localFileViewer) {
   workspaceSessions = new WorkspaceSessions(localFileViewer, {
     deviceConnection,
     store, controller, logger, temporary: temporaryWorkspace,
+    searchIndexPath: store.inMemory ? ":memory:" : config.storage.sqlitePath + ".search.sqlite",
+    isAcp: name => Boolean(config.agents[name]) && config.agents[name]?.kind !== "app-server",
     appServers: new Map(runtimes.entries("codex")),
     pet: workspacePet(config, logger, runtimes),
     getFeishuGroupName: feishuOutbound ? (chatId) => feishuOutbound.getGroupName(chatId) : undefined,

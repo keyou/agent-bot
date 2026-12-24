@@ -41,6 +41,10 @@
       this.position = () => {
         if (!this.active) return;
         const edge = this.active.toggle.getBoundingClientRect().right;
+        const floating = root.closest('.workspace-status-bar.is-floating');
+        const top = floating && Math.min(floating.getBoundingClientRect().bottom+6,window.innerHeight/2);
+        panel.style.top = top ? top+'px' : '';
+        panel.style.maxHeight = top ? 'calc(100dvh - '+(top+8)+'px)' : '';
         panel.style.right = Math.max(8,Math.min(window.innerWidth-edge,window.innerWidth-panel.offsetWidth-8))+'px';
       };
       root.parentElement.addEventListener('scroll',this.position,{signal:this.controller.signal});

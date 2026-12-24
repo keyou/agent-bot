@@ -46,14 +46,13 @@
         this.object={x:r.left+r.width/2,y:r.top+r.height/2,w:r.width,h:r.height};
       }
       const w=window.innerWidth,h=window.innerHeight;
-      if (w!==this.w || h!==this.h) {
-        this.w=w;this.h=h;
-        const scale=min(window.devicePixelRatio || 1,2,Math.sqrt(3000000/(w*h)));
+      if (!w || !h) return false;
+      const scale=min(window.devicePixelRatio || 1,2,Math.sqrt(3000000/(w*h)));
+      if (w!==this.w || h!==this.h || scale!==this.scale) {
+        this.w=w;this.h=h;this.scale=scale;
         const c=this.canvas;
         c.width=Math.round(w*scale);c.height=Math.round(h*scale);
         c.style.width=w+'px';c.style.height=h+'px';
-        this.ctx.setTransform(scale,0,0,scale,0,0);
-        this.ctx.lineCap=this.ctx.lineJoin='round';
       }
       return true;
     }
@@ -144,7 +143,7 @@
         this.letters ??= this.plan.word.borrow();
         if (!this.letters?.update()) return null;
       }
-      c.clearRect(0,0,this.w,this.h);
+      PetShow.beginOverlayFrame(this);
       const u=clamp((t-step.start)/step.duration);
       this.step=step;
       const {hat,body}=this.script.suit;

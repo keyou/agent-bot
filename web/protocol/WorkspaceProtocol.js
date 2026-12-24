@@ -2,6 +2,8 @@ import { WORKSPACE_API_VERSION, WORKSPACE_API_HEADER, WORKSPACE_REQUIRED_CAPABIL
 import { WorkspaceConnectionError, connectionError } from './ProtocolError.js';
 import { EventSubscription } from './EventSubscription.js';
 
+const now = () => globalThis.performance?.now() ?? Date.now();
+
 /** Workspace semantics over an injected transport. No HTTP/RTC path selection. */
 export class WorkspaceProtocol {
   constructor(transport) { this.transport = transport; this.streams = new Set(); }
@@ -19,11 +21,22 @@ export class WorkspaceProtocol {
     },{replayable:['GET','HEAD'].includes((options.method || 'GET').toUpperCase())});
   }
   fetch(input, options = {}) { return this.request(input,options,response => response); }
-  readJson(input, options = {}) {
-    return this.request(input,options,async response => {
+  async readJson(input, options = {}, onHeaders) {
+    // Time the complete read, including any transport fallback. Never time open event streams.
+    const started = now();
+    const result = await this.request(input,options,async response => {
+      onHeaders?.();
       const data = await response.json().catch(error => { if (!response.ok) throw connectionError(response.status,response.headers); throw error; });
       return {response,data};
     });
+    if (result.response.ok && !options.signal?.aborted && !this.closed) {
+      const serverMs = result.data?.serverMs;
+      this.transport.connection.update({lastRequest:{
+        ms:Math.max(0,Math.round(now()-started)), at:Date.now(),
+        serverMs:Number.isFinite(serverMs) ? serverMs : undefined,
+      }});
+    }
+    return result;
   }
   negotiate(base = '/workspace') {
     return this.negotiating ??= this.readDescriptor(base).finally(() => {this.negotiating = undefined;});
@@ -31,10 +44,9 @@ export class WorkspaceProtocol {
   async readDescriptor(base) {
     let data;
     try {
-      data = await this.request(base+'/protocol',{handshake:true,cache:'no-store',signal:AbortSignal.timeout(10_000)},response => {
-        if (!response.ok) throw connectionError(response.status,response.headers);
-        return response.json();
-      });
+      const descriptor = await this.readJson(base+'/protocol',{handshake:true,cache:'no-store',signal:AbortSignal.timeout(10_000)});
+      if (!descriptor.response.ok) throw connectionError(descriptor.response.status,descriptor.response.headers);
+      data = descriptor.data;
     } catch (error) {
       if (error instanceof SyntaxError) throw this.incompatible('设备返回了无效的工作台协议，请更新 AgentBot。');
       throw error;

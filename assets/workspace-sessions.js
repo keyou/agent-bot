@@ -1,13 +1,18 @@
 import { richHtml } from "../web/rendering/rich-content.js";
 import { highlightRecordedPatch } from "../src/rendering/Diff.js";
 import { workspaceClient } from "../web/client/WorkspaceClient.js";
+import { readSearchEvents, taskSearchFilters } from "./workspace-search.js";
 import { connectionError } from '../web/protocol/ProtocolError.js';
 import { workspaceLoginUrl } from '../web/client/WorkspaceLogin.js';
 import { reconnectDelay, retryAfterMs } from '../src/protocol/RetryPolicy.js';
 import { ATTACHMENT_LIMIT_MESSAGE, MAX_ATTACHMENT_BYTES, WORKSPACE_UPLOAD_TIMEOUT_MS } from '../src/protocol/WorkspaceAttachments.js';
-import { workspaceHighlightedLines, workspacePatchHunkHeader, workspacePngHeaderBytes, workspacePngDisplaySize, workspacePromptAnnotationInstruction, workspacePromptQuoteTextLength, workspacePromptQuoteTextLimit, workspaceApplyTailEdit } from "../web/shared/primitives.js";
+import { narrowWorkspaceLayout, workspaceHighlightedLines, workspacePatchHunkHeader, workspacePngHeaderBytes, workspacePngDisplaySize, workspacePromptAnnotationInstruction, workspacePromptQuoteTextLength, workspacePromptQuoteTextLimit, workspaceApplyTailEdit } from "../web/shared/primitives.js";
 import { WorkspaceImagePreview } from "./workspace-image-preview.js";
 import { FilePreview } from "./file-preview.js";
+import { FileUpload } from "./workspace-file-upload.js";
+import { TurnNavigation } from "./workspace-turn-navigation.js";
+import { DraftSuggestions } from "./workspace-suggestions.js";
+import { measureSwitch } from "./workspace-performance.js";
 (() => {
   const make = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -356,6 +361,7 @@ import { FilePreview } from "./file-preview.js";
     return {id:uuid(),preview:item.preview,file:new File([bytes],item.name,{type:item.type})};
   });
   const attachmentBytes = item => item.file?.size ?? 0;
+  const isFileAttachment = item => item.file && !item.src && !item.annotation && !item.reference;
   const validFileSource = item => typeof item.path === 'string' && Boolean(item.path) && item.path.length <= 4096
     && [item.line,item.originalLine].every(line => line === undefined || typeof line === 'string' && /^\d{1,10}(?:–\d{1,10})?$/u.test(line))
     && (item.originalPath === undefined || typeof item.originalPath === 'string' && item.originalPath.length <= 4096);
@@ -368,7 +374,8 @@ import { FilePreview } from "./file-preview.js";
       .map(async attachment => ({attachment,data:await readAttachment(attachment.file)})));
     const images = entries.filter(({attachment})=>attachment.src).map(({data})=>data);
     const files = entries.filter(({attachment})=>!attachment.src).map(({attachment,data})=>({name:attachment.file.name?.slice(0,255) || 'file',data}));
-    return {...(images.length?{images}:{}),...(files.length?{files}:{}),...(quotes.length?{quotes}:{})};
+    // Keep file data first so progress tracking never has to re-encode image payloads.
+    return {...(files.length?{files}:{}),...(images.length?{images}:{}),...(quotes.length?{quotes}:{})};
   };
   const timeTool = tool => {
     const start = tool.startedAt, end = tool.completedAt;
@@ -527,6 +534,7 @@ import { FilePreview } from "./file-preview.js";
       this.app = app; this.base = base;
       // Keep the pre-rename storage namespace, including IndexedDB attachments in open tabs.
       this.storageBase = base.replace(/\/workspace$/u,'/workspace-app');
+      this.suggestions = new DraftSuggestions(this);
       this.seenReplies = new Map();
       this.pendingReplyReads = new Map();
       this.left = app.querySelector('workspace-task-list'); this.chat = app.querySelector('workspace-chat');
@@ -534,6 +542,7 @@ import { FilePreview } from "./file-preview.js";
       const groups = read('agentbot-workspace-groups',[]);
       this.openGroups = new Set(Array.isArray(groups) ? groups.filter(item => typeof item === 'string') : []); this.projects = new Map();
       this.recentTasksOpenKey = 'agentbot-workspace-recent-tasks-open:'+this.storageBase;
+      this.taskSearchKey = 'agentbot-workspace-task-search:'+this.storageBase;
       this.creatingChatGroups = new Set();
       this.archivingTasks = new Set();
       this.drafts = new Map(); this.imageDrafts = new Map(); this.operations = new Map(); this.pendingSettings = new Set(); this.taskSettingsCache = new Map(); this.heading = make('h2','pane-heading','任务');
@@ -571,8 +580,9 @@ import { FilePreview } from "./file-preview.js";
       this.offline = () => { if (this.csrf) this.disconnected('网络已断开',undefined,'浏览器已离线，请检查当前设备的网络连接。'); };
       this.online = () => { if (this.csrf && !this.stream) this.connect(); };
       this.visibility = () => {
+        if (document.hidden) this.suggestions.pause();
         if (this.csrf && (this.suspended || document.hidden && this.app.conserveData())) this.connect();
-        if (!document.hidden) { this.refreshStashes(); this.readVisibleReply(); }
+        if (!document.hidden) { this.refreshStashes(); this.readVisibleReply(); this.suggestions.restore(); }
       };
       document.addEventListener('visibilitychange',this.visibility);
       this.replyFocus = () => this.readVisibleReply();
@@ -580,14 +590,26 @@ import { FilePreview } from "./file-preview.js";
       window.addEventListener('offline',this.offline); window.addEventListener('online',this.online);
     }
     async fetch(route, options = {}) {
-      const {params,body,signal} = options, url = new URL(this.base+route,window.location.href);
+      const {params,body,signal,onResults} = options, url = new URL(this.base+route,window.location.href);
       for (const [name,value] of Object.entries(params || {})) if (value !== undefined) url.searchParams.set(name,value);
       const timeoutMs = options.timeout ?? (body?.images?.length || body?.files?.length ? WORKSPACE_UPLOAD_TIMEOUT_MS : 15_000);
       const controller = new AbortController(), timeout = setTimeout(() => controller.abort(new DOMException('工作台请求超时','TimeoutError')), timeoutMs);
       const abort = () => controller.abort(); if (signal?.aborted) abort(); else signal?.addEventListener('abort',abort,{once:true});
       try {
-        const {response,data} = await workspaceClient.readJson(url,{cache:'no-store',credentials:'same-origin',signal:controller.signal,
-          ...(body === undefined ? {} : {method:'POST',headers:{'content-type':'application/json','x-workspace-csrf':this.csrf || ''},body:JSON.stringify(body)})});
+        const init = {cache:'no-store',credentials:'same-origin',signal:controller.signal,
+          ...(body === undefined ? {} : {method:'POST',headers:{'content-type':'application/json','x-workspace-csrf':this.csrf || ''},body:JSON.stringify(body)})};
+        if (options.upload) init.onUploadProgress = options.upload.track(init.body,(body.attachments ?? body).files);
+        let response,data;
+        if (onResults) {
+          url.searchParams.set('stream','1');
+          response = await workspaceClient.fetch(url,init);
+          if (response.ok && response.headers?.get('content-type')?.includes('application/x-ndjson')) {
+            data = await readSearchEvents(response,controller.signal,event => {
+              if (event.type === 'results') onResults(event.data);
+            });
+            controller.signal.throwIfAborted();
+          } else data = await response.json();
+        } else ({response,data} = await workspaceClient.readJson(url,init,options.onHeaders));
         const reloading = (route === '/session' || response.status === 401)
           && this.app.reloadWorkspaceIfUpdated(response.headers?.get('X-AgentBot-Workspace-Revision'),response.headers?.get('X-AgentBot-Workspace-Instance'));
         if (!response.ok) {
@@ -603,11 +625,18 @@ import { FilePreview } from "./file-preview.js";
     async checkSession(note) {
       clearTimeout(this.sessionRetry);
       try {
-        const data = await this.fetch('/session'); if (this.disposed || data.reloading) return;
-        if (data.csrf) this.unlock(data);
-        else if (data.auth === 'automatic') {
-          const login = await this.fetch('/login',{body:{}});
-          if (!this.disposed) this.unlock(login);
+        const task = this.app.taskFromUrl(window.location.href) || undefined;
+        // Overlap the read-only draft lookup with authentication, but restore only after authorization.
+        const files = task && !temporaryTask(task) && !this.fileLoads.has(task) ? this.readDraftFiles(task) : undefined;
+        let data = await this.fetch('/session',{params:{task}});
+        if (this.disposed || data.reloading) return;
+        if (!data.csrf && data.auth === 'automatic') {
+          data = await this.fetch('/login',{params:{task},body:{}});
+          if (this.disposed || data.reloading) return;
+        }
+        if (data.csrf) {
+          if (files && task === this.app.taskFromUrl(window.location.href)) void this.restoreDraftFiles(task,files);
+          this.unlock(data);
         } else if (data.available) this.locked(note || '请通过本机地址或云端设备列表连接工作台。','retry');
         else this.locked('任务和聊天暂不可用。',undefined,data.hint);
       } catch (error) {
@@ -635,6 +664,7 @@ import { FilePreview } from "./file-preview.js";
       return recovery;
     }
     locked(message, mode, hint, recovery) {
+      this.suggestions.clear();
       if (mode === 'checking') this.app.updateSessionStatus('pending','正在连接工作台');
       else if (mode === 'retry' || mode === 'recovery') this.app.updateSessionStatus('offline',message);
       else this.app.updateSessionStatus('idle','未登录工作台');
@@ -651,6 +681,7 @@ import { FilePreview } from "./file-preview.js";
       const box = make('div','session-empty'); box.append(make('strong',null,message));
       if (hint) box.append(make('p',null,hint));
       this.left.replaceChildren(this.heading,box);
+      this.turnNavigation?.dispose();
       this.chat.replaceChildren(make('h2','pane-heading','聊天'));
       const view = make('div','chat-body session-chat-body session-empty');
       if (mode === 'checking') view.append(make('span',null,message));
@@ -679,11 +710,11 @@ import { FilePreview } from "./file-preview.js";
         return;
       }
     }
-    unlock({csrf,fileManager,serverStashes}) {
+    unlock({csrf,fileManager,serverStashes,suggestionSettings,openingSuggestion}) {
       this.connectionFailure = undefined;
       this.sessionFailures = 0;
       this.csrf = csrf;
-      void this.app.accountMenu?.localLogin?.refresh();
+      this.suggestions.settings = suggestionSettings ?? {enabled:false};
       this.serverStashes = serverStashes;
       this.fileManager = fileManager;
       this.quota ??= new window.AgentBotWorkspaceQuota(this);
@@ -694,6 +725,7 @@ import { FilePreview } from "./file-preview.js";
       const afterLogin = this.afterLogin; this.afterLogin = undefined; afterLogin?.();
       void this.loadGroups();
       const href = window.location.href, task = this.app.taskFromUrl(href);
+      if (task && !this.task && openingSuggestion?.task === task) this.suggestions.opening = openingSuggestion;
       const selection = task ? this.choose(task,{initial:true,href}) : undefined;
       const resume = this.resumeNewDraft;
       this.resumeNewDraft = undefined;
@@ -728,6 +760,7 @@ import { FilePreview } from "./file-preview.js";
       this.taskPages.clear();
       this.setRemovedHistory();
       this.app.releaseSessionPanels(); this.task = undefined; this.headPlan = []; this.projects.clear();
+      this.parkedTaskView = undefined;
       this.selecting = false; this.refreshing = undefined; this.app.dataset.taskPending = 'false';
       if (error) { this.connectionFailed(error); return; }
       this.locked('正在检查工作台会话…','checking');
@@ -751,6 +784,7 @@ import { FilePreview } from "./file-preview.js";
       if (this.connected) void this.fetch('/focus',{body:{page:this.page,generation:this.generation}}).catch(() => {});
     }
     dispose() {
+      this.turnNavigation?.dispose();
       clearTimeout(this.sessionRetry);
       this.quota?.dispose(); this.quota = undefined;
       this.pet?.dispose(); this.pet = undefined;
@@ -765,6 +799,7 @@ import { FilePreview } from "./file-preview.js";
       window.removeEventListener('resize',this.syncChatImageDpr);
       this.scheduleDialog?.close();
       this.draftFiles.dispose();
+      this.suggestions.clear();
       clearTimeout(this.catalogueTimer);
       this.disposed = true; this.stream?.close(); this.selection?.abort(); this.groupRequest?.abort(); this.resetNewer(); clearTimeout(this.searchTimer); clearTimeout(this.watchdog);
       clearTimeout(this.executionTimer); clearTimeout(this.safeRestartHoverTimer); clearTimeout(this.slowHeartbeat);
@@ -813,7 +848,7 @@ import { FilePreview } from "./file-preview.js";
         this.watchdog = setTimeout(() => { this.disconnected('连接已断开，正在重连',undefined,'超过 36 秒未收到工作台心跳，连接可能已中断。'); this.connect(); },36_000);
         if (this.connected) {
           workspaceClient.connection.update({lastHeartbeatAt:Date.now()});
-          this.app.updateSessionStatus('good','已连接，连接质量良好');
+          this.app.updateSessionStatus('good');
           // Heartbeats normally arrive every 15s. Allow jitter before warning, then let the watchdog reconnect.
           clearTimeout(this.slowHeartbeat);
           this.slowHeartbeat = setTimeout(() => this.app.updateSessionStatus('weak','连接质量较低，心跳延迟'),22_500);
@@ -825,6 +860,10 @@ import { FilePreview } from "./file-preview.js";
         }
       };
       watch(); stream.addEventListener('heartbeat',watch); stream.addEventListener('open',watch);
+      const refreshLogin = () => {
+        if (this.stream === stream) void this.app.accountMenu?.localLogin?.refresh();
+      };
+      stream.addEventListener('device-login',refreshLogin);
       stream.addEventListener('sync',event => {
         if (this.stream !== stream) return;
         // Host grants are recreated after restart. Refresh CSRF before focus or other writes.
@@ -838,17 +877,23 @@ import { FilePreview } from "./file-preview.js";
         } catch { /* A later sync will refresh restart metadata. */ }
         const wasConnected = this.everConnected; this.connected = this.everConnected = true; this.connectionEpoch++;
         watch();
+        refreshLogin();
         if (wasConnected) this.refreshStashes();
         if (wasConnected) this.pet?.reconnect();
         if (!this.selecting && this.task) void this.refreshConversation(true);
-        if (wasConnected) void this.loadGroups(true);
+        if (wasConnected) this.refreshTaskViews();
       });
-      stream.addEventListener('tasks',() => { if (this.stream === stream) void this.loadGroups(true); });
+      stream.addEventListener('tasks',() => { if (this.stream === stream) this.refreshTaskViews(); });
       stream.addEventListener('task-activity',event => {
         if (this.stream !== stream || !this.csrf) return;
         let activity;
         try { activity = JSON.parse(event.data); } catch { return; }
         this.pet?.activity(activity);
+        if (activity.type === 'turn_completed') this.suggestions.completed(activity.id,activity.turnId);
+        if (activity.type === 'turn_started') {
+          this.taskPages.delete(activity.id);
+          if (this.task?.id === activity.id) this.suggestions.clear();
+        }
       });
       stream.addEventListener('safe-restart',event => {
         if (this.stream !== stream) return;
@@ -895,9 +940,35 @@ import { FilePreview } from "./file-preview.js";
       this.taskOrders = new Map();
       const bar = make('div','session-task-header'), heading = make('h2',null,'任务');
       const create = button('新建任务',() => this.openNewTask(),'session-new-task');
-      bar.append(heading,create);
       const controls = make('div','session-task-controls'), field = this.search = make('input');
-      field.type = 'search'; field.placeholder = '搜索任务或项目'; field.setAttribute('aria-label','搜索任务或项目'); field.maxLength = 160;
+      this.parkedTaskView = undefined;
+      this.showingResults = false;
+      const filters = this.taskFilters = taskSearchFilters(() => {
+        this.updateTaskSearchFilters();
+        field.focus({preventScroll:true});
+      });
+      filters.restore(read(this.taskSearchKey,{}));
+      const inputBox = make('div','session-search-field');
+      const resume = this.resumeTaskSearch = button('',() => this.browseTasks(false),'project-search-resume');
+      this.savedTaskQuery = make('span');
+      resume.append(this.app.createIcon('search'),this.savedTaskQuery,make('span',null,'返回结果'));
+      resume.hidden = true;
+      const results = this.taskSearchBar = make('div','search-results-bar session-search-bar');
+      const browse = button('',() => this.browseTasks(true),'project-search-browse');
+      browse.setAttribute('aria-label','返回任务列表');
+      browse.dataset.tooltip = '暂时查看任务列表，保留搜索结果';
+      browse.append(this.app.createIcon('tasks'),make('span',null,'任务列表'));
+      this.taskMatchCount = make('span');
+      const expand = (open,name,title) => {
+        const action = button('',() => this.changeSearchDepth(open),'session-search-fold');
+        action.append(this.app.createIcon(name));
+        action.dataset.tooltip = title;
+        action.setAttribute('aria-label',title);
+        return action;
+      };
+      results.append(filters.time,this.taskMatchCount,expand(false,'fold','折叠一层'),expand(true,'unfold','展开一层'),browse);
+      results.hidden = true;
+      field.type = 'search'; field.placeholder = '搜索任务或项目'; field.setAttribute('aria-label',field.placeholder); field.maxLength = 160;
       const filter = this.filter = make('select'); filter.setAttribute('aria-label','任务筛选');
       for (const [value,title] of [['open','未归档'],['archived','已归档']]) { const o = make('option',null,title); o.value = value; filter.append(o); }
       this.listNote = make('div','session-list-note'); this.listNote.setAttribute('role','status');
@@ -931,13 +1002,100 @@ import { FilePreview } from "./file-preview.js";
       this.groupList.append(recent,this.projectList);
       const scheduleSearch = () => {
         clearTimeout(this.searchTimer);
+        if (!field.value.trim()) {
+          if (this.showingResults) this.switchTaskView(false);
+          return;
+        }
+        if (this.showingResults) this.groupRequest?.abort();
         this.searchTimer = setTimeout(() => void this.loadGroups(),220);
       };
       field.oninput = event => { if (!event.isComposing) scheduleSearch(); };
-      field.addEventListener('compositionstart',() => clearTimeout(this.searchTimer));
+      field.addEventListener('compositionstart',() => { clearTimeout(this.searchTimer); if (this.showingResults) this.groupRequest?.abort(); });
       field.addEventListener('compositionend',scheduleSearch);
       filter.onchange = () => { clearTimeout(this.searchTimer); void this.loadGroups(); };
-      controls.append(field,filter); this.left.replaceChildren(bar,controls,this.taskActionError,this.listNote,this.groupList);
+      bar.append(heading,filter,create);
+      inputBox.append(field,filters.scopes,resume);
+      controls.append(bar,inputBox);
+      this.left.replaceChildren(controls,results,this.taskActionError,this.listNote,this.groupList);
+    }
+    updateTaskSearchFilters(settings) {
+      if (!this.taskFilters) return;
+      if (settings) this.taskFilters.restore(settings);
+      save(this.taskSearchKey,this.taskFilters.params());
+      clearTimeout(this.searchTimer);
+      if (this.search.value.trim()) void this.loadGroups();
+      else if (this.parkedTaskView) this.parkedTaskView.stale = true;
+    }
+    changeSearchDepth(open) {
+      const projects = [...this.projects.values()];
+      const hits = [...this.projectList.querySelectorAll('.session-search-hits')];
+      // Manual toggles can leave projects at different depths. Use the visible
+      // levels to choose the next step, and keep it for incoming search batches.
+      if (open && projects.some(({node}) => !node.open)) {
+        this.searchDepth = 1;
+        for (const {node,rows} of projects) {
+          if (node.open) continue;
+          for (const group of rows.querySelectorAll('.session-search-hits')) group.open = false;
+          node.open = true;
+        }
+      } else if (!open && !hits.some(group => group.open && group.closest('.session-project').open)) {
+        this.searchDepth = 0;
+        for (const {node} of projects) node.open = false;
+      } else {
+        this.searchDepth = open ? 2 : 1;
+        for (const group of hits) group.open = open;
+      }
+    }
+    refreshTaskViews() {
+      if (this.parkedTaskView) this.parkedTaskView.stale = true;
+      void this.loadGroups(true);
+    }
+    // Park the complete view, not just its query: keep row nodes, pagination,
+    // scroll offsets and manual folds while browsing the other view.
+    switchTaskView(searching,keepSearch = false) {
+      clearTimeout(this.searchTimer);
+      clearTimeout(this.catalogueTimer);
+      this.groupRequest?.abort();
+      const saved = this.parkedTaskView;
+      this.parkedTaskView = searching || keepSearch ? {
+        node:this.projectList,projects:this.projects,scroll:this.projectList.scrollTop,
+        after:this.projectAfter,more:this.groupMore,note:[...this.listNote.childNodes],
+        recentScroll:this.recentView.rows.scrollTop,
+        stale:this.groupPending || this.groupRefresh || Boolean(this.catalogueTimer) ||
+          (this.showingResults && this.lastSearchQuery !== this.savedTaskQuery.textContent.trim()) ||
+          [...this.projects.values()].some(view => view.loading),
+      } : undefined;
+      this.groupRequest = this.catalogueTimer = undefined;
+      this.groupPending = this.groupRefresh = false;
+      this.showingResults = searching;
+      this.taskSearchBar.hidden = !searching;
+      this.filter.hidden = searching;
+      this.recentView.node.hidden = searching || !this.recentView.items.length;
+      const list = saved?.node ?? make('div','session-projects');
+      this.projectList.replaceWith(list);
+      this.projectList = list;
+      this.projects = saved?.projects ?? new Map();
+      this.projectAfter = saved?.after;
+      this.groupMore = saved?.more;
+      this.listNote.replaceChildren(...(saved?.note ?? []));
+      if (!saved) return;
+      if (!searching) this.recentView.rows.scrollTop = saved.recentScroll;
+      this.projectList.scrollTop = saved.scroll;
+      this.updateSelected();
+      if (saved.stale) void this.loadGroups(true);
+    }
+    browseTasks(showList) {
+      const field = this.search, resume = this.resumeTaskSearch;
+      if (showList) {
+        this.savedTaskQuery.textContent = field.value;
+        resume.dataset.tooltip = '返回搜索结果 · '+field.value;
+        resume.setAttribute('aria-label',resume.dataset.tooltip);
+        field.value = '';
+      } else field.value = this.savedTaskQuery.textContent;
+      resume.hidden = !showList;
+      field.hidden = this.taskFilters.scopes.hidden = showList;
+      this.switchTaskView(!showList,true);
+      (showList ? resume : field).focus({preventScroll:true});
     }
     recentTaskDivider(view,showAllRecent) {
       const {rows} = view, key = 'agentbot-workspace-recent-size:'+this.storageBase;
@@ -1463,7 +1621,7 @@ import { FilePreview } from "./file-preview.js";
       return form;
     }
     focusComposer(fallback) {
-      const available = !this.composer.hidden && !this.input.disabled && this.input.checkVisibility?.() !== false;
+      const available = !narrowWorkspaceLayout() && !this.composer.hidden && !this.input.disabled && this.input.checkVisibility?.() !== false;
       (available ? this.input : fallback)?.focus({preventScroll:true});
     }
     openNewTask(restored,{showChat = true} = {}) {
@@ -1688,17 +1846,52 @@ import { FilePreview } from "./file-preview.js";
       dialog.showModal(); setPath(draft.directory || '');
       if (!input.hidden) input.focus();
     }
-    listParams() { return {q:this.search.value.trim(),archived:this.filter.value === 'archived'?'1':undefined}; }
+    listParams() {
+      const q = this.search.value.trim();
+      return q ? {q,...this.taskFilters.params()} : {q,archived:this.filter.value === 'archived'?'1':undefined};
+    }
     async loadGroups(refresh = false, more = false) {
       if (!this.csrf || this.disposed) return;
+      const params = this.listParams();
+      if (Boolean(params.q) !== this.showingResults) {
+        this.switchTaskView(Boolean(params.q));
+        if (!params.q && this.groupPending) return;
+        refresh = !params.q;
+        more = false;
+      }
       if (refresh && this.groupPending) { this.groupRefresh = true; return; }
       clearTimeout(this.catalogueTimer);
+      this.catalogueTimer = undefined;
       this.groupRequest?.abort(); const controller = this.groupRequest = new AbortController();
       this.groupPending = true;
-      const params = this.listParams(), last = more ? this.projectAfter : undefined;
-      if (!refresh) this.listNote.replaceChildren(make('span',null,'正在加载项目…'));
+      const last = more ? this.projectAfter : undefined;
+      if (params.q && !refresh && !more) {
+        this.lastSearchQuery = params.q;
+        this.taskMatchCount.textContent = '';
+        this.searchDepth = 2;
+      }
+      if (!refresh) this.listNote.replaceChildren(make('span',null,params.q?'正在搜索…':'正在加载项目…'));
       try {
-        const readPage = after => this.fetch('/tasks',{params:{...params,after,recent:this.recentView.showAll ? 'all' : undefined},signal:controller.signal});
+        let partial = false;
+        const showResults = data => {
+          if (controller.signal.aborted || !this.csrf) return;
+          if (!partial) {
+            this.projectList.replaceChildren(); this.projects.clear();
+            partial = true;
+          }
+          for (const [index,group] of data.groups.entries()) {
+            let view = this.projects.get(group.id);
+            if (!view) { view = this.createGroup(group); this.projects.set(group.id,view); }
+            const before = this.projectList.children[index];
+            if (before !== view.node) this.projectList.insertBefore(view.node,before);
+            view.streaming = true;
+            view.count.textContent = String(group.count);
+            view.items = group.items;
+            this.renderTaskRows(view,view.items);
+          }
+        };
+        const readPage = after => this.fetch('/tasks',{params:{...params,after,recent:this.recentView.showAll ? 'all' : undefined},
+          signal:controller.signal,onResults:params.q && !refresh && !more ? showResults : undefined});
         const data = await readPage(last);
         while (refresh && data.more && data.groups.length && data.groups.length < this.projects.size) {
           const page = await readPage(data.groups.at(-1).id);
@@ -1709,22 +1902,37 @@ import { FilePreview } from "./file-preview.js";
         if (controller.signal.aborted || !this.csrf) return;
         this.projectAfter = data.groups.at(-1)?.id;
         this.listNote.replaceChildren();
-        this.renderRecentTaskRows(data.recent ?? [],Boolean(data.recentMore));
-        if (!refresh && !more) { this.projectList.replaceChildren(); this.projects.clear(); }
+        if (!params.q) this.renderRecentTaskRows(data.recent ?? [],Boolean(data.recentMore));
+        if (!refresh && !more && !partial) { this.projectList.replaceChildren(); this.projects.clear(); }
         const ids = new Set(data.groups.map(group => group.id));
-        if (refresh) for (const [id,view] of this.projects) if (!ids.has(id)) { view.node.remove(); this.projects.delete(id); }
-        for (const group of data.groups) {
+        if (refresh || partial) for (const [id,view] of this.projects) if (!ids.has(id)) { view.node.remove(); this.projects.delete(id); }
+        for (const [index,group] of data.groups.entries()) {
           let view = this.projects.get(group.id);
           if (!view) { view = this.createGroup(group); this.projects.set(group.id,view); }
+          const before = this.projectList.children[index];
+          if (params.q && !more && before !== view.node) this.projectList.insertBefore(view.node,before);
+          const wasStreaming = view.streaming;
+          view.streaming = false;
           view.title.textContent = group.name; view.count.textContent = String(group.count);
           view.summary.dataset.tooltip = group.root || group.name;
-          if (view.node.open) void this.loadGroup(view,false,refresh);
+          if (params.q && group.items && view.pages === 1) {
+            const signature = JSON.stringify([group.items,group.count]);
+            if (!wasStreaming && signature === view.signature) continue;
+            view.signature = signature;
+            view.items = group.items;
+            view.after = group.items.at(-1)?.id;
+            this.renderTaskRows(view,view.items);
+            if (group.count > group.items.length) view.rows.append(button('更多任务',() => this.loadGroup(view,true),'session-more'));
+          } else if (view.node.open) void this.loadGroup(view,false,refresh || partial);
         }
         this.groupMore?.remove();
+        if (params.q) this.taskMatchCount.textContent = data.taskCount == null ? '' : data.taskCount+' 个任务';
         if (data.more) { this.groupMore = button('更多项目',() => this.loadGroups(false,true),'session-more'); this.projectList.append(this.groupMore); }
-        if (data.syncing) {
-          this.listNote.textContent = '正在同步 App Server 会话…';
+        if (data.syncing || data.indexing) {
+          this.listNote.textContent = this.searchStatus(data);
           this.catalogueTimer = setTimeout(() => void this.loadGroups(true),1500);
+        } else if (data.partial) {
+          this.listNote.textContent = this.searchStatus(data);
         } else if (data.unavailableAgents?.length) {
           this.listNote.textContent = data.unavailableAgents.join('、')+' 的会话暂未完整同步，稍后自动重试。';
         } else if (!this.projects.size) this.listNote.textContent = params.q ? '没有匹配的任务。' : '暂无'+(params.archived?'已归档':'未归档')+'任务。';
@@ -1738,9 +1946,10 @@ import { FilePreview } from "./file-preview.js";
       }
     }
     stableProjectTaskOrder(view,items,params) {
+      if (params.q) return items;
       // Retain the order of surviving rows, leaving new arrivals in their server-ranked slots.
       const key = JSON.stringify([params.archived,view.group?.id]);
-      const previous = params.q ? view.items.map(item => item.id) : this.taskOrders.get(key);
+      const previous = this.taskOrders.get(key);
       if (previous?.length) {
         const incoming = new Map(items.map(item => [item.id,item]));
         const retained = previous.filter(id => incoming.has(id));
@@ -1748,7 +1957,7 @@ import { FilePreview } from "./file-preview.js";
         let index = 0;
         items = items.map(item => known.has(item.id) ? incoming.get(retained[index++]) : item);
       }
-      if (!params.q) this.taskOrders.set(key,items.map(item => item.id));
+      this.taskOrders.set(key,items.map(item => item.id));
       return items;
     }
     renderRecentTaskRows(items,hasMore) {
@@ -1784,8 +1993,11 @@ import { FilePreview } from "./file-preview.js";
       const node = make('details','session-project'), summary = make('summary'), title = make('span','session-project-title',group.name), count = make('span','session-project-count'), rows = make('div','session-task-rows');
       const view = {node,summary,title,count,rows,group,items:[],pages:1,sequence:0};
       summary.append(title,count); node.append(summary,rows); this.projectList.append(node);
-      node.open = Boolean(this.search.value || this.openGroups.has(group.id) || this.task?.project.id === group.id || this.projects.size === 0);
+      const searching = this.showingResults;
+      node.open = searching ? this.searchDepth >= 1 :
+        this.openGroups.has(group.id) || this.task?.project.id === group.id || this.projects.size === 0;
       node.ontoggle = () => {
+        if (searching || !node.isConnected) return;
         if (node.open) { this.openGroups.add(group.id); void this.loadGroup(view,false,Boolean(view.signature)); }
         else this.openGroups.delete(group.id);
         if (!this.search.value) save('agentbot-workspace-groups',[...this.openGroups].slice(-100));
@@ -1793,7 +2005,7 @@ import { FilePreview } from "./file-preview.js";
       return view;
     }
     async loadGroup(view, more = false, refresh = false) {
-      if (!this.csrf) return;
+      if (!this.csrf || view.streaming) return;
       if (this.taskRename?.view === view && this.taskRename.row.isConnected) return;
       if (view.loading) { if (refresh) view.refresh = true; return; }
       view.loading = true; view.refresh = false;
@@ -1864,11 +2076,54 @@ import { FilePreview } from "./file-preview.js";
           }
         }
         next = row.nextElementSibling;
+        if (item.matches?.length > 1) {
+          const group = make('details','session-search-hits');
+          const summary = make('summary','',item.matches.length+' 条匹配');
+          group.append(summary);
+          const populate = () => {
+            if (!group.open || group.childElementCount > 1) return;
+            let count = 0;
+            const more = button('更多匹配',() => append(),'session-more');
+            const append = () => {
+              more.remove();
+              for (const match of item.matches.slice(count,count+20)) {
+                const text = this.matchPreview(match);
+                const hit = button(text,event => this.chooseResult({...item,match},event?.timeStamp),'session-search-hit');
+                hit.title = text;
+                group.append(hit);
+                count++;
+              }
+              if (count < item.matches.length) group.append(more);
+            };
+            append();
+          };
+          group.open = row.expandedHits ?? (this.searchDepth === 2);
+          group.ontoggle = () => { row.expandedHits = group.open; populate(); };
+          view.rows.insertBefore(group,next);
+          populate();
+        }
         return row;
       });
     }
+    searchStatus(result) {
+      if (result.indexing) {
+        const {done,total} = result.indexing;
+        return '正在索引历史对话'+(total ? '（'+done+'/'+total+'）' : '…');
+      }
+      if (result.syncing) return '正在同步 App Server 会话…';
+      if (result.partial || result.unavailableAgents?.length) return '部分历史对话暂不可用。';
+      return '';
+    }
+    matchPreview(match) {
+      return match ? (match.row === 'answer' ? '回答：' : '提问：')+match.excerpt : '';
+    }
+    chooseResult(item,inputTime) {
+      const match = item.match;
+      if (!match?.turn) return this.choose(item.id,{inputTime});
+      return this.choose(item.id,{inputTime,position:{chat:{turn:match.turn,offset:0,target:{row:match.row,offset:0}}}});
+    }
     taskButton(item,view) {
-      const node = button('',() => this.choose(item.id),'session-task'), title = make('span','session-task-title');
+      const node = button('',event => this.chooseResult(item,event?.timeStamp),'session-task'), title = make('span','session-task-title');
       const dot = make('span','session-dot'); dot.setAttribute('aria-hidden','true');
       const details = make('span','session-task-details'), line = make('span','session-task-line');
       const subtitle = make('span','session-task-subtitle'), subtitleText = make('span','session-task-subtitle-text');
@@ -1883,7 +2138,6 @@ import { FilePreview } from "./file-preview.js";
         label = item.title || '未命名任务';
         setText(title,label);
         title.toggleAttribute('data-temporary',Boolean(item.ephemeral));
-        if (dot.dataset.status !== item.status) dot.dataset.status = item.status;
         const updated = new Date(item.updatedAt);
         if (item.updatedAt && Number.isFinite(updated.getTime())) {
           if (!time) { time = make('time','session-task-time'); line.append(time); }
@@ -1902,14 +2156,16 @@ import { FilePreview } from "./file-preview.js";
         const state = current?.status ?? item.status;
         const reply = current?.latestReply !== undefined ? current.latestReply : item.latestReply;
         const unread = this.hasUnreadReply(item.id,reply,Math.max(current?.readReplyAt ?? 0,item.readReplyAt ?? 0));
-        dot.toggleAttribute('data-unread',unread);
-        const progressState = taskProgress[state] ? state : current && state !== 'closed' ? this.headStatus : undefined;
+        const progressState = current && state !== 'closed' && !taskProgress[state] && taskProgress[this.headStatus]
+          ? this.headStatus : state;
+        if (dot.dataset.status !== progressState) dot.dataset.status = progressState;
+        dot.toggleAttribute('data-unread',unread && !['starting','running','tool_running'].includes(progressState));
         const prompt = current?.promptPreview === undefined ? item.promptPreview : current.promptPreview;
         const progress = (current ?? item).taskNotification && prompt ? undefined : taskProgress[progressState];
         const queued = this.taskHasQueuedPrompts(item.id,current) ?? item.hasQueuedPrompts;
         const draft = !current && !progress && !queued ? this.taskDraftPreview(item.id) : '';
-        const text = progress ? (prompt ? progress+'：'+prompt : progress) : draft ? '草稿：'+draft : prompt || status(state);
-        const iconName = progress ? taskStatusIcons[progressState] : draft ? 'draft' : prompt ? undefined : taskStatusIcons[state] ?? 'circle';
+        const text = item.match ? this.matchPreview(item.match) : progress ? (prompt ? progress+'：'+prompt : progress) : draft ? '草稿：'+draft : prompt || status(state);
+        const iconName = item.match ? undefined : progress ? taskStatusIcons[progressState] : draft ? 'draft' : prompt ? undefined : taskStatusIcons[state] ?? 'circle';
         if (subtitleIconName !== iconName) {
           if (subtitleIconName) subtitle.firstElementChild.remove();
           if (iconName) {
@@ -1920,6 +2176,7 @@ import { FilePreview } from "./file-preview.js";
           subtitleIconName = iconName;
         }
         setText(subtitleText,text);
+        subtitleText.hidden = Boolean(item.matches?.length > 1);
         labelButton(node,[label,unread ? '有未读回复' : null,text,!progress && (draft || prompt) ? status(state) : null,item.agent,item.external?(item.codexChat?'外部会话':'外部会话（只读）'):null,updatedLabel].filter(Boolean).join(' · '));
       };
       node.updateTask(item);
@@ -2085,13 +2342,15 @@ import { FilePreview } from "./file-preview.js";
     async choose(taskId, nav = {}) {
       if (this.newDraft && this.newDraft !== nav.sentDraft) this.leaveDraft();
       if (!this.csrf || !taskId) return;
-      if (this.task?.id === taskId && !nav.history && !this.selecting) {
+      if (this.task?.id === taskId && !nav.history && !nav.position?.chat?.turn && !this.selecting) {
         this.app.navigate(() => this.app.selectPane('chat'),true);
         this.focusComposer();
+        this.suggestions.restore();
         return;
       }
       if (this.task?.id !== taskId) { this.closeSentPromptEdit(); this.agentClone = undefined; this.app.annotations?.cancel(); }
       this.selection?.abort(); this.resetNewer(); const controller = this.selection = new AbortController();
+      const timing = measureSwitch(nav,controller.signal,this.turns?.length ?? 0,Boolean(this.older?.disabled));
       this.closeSettingsMenu();
       if (this.scheduleDialog?.open) this.scheduleDialog.close();
       const generation = ++this.generation; this.target = taskId; this.selecting = true; this.bufferedTail = undefined; this.refreshing = undefined;
@@ -2101,7 +2360,7 @@ import { FilePreview } from "./file-preview.js";
       const cached = this.taskPages.get(taskId);
       const warm = !nav.sentDraft && cached?.anchor === anchor && cached?.expires > Date.now() ? cached.data : undefined;
       const current = () => !controller.signal.aborted && this.csrf && generation === this.generation;
-      let snapshot, opened = false;
+      let snapshot, opened = false, rendered = false;
       this.taskLoading.hidden = true;
       const loading = !warm && !nav.sentDraft && setTimeout(() => {
         if (current() && this.selecting) this.taskLoading.hidden = false;
@@ -2122,6 +2381,7 @@ import { FilePreview } from "./file-preview.js";
           this.fileDialog?.close();
           this.imageNotice.hidden = true;
           this.task = {...data.task}; this.updateHead(data.head,data.headStatus,data.execution);
+          this.navigationWindow = Boolean(data.anchored && !data.task.external);
           this.pet?.life?.locationChanged();
           this.setPlanOpen(false); this.updatePlan(data.plan);
           this.setRemovedHistory();
@@ -2141,26 +2401,33 @@ import { FilePreview } from "./file-preview.js";
         opened = true;
       };
       void draftFiles.then(() => {
-        if (!current() || !opened || this.task?.id !== taskId || ![...this.messages(taskId).values()].some(message => message.restored)) return;
+        if (!current()) return;
+        if (!opened && this.suggestions.opening) this.suggestions.update();
+        if (!opened || this.task?.id !== taskId || ![...this.messages(taskId).values()].some(message => message.restored)) return;
         this.redraw(); this.checkRestoredMessages(taskId);
       });
       try {
-        if (warm) show(warm);
-        const data = await this.loadTask(taskId,generation,anchor,controller.signal,true);
+        if (warm) { this.suggestions.loadPage(warm); show(warm); }
+        timing?.request(Boolean(warm));
+        const data = await this.loadTask(taskId,generation,anchor,controller.signal,true,timing?.headers);
         if (!current()) return;
+        timing?.response(data);
         snapshot = data;
         this.rememberTaskPage(taskId,anchor,data);
+        this.suggestions.loadPage(data);
         if (!opened) show(data);
         else {
           const position = this.position();
           this.task = {...data.task};
           this.updateHead(data.head,data.headStatus,data.execution); this.updatePlan(data.plan);
+          this.navigationWindow = Boolean(data.anchored && !data.task.external);
           this.turns = [...data.turns]; this.more = data.more; this.setRemovedHistory(data.removedHistory);
           const files = this.app.filesPanel;
           files.setTaskDirectories(this.task.directories);
           if (JSON.stringify(files.directoryPanel) !== JSON.stringify(this.task.directoryPanel)) files.setDirectoryPanel(this.task.directoryPanel);
           this.pendingPosition = position; this.renderConversation();
         }
+        rendered = true;
       } catch (error) {
         if (!controller.signal.aborted && this.csrf) {
           if (nav.sentDraft && this.newDraft === nav.sentDraft) this.leaveDraft(true);
@@ -2183,14 +2450,16 @@ import { FilePreview } from "./file-preview.js";
       } finally {
         clearTimeout(loading);
         if (generation === this.generation) {
+          if (!snapshot && (warm || this.suggestions.opening)) this.suggestions.clear();
           this.selecting = false; this.app.dataset.taskPending = 'false'; this.taskLoading.hidden = true;
           this.updateComposer(); this.restorePosition();
           if (snapshot?.task.codexChat) void this.checkChatAccess();
           if (!snapshot) this.target = this.task?.id;
           if (this.connected && this.task && (!snapshot || snapshot.epoch !== this.connectionEpoch)) void this.refreshConversation(true);
           else { this.drainTail(snapshot); void this.loadNewer(); }
-          if (snapshot?.more && !this.app.conserveData()) setTimeout(() => {
-            if (current() && this.task?.id === taskId && !document.hidden) void this.loadOlder(true);
+          timing?.complete(rendered,Boolean(this.chatBodyHeight));
+          if (snapshot?.more && !this.navigationWindow && !this.app.conserveData()) setTimeout(() => {
+            if (current() && this.task?.id === taskId && !this.navigationWindow && !document.hidden) void this.loadOlder(true);
           },400);
         }
       }
@@ -2200,13 +2469,13 @@ import { FilePreview } from "./file-preview.js";
       this.taskPages.set(task,{anchor,data,expires:Date.now()+60_000});
       if (this.taskPages.size > 6) this.taskPages.delete(this.taskPages.keys().next().value);
     }
-    async loadTask(task,generation,anchor,signal,initial) {
+    async loadTask(task,generation,anchor,signal,initial,onHeaders) {
       if (this.connected) {
         const epoch = this.connectionEpoch;
-        try { return {...await this.fetch('/focus',{body:{page:this.page,task,generation,anchor,initial},signal}),epoch}; }
+        try { return {...await this.fetch('/focus',{body:{page:this.page,task,generation,anchor,initial},signal,onHeaders}),epoch}; }
         catch (error) { if (error.status !== 409) throw error; }
       }
-      return this.fetch('/task',{params:{task,anchor,initial:initial ? 1 : undefined},signal});
+      return this.fetch('/task',{params:{task,anchor,initial:initial ? 1 : undefined},signal,onHeaders});
     }
     drainTail(snapshot) {
       const tail = this.bufferedTail; this.bufferedTail = undefined;
@@ -2219,7 +2488,9 @@ import { FilePreview } from "./file-preview.js";
       this.applyTail(value);
     }
     updateHead(head, status, execution) {
+      const completed = head && head === this.head && activeTurn(this.headStatus) && status === 'completed';
       this.head = head; this.headStatus = status; this.execution = execution;
+      if (completed && this.task) this.suggestions.completed(this.task.id,head);
     }
     applyTail(data) {
       if (!this.task) return;
@@ -2253,25 +2524,42 @@ import { FilePreview } from "./file-preview.js";
         this.turns.push(next); this.redraw({liveTurn:next.id});
       } else if (!last || !next) {
         if (last || next) void this.refreshConversation(false);
+      } else if (this.navigationWindow && !this.newDraft && this.queueRows.size &&
+        (this.queuedSource(next.promptRequestId,next.prompt) ||
+          next.timeline.some(item => item.kind === 'user' && this.queuedSource(item.requestId,item.text)))) {
+        // A dispatch can arrive while the reader is pages away from the head.
+        // Paint the delivered turn now, then fill in the history around it.
+        this.resetNewer();
+        this.turns = [next]; this.more = true;
+        this.pendingPosition = {bottom:true};
+        this.renderConversation();
+        void this.refreshConversation(true,{anchor:null});
       } else void this.loadNewer();
       if (this.newerFailed && this.head && !this.hasNewer()) { this.newerFailed = false; this.setChatError(''); }
       this.updateComposer(); this.renderChatHeader();
     }
     hasNewer() { return Boolean(this.head && this.turns.length && this.turns.at(-1).id !== this.head); }
-    resetNewer() { this.newerRequest?.abort(); this.newerRequest = undefined; this.newerFailed = false; }
+    resetNewer(keepWindow = false) {
+      this.newerRequest?.abort(); this.newerRequest = undefined; this.newerFailed = false;
+      if (!keepWindow) this.navigationWindow = false;
+    }
     async loadNewer() {
       if (!this.csrf || !this.task || this.selecting || this.refreshing || this.newerRequest || this.newerFailed || !this.hasNewer()) return;
+      // An explicit history jump only needs enough following turns to fill the reading area.
+      if (this.navigationWindow && (!this.body.clientHeight || this.body.scrollHeight-this.body.scrollTop > 2*this.body.clientHeight)) return;
       const task = this.task.id, after = this.turns.at(-1).id, epoch = this.connectionEpoch;
       const controller = this.newerRequest = new AbortController();
       let snapshot, resetBranch = false;
       try {
-        const data = await this.fetch('/task',{params:{task,after,page:this.connected?this.page:undefined},signal:controller.signal});
+        const data = await this.fetch('/task',{params:{task,after,initial:this.navigationWindow ? 1 : undefined,page:this.connected?this.page:undefined},signal:controller.signal});
         if (this.newerRequest !== controller) return;
         if (data.turns.length === 0 && data.head !== after) throw new Error('未能继续读取对话。');
         snapshot = data.version === undefined ? undefined : {...data,epoch};
         this.pendingPosition = this.position();
         this.turns.push(...data.turns);
+        if (data.head === this.turns.at(-1)?.id) this.navigationWindow = false;
         this.updateHead(data.head,data.headStatus,data.execution); this.task = data.task; this.updatePlan(data.plan);
+        this.suggestions.refreshPage(data);
         this.setRemovedHistory(data.removedHistory);
         this.app.filesPanel.setTaskDirectories(this.task.directories);
         this.setChatError(''); this.renderConversation();
@@ -2290,39 +2578,45 @@ import { FilePreview } from "./file-preview.js";
         }
       }
     }
-    async refreshConversation(refocus, {anchor = this.turns.at(-1)?.id, position: requestedPosition} = {}) {
+    async refreshConversation(refocus, {anchor = this.turns.at(-1)?.id, position: requestedPosition, navigation = this.navigationWindow} = {}) {
       const task = this.task?.id;
       if (!task || this.selecting || this.refreshing && !refocus) return;
-      this.resetNewer();
-      const generation = this.generation, refresh = this.refreshing = {};
+      this.resetNewer(true);
+      const generation = this.generation, refresh = this.refreshing = {following:anchor === null && requestedPosition?.bottom};
+      if (refresh.following) this.jump.hidden = this.atBottom();
       let snapshot, updated = false;
       const startPosition = requestedPosition || this.position();
       try {
-        const compact = refocus && this.app.conserveData() && anchor === this.turns.at(-1)?.id;
+        const compact = navigation || refocus && this.app.conserveData() && anchor === this.turns.at(-1)?.id;
         const data = snapshot = await this.loadTask(task,generation,anchor ?? undefined,undefined,compact || undefined);
         if (generation !== this.generation || refresh !== this.refreshing || this.selecting) return;
         const position = requestedPosition || this.position() || startPosition;
         const first = data.turns[0]?.id, overlap = this.turns.findIndex(turn => turn.id === first);
-        this.turns = overlap > 0 ? [...this.turns.slice(0,overlap),...data.turns] : data.turns;
-        this.more = overlap > 0 ? this.more : data.more;
+        const keepEarlier = overlap > 0 && !(navigation && requestedPosition);
+        this.turns = keepEarlier ? [...this.turns.slice(0,overlap),...data.turns] : data.turns;
+        this.more = keepEarlier ? this.more : data.more;
+        this.navigationWindow = Boolean(navigation && anchor && !data.task.external && data.head && data.head !== this.turns.at(-1)?.id);
         this.updateHead(data.head,data.headStatus,data.execution); this.task = data.task; this.updatePlan(data.plan);
+        this.suggestions.refreshPage(data);
         this.setRemovedHistory(data.removedHistory);
         this.app.filesPanel.setTaskDirectories(this.task.directories);
         this.pendingPosition = position; this.setChatError(''); this.renderConversation(); updated = true;
       } catch (error) {
         if (refresh === this.refreshing && generation === this.generation && this.csrf) {
-          this.setChatError('对话更新失败：'+error.message,false,() => this.refreshConversation(true,{anchor,position:requestedPosition}));
+          this.setChatError('对话更新失败：'+error.message,false,() => this.refreshConversation(true,{anchor,position:requestedPosition,navigation}));
         }
       }
       finally {
         if (this.refreshing === refresh) {
           this.refreshing = undefined;
+          if (!updated && refresh.following) this.jump.hidden = this.atBottom();
           this.drainTail(snapshot);
           if (updated) void this.loadNewer();
         }
       }
     }
     renderChat(openingTask = false) {
+      this.turnNavigation?.dispose();
       this.clearChatMotion();
       this.clearChatImageHandoffs();
       this.composing = false;
@@ -2478,8 +2772,10 @@ import { FilePreview } from "./file-preview.js";
           if (!canStabilize()) return;
           if (!this.captureReadingScroll()) this.pendingPosition ||= this.lastPosition;
           this.restorePosition();
+          if (this.navigationWindow) void this.loadNewer();
         };
-        if (body.clientHeight === this.chatBodyHeight) restore();
+        // Follow each keyboard resize before paint, after checking for a real scroll.
+        if (body.clientHeight === this.chatBodyHeight || this.lastPosition?.bottom) restore();
         else resizeFrame = window.requestAnimationFrame(restore);
       };
       this.timelineObserver = new ResizeObserver(stabilizeReadingPosition);
@@ -2530,16 +2826,19 @@ import { FilePreview } from "./file-preview.js";
         if (this.body !== body || !this.task || this.newDraft || !body.clientHeight) return;
         const upward = body.scrollTop < this.readingScrollTop;
         this.captureReadingScroll();
+        this.turnNavigation?.onScroll();
         this.readVisibleReply();
         const atBottom = this.atBottom();
         if (this.jump.hidden !== atBottom) this.jump.hidden = atBottom;
-        if (upward && !atBottom && body.scrollTop < body.clientHeight / 2 && this.app.conserveData()) void this.loadOlder(true);
+        if (upward && !atBottom && body.scrollTop < body.clientHeight / 2 && (this.navigationWindow || this.app.conserveData())) void this.loadOlder(true);
+        if (!upward && this.navigationWindow) void this.loadNewer();
       };
       const form = this.composer = make('form','session-composer'), field = make('div','session-composer-field');
       this.composerMirror = window.CSS?.supports('field-sizing','content') ? undefined : field;
       this.input = make('textarea'); this.input.rows = 2; this.input.maxLength = 24_000; this.input.setAttribute('aria-label','发送给 Agent 的消息');
       const input = this.input;
       field.append(input);
+      this.suggestions.mount(input);
       let beforeEdit;
       this.input.onbeforeinput = () => { beforeEdit = this.position(true); };
       this.input.oninput = () => {
@@ -2551,12 +2850,14 @@ import { FilePreview } from "./file-preview.js";
       };
       this.input.onkeydown = event => {
         if (event.isComposing || this.composing || event.keyCode === 229) return;
+        if (this.suggestions.keydown(event)) return;
         if (event.key !== 'Enter' || event.shiftKey) return;
         event.preventDefault();
         this.submit(event.ctrlKey || event.metaKey || event.altKey ? 'queue' : 'send');
       };
-      this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter '+queueShortcuts);
-      this.input.oncompositionstart = () => { this.composing = true; }; this.input.oncompositionend = () => { this.composing = false; };
+      this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter Tab Space Escape '+queueShortcuts);
+      this.input.oncompositionstart = () => { this.composing = true; this.suggestions.update(); };
+      this.input.oncompositionend = () => { this.composing = false; this.suggestions.update(); };
       this.opNote = make('div','session-operation'); this.opNote.setAttribute('role','status'); this.opNote.hidden = true;
       const actions = make('div','session-composer-actions');
       const picker = make('input'); picker.type = 'file'; picker.multiple = true; picker.hidden = true;
@@ -2649,8 +2950,11 @@ import { FilePreview } from "./file-preview.js";
       const duration = make('span','session-run-duration');
       this.elapsedTime = make('time'); duration.append(this.elapsedTime);
       this.executionModel = make('span','session-run-model'); this.executionThinking = make('span','session-run-thinking');
+      this.executionSpeed = make('span','session-run-speed'); this.executionSpeed.hidden = true;
+      this.executionSpeed.dataset.tooltip = '本轮平均输出速度（估算）';
+      this.executionSpeed.dataset.tooltipDetail = '按模型上报的输出 token 计算，扣除已知的排队、工具执行和审批等待时间。';
       this.executionTokens = make('span','session-run-tokens'); this.executionTokens.hidden = true;
-      this.executionBar.append(duration,this.executionModel,this.executionThinking,this.executionTokens);
+      this.executionBar.append(duration,this.executionModel,this.executionThinking,this.executionSpeed,this.executionTokens);
       this.queueList = make('ol','session-prompt-queue'); this.queueList.setAttribute('aria-label','已排队的消息');
       this.queueRows = new Map(); this.queueEdit = undefined;
       this.agentClonePanel = make('div','session-composer session-agent-clone-confirm'); this.agentClonePanel.hidden = true;
@@ -2670,6 +2974,7 @@ import { FilePreview } from "./file-preview.js";
       lock.append(icon,description,lockActions);
       const footer = make('div','session-chat-footer'); footer.append(this.jump,this.planButton,this.opNote,this.imageNotice,this.draftStorageNote,this.draftTools,this.executionBar,this.queueList,form,this.agentClonePanel,lock);
       this.chat.replaceChildren(this.chatHeader,this.chatError,reading,footer,dialog);
+      this.turnNavigation = new TurnNavigation(this,reading,footer,{make,button,iconButton,activeTurn,headerNumbers});
       this.pet?.observe();
       this.updateComposer();
     }
@@ -3154,6 +3459,9 @@ import { FilePreview } from "./file-preview.js";
       const replaced = view.onClose?.(dismissed);
       if (focus && !replaced && !view.anchor.disabled) view.anchor.focus({preventScroll:true});
     }
+    renderSuggestionSettings(dialog) {
+      this.suggestions.renderSettings(dialog,effortLabel);
+    }
     readComposerModelCatalog(agent,provider,refresh = false) {
       const previous = this.composerModelCatalog, grant = this.csrf;
       const same = previous && previous.grant === grant && previous.agent === agent
@@ -3310,15 +3618,15 @@ import { FilePreview } from "./file-preview.js";
       const task = this.task, draft = Boolean(this.newDraft);
       setText(this.chatTitle,draft ? this.newDraft.ephemeral ? '临时任务 · 重启后清除' : '新建任务' : task ? task.title || '未命名任务' : '聊天');
       this.chatMeta.hidden = draft || !task;
+      this.turnNavigation?.sync();
       this.renderChatGroup(draft ? undefined : task);
       if (draft) return;
       this.app.updateTaskTitle(task);
       if (!task) return;
-      const {turnCount,totalTokens,storageSize} = task.metrics ?? {};
+      const {totalTokens,storageSize} = task.metrics ?? {};
       const items = [
         [this.chatState,task.ephemeralEnded ? '临时任务已结束' : this.chatStatus(task)],
         [this.chatAgent,task.agent],
-        [this.chatTurns,Number.isSafeInteger(turnCount) ? headerNumbers.format(turnCount)+' 轮' : ''],
         [this.chatTokens,Number.isSafeInteger(totalTokens) ? headerTokens.format(totalTokens)+' tokens' : ''],
         [this.chatStorage,storageSize ? '磁盘 '+storageSize : ''],
       ];
@@ -3596,7 +3904,7 @@ import { FilePreview } from "./file-preview.js";
           Object.assign(previous,{signature,startedAt}); rows.set(key,previous);
         } else {
           rows.set(key,{signature,node,startedAt});
-          if (!previous && role === 'user' && turn.id === this.head) this.animateQueuedSend(node,request,text);
+          if (!previous && role === 'user' && turn.id === this.head) this.animateIncomingPrompt(node,request,text);
         }
         if (edit) {
           // Live updates clone newly added controls. Bind to the row that survived the patch.
@@ -3824,18 +4132,21 @@ import { FilePreview } from "./file-preview.js";
       }
       if (files?.length) {
         const list = make('ul','session-message-files');
-        for (const file of files) {
+        for (const [index,file] of files.entries()) {
           const item = make('li');
           const preview = (file.url || file.id && outgoing) && FilePreview.kind(file.name);
           const label = preview ? button('',null,'session-file-preview-link')
-            : make(file.url?'a':'span',null,file.name);
+            : make(file.url?'a':'span');
+          label.classList.add('session-message-file');
+          label.append(this.app.createIcon(preview || 'file'),make('span',null,file.name));
           if (preview) {
             if (file.url) label.dataset.attachmentUrl = file.url;
             else { label.dataset.attachmentRequest = outgoing.payload.request; label.dataset.attachmentId = file.id; }
-            label.append(this.app.createIcon(preview),make('span',null,file.name));
             labelButton(label,(preview === 'video' ? '预览视频 ' : '预览压缩包 ')+file.name);
           } else if (file.url) label.href = file.url;
-          item.append(label); list.append(item);
+          item.append(label);
+          outgoing?.upload?.attach(item,file.name,index);
+          list.append(item);
         }
         node.append(list);
       }
@@ -4073,7 +4384,11 @@ import { FilePreview } from "./file-preview.js";
           }
           edit.payload = {task,turn:prompt.turn,message:prompt.message,head:prompt.head,request:uuid(),text:input.value.trim(),attachments};
         }
-        const result = await this.fetch('/prompt-edit',{body:edit.payload,timeout:WORKSPACE_UPLOAD_TIMEOUT_MS});
+        const upload = edit.payload.attachments?.files?.length ? new FileUpload() : undefined;
+        upload?.attach(note,'文件');
+        this.editSend = {request:edit.payload.request,origin:this.sendOrigin(false,input)};
+        const result = await this.fetch('/prompt-edit',{body:edit.payload,timeout:WORKSPACE_UPLOAD_TIMEOUT_MS,upload})
+          .finally(() => upload?.finish());
         if (!current()) return;
         if (result.status === 'accepted') {
           edit.saving = false; this.closeSentPromptEdit(); this.taskPages.delete(task);
@@ -4100,6 +4415,7 @@ import { FilePreview } from "./file-preview.js";
           if (!edit.form.isConnected) this.setChatError(message,false,() => this.saveSentPromptEdit(edit));
         }
       } finally {
+        if (this.editSend?.request === edit.payload?.request) this.editSend = undefined;
         this.pendingTurnActions.delete(task);
         edit.saving = cancel.disabled = false;
         input.readOnly = Boolean(edit.unknown || edit.retryUncertain);
@@ -4120,7 +4436,7 @@ import { FilePreview } from "./file-preview.js";
     }
     outgoingNode(message) {
       return this.messageNode('user',message.payload.text,message.images.filter(image=>image.src),
-        undefined,undefined,message,message.images.filter(image=>image.file && !image.src && !image.annotation && !image.reference)
+        undefined,undefined,message,message.images.filter(isFileAttachment)
           .map(image=>({name:image.file.name,id:image.id})),message.startedAt,promptQuotes(message.images));
     }
     outgoingRow(message,previous) {
@@ -4135,7 +4451,7 @@ import { FilePreview } from "./file-preview.js";
         const rows = new Map();
         rows.set('prompt',this.outgoingRow(message,entry.rows.get('prompt')));
         if (!entry.rows.has('prompt') && message.payload.action === 'queue' && message.accepted)
-          this.animateQueuedSend(rows.get('prompt').node,id);
+          this.animateIncomingPrompt(rows.get('prompt').node,id);
         if (!message.error && !message.restored && this.task.status !== 'closed') {
           const label = message.accepted ? '等待 Agent 输出' : '正在发送';
           const old = entry.rows.get('pending-output');
@@ -4245,6 +4561,8 @@ import { FilePreview } from "./file-preview.js";
       return true;
     }
     openImage(image) {
+      // A native dialog also restores the control that was focused before it opened.
+      if (narrowWorkspaceLayout() && document.activeElement === this.input) this.input.blur();
       this.applyChatImagePixels(image,[image.naturalWidth,image.naturalHeight]);
       this.imageViewer.show(image);
     }
@@ -4596,7 +4914,7 @@ import { FilePreview } from "./file-preview.js";
       if (!background) older.textContent = '正在加载…';
       try {
         const signal = this.selection?.signal;
-        const data = await this.fetch('/task',{params:{task,before},signal:signal?.aborted ? undefined : signal});
+        const data = await this.fetch('/task',{params:{task,before,initial:this.navigationWindow ? 1 : undefined},signal:signal?.aborted ? undefined : signal});
         if (!current()) return;
         this.pendingPosition = this.position(); this.turns = [...new Map([...data.turns,...this.turns].map(turn => [turn.id,turn])).values()]; this.more = data.more;
         this.renderConversation();
@@ -4606,7 +4924,8 @@ import { FilePreview } from "./file-preview.js";
       }
     }
     restoreHistoryPosition(position) {
-      if (position.turn && !this.turnNodes.has(position.turn)) void this.refreshConversation(true,{anchor:position.turn,position});
+      if (position.bottom && this.navigationWindow && this.hasNewer()) this.jumpToBottom();
+      else if (position.turn && !this.turnNodes.has(position.turn)) void this.refreshConversation(true,{anchor:position.turn,position,navigation:true});
       else { this.pendingPosition = position; this.restorePosition(); }
     }
     updateTurnVisibility(entries) {
@@ -4622,6 +4941,8 @@ import { FilePreview } from "./file-preview.js";
         }
         const turn = this.turnNodes.get(target.dataset.turn);
         if (parked || !turn || !boundingClientRect.height || target.contains(document.activeElement) || range?.intersectsNode(target)) continue;
+        // A leave notification from before a send can arrive after the jump.
+        if (this.sendMotions?.size && target.getBoundingClientRect().bottom > this.body.getBoundingClientRect().top) continue;
         const style = window.getComputedStyle(target);
         const insets = ['paddingTop','paddingBottom','borderTopWidth','borderBottomWidth']
           .reduce((sum,property) => sum+(Number.parseFloat(style[property]) || 0),0);
@@ -4668,7 +4989,7 @@ import { FilePreview } from "./file-preview.js";
       if (this.newDraft) this.leaveDraft();
       this.app.navigate(() => this.app.selectPane('chat'));
       const jump = this.quoteTurnJump = {};
-      if (!this.turnNodes.has(turn)) await this.refreshConversation(true,{anchor:turn,position:{turn,offset:0}});
+      if (!this.turnNodes.has(turn)) await this.refreshConversation(true,{anchor:turn,position:{turn,offset:0},navigation:true});
       if (this.quoteTurnJump !== jump || this.task?.id !== task || this.selecting || this.newDraft) return;
       const target = this.turnNodes.get(turn);
       if (!target) { this.setChatError('找不到原文所在的轮次。'); return; }
@@ -4683,6 +5004,11 @@ import { FilePreview } from "./file-preview.js";
       this.pendingPosition = position; this.restorePosition(); this.app.queuePersist();
     }
     jumpToBottom() {
+      this.turnNavigation?.forgetOrigin();
+      if (this.navigationWindow && this.hasNewer()) {
+        void this.refreshConversation(true,{anchor:null,position:{bottom:true}});
+        return;
+      }
       this.pendingPosition = {bottom:true}; this.restorePosition();
       this.jump.hidden = true;
       this.app.queuePersist();
@@ -4691,7 +5017,14 @@ import { FilePreview } from "./file-preview.js";
       this.app.scrollbars.clearChatScrollIntent(this.body);
       this.body.scrollTop = top;
     }
-    atBottom() { return this.body.scrollHeight-this.body.scrollTop-this.body.clientHeight <= 2; }
+    atBottom() {
+      if (this.navigationWindow && this.hasNewer() && !this.refreshing?.following) return false;
+      const {scrollHeight,scrollTop,clientHeight} = this.body;
+      if (scrollHeight-scrollTop-clientHeight <= 2) return true;
+      // Input and scroll events can see the smaller viewport before ResizeObserver repins it.
+      return this.chatBodyHeight > clientHeight && this.lastPosition?.bottom === true
+        && Math.abs(scrollTop-this.readingScrollTop) <= 2;
+    }
     captureReadingScroll() {
       if (this.pendingPosition || this.readingScrollTop === undefined) return false;
       const {scrollTop,scrollHeight,clientHeight} = this.body;
@@ -4700,7 +5033,7 @@ import { FilePreview } from "./file-preview.js";
       if (Math.abs(scrollTop-previous) < .5) return false;
       // At 2x, layout can move scrollTop by half a CSS pixel while still pinned.
       if (this.lastPosition?.bottom && this.atBottom()) return false;
-      this.finishSendMotion?.();
+      this.finishSendMotions();
       this.restoredPosition = undefined;
       this.lastPosition = this.position(true);
       this.readingScrollTop = this.body.scrollTop;
@@ -4749,6 +5082,7 @@ import { FilePreview } from "./file-preview.js";
       }
     }
     restorePosition() {
+      this.turnNavigation?.onScroll();
       this.chatBodyHeight = this.body?.clientHeight;
       if (!this.chatBodyHeight) return;
       if (!this.pendingPosition) {
@@ -4783,12 +5117,15 @@ import { FilePreview } from "./file-preview.js";
       this.readVisibleReply();
     }
     images(id) { return this.imageDrafts.get(id) || noImages; }
-    restoreDraftFiles(task) {
+    readDraftFiles(task) {
+      return Promise.all([this.draftFiles.read(task),this.draftFiles.readStashes(task)]).catch(() => []);
+    }
+    restoreDraftFiles(task,prefetched) {
       if (temporaryTask(task)) return Promise.resolve();
       const loading = this.fileLoads.get(task);
       if (loading) return loading;
       this.loadingDraftFiles.add(task);
-      const load = Promise.all([this.draftFiles.read(task),this.draftFiles.readStashes(task)]).then(([record,stashes]) => {
+      const load = (prefetched ?? this.readDraftFiles(task)).then(([record,stashes]) => {
         if (this.disposed || this.fileLoads.get(task) !== load) return;
         if (stashes?.length && !this.stashes.has(task)) {
           if (stashes.some(entry => !entry.id)) {
@@ -4983,7 +5320,7 @@ import { FilePreview } from "./file-preview.js";
         for (const message of this.messages(task.id).values()) {
           const id = 'workspace:'+message.payload.request;
           if (id !== restoring && queuedMessage(message) && !confirmed.has(id)) prompts.push({id,text:attachmentPrompt(message.payload.text,message.images).slice(0,180),
-            hasAttachments:Boolean(message.images.length),pending:true,error:message.error,request:message.payload.request});
+            hasAttachments:Boolean(message.images.length),pending:true,upload:message.upload,error:message.error,request:message.payload.request});
         }
       } else this.displayedQueue = undefined;
       if (this.queueEdit && (this.queueEdit.task !== task?.id || this.newDraft || task.status === 'closed')) this.queueEdit = undefined;
@@ -4991,7 +5328,8 @@ import { FilePreview } from "./file-preview.js";
       const sendingPrompt = this.sendingFromQueue.get(task?.id);
       const sending = Boolean(sendingPrompt) || operation?.action === 'sendQueued' && ['pending','unknown'].includes(operation.status);
       const blocked = Boolean(restoring) || this.selecting || sending;
-      const visiblePrompts = prompts.map(({id,text,hasAttachments,pending,error,revision,dispatching}) => [id,text,hasAttachments,pending,error,revision,dispatching]);
+      const visiblePrompts = prompts.map(({id,text,hasAttachments,pending,upload,error,revision,dispatching}) =>
+        [id,text,hasAttachments,pending,Boolean(upload),error,revision,dispatching]);
       const signature = JSON.stringify([task?.id,visiblePrompts,blocked,sendingPrompt,edit?.prompt,edit?.saving]);
       if (this.queueList.signature === signature) return;
       this.queueList.signature = signature; this.queueList.hidden = !prompts.length && !edit;
@@ -5012,6 +5350,7 @@ import { FilePreview } from "./file-preview.js";
         setText(row.number,(index+1)+'.'); setText(row.label,prompt.text || '附件消息');
         labelButton(row.modify,`修改第 ${index+1} 条排队消息：${row.label.textContent}${prompt.hasAttachments ? '，含附件' : ''}`);
         row.attachment.hidden = !prompt.hasAttachments;
+        prompt.upload?.attach(row.modify,'文件');
         row.sending.hidden = !dispatching;
         row.modify.disabled = blocked || Boolean(edit) || Boolean(prompt.pending) || dispatching;
         row.cancel.disabled = blocked || Boolean(prompt.pending) || dispatching;
@@ -5273,10 +5612,12 @@ import { FilePreview } from "./file-preview.js";
           if (annotation || reference) {
             labelButton(label,(annotation ? '批注' : '引用')+' · '+name);
             label.append(this.app.createIcon(annotation ? 'annotation' : 'quote'),make('span',null,name));
-          } else if (preview) {
-            label.append(this.app.createIcon(preview),make('span',null,name));
-            labelButton(label,(preview === 'video' ? '预览视频 ' : '预览压缩包 ')+name);
-          } else label.textContent = name;
+          } else {
+            label.classList.add('session-file-attachment');
+            label.append(this.app.createIcon(preview || 'file'),make('span',null,name));
+            labelButton(label,(preview === 'video' ? '预览视频 ' : preview ? '预览压缩包 ' : '文件 · ')+name);
+            label.dataset.tooltip = name;
+          }
           if (annotation) {
             if (edit) label.setAttribute('aria-expanded','false');
             else if (annotation.files) label.oncontextmenu = event => {
@@ -5663,12 +6004,16 @@ import { FilePreview } from "./file-preview.js";
       this.executionStart = execution?.startedAt;
       this.executionBar.hidden = !execution;
       const model = execution?.model || '', thinking = execution?.thinking || '';
+      const rate = execution?.outputTokensPerSecond;
+      const speed = Number.isFinite(rate) && rate > 0 ? (rate < 1 ? '<1' : Math.round(rate))+' tokens/s' : '';
       const tokens = execution?.tokenUsage?.replace(' tokens · ',' · ') || '';
       this.executionModel.hidden = !model;
       this.executionThinking.hidden = !thinking;
+      this.executionSpeed.hidden = !speed;
       this.executionTokens.hidden = !tokens;
       setText(this.executionModel,model);
       setText(this.executionThinking,thinking);
+      setText(this.executionSpeed,speed);
       setText(this.executionTokens,tokens);
       this.updateElapsedTime();
     }
@@ -5733,6 +6078,16 @@ import { FilePreview } from "./file-preview.js";
         if (current()) this.updateComposer();
       }
     }
+    setComposerPlaceholder(suggestion) {
+      if (!this.input) return;
+      const task = this.newDraft ?? this.task;
+      const placeholder = suggestion ?? (task?.ephemeralEnded ? '临时对话已结束，请新建任务' :
+        task?.status === 'closed' ? '任务已归档' : !task ? '选择任务后继续' : '输入消息…');
+      if (this.input.placeholder !== placeholder) this.input.placeholder = placeholder;
+      this.input.toggleAttribute('data-suggestion',Boolean(suggestion));
+      const mirror = this.input.value || suggestion || '';
+      if (this.composerMirror && this.composerMirror.dataset.value !== mirror) this.composerMirror.dataset.value = mirror;
+    }
     updateComposer() {
       const draft = this.newDraft, task = draft ?? this.task, running = !draft && activeTurn(this.headStatus), archived = task?.status === 'closed';
       const readOnly = task?.external && !task.codexChat;
@@ -5760,7 +6115,6 @@ import { FilePreview } from "./file-preview.js";
       const loadingAttachments = this.loadingDraftFiles.has(task?.id);
       this.renderExecutionStatus();
       this.input.disabled = unavailable || this.selecting && this.target !== active?.id;
-      this.input.placeholder = task?.ephemeralEnded ? '临时对话已结束，请新建任务' : archived ? '任务已归档' : !task ? '选择任务后继续' : '输入消息…';
       this.attach.disabled = blocked || loadingAttachments;
       const savingSettings = this.pendingSettings.has(task?.id);
       const settings = this.settingsMenuState;
@@ -5779,6 +6133,7 @@ import { FilePreview } from "./file-preview.js";
       this.updateStash(task?.id,this.attach.disabled || pastingAttachments || Boolean(restoring));
       this.send.disabled = this.attach.disabled || pastingAttachments || Boolean(restoring) || savingSettings || Boolean(draft && !draft.agent)
         || !((queuedText ?? this.input.value).trim() || this.images(task?.id).length);
+      this.suggestions.update();
       this.schedule.hidden = Boolean(draft || task?.ephemeral || task?.external);
       this.schedule.disabled = this.attach.disabled || pastingAttachments || Boolean(restoring);
       this.renderScheduleState();
@@ -5786,7 +6141,6 @@ import { FilePreview } from "./file-preview.js";
       this.stop.hidden = !running || archived || Boolean(task?.external);
       this.stop.disabled = blocked || op?.action === 'stop' && ['pending','unknown'].includes(op.status);
       this.renderPromptQueue();
-      if (this.composerMirror && this.composerMirror.dataset.value !== this.input.value) this.composerMirror.dataset.value = this.input.value;
       this.renderDraftImages(task?.id);
       this.updateDraftStorageNotice();
       const recoveringAttachments = Boolean(restoring?.attachments);
@@ -5803,20 +6157,30 @@ import { FilePreview } from "./file-preview.js";
     }
     clearChatMotion() {
       this.stashMotion?.cancel();
-      this.finishSendMotion?.();
+      this.editSend = undefined;
+      this.finishSendMotions();
       this.outputReveal.clear();
     }
     canMoveMessages() {
-      return this.timeline.animate && !document.hidden && this.body.clientHeight
+      return this.timeline.animate && !document.hidden && (this.body.clientHeight || this.newDraft && this.composer.clientHeight)
         && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     }
-    trackSendMotion(animations,cleanup) {
-      this.finishSendMotion = animations[0].onfinish = animations[0].oncancel = () => {
+    finishSendMotions() {
+      for (const finish of this.sendMotions || []) finish();
+    }
+    trackSendMotion(animations) {
+      const active = this.sendMotions ??= new Set();
+      const finish = () => {
+        if (!active.delete(finish)) return;
         animations[0].onfinish = animations[0].oncancel = null;
-        this.finishSendMotion = undefined;
-        cleanup?.();
         for (const animation of animations) animation.cancel();
+        if (!active.size) {
+          this.body.removeAttribute('data-sending');
+          this.body.style.removeProperty('--send-overlap');
+        }
       };
+      active.add(finish);
+      animations[0].onfinish = animations[0].oncancel = finish;
     }
     animateEnqueue(origin,request) {
       const row = this.queueRows.get('workspace:'+request);
@@ -5836,78 +6200,112 @@ import { FilePreview } from "./file-preview.js";
       if (shift) animations.push(list.animate([{transform:'translateY('+shift+'px)',zIndex:1},{transform:'none',zIndex:1}],timing));
       this.trackSendMotion(animations);
     }
-    animateQueuedSend(node,request,text) {
-      if (!this.queueRows.size || this.selecting || this.newDraft || this.displayedQueue?.task !== this.task.id
-        || !this.canMoveMessages() || !(this.pendingPosition ?? this.position())?.bottom) return;
+    queuedSource(request,text) {
+      if (!this.queueRows.size || this.selecting || this.newDraft || this.displayedQueue?.task !== this.task.id) return;
       // Workspace and scheduled prompts retain the original request even when sent manually.
-      let source;
       if (request) {
-        source = this.queueRows.get('workspace:'+request) ?? this.queueRows.get('schedule_run_'+request)
+        return this.queueRows.get('workspace:'+request) ?? this.queueRows.get('schedule_run_'+request)
           ?? [...this.queueRows.values()].find(row => row.immediateRequest === request);
       } else if (text) {
         const local = this.displayedQueue.prompts.find(prompt => prompt.text === text.slice(0,180)
           && !prompt.id.startsWith('workspace:') && (prompt.dispatching || !this.task.queuedPrompts?.some(item => item.id === prompt.id)));
-        if (local) source = this.queueRows.get(local.id);
+        if (local) return this.queueRows.get(local.id);
       }
-      if (!source?.label?.isConnected) return;
-      const label = source.label.getBoundingClientRect(), list = this.queueList.getBoundingClientRect();
-      this.finishSendMotion?.();
-      const origin = {top:this.timeline.getBoundingClientRect().top,idle:this.executionBar.hidden,
-        x:label.left,y:Math.max(list.top,Math.min(label.top,list.bottom-label.height))};
+    }
+    animateIncomingPrompt(node,request,text) {
+      const edit = request && this.editSend?.request === request ? this.editSend : undefined;
+      const source = this.queuedSource(request,text);
+      if (!edit && !source?.label?.isConnected) return;
+      const origin = edit ? edit.origin : this.sendOrigin(false,source.label);
+      if (edit) this.editSend = undefined;
+      const task = this.task.id;
       // Wait for the same render to remove the queue row and settle the footer before measuring the bubble.
       Promise.resolve().then(() => {
-        if (this.disposed || !node.isConnected || this.finishSendMotion || !this.canMoveMessages() || !this.lastPosition?.bottom) return;
-        this.pendingPosition ??= this.lastPosition;
-        this.restorePosition();
-        this.animateSend(origin,node);
+        if (this.disposed || this.task?.id !== task || this.newDraft || this.selecting) return;
+        this.followSend(origin,node);
       });
     }
-    sendOrigin(queued) {
+    sendOrigin(queued,source = this.composer) {
       if (!this.canMoveMessages()) return;
       if (queued) {
         const input = this.input.getBoundingClientRect();
         return {x:input.left+12,y:input.top+9,queue:!this.queueList.hidden && this.queueList.getBoundingClientRect()};
       }
-      // Content may have grown since the last bottom restore, before ResizeObserver runs.
-      if (!this.atBottom() && !(this.lastPosition?.bottom && this.readingScrollTop === this.body.scrollTop)) return;
-      const composer = this.composer.getBoundingClientRect();
-      return {x:composer.left+13,y:composer.top+10,top:this.timeline.getBoundingClientRect().top,idle:this.executionBar.hidden};
+      // Only slide the previous content when it was already pinned. A jump
+      // through history must never become part of the bubble's travel.
+      const pinned = !this.newDraft && (this.atBottom() || this.lastPosition?.bottom && this.readingScrollTop === this.body.scrollTop);
+      const bounds = source.getBoundingClientRect();
+      const origin = {x:bounds.left,y:bounds.top,top:pinned ? this.timeline.getBoundingClientRect().top : undefined,idle:this.executionBar.hidden};
+      if (source === this.composer) {
+        origin.x += 13; origin.y += 10;
+      } else if (this.queueList.contains(source)) {
+        const list = this.queueList.getBoundingClientRect();
+        origin.y = Math.max(list.top,Math.min(bounds.top,list.bottom-bounds.height));
+      }
+      return origin;
+    }
+    outgoingPrompt({turn,request}) {
+      return this.turnNodes.get(turn)?.rows.get('steer:'+request)?.node ?? this.outboxRows.get(request)?.rows.get('prompt')?.node;
+    }
+    followSend(origin,row) {
+      // Restore only the last screenful of parked turns before the first frame.
+      // Read the old boxes together, before reconnecting any of their contents.
+      if (this.turnVisibility && (origin?.top === undefined || this.turnNodes.get(this.head)?.searchIndex)) {
+        const top = this.timeline.getBoundingClientRect().bottom - this.body.clientHeight;
+        const parked = [];
+        for (let node = this.timeline.lastElementChild; node; node = node.previousElementSibling) {
+          if (node.getAttribute('hidden') === 'until-found') parked.push(node);
+          if (node.getBoundingClientRect().top <= top) break;
+        }
+        for (const node of parked) this.revealChatTurn(node);
+      }
+      if (this.pendingPosition || !this.atBottom()) {
+        this.pendingPosition = {bottom:true};
+        this.restorePosition();
+      }
+      this.turnNavigation?.forgetOrigin();
+      if (this.navigationWindow && this.hasNewer() && !this.refreshing?.following)
+        void this.refreshConversation(true,{anchor:null,position:{bottom:true}});
+      if (origin) this.animateSend(origin,row);
     }
     animateSend(origin,row) {
       if (!row?.isConnected) return;
       // Keep the real scroll position pinned while the previous layout slides into place.
-      const shift = Math.max(0,origin.top-this.timeline.getBoundingClientRect().top);
+      const shift = origin.top === undefined ? 0 : Math.max(0,origin.top-this.timeline.getBoundingClientRect().top);
       const bubble = row.querySelector('.session-message.user');
       if (!bubble) return;
       const target = bubble.getBoundingClientRect();
       // Match the original text position to the bubble's 10px horizontal and 8px vertical inset.
       const x = origin.x-target.left-10, rise = origin.y-target.top-8;
+      const timing = {duration:320,easing:'cubic-bezier(.24,.38,.24,1)'};
       if (rise <= 0 || shift > this.body.clientHeight || target.height > this.body.clientHeight) {
-        this.trackSendMotion([bubble.animate([{opacity:.35,transform:'translateY(16px)'},{opacity:1,transform:'none'}],
-          {duration:240,easing:'ease-out'})]);
+        this.trackSendMotion([bubble.animate([{opacity:.35,transform:'translateY(16px)'},{opacity:1,transform:'none'}],timing)]);
         return;
       }
-      const timing = {duration:Math.min(380,245+Math.hypot(x,rise)*.24),easing:'cubic-bezier(.27,.15,.27,1)'};
       const animations = [];
       const history = this.timeline.parentElement;
       // Let the bubble cross the composer edge without changing the scroll range.
-      const overlap = this.chat.getBoundingClientRect().bottom-this.body.getBoundingClientRect().bottom;
+      const overlap = this.chat.getBoundingClientRect().bottom-this.body.parentElement.getBoundingClientRect().bottom;
       this.body.style.setProperty('--send-overlap',overlap+'px');
       this.body.setAttribute('data-sending','');
       if (shift) for (const node of history.children) {
-        if (!node.hidden) animations.push(node.animate([{transform:'translateY('+shift+'px)'},{transform:'none'}],timing));
+        // Overlapping sends add to the in-flight history offset.
+        if (!node.hidden) animations.push(node.animate([
+          {transform:'translateY('+shift+'px)',composite:'add'},{transform:'none',composite:'add'},
+        ],timing));
       }
+      // Let the vertical motion lead the horizontal one, as in the prototype.
+      // Counteract the history slide on the same easing curve.
       animations.push(bubble.animate([
-        {transform:'translate('+x+'px,'+(rise-shift)+'px)'},
-        {transform:'none'},
+        {transform:'translate('+x+'px,'+(-shift)+'px)',backgroundColor:'transparent'},
+        {transform:'none',backgroundColor:'var(--surface-message)'},
       ],timing));
-      for (const node of [row.querySelector('.session-prompt-time'),origin.idle && this.executionBar]) {
+      animations.push(row.animate([{transform:'translateY('+rise+'px)'},{transform:'none'}],
+        {...timing,easing:'cubic-bezier(.17,.85,.23,1)'}));
+      for (const node of [row.querySelector('.session-prompt-meta'),origin.idle && this.executionBar]) {
         if (node) animations.push(node.animate([{opacity:0},{opacity:0,offset:.45},{opacity:1}],{...timing,easing:'linear'}));
       }
-      this.trackSendMotion(animations,() => {
-        this.body.removeAttribute('data-sending');
-        this.body.style.removeProperty('--send-overlap');
-      });
+      this.trackSendMotion(animations);
     }
     submit(action,forceQueue = false) {
       if (!this.csrf || this.selecting || this.disposed) return;
@@ -5924,7 +6322,6 @@ import { FilePreview } from "./file-preview.js";
       if (!task) return;
       if (queuedText !== undefined) action = 'queue';
       else if (action === 'queue' && !forceQueue && !this.shouldQueuePrompt()) action = 'send';
-      this.finishSendMotion?.();
       const origin = this.sendOrigin(action === 'queue');
       const request = uuid();
       const position = action === 'queue' ? this.position() : {bottom:true};
@@ -5936,8 +6333,7 @@ import { FilePreview } from "./file-preview.js";
       this.updateComposer(); this.pendingPosition = position;
       void this.sendMessage(message);
       if (action === 'queue') this.animateEnqueue(origin,request);
-      else if (origin) this.animateSend(origin,this.turnNodes.get(turn)?.rows.get('steer:'+request)?.node
-        ?? this.outboxRows.get(request)?.rows.get('prompt')?.node);
+      else this.followSend(origin,this.outgoingPrompt(message.payload));
       this.app.queuePersist();
     }
     restoreUnsentMessage(message) {
@@ -5951,10 +6347,13 @@ import { FilePreview } from "./file-preview.js";
       this.updateComposer(); this.updateOutbox(task); this.input.focus();
     }
     async submitDraft(draft,prompt) {
+      const origin = this.sendOrigin(false);
       const grant = this.csrf, images = this.images(draft.id), text = prompt.trim();
       const message = {payload:{request:draft.request,action:'send',text},images,startedAt:Date.now()};
+      if (images.some(isFileAttachment)) message.upload = new FileUpload();
       const submission = draft.sending = {message,label:'正在创建任务'};
       this.setChatError(''); this.updateDraftView(); this.setChatScrollTop(this.body.scrollHeight);
+      if (origin) this.animateSend(origin,this.draftPreview.firstElementChild);
       try {
         const encoded = await encodeAttachments(images);
         if (this.stashes.get(draft.id)?.some(entry => !entry.saved)) await this.stashJobs.get(draft.id);
@@ -6003,8 +6402,12 @@ import { FilePreview } from "./file-preview.js";
         || retry && (!message.error || this.task?.id !== task || this.selecting || this.task.status === 'closed')) return;
       const attempt = message.attempt = {};
       const current = () => !this.disposed && message.attempt === attempt && this.outboxes.get(task)?.get(request) === message;
+      const resending = retry && !queuedMessage(message);
+      const origin = resending && this.sendOrigin(false,this.outgoingPrompt(payload));
       message.error = undefined; message.restored = false;
+      if (images.some(isFileAttachment)) message.upload ??= new FileUpload();
       const saved = this.updateOutbox(task);
+      if (resending) this.followSend(origin,this.outgoingPrompt(payload));
       if (saved) await saved;
       let encoded;
       try { encoded = message.encoded ?? (images.length ? await encodeAttachments(images) : undefined); }
@@ -6012,7 +6415,7 @@ import { FilePreview } from "./file-preview.js";
       if (!current()) return;
       if (this.csrf !== grant) { this.failMessage(message,'会话已过期，登录后可重试。'); return; }
       try {
-        const result = await this.fetch('/operation',{params:retry?{retry:1}:undefined,body:encoded?{...payload,...encoded}:payload});
+        const result = await this.fetch('/operation',{params:retry?{retry:1}:undefined,body:encoded?{...payload,...encoded}:payload,upload:message.upload});
         if (current()) this.handleMessage(message,result);
       } catch (error) {
         if (!current()) return;
@@ -6028,9 +6431,11 @@ import { FilePreview } from "./file-preview.js";
       return this.persistDraftFiles(task);
     }
     failMessage(message,error) {
+      message.upload?.finish(); message.upload = undefined;
       message.error = error; this.updateOutbox(message.payload.task);
     }
     handleMessage(message,result) {
+      message.upload?.finish(); message.upload = undefined;
       const {task} = message.payload;
       if (result.occupied && result.status === 'failed' && this.task?.id === task && this.task.codexChat && !this.newDraft) {
         this.chatAccessCheck = undefined;

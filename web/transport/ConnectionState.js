@@ -30,6 +30,11 @@ export function selectedRtcPath(report) {
     rtt: Number.isFinite(pair.currentRoundTripTime) ? Math.round(pair.currentRoundTripTime * 1000) : undefined, at: Date.now() };
 }
 
+export function requestBars(ms) {
+  if (!Number.isFinite(ms)) return 0;
+  return ms < 100 ? 4 : ms < 300 ? 3 : ms <= 800 ? 2 : 1;
+}
+
 const time = at => new Date(at).toLocaleTimeString('zh-CN', { hour12: false });
 const phases = { idle:'尚未协商', negotiating:'正在协商', connected:'已连接', reconnecting:'等待重连', suspended:'页面已暂停', unavailable:'当前不可用', offline:'浏览器已离线' };
 export function connectionDetails(value) {
@@ -46,6 +51,11 @@ export function connectionDetails(value) {
   const shared = events.state === 'online' && events.path === dataPath;
   const lines = shared ? ['通信链路：'+routes[dataPath]]
     : ['数据链路：'+routes[dataPath],'消息链路：'+eventState+(eventPath ? ' · '+eventPath : '')];
+  const request = value.lastRequest;
+  if (request) {
+    const server = request.serverMs === undefined ? '' : '（服务端处理 '+request.serverMs+' ms）';
+    lines.unshift('最近请求延迟：'+request.ms+' ms'+server+' · '+time(request.at));
+  }
   if (value.compatibility) {
     const contract = value.compatibility;
     lines.push(contract.state === 'compatible' ? '通信协议：v'+contract.version+' · 兼容'+(contract.hostVersion ? ' · '+contract.hostVersion : '') : contract.message);

@@ -71,7 +71,7 @@ test("升级旧存档仅保留本地设置，保留材料和作物，停用旧�
       expect(fresh.pragma("user_version", { simple: true })).toBe(5);
       const record = JSON.parse(fresh.prepare("SELECT data FROM profile").pluck().get() as string);
       expect(record.prefs).toEqual({
-        awareness: false, showRoutes: false, showDecorations: true, weatherStrength: 40, backgroundStrength: 20,
+        awareness: false, showRoutes: false, showDecorations: false, weatherStrength: 40, backgroundStrength: 20,
         previousWeatherStrength: 40, previousBackgroundStrength: 20, revision: 0,
       });
       expect(record).not.toHaveProperty("mind");
@@ -210,26 +210,26 @@ test("一夜的睡眠只在醒来时记一次成就", () => {
   const events = advance(life, start + 9 * 60 * minute);
   expect(events.filter(e => e.activity === "睡觉")).toHaveLength(1);
 });
-test("未调整过设置的旧存档使用新背景强度，用户选择的 40% 保持原值", async () => {
+test("未调整过设置的旧存档使用新背景强度并关闭工作台装扮，手动选择跨重启保留", async () => {
   const dir = mkdtempSync(join(tmpdir(), "kaka-background-"));
   try {
     const db = new Database(join(dir, "pet.sqlite"));
     try {
       db.exec("CREATE TABLE profile (id INTEGER PRIMARY KEY, data TEXT NOT NULL); PRAGMA user_version=2;");
-      const prefs = { awareness: true, backgroundStrength: 40, previousBackgroundStrength: 40, revision: 0 };
+      const prefs = { awareness: true, backgroundStrength: 40, previousBackgroundStrength: 40, showDecorations: true, revision: 0 };
       db.prepare("INSERT INTO profile VALUES (1,?)").run(JSON.stringify({ life: createLife(now, 1), prefs }));
     } finally { db.close(); }
     const pet = new Companion(dir, () => now);
     try {
       expect(await pet.request({ op: "open" })).toMatchObject({
-        prefs: { backgroundStrength: 20, previousBackgroundStrength: 20, weatherStrength: 40 },
+        prefs: { backgroundStrength: 20, previousBackgroundStrength: 20, weatherStrength: 40, showDecorations: false },
       });
-      await pet.request({ op: "save", prefs: { backgroundStrength: 40 } });
+      await pet.request({ op: "save", prefs: { backgroundStrength: 40, showDecorations: true } });
     } finally { pet.close(); }
     const reopened = new Companion(dir, () => now);
     try {
       expect(await reopened.request({ op: "open" })).toMatchObject({
-        prefs: { backgroundStrength: 40, previousBackgroundStrength: 40, revision: 1 },
+        prefs: { backgroundStrength: 40, previousBackgroundStrength: 40, showDecorations: true, revision: 1 },
       });
     } finally { reopened.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }

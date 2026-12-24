@@ -32,7 +32,7 @@ export const settingsPatch = fields.partial().strict().refine((patch) =>
 );
 const settings = fields.extend({
   showRoutes: z.boolean().default(false),
-  showDecorations: z.boolean().default(true),
+  showDecorations: z.boolean().default(false),
   weatherStrength: strength.default(40),
   backgroundStrength: strength.default(defaultBackground),
   previousWeatherStrength: strength.positive().default(40),
@@ -84,10 +84,13 @@ export class PetStore {
         // Old "work" was an interruptible 25-minute shift, not a stocktake.
         if (version < 5 && life.action === "work") life.action = "duty";
         this.profile = { life, prefs: settings.parse(prefs), browserZone, running: returning ? timer(life, life.at) : running ?? timer(life, now) };
-        // Earlier profiles wrote the initial 40% even before the first settings change.
+        // Earlier profiles persisted defaults before the first settings change.
         const saved = this.profile.prefs;
-        if (saved.revision === 0 && saved.backgroundStrength === 40 && saved.previousBackgroundStrength === 40) {
-          saved.backgroundStrength = saved.previousBackgroundStrength = defaultBackground;
+        if (saved.revision === 0) {
+          saved.showDecorations = false;
+          if (saved.backgroundStrength === 40 && saved.previousBackgroundStrength === 40) {
+            saved.backgroundStrength = saved.previousBackgroundStrength = defaultBackground;
+          }
         }
       } else {
         const life = createLife(now, Math.floor(Math.random() * 2 ** 32));
@@ -96,6 +99,7 @@ export class PetStore {
           prefs: settings.parse({ awareness: true }),
         };
       }
+      if (!this.profile.prefs.showDecorations) displayDecorations(this.profile.life, false, now);
       db.transaction(() => {
         db.exec("CREATE TABLE IF NOT EXISTS artwork (id TEXT PRIMARY KEY, data TEXT NOT NULL)");
         if (version < 3) {

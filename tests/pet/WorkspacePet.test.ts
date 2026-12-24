@@ -569,6 +569,7 @@ test("the header reports the pet routine and keeps its menu available while the 
       "显示咔咔的作品", "显示咔咔", "显示背景", "显示天气", "显示工作台装扮", "显示通行路线",
     ]);
     expect(document.querySelector(".pet-visibility summary")?.textContent).toBe("显示设置");
+    expect(document.querySelector('[data-show="decorations"]')?.getAttribute("aria-pressed")).toBe("false");
     click("显示咔咔");
     expect(toggle.dataset.state).toBe("hidden");
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
@@ -632,7 +633,7 @@ test("挂灯跟随实际线头，顶栏没有空位、输入和切换任务都�
   control.getBoundingClientRect=bar.getBoundingClientRect;
   bar.append(control);
   const base={action:"christmas",sky:"cloud",food:72,energy:81,until:4000};
-  const hang=(index:number,progress:number)=>pet.life.receive({life:{...base,christmas:{
+  const hang=(index:number,progress:number)=>pet.life.receive({prefs:{revision:1,showDecorations:true},life:{...base,christmas:{
     day:18,decorations:{done:index,total:20,parts:{lights:index/8}},
     job:{kind:"bauble",activity:"悬挂顶栏彩灯",id:"lamp",install:{area:"lights",index,progress,total:8}},
   }}});
@@ -690,7 +691,9 @@ test("工作台装扮只依附固定边界，换任务复用，关闭、节后�
   const life={...base,christmas:{day:18,decorations}};
   const layer=()=>document.querySelector(".pet-trimmings");
   try {
-    pet.life.receive({life,prefs:{revision:1}});
+    pet.life.receive({life,prefs:{revision:0}});
+    expect(layer()).toBeNull();
+    pet.life.receive({life,prefs:{revision:1,showDecorations:true}});
     expect(layer()?.getAttribute("aria-hidden")).toBe("true");
     expect(layer()!.querySelectorAll("ellipse").length).toBeGreaterThan(8);
     const wire=layer()?.firstElementChild;
@@ -729,7 +732,7 @@ test("装修沿用圣诞奇遇的三灯短弧和错峰光晕，续装不挪灯�
     sky.aurora(0);
     const original=dot.mock.calls.slice();
     expect(original).toHaveLength(3*Math.ceil(788/62));
-    install(.5);
+    install(.5,0,{showDecorations:true,revision:1});
     expect(lamps()).toEqual(original.slice(0,20));
     dot.mockClear();
     sky.aurora(1);
@@ -765,7 +768,7 @@ test("显示设置独立控制各层显示，跨页面同步且恢复原作品�
     const life={action:"home",sky:"rain",food:72,energy:81,until:4000};
     const bloom={id:"c".repeat(24),type:"plant",kind:"bloom",progress:.6,wear:0,at:1,remaining:7200000,mount:["top",650]};
     const local={id:"here",revision:4,exhibits:[bloom]};
-    let prefs={revision:1,hidePet:false,hidePieces:false,showRoutes:false,weatherStrength:85,previousWeatherStrength:85,
+    let prefs={revision:1,hidePet:false,hidePieces:false,showRoutes:false,showDecorations:true,weatherStrength:85,previousWeatherStrength:85,
       backgroundStrength:60,previousBackgroundStrength:60};
     session.fetch!.mockImplementation(async(...args:unknown[])=>{
       const {body}=args[1] as {body:{op:string;prefs:object}};
@@ -1670,6 +1673,60 @@ test("漫天飞雪结束时当地仍在下雪，保留落雪和积雪",()=>{
     expect(sky.duration).toBe(Infinity);
     expect(ground().every((h,i)=>h>=before[i])).toBe(true);
   } finally {pet.dispose()}
+});
+
+test("任务栏积雪跟随最近使用的底部分隔线，不落在项目标题上",()=>{
+  const {pet,launch,sample,document,session}=seasons();
+  try {
+    const tasks=document.createElement("workspace-task-list");
+    tasks.innerHTML='<section class="session-recent-tasks"><div class="session-recent-divider"></div></section>'+
+      '<details class="session-project"><summary>Project</summary></details>';
+    session.app.append(tasks);
+    const recent=tasks.querySelector("section")!,title=tasks.querySelector("summary")!;
+    let bottom=248;
+    recent.getBoundingClientRect=()=>({left:0,right:260,top:90,bottom,height:bottom-90} as DOMRect);
+    title.getBoundingClientRect=()=>({left:0,right:260,top:bottom+5,bottom:bottom+33,height:28} as DOMRect);
+    launch("snow");
+    const edge=()=>pet.world.sky!.surfaces.find(s=>s.el===recent);
+    expect(pet.world.sky!.surfaces.some(s=>s.el===title)).toBe(false);
+    expect(edge()?.y).toBe(247);
+    const bins=edge()!.bins;
+    bottom=172;
+    sample(pet.clock+2);
+    expect(edge()?.y).toBe(171);
+    expect(edge()?.bins).toBe(bins);
+    bottom=90;
+    sample(pet.clock+2);
+    expect(edge()).toBeUndefined();
+  } finally {pet.dispose();}
+});
+
+test("前景画布在窗口尺寸不变时恢复绘图状态，积雪和演出仍对齐工作台",()=>{
+  const {pet,document,window,sample}=seasons();
+  try {
+    Object.assign(window,{innerWidth:1909,innerHeight:911,devicePixelRatio:2});
+    pet.startShow("snow");
+    const show=pet.show!,spell=show.script.steps.find(step=>step.id==="summon")!;
+    sample(show.start+spell.start+spell.duration*.77);
+    const layers=[".pet-world",".pet-effects"].map(selector=>{
+      const canvas=document.querySelector<HTMLCanvasElement>(selector)!;
+      const ctx=canvas.getContext("2d")!;
+      // A restored context starts with the identity transform even at the same pixel size.
+      let x=1,y=1;
+      const clear=vi.fn();
+      Object.assign(ctx,{
+        lineCap:"butt",lineJoin:"miter",
+        setTransform(a:number,_b:number,_c:number,d:number){x=a;y=d;},
+        clearRect(left:number,top:number,w:number,h:number){clear(left,top,w*x,h*y);},
+      });
+      return {canvas,ctx,clear};
+    });
+    sample(pet.clock+.1);
+    for (const {canvas,ctx,clear} of layers) {
+      expect(clear).toHaveBeenCalledWith(0,0,canvas.width,canvas.height);
+      expect([ctx.lineCap,ctx.lineJoin]).toEqual(["round","round"]);
+    }
+  } finally {pet.dispose();}
 });
 
 test("snow lands on visible UI edges, follows the composer, melts and releases the sky",()=>{

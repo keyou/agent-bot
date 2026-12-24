@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>消息上屏 · Workspace 动效演示</title>
+<style>
+  :root {
+    color-scheme:dark;
+    --bg:light-dark(#fff,#1a1b1d);
+    --panel:light-dark(#f6f8fa,#232428);
+    --line:light-dark(#d8dee4,#36373c);
+    --text:light-dark(#1f2328,#d0d3d8);
+    --muted:light-dark(#656d76,#9699a3);
+    --accent:light-dark(#0969da,#8eb8e7);
+    --green:light-dark(#21845a,#7ac9a4);
+    --hover:light-dark(#eaeef2,#303136);
+    --message:light-dark(#eef4fe,#26272b);
+    --composer:light-dark(#f9fafb,#222327);
+    --width:760px;
+    font:14px/22px system-ui,"Segoe UI","Microsoft YaHei",sans-serif;
+    background:var(--bg); color:var(--text);
+  }
+  :root.light {color-scheme:light}
+  * {box-sizing:border-box}
+  body {margin:0;height:100dvh;display:flex;flex-direction:column;overflow:hidden}
+  button,textarea {color:inherit;font:inherit;padding:0;border:0;background:none}
+  button {
+    display:inline-flex;align-items:center;justify-content:center;gap:6px;
+    flex:none;cursor:pointer;border-radius:7px;min-height:32px;
+    padding-inline:9px;color:var(--muted);touch-action:manipulation;
+  }
+  button:disabled {opacity:.42;cursor:default}
+  button:focus-visible {outline:1px solid var(--accent);outline-offset:1px}
+  @media (hover:hover) {
+    button:enabled:hover {background:var(--hover);color:var(--text)}
+  }
+  svg {display:block;width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+  .icon {width:32px;padding:0}
+  [hidden] {display:none!important}
+
+  header {border-bottom:1px solid var(--line);padding:11px 12px}
+  .bar,.composer,.queue,footer {width:min(100%,var(--width));margin-inline:auto}
+  .bar {display:flex;gap:6px;align-items:center;font-size:13px}
+  h1 {display:flex;align-items:center;gap:9px;margin:0 auto 0 0;font-size:16px;font-weight:620}
+  h1 svg {width:21px;height:21px;color:var(--accent)}
+  h1 small {font-size:11px;letter-spacing:.04em;color:var(--muted);font-weight:500}
+  .cases {display:flex;padding:3px;background:var(--panel);border-radius:9px;gap:2px}
+  .cases button {min-height:29px;padding:0 12px}
+  .cases [aria-pressed=true] {background:color-mix(in srgb,var(--accent) 14%,var(--panel));color:var(--accent);font-weight:550}
+  #replay {color:var(--text)}
+  #theme {margin-right:-6px}
+  .light .sun,:root:not(.light) .moon {display:none}
+
+  main {position:relative;flex:1;min-height:0;display:flex;flex-direction:column;overflow:clip}
+  .reader {flex:1;min-height:0;position:relative}
+  #scroll {
+    position:absolute;inset:0;overflow:auto;overflow-anchor:none;overscroll-behavior:contain;
+    scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--muted) 36%,transparent) transparent;
+    scrollbar-gutter:stable both-edges;
+  }
+  #log,#live {width:min(calc(100vw - 36px),var(--width));margin-inline:auto;overflow-wrap:anywhere}
+  #log {padding-top:20px;min-height:100%;display:flex;flex-direction:column;justify-content:end}
+  #live {position:absolute;inset:auto 0 0;pointer-events:none;z-index:2}
+  #live.scrolling::before {
+    content:"";position:absolute;bottom:100%;left:0;right:0;height:24px;
+    background:linear-gradient(transparent,var(--bg));
+  }
+  .outgoing {display:flex;flex-direction:column;align-items:end;padding:4px 0 14px}
+  .bubble {
+    max-width:88%;padding:8px 10px;border-radius:11px 11px 3px 11px;
+    white-space:pre-wrap;line-height:22px;background:var(--message);position:relative;
+  }
+  #live .bubble {background:transparent;isolation:isolate}
+  #live .bubble::before {
+    content:"";position:absolute;inset:0;z-index:-1;background:var(--message);
+    border-radius:inherit;animation:appear var(--duration) ease-out;
+  }
+  @keyframes appear {from {opacity:0} to {opacity:1}}
+  time {display:block;font-size:12px;line-height:18px;color:var(--muted);margin:4px 1px 0}
+  .answer {border-bottom:1px solid var(--line);padding-bottom:15px;margin-bottom:17px;line-height:25px}
+  .answer p {margin:8px 0 0}
+  .answer strong {font-weight:600}
+  .tools,.meta {display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px;line-height:20px}
+  .tools svg,.meta svg {width:15px;height:15px}
+  .meta {justify-content:end;margin-top:12px}
+  #jump {
+    position:absolute;right:max(16px,(100% - var(--width)) / 2);bottom:15px;
+    width:37px;height:37px;border-radius:50%;background:var(--panel);color:var(--accent);
+    border:1px solid var(--line);box-shadow:0 3px 12px #0001;
+  }
+  #jump:hover {background:var(--hover)}
+  #jump svg {transform:rotate(180deg)}
+
+  .dock {flex:none;padding:0 10px}
+  .queue {display:flex;align-items:center;gap:9px;padding:6px 9px 6px 13px;background:var(--panel);border:1px solid var(--line);border-bottom:0;border-radius:16px 16px 0 0}
+  .queue svg {color:var(--muted);flex:none}
+  .queue span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+  .queue button {font-size:12px;color:var(--accent)}
+  .queue:not([hidden])+.composer {border-top-left-radius:0;border-top-right-radius:0}
+  .composer {border:1px solid var(--line);border-radius:18px;background:var(--composer);padding:10px 9px 8px}
+  .composer:focus-within {border-color:color-mix(in srgb,var(--line) 60%,var(--muted))}
+  textarea {display:block;width:100%;resize:none;outline:none;padding:0 4px;line-height:22px;max-height:21dvh;min-height:36px;scrollbar-width:thin}
+  textarea::placeholder {color:var(--muted);transition:opacity .14s}
+  textarea.sending::placeholder {opacity:0;transition:none}
+  .actions {display:flex;align-items:center;gap:6px;font-size:13px;margin-top:6px}
+  #sample {margin-right:auto;padding:0 7px}
+  #send {background:var(--accent);color:var(--bg);border-radius:50%;width:33px;height:33px;padding:0}
+  #send:disabled {background:var(--line);color:var(--muted);opacity:1}
+  #send:enabled:hover {filter:brightness(1.09)}
+  #send:active {transform:scale(.95)}
+  #send svg {width:21px;height:21px;stroke-width:2}
+  footer {display:flex;gap:clamp(24px,6vw,64px);padding:12px 15px 14px;font-size:12px;line-height:18px;color:var(--muted)}
+  .meter {display:flex;gap:10px;align-items:center;flex:1;--ink:var(--accent)}
+  .meter:last-child {--ink:var(--green)}
+  .track {flex:1;height:3px;background:var(--line);border-radius:2px;overflow:hidden}
+  .track i {display:block;height:100%;background:var(--ink);transform:scaleX(0);transform-origin:left}
+  .meter output {font-variant-numeric:tabular-nums;min-width:50px;text-align:right}
+  .meter.done output {color:var(--ink)}
+  @media(max-width:620px) {
+    header {padding:6px 12px 9px}
+    .bar {display:grid;grid-template-columns:1fr auto auto;gap:5px}
+    .cases {grid-row:2;grid-column:1/-1}
+    .cases button {flex:1;padding:0 2px}
+    h1 {font-size:15px}
+    main {font-size:15px}
+    #log,#live {width:calc(100vw - 30px)}
+    .bubble {max-width:94%;line-height:24px}
+    .actions button {min-height:34px}
+    textarea {font-size:16px;line-height:24px}
+    footer {gap:20px;padding:10px 14px max(12px,env(safe-area-inset-bottom))}
+    .meter {gap:5px;display:grid;grid-template-columns:1fr auto}
+    .track {grid-column:1/-1;grid-row:2}
+  }
+</style>
+<svg width="0" height="0" style="position:absolute;width:0;height:0" aria-hidden="true">
+  <defs>
+    <symbol id="up" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="tool" viewBox="0 0 24 24"><path d="M21 6a6 6 0 0 1-7.5 7.5L6 21a2.2 2.2 0 0 1-3-3l7.5-7.5A6 6 0 0 1 18 3l-4 4 3 3z"/></symbol>
+  </defs>
+</svg>
+<header>
+  <div class="bar">
+    <h1>
+      <svg viewBox="0 0 24 24"><path d="M5 18H3V4h18v14h-9l-5 4v-4M12 14V8m-3 3 3-3 3 3"/></svg>
+      消息上屏 <small>DEMO</small>
+    </h1>
+    <div class="cases" role="group" aria-label="选择并播放发送场景">
+      <button data-mode="bottom">已贴底</button>
+      <button data-mode="history">翻看历史</button>
+      <button data-mode="slow">慢速回底</button>
+    </div>
+    <button id="replay"><svg viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/></svg>重播</button>
+    <button id="theme" class="icon" aria-label="切换明暗主题" title="切换明暗主题">
+      <svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></svg>
+      <svg class="moon" viewBox="0 0 24 24"><path d="M21 14A9.5 9.5 0 0 1 10 3a9.5 9.5 0 1 0 11 11Z"/></svg>
+    </button>
+  </div>
+</header>
+<main>
+  <div class="reader">
+    <div id="scroll" tabindex="0" aria-label="聊天记录">
+      <div id="log"></div>
+      <div id="reserve"></div>
+    </div>
+    <div id="live" aria-live="polite"></div>
+    <button id="jump" hidden aria-label="回到底部" title="回到底部"><svg><use href="#up"/></svg></button>
+  </div>
+  <div class="dock">
+    <div class="queue" hidden>
+      <svg><use href="#clock"/></svg>
+      <span></span><button id="dispatch">立即发送</button>
+    </div>
+    <div class="composer">
+      <textarea rows="1" aria-label="消息草稿" placeholder="输入消息，仅在本地演示…" maxlength="2000"></textarea>
+      <div class="actions">
+        <button id="sample"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>示例消息</button>
+        <button id="enqueue" title="加入队列，稍后自动发送"><svg><use href="#clock"/></svg>排队</button>
+        <button id="send" aria-label="发送" title="发送 (Enter)"><svg><use href="#up"/></svg></button>
+      </div>
+    </div>
+  </div>
+</main>
+<footer>
+  <div class="meter">消息上屏<span class="track"><i></i></span><output>—</output></div>
+  <div class="meter">聊天回底<span class="track"><i></i></span><output>—</output></div>
+</footer>
+<script>
+  const $ = selector => document.querySelector(selector);
+  const scroller = $('#scroll'), log = $('#log'), live = $('#live'), reserve = $('#reserve');
+  const draft = $('textarea'), queue = $('.queue'), queuedText = $('.queue span');
+  const cases = document.querySelectorAll('[data-mode]');
+  const meters = document.querySelectorAll('.meter');
+  const duration = 320;
+  live.style.setProperty('--duration',duration + 'ms');
+  const timing = {duration, easing:'cubic-bezier(.24,.38,.24,1)'};
+  const samples = [
+    '把这套配色也用到文件预览里。',
+    '再试一下深色模式。',
+    '长文件名保留扩展名，中间用省略号。',
+    '可以，顺便看一下窄屏下的效果。'
+  ];
+  const turns = [
+    ['先整理一下工作台的侧边栏。', '检查布局', '侧边栏分为文件树和变更列表。两边都有搜索框，可以共用一套交互。'],
+    ['文件树里怎么快速定位当前文件？', '检查文件树', '点击工具栏右侧的定位图标，文件树会展开对应的目录，并把当前文件滚到视口中间。'],
+    ['搜索框聚焦时的边框能细一点吗？', '调整焦点样式', '搜索框现在沿用聊天输入框的细边框。用 Tab 切换时，按钮和列表项也会显示焦点。'],
+    ['搜索文件内容时，默认展开结果。', '验证搜索结果', '匹配行会直接显示在文件名下方。点击行号就能打开预览并定位到对应位置。'],
+    ['在文件列表里区分一下不同的修改状态。', '检查变更状态', '文件名会根据 Git 状态着色。新增用绿色，修改用蓝色，删除用红色。文件夹沿用默认文字颜色。'],
+    ['深色模式下的红色稍微柔和一点。', '对比明暗主题', '已降低删除标记的饱和度，保留了文字和背景之间的对比度。'],
+    ['聊天里的文件变更也能跟列表保持一致吗？', '核对文件变更', '聊天里的增删行数现在和 Diff 列表共用同一组颜色。切换明暗主题时，两处会一起更新。']
+  ];
+
+  function message(text, time) {
+    const row = document.createElement('div');
+    row.className = 'outgoing';
+    row.innerHTML = '<div class="bubble"></div><time></time>';
+    row.firstChild.textContent = text;
+    row.lastChild.textContent = time;
+    return row;
+  }
+
+  function historyRows() {
+    log.replaceChildren();
+    turns.forEach(([prompt, tool, reply], i) => {
+      const minute = 20 + i * 2;
+      const answer = document.createElement('div');
+      answer.className = 'answer';
+      answer.innerHTML = '<div class="tools"><svg><use href="#tool"/></svg>' + tool +
+        ' · ' + (i + 3) + ' 项工具</div><p>' + reply + '</p><div class="meta">结束 10:' + (minute + 1) + ' · 耗时 00:35</div>';
+      log.append(message(prompt,'10:' + minute),answer);
+    });
+  }
+
+  let mode, autoPlay, queueTimer, sampleIndex = 0;
+  let jumpFrame = 0, sending = 0;
+  const gap = () => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+  const pin = () => { scroller.scrollTop = scroller.scrollHeight; };
+  function updateJump() { $('#jump').hidden = !!jumpFrame || gap() <= 2; }
+
+  function meter(index, ms) {
+    const node = meters[index], bar = node.querySelector('i');
+    bar.getAnimations().forEach(a => a.cancel());
+    node.classList.toggle('done',ms === 0);
+    node.querySelector('output').textContent = ms == null ? '—' : ms + ' ms';
+    bar.style.transform = ms == null ? 'scaleX(0)' : 'scaleX(1)';
+    if (ms) {
+      bar.animate([{transform:'scaleX(0)'},{transform:'scaleX(1)'}],ms)
+        .onfinish = () => node.classList.add('done');
+    }
+  }
+
+  // The landing layer and the scrollable history have identical widths.
+  // Exchange the spacer for the actual rows only after both motions finish.
+  function settle() {
+    if (sending || jumpFrame || !live.childElementCount) return;
+    const pinned = gap() <= 2;
+    log.append(...live.children);
+    reserve.style.height = '0px';
+    live.classList.remove('scrolling');
+    scroller.style.clipPath = '';
+    if (pinned) pin();
+    updateJump();
+  }
+
+  function cancelJump() {
+    if (!jumpFrame) return;
+    cancelAnimationFrame(jumpFrame);
+    jumpFrame = 0;
+    settle();
+    updateJump();
+  }
+
+  function goToBottom(ms) {
+    cancelAnimationFrame(jumpFrame);
+    jumpFrame = 0;
+    live.classList.toggle('scrolling',!!ms);
+    if (!ms) return pin();
+    const start = performance.now(), from = scroller.scrollTop;
+    function step(now) {
+      const t = Math.max(0, Math.min(1,(now - start) / ms));
+      scroller.scrollTop = from + (scroller.scrollHeight - scroller.clientHeight - from) * (1 - (1-t)**3);
+      jumpFrame = t < 1 ? requestAnimationFrame(step) : 0;
+      if (!jumpFrame) settle();
+    }
+    jumpFrame = requestAnimationFrame(step);
+  }
+
+  function send(queued = false) {
+    const text = (queued ? queuedText.textContent : draft.value).trim();
+    if (!text || (queued && queue.hidden)) return;
+    clearTimeout(autoPlay);
+    const source = (queued ? queuedText : draft).getBoundingClientRect();
+    const lastEdge = log.getBoundingClientRect().bottom;
+    const atBottom = gap() <= 2;
+    const scrollTime = !atBottom && mode === 'slow' ? 1200 : 0;
+    const previous = [...live.children].map(row => [row,row.getBoundingClientRect().top]);
+    if (queued) {
+      clearTimeout(queueTimer);
+      queue.hidden = true;
+    } else {
+      draft.value = '';
+    }
+    syncInput();
+    const row = message(text,new Date().toTimeString().slice(0,5));
+    const bubble = row.firstChild;
+    live.append(row);
+    const height = live.offsetHeight;
+    reserve.style.height = height + 'px';
+    scroller.style.clipPath = scrollTime ? 'inset(0 0 ' + height + 'px)' : '';
+
+    // Start following first. The bubble never waits for a scroll event or promise.
+    goToBottom(scrollTime);
+    updateJump();
+    if (!scrollTime) {
+      log.getAnimations().forEach(a => a.cancel());
+      const shift = atBottom ? lastEdge - log.getBoundingClientRect().bottom : 14;
+      log.animate([{transform:'translateY(' + shift + 'px)',opacity:atBottom ? 1 : .55},
+        {transform:'none',opacity:1}],timing);
+    }
+    for (const [old, top] of previous) {
+      old.getAnimations().forEach(a => a.cancel());
+      const dy = top - old.getBoundingClientRect().top;
+      old.animate([{transform:'translateY(' + dy + 'px)'},{transform:'none'}],timing);
+    }
+    const dest = bubble.getBoundingClientRect();
+    const dx = source.left + (queued ? 0 : 4) - dest.left - 10;
+    const dy = source.top - dest.top - 8;
+    sending++;
+    draft.classList.add('sending');
+    // Lift away from the draft before easing across to the right.
+    bubble.animate([{translate:'0 ' + dy + 'px'},{translate:'0 0'}],
+      {duration,easing:'cubic-bezier(.17,.85,.23,1)'});
+    bubble.animate([{transform:'translateX(' + dx + 'px)'},{transform:'none'}],timing).onfinish = () => {
+      if (!row.isConnected) return;
+      if (!--sending) draft.classList.remove('sending');
+      settle();
+    };
+    row.lastChild.animate([{opacity:0},{opacity:0,offset:.55},{opacity:1}],duration);
+    meter(0,duration);
+    meter(1,scrollTime);
+  }
+
+  function syncInput() {
+    draft.style.height = 'auto';
+    draft.style.height = draft.scrollHeight + 'px';
+    $('#send').disabled = !draft.value.trim();
+    $('#enqueue').disabled = $('#send').disabled || !queue.hidden;
+  }
+  function edit() {
+    clearTimeout(autoPlay);
+    const pinned = gap() <= 2;
+    syncInput();
+    if (pinned) pin();
+  }
+  function play(next) {
+    mode = next;
+    cases.forEach(button => button.setAttribute('aria-pressed',button.dataset.mode === mode));
+    clearTimeout(autoPlay);
+    clearTimeout(queueTimer);
+    cancelAnimationFrame(jumpFrame);
+    jumpFrame = sending = 0;
+    document.getAnimations().forEach(animation => animation.cancel());
+    live.replaceChildren();
+    live.classList.remove('scrolling');
+    draft.classList.remove('sending');
+    reserve.style.height = '0px';
+    scroller.style.clipPath = '';
+    queue.hidden = true;
+    historyRows();
+    draft.value = samples[0];
+    sampleIndex = 0;
+    syncInput();
+    pin();
+    if (mode !== 'bottom') scroller.scrollTop -= Math.max(340, scroller.clientHeight * .95);
+    meter(0,null);
+    meter(1,null);
+    updateJump();
+    autoPlay = setTimeout(() => send(),650);
+  }
+  cases.forEach(button => button.onclick = () => play(button.dataset.mode));
+  $('#replay').onclick = () => play(mode);
+  $('#theme').onclick = () => document.documentElement.classList.toggle('light');
+  $('#jump').onclick = () => { cancelJump(); pin(); };
+  scroller.onscroll = updateJump;
+  for (const type of ['wheel','touchstart','pointerdown','keydown']) {
+    scroller.addEventListener(type,() => { clearTimeout(autoPlay); cancelJump(); },{passive:true});
+  }
+  $('#send').onclick = () => send();
+  $('#sample').onclick = () => {
+    sampleIndex = (sampleIndex + 1) % samples.length;
+    draft.value = samples[sampleIndex];
+    edit();
+  };
+  $('#enqueue').onclick = () => {
+    clearTimeout(autoPlay);
+    const pinned = gap() <= 2;
+    queuedText.textContent = draft.value.trim();
+    queue.hidden = false;
+    draft.value = '';
+    syncInput();
+    if (pinned) pin();
+    queueTimer = setTimeout(() => send(true),1800);
+  };
+  $('#dispatch').onclick = () => send(true);
+  draft.oninput = edit;
+  draft.onfocus = () => clearTimeout(autoPlay);
+  draft.onkeydown = e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      send();
+    }
+  };
+  play('slow');
+</script>
+</html>

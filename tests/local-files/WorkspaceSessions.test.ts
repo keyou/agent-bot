@@ -61,6 +61,8 @@ function rendered(value: MarkdownDocument | RecordedDiffDocument): string {
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { await Promise.all(cleanup.splice(0).map((close) => close())); });
 async function fixture(options: {
+  index?: boolean;
+  isAcp?: (agent: string) => boolean;
   deviceConnection?: ConstructorParameters<typeof WorkspaceSessions>[1]["deviceConnection"];
   appServers?: ConstructorParameters<typeof WorkspaceSessions>[1]["appServers"];
   temporary?: StateStore;
@@ -184,6 +186,8 @@ async function fixture(options: {
   const service = new WorkspaceSessions(viewer, { store, controller, pet: options.pet, inboundImageDirectory: images, owner: () => owner,
     deviceConnection: options.deviceConnection,
     appServers: options.appServers,
+    searchIndexPath: options.index ? path.join(root, "search.sqlite") : undefined,
+    isAcp: options.isAcp,
     fileManager: options.fileManager,
     temporary: options.temporary && { store: options.temporary, controller: {
       ...controller, controlTemporaryTaskEnded: () => false,
@@ -542,6 +546,29 @@ test.each(["codex", "traex"] as const)("Workspace restores legacy %s continuatio
     { previousRemoteSessionId:remote.id,sourceRemoteSessionId:remote.id,resetTurnId:null });
   expect(await history()).toMatchObject({more:false,turns:[]});
   expect(readRemoteHistoryPage).toHaveBeenCalledTimes(2);
+});
+
+test("Workspace hides every displaced Reset thread but preserves other tasks and original fork sources", async () => {
+  const remote = (id: string) => ({ id, title: "Same title", cwd: "/external", source: "cli", status: "idle" as const });
+  const f = await fixture({ appServers: new Map([
+    ["test-agent", { listRemoteSessions: async () => ({ sessions: ["task-a-remote", "intermediate", "current", "source"].map(remote) }) }],
+    ["other", { listRemoteSessions: async () => ({ sessions: [remote("intermediate")] }) }],
+  ]) });
+  await f.login();
+  for (const remoteSessionId of ["intermediate", "current", "current"]) {
+    const task = f.store.getSession("task-a")!;
+    f.store.recordSessionReset("task-a", task.contextKey,
+      { ...task, runtimeKind: "codex", remoteSessionId, permissionMode: "auto" },
+      { previousRemoteSessionId: task.remoteSessionId!, sourceRemoteSessionId: "source", resetTurnId: null });
+  }
+  const groups = (await (await f.get("/tasks?q=Same%20title")).json()).groups;
+  const external = groups.find((group: { name: string }) => group.name === "external");
+  const entries = (await (await f.get("/tasks?project=" + encodeURIComponent(external.id))).json()).items;
+  expect(entries).toHaveLength(2);
+  expect(entries).toEqual(expect.arrayContaining([
+    expect.objectContaining({ agent: "test-agent", remoteId: "source" }),
+    expect.objectContaining({ agent: "other", remoteId: "intermediate" }),
+  ]));
 });
 
 test("Workspace keeps local and partial external sessions when a server fails or repeats a cursor", async () => {
@@ -1433,6 +1460,36 @@ test.each(["http://192.168.4.20:1423/work", "https://workspace.example.test/work
   expect((await f.get("/tasks")).status).toBe(401);
 });
 
+test("pages the prompt directory on the active branch without sending tool details", async () => {
+  const f = await fixture();
+  const first = f.turn("task-a","first");
+  f.store.saveTurnSnapshot(first.turnId,"task-a",{...first,completedAt:undefined,durationMs:8500});
+  f.turn("task-a","sibling","first");
+  const turn = f.turn("task-a","latest","first");
+  turn.completedAt = turn.startedAt + 90_000;
+  turn.activities = [{ kind:"user", id:"followup", text:"more", localImagePaths:["secret.png"] }];
+  turn.finalResponse = "a".repeat(300);
+  f.store.saveTurnSnapshot(turn.turnId,"task-a",turn);
+  f.turn("task-b","private");
+  const route = "/task-prompts?task=task-a";
+  expect((await f.get(route)).status).toBe(401);
+  await f.login();
+  const page = await (await f.get(route)).json();
+  expect(page).toMatchObject({more:false,turns:[
+    {id:"latest",status:"completed",completedAt:turn.completedAt,answer:"a".repeat(240),prompts:[
+      {row:"prompt",text:"prompt-latest"},{row:"activity:followup",text:"more",images:true},
+    ]},
+    {id:"first",status:"completed",completedAt:first.startedAt + 8500},
+  ]});
+  expect(JSON.stringify(page)).not.toContain("secret.png");
+  await f.store.visitWorkspaceMessages([f.store.getSession("task-a")!], () => {}, () => false);
+  expect(await (await f.get(route)).json()).toEqual(page);
+  f.store.saveTurnSnapshot(turn.turnId,"task-a",{...turn,finalResponse:"changed"});
+  expect((await (await f.get(route)).json()).turns[0].answer).toBe("changed");
+  expect((await (await f.get(route+"&before=latest")).json()).turns).toEqual([expect.objectContaining({id:"first"})]);
+  expect((await f.get(route+"&before=private")).status).toBe(409);
+});
+
 test("pages the current branch without including reset siblings and protects turn details", async () => {
   const f = await fixture({ storageBytes: 12 * 1024 * 1024 }); const time = Date.now();
   for (let i = 0; i < 24; i++) f.turn("task-a", `turn-${i}`, i ? `turn-${i-1}` : undefined, "completed", time+i);
@@ -1456,6 +1513,9 @@ test("pages the current branch without including reset siblings and protects tur
   expect(html).not.toMatch(/<script>|<img/u);
   const older = await (await f.get(`/task?task=task-a&before=${data.turns[0].id}`)).json();
   expect(older.turns[0].id).toBe("turn-0"); expect(older.more).toBe(false);
+  const nearby = await (await f.get("/task?task=task-a&after=turn-1&initial=1")).json();
+  expect(nearby.turns.map((t: {id:string}) => t.id)).toEqual(["turn-2","turn-3","turn-4","turn-5"]);
+  expect(nearby.more).toBe(true);
   expect(older.task.metrics).toEqual(data.task.metrics);
   expect((await f.get("/detail?task=task-a&turn=private-other")).status).toBe(404);
   expect((await f.get("/detail?task=task-a&turn=abandoned")).status).toBe(404);
@@ -2517,6 +2577,53 @@ test("edits queued messages in place while retaining files, images and the origi
   expect(f.store.listQueuedPrompts("task-a").map(item => item.promptId)).toEqual(["following"]);
 });
 
+test("wish wall checks CSRF, content, image count and decoded total size before sending", async () => {
+  const wishes = vi.fn(async () => ({ status:200, data:{} }));
+  const f = await fixture({ deviceConnection: { loginState: { signedIn: true, pending: false },
+    beginLogin: vi.fn(async () => ""), logout: vi.fn(async () => {}), wishes } });
+  await f.login();
+  const post = (images: string[], title = "许愿") => f.post("/wishes", { op:"create",title,body:"",images });
+  const jpeg = (size: number) => {
+    const bytes = Buffer.alloc(size);
+    bytes.set([255,216,255]);
+    return "data:image/jpeg;base64," + bytes.toString("base64");
+  };
+  const mb = 1024 * 1024, two = jpeg(2 * mb);
+  expect((await f.post("/wishes", { text: "no", images: [] }, { "x-workspace-csrf": "wrong" })).status).toBe(403);
+  expect((await post([], " ")).status).toBe(400);
+  expect((await post(["data:image/png;base64,AAAA"])).status).toBe(400);
+  expect((await post(Array(4).fill(jpeg(64)))).status).toBe(400);
+  expect((await post([two, two, jpeg(mb + 1)])).status).toBe(400);
+  expect(wishes).not.toHaveBeenCalled();
+  expect((await post([two, two, jpeg(mb)])).status).toBe(200);
+  expect((await post([jpeg(5*mb)])).status).toBe(200);
+  expect((await post([], "text only")).status).toBe(200);
+  expect(wishes).toHaveBeenCalledTimes(3);
+});
+test("a late device profile notifies the local Workspace without streaming account details", async () => {
+  const deviceConnection = { loginState: { signedIn: true, pending: false, account: { name: "在线用户", origin: "https://example.com" } },
+    beginLogin: vi.fn(async () => ""), logout: vi.fn(async () => {}) };
+  const f = await fixture({ deviceConnection });
+  await f.login();
+  const reader = (await f.get(`/events?page=${randomUUID()}`)).body!.getReader(), decoder = new TextDecoder();
+  const until = async (kind: string) => {
+    let buffer = "";
+    while (!buffer.includes("event: "+kind)) {
+      const packet = await reader.read();
+      if (packet.done) throw new Error("Workspace stopped streaming before "+kind);
+      buffer += decoder.decode(packet.value,{stream:true});
+    }
+    return buffer;
+  };
+  try {
+    await until("sync");
+    const account = { ...deviceConnection.loginState.account, name: "New account", avatar: "profile-data" };
+    deviceConnection.loginState.account = account;
+    expect(await until("device-login")).not.toMatch(/New account|profile-data/);
+    expect((await (await f.get("/device-login")).json()).account).toEqual(account);
+  } finally { await reader.cancel(); }
+});
+
 test("only a direct Workspace grant can request the host's own device login or logout", async () => {
   const deviceConnection = { loginState: { signedIn: false, pending: false },
     beginLogin: vi.fn(async () => "https://example.com/?login=test"), logout: vi.fn(async () => {}) };
@@ -2558,6 +2665,161 @@ test("Workspace pet access requires a valid origin, login and CSRF token", async
   const tick = { op: "tick", city: "hidden-acp", active: true };
   await f.post("/pet", tick);
   expect(pet.request).toHaveBeenLastCalledWith(tick, {});
+});
+
+function suggestionAgent() {
+  let notify: (method:string, data:unknown) => void = () => {};
+  const thread = {
+    signal:new AbortController().signal,
+    onNotification(listener:typeof notify) { notify = listener; return () => { notify = () => {}; }; },
+    start:vi.fn(async (_prompt:string) => "draft-turn"),
+    interrupt:vi.fn(async () => {}),
+    close:vi.fn(async () => {}),
+  };
+  const openReadOnlyThread = vi.fn(async () => thread);
+  const complete = (text:string) => notify("turn/completed",{turn:{status:"completed",items:[{type:"agentMessage",text}]}});
+  return {thread, openReadOnlyThread, complete, tool:() => notify("item/started",{item:{type:"commandExecution"}})};
+}
+
+test("draft suggestions use only recent public branch messages in one temporary thread shared across tabs", async () => {
+  const {thread,openReadOnlyThread,complete} = suggestionAgent();
+  const f = await fixture({appServers:new Map([["predictor",{openReadOnlyThread}]])});
+  await f.login();
+  for (let i = 1; i <= 21; i++) f.turn("task-a","t"+i,i > 1 ? "t"+(i-1) : undefined);
+  f.turn("task-a","removed","t21");
+  const latest = f.turn("task-a","current","t21");
+  latest.activities.push({kind:"user",id:"steer:workspace:test",text:"include followup"});
+  latest.progressText = "private commentary";
+  latest.finalResponse = "public answer";
+  f.store.saveTurnSnapshot("current","task-a",latest);
+  const settings = {enabled:true,agent:"predictor",provider:"cloud",model:"cloud-model",thinking:"high"};
+  const input = {task:"task-a",turn:"current"};
+  const ask = () => f.post("/draft-suggestion",input).then(r => r.json());
+  expect(await ask()).toEqual({suggestion:null});
+  expect((await f.post("/draft-suggestion-settings",settings,{"x-workspace-csrf":"invalid"})).status).toBe(403);
+  expect(await (await f.post("/draft-suggestion-settings",settings)).json()).toEqual(settings);
+  expect((await f.post("/draft-suggestion",input,{"x-workspace-csrf":"invalid"})).status).toBe(403);
+  expect(await (await f.post("/draft-suggestion",{...input,turn:"removed"})).json()).toEqual({suggestion:null});
+  const both = Promise.all([ask(),ask()]);
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(1));
+  expect(openReadOnlyThread).toHaveBeenCalledWith(expect.objectContaining({model:"cloud-model",modelProvider:"cloud"}),
+    expect.objectContaining({effort:"high",textOnly:true}));
+  const prompt = thread.start.mock.calls[0]![0];
+  const history = JSON.parse(prompt).history;
+  expect(history).toHaveLength(20);
+  expect(history.slice(0,18)).toEqual(Array.from({length:18},(_,i) => ({user:["prompt-t"+(i+3)]})));
+  expect(history[18]).toEqual({user:["prompt-t21"],assistantReply:expect.stringContaining("**answer**")});
+  expect(history[19]).toEqual({user:["prompt-current","include followup"],assistantReply:"public answer"});
+  expect(prompt).not.toMatch(/private commentary|removed/);
+  complete("检查一下改动");
+  expect(await both).toEqual([{suggestion:"检查一下改动"},{suggestion:"检查一下改动"}]);
+  const reopened = new StateStore(path.join(f.root,"store.sqlite"));
+  try {
+    expect(reopened.workspaceSuggestionSettings("owner")).toEqual(settings);
+    expect(reopened.getTaskMetadata("task-a","workspace-draft-suggestion","owner")).toContain("检查一下改动");
+    expect(reopened.getTaskMetadata("task-a","workspace-draft-suggestion","other")).toBeUndefined();
+  } finally { reopened.close(); }
+  expect(await (await f.get("/session")).json()).toMatchObject({suggestionSettings:settings});
+  const openingSuggestion = {task:"task-a",turn:"current",text:"检查一下改动"};
+  expect((await (await f.get("/session?task=task-a",false)).json()).openingSuggestion).toBeUndefined();
+  expect((await (await f.get("/session?task=task-b")).json()).openingSuggestion).toBeUndefined();
+  expect((await (await f.get("/session?task=task-a")).json()).openingSuggestion).toEqual(openingSuggestion);
+  expect((await (await f.post("/login?task=task-a",{},{Cookie:""})).json()).openingSuggestion).toEqual(openingSuggestion);
+  expect((await (await f.get("/task?task=task-a&initial=1")).json()).draftSuggestion).toBe("检查一下改动");
+  await f.post("/draft-suggestion-settings",{...settings,thinking:"low"});
+  expect((await (await f.get("/session?task=task-a")).json()).openingSuggestion).toBeUndefined();
+  expect((await (await f.get("/task?task=task-a")).json()).draftSuggestion).toBeUndefined();
+  await f.post("/draft-suggestion-settings",settings);
+  expect(await ask()).toEqual({suggestion:"检查一下改动"});
+  await f.post("/draft-suggestion",{...input,dismiss:true});
+  expect((await (await f.get("/session?task=task-a")).json()).openingSuggestion).toBeUndefined();
+  expect((await (await f.get("/task?task=task-a")).json()).draftSuggestion).toBeNull();
+  expect(await ask()).toEqual({suggestion:null});
+  expect(f.store.getTaskMetadata("task-a","workspace-draft-suggestion","owner")).not.toContain("检查一下改动");
+  expect(thread.close).toHaveBeenCalledTimes(1);
+  expect(thread.start).toHaveBeenCalledTimes(1);
+  expect(f.store.getSession("task-a")?.lastTurnId).toBe("current");
+});
+
+test("draft suggestions bound escaped JSON, prefer low effort and restore up to 120 characters", async () => {
+  const {thread,openReadOnlyThread,complete} = suggestionAgent();
+  const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
+  await f.login();
+  const levels = ["none","minimal","low","high"].map(value => ({value}));
+  f.controller.controlWorkspaceDraftSettings.mockResolvedValue({ model:"model-a", provider:"local", providers:[],
+    models:[{id:"model-a",isDefault:true,supportedReasoningEfforts:levels}],thinking:undefined });
+  await f.post("/draft-suggestion-settings",{enabled:true});
+  f.turn("task-a","first");
+  const latest = f.turn("task-a","long","first");
+  const long = '\n"\\'.repeat(6000);
+  latest.prompt = "original request " + long + " end of request";
+  for (let i = 1; i <= 5; i++) latest.activities.push({kind:"user",id:"steer:workspace:"+i,text:"correction "+i});
+  latest.finalResponse = "answer " + long + " end of reply";
+  f.store.saveTurnSnapshot("long","task-a",latest);
+  const ask = (turn:string) => f.post("/draft-suggestion",{task:"task-a",turn}).then(r => r.json());
+  const response = ask("long");
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledOnce());
+  expect(openReadOnlyThread).toHaveBeenCalledWith(expect.objectContaining({
+    developerInstructions:expect.stringContaining("assistantReply"),
+  }),expect.objectContaining({effort:"low"}));
+  const prompt = thread.start.mock.calls[0]![0];
+  expect(prompt.length).toBeLessThanOrEqual(10_000);
+  expect(JSON.parse(prompt).history[1]).toEqual({
+    user:[expect.stringMatching(/^original request .*….* end of request$/s),
+      "correction 1","correction 2","correction 3","correction 4","correction 5"],
+    assistantReply:expect.stringMatching(/^answer .*….* end of reply$/s),
+  });
+  const text = "x".repeat(120);
+  complete(text);
+  expect(await response).toEqual({suggestion:text});
+  expect((await (await f.get("/session?task=task-a")).json()).openingSuggestion?.text).toBe(text);
+  expect(await ask("long")).toEqual({suggestion:text});
+  const kind = "workspace-draft-suggestion";
+  const {key} = JSON.parse(f.store.getTaskMetadata("task-a",kind,"owner")!);
+  f.store.setTaskMetadata("task-a",kind,"owner",JSON.stringify({key,text:"old prediction"}));
+  expect((await (await f.get("/task?task=task-a")).json()).draftSuggestion).toBeUndefined();
+  f.store.setTaskMetadata("task-a",kind,"owner",JSON.stringify({key,text:null}));
+  expect(await ask("long")).toEqual({suggestion:null});
+  expect(thread.start).toHaveBeenCalledOnce();
+  f.turn("task-a","next","long");
+  const tooLong = ask("next");
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(2));
+  complete(text+"x");
+  expect(await tooLong).toEqual({suggestion:null});
+});
+
+test("draft suggestions drop stale responses and interrupt on a new turn or unexpected tool", async () => {
+  const {thread,openReadOnlyThread,complete,tool} = suggestionAgent();
+  const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
+  await f.login();
+  await f.post("/draft-suggestion-settings",{enabled:true});
+  const ask = (turn:string) => f.post("/draft-suggestion",{task:"task-a",turn}).then(r => r.json());
+  f.turn("task-a","one");
+  const first = ask("one");
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(1));
+  f.turn("task-a","two","one");
+  complete("outdated");
+  expect(await first).toEqual({suggestion:null});
+  const second = ask("two");
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(2));
+  tool();
+  expect(await second).toEqual({suggestion:null});
+  f.turn("task-a","three","two");
+  let acknowledge!: (id: string) => void;
+  thread.start.mockImplementationOnce(() => new Promise(resolve => { acknowledge = resolve; }));
+  const third = ask("three");
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(3));
+  f.store.previews.event({ type:"turn_started",sessionId:"task-a",turnId:"next",startedAt:Date.now() });
+  expect(await third).toEqual({suggestion:null});
+  expect(thread.close).toHaveBeenCalledTimes(2);
+  acknowledge("late-turn");
+  await vi.waitFor(() => expect(thread.close).toHaveBeenCalledTimes(3));
+  expect(thread.interrupt).toHaveBeenCalledTimes(2);
+  const retry = ask("three");
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(4));
+  complete("继续验证");
+  expect(await retry).toEqual({suggestion:"继续验证"});
+  expect(thread.interrupt).toHaveBeenLastCalledWith("late-turn");
 });
 
 test("Workspace pet receives only task activity summaries for accessible tasks without changing focus", async () => {
@@ -3465,6 +3727,134 @@ test("keeps the task Prompt preview across standalone TraeX notifications", asyn
   } finally { await reader.cancel(); }
 }, 10_000);
 
+test("indexed task search includes every matching external message and only names for inactive tasks", async () => {
+  const listRemoteSessions = async () => ({ sessions: [{ id:"ext", title:"Imported", source:"cli", cwd:"/demo",
+    status:"idle" as const, updatedAt:Math.floor(Date.now()/1000) }] });
+  const readRemoteHistoryPage = vi.fn(async (_:string,{cursor}:{cursor?:string}) => ({
+    turns:[{ turnId:cursor?"first":"last", status:"completed" as const, finalResponse:"find_this",
+      items:[{kind:"message" as const,id:"user",role:"user" as const,text:"find_this question"}] }],
+    nextCursor:cursor ? undefined : "older",
+  }));
+  const f = await fixture({index:true,appServers:new Map([["other",{listRemoteSessions,readRemoteHistoryPage}]])});
+  await f.login();
+  await vi.waitFor(() => expect(readRemoteHistoryPage).toHaveBeenCalledTimes(2));
+  const query = async (q:string,view = "search",scope:Record<string,string> = {}) =>
+    (await f.get("/tasks?"+new URLSearchParams({view,q,...scope}))).json();
+  expect((await query("find_this")).items).toEqual([]);
+  for (const [key,row] of [["prompts","prompt"],["answers","answer"]] as const) {
+    expect((await query("find_this","search",{[key]:"1"})).items).toMatchObject([{match:{row}},{match:{row}}]);
+  }
+  const both = {prompts:"1",answers:"1"};
+  const {items} = await query("find_this","search",both);
+  expect(items.map((row:{match:{turn:string}}) => row.match.turn)).toEqual(["last","last","first","first"]);
+  expect((await query("find_this","",both)).groups[0].items[0].matches).toHaveLength(4);
+  const page = await (await f.get("/task?task="+items[0].id+"&anchor=first")).json();
+  expect(page.turns[0].id).toBe("first");
+  expect(f.store.getSession(items[0].id)).toBeUndefined();
+  const old = { ...f.store.getSession("task-a")!, title:"Dormant", cwd:path.join(f.root,"old-project"),
+    updatedAt:new Date(Date.now()-31*86400000).toISOString() };
+  vi.spyOn(f.store,"listAllSessions").mockReturnValue([old]);
+  for (const q of ["old-project","dormant"]) expect((await query(q)).items).toMatchObject([{id:"task-a"}]);
+  for (const q of ["task-a-remote","test-agent","agentbot-workspace-sessions-"]) expect((await query(q)).items).toEqual([]);
+});
+
+test("task search defaults to names only and filters by calendar days of activity before grouping", async () => {
+  const f = await fixture(); await f.login();
+  const template = f.store.getSession("task-a")!;
+  const sessions = [0,2,3,6,7,29,30].map(age => {
+    const date = new Date();
+    date.setDate(date.getDate()-age);
+    date.setHours(0,0,0,0);
+    return {...template, localSessionId:"internal-"+age, title:"Demo "+age, updatedAt:date.toISOString()};
+  });
+  vi.spyOn(f.store,"listAllSessions").mockReturnValue(sessions);
+  const search = vi.spyOn(f.store,"searchWorkspaceMessages");
+  const query = async (q:string,days:string) => (await f.get("/tasks?"+new URLSearchParams({q,days}))).json();
+  for (const [days,count] of [["",7],["1",1],["3",2],["7",4],["30",6]] as const) {
+    expect((await query("demo",days)).taskCount).toBe(count);
+  }
+  for (const q of ["internal-","task-a-remote","test-agent"]) expect((await query(q,"")).groups).toEqual([]);
+  expect(search).not.toHaveBeenCalled();
+});
+
+test("task search opens configured ACP snapshots read-only without enabling task actions", async () => {
+  const f = await fixture({isAcp:name => name === "test-agent"});
+  await f.login();
+  f.turn("hidden-acp","recorded");
+  expect((await (await f.get("/tasks?q=prompt-recorded&view=search&prompts=1")).json()).items)
+    .toMatchObject([{id:"hidden-acp",external:true,match:{turn:"recorded"}}]);
+  const page = await (await f.get("/task?task=hidden-acp&anchor=recorded")).json();
+  expect(page.task).toMatchObject({id:"hidden-acp",external:true});
+  expect(page.task.codexChat).toBeUndefined();
+  expect(page.turns[0].prompt).toBe("prompt-recorded");
+  expect((await f.post("/task-archive",{task:"hidden-acp"})).status).toBe(404);
+});
+
+test("progressive search emits matching titles without waiting for conversation search", async () => {
+  const f = await fixture(); await f.login();
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const search = f.store.searchWorkspaceMessages.bind(f.store);
+  vi.spyOn(f.store,"searchWorkspaceMessages").mockImplementation(async (...args) => {
+    await wait;
+    return search(...args);
+  });
+  f.store.updateRuntimeSession("task-a",{title:"needle"});
+  const turn = f.turn("task-b","second");
+  turn.finalResponse = "another needle";
+  f.store.saveTurnSnapshot(turn.turnId,"task-b",turn);
+  const recent = { ...f.store.getSession("task-b")!,updatedAt:new Date().toISOString() };
+  const older = { ...f.store.getSession("task-a")!,updatedAt:new Date(Date.now()-86400000).toISOString() };
+  vi.spyOn(f.store,"listAllSessions").mockReturnValue([recent,older]);
+  try {
+    const response = await f.get("/tasks?q=needle&view=search&stream=1&answers=1");
+    expect(response.headers.get("content-type")).toContain("application/x-ndjson");
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    const first = await reader.read();
+    expect(JSON.parse(first.value!)).toMatchObject({type:"results",data:{items:[{id:"task-a"}]}});
+    release();
+    let rest = "";
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      rest += chunk.value;
+    }
+    expect(JSON.parse(rest.trim().split("\n").at(-1)!)).toMatchObject({type:"done",data:{items:[
+      {id:"task-b",match:{row:"answer",turn:"second"}},{id:"task-a"},
+    ]}});
+  } finally { release(); }
+});
+
+test("task search matches visible prompts and final answers on the current branch only", async () => {
+  const f = await fixture(); await f.login();
+  const first = f.turn("task-a", "first");
+  first.prompt = "请查找 Needle%_";
+  first.finalResponse = "这里是最终结论";
+  first.activities.push({kind:"user",id:"steer:workspace:extra",text:"补充问题"});
+  first.progressText = "内部进度";
+  f.store.saveTurnSnapshot(first.turnId,"task-a",first);
+  f.turn("task-a","abandoned","first");
+  const current = f.turn("task-a","active","first","running");
+  current.assistantText = "尚未完成";
+  f.store.saveTurnSnapshot(current.turnId,"task-a",current);
+  const search = async (q: string, params: Record<string, string> = {view:"search"}) =>
+    (await f.get("/tasks?" + new URLSearchParams({q,prompts:"1",answers:"1",...params}))).json();
+  const listing = await search("needle%_", {});
+  expect(listing.groups).toMatchObject([{count:1}]);
+  const project = listing.groups[0].id;
+  expect((await search("needle%_", {project})).items).toMatchObject([
+    {id:"task-a",match:{turn:"first",row:"prompt",excerpt:first.prompt}},
+  ]);
+  expect((await search("补充问题")).items).toMatchObject([{match:{turn:"first",row:"steer:extra"}}]);
+  expect((await search("最终结论")).items).toMatchObject([{id:"task-a",match:{turn:"first",row:"answer",excerpt:first.finalResponse}}]);
+  for (const q of ["内部进度","尚未完成","prompt-abandoned"]) expect((await search(q)).items).toEqual([]);
+  expect((await search("最终结论", {view:"search", archived:"1"})).items).toEqual([]);
+  first.finalResponse = "已修订";
+  f.store.saveTurnSnapshot(first.turnId,"task-a",first);
+  expect((await search("最终结论")).items).toEqual([]);
+  expect((await search("已修订")).items).toMatchObject([{match:{turn:"first",row:"answer"}}]);
+});
+
 test("shows the five latest tasks per project by default without limiting pagination or search", async () => {
   const f = await fixture();
   await f.login();
@@ -3538,6 +3928,11 @@ test("shows the active turn's settings and token usage even when viewing an olde
   f.store.saveTurnSnapshot(running.turnId, "task-a", running);
   expect((await older()).execution).toEqual({ startedAt: running.startedAt, model: "active-model", thinking: "xhigh", tokenUsage: "0 tokens" });
 
+  running.totalTokens = 900;
+  running.outputTokensPerSecond = 42.75;
+  f.store.saveTurnSnapshot(running.turnId, "task-a", running);
+  expect((await older()).execution.outputTokensPerSecond).toBe(42.75);
+
   running.status = "completed";
   f.store.saveTurnSnapshot(running.turnId, "task-a", running);
   f.store.updateRuntimeSession("task-a", { lastTurnStatus: "completed" });
@@ -3565,10 +3960,12 @@ test("multiplexes changes and refocuses in-place; reconnects require resync", as
     live.totalTokens = 1_234;
     live.cachedInputTokens = 8_766;
     live.totalTokensIncludingCache = 10_000;
+    live.outputTokensPerSecond = 39.2;
     f.store.saveTurnSnapshot(live.turnId, "task-a", live);
     state = "";
     while (!state.includes('"tokenUsage"')) state += decoder.decode((await reader.read()).value);
     expect(state).toContain('"tokenUsage":"非缓存 1.2K tokens · 总计 10K tokens"');
+    expect(state).toContain('"outputTokensPerSecond":39.2');
     f.turn("task-b", "live-b", undefined, "running");
     expect((await f.post("/focus", { page, task: "task-b", generation: 2 })).status).toBe(200);
     expect((await f.post("/focus", { page, task: "task-a", generation: 1 })).status).toBe(409);

@@ -63,16 +63,19 @@
           prior ? prior.bins[floor(i*prior.bins.length/n)] : peak*cover);
         this.surfaces.push({el,l,r,y,height,bins,peaks,phase});
       };
-      const selectors='.session-search,.session-composer,.session-message.user,.workspace-terminal-header,.file-toolbar,.session-project>summary,.session-chat-header,.file-tab-strip,.session-task-header,.git-graph-header';
+      const selectors='.session-search,.session-composer,.session-message.user,.workspace-terminal-header,.file-toolbar,.session-recent-tasks,.session-chat-header,.file-tab-strip,.session-task-header,.git-graph-header';
       const targets=[...pet.app.querySelectorAll(selectors)];
       for (const el of new Set(targets.slice(0,12).concat(targets.slice(-28)))) {
         if (inFloatingPanel(el)) continue;
         const b=el.getBoundingClientRect();
         const left=max(0,b.left)+8,right=min(w,b.right)-8;
-        if (b.top<10 || b.top>h || right<=left || !b.height) continue;
-        const hit=sceneryElementAt((left+right)/2,b.top+2);
+        // The recent list keeps its bottom rule even when its resize handle is hidden.
+        const bottomRule=el.classList.contains('session-recent-tasks');
+        const y=bottomRule ? b.bottom-1 : b.top+1;
+        if (y<12 || y>h || right<=left || !b.height) continue;
+        const hit=sceneryElementAt((left+right)/2,bottomRule ? y : y+1);
         if (hit && !el.contains(hit) && !hit.contains(el)) continue;
-        add(el,left,right,b.top+1,el===pet.session.composer?9:4.8);
+        add(el,left,right,y,el===pet.session.composer?9:4.8);
       }
       add(null,0,w,h,15);
       this.surfaces.sort((a,b)=>a.y-b.y);

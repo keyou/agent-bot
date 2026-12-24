@@ -3,6 +3,12 @@
   const tau = Math.PI*2, navy = '#0b203c', ink = '#102945', ice = '#69fcff', teal = '#00bad0';
   const {sin,cos,abs,max} = Math;
   class PetRig {
+    static beginOverlayFrame({canvas,ctx,w,h}) {
+      // A restored 2D context loses its transform even if the viewport never resized.
+      ctx.setTransform(canvas.width/w,0,0,canvas.height/h,0,0);
+      ctx.lineJoin=ctx.lineCap='round';
+      ctx.clearRect(0,0,w,h);
+    }
     static wateringCan(beat) {
       const tilt=sin(Math.PI*beat);
       return {x:112,y:161-12*tilt,angle:.56*tilt};

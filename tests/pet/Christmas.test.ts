@@ -118,7 +118,10 @@ test("关闭装扮立即停工，跨任务、重启保留已装部分，重开�
   let store = new PetStore(dir, at, () => at);
   try {
     const s = store.profile.life;
-    expect(store.profile.prefs.showDecorations).toBe(true);
+    expect(store.profile.prefs.showDecorations).toBe(false);
+    expect(describe(s, at).christmas?.decorations).toBeUndefined();
+    expect(s.decorations?.paused).toBe(at);
+    store.updateSettings({ showDecorations: true });
     for (let i=0; i<288 && (s.christmas?.install !== 2 || s.action !== "christmas"); i++) {
       at += 5 * minute;
       advance(s, at);
