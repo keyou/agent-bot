@@ -8,7 +8,7 @@ export function migrateCloudDatabase(db: Database.Database): void {
   try { db.transaction(() => {
     db.exec("CREATE TABLE IF NOT EXISTS cloud_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
     const current = (db.prepare("SELECT MAX(version) AS version FROM cloud_migrations").get() as { version: number | null }).version ?? 0;
-    if (current > 10) throw new Error("This cloud database requires a newer Agent Bot version.");
+    if (current > 11) throw new Error("This cloud database requires a newer Agent Bot version.");
     if (current < 1) { db.exec(`
       CREATE TABLE IF NOT EXISTS cloud_accounts (
         id TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(issuer, subject)
@@ -173,6 +173,43 @@ export function migrateCloudDatabase(db: Database.Database): void {
         PRIMARY KEY(session_hash, origin)
       )`);
       db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (10, ?)").run(Date.now());
+    }
+    if (current < 11) {
+      db.exec(`
+        CREATE TABLE wishes (
+          id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+          title TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL,
+          stage TEXT NOT NULL DEFAULT 'fresh', version TEXT NOT NULL DEFAULT '', completed INTEGER,
+          changed INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX wishes_owner ON wishes(owner, hidden, unread);
+        CREATE INDEX wishes_recent ON wishes(hidden, stage, created DESC);
+        CREATE TABLE wish_images (
+          wish TEXT NOT NULL REFERENCES wishes(id) ON DELETE CASCADE, position INTEGER NOT NULL,
+          jpeg BLOB NOT NULL, thumbnail BLOB NOT NULL, PRIMARY KEY(wish, position)
+        );
+        CREATE TABLE wish_votes (
+          wish TEXT NOT NULL REFERENCES wishes(id) ON DELETE CASCADE,
+          account TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+          value INTEGER NOT NULL CHECK (value IN (-1,1)), PRIMARY KEY(wish,account)
+        );
+        CREATE TABLE wish_replies (
+          id TEXT PRIMARY KEY, wish TEXT NOT NULL REFERENCES wishes(id) ON DELETE CASCADE,
+          text TEXT NOT NULL, created INTEGER NOT NULL, edited INTEGER
+        );
+        CREATE INDEX wish_replies_recent ON wish_replies(wish,created DESC);
+        CREATE TABLE wish_comments (
+          id TEXT PRIMARY KEY, wish TEXT NOT NULL REFERENCES wishes(id) ON DELETE CASCADE,
+          account TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+          body TEXT NOT NULL, created INTEGER NOT NULL
+        );
+        CREATE INDEX wish_comments_recent ON wish_comments(wish,created DESC,id DESC);
+        CREATE TABLE wish_comment_images (
+          comment TEXT NOT NULL REFERENCES wish_comments(id) ON DELETE CASCADE, position INTEGER NOT NULL,
+          jpeg BLOB NOT NULL, thumbnail BLOB NOT NULL, PRIMARY KEY(comment,position)
+        );
+      `);
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (11, ?)").run(Date.now());
     }
     if ((db.pragma("foreign_key_check") as unknown[]).length) throw new Error("Cloud database migration would break account references.");
   }).immediate(); } finally { db.pragma("foreign_keys = " + (foreignKeys ? "ON" : "OFF")); }

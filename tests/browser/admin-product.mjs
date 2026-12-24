@@ -150,6 +150,26 @@ try {
   await page.locator('#refresh-invited').click(); await page.locator('#invited-count').getByText('已成功邀请 3 人', { exact: true }).waitFor();
   assert.equal(await page.locator('#invited-users li').count(), 3);
   for (const width of [1280, 390]) { await page.setViewportSize({ width, height: 900 }); await page.locator('#invited-users').scrollIntoViewIfNeeded(); await capture(page, 'invited-users', width); }
+  if (!external) {
+    const image = await sharp({ create: { width: 48, height: 30, channels: 3, background: '#009975' } }).jpeg().toBuffer();
+    await cloud.store.wishes.request({op:'create', title:'<b>登录后无法加载项目</b>', body:'', images:['data:image/jpeg;base64,'+image.toString('base64')]},session.accountId);
+    await a.locator('[data-tab=wishes]').click();
+    await a.getByText('<b>登录后无法加载项目</b>', { exact: true }).waitFor();
+    const gallery = a.locator('.wishes-gallery');
+    assert.equal(await gallery.locator('img').count(), 0);
+    await gallery.locator('summary').click();
+    assert.equal(await gallery.locator('img').evaluate(async img => { await img.decode(); return img.naturalWidth; }), 48);
+    await a.locator('.wish-editor > summary').click();
+    await a.getByLabel('愿望进度').selectOption('plan');
+    await a.locator('.wish-editor textarea').fill('好的，我们会跟进。');
+    for (const width of [1280, 390]) {
+      await a.setViewportSize({width,height:900});
+      assert(await a.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await capture(a, 'wishes', width);
+    }
+    await a.locator('.wish-editor').getByRole('button',{name:'保存',exact:true}).click();
+    await a.locator('#rows .badge').getByText('安排上了',{exact:true}).waitFor();
+  }
   const registeredUserRow = a.locator('#rows .row').filter({ hasText: session.accountId });
   await a.locator('[data-tab=users]').click(); await a.locator('#search').fill(session.accountId); await a.locator('#search-form button').click(); await registeredUserRow.getByText('更新后的用户名', { exact: true }).waitFor();
   for (const width of [1280, 390]) await capture(a, 'users', width);

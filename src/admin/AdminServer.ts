@@ -61,12 +61,19 @@ export class AdminServer {
       if (method !== "GET") requireCsrf(request, this.origin, token);
       if (route === "/api/logout" && method === "POST") { this.store.revokeSession(token); this.store.audit("logout", session.adminId); response.setHeader("Set-Cookie", this.cookie("", 0)); json(response, 200, { signedOut: true }); return; }
       const target = route.slice("/api/manage".length) + url.search;
-      const read = /^\/api\/manage\/(status|users|devices|invitations|audit)$/u.test(route);
-      const write = /^\/api\/manage\/(policy|restart|invitations|users\/[a-f0-9-]{36}\/(status|sessions|email)|devices\/[a-f0-9-]{36}\/revoke|invitations\/[a-f0-9-]{36}\/(revoke|link))$/u.test(route);
+      const wishImage = /^\/api\/manage\/wishes\/[a-f0-9-]{36}\/[0-2]$/u.test(route);
+      const read = wishImage || /^\/api\/manage\/(status|users|devices|invitations|audit|wishes)$/u.test(route);
+      const write = /^\/api\/manage\/(policy|restart|wishes\/[a-f0-9-]{36}|invitations|users\/[a-f0-9-]{36}\/(status|sessions|email)|devices\/[a-f0-9-]{36}\/revoke|invitations\/[a-f0-9-]{36}\/(revoke|link))$/u.test(route);
       if (!(method === "GET" && read) && !(method === "POST" && write)) throw new HttpError(404, "Unknown admin operation.");
       if (method === "POST" && Date.now() - session.authenticatedAt > 15 * 60_000) throw new HttpError(428, "敏感操作需要重新登录并验证动态码。");
       this.limits.consume("requests:" + session.adminId, 120);
       const result = await this.cloud!.request(session.adminId, method!, target, method === "POST" ? await readJson(request, 8192) : undefined);
+      if (wishImage && result.status === 200) {
+        const data = z.object({ jpeg: z.string() }).parse(result.value);
+        response.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+          "Cross-Origin-Resource-Policy": "same-origin" });
+        response.end(Buffer.from(data.jpeg, "base64")); return;
+      }
       json(response, result.status, result.value); return;
     }
     if (method !== "GET" && method !== "HEAD") throw new HttpError(405, "Method not allowed.");

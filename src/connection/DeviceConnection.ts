@@ -3,7 +3,7 @@ import { cloudServerOrigin } from "../config/connection.js";
 import { DeviceClient, type DeviceClientOptions } from "./DeviceClient.js";
 import { enrollDevice, type DeviceLoginResult } from "./DeviceEnrollment.js";
 import { logoutDevice } from "./DeviceLogout.js";
-
+import { guestWishRequest, type WishRequest } from "../protocol/WorkspaceWishes.js";
 /** A running Profile can change registrations. Each relay client owns one login and its retries. */
 export class DeviceConnection {
   private client?: DeviceClient;
@@ -53,6 +53,19 @@ export class DeviceConnection {
     return url;
   }
 
+  async wishes(input: WishRequest, owner: AbortSignal, accountId?: string): Promise<{ status: number; data?: unknown }> {
+    const signal = AbortSignal.any([owner, AbortSignal.timeout(45_000)]);
+    if (this.closed || this.signingOut) return { status: 403 };
+    if (this.client?.registeredDeviceId) return this.client.wishes(input, signal, accountId);
+    if (accountId || !guestWishRequest(input)) return { status: 403 };
+    const origin = cloudServerOrigin(this.options.server, this.options.development);
+    const response = await fetch(origin + "/api/wishes/public", {
+      method: "POST", redirect: "error", signal, headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    if (!response.ok) { await response.body?.cancel(); return { status: response.status }; }
+    return { status: 200, data: await response.json() };
+  }
   async logout(): Promise<void> {
     await this.pending;
     if (this.signingOut) return this.signingOut;

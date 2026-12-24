@@ -9,9 +9,10 @@ import { MultiplexPeer } from "../protocol/MultiplexPeer.js";
 import { RtcHost } from "./RtcHost.js";
 import type { RemoteRequestRegistry } from "./RemoteRequestRegistry.js";
 import { DEVICE_LEASE_MS, MAX_FRAME_BYTES, WORKSPACE_PROTOCOL_VERSION } from "../protocol/WorkspaceProtocol.js";
-import { requireSecureUrl } from "../cloud/HttpSecurity.js";
+import { requireSecureUrl } from "../protocol/HttpSecurity.js";
 import { CLOUD_CHALLENGE_HEADER, clientNonce, serverProofSchema, verifyCloud } from "../protocol/CloudIdentity.js";
-import { resolveDeviceServer } from "./DeviceStatus.js";
+import { deviceChallenge, resolveDeviceServer, VerificationHttpError } from "./DeviceStatus.js";
+import type { WishRequest } from "../protocol/WorkspaceWishes.js";
 import { isDeviceCredentialInvalidated, type DeviceDisplayProfile } from "../protocol/DeviceStatusProtocol.js";
 import { reconnectDelay, retryAfterMs } from '../protocol/RetryPolicy.js';
 
@@ -42,6 +43,7 @@ export class DeviceClient {
   private serverDelay = 0;
   private workspaceEntry?: string;
   private registration?: string;
+  private identity?: Awaited<ReturnType<DeviceCredentialStore["load"]>>;
   private profile?: DeviceDisplayProfile & { origin: string };
   constructor(private readonly options: DeviceClientOptions) {}
   get registeredDeviceId(): string | undefined {
@@ -59,12 +61,36 @@ export class DeviceClient {
     if (identity.credential.profileId !== this.options.profileId) throw new Error("This device registration belongs to another Profile.");
     requireSecureUrl(identity.credential.origin, this.options.development);
     this.registration = identity.credential.deviceId;
+    this.identity = identity;
     this.profile = { origin: identity.credential.origin, name: login?.deviceId === this.registration ? login.accountName : "在线用户" };
     // Startup cards can precede the relay handshake. Reconnecting does not sign the device out.
     if (identity.credential.server.origins.includes(identity.credential.origin)) {
       this.workspaceEntry = deviceWorkspaceUrl(identity.credential);
     }
     this.running = this.run(identity.credential, identity.key).catch(error => { if (!this.abort.signal.aborted) this.options.onError?.(error); });
+  }
+  async wishes(request: WishRequest, owner: AbortSignal, accountId?: string) {
+    if (!this.identity || !this.registeredDeviceId) return { status: 403 };
+    const { credential, key } = this.identity;
+    const { origin, server, deviceId, publicKey, profileId } = credential;
+    if (accountId && accountId !== credential.accountId) return { status: 403 };
+    const signal = AbortSignal.any([owner, this.abort.signal]);
+    const challenge = await deviceChallenge(origin, publicKey, signal, server, this.options.development).catch(error => {
+      if (error instanceof VerificationHttpError && error.status === 429) return null;
+      throw error;
+    });
+    if (!challenge) return { status: 429 };
+    const { nonce, serverNow } = challenge;
+    const url = origin + "/auth/device/wishes";
+    const proof = await signDeviceProof(key, url, deviceId, nonce, serverNow());
+    if (!this.registeredDeviceId) return { status: 403 };
+    const response = await fetch(url, {
+      method: "POST", redirect: "error", signal, headers: { "content-type": "application/json" },
+      body: JSON.stringify({ publicKey, deviceId, profileId, accountId: credential.accountId, nonce, proof, request }),
+    });
+    if (!response.ok) { await response.body?.cancel(); return { status: response.status }; }
+    const result = await response.json() as { nonce?: string; result?: unknown };
+    return result.nonce === nonce && result.result ? { status: 200, data: result.result } : { status: 502 };
   }
   private async run(credential: DeviceCredential, key: Awaited<ReturnType<typeof importJWK>>): Promise<void> {
     let failures = 0;
@@ -86,6 +112,7 @@ export class DeviceClient {
         if (verification.status === "valid" && server && serverNow) {
           credential = await this.options.credentials.rememberServer(credential, origin, server);
           if (this.abort.signal.aborted) return;
+          this.identity = { credential, key };
           this.workspaceEntry = deviceWorkspaceUrl(credential);
           this.profile = { name: "在线用户", ...(account ?? this.profile), origin: credential.origin };
           // HTTPS can work even while a proxy blocks the WebSocket upgrade.

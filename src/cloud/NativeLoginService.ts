@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { wishRequestSchema } from "../protocol/WorkspaceWishes.js";
 import { CloudStore, opaqueToken, tokenHash } from "./CloudStore.js";
 import { HttpError, secureEqual } from "./HttpSecurity.js";
 import { DEVICE_PROOF_REPLAY_TTL_MS, devicePublicKeySchema, validateDeviceKey, verifyDeviceProof } from "./DeviceProof.js";
@@ -48,8 +49,10 @@ export class NativeLoginService {
       const result = this.store.nativeLogins.create({ ...data, publicKey: JSON.stringify(key), thumbprint });
       return { ...result, verificationUri: this.origin + "/?login=" + result.requestId };
     }
-    if (route === "status") {
-      const data = deviceStatusRequestSchema.parse(input), { key, thumbprint } = await validateDeviceKey(data.publicKey);
+    if (route === "status" || route === "wishes") {
+      const data = route === "wishes" ? deviceStatusRequestSchema.extend({ request: z.unknown() }).parse(input)
+        : deviceStatusRequestSchema.parse(input);
+      const { key, thumbprint } = await validateDeviceKey(data.publicKey);
       const challenge = this.challenges.get(data.nonce); this.challenges.delete(data.nonce);
       if (!challenge || challenge.thumbprint !== thumbprint || challenge.expiresAt <= Date.now()) throw new HttpError(401, "Device status challenge rejected.");
       await this.proof(data.proof, key, route, data.deviceId, data.nonce);
@@ -60,6 +63,13 @@ export class NativeLoginService {
       else if (device.revokedAt !== null) status = "revoked";
       else if (!this.store.accounts.active(device.accountId)) status = "account_disabled";
       else status = "valid";
+      if (route === "wishes") {
+        if (status !== "valid") throw new HttpError(403, "Device is not authorized.");
+        const request = wishRequestSchema.parse("request" in data ? data.request : undefined);
+        const result = await this.store.wishes.request(request, data.accountId, () =>
+          this.store.device(data.deviceId)?.revokedAt === null && this.store.accounts.active(data.accountId));
+        return { result, nonce: data.nonce };
+      }
       const response = { status, deviceId: data.deviceId, accountId: data.accountId, profileId: data.profileId, nonce: data.nonce };
       // Older clients strictly validate the status envelope. Only disclose display fields on explicit opt-in.
       if (status !== "valid" || !options.includeProfile) return response;

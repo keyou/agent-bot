@@ -14,6 +14,7 @@ import { PasswordAccounts, accountsSettingsSchema, type AccountsSettings } from 
 import { DeviceRelayHub } from "./DeviceRelayHub.js";
 import { WORKSPACE_PROTOCOL_VERSION } from "../protocol/WorkspaceProtocol.js";
 import { DEVICE_PROFILE_HEADER } from "../protocol/DeviceStatusProtocol.js";
+import { WISH_BODY_LIMIT, wishRequestSchema } from "../protocol/WorkspaceWishes.js";
 import { CLOUD_TIME_HEADER } from "../protocol/CloudIdentity.js";
 import { WORKSPACE_UPLOAD_TIMEOUT_MS } from "../protocol/WorkspaceAttachments.js";
 import { iceServers, iceConfigurationSchema, type IceConfiguration } from "./IceConfiguration.js";
@@ -210,13 +211,22 @@ export class CloudServer {
       await this.sessions.signIn(request, response, result.accountId, method, (value, expiry, account) => this.relay.revokeSession(value, expiry, account), result.validate);
       json(response, 200, { authenticated: true, recoveryCode: result.recoveryCode }); return;
     }
-    const deviceLogin = /^\/auth\/device\/(challenge|start|poll|cancel|exchange|complete|revoke|status)$/u.exec(route);
+    if (route === "/api/wishes/public" && request.method === "POST") {
+      this.limit(request, "public-wishes", 120);
+      const input = wishRequestSchema.parse(await readJson(request, 4096));
+      json(response, 200, await this.store.wishes.request(input)); return;
+    }
+    const deviceLogin = /^\/auth\/device\/(challenge|start|poll|cancel|exchange|complete|revoke|status|wishes)$/u.exec(route);
     if (deviceLogin) {
       if (request.method !== "POST" || request.headers.origin) throw new HttpError(403, "Use the native AgentBot login client.");
-      this.limit(request, deviceLogin[1] === "poll" ? "device-login-poll" : "device-login", deviceLogin[1] === "poll" ? 600 : 60);
+      // Each signed wish request also needs a challenge. Do not consume the login/revoke budget for it.
+      if (deviceLogin[1] === "challenge") this.limit(request, "device-challenge", 120);
+      else if (deviceLogin[1] === "wishes") this.limit(request, "device-wishes", 120);
+      else this.limit(request, deviceLogin[1] === "poll" ? "device-login-poll" : "device-login", deviceLogin[1] === "poll" ? 600 : 60);
       const release = this.handshakes.acquire();
       try {
-        json(response, 200, await nativeLogin.client(deviceLogin[1]!, await readJson(request), {
+        const input = await readJson(request, deviceLogin[1] === "wishes" ? WISH_BODY_LIMIT : undefined);
+        json(response, 200, await nativeLogin.client(deviceLogin[1]!, input, {
           includeProfile: request.headers[DEVICE_PROFILE_HEADER] === "1",
           includeTime: request.headers[CLOUD_TIME_HEADER] === "1",
         }));

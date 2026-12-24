@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -61,6 +62,21 @@ test("independent admin service enforces MFA, sessions, CSRF and signed cloud ma
     expect((await post(origin, "/auth/accounts/register", { ...account, email: "another@qq.com", invitation: invite.code })).status).toBe(200);
     const users = await (await fetch(adminOrigin + "/api/manage/users", { headers })).json() as { items: Array<{ id: string; name: string; email: string }> };
     expect(users.items).toHaveLength(3); const id = users.items.find(user => user.email === account.email)!.id;
+    const bytes = await sharp({ create: { width: 32,height: 32,channels: 3,background: "blue" } }).jpeg().toBuffer();
+    await cloud.store.wishes.request({ op:"create", title:"Test wish",body:"",images:["data:image/jpeg;base64,"+bytes.toString("base64")] },id);
+    const wall = adminOrigin + "/api/manage/wishes";
+    expect((await fetch(wall)).status).toBe(401);
+    const wishes = await (await fetch(wall, { headers })).json() as { items: Array<{ id: string }> };
+    expect(wishes.items).toMatchObject([{ title:"Test wish", imageCount:1, accountId:id }]);
+    const url = wall + "/" + wishes.items[0]!.id;
+    const action = { op:"update", stage:"done", version:"v1", reply:"已实现。" };
+    expect((await post(adminOrigin,new URL(url).pathname,action,{Cookie:cookie})).status).toBe(403);
+    expect((await post(adminOrigin,new URL(url).pathname,action,headers)).status).toBe(200);
+    const image = url + "/0";
+    expect((await fetch(image, { headers: { Cookie: userCookie } })).status).toBe(401);
+    const attachment = await fetch(image, { headers });
+    expect(attachment.headers.get("content-type")).toBe("image/jpeg");
+    expect((await sharp(Buffer.from(await attachment.arrayBuffer())).metadata()).width).toBe(32);
     expect((await post(adminOrigin, "/api/manage/users/" + id + "/status", { disabled: true }, headers)).status).toBe(200);
     expect((await (await fetch(origin + "/auth/session", { headers: { Cookie: userCookie } })).json() as { authenticated: boolean }).authenticated).toBe(false);
     expect((await post(origin, "/auth/accounts/login", account)).status).toBe(401);

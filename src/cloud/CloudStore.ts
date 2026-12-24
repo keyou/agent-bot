@@ -1,4 +1,5 @@
 import { migrateCloudDatabase } from "./migrations.js";
+import { WishStore } from "./WishStore.js";
 import Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,6 +34,7 @@ export class CloudStore {
   private readonly db: Database.Database;
   readonly nativeLogins: NativeLoginStore;
   readonly accounts: AccountRegistry;
+  readonly wishes: WishStore;
   private readonly invitationCodes: InvitationCodeVault;
   constructor(filename: string) {
     if (filename !== ":memory:") {
@@ -50,6 +52,7 @@ export class CloudStore {
     } catch (error) { this.db.close(); throw error; }
     this.nativeLogins = new NativeLoginStore(this.db);
     this.accounts = new AccountRegistry(this.db, this.invitationCodes);
+    this.wishes = new WishStore(this.db);
   }
   close(): void { this.db.close(); this.invitationCodes.close(); }
   accountById(id: string): CloudAccount | undefined {

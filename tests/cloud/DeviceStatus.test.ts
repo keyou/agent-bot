@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { afterEach, expect, test, vi } from "vitest";
+import sharp from "sharp";
 import { calculateJwkThumbprint, importJWK } from "jose";
 import { CloudServer } from "../../src/cloud/CloudServer.js";
 import { csrfToken } from "../../src/cloud/HttpSecurity.js";
@@ -56,6 +57,32 @@ async function fixture(multiple = false) {
   return { root, origin, cloud, stop, account, session, device, credentials, identity, key, post, statusInput };
 }
 
+test("the wish wall signs device requests and rejects invalid images, revoked devices and foreign accounts", async () => {
+  const f = await fixture();
+  const host = new DeviceConnection({ credentials: f.credentials, profileId: f.device.profileId,
+    target: new URL("http://127.0.0.1:1"), basePath: "", registry: new RemoteRequestRegistry(), development: true });
+  cleanup.push(() => host.close());
+  await host.reload();
+  const image = await sharp({ create: { width: 48, height: 32, channels: 3, background: "red" } }).jpeg().toBuffer();
+  const input = { op:"create" as const, title:"A wish", body:"", images:Array(3).fill("data:image/jpeg;base64," + image.toString("base64")) as string[] };
+  const signal = AbortSignal.timeout(10000);
+  expect((await f.post("wishes", { ...await f.statusInput(), request:input })).status).toBe(401);
+  expect((await host.wishes(input, signal, "different-account")).status).toBe(403);
+  expect((await host.wishes({ ...input, images: ["data:image/jpeg;base64,/9j/"] }, signal)).status).toBe(400);
+  const result=await host.wishes(input,signal);
+  expect(result.status).toBe(200);
+  const id=(result.data as {id:string}).id;
+  const comment = {op:"comment" as const,id,body:"  ",images:input.images};
+  expect((await host.wishes({...comment,images:[]},signal)).status).toBe(400);
+  expect((await host.wishes({...comment,images:[...input.images,input.images[0]!]},signal)).status).toBe(400);
+  expect(await host.wishes(comment,signal)).toMatchObject({status:200,data:{total:1,items:[{body:"",thumbnails:expect.any(Array)}]}});
+  vi.spyOn(globalThis,"fetch").mockResolvedValueOnce(new Response(null,{status:429}));
+  expect((await host.wishes({op:"detail",id},signal)).status).toBe(429);
+  f.cloud.store.prune(Date.now()+91*86400_000);
+  expect(f.cloud.store.wishes.image(id,2)).toBeInstanceOf(Buffer);
+  f.cloud.store.revokeDevice(f.device.id,f.account.id);
+  expect((await host.wishes(input,signal)).status).toBe(403);
+});
 test("challenges prefer signed server time, advance monotonically and support the legacy Date header", async () => {
   const f = await fixture();
   const legacyTime = Date.parse("2020-01-01T00:00:00Z");

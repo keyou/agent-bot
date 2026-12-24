@@ -38,6 +38,18 @@ export class CloudManagementServer {
     if (method === "GET" && url.pathname === "/status") {
       json(response, 200, { status: "ready", startedAt: this.startedAt, uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000), ...this.relay.metrics(), policy: this.store.accounts.policy(), canRestart: this.settings.allowRestart && !!this.restart, origin: this.origin }); return;
     }
+    const image = /^\/wishes\/([a-f0-9-]{36})\/([0-2])$/u.exec(url.pathname);
+    if (method === "GET" && image) {
+      const jpeg = this.store.wishes.image(image[1]!, Number(image[2]), true);
+      json(response, 200, { jpeg: jpeg.toString("base64") }); return;
+    }
+    if (method === "GET" && url.pathname === "/wishes") {
+      json(response, 200, this.store.wishes.adminList(url.searchParams)); return;
+    }
+    const wish = /^\/wishes\/([a-f0-9-]{36})$/u.exec(url.pathname);
+    if (method === "POST" && wish) {
+      json(response, 200, this.store.wishes.moderate(wish[1]!, body, actor)); return;
+    }
     const listing = /^\/(users|devices|invitations|audit)$/u.exec(url.pathname);
     if (method === "GET" && listing) {
       const offset = z.coerce.number().int().min(0).max(10_000_000).parse(url.searchParams.get("offset") ?? 0), search = z.string().max(200).parse(url.searchParams.get("search") ?? "");

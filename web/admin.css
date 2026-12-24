@@ -51,6 +51,14 @@ nav button[aria-selected=true] { color:var(--accent); border-color:currentColor;
 .details { min-width:0; overflow-wrap:anywhere }
 .row strong { font-size:15px }
 .row small { display:block }
+.wish-message { white-space:pre-wrap; margin:8px 0 0 }
+.wishes-gallery summary, .wish-editor summary { cursor:pointer; color:var(--accent); margin:8px 0 }
+.wishes-gallery img { width:112px; height:82px; object-fit:contain; border-radius:6px; border:1px solid var(--line); margin:0 8px 4px 0 }
+.wish-editor { max-width:620px }
+.wish-editor :is(input,textarea,select),#search-form select { max-width:100%; font:inherit; background:var(--panel); color:inherit; border:1px solid var(--line); border-radius:5px; padding:7px; margin:4px 0 }
+.wish-editor textarea { display:block; width:100%; resize:vertical; min-height:86px }
+.wish-editor .actions { margin:6px 0 14px }
+#search-form { flex-wrap:wrap; max-width:100% }
 .actions { flex-wrap:wrap }
 .badge { display:inline-block; padding:1px 7px; color:var(--connected-color); background:color-mix(in srgb,currentColor 9%,transparent); font-size:12px; border-radius:4px; margin-left:9px }
 .badge.off { color:var(--danger) }
