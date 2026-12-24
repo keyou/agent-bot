@@ -15,6 +15,7 @@ export interface SupervisorDiagnosticsPaths {
 
 export interface WorkerCrashContext {
   workerPid?: number;
+  nativeDump?: string;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   startedAt: string;
@@ -148,6 +149,7 @@ export class SupervisorDiagnostics {
       this.writeEvent("crash_context_saved", {
         crashPath,
         lastCrashPath: this.paths.lastCrashPath,
+        nativeDump: record.nativeDump,
         diagnosticReports: record.diagnosticReports,
       });
       return record;

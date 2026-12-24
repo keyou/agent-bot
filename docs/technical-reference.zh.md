@@ -215,7 +215,7 @@ Turn Preview 复用 highlight.js，在服务端高亮显式标注语言的 Markd
 
 输入附件路径分别保存在 `TurnViewState.promptImagePaths` 和用户活动的 `localImagePaths` 可选字段中，不混入受长度限制的文字。待启动轮次转为正式轮次、追加及重试、排队启动和快照恢复都会保留路径。Preview 通过现有签名文件服务加 `raw=1` 加载图片，文件缺失则显示占位提示。新增 JSON 字段不需要数据库迁移，也不会自动回填缺少路径的历史用户活动。
 
-Turn Preview 支持在 Prompt、Commentary 和回答的 Markdown 中使用 `mermaid`、`flowchart` 代码块。Markdown 文件预览复用相同的渲染器、切换控件、尺寸规则和安全策略，整份文件的代码视图及原始内容/下载保持不变。文件更新保留匹配图表的节点、模式、尺寸和滚动位置，仅重新渲染变化的源码。浏览器按需从同源 `/assets/mermaid.js` 加载锁定版本的 Mermaid（支持 `fileViewer.publicBaseUrl` 路径前缀），不依赖 CDN。严格模式禁用 HTML 标签和交互回调；拒绝 frontmatter、配置指令和超过 50,000 字符的源码，最多 500 条边。生成的 SVG 还会移除可执行元素和外部链接，保留现有 CSP。图表块默认预览并按宽度适配，SSE 更新保留手动模式、「适应 / 原大」选择和未变化的 SVG；加载或渲染失败时显示转义后的源码。SVG 宽度不超过 viewBox 原宽度和容器宽度，保持比例且不放大小图。窄屏或触摸设备的预览高度最多为 480 px 或 55 svh（回退为 55 vh），长图纵向滚动；原大恢复 viewBox 宽度并在块内滚动，切回适应时重置块内滚动位置。CSS 自动适应横竖屏切换，无需重新渲染 Mermaid。普通代码块和工具输出保持不变。
+Turn Preview 支持在 Prompt、Commentary 和回答的 Markdown 中使用 `mermaid`、`flowchart` 代码块。Markdown 文件预览复用相同的渲染器、切换控件、尺寸规则和安全策略，整份文件的代码视图及原始内容/下载保持不变。文件更新保留匹配图表的节点、模式、尺寸和滚动位置，仅重新渲染变化的源码。浏览器按需从同源 `/assets/mermaid.js` 加载锁定版本的 Mermaid（支持 `fileViewer.publicBaseUrl` 路径前缀），不依赖 CDN。严格模式禁用 HTML 标签和交互回调；拒绝 frontmatter、配置指令和超过 50,000 字符的源码，最多 500 条边。生成的 SVG 还会移除可执行元素和外部链接，保留现有 CSP。图表块默认预览并按宽度适配，SSE 更新保留所选模式、缩放比例和未变化的 SVG。加载或渲染失败时显示转义后的源码。100% 对应 viewBox 原宽度和容器宽度中的较小值。每张图可围绕可见区域中心独立缩放至 25%–400%，点击百分比可恢复到 100% 并重置图内滚动位置。窄屏或触摸设备的预览高度最多为 480 px 或 55 svh（回退为 55 vh），长图可在图表内滚动。CSS 自动适应横竖屏切换，无需重新渲染 Mermaid。普通代码块和工具输出保持不变。
 
 HTML 文本文件（`.html`、`.htm`，不区分大小写）支持预览与代码模式。预览 iframe 使用带 `render=html` 的签名文件 URL，按检测到的编码流式加载完整原文，并携带文件版本参数用于实时刷新。iframe 与响应 CSP 都使用 `sandbox allow-scripts`，不授予 `allow-same-origin`；直接打开渲染 URL 时，响应级沙箱仍生效。允许内联脚本、样式及 data/blob 嵌入媒体，不开放外部或本地资源加载、网络请求、表单、弹窗和顶层跳转。外层页面保持原有脚本限制，原始文件与下载响应不变。源码仍经过转义、按需高亮，限制为开头 2 MiB，并支持 `#L<n>` 行号定位。
 
@@ -269,6 +269,14 @@ Git 不经过 Shell，Windows 隐藏控制台，使用单文件 literal pathspec
 浏览器 xterm 通过 Client SDK 使用 WebSocket 或 WebRTC 中的显式消息帧，只有授权连接才能启动 PTY。cwd、命令来源和管理卡路由来自服务端记录。输入绝不自动重放；刷新恢复原会话及输出，历史输出恢复期间禁止终端查询回写。后台空闲/断线各 30 分钟、绝对八小时的限制保留。安全重启等待活动命令，服务重启后旧 PTY 不可恢复。设置 terminal.enabled: false 可禁用。
 
 Workspace 不依赖飞书账号。OIDC 登录、DPAPI/文件权限保护的设备密钥、SQLite 迁移、连接撤销及 TURN 部署详见 [Workspace 部署与架构](workspace-deployment.md)。
+
+## Workspace 交互性能
+
+在复现问题的标签页打开浏览器控制台，运行 `console.table(agentBotPerformance.recent('switch'))`，或将 `switch` 改为 `resize`。当前页面仅在内存中保留最近 64 条记录，不含任务名或消息，不上传，刷新即清空。跨后台的样本会丢弃。时间单位为毫秒。
+
+- 切换：比较 `result=ok` 的 `dwellMs`（上一任务可见后停留时间）、`previousTurns`、`loadingOlder` 和 `cached`。`firstPaintMs` 是点击到首次显示的估计时间，`totalMs` 等到最新内容渲染后的第一帧，不含后续预读。初次打开标记为 `initial`。
+- 请求：`requestMs` 分为等待响应头 `waitHeadersMs` 和接收、解析正文 `bodyMs`。设备端的 `serverMs` 已包含在请求内，不要重复相加。`renderMs` 是收到数据后的同步界面工作，不是完整绘制时间。
+- 拖动：`panel` 区分任务、聊天和文件列表分隔条。`over33`、`over50` 统计超过 33.3、50 毫秒的更新帧，`maxFrameMs` 是最长帧间隔。`maxInputWaitMs`、`maxApplyMs`、`releaseMs` 分别反映最长输入等待、最长同步调整和松手后画面更新耗时。静止时不采帧。
 
 ## Agent Runtime
 
@@ -325,7 +333,7 @@ Fork 从未绑定过 Agent Bot 的任务前，Agent Bot 会先读取不含 Turns
 
 `/status` 使用 `itemsView: "summary"` 分页调用 `thread/turns/list`，得到准确的 App Server Turn 总数；该指标不会加载历史工具输出。Codex rollout 的磁盘占用通过 App Server 返回的非稳定字段 `Thread.path` 直接查询文件元数据。任一指标读取失败时，状态命令会退回 Agent Bot 本地已知轮次或显示未知磁盘大小，不会整体失败。已加载的 Codex 会话在状态读取后缓存准确轮次，并跟踪之后启动的新 Turn。上下文压缩活动复用该缓存，轮次缺失时使用 Agent Bot 本地任务图兜底，并直接查询 rollout 文件大小，因此压缩处理期间不会读取任务历史。
 
-成功完成的思考卡片包含 `Reset` 操作，其作用提示紧跟在按钮下方。`/turns` 卡片把相同的作用提示放在最上方，按需从 App Server 刷新当前任务的已完成 turn，并在不覆盖 Agent Bot 富内容快照的前提下补齐缺失的本地索引，随后按时间倒序展示，每页 10 条。远端刷新会短暂缓存，卡片翻页不会重复读取同一份完整历史；刷新失败时仍使用已有本地记录。每次 `turn_started` 都会把前一个已完成 turn 保存为父节点；现有任务会结合快照时间和 `session_reset_to_turn` 审计记录回填，因此历史 Reset 后的第一轮会指向所选 turn，而不是时间上相邻的废弃路径。渲染器先基于完整历史计算 lane，再切分页面，从而跨分页正确显示延续和合并；内容缩进到第二列，状态或操作位于第三列。当前对话位置显示“当前”标记，其余 turn 提供 `Reset` 按钮。翻页和成功的 Reset 都会更新同一张卡片、保持与打开卡片时的任务绑定，并把“当前”标记移动到所选 turn；成功提示会用 Prompt 摘要、完成时间和 Turn ID 标明目标轮次。Agent Bot 会持久化每个 turn 原本所属的 App Server thread，从所选 turn fork，并替换当前任务的远端 thread 绑定；本地任务 ID、标题、Agent、项目目录、运行设置和聊天路由保持不变。所选 turn 之后已经完成的快照不会被删除，因此卡片会同时显示旧路径保留的轮次和 Reset 后新分支产生的轮次。当前任务仍在执行时会拒绝 Reset，本地文件修改也不会被回退。Reset 开始时 Agent Bot 会立即发送提示；在 Reset 完成前到达的每条消息都会先获得 Reaction，再等待新的 thread 绑定完成后继续处理。
+成功完成的思考卡片包含 `Reset` 操作，其作用提示紧跟在按钮下方。`/turns` 卡片把相同的作用提示放在最上方，按需从 App Server 刷新当前任务的已完成 turn，并在不覆盖 Agent Bot 富内容快照的前提下补齐缺失的本地索引，随后按时间倒序展示，每页 10 条。远端刷新会短暂缓存，卡片翻页不会重复读取同一份完整历史；刷新失败时仍使用已有本地记录。每次 `turn_started` 都会把前一个已完成 turn 保存为父节点；现有任务会结合快照时间和 `session_reset_to_turn` 审计记录回填，因此历史 Reset 后的第一轮会指向所选 turn，而不是时间上相邻的废弃路径。渲染器先基于完整历史计算 lane，再切分页面，从而跨分页正确显示延续和合并；内容缩进到第二列，状态或操作位于第三列。当前对话位置显示“当前”标记，原地回退已移除的轮次仅供查看。翻页和成功的 Reset 都会更新同一张卡片、保持与打开卡片时的任务绑定，并把“当前”标记移动到所选 turn；成功提示会用 Prompt 摘要、完成时间和 Turn ID 标明目标轮次。对支持分页历史的会话，Agent Bot 从新到旧读取轮次摘要，核对最后一轮后，对当前线程调用 `thread/revert`，将所选轮次的下一轮作为 `beforeTurnId`。编辑重发时还会核对待移除的第一轮就是编辑目标。只有旧历史或不支持该接口的服务才使用替代线程（保留到指定轮次的分支，或空线程）。超时不会触发第二次操作。旧快照仍保留，任务列表不再重复展示被替换且未另行绑定的线程。当前任务仍在执行时会拒绝 Reset，本地文件修改也不会被回退。Reset 开始时 Agent Bot 会立即发送提示；在 Reset 完成前到达的每条消息都会先获得 Reaction，再等待 Reset 完成后继续处理。
 
 完成持久化消息去重占位后，Agent Bot 会等待 `OnIt` 表情添加成功，再进行聊天信息持久化、图片下载、队列等待、命令执行或 Runtime 调用。Turn 成功、失败或取消时分别替换为 `DONE`、`ERROR` 或 `CrossMark`。表情操作失败会记录日志，但不会阻塞任务。
 
@@ -428,6 +436,16 @@ Supervisor 的崩溃诊断文件按当前 Profile 隔离：
 
 Supervisor、Worker、替换 Supervisor 和 Console Worker 默认启用 Node fatal error 与未捕获异常报告。Node 版本支持时还会排除环境变量和网络接口，避免凭据进入报告。主动重启退出码 `75` 和停止退出码 `76` 不会创建崩溃清单。
 
+### Windows Worker 原生崩溃
+
+Windows 快速失败（例如 `0xC0000409`）可能在 Node 写报告前就终止进程。需要排查时，安装 [Microsoft ProcDump](https://learn.microsoft.com/zh-cn/sysinternals/downloads/procdump)，用运行 Agent Bot 的账号阅读并接受其许可。在对应实例的 `.env` 中将 `AGENT_BOT_WINDOWS_PROCDUMP` 设为 ProcDump 的本地绝对路径。可选设置 `AGENT_BOT_WINDOWS_CDB`，指向 Windows 调试工具中的 `cdb.exe`，示例见 `.env.example`。
+
+安全重启后，在 Supervisor 日志中查找 `native_monitor_ready` 和对应的 Worker PID。只监控这个 PID 的未处理异常，正常停止不抓取。监控生效前的崩溃、进程被强制终止等情况可能没有转储。捕获成功后，`data/last-crash.json` 的 `nativeDump` 指向转储。CDB 在后台用本地符号解析，在同目录生成 `.dmp.txt` 文本堆栈。缺少工具或符号不会阻止重启。关闭时移除上述配置，在不含这两个变量的环境中重新启动 Supervisor。
+
+`data/crash-reports/` 只保留最近 3 份由该功能生成的转储及配套堆栈。转储包含栈内存，不受 Node 报告的环境变量过滤保护，可能含敏感信息。请妥善保管，Agent Bot 不会自动上传。
+
+### 安全重启
+
 安全重启会等待：
 
 1. 活动任务完成
@@ -473,7 +491,7 @@ agentbot skills uninstall
 
 
 
-公开包名为 `@keyou007/agent-bot`，安装后的主命令为 `agentbot`。已弃用的 `agent-bot` 作为转发兼容入口暂时保留，每次调用前都会根据系统语言显示警告。包使用 `files` 白名单，只发布运行代码、模板、受管 Skill、源码和用户文档，不包含测试及内部设计计划。
+公开包名为 `@keyou007/agent-bot`，安装后的主命令为 `agentbot`。已弃用的 `agent-bot` 作为转发兼容入口暂时保留，每次调用前都会根据系统语言显示警告。客户端包含编译后的本机运行文件、Workspace 资源、初始化模板、更新日志和受管 Skill。云端与管理服务通过 `npm run package:server` 单独打包。两个包都不含 TypeScript 源码和 source map。
 
 CLI 随包发布 `npm-shrinkwrap.json`，以固定传递运行依赖；直接运行依赖和开发依赖也使用精确版本。
 
@@ -481,7 +499,7 @@ CLI 随包发布 `npm-shrinkwrap.json`，以固定传递运行依赖；直接运
 
 - `prepublishOnly` 执行类型检查和完整测试
 - `prepack` 清理并构建 `dist/`，然后检查 tarball 清单
-- `npm run package:smoke` 打包项目、在临时目录安装 tarball、运行 CLI，并执行仅 Console 的初始化
+- `npm run package:smoke` 分别打包客户端和服务端，在独立临时目录安装并验证。CI 分别上传 `npm-package` 和 `server-package`，只有客户端进入 npm 自动发布流程。
 - `npm run test:core` 从现有测试中选取 10 条核心用例，漏选或跳过任意一条都会失败。全量 `npm test` 留在本地，代码未变化时复用已有结果。
 
 在干净工作树中准备下一个 Alpha 版本：

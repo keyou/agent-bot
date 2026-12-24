@@ -91,8 +91,10 @@ describe("SupervisorDiagnostics", () => {
         "report.20260731.120000.1234.0.001.json",
       );
       fs.writeFileSync(reportPath, "{}\n");
+      const nativeDump = path.join(diagnostics.paths.crashReportDirectory, "worker-1785499140000-1234.dmp");
       const record = diagnostics.recordCrash({
         workerPid: 1234,
+        nativeDump,
         exitCode: 3221226505,
         signal: null,
         startedAt: new Date(now.getTime() - 60_000).toISOString(),
@@ -107,12 +109,14 @@ describe("SupervisorDiagnostics", () => {
         workerPid: 1234,
         exitCode: 3221226505,
         diagnosticReports: [reportPath],
+        nativeDump,
         supervisorLogPath: diagnostics.currentSupervisorLogPath(),
         workerStderrPath: diagnostics.currentWorkerStderrPath(),
       });
       expect(fs.readFileSync(diagnostics.currentSupervisorLogPath(), "utf8")).toContain(
         '"event":"crash_context_saved"',
       );
+      expect(JSON.parse(fs.readFileSync(diagnostics.paths.lastCrashPath, "utf8")).nativeDump).toBe(nativeDump);
       expect(fs.readFileSync(diagnostics.currentWorkerStderrPath(), "utf8")).toContain(
         "fatal worker output",
       );

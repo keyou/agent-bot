@@ -13,6 +13,7 @@ import {
   STOP_EXIT_CODE,
 } from "./supervision/restartPolicy.js";
 import { SupervisorDiagnostics, nodeDiagnosticReportArguments } from "./supervision/SupervisorDiagnostics.js";
+import { monitorWindowsWorker } from "./supervision/WindowsCrashMonitor.js";
 import { refreshedSystemEnvironment } from "./supervision/systemEnvironment.js";
 import {
   RESTART_GROUP_CONTEXTS_ENV,
@@ -83,6 +84,9 @@ async function startChild(): Promise<void> {
     throw error;
   }
   const workerPid = child.pid;
+  const finishNativeCapture = workerPid
+    ? monitorWindowsWorker(workerPid, diagnostics.paths.crashReportDirectory, writeSupervisorLog)
+    : undefined;
   writeSupervisorLog("started", {
     pid: child.pid,
     restartReason,
@@ -95,7 +99,7 @@ async function startChild(): Promise<void> {
     writeSupervisorLog("spawn_error", { pid: workerPid, error: error.message });
   });
   child.once("exit", (code, signal) => {
-    void handleChildExit(code, signal, startedAt, workerPid);
+    void handleChildExit(code, signal, startedAt, workerPid, finishNativeCapture?.());
   });
   if (restartNotificationTargets.length > 0) {
     if (restartNotificationTargetExpiryTimer) clearTimeout(restartNotificationTargetExpiryTimer);
@@ -125,6 +129,7 @@ async function handleChildExit(
   signal: NodeJS.Signals | null,
   startedAt: number,
   workerPid: number | undefined,
+  nativeDump?: string,
 ): Promise<void> {
   child = undefined;
   const uptimeMs = Date.now() - startedAt;
@@ -154,6 +159,7 @@ async function handleChildExit(
   if (!intentional) {
     diagnostics.recordCrash({
       workerPid,
+      nativeDump,
       exitCode: code,
       signal,
       startedAt: new Date(startedAt).toISOString(),
