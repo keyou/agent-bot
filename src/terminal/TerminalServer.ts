@@ -5,9 +5,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { LocalFileViewerServer, MountedViewerService } from "../local-files/LocalFileViewerServer.js";
 import { directWorkspaceOrigin } from "../local-files/WorkspaceOrigin.js";
-import { WORKSPACE_LOGO, WORKSPACE_LOGO_NAME } from "../local-files/WorkspacePage.js";
+import { readWorkspaceAsset, WORKSPACE_LOGO, WORKSPACE_LOGO_NAME } from "../local-files/WorkspacePage.js";
 import { resolveWorkspacePath, WorkspaceError } from "../local-files/WorkspaceFiles.js";
-import { createRequire } from "node:module";
 import path from "node:path";
 import type { Logger } from "pino";
 import { WebSocket, WebSocketServer } from "ws";
@@ -18,7 +17,6 @@ import { terminalPage, TERMINAL_CSS, TERMINAL_SCRIPT } from "./TerminalPage.js";
 import { TerminalLinks } from "./TerminalLinks.js";
 import type { TerminalCommandState } from "./TerminalCommandTracker.js";
 
-const require = createRequire(import.meta.url);
 const AUTH_TTL = 5 * 60_000;
 const IDLE_TTL = 30 * 60_000;
 const DISCONNECT_TTL = 30 * 60_000;
@@ -356,10 +354,9 @@ export class TerminalServer {
       if (route === "/assets/terminal.js") body = TERMINAL_SCRIPT;
       else if (route === "/assets/terminal.css") { body = TERMINAL_CSS; type = "text/css"; }
       else if (route === "/assets/" + WORKSPACE_LOGO_NAME) { body = WORKSPACE_LOGO; type = "image/svg+xml"; }
-      else if (route === "/assets/xterm.js") body = fs.readFileSync(require.resolve("@xterm/xterm"), "utf8");
-      else if (route === "/assets/fit.js") body = fs.readFileSync(require.resolve("@xterm/addon-fit"), "utf8");
+      else if (route === "/assets/xterm.js" || route === "/assets/fit.js") body = readWorkspaceAsset(route.slice(1)).toString("utf8");
       else if (route === "/assets/xterm.css") {
-        body = fs.readFileSync(path.join(path.dirname(require.resolve("@xterm/xterm")), "../css/xterm.css"), "utf8"); type = "text/css";
+        body = readWorkspaceAsset("assets/xterm.css").toString("utf8"); type = "text/css";
       } else {
         const resumeId = this.resumeId(url.pathname);
         const workspace = this.launchWorkspace(url.pathname);

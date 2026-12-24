@@ -1,5 +1,7 @@
 import { z } from "zod";
-import { devicePublicKeySchema } from "../cloud/DeviceProof.js";
+
+export const devicePublicKeySchema = z.object({ kty: z.literal("EC"), crv: z.literal("P-256"),
+  x: z.string().regex(/^[A-Za-z0-9_-]{43}$/u), y: z.string().regex(/^[A-Za-z0-9_-]{43}$/u) }).strict();
 
 export const deviceChallengeSchema = z.object({ nonce: z.string().regex(/^[A-Za-z0-9_-]{43}$/u) }).strict();
 const identity = { deviceId: z.uuid(), accountId: z.uuid(), profileId: z.string().min(1).max(200) };

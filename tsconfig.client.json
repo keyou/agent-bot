@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/cli.ts",
+    "src/deprecated-cli.ts",
+    "src/supervisor.ts",
+    "src/index.ts",
+    "src/cli/SelfUpdateRunner.ts",
+    "src/local-files/WorkspaceSearchWorker.ts",
+    "src/shell/shellCommandRunner.ts"
+  ]
+}

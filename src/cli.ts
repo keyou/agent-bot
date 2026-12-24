@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import { cloudCommand, deviceCommand } from "./cli/CloudCommands.js";
-import { adminCommand } from "./cli/AdminCommands.js";
+import { deviceCommand } from "./cli/DeviceCommands.js";
 import { observeSelfUpdateCommand } from "./cli/SelfUpdateObserver.js";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -172,8 +171,12 @@ async function main(input: string[]): Promise<void> {
     await initCommand(rest, parsed.configPath);
     return;
   }
-  if (command === "cloud") { await cloudCommand(rest); return; }
-  if (command === "admin") { await adminCommand(rest); return; }
+  if (command === "cloud" || command === "admin") {
+    throw new Error(cliText(
+      `Use agentbot-server ${command} from the separate @keyou007/agent-bot-server package.`,
+      `请使用独立服务端包 @keyou007/agent-bot-server 中的 agentbot-server ${command} 命令。`,
+    ));
+  }
   if (command === "login" || command === "logout" || command === "device") {
     await deviceCommand(command, rest);
     return;

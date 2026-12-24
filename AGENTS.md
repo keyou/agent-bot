@@ -44,7 +44,9 @@ npm run package:smoke
 
 Release preparation requires a clean worktree. `npm run release` prepares the next Alpha by default. `npm run release:stable` can promote the current Alpha directly even when `Unreleased` is empty; when starting from an existing stable version, it still requires non-empty `Unreleased` notes before preparing the next stable patch.
 
-Run focused tests, typecheck, and package smoke before pushing a release. Run the full suite locally for broad runtime changes, reusing passing results for the same code rather than repeating the suite for release metadata. CI runs exactly ten core tests per platform (`npm run test:core`, one worker) and checks the package in parallel. Publish the same tested tarball to npm and GitHub Releases. Target five minutes from push to upload and GitHub Release, excluding external runner queues and registry propagation. Report upload and public registry availability separately. Confirm the intended dist-tag and tarball before claiming the version is installable via npm.
+Only publish the client package (`@keyou007/agent-bot`) to npm, for both Alpha and stable releases. Never publish the server package (`@keyou007/agent-bot-server`) to npm. Keep it as a separate build and deployment artifact.
+
+Run focused tests, typecheck, and package smoke before pushing a release. Run the full suite locally for broad runtime changes, reusing passing results for the same code rather than repeating the suite for release metadata. CI runs exactly ten core tests per platform (`npm run test:core`, one worker) and checks the package in parallel. Publish the same tested client tarball to npm and GitHub Releases. Target five minutes from push to upload and GitHub Release, excluding external runner queues and registry propagation. Report upload and public registry availability separately. Confirm the intended dist-tag and tarball before claiming the version is installable via npm.
 
 Useful runtime commands after building:
 

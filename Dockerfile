@@ -7,18 +7,15 @@ WORKDIR /app
 COPY package.json npm-shrinkwrap.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY . .
-RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+RUN npm run build:server
+WORKDIR /app/.tmp/server-package
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --prefer-offline --no-audit --no-fund
 
 FROM ${NODE_IMAGE} AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 RUN install -d -o node -g node -m 0700 /var/lib/agentbot
-COPY --from=build /app/package.json /app/npm-shrinkwrap.json ./
-COPY --from=build /app/node_modules ./node_modules
-COPY --from=build /app/dist ./dist
-COPY --from=build /app/assets ./assets
-COPY --from=build /app/docs/kaka ./docs/kaka
-COPY --from=build /app/skills ./skills
+COPY --from=build /app/.tmp/server-package/ ./
 COPY deploy/healthcheck.mjs ./deploy/healthcheck.mjs
 COPY deploy/admin-healthcheck.mjs ./deploy/admin-healthcheck.mjs
 USER node

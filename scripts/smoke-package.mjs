@@ -99,8 +99,10 @@ try {
     import fs from 'node:fs';
     import path from 'node:path';
     const require = createRequire(${JSON.stringify(path.join(installedPackageRoot, "package.json"))});
-    for (const name of ['@xterm/xterm', '@xterm/addon-fit', 'ws', 'node-pty']) require(name);
-    fs.readFileSync(path.join(path.dirname(require.resolve('@xterm/xterm')), '../css/xterm.css'));
+    for (const name of ['ws', 'node-pty']) require(name);
+    for (const name of ['openid-client', 'otpauth', 'sharp', 'mermaid', '@xterm/xterm', '@zip.js/zip.js']) {
+      if (fs.existsSync(path.join('node_modules', name))) throw new Error('Unexpected client dependency: ' + name);
+    }
   `], installRoot);
   const webSmoke = path.join(searchFixture, "web-smoke.mjs");
   fs.writeFileSync(webSmoke, [
@@ -108,15 +110,13 @@ try {
     'import path from "node:path";',
     'const root=process.argv[2];',
     'const {readWorkspaceAsset,renderWorkspacePage}=await import(pathToFileURL(path.join(root,"dist/local-files/WorkspacePage.js")));',
-    'for(const name of ["workspace","preview","viewer","turn-preview","cloud","terminal"]){if(!readWorkspaceAsset("assets/"+name+".js").length)throw new Error("Missing browser entry: "+name);}',
+    'for(const name of ["workspace","preview","viewer","turn-preview","terminal","mermaid","zip-reader","xterm","fit"]){if(!readWorkspaceAsset("assets/"+name+".js").length)throw new Error("Missing browser entry: "+name);}',
     'if(!renderWorkspacePage("/project","/workspace","/assets/workspace.js").includes("workspace-bootstrap"))throw new Error("Missing Workspace bootstrap");',
-    'const {CloudStore}=await import(pathToFileURL(path.join(root,"dist/cloud/CloudStore.js")));',
-    'const store=new CloudStore(":memory:");const owner=store.account("https://issuer.test","smoke","Smoke");const session=store.createSession(owner.id);if(!store.session(session.token))throw new Error("Cloud session storage failed");store.close();',
     'await import(pathToFileURL(path.join(root,"dist/connection/RtcHost.js")));',
   ].join("\n"));
   run(process.execPath, [webSmoke, installedPackageRoot], installRoot);
   const helpResult = run(process.execPath, [cliEntry, "--help"], installRoot);
-  for (const expected of [packageJson.version, "agentbot server start", "-v, --version", "cloud serve --settings", "login [--server", "logout", "device status"]) {
+  for (const expected of [packageJson.version, "agentbot server start", "-v, --version", "login [--server", "logout", "device status"]) {
     if (!helpResult.stdout.includes(expected)) {
       throw new Error(`Packaged CLI help is missing: ${expected}`);
     }
@@ -171,6 +171,8 @@ try {
     initializationEnvironment,
   );
   const initialized = JSON.parse(initResult.stdout);
+  const device = JSON.parse(run(process.execPath, [cliEntry, "device", "status"], installRoot, initializationEnvironment).stdout);
+  if (device.status !== "signed_out") throw new Error("Unexpected device registration on a fresh client.");
 
   for (const key of ["config", "env", "data", "logs"]) {
     if (!fs.existsSync(initialized[key]?.path)) {
@@ -223,7 +225,6 @@ try {
   const installedResources = [
     ".env.example",
     "assets/agent-bot-logo.png",
-    "assets/kaka.svg",
     "dist/web/assets/kaka.svg",
     "config.example.yaml",
     "skills/agent-bot/SKILL.md",
@@ -310,6 +311,7 @@ try {
     }
   }
 
+  smokeServerPackage();
   if (destination) {
     fs.mkdirSync(destination, { recursive: true });
     fs.copyFileSync(
@@ -324,6 +326,40 @@ try {
 } finally {
   await stopIsolatedServer?.();
   fs.rmSync(temporaryRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+}
+
+function smokeServerPackage() {
+  // Reuse the web build produced by prepack. Do not let either install resolve the other's dependencies.
+  runNpm(["run", "stage:server"], repositoryRoot);
+  const stage = path.join(repositoryRoot, ".tmp/server-package");
+  const [packed] = JSON.parse(runNpm(["pack", "--ignore-scripts", "--json", "--pack-destination", temporaryRoot], stage).stdout);
+  if (packed.name !== "@keyou007/agent-bot-server" || packed.version !== packageJson.version) {
+    throw new Error("Unexpected server package identity.");
+  }
+  const tarball = path.join(temporaryRoot, packed.filename);
+  const server = path.join(temporaryRoot, "server-install");
+  fs.mkdirSync(server);
+  fs.writeFileSync(path.join(server, "package.json"), JSON.stringify({ private: true }));
+  runNpm(["install", "--no-audit", "--no-fund", tarball], server);
+  const bin = path.join(server, "node_modules", ".bin", process.platform === "win32" ? "agentbot-server.cmd" : "agentbot-server");
+  const help = runInstalledCli(bin, ["--help"], server).stdout;
+  if (!help.includes("cloud serve") || !help.includes("admin bootstrap") || !help.includes(packageJson.version)) {
+    throw new Error("Installed server CLI is missing commands or version.");
+  }
+  run(process.execPath, ["--input-type=module", "-e", `
+    import { CloudStore } from "@keyou007/agent-bot-server/dist/cloud/CloudStore.js";
+    const store = new CloudStore(":memory:");
+    const owner = store.account("https://issuer.test", "smoke", "Smoke");
+    const session = store.createSession(owner.id);
+    if (!store.session(session.token)) throw new Error("Cloud session storage failed");
+    store.close();
+  `], server);
+  if (destination) {
+    const directory = path.join(destination, "server");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.copyFileSync(tarball, path.join(directory, packed.filename), fs.constants.COPYFILE_EXCL);
+  }
+  process.stdout.write(`Verified ${packed.name}@${packed.version}: ${packed.entryCount} files, ${packed.size} packed bytes.\n`);
 }
 
 function runNpm(args, cwd, env = process.env) {

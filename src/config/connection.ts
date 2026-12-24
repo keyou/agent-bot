@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { requireSecureUrl } from "../cloud/HttpSecurity.js";
+import { requireSecureUrl } from "../protocol/HttpSecurity.js";
 
 export const DEFAULT_CLOUD_SERVER = "https://agentkaka.com";
 

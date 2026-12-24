@@ -56,3 +56,11 @@ jobs:
           path: package-artifact/*.tgz
           if-no-files-found: error
           retention-days: 7
+
+      - name: Upload the separate server package
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-package
+          path: package-artifact/server/*.tgz
+          if-no-files-found: error
+          retention-days: 7

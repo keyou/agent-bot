@@ -18,10 +18,6 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
   server autostart <操作>           管理当前 Profile 的系统自启动
   server restart [--task <任务>]    安排安全重启；Agent 内通知来源任务，终端内通知私聊
   server stop                       停止 Agent Bot
-  cloud serve --settings <文件>     启动云端账号、设备目录与中继服务
-  cloud migrate-local-account --settings <文件> --credentials <旧凭据文件> --output <私密文件>  迁移旧本地账号
-  admin serve --settings <文件>     启动独立的管理员服务和管理页面
-  admin bootstrap --settings <文件> --email <邮箱> --output <私密文件>  初始化管理员和 MFA
   login [--server <HTTPS地址>]       登录账号并自动绑定本机，默认使用 connection.server 或 https://agentkaka.com
                                     示例：agentbot login --server https://workspace.example.com
   logout                            退出账号并解除本机绑定
@@ -133,10 +129,6 @@ Common commands:
   server autostart <action>         Manage OS autostart for the selected Profile
   server restart [--task <task>]    Restart safely; notify the source task or private chat
   server stop                       Stop Agent Bot
-  cloud serve --settings <file>     Start cloud accounts, device directory and relay
-  cloud migrate-local-account --settings <file> --credentials <legacy-login.json> --output <private-file>  Migrate the former local account
-  admin serve --settings <file>     Start the independent administration service
-  admin bootstrap --settings <file> --email <email> --output <private-file>  Bootstrap admin MFA
   login [--server <HTTPS URL>]       Sign in and link this device to your account using connection.server or https://agentkaka.com by default
                                     Example: agentbot login --server https://workspace.example.com
   logout                            Sign out and revoke this device's account access

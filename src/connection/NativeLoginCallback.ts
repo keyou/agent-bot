@@ -1,7 +1,7 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { randomBytes } from "node:crypto";
-import { cookieValue, secureEqual, requireSameOrigin, HttpError } from "../cloud/HttpSecurity.js";
+import { cookieValue, secureEqual, requireSameOrigin, HttpError } from "../protocol/HttpSecurity.js";
 import { isBrowserPortAllowed } from "../utils/browserPort.js";
 import type { DeviceLoginResult } from "./DeviceEnrollment.js";
 

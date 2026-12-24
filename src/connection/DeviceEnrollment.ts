@@ -4,7 +4,7 @@ import { importJWK, calculateJwkThumbprint } from "jose";
 import { z } from "zod";
 import { DeviceCredentialStore, generateDeviceKey, signDeviceProof } from "./DeviceCredentialStore.js";
 import { revokeDeviceRegistration } from "./DeviceLogout.js";
-import { HttpError, requireSecureUrl } from "../cloud/HttpSecurity.js";
+import { HttpError, requireSecureUrl } from "../protocol/HttpSecurity.js";
 import { NativeLoginCallback } from "./NativeLoginCallback.js";
 import { deviceChallenge, verifyDeviceCredential } from "./DeviceStatus.js";
 import { isDeviceCredentialInvalidated } from "../protocol/DeviceStatusProtocol.js";

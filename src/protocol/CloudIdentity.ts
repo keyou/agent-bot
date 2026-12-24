@@ -1,6 +1,6 @@
 import { createPublicKey, randomBytes, sign, verify, type KeyObject } from "node:crypto";
 import { z } from "zod";
-import { requireSecureUrl } from "../cloud/HttpSecurity.js";
+import { requireSecureUrl } from "./HttpSecurity.js";
 
 export const CLOUD_CHALLENGE_HEADER = "x-agentbot-client-nonce";
 export const CLOUD_TIME_HEADER = "x-agentbot-server-time";

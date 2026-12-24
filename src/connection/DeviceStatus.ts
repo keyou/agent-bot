@@ -1,6 +1,6 @@
 import { DEVICE_PROFILE_HEADER, deviceChallengeSchema, deviceStatusWithProfileSchema,
   type DeviceAuthorizationStatus, type DeviceDisplayProfile } from "../protocol/DeviceStatusProtocol.js";
-import { requireSecureUrl } from "../cloud/HttpSecurity.js";
+import { requireSecureUrl } from "../protocol/HttpSecurity.js";
 import { DeviceCredentialStore, LegacyDeviceCredentialError, signDeviceProof } from "./DeviceCredentialStore.js";
 import { retryAfterMs } from '../protocol/RetryPolicy.js';
 import { CLOUD_TIME_HEADER, clientNonce, serverProofSchema, verifyCloud, type CloudIdentity } from "../protocol/CloudIdentity.js";
@@ -11,7 +11,7 @@ type StoredIdentity = Awaited<ReturnType<DeviceCredentialStore["loadForAccountCo
 export interface DeviceVerificationOptions { development?: boolean; signal?: AbortSignal; timeoutMs?: number; includeProfile?: boolean }
 export type DeviceVerification = { status: DeviceAuthorizationStatus; valid: boolean }
   | { status: "unreachable" | "verification_failed"; valid: null; message: string; retryAfterMs?: number };
-class VerificationHttpError extends Error { constructor(readonly status: number, readonly retryAfterMs: number) { super("Device status request failed."); } }
+export class VerificationHttpError extends Error { constructor(readonly status: number, readonly retryAfterMs: number) { super("Device status request failed."); } }
 
 async function readResponse(response: Response, limit = 8192): Promise<unknown> {
   if (!response.ok) { await response.body?.cancel(); throw new VerificationHttpError(response.status, retryAfterMs(response.headers.get('retry-after'))); }

@@ -37,7 +37,7 @@ test("schema 6 hash-only invitations keep both links, registrations, capacity an
   const first = store.accounts.provision({ provider: "oidc", issuer: "https://issuer.test", subject: "first" }, tokenHash(original.code));
   close(store);
   const db = new Database(file);
-  db.exec("DROP TABLE browser_login_states; DROP TABLE browser_logins; DROP TABLE cloud_identity; DROP INDEX invitations_display_token; ALTER TABLE account_invitations DROP COLUMN code_cipher; ALTER TABLE account_invitations DROP COLUMN display_token_hash; DELETE FROM cloud_migrations WHERE version >= 7;");
+  db.exec("DROP TABLE wish_comment_images; DROP TABLE wish_comments; DROP TABLE wish_votes; DROP TABLE wish_images; DROP TABLE wish_replies; DROP TABLE wishes; DROP TABLE browser_login_states; DROP TABLE browser_logins; DROP TABLE cloud_identity; DROP INDEX invitations_display_token; ALTER TABLE account_invitations DROP COLUMN code_cipher; ALTER TABLE account_invitations DROP COLUMN display_token_hash; DELETE FROM cloud_migrations WHERE version >= 7;");
   db.close();
   const migrated = open(file), link = migrated.accounts.invitationLink(original.id, actor);
   expect(link).toMatchObject({ id: original.id, expiresAt: original.expiresAt, usedCount: 1, maxUses: 100, legacy: true });

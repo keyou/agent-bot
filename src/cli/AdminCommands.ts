@@ -11,7 +11,7 @@ import { emailSchema } from "../cloud/EmailIdentity.js";
 export async function adminCommand(args: string[]): Promise<void> {
   const [command, ...rest] = args;
   const { values } = parseArgs({ args: rest, strict: true, options: { settings: { type: "string" }, email: { type: "string" }, output: { type: "string" } } });
-  if (!values.settings || !["serve", "bootstrap"].includes(command ?? "")) throw new Error("Usage: agentbot admin serve|bootstrap --settings <admin.yaml> [--email email --output protected-file]");
+  if (!values.settings || !["serve", "bootstrap"].includes(command ?? "")) throw new Error("Usage: agentbot-server admin serve|bootstrap --settings <admin.yaml> [--email email --output protected-file]");
   const config = loadAdminConfiguration(values.settings);
   if (command === "bootstrap") {
     const email = emailSchema.parse(values.email);

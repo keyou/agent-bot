@@ -1,13 +1,12 @@
 import { calculateJwkThumbprint, importJWK, jwtVerify, type JWK } from "jose";
-import { z } from "zod";
+import { devicePublicKeySchema } from "../protocol/DeviceStatusProtocol.js";
+export { devicePublicKeySchema } from "../protocol/DeviceStatusProtocol.js";
 
 const proofLifetimeSeconds = 60;
 const clockToleranceSeconds = 15;
 // A proof can arrive early and remain valid through the expiry tolerance.
 export const DEVICE_PROOF_REPLAY_TTL_MS = (proofLifetimeSeconds + 2 * clockToleranceSeconds) * 1000;
 
-export const devicePublicKeySchema = z.object({ kty: z.literal("EC"), crv: z.literal("P-256"),
-  x: z.string().regex(/^[A-Za-z0-9_-]{43}$/u), y: z.string().regex(/^[A-Za-z0-9_-]{43}$/u) }).strict();
 export async function validateDeviceKey(value: unknown): Promise<{ key: JWK; thumbprint: string }> {
   const key = devicePublicKeySchema.parse(value);
   await importJWK(key, "ES256");

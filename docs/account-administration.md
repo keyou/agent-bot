@@ -1,6 +1,6 @@
 # Account and service administration
 
-AgentBot has two independent HTTP applications. `agentbot cloud serve` serves the public account portal, device directory and remote Workspace. `agentbot admin serve` serves the administrator UI/API, using a separate SQLite database, credential set, cookie and hostname. Neither application manages local Agent processes or tasks.
+AgentBot has two independent HTTP applications. `agentbot-server cloud serve` serves the public account portal, device directory and remote Workspace. `agentbot-server admin serve` serves the administrator UI/API, using a separate SQLite database, credential set, cookie and hostname. Neither application manages local Agent processes or tasks.
 
 ~~~mermaid
 flowchart LR
@@ -22,8 +22,8 @@ The administrator hostname must differ from the public cloud hostname. Cookies d
 Run locally in the administrator service's environment:
 
 ~~~text
-agentbot admin bootstrap --settings admin.yaml --email admin@example.com --output private/admin-login.json
-agentbot admin serve --settings admin.yaml
+agentbot-server admin bootstrap --settings admin.yaml --email admin@example.com --output private/admin-login.json
+agentbot-server admin serve --settings admin.yaml
 ~~~
 
 Bootstrap runs once and refuses to overwrite an administrator. It writes a random password, TOTP enrollment URI and eight single-use recovery codes into an owner-protected output file, never into console output. Import the URI into a TOTP authenticator. Login requires the password plus a fresh six-digit dynamic code, or an unused recovery code. Save the bootstrap material in a password manager and remove the bootstrap file when securely saved. The output file is a full credential and must be protected along with backups. Administrator creation is never exposed through public registration.
@@ -63,7 +63,7 @@ The bundled Dex service has been removed. Existing local Docker deployments migr
 For an existing non-Docker installation of that former bundled local user, stop the cloud service and run:
 
 ~~~text
-agentbot cloud migrate-local-account --settings cloud.yaml --credentials private/login.json --output private/local-account-recovery.json
+agentbot-server cloud migrate-local-account --settings cloud.yaml --credentials private/login.json --output private/local-account-recovery.json
 ~~~
 
 The command backs up the database before upgrading, matches the exact former local provider subject and preserves the original password as a scrypt credential. It writes a recovery code to the private output file before committing and safely reuses it after an interrupted run. An already existing native password is not overwritten. A missing database or unmatched local identity does not create an account. Use a separate output file per account. The Docker provisioner performs this migration automatically before starting the cloud and copies the recovery material into its protected deployment directory. Old Dex configuration and volumes remain as backups but no identity container starts.

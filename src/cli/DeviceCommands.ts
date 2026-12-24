@@ -1,9 +1,6 @@
 import path from "node:path";
 import os from "node:os";
 import { parseArgs } from "node:util";
-import { CloudServer } from "../cloud/CloudServer.js";
-import { loadCloudConfiguration } from "../cloud/CloudConfiguration.js";
-import { agentBotHome } from "../config/paths.js";
 import { loadConfig } from "../config/loadConfig.js";
 import { cloudServerOrigin } from "../config/connection.js";
 import { DeviceCredentialStore } from "../connection/DeviceCredentialStore.js";
@@ -12,31 +9,10 @@ import { logoutDevice } from "../connection/DeviceLogout.js";
 import { StateStore } from "../state/StateStore.js";
 import { controlEndpoint } from "./controlProtocol.js";
 import { sendControlRequest } from "./LocalControlClient.js";
-import { migrateLegacyLocalAccount } from "../cloud/LegacyLocalAccount.js";
 import { changeDeviceServer, inspectDeviceRegistration } from "../connection/DeviceStatus.js";
 
 export const deviceCredentialPath = (sqlitePath: string): string => path.join(path.dirname(sqlitePath), "device.json");
-export async function cloudCommand(args: string[]): Promise<void> {
-  const [command, ...rest] = args;
-  if (command === "migrate-local-account") {
-    const { values } = parseArgs({ args: rest, strict: true, options: { settings: { type: "string" }, credentials: { type: "string" }, output: { type: "string" } } });
-    if (!values.settings || !values.credentials || !values.output) throw new Error("Usage: agentbot cloud migrate-local-account --settings <cloud.yaml> --credentials <legacy-login.json> --output <recovery.json>");
-    const config = loadCloudConfiguration(values.settings);
-    const result = await migrateLegacyLocalAccount(config.sqlitePath, values.credentials, values.output);
-    process.stdout.write(JSON.stringify(result) + "\n"); return;
-  }
-  if (command !== "serve") throw new Error("Usage: agentbot cloud serve --settings <cloud.yaml>");
-  const { values } = parseArgs({ args: rest, strict: true, options: { settings: { type: "string", default: path.join(agentBotHome(), "cloud.yaml") } } });
-  const server = new CloudServer({ ...loadCloudConfiguration(values.settings!), onRestart: () => close(), onError: error => process.stderr.write((error instanceof Error ? error.message : "Cloud request failed") + "\n") });
-  let closing = false;
-  const close = () => {
-    if (closing) return; closing = true;
-    void server.close().catch(() => { process.exitCode = 1; }).finally(() => { process.removeListener("SIGINT", close); process.removeListener("SIGTERM", close); });
-  };
-  process.on("SIGINT", close); process.on("SIGTERM", close);
-  try { process.stdout.write(JSON.stringify({ status: "ready", ...await server.start() }) + "\n"); }
-  catch (error) { close(); throw error; }
-}
+
 export async function deviceCommand(entry: "login" | "logout" | "device", args: string[]): Promise<void> {
   if (entry === "device" && args[0] !== "status" && args[0] !== "set-server") {
     throw new Error("Usage: agentbot device status | device set-server --server <HTTPS URL>. Use agentbot login to connect this device or agentbot logout to disconnect it.");

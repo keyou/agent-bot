@@ -7,8 +7,8 @@ import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 import { exportJWK, importJWK, SignJWT, type JWK } from "jose";
 import { z } from "zod";
-import { devicePublicKeySchema } from "../cloud/DeviceProof.js";
-import { requireSecureUrl } from "../cloud/HttpSecurity.js";
+import { devicePublicKeySchema } from "../protocol/DeviceStatusProtocol.js";
+import { requireSecureUrl } from "../protocol/HttpSecurity.js";
 import { cloudIdentitySchema, type CloudIdentity } from "../protocol/CloudIdentity.js";
 
 const legacyCredentialSchema = z.object({ version: z.literal(1), origin: z.string().url(), deviceId: z.uuid(), accountId: z.uuid(),
