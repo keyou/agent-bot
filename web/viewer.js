@@ -1,4 +1,5 @@
 import "../assets/file-preview.css";
+import "./shared/file-icons.css";
 import './viewer.css';
 import './fonts.css';
 import './shared/diagrams.css';
@@ -21,7 +22,7 @@ function mountViewer() {
   const diffNext = document.getElementById("diff-next");
   const viewButtons = Array.from(document.querySelectorAll("[data-view-mode-button]"));
   if (!content || !metadata || !header || !title) return;
-  FilePreview.mount(content);
+  let archive = FilePreview.mount(content);
   const filePath = title.dataset.filePath || title.textContent || "";
 
   const syncViewMode = () => {
@@ -207,8 +208,9 @@ function mountViewer() {
       current.dataset.previewKey = next.dataset.previewKey;
       next.replaceWith(current);
     }
+    archive?.cancel();
     content.replaceChildren(template.content);
-    FilePreview.mount(content);
+    archive = FilePreview.mount(content);
     metadata.innerHTML = nextMetadata;
     syncViewMode();
     window.agentBotDiagrams.scan();

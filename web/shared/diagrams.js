@@ -1,8 +1,7 @@
 (() => {
-  const zh = /^zh/i.test(document.documentElement.lang);
-  const loading = zh ? "正在渲染图表…" : "Rendering diagram…";
-  const failed = zh ? "图表暂时无法渲染，已显示源码。" : "Diagram could not be rendered. Showing source.";
   const states = new WeakMap();
+  const zoomLevels = [25, 33, 40, 50, 67, 80, 100, 125, 150, 200, 250, 300, 400];
+  const defaultZoom = zoomLevels.indexOf(100);
   let library;
   let sequence = 0;
   const workspaceTheme = () => document.documentElement.dataset.workspaceTheme;
@@ -38,17 +37,23 @@
     return library;
   };
   const show = (block, state) => {
+    const zh = /^zh/i.test(document.documentElement.lang);
+    const loading = zh ? "正在渲染图表…" : "Rendering diagram…";
+    const failed = zh ? "图表暂时无法渲染，已显示源码。" : "Diagram could not be rendered. Showing source.";
     const mode = state.error ? "source" : state.mode;
     block.querySelector(".diagram-preview").hidden = mode !== "preview";
     block.querySelector(".diagram-source").hidden = mode !== "source";
-    block.dataset.diagramSize = state.size;
+    const percent = zoomLevels[state.zoom];
+    block.style.setProperty("--diagram-scale", String(percent / 100));
     const sizeButton = block.querySelector("[data-diagram-size-toggle]");
     const ready = isRendered(state);
     sizeButton.hidden = mode !== "preview" || !ready;
-    sizeButton.textContent = state.size === "actual" ? (zh ? "适应" : "Fit") : (zh ? "原大" : "Actual size");
-    sizeButton.setAttribute("aria-label", state.size === "actual"
-      ? (zh ? "适应容器宽度" : "Fit diagram to width")
-      : (zh ? "按原始尺寸查看图表" : "View diagram at actual size"));
+    sizeButton.textContent = percent + "%";
+    sizeButton.setAttribute("aria-label", sizeButton.textContent + " · " + sizeButton.title);
+    block.querySelectorAll("[data-diagram-zoom]").forEach((button) => {
+      button.hidden = sizeButton.hidden;
+      button.disabled = state.zoom === (button.dataset.diagramZoom === "in" ? zoomLevels.length - 1 : 0);
+    });
     const notice = block.querySelector(".diagram-notice");
     notice.hidden = !state.error && (ready || mode === "source");
     notice.textContent = state.error ? failed : loading;
@@ -107,11 +112,23 @@
     const source = block.querySelector(".diagram-source code").textContent;
     let state = states.get(block);
     if (!state) {
-      state = { source, mode: "preview", size: "fit", revision: 0, error: false };
+      state = { source, mode: "preview", zoom: defaultZoom, revision: 0, error: false };
       states.set(block, state);
+      const preview = block.querySelector(".diagram-preview");
+      block.querySelectorAll("[data-diagram-zoom]").forEach((button) => {
+        button.addEventListener("click", () => {
+          if (button.disabled) return;
+          // Keep the point at the viewport center in view as the SVG grows or shrinks.
+          const x = (preview.scrollLeft + preview.clientWidth / 2) / preview.scrollWidth;
+          const y = (preview.scrollTop + preview.clientHeight / 2) / preview.scrollHeight;
+          state.zoom += button.dataset.diagramZoom === "in" ? 1 : -1;
+          show(block, state);
+          preview.scrollLeft = x * preview.scrollWidth - preview.clientWidth / 2;
+          preview.scrollTop = y * preview.scrollHeight - preview.clientHeight / 2;
+        });
+      });
       block.querySelector("[data-diagram-size-toggle]").addEventListener("click", () => {
-        state.size = state.size === "actual" ? "fit" : "actual";
-        const preview = block.querySelector(".diagram-preview");
+        state.zoom = defaultZoom;
         preview.scrollLeft = 0;
         preview.scrollTop = 0;
         show(block, state);

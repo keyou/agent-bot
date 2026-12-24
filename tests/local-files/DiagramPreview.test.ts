@@ -69,7 +69,7 @@ describe("Turn Preview diagrams", () => {
     expect(c.render).toHaveBeenCalledWith(expect.stringMatching(/^agentbot-diagram-/), flow, expect.anything());
     expect(c.initialize).toHaveBeenCalledWith(expect.objectContaining({ securityLevel: "strict", startOnLoad: false, htmlLabels: false }));
     const block = c.block();
-    const svg = block.querySelector("svg");
+    const svg = block.querySelector(".diagram-preview svg");
     expect(svg).not.toBeNull();
     expect(block.querySelector<HTMLElement>(".diagram-source")!.hidden).toBe(true);
     c.click("source");
@@ -77,7 +77,7 @@ describe("Turn Preview diagrams", () => {
     c.update(diagram());
     await c.flush();
     expect(c.block()).toBe(block);
-    expect(c.block().querySelector("svg")).toBe(svg);
+    expect(c.block().querySelector(".diagram-preview svg")).toBe(svg);
     expect(c.render).toHaveBeenCalledOnce();
     c.update(diagram('flowchart TD\nA --> C\n'));
     await c.flush();
@@ -96,47 +96,89 @@ describe("Turn Preview diagrams", () => {
     let finish!: (result: { svg: string }) => void;
     if (started) { c.render.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })); await c.flush(); }
     block.remove(); if (started) finish({ svg: '<svg><text>Detached</text></svg>' }); await c.flush();
-    expect(block.querySelector("svg")).toBeNull(); parent.append(block);
+    expect(block.querySelector(".diagram-preview svg")).toBeNull(); parent.append(block);
     const diagrams = (c.window as typeof c.window & { agentBotDiagrams: { scan(): void } }).agentBotDiagrams;
-    diagrams.scan(); await c.flush(); expect(block.querySelector("svg")!.textContent).toBe("Rendered");
-    const rendered = block.querySelector("svg"), calls = c.render.mock.calls.length;
+    diagrams.scan(); await c.flush(); expect(block.querySelector(".diagram-preview svg")!.textContent).toBe("Rendered");
+    const rendered = block.querySelector(".diagram-preview svg"), calls = c.render.mock.calls.length;
     block.remove(); parent.append(block); diagrams.scan(); await c.flush();
-    expect(block.querySelector("svg")).toBe(rendered); expect(c.render).toHaveBeenCalledTimes(calls);
+    expect(block.querySelector(".diagram-preview svg")).toBe(rendered); expect(c.render).toHaveBeenCalledTimes(calls);
   });
 
-  test("fits diagram width by default and preserves actual-size mode across source and SSE updates", async () => {
+  test("starts at 100% and preserves the selected zoom across source and SSE updates", async () => {
     const c = client();
     await c.flush();
     const block = c.block();
-    const toggle = block.querySelector<HTMLElement>("[data-diagram-size-toggle]")!;
-    const svg = block.querySelector<HTMLElement>("svg")!;
-    expect(block.dataset.diagramSize).toBe("fit");
+    const reset = block.querySelector<HTMLElement>("[data-diagram-size-toggle]")!;
+    const svg = block.querySelector<HTMLElement>(".diagram-preview svg")!;
     expect(svg.style.getPropertyValue("--diagram-width")).toBe("300px");
-    expect(toggle.hidden).toBe(false);
-    expect(toggle.textContent).toBe("原大");
-    toggle.click();
-    expect(block.dataset.diagramSize).toBe("actual");
-    expect(toggle.textContent).toBe("适应");
+    expect(reset.hidden).toBe(false);
+    expect(reset.textContent).toBe("100%");
+    block.querySelector<HTMLElement>('[data-diagram-zoom="in"]')!.click();
+    expect(reset.textContent).toBe("125%");
     c.click("source");
-    expect(toggle.hidden).toBe(true);
+    expect(reset.hidden).toBe(true);
     c.click("preview");
-    expect(block.dataset.diagramSize).toBe("actual");
+    expect(reset.textContent).toBe("125%");
     c.update(diagram());
     await c.flush();
-    expect(c.block().querySelector("svg")).toBe(svg);
+    expect(c.block().querySelector(".diagram-preview svg")).toBe(svg);
     expect(c.render).toHaveBeenCalledOnce();
     c.render.mockResolvedValueOnce({ svg: '<svg viewBox="0 0 500 2000"><text>Changed</text></svg>' });
     c.update(diagram('flowchart TD\nA --> B --> C\n'));
     await c.flush();
     expect(c.block()).toBe(block);
-    expect(block.dataset.diagramSize).toBe("actual");
-    expect(block.querySelector<HTMLElement>("svg")!.style.getPropertyValue("--diagram-width")).toBe("500px");
+    expect(reset.textContent).toBe("125%");
+    expect(block.querySelector<HTMLElement>(".diagram-preview svg")!.style.getPropertyValue("--diagram-width")).toBe("500px");
     const preview = block.querySelector<HTMLElement>(".diagram-preview")!;
     preview.scrollLeft = 100;
     preview.scrollTop = 300;
-    toggle.click();
-    expect(block.dataset.diagramSize).toBe("fit");
+    reset.click();
+    expect(reset.textContent).toBe("100%");
+    expect(block.style.getPropertyValue("--diagram-scale")).toBe("1");
     expect([preview.scrollLeft, preview.scrollTop]).toEqual([0, 0]);
+    expect(c.render).toHaveBeenCalledTimes(2);
+  });
+
+  test("zooms a single preview around its center without rendering the diagram again", async () => {
+    const c = client(state(diagram() + "\n\n" + diagram("flowchart TD\nX --> Y\n")));
+    const block = c.block();
+    const zoomIn = block.querySelector<HTMLButtonElement>('[data-diagram-zoom="in"]')!;
+    const zoomOut = block.querySelector<HTMLButtonElement>('[data-diagram-zoom="out"]')!;
+    const size = block.querySelector<HTMLButtonElement>("[data-diagram-size-toggle]")!;
+    const scale = () => Number(block.style.getPropertyValue("--diagram-scale"));
+    expect(zoomIn.hidden).toBe(true);
+    await c.flush();
+    expect(zoomIn.hidden).toBe(false);
+    expect(zoomOut.getAttribute("aria-label")).toBe("缩小");
+    const preview = block.querySelector<HTMLElement>(".diagram-preview")!;
+    Object.defineProperties(preview, {
+      scrollWidth: { get: () => 800 * scale() }, scrollHeight: { get: () => 600 * scale() },
+      clientWidth: { value: 300 }, clientHeight: { value: 200 },
+    });
+    preview.scrollLeft = 50;
+    preview.scrollTop = 150;
+    for (let n = 0; n < 3; n++) zoomIn.click();
+    expect(scale()).toBe(2);
+    expect(preview.scrollLeft).toBeCloseTo(250);
+    expect(preview.scrollTop).toBeCloseTo(400);
+    expect(size.textContent).toBe("200%");
+    expect(c.document.querySelectorAll<HTMLElement>("[data-diagram]")[1]!.style.getPropertyValue("--diagram-scale")).toBe("1");
+    c.click("source");
+    expect(zoomIn.hidden && zoomOut.hidden).toBe(true);
+    c.click("preview");
+    expect(scale()).toBe(2);
+    for (let n = 0; n < 5; n++) zoomIn.click();
+    expect(zoomIn.disabled).toBe(true);
+    expect(scale()).toBe(4);
+    expect(size.textContent).toBe("400%");
+    for (let n = 0; n < 14; n++) zoomOut.click();
+    expect(zoomOut.disabled).toBe(true);
+    expect(scale()).toBe(0.25);
+    expect(size.textContent).toBe("25%");
+    size.click();
+    expect(scale()).toBe(1);
+    expect(size.textContent).toBe("100%");
+    expect(zoomOut.disabled).toBe(false);
     expect(c.render).toHaveBeenCalledTimes(2);
   });
 
@@ -144,9 +186,9 @@ describe("Turn Preview diagrams", () => {
     const c = client(state(diagram() + "\n\n" + diagram("flowchart TD\nX --> Y\n")));
     await c.flush();
     const blocks = c.document.querySelectorAll<HTMLElement>("[data-diagram]");
-    blocks[0]!.querySelector<HTMLElement>("[data-diagram-size-toggle]")!.click();
-    expect(blocks[0]!.dataset.diagramSize).toBe("actual");
-    expect(blocks[1]!.dataset.diagramSize).toBe("fit");
+    blocks[0]!.querySelector<HTMLElement>('[data-diagram-zoom="out"]')!.click();
+    expect(blocks[0]!.querySelector("[data-diagram-size-toggle]")!.textContent).toBe("80%");
+    expect(blocks[1]!.querySelector("[data-diagram-size-toggle]")!.textContent).toBe("100%");
   });
 
   test("renders newly streamed diagrams without downloading Mermaid for ordinary Markdown", async () => {
@@ -155,7 +197,7 @@ describe("Turn Preview diagrams", () => {
     expect(c.loads).not.toHaveBeenCalled();
     c.update(diagram());
     await c.flush();
-    expect(c.block().querySelector("svg")).not.toBeNull();
+    expect(c.block().querySelector(".diagram-preview svg")).not.toBeNull();
   });
 
   test("renders completed previews without an SSE connection and keeps each block independent", async () => {
@@ -184,7 +226,7 @@ describe("Turn Preview diagrams", () => {
     c.update(diagram());
     await c.flush();
     expect(c.block().querySelector<HTMLElement>(".diagram-source")!.hidden).toBe(true);
-    expect(c.block().querySelector("svg")).not.toBeNull();
+    expect(c.block().querySelector(".diagram-preview svg")).not.toBeNull();
   });
 
   test("retains source when the local renderer fails to load", async () => {
@@ -225,14 +267,14 @@ describe("Turn Preview diagrams", () => {
     expect(c.block().textContent).not.toContain("Old");
     resolve({ svg: '<svg><text>New</text></svg>' });
     await c.flush();
-    expect(c.block().querySelector("svg")!.textContent).toBe("New");
+    expect(c.block().querySelector(".diagram-preview svg")!.textContent).toBe("New");
   });
 
   test("removes active SVG content and external links as defense in depth", async () => {
     const render = vi.fn(async (_id: string, _source: string) => ({ svg: '<svg><script>alert(1)</script><foreignObject>HTML</foreignObject><image href="https://evil.test/x"/><a href="javascript:alert(1)" onclick="evil()"><text>Safe</text></a></svg>' }));
     const c = client(state(), render);
     await c.flush();
-    const svg = c.block().querySelector("svg")!;
+    const svg = c.block().querySelector(".diagram-preview svg")!;
     expect(svg.querySelector("script,foreignObject,image,[onclick],[href]")).toBeNull();
     expect(svg.textContent).toBe("Safe");
   });

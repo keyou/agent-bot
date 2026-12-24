@@ -116,7 +116,7 @@ describe("Markdown file diagrams", () => {
     expect(c.initialize).toHaveBeenCalledWith(expect.objectContaining({ securityLevel: "strict", htmlLabels: false, maxEdges: 500 }));
     expect(c.loads).toHaveBeenCalledOnce();
     expect(c.render).toHaveBeenCalledWith(expect.any(String), flow, expect.anything());
-    expect(c.blocks()[0]?.querySelector("svg")).not.toBeNull();
+    expect(c.blocks()[0]?.querySelector(".diagram-preview svg")).not.toBeNull();
   });
 
   test("preserves diagram SVG, size, mode and scroll through file updates and insertions", async () => {
@@ -126,8 +126,8 @@ describe("Markdown file diagrams", () => {
     const c = client(f.pages, f.script);
     await c.flush();
     const block = c.blocks()[0]!;
-    const svg = block.querySelector("svg");
-    c.click("[data-diagram-size-toggle]");
+    const svg = block.querySelector(".diagram-preview svg");
+    c.click('[data-diagram-zoom="in"]');
     c.click('[data-diagram-mode="source"]');
     const source = block.querySelector<HTMLElement>(".diagram-source")!;
     source.scrollLeft = 45; source.scrollTop = 60;
@@ -135,23 +135,23 @@ describe("Markdown file diagrams", () => {
     c.update(1);
     await c.flush();
     expect(c.blocks()[0]).toBe(block);
-    expect(block.querySelector("svg")).toBe(svg);
+    expect(block.querySelector(".diagram-preview svg")).toBe(svg);
     expect(c.render).toHaveBeenCalledOnce();
     expect(source.hidden).toBe(false);
     expect([source.scrollLeft, source.scrollTop]).toEqual([45, 60]);
-    expect(block.dataset.diagramSize).toBe("actual");
+    expect(block.querySelector("[data-diagram-size-toggle]")?.textContent).toBe("125%");
     expect(c.document.body.dataset.viewMode).toBe("code");
     c.update(2);
     await c.flush();
     expect(c.blocks()[0]).toBe(block);
     expect(block.querySelector(".diagram-source code")?.textContent).toBe(changed);
     expect(source.hidden).toBe(false);
-    expect(block.dataset.diagramSize).toBe("actual");
+    expect(block.querySelector("[data-diagram-size-toggle]")?.textContent).toBe("125%");
     expect(c.render).toHaveBeenCalledOnce();
     c.update(3);
     await c.flush();
     expect(c.blocks()[1]).toBe(block);
-    expect(c.blocks()[0]?.dataset.diagramSize).toBe("fit");
+    expect(c.blocks()[0]?.querySelector("[data-diagram-size-toggle]")?.textContent).toBe("100%");
     block.querySelector<HTMLElement>('[data-diagram-mode="preview"]')!.click();
     await c.flush();
     expect(c.render).toHaveBeenLastCalledWith(expect.any(String), changed, expect.anything());
@@ -163,12 +163,12 @@ describe("Markdown file diagrams", () => {
     const c = client(f.pages, f.script);
     await c.flush();
     const block = c.blocks()[0]!;
-    const svg = block.querySelector("svg");
+    const svg = block.querySelector(".diagram-preview svg");
     c.click('[data-diagram-mode="source"]');
     c.update(1);
     await c.flush();
     expect(c.blocks()[1]).toBe(block);
-    expect(block.querySelector("svg")).toBe(svg);
+    expect(block.querySelector(".diagram-preview svg")).toBe(svg);
     expect(block.querySelector<HTMLElement>(".diagram-source")?.hidden).toBe(false);
     expect(c.render).toHaveBeenCalledTimes(2);
   });
@@ -196,7 +196,7 @@ describe("Markdown file diagrams", () => {
     expect(c.blocks()[0]?.querySelector(".diagram-notice")?.textContent).toContain("已显示源码");
     c.update(1);
     await c.flush();
-    expect(c.blocks()[0]?.querySelector("svg")).not.toBeNull();
+    expect(c.blocks()[0]?.querySelector(".diagram-preview svg")).not.toBeNull();
     expect(c.blocks()[0]?.querySelector<HTMLElement>(".diagram-source")?.hidden).toBe(true);
   });
 
@@ -225,13 +225,13 @@ describe("Markdown file diagrams", () => {
     await c.flush();
     const before = c.blocks();
     before[1]!.querySelector<HTMLElement>('[data-diagram-mode="source"]')!.click();
-    before[0]!.querySelector<HTMLElement>("[data-diagram-size-toggle]")!.click();
+    before[0]!.querySelector<HTMLElement>('[data-diagram-zoom="in"]')!.click();
     c.update(0);
     await c.flush();
     expect(c.blocks()[0]).toBe(before[0]);
     expect(c.blocks()[1]).toBe(before[1]);
-    expect(c.blocks()[0]?.dataset.diagramSize).toBe("actual");
-    expect(c.blocks()[1]?.dataset.diagramSize).toBe("fit");
+    expect(c.blocks()[0]?.querySelector("[data-diagram-size-toggle]")?.textContent).toBe("125%");
+    expect(c.blocks()[1]?.querySelector("[data-diagram-size-toggle]")?.textContent).toBe("100%");
     expect(c.blocks()[0]?.querySelector<HTMLElement>(".diagram-source")?.hidden).toBe(true);
     expect(c.blocks()[1]?.querySelector<HTMLElement>(".diagram-source")?.hidden).toBe(false);
     expect(c.render).toHaveBeenCalledTimes(2);

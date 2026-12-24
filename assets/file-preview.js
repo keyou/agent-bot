@@ -1,18 +1,20 @@
 import { workspaceVideoTypes, workspaceZipExtensions } from "../web/shared/primitives.js";
 import { ArchivePreview } from "./archive-preview.js";
+import { isTgz } from "./tgz-reader.js";
 class FilePreview {
   static kind(name) {
     const ext = /\.[^.]+$/u.exec(name)?.[0].toLowerCase();
     if (workspaceVideoTypes.has(ext)) return 'video';
-    if (workspaceZipExtensions.has(ext)) return 'archive';
+    if (workspaceZipExtensions.has(ext) || isTgz(name)) return 'archive';
   }
 
   static mount(container) {
     const archive = container.querySelector(':scope > .file-archive[data-archive-url]');
     if (archive) {
       const {archiveUrl:url,name} = archive.dataset;
-      void new ArchivePreview(archive,name,url+'&download=1').load(url);
-      return;
+      const preview = new ArchivePreview(archive,name,url+'&download=1');
+      void preview.load(url);
+      return preview;
     }
     const media = container.querySelector(':scope > :is(.workspace-media,.media) :is(video,audio,img)');
     if (media) this.watch(media,media.getAttribute('src')+'&download=1');

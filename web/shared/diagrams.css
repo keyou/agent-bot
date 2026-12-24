@@ -1,16 +1,20 @@
 
 .diagram { --diagram-max-height:min(640px, 70vh); border:1px solid var(--border, #d8dee8); border-radius:12px; overflow:hidden; margin:12px 0; }
-.diagram-toolbar { display:flex; flex-wrap:wrap; gap:4px; padding:6px 8px; border-bottom:1px solid var(--border, #d8dee8); }
+.diagram-toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:4px; padding:6px 8px; border-bottom:1px solid var(--border, #d8dee8); }
 .diagram-toolbar button { font:inherit; font-size:12px; color:inherit; background:transparent; border:1px solid transparent; border-radius:6px; padding:3px 10px; cursor:pointer; }
 .diagram-toolbar button[aria-pressed="true"] { border-color:currentColor; }
-.diagram-toolbar [data-diagram-size-toggle] { margin-left:auto; }
+.diagram-toolbar [data-diagram-mode="source"] { margin-inline-end:auto; }
+.diagram-toolbar button[data-diagram-size-toggle] { width:44px; padding-inline:0; font-variant-numeric:tabular-nums; }
+.diagram-toolbar button[data-diagram-zoom] { display:grid; place-items:center; padding:0; width:26px; height:26px; }
+.diagram-toolbar button[data-diagram-zoom]:enabled:hover { background:var(--surface-hover, color-mix(in srgb,currentColor 8%,transparent)); }
+.diagram-toolbar button[data-diagram-zoom]:disabled { cursor:default; opacity:.4; }
 .diagram-toolbar button:focus-visible { outline:2px solid var(--diagram-focus, #4285d4); outline-offset:1px; }
 .diagram-notice { font-size:12px; opacity:.75; margin:8px 12px!important; }
 .diagram-preview { padding:12px; overflow:auto; max-height:var(--diagram-max-height); }
-.diagram-preview svg { display:block; margin:auto; max-width:none!important; height:auto; width:min(100%, var(--diagram-width, 100%))!important; }
-.diagram[data-diagram-size="actual"] .diagram-preview svg { width:var(--diagram-width, 100%)!important; }
+.diagram-preview svg { display:block; margin:auto; max-width:none!important; height:auto; width:calc(min(100%, var(--diagram-width, 100%)) * var(--diagram-scale, 1))!important; }
 @media (max-width:640px), (pointer:coarse) {
   .diagram { --diagram-max-height:min(480px, 55vh); }
+  .diagram-toolbar button { padding-inline:5px; }
   @supports (height:1svh) { .diagram { --diagram-max-height:min(480px, 55svh); } }
 }
 .diagram .diagram-source { margin:0; border:0; border-radius:0; max-height:30em; overflow:auto; white-space:pre; }

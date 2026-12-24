@@ -1,0 +1,70 @@
+:root {
+  /* File icons */
+  --icon-javascript: light-dark(#aa761d, #f1cb54);
+  --icon-typescript: light-dark(#2686e5, #62afff);
+  --icon-cpp: light-dark(#218fdb, #63b7fa);
+  --icon-cpp-header: light-dark(#359ed9, #8bd4fa);
+  --icon-python: light-dark(#197cc4, #50adf0);
+  --icon-python-secondary: light-dark(#f4b417, #ffd253);
+  --icon-go: light-dark(#07899f, #50cbdc);
+  --icon-rust: light-dark(#bd5c28, #f29b65);
+  --icon-markdown: light-dark(#2296c2, #6ac6e3);
+  --icon-json: light-dark(#a16b0a, #eac25d);
+  --icon-html: light-dark(#e56b37, #ff905c);
+  --icon-style: light-dark(#217bc2, #65b9fa);
+  --icon-config: light-dark(#8063ae, #bca2ed);
+  --icon-shell: light-dark(#26966e, #67d09d);
+  --icon-image: light-dark(#188564, #6dd2ad);
+  --icon-pdf: light-dark(#d34540, #ff8077);
+  --icon-archive: light-dark(#b27713, #e6b759);
+  --icon-database: light-dark(#8257c3, #bd98f6);
+  --icon-git: light-dark(#da512f, #ff8868);
+  --icon-package: light-dark(#b16d22, #e7b673);
+  --icon-docker: light-dark(#0a82cf, #49b7ff);
+  --icon-code: light-dark(#677f91, #aabccb);
+  --icon-file: light-dark(#7d8a9b, #9cacc0);
+  --icon-cmake: light-dark(#137dd1, #39a6ff);
+  --icon-cmake-secondary: light-dark(#e64136, #ff6359);
+  --icon-cmake-tertiary: light-dark(#12a65d, #43d687);
+  --icon-make: light-dark(#d79322, #f4c269);
+  --icon-make-secondary: light-dark(#f7d999, #765224);
+  --icon-gn: light-dark(#8a67d2, #bda0f3);
+  --icon-ninja: light-dark(#d95868, #ff7891);
+  --icon-bazel: light-dark(#33bc79, #6be49e);
+  --icon-bazel-secondary: light-dark(#07884e, #26b875);
+  --icon-license: light-dark(#bf8c25, #e9c474);
+  --icon-agents: light-dark(#9164da, #c49bff);
+  --icon-readme: light-dark(#298ecb, #65c3f6);
+}
+
+.file-icon{color:var(--muted)}
+.file-icon[data-type=javascript]{color:var(--icon-javascript)}
+.file-icon[data-type=typescript]{color:var(--icon-typescript)}
+.file-icon[data-type=cpp]{color:var(--icon-cpp)}
+.file-icon[data-type=cpp-header]{color:var(--icon-cpp-header)}
+.file-icon[data-type=python]{color:var(--icon-python);--file-icon-secondary:var(--icon-python-secondary)}
+.file-icon[data-type=go]{color:var(--icon-go)}
+.file-icon[data-type=rust]{color:var(--icon-rust)}
+.file-icon[data-type=markdown]{color:var(--icon-markdown)}
+.file-icon[data-type=json]{color:var(--icon-json)}
+.file-icon[data-type=html]{color:var(--icon-html)}
+.file-icon[data-type=style]{color:var(--icon-style)}
+.file-icon[data-type=config]{color:var(--icon-config)}
+.file-icon[data-type=shell]{color:var(--icon-shell)}
+.file-icon[data-type=image]{color:var(--icon-image)}
+.file-icon[data-type=pdf]{color:var(--icon-pdf)}
+.file-icon[data-type=archive]{color:var(--icon-archive)}
+.file-icon[data-type=database]{color:var(--icon-database)}
+.file-icon[data-type=git]{color:var(--icon-git)}
+.file-icon[data-type=package]{color:var(--icon-package)}
+.file-icon[data-type=docker]{color:var(--icon-docker)}
+.file-icon[data-type=code]{color:var(--icon-code)}
+.file-icon[data-type=file]{color:var(--icon-file)}
+.file-icon[data-type=cmake]{color:var(--icon-cmake);--file-icon-secondary:var(--icon-cmake-secondary);--file-icon-tertiary:var(--icon-cmake-tertiary)}
+.file-icon[data-type=make]{color:var(--icon-make);--file-icon-secondary:var(--icon-make-secondary)}
+.file-icon[data-type=gn]{color:var(--icon-gn)}
+.file-icon[data-type=ninja]{color:var(--icon-ninja)}
+.file-icon[data-type=bazel]{color:var(--icon-bazel);--file-icon-secondary:var(--icon-bazel-secondary)}
+.file-icon[data-type=license]{color:var(--icon-license)}
+.file-icon[data-type=agents]{color:var(--icon-agents)}
+.file-icon[data-type=readme]{color:var(--icon-readme)}
