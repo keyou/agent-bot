@@ -44,6 +44,10 @@ describe("ThreadWriterProcess", () => {
   });
 
   test("ignores malformed Restart Manager entries", () => {
+    expect(parseWindowsLockOwners(JSON.stringify({
+      writerPid: 12, writerProcessName: "codex.exe", applicationPid: 12, applicationProcessName: "codex.exe",
+      launcherPids: [500, 600, -1, null, "123"],
+    }))[0]?.launcherPids).toEqual([500, 600]);
     expect(parseWindowsLockOwners(JSON.stringify([
       null,
       { writerPid: 0, writerProcessName: "codex.exe" },

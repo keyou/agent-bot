@@ -41,6 +41,8 @@ export type MappedCodexNotification =
       cumulativeTotalTokens?: number;
       lastCachedTokens?: number;
       cumulativeCachedTokens?: number;
+      lastOutputTokens?: number;
+      cumulativeOutputTokens?: number;
       contextTokens?: number;
     }
   | {
@@ -155,6 +157,8 @@ export function mapCodexNotification(method: string, params: unknown): MappedCod
       cumulativeTotalTokens: totalTokenCount(params.tokenUsage.total),
       lastCachedTokens: reportedTokenCount(params.tokenUsage.last.cachedInputTokens),
       cumulativeCachedTokens: reportedTokenCount(params.tokenUsage.total.cachedInputTokens),
+      lastOutputTokens: reportedTokenCount(params.tokenUsage.last.outputTokens),
+      cumulativeOutputTokens: reportedTokenCount(params.tokenUsage.total.outputTokens),
       contextTokens: numberValue(params.tokenUsage.last.totalTokens),
     };
   }

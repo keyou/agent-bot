@@ -239,6 +239,29 @@ describe("CodexRuntime", () => {
     expect(client.requests.at(-1)).toMatchObject({ method: "turn/start", params: { model: "gpt-next", modelBackendVariant: null } });
     runtime.close();
   });
+  test.each([
+    { modelProvider: "other", model: "selected" },
+    { modelProvider: "expected", model: "other" },
+    { modelProvider: undefined, model: "selected" },
+    { modelProvider: "expected", model: undefined },
+  ])("rejects a draft suggestion thread without confirmed settings: %j", async actual => {
+    const client = new FakeAppServerClient();
+    client.startResult = { thread: { id: "prediction", ephemeral: true }, ...actual };
+    const runtime = new CodexRuntime(provider(client), logger());
+    const input = { cwd: process.cwd(), model: "selected", modelProvider: "expected", developerInstructions: "Predict" };
+    const options = { textOnly: true as const, signal: new AbortController().signal };
+    try {
+      await expect(runtime.openReadOnlyThread(input, options)).rejects.toThrow("未生效");
+      expect(client.requests.at(-1)).toEqual({ method: "thread/unsubscribe", params: { threadId: "prediction" } });
+      expect(client.requests.some(request => request.method === "turn/start")).toBe(false);
+      client.startResult = { thread: { id: "prediction", ephemeral: true }, modelProvider: "expected", model: "selected" };
+      const thread = await runtime.openReadOnlyThread(input, options);
+      await thread.start("conversation");
+      expect(client.requests.at(-1)?.method).toBe("turn/start");
+      await thread.close();
+    } finally { runtime.close(); }
+  });
+
   test("starts an ephemeral thread without persisted title or history requests", async () => {
     const client = new FakeAppServerClient();
     client.startResult = { thread: { id: "tmp-thread", ephemeral: true }, model: "test", reasoningEffort: "medium" };
@@ -440,6 +463,53 @@ describe("CodexRuntime", () => {
     }]);
     expect(events.at(-1)).toMatchObject({ type: "turn_completed", turnId, finalResponse: "Follow-up" });
     expect(client.requests.some(({ method }) => method === "turn/start")).toBe(false);
+  });
+
+  test("reports the active turn's output rate without input, queued time or overlapping tools", async () => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime(provider(client), logger());
+    const rates: (number | undefined)[] = [];
+    runtime.onEvent(event => {
+      if (event.type === "token_usage_updated") rates.push(event.outputTokensPerSecond);
+    });
+    await runtime.createSession({ localSessionId: "s1", agentName: "codex", cwd: process.cwd(), permissionMode: "auto" });
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      const ids = { threadId: "thr_1", turnId: await runtime.startTurn("s1", "hello") };
+      const usage = (last: number, total: number) => client.emit("thread/tokenUsage/updated", {
+        ...ids, tokenUsage: {
+          last: { inputTokens: 12_000, cachedInputTokens: 10_000, outputTokens: last, reasoningOutputTokens: 20 },
+          total: { inputTokens: 500_000, cachedInputTokens: 400_000, outputTokens: total },
+        },
+      });
+      client.emit("queue/status", { ...ids, state: "waiting" });
+      now = 10_000;
+      client.emit("queue/status", { ...ids, state: "ready" });
+      now += 2_000;
+      usage(100, 8_000);
+      const tool = (id: string, running: boolean) => client.emit(running ? "item/started" : "item/completed", {
+        ...ids, item: { type: "commandExecution", id, command: "test", status: running ? "inProgress" : "completed" },
+      });
+      tool("a", true);
+      now += 1_000;
+      tool("b", true);
+      now += 4_000;
+      tool("a", false);
+      now += 3_000;
+      tool("b", false);
+      usage(100, 8_000);
+      usage(100, 7_000);
+      now += 3_000;
+      usage(50, 8_050);
+      expect(rates).toEqual([50, undefined, undefined, 30]);
+      client.emit("turn/completed", { threadId: ids.threadId, turn: { id: ids.turnId, status: "completed" } });
+      client.nextTurnId = "turn_2";
+      ids.turnId = await runtime.startTurn("s1", "next");
+      now += 2_000;
+      usage(150, 8_200);
+      expect(rates.at(-1)).toBe(75);
+    } finally { clock.mockRestore(); }
   });
 
   test("clears queue status on real model output even when queue-end was omitted", async () => {
@@ -914,6 +984,45 @@ describe("CodexRuntime", () => {
       runtime.close();
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  test.each([["keep", "cancelled", 2], [null, "first", 0]] as const)(
+    "reverts a paginated thread in place through %s, excluding the following turn", async (lastTurnId, beforeTurnId, count) => {
+      const client = new FakeAppServerClient();
+      client.resumeResult = { thread: { id: "original", historyMode: "paginated" } };
+      client.turnListResults.push(
+        { data: [{ id: "head", status: "completed" }, { id: "cancelled", status: "interrupted" }], nextCursor: "older" },
+        { data: [{ id: "keep", status: "completed" }, { id: "first", status: "completed" }] },
+      );
+      const runtime = new CodexRuntime(provider(client), logger());
+      const task = { localSessionId: "s", remoteSessionId: "original" };
+      await runtime.resumeSession({ ...task, agentName: "codex", cwd: process.cwd(), permissionMode: "auto" });
+      await expect(runtime.revertSession({ ...task, lastTurnId, expectedHeadTurnId: "head" })).resolves.toMatchObject(task);
+      expect(client.requests.at(-1)).toEqual({ method: "thread/revert", params: { threadId: "original", beforeTurnId } });
+      expect(runtime.getSession("s")).toMatchObject({ ...task, turnCount: count });
+      runtime.close();
+    });
+
+  test("native Reset rejects stale history and ambiguous errors, and falls back only on unsupported servers", async () => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime(provider(client), logger());
+    const task = { localSessionId: "s", remoteSessionId: "original", agentName: "codex", cwd: process.cwd(), permissionMode: "auto" as const };
+    const request = { ...task, lastTurnId: "keep", expectedHeadTurnId: "head" };
+    client.resumeResult = { thread: { id: "original", historyMode: "legacy" } };
+    await runtime.resumeSession(task);
+    expect(await runtime.revertSession(request)).toBeUndefined();
+    client.resumeResult = { thread: { id: "original", historyMode: "paginated" } };
+    await runtime.resumeSession(task);
+    client.readResult = { thread: { turns: [{ id: "keep", status: "completed" }, { id: "head", status: "completed" }] } };
+    await expect(runtime.revertSession({ ...request, expectedHeadTurnId: "stale" })).rejects.toThrow("历史已变化");
+    await expect(runtime.revertSession({ ...request, lastTurnId: "missing" })).rejects.toThrow("历史已变化");
+    await expect(runtime.revertSession({ ...request, lastTurnId: null, editingTurnId: "head" })).rejects.toThrow("历史不完整");
+    expect(client.requests.some(r => r.method === "thread/revert")).toBe(false);
+    client.revertError = new AppServerRequestError("thread/revert", -32601, "Method not found");
+    expect(await runtime.revertSession(request)).toBeUndefined();
+    client.revertError = new Error("timeout");
+    await expect(runtime.revertSession(request)).rejects.toThrow("timeout");
+    runtime.close();
   });
 
   test("counts paginated Turns and reads rollout disk usage without loading full history", async () => {
@@ -4478,6 +4587,7 @@ class FakeAppServerClient {
   startErrors: Error[] = [];
   resumeResult: unknown = { thread: { id: "thr_1", turns: [] }, model: "gpt-test", reasoningEffort: "medium" };
   resumeResults: unknown[] = [];
+  revertError?: Error;
   unsubscribeResult: unknown = { status: "unsubscribed" };
   unsubscribeErrors: Error[] = [];
   unsubscribeResponse?: () => Promise<void>;
@@ -4543,6 +4653,10 @@ class FakeAppServerClient {
       if (error) throw error;
       await this.unsubscribeResponse?.();
       return this.unsubscribeResult as T;
+    }
+    if (method === "thread/revert") {
+      if (this.revertError) throw this.revertError;
+      return { thread: { id: (params as { threadId: string }).threadId } } as T;
     }
     if (method === "thread/fork") {
       const error = this.forkErrors.shift();

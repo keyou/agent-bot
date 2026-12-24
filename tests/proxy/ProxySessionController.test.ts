@@ -9756,6 +9756,11 @@ describe("ProxySessionController", () => {
     if (family === "traex") expect(writers.inspect).toHaveBeenCalledWith("rollout-desktop.jsonl.lock");
     runtime.getProcessInfo = () => ({pid:owner.writerPid});
     expect(await controller.controlWorkspaceChatOccupied(task)).toBe(false);
+    owner.launcherPids = [9092, 74536];
+    runtime.getProcessInfo = () => ({pid:74536});
+    expect(await controller.controlWorkspaceChatOccupied(task)).toBe(false);
+    writers.inspect.mockResolvedValueOnce([owner, { ...owner, writerPid: 77, launcherPids: [85] }]);
+    expect(await controller.controlWorkspaceChatOccupied(task)).toBe(true);
     remote.status = "active"; remote.lastTurnStatus = "inProgress";
     expect(await controller.controlWorkspaceChatOccupied(task)).toBe(true);
     const branch = await controller.controlForkWorkspaceChat(task);
@@ -13918,6 +13923,31 @@ describe("ProxySessionController", () => {
     expect(nextTask.agentName).toBe("acp");
   });
 
+  test("Reset reverts only the current thread and does not fork on a failed revert", async () => {
+    const { controller, runtime, store } = fixture();
+    await controller.onMessage(groupMessage("origin", "/new Resettable"));
+    const sessionId = store.getUserContext("chat_id:origin")!.currentSessionId!;
+    const original = runtime.getSession(sessionId)!;
+    for (const [i, turnId] of ["keep", "head"].entries()) {
+      store.saveTurnSnapshot(turnId, sessionId, { sessionId, turnId, status: "completed", startedAt: i + 1 }, "chat_id:origin");
+    }
+    store.saveTurnRuntimeOrigin("keep", sessionId, original.agentName, "parent");
+    store.saveTurnParent("head", sessionId, "keep");
+    store.updateRuntimeSession(sessionId, { lastTurnId: "head", lastTurnStatus: "completed" });
+    const revert = runtime.revertSession = vi.fn(async () => original).mockRejectedValueOnce(new Error("timeout"));
+    const reset = () => controller.controlResetTaskToTurn(sessionId, "keep", { quiet: true });
+    await expect(reset()).rejects.toThrow("timeout");
+    expect(store.getSession(sessionId)?.lastTurnId).toBe("head");
+    await expect(reset()).resolves.toMatchObject({ lastTurnId: "keep", remoteSessionId: original.remoteSessionId });
+    expect(revert).toHaveBeenLastCalledWith({
+      localSessionId: sessionId, remoteSessionId: original.remoteSessionId, expectedHeadTurnId: "head", lastTurnId: "keep",
+    });
+    expect(runtime.forkSession).not.toHaveBeenCalled();
+    expect(store.workspaceRemovedTurns(sessionId, "keep")).toMatchObject([{ anchor: "keep", ids: ["head"], reverted: true }]);
+    expect(store.findLatestCompletedTurnId(sessionId)).toBe("keep");
+    expect(store.listReplacedResetThreads()).toEqual([]);
+  });
+
   test("lists and resets completed turns through targeted CLI controls", async () => {
     const { controller, runtime, outbound, store } = fixture();
     await controller.onMessage(groupMessage("origin", "/new Resettable"));
@@ -13989,11 +14019,14 @@ describe("ProxySessionController", () => {
     ]);
   });
 
-  test.each([false, true])("edits a historical Workspace prompt in the same task with first turn=%s", async (first) => {
+  test.each([[false, false], [true, false], [false, true], [true, true]])(
+    "edits a historical Workspace prompt with first turn=%s, native revert=%s", async (first, native) => {
     const { controller, runtime, store } = fixture();
     await controller.onMessage(groupMessage("origin", "/new Editable"));
     const sessionId = store.getUserContext("chat_id:origin")!.currentSessionId!;
     const original = store.getSession(sessionId)!;
+    const revert = vi.fn(async () => runtime.getSession(sessionId)!);
+    if (native) runtime.revertSession = revert;
     for (const [index, id] of ["turn_a", "turn_b", "turn_c"].entries()) {
       store.saveTurnSnapshot(id, sessionId, { sessionId, turnId: id, status: "completed", prompt: id, startedAt: 100 + index }, original.contextKey);
     }
@@ -14012,14 +14045,21 @@ describe("ProxySessionController", () => {
     expect(store.workspaceRemovedTurns(sessionId, store.workspaceTurnHead(reset))[0]?.ids).toEqual(first
       ? ["turn_a", "turn_b", "turn_c"] : ["turn_b", "turn_c"]);
     expect(store.getUserContext("chat_id:origin")?.currentSessionId).toBe(sessionId);
-    if (first) {
+    if (native) {
+      expect(revert).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        remoteSessionId: original.remoteSessionId, editingTurnId: hooks.edit.turn, lastTurnId: first ? null : "turn_a",
+      }));
+      expect(reset.remoteSessionId).toBe(original.remoteSessionId);
+      expect(store.findLatestCompletedTurnId(sessionId)).toBe(first ? undefined : "turn_a");
+    } else if (first) {
       expect(runtime.createSession).toHaveBeenCalledTimes(2);
       expect(runtime.forkSession).not.toHaveBeenCalled();
     } else expect(runtime.forkSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ localSessionId: sessionId, lastTurnId: "turn_a" }));
 
     await controller.controlSendTaskPrompt(sessionId, "Edited", hooks);
-    expect(runtime.forkSession).toHaveBeenCalledTimes(first ? 0 : 1);
-    expect(runtime.createSession).toHaveBeenCalledTimes(first ? 2 : 1);
+    expect(revert).toHaveBeenCalledTimes(native ? 1 : 0);
+    expect(runtime.forkSession).toHaveBeenCalledTimes(first || native ? 0 : 1);
+    expect(runtime.createSession).toHaveBeenCalledTimes(first && !native ? 2 : 1);
     expect(runtime.startTurn).toHaveBeenLastCalledWith(sessionId, "Edited");
     expect(runtime.steerTurn).not.toHaveBeenCalled();
     expect(store.getTurnParent("turn_1", sessionId)).toBe(first ? undefined : "turn_a");

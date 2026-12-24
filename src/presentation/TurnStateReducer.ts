@@ -194,6 +194,7 @@ function reduceEvent(state: TurnViewState, event: AgentEvent, historical: boolea
         tokenUsageTotalCumulative: total.cumulative,
         cachedInputTokens: cached.value,
         tokenUsageCachedCumulative: cached.cumulative,
+        outputTokensPerSecond: event.outputTokensPerSecond ?? state.outputTokensPerSecond,
         latestContextTokens: event.contextTokens === undefined
           ? state.latestContextTokens
           : normalizeTokenCount(event.contextTokens),

@@ -98,6 +98,7 @@ export type AgentEvent =
       cumulativeTotalTokens?: number;
       lastCachedTokens?: number;
       cumulativeCachedTokens?: number;
+      outputTokensPerSecond?: number;
       contextTokens?: number;
     }
   | {
@@ -161,6 +162,7 @@ export interface ConversationTurn {
 
 export interface RemoteTurnDetails {
   turnId: string;
+  olderCursor?: string;
   status: "completed" | "cancelled" | "failed";
   startedAt?: number;
   completedAt?: number;
@@ -187,6 +189,7 @@ export interface RemoteHistoryPage {
 
 export interface RemoteSessionSummary {
   id: string;
+  rolloutPath?: string;
   title?: string;
   preview?: string;
   cwd: string;
@@ -277,6 +280,14 @@ export interface ForkRuntimeSessionInput extends CreateRuntimeSessionInput {
   lastTurnId: string;
 }
 
+export interface RevertRuntimeSessionInput {
+  localSessionId: string;
+  remoteSessionId: string;
+  lastTurnId: string | null;
+  expectedHeadTurnId: string;
+  editingTurnId?: string;
+}
+
 export interface ModelOption {
   id: string;
   displayName?: string;
@@ -350,6 +361,8 @@ export interface AgentRuntime {
   // The runtime must verify a resume before any subsequent turn or remote operation.
   prepareSessionForSettings?(input: ResumeRuntimeSessionInput): Promise<RuntimeSession>;
   forkSession?(input: ForkRuntimeSessionInput): Promise<RuntimeSession>;
+  /** Keep the prefix through lastTurnId (null for an empty thread). Only unsupported runtimes return undefined. */
+  revertSession?(input: RevertRuntimeSessionInput): Promise<RuntimeSession | undefined>;
   getSession(localSessionId: string): RuntimeSession | undefined;
   // Drop local monitoring only; do not interrupt, unsubscribe, or archive remote work.
   forgetSession?(localSessionId: string): void;

@@ -9,6 +9,7 @@ const THREAD_WRITER_LOCK_FILE_PATTERN = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[
 
 export interface ThreadWriterProcess {
   writerPid: number;
+  launcherPids?: number[];
   writerProcessName: string;
   writerStartedAt?: string;
   applicationPid: number;
@@ -113,6 +114,9 @@ export function parseWindowsLockOwners(value: string): ThreadWriterProcess[] {
     if (!writerPid || !applicationPid || !writerProcessName || !applicationProcessName) return [];
     return [{
       writerPid,
+      ...(Array.isArray(record.launcherPids) ? {
+        launcherPids: record.launcherPids.filter((pid): pid is number => positiveInteger(pid) !== undefined),
+      } : {}),
       writerProcessName,
       writerStartedAt: stringValue(record.writerStartedAt),
       applicationPid,
@@ -363,9 +367,15 @@ try {
     if ($null -eq $writer) { throw "Cannot identify reported thread writer PID $writerPid; retry the inspection." }
     $application = $writer
     $cursor = $writer
+    $launcherPids = @()
     for ($depth = 0; $depth -lt 8 -and $cursor.ParentProcessId -gt 1; $depth++) {
       $parent = Get-AgentBotProcess $cursor.ParentProcessId
       if ($null -eq $parent) { break }
+      # npm launchers on Windows: cmd.exe -> node.exe -> codex.exe.
+      if ($launcherPids.Count -eq $depth -and $parent.Name -match '^(cmd|node)\.exe$' -and
+          $parent.CreationDate -and $cursor.CreationDate -and $parent.CreationDate -le $cursor.CreationDate) {
+        $launcherPids += [int]$parent.ProcessId
+      }
       if ($parent.Name -ieq 'ChatGPT.exe' -and $parent.ExecutablePath -match 'OpenAI[.\\]Codex') {
         $application = $parent
         break
@@ -376,6 +386,7 @@ try {
     $desktop = $application.Name -ieq 'ChatGPT.exe' -and $application.ExecutablePath -match 'OpenAI[.\\]Codex'
     $owners += [pscustomobject]@{
       writerPid = $writerPid
+      launcherPids = $launcherPids
       writerProcessName = $writer.Name
       writerStartedAt = Get-AgentBotStartTime $writerPid
       applicationPid = [int]$application.ProcessId

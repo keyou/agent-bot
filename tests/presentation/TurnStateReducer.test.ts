@@ -497,7 +497,7 @@ describe("TurnStateReducer", () => {
   test("accumulates current-turn token usage from cumulative notifications without double counting", () => {
     let state = createTurnViewState("s1", "turn_1", 1_000);
     state = reduceTurnEvent(state, event("token_usage_updated", {
-      lastTokens: 123, cumulativeTokens: 1_000, contextTokens: 120_000,
+      lastTokens: 123, cumulativeTokens: 1_000, contextTokens: 120_000, outputTokensPerSecond: 42,
     }));
     state = reduceTurnEvent(state, event("token_usage_updated", {
       lastTokens: 123, cumulativeTokens: 1_000, contextTokens: 120_000,
@@ -507,6 +507,7 @@ describe("TurnStateReducer", () => {
     }));
 
     expect(state.totalTokens).toBe(579);
+    expect(state.outputTokensPerSecond).toBe(42);
     expect(state.tokenUsageCumulative).toBe(1_456);
     expect(state.latestContextTokens).toBe(121_000);
     expect(state.modelCallCount).toBe(2);

@@ -153,6 +153,41 @@ export interface CompletedTurnIndexRecord {
   updatedAt: string;
 }
 
+export interface WorkspaceMessageMatch {
+  turn?: string;
+  row: string;
+  excerpt: string;
+}
+
+type WorkspaceTurnNode = { owner: string; linked: string | null; parent: string | null; workspaceParent: string | null };
+type WorkspacePromptRow = {
+  owner: string; startedAt: number | null; prompt: string | null; request: string | null;
+  status: string; completedAt: number | null; durationMs: number | null;
+  images: number | null; answer: string | null; followups: string | null;
+};
+type SearchMessages = { rid: number; revision: string; messages: { row: string; text: string }[]; preview?: WorkspacePromptRow };
+const workspacePromptColumns = `local_session_id AS owner,
+  json_extract(snapshot_json, '$.startedAt') AS startedAt,
+  json_extract(snapshot_json, '$.status') AS status,
+  json_extract(snapshot_json, '$.completedAt') AS completedAt,
+  json_extract(snapshot_json, '$.durationMs') AS durationMs,
+  json_extract(snapshot_json, '$.prompt') AS prompt,
+  json_extract(snapshot_json, '$.promptRequestId') AS request,
+  json_array_length(snapshot_json, '$.promptImagePaths') AS images,
+  CASE WHEN instr(snapshot_json, '"kind":"user"') THEN
+    (SELECT json_group_array(json_object('id', json_extract(value, '$.id'), 'text', json_extract(value, '$.text'),
+      'images', json_array_length(value, '$.localImagePaths'), 'startedAt', json_extract(value, '$.startedAt')))
+     FROM json_each(snapshot_json, '$.activities') WHERE json_extract(value, '$.kind') = 'user')
+  END AS followups`;
+
+export function matchWorkspaceMessage(text: string, query: string, row: string, turn?: string): WorkspaceMessageMatch | undefined {
+  const index = text.toLowerCase().indexOf(query);
+  if (index < 0) return;
+  const start = Math.max(0, index - 16), end = index + query.length + 64;
+  const excerpt = (start ? "…" : "") + text.slice(start, end).replace(/\s+/gu, " ").trim() + (end < text.length ? "…" : "");
+  return { turn, row, excerpt };
+}
+
 export interface TurnPromptSummary {
   status?: string;
   prompt?: string;
@@ -324,6 +359,22 @@ export class StateStore {
   private readonly db: Database.Database;
   private readonly queuedPromptDispatches = new Map<string, QueuedPromptRecord>();
   private replyRevision = 0;
+  private readonly searchMessages = new Map<string, SearchMessages>();
+  private readonly searchListeners = new Set<(id: string) => void>();
+
+  onWorkspaceHistoryChanged(listener: (id: string) => void) {
+    this.searchListeners.add(listener);
+    return () => this.searchListeners.delete(listener);
+  }
+
+  workspaceSearchRevision(id: string) {
+    return this.db.prepare("SELECT max(updated_at) FROM turn_snapshots WHERE local_session_id=?").pluck().get(id) as string | null;
+  }
+
+  clearWorkspaceSearchCache() {
+    this.searchMessages.clear();
+  }
+  private searchDataVersion?: number;
   readonly previews: TurnPreviewJournal;
   readonly inMemory: boolean;
   readonly schedules: ScheduledTaskStore;
@@ -510,6 +561,7 @@ export class StateStore {
   }
 
   close(): void {
+    this.searchMessages.clear();
     this.previews.close();
     this.db.close();
   }
@@ -1333,6 +1385,7 @@ export class StateStore {
       `).run(localSessionId, localSessionId, now, localSessionId, localSessionId);
     });
     archive();
+    for (const notify of this.searchListeners) notify(localSessionId);
   }
 
   updateRuntimeSession(
@@ -1396,6 +1449,10 @@ export class StateStore {
         `,
       )
       .run(turnId, localSessionId, contextKey ?? null, JSON.stringify(snapshot), now);
+    if (result.changes) {
+      this.searchMessages.delete(turnId);
+      for (const notify of this.searchListeners) notify(localSessionId);
+    }
     if (result.changes && turn?.status === "completed") this.replyRevision++;
   }
 
@@ -1421,11 +1478,23 @@ export class StateStore {
       }
       this.db.prepare("DELETE FROM turn_deliveries WHERE turn_id = ?").run(pendingTurnId);
       this.db.prepare("DELETE FROM turn_snapshots WHERE turn_id = ?").run(pendingTurnId);
+      this.searchMessages.delete(pendingTurnId);
     })();
   }
 
   listTaskMessageActivity(since: string, through: string): TaskMessageActivity[] {
     return readTaskMessageActivity(this.db, since, through);
+  }
+
+  workspaceSuggestionSettings(owner: string): unknown {
+    const row = this.db.prepare("SELECT value_json FROM workspace_suggestion_settings WHERE owner_id = ?")
+      .get(owner) as { value_json: string } | undefined;
+    return row && JSON.parse(row.value_json);
+  }
+
+  saveWorkspaceSuggestionSettings(owner: string, settings: object): void {
+    this.db.prepare(`INSERT INTO workspace_suggestion_settings(owner_id, value_json) VALUES (?, ?)
+      ON CONFLICT(owner_id) DO UPDATE SET value_json = excluded.value_json`).run(owner, JSON.stringify(settings));
   }
 
   listWorkspaceStashes(scope: string): {id: string; summary: string}[] {
@@ -1512,6 +1581,18 @@ export class StateStore {
         AND json_type(payload_json, '$.resetTurnId') = 'null'`).get(task, remote));
   }
 
+  listReplacedResetThreads(): Array<{ agentName: string; remoteSessionId: string }> {
+    // Only the displaced thread is superseded. The fork source may be another user's task.
+    return this.db.prepare(`
+      SELECT DISTINCT s.agent_name AS agentName, json_extract(a.payload_json, '$.previousRemoteSessionId') AS remoteSessionId
+      FROM audit_events a JOIN sessions s ON s.local_session_id = json_extract(a.payload_json, '$.localSessionId')
+      WHERE a.event_type = 'session_reset_to_turn'
+        AND json_extract(a.payload_json, '$.previousRemoteSessionId') <> json_extract(a.payload_json, '$.forkedRemoteSessionId')
+        AND NOT EXISTS (SELECT 1 FROM sessions live WHERE live.agent_name = s.agent_name
+          AND live.remote_session_id = json_extract(a.payload_json, '$.previousRemoteSessionId'))
+    `).all() as Array<{ agentName: string; remoteSessionId: string }>;
+  }
+
   recordSessionReset(task: string, context: string, session: RuntimeSession, details: {
     previousRemoteSessionId: string; sourceRemoteSessionId: string; resetTurnId: string | null; resetTurnStatus?: string; workspaceEditRequest?: string;
   }): void {
@@ -1545,6 +1626,100 @@ export class StateStore {
       if (ids.length > limit) break;
     }
     return { ids: ids.slice(0, limit), more: ids.length > limit, beforeMissing: !found };
+  }
+
+  async workspacePromptPage(session: string, head: string | undefined, before: string | undefined, cancelled: () => boolean) {
+    this.validateWorkspaceSearchCache();
+    const page = this.workspaceTurnPage(session, head, before, 100);
+    // Project only public messages. Never hydrate a turn journal or send tool output to the navigator.
+    const read = this.db.prepare(`SELECT ${workspacePromptColumns},
+      substr(coalesce(nullif(json_extract(snapshot_json, '$.finalResponse'), ''),
+        json_extract(snapshot_json, '$.assistantText')), 1, 240) AS answer FROM turn_snapshots WHERE turn_id = ?`);
+    const turns = [];
+    let size = 0, deadline = performance.now() + 8;
+    for (const id of page.ids) {
+      if (performance.now() >= deadline) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        if (cancelled()) return;
+        deadline = performance.now() + 8;
+      }
+      const row = this.searchMessages.get(id)?.preview ?? read.get(id) as WorkspacePromptRow | undefined;
+      if (!row) return { turns, beforeMissing: true, more: false };
+      turns.push({ ...row, id });
+      size += (row.prompt?.length ?? 0) + (row.followups?.length ?? 0);
+      if (size >= 256_000) break;
+    }
+    return { turns, beforeMissing: page.beforeMissing, more: page.more || turns.length < page.ids.length };
+  }
+
+  async searchWorkspaceMessages(tasks: SessionRecord[], query: string, receive: (id: string, match: WorkspaceMessageMatch) => void,
+    cancelled: () => boolean): Promise<void> {
+    if (!query || !tasks.length || cancelled()) return;
+    await this.visitWorkspaceMessages(tasks, (id, turn, messages) => {
+      for (const message of messages) {
+        const match = matchWorkspaceMessage(message.text, query, message.row, turn);
+        if (match) receive(id, match);
+      }
+    }, cancelled);
+  }
+
+  private validateWorkspaceSearchCache(): void {
+    // Local writes invalidate one turn. Other SQLite connections can replace snapshots too.
+    const version = this.db.pragma("data_version", { simple: true }) as number;
+    if (version !== this.searchDataVersion && this.searchMessages.size) {
+      // Both columns are covered by idx_workspace_turn_head, even for very large snapshots.
+      const revisions = new Map(this.db.prepare("SELECT rowid, updated_at FROM turn_snapshots").raw().all() as [number, string][]);
+      for (const [id, cached] of this.searchMessages) {
+        if (revisions.get(cached.rid) !== cached.revision) this.searchMessages.delete(id);
+      }
+    }
+    this.searchDataVersion = version;
+  }
+
+  async visitWorkspaceMessages(tasks: SessionRecord[],
+    receive: (id: string, turn: string, messages: SearchMessages["messages"]) => void,
+    cancelled: () => boolean, maxTurnsPerTask = Infinity): Promise<void> {
+    this.validateWorkspaceSearchCache();
+    const read = this.db.prepare(`SELECT rowid AS rid, updated_at AS revision, ${workspacePromptColumns},
+      CASE WHEN json_extract(snapshot_json, '$.status') = 'completed'
+        AND json_extract(snapshot_json, '$.continuedToTurnId') IS NULL
+        THEN coalesce(nullif(json_extract(snapshot_json, '$.finalResponse'), ''), json_extract(snapshot_json, '$.assistantText'))
+        END AS answer
+      FROM turn_snapshots WHERE turn_id = ? AND coalesce(json_array_length(snapshot_json, '$.taskNotificationCard'), 0) = 0`);
+    const links = new Map<string, WorkspaceTurnNode>();
+    let deadline = performance.now() + 8;
+    for (const task of tasks) {
+      const id = task.localSessionId;
+      const shared = this.listTaskMetadata(id, "workspace-app-parent").length ? undefined : links;
+      let remaining = maxTurnsPerTask;
+      for (const turn of this.workspaceTurnChain(id, this.workspaceTurnHead(task), shared)) {
+        if (remaining-- <= 0) break;
+        // Yield during cold searches; never retain tools, reasoning or in-progress model output.
+        if (performance.now() >= deadline) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          if (cancelled()) return;
+          deadline = performance.now() + 8;
+        }
+        let cached = this.searchMessages.get(turn);
+        if (!cached) {
+          const data = read.get(turn) as (WorkspacePromptRow & { rid: number; revision: string }) | undefined;
+          const messages: SearchMessages["messages"] = [];
+          if (data?.prompt) messages.push({ row: "prompt", text: data.prompt });
+          for (const item of JSON.parse(data?.followups ?? "[]") as { id: string; text: string }[]) {
+            const row = item.id?.startsWith("steer:workspace:") ? item.id.replace("steer:workspace:", "steer:") : "activity:" + item.id;
+            if (item.text) messages.push({ row, text: item.text });
+          }
+          if (data?.answer) messages.push({ row: "answer", text: data.answer });
+          if (data) {
+            const { rid, revision, answer, ...prompt } = data;
+            cached = { rid, revision, messages };
+            if (answer != null) cached.preview = { ...prompt, answer: Array.from(answer.slice(0,480)).slice(0,240).join("") };
+            this.searchMessages.set(turn, cached);
+          }
+        }
+        receive(id, turn, cached?.messages ?? []);
+      }
+    }
   }
 
   workspacePromptBeforeNotifications(localSessionId: string, head: string | undefined): string | undefined {
@@ -1613,12 +1788,13 @@ export class StateStore {
     const resets = this.db.prepare(`SELECT id AS revision, created_at AS resetAt,
       json_extract(payload_json, '$.resetTurnId') AS anchor,
       json_extract(payload_json, '$.previousHeadTurnId') AS previousHead,
+      json_extract(payload_json, '$.previousRemoteSessionId') = json_extract(payload_json, '$.forkedRemoteSessionId') AS reverted,
       json_type(payload_json, '$.previousHeadTurnId') IS NULL AS legacy,
       json_extract(payload_json, '$.previousRemoteSessionId') AS previousRemote
       FROM audit_events
       WHERE event_type = 'session_reset_to_turn' AND json_extract(payload_json, '$.localSessionId') = ?
       ORDER BY id DESC`).all(localSessionId) as Array<{ revision: number; resetAt: string; anchor: string | null;
-        previousHead: string | null; legacy: number; previousRemote: string | null }>;
+        previousHead: string | null; legacy: number; previousRemote: string | null; reverted: number | null }>;
     if (!resets.length) return [];
     const claimed = new Set(this.workspaceTurnChain(localSessionId, head));
     // Shared snapshots use the importing task's links, just as in workspaceTurnChain.
@@ -1637,8 +1813,8 @@ export class StateStore {
       WHERE s.local_session_id = ? AND NOT EXISTS (SELECT 1 FROM turn_runtime_origins r WHERE r.turn_id = s.turn_id)
         AND json_extract(s.snapshot_json, '$.startedAt') <= ?
       ORDER BY json_extract(s.snapshot_json, '$.startedAt') DESC, s.rowid DESC LIMIT 1`).pluck();
-    const groups: Array<{ revision: number; anchor: string | null; ids: string[] }> = [];
-    for (const { revision, anchor, previousHead, legacy, previousRemote, resetAt } of resets) {
+    const groups: Array<{ revision: number; anchor: string | null; ids: string[]; reverted: boolean }> = [];
+    for (const { revision, anchor, previousHead, legacy, previousRemote, resetAt, reverted } of resets) {
       let id: string | null | undefined = previousHead;
       if (legacy) {
         id = legacyHead.get(localSessionId, previousRemote, resetAt) as string | undefined
@@ -1655,7 +1831,7 @@ export class StateStore {
       }
       if (!ids.length || (legacy && id !== anchor)) continue;
       for (const turn of ids) claimed.add(turn);
-      groups.push({ revision, anchor, ids: ids.reverse() });
+      groups.push({ revision, anchor, ids: ids.reverse(), reverted: Boolean(reverted) });
     }
     return groups.reverse();
   }
@@ -1696,25 +1872,25 @@ export class StateStore {
     return { turnCount, totalTokens };
   }
 
-  private *workspaceTurnChain(localSessionId: string, head: string | undefined): IterableIterator<string> {
+  private *workspaceTurnChain(localSessionId: string, head: string | undefined, shared?: Map<string, WorkspaceTurnNode>): IterableIterator<string> {
     const read = this.db.prepare(`SELECT s.local_session_id AS owner, p.turn_id AS linked,
         p.parent_turn_id AS parent, w.value AS workspaceParent
       FROM turn_snapshots s LEFT JOIN turn_parent_links p ON p.turn_id = s.turn_id
       LEFT JOIN task_metadata w ON w.local_session_id = ? AND w.kind = 'workspace-app-parent' AND w.key = s.turn_id
       WHERE s.turn_id = ?`);
-    type Node = { owner: string; linked: string | null; parent: string | null; workspaceParent: string | null };
     let id = head;
     const seen = new Set<string>(), backfilled = new Set<string>();
     while (id && !seen.has(id) && seen.size < 20_000) {
       seen.add(id);
-      let node = read.get(localSessionId, id) as Node | undefined;
+      let node = shared?.get(id) ?? read.get(localSessionId, id) as WorkspaceTurnNode | undefined;
       if (!node || seen.size === 1 && node.owner !== localSessionId
         && node.workspaceParent === null && !this.hasTaskHistoryTurn(localSessionId, id)) break;
       if (node.workspaceParent === null && !node.linked && !backfilled.has(node.owner)) {
         this.backfillTurnParents(node.owner);
         backfilled.add(node.owner);
-        node = read.get(localSessionId, id) as Node;
+        node = read.get(localSessionId, id) as WorkspaceTurnNode;
       }
+      if (node.linked && node.workspaceParent === null) shared?.set(id, node);
       yield id;
       if (node.workspaceParent !== null) {
         id = node.workspaceParent || undefined;
@@ -1793,11 +1969,13 @@ export class StateStore {
       json_extract(snapshot_json, '$.startedAt') AS startedAt,
       json_extract(snapshot_json, '$.model') AS model,
       json_extract(snapshot_json, '$.reasoningEffort') AS thinking,
+      json_extract(snapshot_json, '$.outputTokensPerSecond') AS outputTokensPerSecond,
       json_extract(snapshot_json, '$.totalTokens') AS totalTokens,
       json_extract(snapshot_json, '$.cachedInputTokens') AS cachedInputTokens,
       json_extract(snapshot_json, '$.totalTokensIncludingCache') AS totalTokensIncludingCache
       FROM turn_snapshots WHERE turn_id = ?`).get(turnId) as
       { startedAt: number | null; model: string | null; thinking: string | null;
+        outputTokensPerSecond: number | null;
         totalTokens: number | null; cachedInputTokens: number | null; totalTokensIncludingCache: number | null } | undefined;
   }
 
@@ -2026,6 +2204,18 @@ export class StateStore {
   }
 
   findLatestCompletedTurnId(localSessionId: string, contextKey?: string): string | undefined {
+    // A later wall-clock completion may now be a detached, read-only Reset snapshot.
+    if (this.db.prepare(`SELECT 1 FROM audit_events WHERE event_type = 'session_reset_to_turn'
+      AND json_extract(payload_json, '$.localSessionId') = ? LIMIT 1`).get(localSessionId)) {
+      const task = this.getSession(localSessionId);
+      if (!task) return undefined;
+      const completed = this.db.prepare(`SELECT 1 FROM turn_snapshots WHERE turn_id = ?
+        AND (? IS NULL OR context_key = ?) AND json_extract(snapshot_json, '$.status') = 'completed'`);
+      for (const id of this.workspaceTurnChain(localSessionId, this.workspaceTurnHead(task))) {
+        if (completed.get(id, contextKey ?? null, contextKey ?? null)) return id;
+      }
+      return undefined;
+    }
     const row = this.db
       .prepare(`
         SELECT turn_id

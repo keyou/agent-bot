@@ -2193,7 +2193,7 @@ export class ProxySessionController {
     try {
       const owners = await this.threadWriterProcesses.inspect(lock);
       const pid = runtime.getProcessInfo?.().pid;
-      return owners.some(owner => owner.writerPid !== pid);
+      return owners.some(owner => owner.writerPid !== pid && (!pid || !owner.launcherPids?.includes(pid)));
     } catch (error) {
       this.logger.warn({ error, task: task.localSessionId }, "Could not inspect the Workspace thread writer.");
       return false; // thread/resume still enforces the writer lock.
@@ -2706,7 +2706,7 @@ export class ProxySessionController {
         const previous = store.workspaceTurnPage(sessionId, currentHead, turn, 1);
         if (previous.beforeMissing) throw new TurnNotSubmittedError("当前对话分支中没有该消息。");
         anchor = previous.ids[0];
-        await this.performSessionReset(record.contextKey, current, anchor ?? null, false, submission.requestId);
+        await this.performSessionReset(record.contextKey, current, anchor ?? null, false, { requestId: submission.requestId, turn });
       }
       const latest = this.requireControlSession(sessionId);
       const loaded = await this.loadSession({ ...latest, contextKey: record.contextKey });
@@ -7085,8 +7085,9 @@ export class ProxySessionController {
     current: SessionRecord,
     turnId: string | null,
     announce: boolean,
-    workspaceEditRequest?: string,
+    edit?: { requestId: string; turn: string },
   ): Promise<void> {
+    const workspaceEditRequest = edit?.requestId;
     if (!current.remoteSessionId || !this.isCodexSession(current)) {
       throw new Error("当前任务不是可 Reset 的 App Server 任务。");
     }
@@ -7105,7 +7106,7 @@ export class ProxySessionController {
     }
 
     const runtime = this.runtimes.forAgent(current.agentName);
-    if (runtime.kind !== "codex" || !runtime.forkSession) {
+    if (runtime.kind !== "codex" || (!runtime.revertSession && !runtime.forkSession)) {
       throw new Error("当前 App Server Agent 不支持 Reset。");
     }
     const loaded = await this.loadSession(current);
@@ -7134,21 +7135,35 @@ export class ProxySessionController {
       reasoningEffort: current.reasoningEffort,
       permissionMode: current.permissionMode ?? "auto" as const,
     };
-    const forked = turnId ? await runtime.forkSession({ ...execution, remoteSessionId: sourceRemoteSessionId, lastTurnId: turnId })
-      : await runtime.createSession(execution);
-    this.store.recordSessionReset(current.localSessionId, contextKey, forked, {
+    let reset: RuntimeSession | undefined;
+    if (runtime.revertSession) {
+      const expectedHeadTurnId = current.lastTurnId ?? this.store.workspaceTurnHead(current);
+      if (!expectedHeadTurnId) throw new Error("无法确认当前对话的最后一轮，请刷新后再 Reset。");
+      // An inherited turn can belong to a different task. Never revert its source thread.
+      reset = await runtime.revertSession({
+        localSessionId: current.localSessionId, remoteSessionId: previousRemoteSessionId, lastTurnId: turnId, expectedHeadTurnId,
+        editingTurnId: edit?.turn,
+      });
+    }
+    if (!reset) {
+      if (!runtime.forkSession) throw new Error("当前 App Server Agent 不支持 Reset。");
+      reset = turnId ? await runtime.forkSession({ ...execution, remoteSessionId: sourceRemoteSessionId, lastTurnId: turnId })
+        : await runtime.createSession(execution);
+    }
+    this.store.recordSessionReset(current.localSessionId, contextKey, reset, {
       previousRemoteSessionId, sourceRemoteSessionId, resetTurnId: turnId, resetTurnStatus: snapshot?.status, workspaceEditRequest,
     });
+    this.remoteTurnHistoryRefreshes.delete(current.localSessionId);
     this.settingsOnlySessions.delete(current.localSessionId);
     this.outbound.registerSession(
       current.localSessionId,
       contextKey,
-      forked.title ?? current.title,
+      reset.title ?? current.title,
       current.cwd,
       this.agentLabel(current.agentName),
-      forked.model ?? current.model,
-      forked.modelProvider ?? current.modelProvider,
-      forked.reasoningEffort ?? current.reasoningEffort,
+      reset.model ?? current.model,
+      reset.modelProvider ?? current.modelProvider,
+      reset.reasoningEffort ?? current.reasoningEffort,
     );
     if (announce && snapshot) {
       const targetSummary = truncateText(
@@ -8489,6 +8504,8 @@ export class ProxySessionController {
     const offset = page * RESET_HISTORY_PAGE_SIZE;
     const turns = allTurns.slice(offset, offset + RESET_HISTORY_PAGE_SIZE);
     const resettingTurnId = this.resetHistoryOperations.get(current.localSessionId);
+    const reverted = new Set(this.store.workspaceRemovedTurns(current.localSessionId, this.store.workspaceTurnHead(current))
+      .flatMap(group => group.reverted ? group.ids : []));
     const entries: ResetHistoryCardEntry[] = turns.flatMap((turn, index) => {
       const snapshot = turn.turnId === runningTurnId ? runningSnapshot : this.store.getTurnPromptSummary(turn.turnId);
       if (!snapshot) return [];
@@ -8509,7 +8526,7 @@ export class ProxySessionController {
         current: isCurrent,
         running: isRunning,
         resetting: isResetting,
-        actions: readOnly || isCurrent || isRunning || resettingTurnId ? undefined : [{
+        actions: readOnly || isCurrent || isRunning || resettingTurnId || reverted.has(turn.turnId) ? undefined : [{
           text: "Reset",
           value: {
             action: "turn_reset",
@@ -8848,13 +8865,16 @@ export class ProxySessionController {
       session.status !== "closed" && this.isCodexSession(session),
     );
     const remoteSessions: AgentRemoteSessionSummary[] = [];
+    const replaced = new Set(this.store.listReplacedResetThreads().map(row => agentRemoteKey(row.agentName, row.remoteSessionId)));
     const remoteErrors: string[] = [];
     let remoteHasMore = false;
     await Promise.all(this.runtimes.entries("codex").map(async ([agentName, runtime]) => {
       if (!runtime.listRemoteSessions) return;
       try {
         const result = await this.listRemoteSessionsThroughCursor(runtime, searchTerm, fetchLimit);
-        remoteSessions.push(...result.sessions.map((session) => ({ agentName, session })));
+        for (const session of result.sessions) {
+          if (!replaced.has(agentRemoteKey(agentName, session.id))) remoteSessions.push({ agentName, session });
+        }
         remoteHasMore ||= Boolean(result.nextCursor);
       } catch (error) {
         this.logger.warn({ error, contextKey, agentName }, "Failed to list App Server sessions for an Agent.");

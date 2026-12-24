@@ -12,6 +12,7 @@ import type {
   CreateRuntimeSessionInput,
   ConversationTurn,
   ForkRuntimeSessionInput,
+  RevertRuntimeSessionInput,
   ModelOption,
   ModelListResult,
   ModelProviderOption,
@@ -42,6 +43,7 @@ import { TurnNotSubmittedError } from "../runtime/submissionErrors.js";
 import { AppServerRequestError } from "./AppServerConnection.js";
 import { workspaceSandboxFromConfig, workspaceSandboxFromResponse, type TurnSandboxPolicy, type WorkspaceSandboxPolicy } from "./AppServerPermissions.js";
 import { formatCodexError, mapCodexNotification, type MappedCodexNotification } from "./CodexEventMapper.js";
+import { ModelOutputRate } from "./ModelOutputRate.js";
 import { SubagentTracker } from "./SubagentTracker.js";
 import { CodexLocalActivityDetector } from "./CodexLocalActivityDetector.js";
 import { hasCompletedTraePlanEntry } from "./TraePlanEntry.js";
@@ -104,6 +106,7 @@ export interface AppServerClientProvider {
 interface CodexSession extends RuntimeSession {
   runtimeWorkspaceRoots?: string[];
   activeTurnStartedAt?: number;
+  outputRate: ModelOutputRate;
   modelQueue?: ModelQueueStatus;
   providerQueues?: Map<symbol, ModelQueueStatus>;
   terminalTurnIds: Set<string>;
@@ -120,6 +123,7 @@ interface CodexSession extends RuntimeSession {
   workspaceSandboxPolicy?: WorkspaceSandboxPolicy;
   settingsRecoveryError?: string;
   rolloutPath?: string;
+  historyMode?: "legacy" | "paginated";
   turnCount?: number;
   knownTurnIds: Set<string>;
 }
@@ -212,23 +216,38 @@ export class CodexRuntime implements AgentRuntime {
     model?: string;
     modelProvider?: string;
     developerInstructions: string;
-  }) {
+  }, options?: { textOnly: true; effort?: string; signal: AbortSignal }) {
     const client = await this.client();
-    const { thread } = await client.request<ThreadResponse>("thread/start", {
+    const config: Record<string, unknown> = { web_search: "disabled" };
+    if (options?.textOnly) {
+      config.features = { shell_tool: false, unified_exec: false, apps: false, plugins: false, hooks: false,
+        multi_agent: false, computer_use: false, image_generation: false, code_mode: false };
+      if (this.getAgentFamily() === "codex") {
+        const servers = (await this.readConfig()).mcp_servers;
+        if (isRecord(servers)) config.mcp_servers = Object.fromEntries(Object.keys(servers).map(name => [name, { enabled: false }]));
+      }
+      options.signal.throwIfAborted();
+    }
+    const response = await client.request<ThreadResponse>("thread/start", {
       ...input,
       ephemeral: true,
       sandbox: "read-only",
       approvalPolicy: "never",
-      config: { web_search: "disabled" },
+      config,
     }, SESSION_REQUEST_TIMEOUT_MS);
+    const { thread } = response;
     const threadId = thread.id;
     if (!threadId || this.attachedClient !== client || this.backgroundThreads.has(threadId)
       || [...this.sessions.values()].some(session => session.remoteSessionId === threadId)) {
       throw new Error("Invalid background thread.");
     }
-    if (thread.ephemeral !== true) {
+    try {
+      options?.signal.throwIfAborted();
+      if (thread.ephemeral !== true) throw new Error("App Server did not confirm an ephemeral thread.");
+      if (options?.textOnly) assertProviderSettingsApplied(response, input);
+    } catch (error) {
       await this.unsubscribeThread(client, threadId);
-      throw new Error("App Server did not confirm an ephemeral thread.");
+      throw error;
     }
     const controller = new AbortController();
     const { signal } = controller;
@@ -246,6 +265,7 @@ export class CodexRuntime implements AgentRuntime {
           cwd: input.cwd,
           approvalPolicy: "never",
           sandboxPolicy: { type: "readOnly", networkAccess: false },
+          ...(options?.effort ? { effort: options.effort } : {}),
           input: [{ type: "text", text: prompt, text_elements: [] }],
         }, SESSION_REQUEST_TIMEOUT_MS);
         return turn.id;
@@ -456,6 +476,53 @@ export class CodexRuntime implements AgentRuntime {
     return session;
   }
 
+  async revertSession(input: RevertRuntimeSessionInput): Promise<RuntimeSession | undefined> {
+    return this.runSessionOperation(input.localSessionId, async () => {
+      const session = this.requireSession(input.localSessionId);
+      if (session.remoteSessionId !== input.remoteSessionId) throw new Error("会话已变化，请刷新后重试。");
+      if (session.ephemeral) throw new Error("临时对话不支持 Reset。");
+      if (session.activeTurnId || this.subagents.get(input.localSessionId)?.waiting) {
+        throw new Error("当前任务仍在执行，无法 Reset。");
+      }
+      const client = await this.client();
+      await this.ensureSessionResumed(session, client);
+      if (session.historyMode !== "paginated") return undefined;
+
+      // App Server excludes beforeTurnId. Find the first successor in the live thread,
+      // including turns outside the local snapshot cache or on a different page.
+      const threadId = session.remoteSessionId;
+      const { turnIds, more } = await this.readRemoteTurnIds(client, threadId, input.lastTurnId ?? undefined);
+      const newestFirst = [...turnIds];
+      const boundary = input.lastTurnId === null ? newestFirst.length : newestFirst.indexOf(input.lastTurnId);
+      if (newestFirst[0] !== input.expectedHeadTurnId || boundary < 0) {
+        throw new Error("App Server 对话历史已变化，请刷新后再 Reset。");
+      }
+      const beforeTurnId = newestFirst[boundary - 1];
+      if (input.editingTurnId && beforeTurnId !== input.editingTurnId) {
+        throw new Error("待编辑消息之前的对话历史不完整，请刷新后重新编辑。");
+      }
+      if (boundary === 0) return session;
+      try {
+        const result = await client.request<ThreadReadResponse>("thread/revert", { threadId, beforeTurnId }, SESSION_REQUEST_TIMEOUT_MS);
+        if (result.thread?.id !== threadId) throw new Error("App Server 回退结果与当前任务不匹配，请刷新后检查。");
+        session.rolloutPath = stringValue(result.thread.path)?.trim() || session.rolloutPath;
+      } catch (error) {
+        // Never fork on a timeout or an ambiguous failure: the revert may already have succeeded.
+        if (error instanceof AppServerRequestError && error.method === "thread/revert"
+          && (error.code === -32601 || /unknown variant .thread\/revert./i.test(error.serverMessage))) return undefined;
+        throw error;
+      }
+      session.knownTurnIds = new Set(newestFirst.slice(boundary));
+      session.turnCount = more ? undefined : session.knownTurnIds.size;
+      session.planContinuationTurnId = undefined;
+      session.traeTaskPlan = undefined;
+      session.responseFailureTurnId = undefined;
+      session.finalText = "";
+      session.generatedImagePaths = [];
+      return session;
+    });
+  }
+
   async forkSession(input: ForkRuntimeSessionInput): Promise<RuntimeSession> {
     return this.runSessionOperation(input.localSessionId, () => this.forkSessionNow(input));
   }
@@ -602,7 +669,7 @@ export class CodexRuntime implements AgentRuntime {
     const response = await this.requestThreadList(client, input);
     // Enumerating all pages must not also read the turns of every thread.
     if (input.catalogue) return {
-      sessions: response.data.map(thread => ({ ...remoteSessionSummary(thread), model: thread.model ?? undefined,
+      sessions: response.data.map(thread => ({ ...remoteSessionSummary(thread), rolloutPath: thread.path ?? undefined, model: thread.model ?? undefined,
         reasoningEffort: thread.reasoningEffort ?? undefined })),
       nextCursor: response.nextCursor ?? undefined,
     };
@@ -691,7 +758,7 @@ export class CodexRuntime implements AgentRuntime {
     const metadata = await client.request<ThreadReadResponse>(
       "thread/read", { threadId: remoteSessionId, includeTurns: false }, SYNC_REQUEST_TIMEOUT_MS,
     );
-    const { turnCount, turnIds } = await this.countRemoteTurns(client, remoteSessionId);
+    const { turnIds } = await this.readRemoteTurnIds(client, remoteSessionId);
     const rolloutPath = stringValue(metadata.thread.path)?.trim() || undefined;
     const loaded = [...this.sessions.values()].filter((session) => session.remoteSessionId === remoteSessionId);
     for (const session of loaded) {
@@ -703,15 +770,16 @@ export class CodexRuntime implements AgentRuntime {
     }
     const effectivePath = rolloutPath ?? loaded[0]?.rolloutPath;
     return {
-      turnCount: loaded[0]?.turnCount ?? turnCount,
+      turnCount: loaded[0]?.turnCount ?? turnIds.size,
       storageBytes: rolloutHistoryStorageBytes(effectivePath, remoteSessionId),
     };
   }
 
-  private async countRemoteTurns(
+  private async readRemoteTurnIds(
     client: AppServerClient,
     remoteSessionId: string,
-  ): Promise<{ turnCount: number; turnIds: Set<string> }> {
+    throughTurnId?: string,
+  ): Promise<{ turnIds: Set<string>; more: boolean }> {
     const turnIds = new Set<string>();
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
@@ -724,13 +792,14 @@ export class CodexRuntime implements AgentRuntime {
       for (const turn of page.data) turnIds.add(turn.id);
       const nextCursor = page.nextCursor ?? undefined;
       if (!nextCursor) break;
+      if (throughTurnId && turnIds.has(throughTurnId)) return { turnIds, more: true };
       if (nextCursor === cursor || seenCursors.has(nextCursor)) {
         throw new Error("App Server repeated a Turn history cursor while counting task Turns.");
       }
       seenCursors.add(nextCursor);
       cursor = nextCursor;
     } while (cursor);
-    return { turnCount: turnIds.size, turnIds };
+    return { turnIds, more: false };
   }
 
   async readRemoteHistoryPage(remoteSessionId: string, input: { cursor?: string; limit: number }): Promise<RemoteHistoryPage> {
@@ -785,7 +854,7 @@ export class CodexRuntime implements AgentRuntime {
           throw new Error("Agent 未返回完整的轮次执行记录。");
         }
         if (turn.status === "inProgress") throw new Error("该历史轮次仍在执行，请稍后重试。");
-        return remoteTurnDetails(remoteSessionId, turn);
+        return { ...remoteTurnDetails(remoteSessionId, turn), olderCursor: full.nextCursor ?? undefined };
       }
       const nextCursor = page.nextCursor ?? undefined;
       if (!nextCursor) break;
@@ -1820,6 +1889,7 @@ export class CodexRuntime implements AgentRuntime {
         cumulativeTotalTokens: mapped.cumulativeTotalTokens,
         lastCachedTokens: mapped.lastCachedTokens,
         cumulativeCachedTokens: mapped.cumulativeCachedTokens,
+        outputTokensPerSecond: session.outputRate.sample(mapped.lastOutputTokens, mapped.cumulativeOutputTokens),
         contextTokens: mapped.contextTokens,
       });
     } else if (mapped.kind === "context_compaction") {
@@ -2089,6 +2159,7 @@ export class CodexRuntime implements AgentRuntime {
     });
     assertProviderSettingsApplied(response, { modelProvider: session.modelProvider });
     session.workspaceSandboxPolicy = workspaceSandboxFromResponse(response.sandbox);
+    session.historyMode = response.thread.historyMode;
     session.rolloutPath = stringValue(response.thread.path)?.trim() || session.rolloutPath;
   }
 
@@ -2132,7 +2203,7 @@ export class CodexRuntime implements AgentRuntime {
 
     if (!activeTurnId) {
       if (latestInProgress && thread.status?.type === "active") {
-        this.adoptTurn(session, latestInProgress.id, turnStartedAt(latestInProgress));
+        this.adoptTurn(session, latestInProgress.id, turnStartedAt(latestInProgress), false);
       }
       return;
     }
@@ -2146,7 +2217,7 @@ export class CodexRuntime implements AgentRuntime {
     if (latestInProgress) {
       this.supersedeTurn(session, activeTurnId);
       if (thread.status?.type === "active") {
-        this.adoptTurn(session, latestInProgress.id, turnStartedAt(latestInProgress));
+        this.adoptTurn(session, latestInProgress.id, turnStartedAt(latestInProgress), false);
       }
       return;
     }
@@ -2168,17 +2239,18 @@ export class CodexRuntime implements AgentRuntime {
 
     if (latest.id !== activeTurnId) {
       this.supersedeTurn(session, activeTurnId);
-      this.adoptTurn(session, latest.id, turnStartedAt(latest));
+      this.adoptTurn(session, latest.id, turnStartedAt(latest), false);
     }
     this.finishSnapshotTurn(session, latest);
   }
 
-  private adoptTurn(session: CodexSession, turnId: string, startedAt: number): void {
+  private adoptTurn(session: CodexSession, turnId: string, startedAt: number, observedStart = true): void {
     if (!session.knownTurnIds.has(turnId)) {
       session.knownTurnIds.add(turnId);
       if (session.turnCount !== undefined) session.turnCount += 1;
     }
     session.activeTurnId = turnId;
+    session.outputRate = new ModelOutputRate(observedStart ? performance.now() : undefined);
     session.modelQueue = undefined;
     session.providerQueues = undefined;
     session.responseFailureTurnId = undefined;
@@ -2281,6 +2353,7 @@ export class CodexRuntime implements AgentRuntime {
       permissionMode: input.permissionMode,
       activeTurnId: "activeTurnId" in input ? input.activeTurnId : undefined,
       activeTurnStartedAt: undefined,
+      outputRate: new ModelOutputRate(),
       terminalTurnIds: new Set(
         "lastTurnStatus" in input
         && input.lastTurnId
@@ -2297,6 +2370,7 @@ export class CodexRuntime implements AgentRuntime {
       needsResume: false,
       workspaceSandboxPolicy: workspaceSandboxFromResponse(response.sandbox),
       rolloutPath: stringValue(response.thread.path)?.trim() || undefined,
+      historyMode: response.thread.historyMode,
       turnCount: "remoteSessionId" in input ? undefined : 0,
       knownTurnIds: new Set("lastTurnId" in input && input.lastTurnId ? [input.lastTurnId] : []),
     };
@@ -2362,6 +2436,9 @@ export class CodexRuntime implements AgentRuntime {
 
   private emit(event: RuntimeEvent): void {
     const session = this.sessions.get(event.sessionId);
+    if (event.type !== "session_metadata_updated" && session?.activeTurnId === event.turnId) {
+      session.outputRate.observe(event);
+    }
     if (event.type === "turn_completed" || event.type === "turn_cancelled" || event.type === "turn_failed"
         || event.type === "turn_status_unknown") {
       session?.providerQueues?.clear();
@@ -2464,7 +2541,7 @@ export class CodexRuntime implements AgentRuntime {
 }
 
 interface ThreadResponse {
-  thread: { id: string; name?: string | null; preview?: string; path?: string | null; ephemeral?: boolean };
+  thread: { id: string; name?: string | null; preview?: string; path?: string | null; ephemeral?: boolean; historyMode?: "legacy" | "paginated" };
   modelProvider?: string;
   model?: string;
   modelBackendVariant?: string | null;

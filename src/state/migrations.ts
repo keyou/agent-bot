@@ -342,4 +342,11 @@ export const migrations = [
   `CREATE INDEX IF NOT EXISTS idx_fork_source_by_session
     ON audit_events(json_extract(payload_json, '$.forkedLocalSessionId'), id DESC)
     WHERE event_type IN ('session_forked', 'thread_forked');`,
+  `CREATE INDEX IF NOT EXISTS idx_reset_by_session
+    ON audit_events(json_extract(payload_json, '$.localSessionId'), id DESC)
+    WHERE event_type = 'session_reset_to_turn';`,
+  `CREATE TABLE IF NOT EXISTS workspace_suggestion_settings (
+    owner_id TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+  );`,
 ] as const;

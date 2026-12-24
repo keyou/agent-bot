@@ -243,6 +243,8 @@ describe("mapCodexNotification", () => {
       cumulativeTotalTokens: 99_265,
       lastCachedTokens: 10_000,
       cumulativeCachedTokens: 90_000,
+      lastOutputTokens: 100,
+      cumulativeOutputTokens: 500,
       contextTokens: 12_445,
     });
   });
