@@ -6,6 +6,12 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Preview LaTeX formulas in Workspace chat, turn history and Markdown files. Open a task's first file with the explorer collapsed and remember manual changes.
+- Bookmark turns, filter the timeline and switch to a compact task list. Show request speed alongside latency and keep WebRTC round-trip time with the connection details.
+- Enable next-step suggestions and inline draft predictions by default. Each can use a separate model or be switched off in Workspace settings. Both use model quota and run without tools.
+- Display and search imported prompts without showing HTML entities, while keeping code examples and stored messages intact.
+- Start the next queued prompt without waiting for Feishu to deliver the previous answer. Safe restarts still wait for pending deliveries.
+
 ## [0.1.29-alpha.8] - 2026-12-24
 
 - Keep Agent Bot running when an App Server closes its input pipe during startup or a request.
