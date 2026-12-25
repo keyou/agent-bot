@@ -1497,6 +1497,32 @@ describe("execution contract integration", () => {
     return { ...f, actual };
   }
 
+  test("a saved answer releases Workspace immediately while safe restart still waits for Feishu", async () => {
+    const f = integrationFixture();
+    let release!: (message: string) => void;
+    const delivery = new Promise<string>(resolve => { release = resolve; });
+    vi.mocked(f.outbound.sendMarkdown).mockReturnValueOnce(delivery);
+    await f.controller.onMessage(message("slow delivery"));
+    const id = f.store.getUserContext("chat_id:c1")!.currentSessionId!;
+    f.sessions.get(id)!.activeTurnId = undefined;
+    for (const listener of f.listeners) listener({ type: "turn_completed", sessionId: id, turnId: "turn_1", finalResponse: "done" });
+    try {
+      expect(f.store.getSession(id)).toMatchObject({ status: "ready", lastTurnStatus: "completed" });
+      expect(f.store.getTurnSnapshot("turn_1")).toMatchObject({ status: "completed", finalResponse: "done" });
+      await vi.waitFor(() => expect(f.outbound.sendMarkdown).toHaveBeenCalledOnce());
+      expect(f.store.getServerActivityState()).toMatchObject({ runningSessions: 0, pendingFinalDeliveries: 1 });
+      f.store.updateRuntimeSession(id, { lastTurnId: "turn_2", lastTurnStatus: "completed" });
+      expect(f.store.getServerActivityState().pendingFinalDeliveries).toBe(1);
+      expect(f.store.listSafeRestartBlockingTasks().map(task => task.id)).toEqual([id]);
+    } finally {
+      release("answer");
+    }
+    await vi.waitFor(() => expect(f.store.getServerActivityState().pendingFinalDeliveries).toBe(0));
+    expect(f.store.listSafeRestartBlockingTasks()).toEqual([]);
+    expect(f.store.getTurnDelivery("turn_1")?.finalDelivered).toBe(true);
+    expect(f.store.getSession(id)?.lastTurnId).toBe("turn_2");
+  });
+
   test("disconnect and late completion agree across task, card, Preview and delivery ledger", async () => {
     const f = integrationFixture();
     f.runtime.getSessionStorageBytes = vi.fn(() => 4096);
@@ -8966,34 +8992,34 @@ describe("ProxySessionController", () => {
     expect(outbound.deleteReaction).toHaveBeenCalledWith("m-also update docs", "reaction_2");
   });
 
-  test("keeps a completed turn active until its final response has been delivered", async () => {
-    const { controller, sessions, store, listeners, presenter } = fixture();
-    let releaseFinalDelivery!: () => void;
-    const finalDelivery = new Promise<void>((resolve) => { releaseFinalDelivery = resolve; });
-    (presenter.onEvent as ReturnType<typeof vi.fn>).mockImplementation(async (event: RuntimeEvent) => {
-      if (event.type === "turn_completed") await finalDelivery;
+  test("a queued turn starts while the previous terminal presentation is pending", async () => {
+    const { controller, sessions, remoteSessions, store, listeners, presenter, runtime, outbound } = fixture();
+    vi.mocked(outbound.addReaction!).mockResolvedValue("reaction");
+    let release!: () => void;
+    const delivery = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(presenter.onEvent).mockImplementation(async event => {
+      if (event.type === "turn_completed") await delivery;
     });
-
-    await controller.onMessage(message("build it safely"));
-    const session = store.listSessions("chat_id:c1")[0]!;
-    sessions.get(session.localSessionId)!.activeTurnId = undefined;
-    for (const listener of listeners) {
-      listener({ type: "turn_completed", sessionId: session.localSessionId, turnId: "turn_1", finalResponse: "done" });
+    await controller.onMessage(message("first"));
+    const id = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    await controller.onMessage(message("/queue second"));
+    sessions.get(id)!.activeTurnId = undefined;
+    Object.assign(remoteSessions[0]!, { status: "idle", lastTurnStatus: "completed" });
+    vi.mocked(runtime.startTurn).mockImplementationOnce(async () => {
+      sessions.get(id)!.activeTurnId = "turn_2";
+      for (const listener of listeners) listener({ type: "turn_started", sessionId: id, turnId: "turn_2", startedAt: 2 });
+      return "turn_2";
+    });
+    for (const listener of listeners) listener({ type: "turn_completed", sessionId: id, turnId: "turn_1", finalResponse: "done" });
+    try {
+      await vi.waitFor(() => expect(store.getSession(id)?.lastTurnId).toBe("turn_2"));
+      expect(store.getMessageReaction("m-first")?.status).toBe("pending");
+    } finally {
+      release();
     }
-
-    await vi.waitFor(() => expect(presenter.onEvent).toHaveBeenCalledWith(expect.objectContaining({
-      type: "turn_completed",
-      turnId: "turn_1",
-    })));
-    expect(store.getServerActivityState().runningSessions).toBe(1);
-    expect(store.getSession(session.localSessionId)).toMatchObject({
-      status: "running",
-      lastTurnStatus: "completed",
-    });
-
-    releaseFinalDelivery();
-    await vi.waitFor(() => expect(store.getSession(session.localSessionId)?.status).toBe("ready"));
-    expect(store.getServerActivityState().runningSessions).toBe(0);
+    await vi.waitFor(() => expect(store.getMessageReaction("m-first")?.status).toBe("completed"));
+    expect(store.getSession(id)).toMatchObject({ status: "running", lastTurnId: "turn_2", lastTurnStatus: "running" });
+    expect(runtime.startTurn).toHaveBeenCalledTimes(2);
   });
 
   test("keeps the received reaction pending when terminal presentation fails", async () => {

@@ -3092,14 +3092,14 @@ export class ProxySessionController {
         session.reasoningEffort,
       );
       if (!session.lastTurnId) continue;
-      void this.outbound.resumeDelivery(session.localSessionId, turnContextKey, session.lastTurnId).catch((error: unknown) => {
+      void this.resumeTurnDelivery(session.localSessionId, turnContextKey, session.lastTurnId).catch((error: unknown) => {
         this.logger.warn({ error, sessionId: session.localSessionId }, "Failed to restore persisted turn delivery.");
       });
     }
     for (const turn of this.store.listUndeliveredCompletedTurns()) {
       const contextKey = turn.contextKey ?? this.turnDeliveryContextKey(turn.localSessionId, turn.turnId);
       if (!contextKey || !this.outbound.canRoute(contextKey)) continue;
-      void this.outbound.resumeDelivery(turn.localSessionId, contextKey, turn.turnId).catch((error: unknown) => {
+      void this.resumeTurnDelivery(turn.localSessionId, contextKey, turn.turnId).catch((error: unknown) => {
         this.logger.warn(
           { error, sessionId: turn.localSessionId, turnId: turn.turnId },
           "Failed to resume an undelivered completed turn.",
@@ -6083,14 +6083,12 @@ export class ProxySessionController {
       const previousTurnId = record.lastTurnId;
       const previousTurnContext = previousTurnId && this.turnDeliveryContextKey(record.localSessionId, previousTurnId);
       if (previousTurnId && previousTurnContext && this.outbound.canRoute(previousTurnContext)) {
-        try {
-          await this.outbound.resumeDelivery(record.localSessionId, previousTurnContext, previousTurnId);
-        } catch (error) {
+        void this.resumeTurnDelivery(record.localSessionId, previousTurnContext, previousTurnId).catch((error: unknown) => {
           this.logger.warn(
             { error, sessionId: record.localSessionId, turnId: previousTurnId },
-            "Failed to restore persisted turn delivery before loading session.",
+            "Failed to restore persisted turn delivery while loading session.",
           );
-        }
+        });
       }
       const permissionMode = record.permissionMode ?? "auto";
       const prepare = forSettings && record.remoteSessionId && runtime.prepareSessionForSettings;
@@ -6172,6 +6170,11 @@ export class ProxySessionController {
       acpSessionId: session.runtimeKind === "acp" ? session.remoteSessionId : undefined,
       status,
     });
+  }
+
+  private resumeTurnDelivery(sessionId: string, contextKey: string, turnId: string): Promise<void> {
+    if (this.store.isDeliveringTurn(turnId)) return Promise.resolve();
+    return this.store.trackFinalDelivery(turnId, this.outbound.resumeDelivery(sessionId, contextKey, turnId));
   }
 
   private async handleRuntimeEvent(event: RuntimeEvent): Promise<void> {
@@ -6318,58 +6321,49 @@ export class ProxySessionController {
           message: `${event.message}\n\n已自动重试 ${MAX_LLM_TURN_RETRIES} 次，仍未成功。`,
         }
       : enrichedEvent;
-    let presentationError: unknown;
-    try {
-      await this.outbound.onEvent(presentationEvent);
-    } catch (error) {
-      presentationError = error;
+    // TurnStateService persists the terminal snapshot synchronously before awaiting delivery.
+    const delivery = this.outbound.onEvent(presentationEvent);
+    if (event.type !== "turn_completed" && event.type !== "turn_cancelled" && event.type !== "turn_failed") return delivery;
+    if (recoveryContinuation && recoverySource) {
+      try { await delivery; }
+      finally { await this.submitRecoveryContinuation(recoveryContinuation, recoverySource); }
+      return;
     }
 
-    if (event.type === "turn_completed" || event.type === "turn_cancelled" || event.type === "turn_failed") {
-      if (recoveryContinuation && recoverySource) {
-        await this.submitRecoveryContinuation(recoveryContinuation, recoverySource);
-        if (presentationError) throw presentationError;
-        return;
+    const { sessionId, turnId } = event;
+    const status = event.type === "turn_completed" ? "completed" : event.type === "turn_failed" ? "failed" : "cancelled";
+    const latest = this.store.getSession(sessionId);
+    const current = latest?.lastTurnId === turnId && latest.lastTurnStatus === status;
+    const finishDelivery = async () => {
+      try {
+        if (status === "completed") await this.store.trackFinalDelivery(turnId, delivery);
+        else await delivery;
+      } finally {
+        if (recoveryResultAttempt) await this.notifyRecoveryResult(recoveryResultAttempt, status);
+        await this.refreshGoalCards(sessionId);
       }
-      if (recoveryResultAttempt) {
-        await this.notifyRecoveryResult(recoveryResultAttempt,
-          event.type === "turn_completed" ? "completed" : event.type === "turn_failed" ? "failed" : "cancelled");
-      }
-      await this.refreshGoalCards(event.sessionId);
-      const terminalStatus = event.type === "turn_completed"
-        ? "completed"
-        : event.type === "turn_cancelled"
-          ? "cancelled"
-          : "failed";
-      const reactionSession = this.store.getSession(event.sessionId);
-      if (
-        !presentationError
-        && reactionSession?.lastTurnId === event.turnId
-        && reactionSession.lastTurnStatus === terminalStatus
-      ) {
-        await this.finalizeTurnMessageReactions(event.turnId, terminalStatus);
-      }
+      // The next prompt may already be running. Reactions belong to the delivered turn.
+      if (current) await this.finalizeTurnMessageReactions(turnId, status);
+    };
+    if (!current || latest.status === "closed") return finishDelivery();
+    await Promise.all([finishDelivery(), this.finishTurnExecution(latest, turnId, status)]);
+  }
 
-      const latest = this.store.getSession(event.sessionId);
-      const activeTurnId = latest
-        ? this.runtimes.forAgent(latest.agentName).getSession(event.sessionId)?.activeTurnId
-        : undefined;
-      if (latest?.lastTurnId === event.turnId && latest.status !== "closed" && !activeTurnId) {
-        this.store.updateSession(event.sessionId, { status: event.type === "turn_failed" ? "failed" : "ready" });
-        if (this.isCodexSession(latest)) {
-          try {
-            const bytes = this.runtimes.forAgent(latest.agentName).getSessionStorageBytes?.(event.sessionId, latest.remoteSessionId);
-            this.store.refreshTaskMetrics(latest, event.turnId, bytes);
-          } catch (error) {
-            this.logger.warn({ error, sessionId: event.sessionId }, "Failed to save task metrics.");
-          }
-        }
-        await this.applyPendingProviderWhenIdle(event.sessionId);
-        await this.scheduleNextQueuedPrompt(event.sessionId);
+  private async finishTurnExecution(task: SessionRecord, turnId: string, status: "completed" | "failed" | "cancelled"): Promise<void> {
+    const sessionId = task.localSessionId;
+    const runtime = this.runtimes.forAgent(task.agentName);
+    if (runtime.getSession(sessionId)?.activeTurnId) return;
+    this.store.updateSession(sessionId, { status: status === "failed" ? "failed" : "ready" });
+    if (this.isCodexSession(task)) {
+      try {
+        const bytes = runtime.getSessionStorageBytes?.(sessionId, task.remoteSessionId);
+        this.store.refreshTaskMetrics(task, turnId, bytes);
+      } catch (error) {
+        this.logger.warn({ error, sessionId }, "Failed to save task metrics.");
       }
     }
-
-    if (presentationError) throw presentationError;
+    await this.applyPendingProviderWhenIdle(sessionId);
+    await this.scheduleNextQueuedPrompt(sessionId);
   }
 
   private async continueApprovedPlan(

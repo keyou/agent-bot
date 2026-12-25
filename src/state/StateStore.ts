@@ -43,12 +43,17 @@ const RESTART_BLOCKING_WORK_SQL = `NOT EXISTS (
 
 const RESTART_PENDING_DELIVERY_SQL = `
   SELECT x.local_session_id
-  FROM sessions x
-  JOIN turn_snapshots s ON s.turn_id = x.last_turn_id
-  LEFT JOIN turn_deliveries d ON d.turn_id = s.turn_id
-  WHERE json_extract(s.snapshot_json, '$.status') = 'completed'
-    AND length(coalesce(json_extract(s.snapshot_json, '$.finalResponse'), '')) > 0
-    AND d.final_delivered_at IS NULL
+  FROM (
+    SELECT last_turn_id AS turn_id FROM sessions WHERE last_turn_id IS NOT NULL
+    UNION SELECT value FROM json_each(?)
+  ) pending
+  LEFT JOIN turn_deliveries d ON d.turn_id = pending.turn_id
+  JOIN turn_snapshots s ON s.turn_id = pending.turn_id
+  JOIN sessions x ON x.local_session_id = s.local_session_id
+  WHERE d.final_delivered_at IS NULL
+    AND json_extract(s.snapshot_json, '$.status') = 'completed'
+    AND (length(coalesce(json_extract(s.snapshot_json, '$.finalResponse'), '')) > 0
+      OR json_array_length(s.snapshot_json, '$.taskNotificationCard') > 0)
     AND coalesce(s.context_key, x.context_key) NOT LIKE '${WORKSPACE_CONTEXT_PREFIX}%'
     AND NOT EXISTS (SELECT 1 FROM task_metadata m WHERE m.local_session_id = x.local_session_id AND m.kind = 'restart' AND m.key = 'pause')`;
 
@@ -358,6 +363,7 @@ export class StateStore {
   readonly approvals: ApprovalDecisionStore;
   private readonly db: Database.Database;
   private readonly queuedPromptDispatches = new Map<string, QueuedPromptRecord>();
+  private readonly deliveringTurns = new Map<string, Promise<void>>();
   private replyRevision = 0;
   private readonly searchMessages = new Map<string, SearchMessages>();
   private readonly searchListeners = new Set<(id: string) => void>();
@@ -2794,6 +2800,23 @@ export class StateStore {
       FROM task_metadata WHERE kind = 'restart' AND key = 'pause'`).all() as Array<{ localSessionId: string; attemptId: string }>;
   }
 
+  // A newer turn can replace the session head before Feishu finishes delivering the previous answer.
+  isDeliveringTurn(turnId: string): boolean {
+    return this.deliveringTurns.has(turnId);
+  }
+
+  async trackFinalDelivery(turnId: string, delivery: Promise<void>): Promise<void> {
+    this.deliveringTurns.set(turnId, delivery);
+    try { await delivery; }
+    finally {
+      if (this.deliveringTurns.get(turnId) === delivery) this.deliveringTurns.delete(turnId);
+    }
+  }
+
+  private deliveringTurnIds(): string {
+    return JSON.stringify([...this.deliveringTurns.keys()]);
+  }
+
   getServerActivityState(): {
     runningSessions: number;
     pendingFinalDeliveries: number;
@@ -2806,7 +2829,8 @@ export class StateStore {
         WHERE ${RESTART_BLOCKING_WORK_SQL}
       `)
       .get() as { count: number };
-    const pending = this.db.prepare(`SELECT COUNT(*) AS count FROM (${RESTART_PENDING_DELIVERY_SQL})`).get() as { count: number };
+    const pending = this.db.prepare(`SELECT COUNT(*) AS count FROM (${RESTART_PENDING_DELIVERY_SQL})`)
+      .get(this.deliveringTurnIds()) as { count: number };
     const inbound = this.db
       .prepare("SELECT max(created_at) AS latest FROM inbound_event_receipts")
       .get() as { latest: string | null };
@@ -2830,7 +2854,7 @@ export class StateStore {
         UNION ${RESTART_PENDING_DELIVERY_SQL}
       ) AS blockers USING (local_session_id)
       ORDER BY sessions.updated_at DESC, sessions.local_session_id
-    `).all() as Array<{ id: string; title: string | null; status: SessionStatus; turnId: string | null }>;
+    `).all(this.deliveringTurnIds()) as Array<{ id: string; title: string | null; status: SessionStatus; turnId: string | null }>;
   }
 
   findSessionByRemoteSessionId(
