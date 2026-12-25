@@ -1,3 +1,4 @@
+import { createElement, ListChevronsDownUp, ListChevronsUpDown } from "lucide";
 import { richHtml } from "../web/rendering/rich-content.js";
 import { highlightRecordedPatch } from "../src/rendering/Diff.js";
 import { workspaceClient } from "../web/client/WorkspaceClient.js";
@@ -581,6 +582,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.online = () => { if (this.csrf && !this.stream) this.connect(); };
       this.visibility = () => {
         if (document.hidden) this.suggestions.pause();
+        this.suggestions.prediction.update();
         if (this.csrf && (this.suspended || document.hidden && this.app.conserveData())) this.connect();
         if (!document.hidden) { this.refreshStashes(); this.readVisibleReply(); this.suggestions.restore(); }
       };
@@ -593,7 +595,8 @@ import { measureSwitch } from "./workspace-performance.js";
       const {params,body,signal,onResults} = options, url = new URL(this.base+route,window.location.href);
       for (const [name,value] of Object.entries(params || {})) if (value !== undefined) url.searchParams.set(name,value);
       const timeoutMs = options.timeout ?? (body?.images?.length || body?.files?.length ? WORKSPACE_UPLOAD_TIMEOUT_MS : 15_000);
-      const controller = new AbortController(), timeout = setTimeout(() => controller.abort(new DOMException('工作台请求超时','TimeoutError')), timeoutMs);
+      const controller = new AbortController(), timeout = timeoutMs === 0 ? undefined :
+        setTimeout(() => controller.abort(new DOMException('工作台请求超时','TimeoutError')), timeoutMs);
       const abort = () => controller.abort(); if (signal?.aborted) abort(); else signal?.addEventListener('abort',abort,{once:true});
       try {
         const init = {cache:'no-store',credentials:'same-origin',signal:controller.signal,
@@ -665,6 +668,7 @@ import { measureSwitch } from "./workspace-performance.js";
     }
     locked(message, mode, hint, recovery) {
       this.suggestions.clear();
+      this.suggestions.prediction.clear();
       if (mode === 'checking') this.app.updateSessionStatus('pending','正在连接工作台');
       else if (mode === 'retry' || mode === 'recovery') this.app.updateSessionStatus('offline',message);
       else this.app.updateSessionStatus('idle','未登录工作台');
@@ -710,11 +714,14 @@ import { measureSwitch } from "./workspace-performance.js";
         return;
       }
     }
-    unlock({csrf,fileManager,serverStashes,suggestionSettings,openingSuggestion}) {
+    unlock({csrf,fileManager,serverStashes,suggestionSettings,openingSuggestion,taskListSettings}) {
       this.connectionFailure = undefined;
       this.sessionFailures = 0;
       this.csrf = csrf;
-      this.suggestions.settings = suggestionSettings ?? {enabled:false};
+      const {prediction,...recommendation} = suggestionSettings ?? {enabled:false};
+      this.suggestions.settings = recommendation;
+      this.suggestions.prediction.configure(prediction);
+      this.showTaskSubtitles = taskListSettings?.showSubtitles !== false;
       this.serverStashes = serverStashes;
       this.fileManager = fileManager;
       this.quota ??= new window.AgentBotWorkspaceQuota(this);
@@ -800,6 +807,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.scheduleDialog?.close();
       this.draftFiles.dispose();
       this.suggestions.clear();
+      this.suggestions.prediction.clear();
       clearTimeout(this.catalogueTimer);
       this.disposed = true; this.stream?.close(); this.selection?.abort(); this.groupRequest?.abort(); this.resetNewer(); clearTimeout(this.searchTimer); clearTimeout(this.watchdog);
       clearTimeout(this.executionTimer); clearTimeout(this.safeRestartHoverTimer); clearTimeout(this.slowHeartbeat);
@@ -864,6 +872,17 @@ import { measureSwitch } from "./workspace-performance.js";
         if (this.stream === stream) void this.app.accountMenu?.localLogin?.refresh();
       };
       stream.addEventListener('device-login',refreshLogin);
+      stream.addEventListener('input-prediction-settings',event => {
+        if (this.stream !== stream || this.suggestions.prediction.editing) return;
+        try {
+          this.suggestions.prediction.configure(JSON.parse(event.data));
+          this.suggestions.prediction.update();
+        } catch { /* Reconcile on reconnect. */ }
+      });
+      stream.addEventListener('task-list-settings',event => {
+        if (this.stream !== stream) return;
+        try { this.applyTaskListSettings(JSON.parse(event.data)); } catch { /* Reconcile on reconnect. */ }
+      });
       stream.addEventListener('sync',event => {
         if (this.stream !== stream) return;
         // Host grants are recreated after restart. Refresh CSRF before focus or other writes.
@@ -873,9 +892,12 @@ import { measureSwitch } from "./workspace-performance.js";
           const version = JSON.parse(event.data);
           if (version?.csrf) this.csrf = version.csrf;
           if (this.app.reloadWorkspaceIfUpdated(version?.revision,version?.instance)) return;
+          this.applyTaskListSettings(version?.taskListSettings);
+          if (version?.predictionSettings && !this.suggestions.prediction.editing) this.suggestions.prediction.configure(version.predictionSettings);
           this.setSafeRestartStatus(version?.safeRestart);
         } catch { /* A later sync will refresh restart metadata. */ }
         const wasConnected = this.everConnected; this.connected = this.everConnected = true; this.connectionEpoch++;
+        this.suggestions.prediction.update();
         watch();
         refreshLogin();
         if (wasConnected) this.refreshStashes();
@@ -991,13 +1013,17 @@ import { measureSwitch } from "./workspace-performance.js";
         const open = recentRows.hidden;
         setRecentOpen(open); save(this.recentTasksOpenKey,open);
       },'session-recent-toggle');
+      const recentHeading = make('div','session-recent-heading');
+      this.subtitleToggle = button('',() => void this.toggleTaskSubtitles(),'session-subtitle-toggle');
+      recentHeading.append(recentToggle,this.subtitleToggle);
+      this.applyTaskListSettings({showSubtitles:this.showTaskSubtitles});
       recentRows.id = 'workspace-recent-tasks';
       recentToggle.setAttribute('aria-controls',recentRows.id);
       recentMore.setAttribute('aria-controls',recentRows.id);
       recent.setAttribute('aria-label','最近使用'); recent.hidden = true;
       this.recentView = {node:recent,rows:recentRows,more:recentMore,toggle:recentToggle,items:[]};
       const divider = this.recentTaskDivider(this.recentView,showAllRecent);
-      recentRows.append(recentMore); recent.append(recentToggle,recentRows,divider);
+      recentRows.append(recentMore); recent.append(recentHeading,recentRows,divider);
       setRecentOpen(read(this.recentTasksOpenKey,true) !== false);
       this.groupList.append(recent,this.projectList);
       const scheduleSearch = () => {
@@ -1017,6 +1043,33 @@ import { measureSwitch } from "./workspace-performance.js";
       inputBox.append(field,filters.scopes,resume);
       controls.append(bar,inputBox);
       this.left.replaceChildren(controls,results,this.taskActionError,this.listNote,this.groupList);
+    }
+    applyTaskListSettings(settings) {
+      if (typeof settings?.showSubtitles !== 'boolean') return;
+      const visible = this.showTaskSubtitles = settings.showSubtitles;
+      this.groupList.toggleAttribute('data-hide-subtitles',!visible && !this.showingResults);
+      const toggle = this.subtitleToggle;
+      const label = visible ? '紧凑模式' : '正常模式';
+      if (toggle.dataset.tooltip === label) return;
+      labelButton(toggle,'切换到'+label);
+      toggle.dataset.tooltip = label;
+      const icon = visible ? ListChevronsDownUp : ListChevronsUpDown;
+      toggle.replaceChildren(createElement(icon,{width:18,height:18,'stroke-width':1.8,'aria-hidden':'true'}));
+    }
+    async toggleTaskSubtitles() {
+      const toggle = this.subtitleToggle, previous = this.showTaskSubtitles;
+      if (toggle.disabled) return;
+      const settings = {showSubtitles:!previous};
+      this.taskActionError.textContent = '';
+      toggle.disabled = true;
+      this.applyTaskListSettings(settings);
+      try {
+        await this.fetch('/task-list-settings',{body:settings});
+      } catch {
+        if (this.disposed || this.subtitleToggle !== toggle) return;
+        this.applyTaskListSettings({showSubtitles:previous});
+        this.taskActionError.textContent = '未能保存任务显示设置，请重试。';
+      } finally { toggle.disabled = false; }
     }
     updateTaskSearchFilters(settings) {
       if (!this.taskFilters) return;
@@ -1068,6 +1121,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.groupRequest = this.catalogueTimer = undefined;
       this.groupPending = this.groupRefresh = false;
       this.showingResults = searching;
+      this.groupList.toggleAttribute('data-hide-subtitles',!this.showTaskSubtitles && !searching);
       this.taskSearchBar.hidden = !searching;
       this.filter.hidden = searching;
       this.recentView.node.hidden = searching || !this.recentView.items.length;
@@ -2488,7 +2542,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.applyTail(value);
     }
     updateHead(head, status, execution) {
-      const completed = head && head === this.head && activeTurn(this.headStatus) && status === 'completed';
+      const completed = head && status === 'completed' && (head !== this.head || activeTurn(this.headStatus));
       this.head = head; this.headStatus = status; this.execution = execution;
       if (completed && this.task) this.suggestions.completed(this.task.id,head);
     }
@@ -2856,8 +2910,8 @@ import { measureSwitch } from "./workspace-performance.js";
         this.submit(event.ctrlKey || event.metaKey || event.altKey ? 'queue' : 'send');
       };
       this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter Tab Space Escape '+queueShortcuts);
-      this.input.oncompositionstart = () => { this.composing = true; this.suggestions.update(); };
-      this.input.oncompositionend = () => { this.composing = false; this.suggestions.update(); };
+      this.input.oncompositionstart = () => { this.composing = true; this.suggestions.update(); this.suggestions.prediction.pause(); };
+      this.input.oncompositionend = () => { this.composing = false; this.suggestions.update(); this.suggestions.prediction.update(); };
       this.opNote = make('div','session-operation'); this.opNote.setAttribute('role','status'); this.opNote.hidden = true;
       const actions = make('div','session-composer-actions');
       const picker = make('input'); picker.type = 'file'; picker.multiple = true; picker.hidden = true;
@@ -2896,7 +2950,6 @@ import { measureSwitch } from "./workspace-performance.js";
       this.schedule.setAttribute('aria-haspopup','dialog');
       this.stop = iconButton('停止','M6 6h12v12H6Z','session-stop',() => this.submit('stop')); this.stop.hidden = true;
       this.send = iconButton('发送','M12 20V4m-6 6 6-6 6 6','session-primary'); this.send.type = 'submit';
-      this.send.setAttribute('aria-keyshortcuts','Enter');
       const narrow = window.matchMedia?.('(max-width:650px),(max-width:950px) and (max-height:500px)');
       this.bindSendLongPress(this.send,narrow);
       this.send.tooltipDetail = () => this.send.dataset.tooltipDetailShortcut ? '发送排队消息' : '';
@@ -2974,7 +3027,7 @@ import { measureSwitch } from "./workspace-performance.js";
       lock.append(icon,description,lockActions);
       const footer = make('div','session-chat-footer'); footer.append(this.jump,this.planButton,this.opNote,this.imageNotice,this.draftStorageNote,this.draftTools,this.executionBar,this.queueList,form,this.agentClonePanel,lock);
       this.chat.replaceChildren(this.chatHeader,this.chatError,reading,footer,dialog);
-      this.turnNavigation = new TurnNavigation(this,reading,footer,{make,button,iconButton,activeTurn,headerNumbers});
+      this.turnNavigation = new TurnNavigation(this,reading,footer,{make,button,iconButton,activeTurn,headerNumbers,read,save});
       this.pet?.observe();
       this.updateComposer();
     }
@@ -3010,7 +3063,11 @@ import { measureSwitch } from "./workspace-performance.js";
       };
       send.oncontextmenu = event => { if (press?.down) event.preventDefault(); };
       send.onclick = event => {
-        if (event.detail > 0 && press?.suppressClick) event.preventDefault();
+        if (event.detail > 0 && press?.suppressClick) return event.preventDefault();
+        if (send === this.send && this.input.hasAttribute('data-suggestion')) {
+          event.preventDefault();
+          this.submit('suggestion');
+        }
       };
     }
     setPlanOpen(open) {
@@ -3055,23 +3112,28 @@ import { measureSwitch } from "./workspace-performance.js";
       const grant = this.csrf;
       if (this.settingsMenuState?.anchor === anchor) { this.closeSettingsMenu(true,true); return; }
       this.closeSettingsMenu(false,true);
-      const menu = this.settingsMenu, choices = make('div','session-settings-options');
-      const note = make('div','session-dialog-status','正在读取…'); note.setAttribute('role','status');
-      const view = this.settingsMenuState = {task,draft,anchor,events:new AbortController()};
+      const menu = this.settingsMenu;
+      const view = this.settingsMenuState = {task,draft,anchor,menu,events:new AbortController()};
       const current = () => this.settingsMenuState === view && menu.isConnected && this.csrf === grant
         && (draft ? this.newDraft === draft : this.task?.id === task);
-      menu.replaceChildren(choices,note);
       menu.classList.toggle('session-stash-picker',anchor === this.stash);
+      return this.bindSettingsMenu(view,title,current,focus => this.closeSettingsMenu(focus,true));
+    }
+    bindSettingsMenu(view,title,current,close) {
+      const {menu,anchor} = view;
+      const choices = make('div','session-settings-options');
+      const note = make('div','session-dialog-status','正在读取…'); note.setAttribute('role','status');
+      menu.replaceChildren(choices,note);
       menu.setAttribute('aria-label',title);
       menu.hidden = false; anchor.setAttribute('aria-expanded','true'); menu.focus({preventScroll:true});
       const outside = event => {
-        if (anchor !== this.stash && (this.modelButton.contains(event.target) || this.thinkingButton.contains(event.target))) return;
-        if (!menu.contains(event.target) && !anchor.contains(event.target)) this.closeSettingsMenu(false,true);
+        if (menu === this.settingsMenu && anchor !== this.stash && (this.modelButton.contains(event.target) || this.thinkingButton.contains(event.target))) return;
+        if (!menu.contains(event.target) && !anchor.contains(event.target)) close(false,true);
       };
       const {signal} = view.events;
       document.addEventListener('pointerdown',outside,{signal}); document.addEventListener('focusin',outside,{signal});
       document.addEventListener('keydown',event => {
-        if (event.key === 'Escape') { event.preventDefault(); this.closeSettingsMenu(true,true); return; }
+        if (event.key === 'Escape') { event.preventDefault(); close(true,false); return; }
         if (!menu.contains(event.target)) return;
         const option = event.target.closest('.session-settings-option');
         if (event.key === 'Enter' && option) { event.preventDefault(); option.click(); return; }
@@ -3089,21 +3151,22 @@ import { measureSwitch } from "./workspace-performance.js";
       };
       return Object.assign(view,{menu,choices,showNote,current,signal});
     }
+    settingsOption(label,active,pick) {
+      const option = button('',pick,'session-settings-option');
+      option.setAttribute('aria-pressed',String(active));
+      option.append(make('span',null,label));
+      if (active) { const mark = make('span','session-settings-check','✓'); mark.setAttribute('aria-hidden','true'); option.append(mark); }
+      return option;
+    }
     settingsOptions(container,items,selected,pick) {
-      container.replaceChildren(...items.map(([value,label]) => {
-        const option = button('',() => pick(value),'session-settings-option');
-        option.setAttribute('aria-pressed',String(value === selected));
-        option.append(make('span',null,label));
-        if (value === selected) { const mark = make('span','session-settings-check','✓'); mark.setAttribute('aria-hidden','true'); option.append(mark); }
-        return option;
-      }));
+      container.replaceChildren(...items.map(([value,label]) => this.settingsOption(label,value === selected,() => pick(value))));
       return container.querySelector('[aria-pressed=true]') || container.firstElementChild;
     }
     modelOptions(container,models,selected,context,pick,pickContext,expandedModel) {
       container.replaceChildren();
       let focused;
       for (const model of models) {
-        const active = model.id === selected, options = model.contextOptions;
+        const active = model.id === selected, options = pickContext && model.contextOptions;
         const row = button('',() => pick(model.id),'session-settings-option session-model-option');
         row.dataset.model = model.id;
         row.setAttribute('aria-pressed',String(active));
@@ -3460,7 +3523,7 @@ import { measureSwitch } from "./workspace-performance.js";
       if (focus && !replaced && !view.anchor.disabled) view.anchor.focus({preventScroll:true});
     }
     renderSuggestionSettings(dialog) {
-      this.suggestions.renderSettings(dialog,effortLabel);
+      this.suggestions.renderSettings(dialog,value => Object.hasOwn(effortNames,value) ? effortNames[value] : value);
     }
     readComposerModelCatalog(agent,provider,refresh = false) {
       const previous = this.composerModelCatalog, grant = this.csrf;
@@ -3484,17 +3547,19 @@ import { measureSwitch } from "./workspace-performance.js";
       const view = this.openSettingsMenu(preferred,source.id,source);
       if (!view) return;
       const draft = {...source};
-      let chosenEffort = source.thinking;
-      const {menu,choices,current,showNote,signal} = view;
-      const thinkingOnly = preferred === 'thinking';
-      const navigation = make('div','session-settings-navigation'); menu.prepend(navigation);
-      let catalog, submenu, loading, expandedModel;
-      const save = () => { draft.request = uuid(); };
       view.onClose = dismissed => {
         if (!dismissed || this.newDraft !== source || source.sending) return;
         for (const key of ['agent','provider','model','context','thinking','defaultModel','request']) source[key] = draft[key];
         this.saveNewTaskDraft(); this.updateComposer();
       };
+      this.mountDraftModelPicker(view,draft,preferred,() => { draft.request = uuid(); });
+    }
+    mountDraftModelPicker(view,draft,preferred,save,readPreferences) {
+      let chosenEffort = draft.thinking;
+      const {menu,choices,current,showNote,signal} = view;
+      const thinkingOnly = preferred === 'thinking';
+      const navigation = make('div','session-settings-navigation'); menu.prepend(navigation);
+      let catalog, submenu, loading, expandedModel;
       const agents = draft.agents.map(item=>[item.name,item.title || item.name]);
       const back = () => {
         const setting = submenu; submenu = undefined; render(setting);
@@ -3505,28 +3570,31 @@ import { measureSwitch } from "./workspace-performance.js";
           {setting:'agent',label:'Agent',items:agents,selected:draft.agent},
           {setting:'provider',label:'Provider',items:providers.map(item=>[item.id,item.displayName || item.id]),selected:catalog?.provider},
         ].filter(section=>section.items.length > 1);
-        const selected = composerModel(catalog,draft);
+        const selected = readPreferences ? settingsModel(catalog,draft.model) : composerModel(catalog,draft);
         const levels = selected?.supportedReasoningEfforts ?? [];
-        const effort = modelReasoningEffort(selected,draft.thinking,catalog?.thinking);
+        const effort = readPreferences ? draft.thinking ?? '' : modelReasoningEffort(selected,draft.thinking,catalog?.thinking);
         const efforts = levels.map(item=>[item.value,effortLabel(item.value,' · ')]);
+        if (readPreferences && levels.length) efforts.unshift(['','最低可用']);
         if (!thinkingOnly && efforts.length) sections.push({setting:'thinking',label:'思考强度',items:efforts,selected:effort});
         const section = sections.find(item=>item.setting === submenu);
         submenu = section?.setting;
         const setting = submenu || (thinkingOnly ? 'thinking' : 'model');
         const label = section?.label ?? (thinkingOnly ? '思考强度' : '模型');
         const items = section?.items ?? (thinkingOnly ? efforts : (catalog?.models ?? []).map(item=>[item.id,item.displayName || item.id]));
-        const chosen = section ? section.selected : thinkingOnly ? effort : selected?.id;
+        const chosen = section ? section.selected : thinkingOnly ? effort : draft.follow ? undefined : selected?.id;
         const pick = value => {
           if (!current()) return;
           if (setting === 'thinking') {
             chosenEffort = value;
-            if (value !== chosen) { draft.thinking = value; save(); }
+            if (value !== chosen || draft.follow) { draft.thinking = value || undefined; save(); }
             if (thinkingOnly) this.closeSettingsMenu(true,true); else back();
             return;
           }
           if (section) {
             if (value === chosen) { back(); return; }
-            Object.assign(draft,{provider:undefined,model:undefined,context:undefined,thinking:undefined,defaultModel:undefined,[setting]:value});
+            Object.assign(draft,{provider:undefined,model:undefined,context:undefined,thinking:readPreferences ? chosenEffort : undefined,
+              defaultModel:undefined,[setting]:value});
+            expandedModel = undefined;
             catalog = setting === 'provider' ? {providers,provider:value,models:[]} : undefined;
             save(); showNote('正在读取…'); back(); void load();
             return;
@@ -3535,8 +3603,9 @@ import { measureSwitch } from "./workspace-performance.js";
           if (value !== chosen) {
             if (draft.provider && draft.provider !== catalog.provider) draft.provider = catalog.provider;
             draft.model = value;
-            draft.context = contextOption(settingsModel(catalog,value))?.modelBackendVariant;
-            draft.thinking = supportedReasoningEffort(composerModel(catalog,draft)?.supportedReasoningEfforts,chosenEffort);
+            const model = settingsModel(catalog,value);
+            if (!readPreferences) draft.context = contextOption(model)?.modelBackendVariant;
+            draft.thinking = supportedReasoningEffort((readPreferences ? model : composerModel(catalog,draft))?.supportedReasoningEfforts,chosenEffort);
             save();
           }
           render();
@@ -3545,7 +3614,7 @@ import { measureSwitch } from "./workspace-performance.js";
         const group = make('div'); group.dataset.setting = setting;
         group.setAttribute('role','group'); group.setAttribute('aria-label',label);
         choices.replaceChildren(group);
-        const option = setting === 'model' ? this.modelOptions(group,catalog?.models ?? [],chosen,draft.context,pick,value => {
+        const option = setting === 'model' ? this.modelOptions(group,catalog?.models ?? [],chosen,draft.context,pick,readPreferences ? undefined : value => {
           if (!current()) return;
           draft.context = value;
           draft.model = chosen;
@@ -3555,6 +3624,17 @@ import { measureSwitch } from "./workspace-performance.js";
         },expandedModel) : this.settingsOptions(group,items,chosen,pick);
         navigation.replaceChildren();
         let focused;
+        if (!section && readPreferences) {
+          const row = this.settingsOption('跟随当前任务',draft.follow,() => {
+            if (!current() || draft.follow) return;
+            loading = undefined;
+            Object.assign(draft,view.follow,{follow:true,thinking:undefined});
+            chosenEffort = catalog = undefined;
+            save(true); showNote('正在读取…'); render(); void load();
+          });
+          navigation.append(row);
+          if (draft.follow) focused = row;
+        }
         if (section) {
           navigation.append(this.settingsBack(label,back));
         } else for (const entry of sections) {
@@ -3577,11 +3657,23 @@ import { measureSwitch } from "./workspace-performance.js";
       },{signal});
       const load = async () => {
         const requestedProvider = draft.provider;
-        const pending = loading = this.readComposerModelCatalog(draft.agent,requestedProvider,true);
+        const pending = loading = readPreferences ? readPreferences(draft.agent,requestedProvider)
+          : this.readComposerModelCatalog(draft.agent,requestedProvider,true).result;
         try {
-          const data = await pending.result;
+          const data = await pending;
           if (!current() || loading !== pending) return;
           const providers = data.providers ?? [], unavailable = requestedProvider && data.provider !== requestedProvider;
+          if (readPreferences) {
+            const model = settingsModel(data,draft.model) ?? settingsModel(data) ?? data.models[0];
+            const missing = draft.model && draft.model !== model?.id;
+            catalog = data;
+            draft.provider = data.provider;
+            draft.model = model?.id;
+            draft.thinking = supportedReasoningEffort(model?.supportedReasoningEfforts,chosenEffort);
+            showNote(unavailable || missing ? '原模型不可用，请重新选择。' : data.warning || (!model ? '没有可选模型。' : ''));
+            if (!submenu) render();
+            return;
+          }
           const {provider:oldProvider,model:oldModel,thinking:oldThinking,context:oldContext} = draft;
           const task = this.task;
           const inherited = task && task.id === draft.sourceTask && task.agent === draft.agent && task.provider === draft.provider
@@ -4020,7 +4112,8 @@ import { measureSwitch } from "./workspace-performance.js";
         } else { share.type = 'button'; share.disabled = true; }
         share.dataset.answerAction = 'share'; share.dataset.tooltip = '分享 · 打开 Turn Preview';
         labelButton(share,share.dataset.tooltip);
-        share.append(this.app.createIcon('share')); row.append(share,feedback);
+        share.append(this.app.createIcon('share'));
+        row.append(share,this.turnNavigation.markButton(turn.id,'session-answer-action'),feedback);
       }
       row.append(make('span','session-answer-timing'));
       return row;
@@ -5302,8 +5395,6 @@ import { measureSwitch } from "./workspace-performance.js";
     renderPromptQueue() {
       const task = this.task;
       const restoring = this.restoringFromQueue.get(task?.id)?.prompt;
-      const shortcut = !this.newDraft && task && task.status !== 'closed' ? queueShortcuts : '';
-      if (this.send.dataset.tooltipDetailShortcut !== shortcut) this.send.dataset.tooltipDetailShortcut = shortcut;
       const prompts = !this.newDraft && task && task.status !== 'closed' ? (task.queuedPrompts ?? []).filter(row => row.id !== restoring) : [];
       if (!this.newDraft && task && task.status !== 'closed') {
         const confirmed = new Set(prompts.map(prompt => prompt.id));
@@ -6087,6 +6178,20 @@ import { measureSwitch } from "./workspace-performance.js";
       this.input.toggleAttribute('data-suggestion',Boolean(suggestion));
       const mirror = this.input.value || suggestion || '';
       if (this.composerMirror && this.composerMirror.dataset.value !== mirror) this.composerMirror.dataset.value = mirror;
+      if (this.send) this.updateSendButton();
+    }
+    updateSendButton() {
+      const draft = this.newDraft, task = draft ?? this.task, queuedText = queueCommandText(this.input.value);
+      const suggestion = this.suggestions.sendableText();
+      this.send.disabled = this.attach.disabled || this.clipboardPastes.has(task?.id) || this.restoringFromQueue.has(task?.id)
+        || this.pendingSettings.has(task?.id) || Boolean(draft && !draft.agent)
+        || !((queuedText ?? this.input.value).trim() || this.images(task?.id).length || suggestion);
+      labelButton(this.send,suggestion ? '发送推荐' : !draft && queuedText !== undefined ? '排队发送'
+        : !draft && activeTurn(this.headStatus) && this.head ? '追加到当前轮次' : '发送');
+      if (suggestion) this.send.removeAttribute('aria-keyshortcuts');
+      else if (!this.send.hasAttribute('aria-keyshortcuts')) this.send.setAttribute('aria-keyshortcuts','Enter');
+      const shortcut = !suggestion && !draft && task && task.status !== 'closed' ? queueShortcuts : '';
+      if (this.send.dataset.tooltipDetailShortcut !== shortcut) this.send.dataset.tooltipDetailShortcut = shortcut;
     }
     updateComposer() {
       const draft = this.newDraft, task = draft ?? this.task, running = !draft && activeTurn(this.headStatus), archived = task?.status === 'closed';
@@ -6128,16 +6233,13 @@ import { measureSwitch } from "./workspace-performance.js";
         thinking = modelReasoningEffort(composerModel(catalog,task),draft ? catalog?.thinking : undefined);
       }
       this.thinkingButton.firstElementChild.textContent = thinking || '思考强度';
-      const queuedText = queueCommandText(this.input.value);
       const pastingAttachments = this.clipboardPastes.has(task?.id);
       this.updateStash(task?.id,this.attach.disabled || pastingAttachments || Boolean(restoring));
-      this.send.disabled = this.attach.disabled || pastingAttachments || Boolean(restoring) || savingSettings || Boolean(draft && !draft.agent)
-        || !((queuedText ?? this.input.value).trim() || this.images(task?.id).length);
       this.suggestions.update();
+      this.suggestions.prediction.update();
       this.schedule.hidden = Boolean(draft || task?.ephemeral || task?.external);
       this.schedule.disabled = this.attach.disabled || pastingAttachments || Boolean(restoring);
       this.renderScheduleState();
-      labelButton(this.send,!draft && queuedText !== undefined ? '排队发送' : running && this.head ? '追加到当前轮次' : '发送');
       this.stop.hidden = !running || archived || Boolean(task?.external);
       this.stop.disabled = blocked || op?.action === 'stop' && ['pending','unknown'].includes(op.status);
       this.renderPromptQueue();
@@ -6312,15 +6414,19 @@ import { measureSwitch } from "./workspace-performance.js";
       const task = this.task?.id;
       if (action === 'stop') { if (task && !this.stop.disabled && !this.stop.hidden) void this.submitStop(task); return; }
       if (this.send.disabled) return;
-      const queuedText = queueCommandText(this.input.value), text = queuedText ?? this.input.value;
+      const queuedText = queueCommandText(this.input.value);
       const images = this.images(this.newDraft?.id ?? task);
+      // Only an explicit button click may send a placeholder. Enter still requires a draft.
+      const text = action === 'suggestion' ? this.suggestions.sendableText() : queuedText ?? this.input.value;
+      if (text === undefined || !text.trim() && !images.length) return;
       if (exceedsQuoteLimit(images)) { this.noticeImages(quoteLimitMessage); return; }
       if (this.newDraft) {
         void this.submitDraft(this.newDraft,text);
         return;
       }
       if (!task) return;
-      if (queuedText !== undefined) action = 'queue';
+      if (action === 'suggestion') { this.suggestions.clear(); action = 'send'; }
+      else if (queuedText !== undefined) action = 'queue';
       else if (action === 'queue' && !forceQueue && !this.shouldQueuePrompt()) action = 'send';
       const origin = this.sendOrigin(action === 'queue');
       const request = uuid();

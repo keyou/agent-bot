@@ -3,6 +3,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
 import { AppServerQuota } from "./SubscriptionQuota.js";
+import { predictionCatalog, sampleTraeDraft } from "./DraftPrediction.js";
 import { modelContextMetadata, modelWithContext } from "../runtime/ModelContext.js";
 import type {
   AgentRuntime,
@@ -219,17 +220,30 @@ export class CodexRuntime implements AgentRuntime {
   }, options?: { textOnly: true; effort?: string; signal: AbortSignal }) {
     const client = await this.client();
     const config: Record<string, unknown> = { web_search: "disabled" };
-    if (options?.textOnly) {
-      config.features = { shell_tool: false, unified_exec: false, apps: false, plugins: false, hooks: false,
+    const prediction = options?.textOnly;
+    const traePrediction = prediction && this.getAgentFamily() === "traex";
+    if (prediction) {
+      const features = { shell_tool: false, unified_exec: false, apps: false, plugins: false, hooks: false,
         multi_agent: false, computer_use: false, image_generation: false, code_mode: false };
-      if (this.getAgentFamily() === "codex") {
+      config.features = features;
+      if (!traePrediction) {
+        if (this.getAgentFamily() !== "codex" || !input.model) throw new Error("Unsupported prediction agent");
         const servers = (await this.readConfig()).mcp_servers;
         if (isRecord(servers)) config.mcp_servers = Object.fromEntries(Object.keys(servers).map(name => [name, { enabled: false }]));
+        options.signal.throwIfAborted();
+        config.model_catalog_json = await predictionCatalog(input.cwd, input.model);
+        Object.assign(features, { view_image:false, code_mode_only:false, deferred_executor:false, request_permissions_tool:false,
+          send_message_to_user_async:false, sleep_tool:false, current_time_reminder:false, token_budget:false, goals:false });
+        config.tools = { view_image:false, update_plan:{enabled:false}, experimental_request_user_input:{enabled:false} };
+        config.agents = {enabled:false};
+        config.skills = {enabled:false};
       }
       options.signal.throwIfAborted();
     }
     const response = await client.request<ThreadResponse>("thread/start", {
       ...input,
+      ...(prediction ? { environments:[], selectedCapabilityRoots:[], dynamicTools:[],
+        baseInstructions:"Only suggest or complete the user's next message. Never perform actions or invoke tools." } : {}),
       ephemeral: true,
       sandbox: "read-only",
       approvalPolicy: "never",
@@ -254,19 +268,25 @@ export class CodexRuntime implements AgentRuntime {
     this.backgroundThreads.set(threadId, controller);
     return {
       signal,
+      ...(traePrediction ? {
+        sample: (prompt: string, images: readonly string[], reader: AbortSignal) =>
+          sampleTraeDraft(client, threadId, input.developerInstructions, options.effort, prompt, images, reader, signal),
+      } : {}),
       onNotification: (listener: (method: string, data: unknown) => void) =>
         client.onNotification((method, data) => {
           if (!signal.aborted && isRecord(data) && data.threadId === threadId) listener(method, data);
         }),
-      start: async (prompt: string) => {
+      start: async (prompt: string, imageUrls: readonly string[] = []) => {
         signal.throwIfAborted();
+        if (traePrediction) throw new Error("Draft prediction requires tool-free sampling");
         const { turn } = await client.request<{ turn: { id: string } }>("turn/start", {
           threadId,
+          ...(prediction ? {environments:[]} : {}),
           cwd: input.cwd,
           approvalPolicy: "never",
           sandboxPolicy: { type: "readOnly", networkAccess: false },
           ...(options?.effort ? { effort: options.effort } : {}),
-          input: [{ type: "text", text: prompt, text_elements: [] }],
+          input: [{ type: "text", text: prompt, text_elements: [] }, ...imageUrls.map(url => ({ type: "image", url }))],
         }, SESSION_REQUEST_TIMEOUT_MS);
         return turn.id;
       },
@@ -1588,6 +1608,7 @@ export class CodexRuntime implements AgentRuntime {
       data: Array<{
         id: string;
         displayName?: string;
+        inputModalities?: string[];
         isDefault?: boolean;
         supportedReasoningEfforts?: Array<{ reasoningEffort: string; description?: string }>;
         defaultReasoningEffort?: string;
@@ -1600,6 +1621,7 @@ export class CodexRuntime implements AgentRuntime {
     return response.data.filter((model) => model.id).map((model) => ({
       id: model.id,
       displayName: model.displayName,
+      ...(Array.isArray(model.inputModalities) ? { inputModalities: model.inputModalities } : {}),
       isDefault: model.isDefault,
       supportedReasoningEfforts: (model.supportedReasoningEfforts ?? []).map((option) => ({
         value: option.reasoningEffort,

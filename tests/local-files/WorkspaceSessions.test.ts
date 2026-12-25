@@ -454,6 +454,41 @@ test("external Codex answers open linked files outside the project without takin
   expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
 });
 
+test("Workspace decodes external user text for display before and after attachment, never for storage or local input", async () => {
+  const remote = {id:"desktop", title:"&#32;A&amp;B", cwd:"/external", source:"vscode", status:"idle" as const};
+  const text = "&#x20;agentkaka.com &lt;test&gt; `&amp;`";
+  const shown = "agentkaka.com <test> `&amp;`";
+  const followup = "&nbsp;A&amp;B";
+  const f = await fixture({appServers:new Map([["desktop-agent", {
+    getAgentFamily: () => "codex" as const,
+    listRemoteSessions: async () => ({sessions:[remote]}),
+    readRemoteSession: async () => remote,
+    readRemoteLatestUserPrompt: async () => followup,
+    readRemoteHistoryPage: async () => ({turns:[{turnId:"remote-turn", status:"completed" as const, startedAt:1234,
+      items:[text,followup].map((value,i) => ({id:String(i),kind:"message" as const,role:"user" as const,text:value})),
+      finalResponse:"Answer"}]}),
+  }]])});
+  await f.login();
+  const project = (await (await f.get("/tasks")).json()).groups.find((g:{name:string}) => g.name === "external").id;
+  const [listed] = (await (await f.get("/tasks?project="+encodeURIComponent(project))).json()).items;
+  expect(listed).toMatchObject({title:"A&B",promptPreview:"A&B"});
+  const task = listed.id;
+  const page = async () => (await f.get("/task?task="+task)).json();
+  const checkHistory = async () => {
+    expect((await page()).turns).toMatchObject([{prompt:shown,timeline:[{kind:"user",text:"A&B"}]}]);
+    const directory = await (await f.get("/task-prompts?task="+task)).json();
+    expect(directory.turns[0].prompts).toMatchObject([{text:shown},{text:"A&B"}]);
+  };
+  await checkHistory();
+  expect(await (await f.post("/operation",{task,request:randomUUID(),action:"send",text:"继续"})).json()).toMatchObject({status:"accepted"});
+  await checkHistory();
+  expect(f.store.getTurnSnapshot("remote-turn")).toMatchObject({prompt:text});
+  const local = f.turn(task,"local-turn","remote-turn");
+  local.prompt = text;
+  f.store.saveTurnSnapshot("local-turn",task,local);
+  expect((await page()).turns.at(-1).prompt).toBe(text);
+});
+
 test.each(["codex", "traex"] as const)("Workspace continues an external %s thread and shows its latest user Prompt", async family => {
   const remote = { id: "desktop", title: "Desktop", cwd: "/external", source: "vscode", status: "idle" as const, model: "desktop-model", preview: "First draft" };
   const readRemoteLatestUserPrompt = vi.fn(async () => "Latest request");
@@ -2667,6 +2702,32 @@ test("Workspace pet access requires a valid origin, login and CSRF token", async
   expect(pet.request).toHaveBeenLastCalledWith(tick, {});
 });
 
+test("task subtitles are stored on the AgentBot device per profile and signed-in account", async () => {
+  const device = {accountId:"account-a" as string | undefined,loginState:{signedIn:true,pending:false},
+    beginLogin:vi.fn(async () => ""),logout:vi.fn(async () => {})};
+  const f = await fixture({deviceConnection:device});
+  const settings = async () => (await (await f.get("/session")).json()).taskListSettings;
+  const pathName = "/task-list-settings", hidden = {showSubtitles:false};
+  expect(await settings()).toBeUndefined();
+  await f.login();
+  expect(await settings()).toEqual({showSubtitles:true});
+  expect((await f.post(pathName,hidden,{"x-workspace-csrf":"invalid"})).status).toBe(403);
+  expect((await f.post(pathName,{...hidden,accountId:"account-b"})).status).toBe(400);
+  expect(await (await f.post(pathName,hidden)).json()).toEqual(hidden);
+  expect(await settings()).toEqual(hidden);
+  device.accountId = "account-b";
+  expect(await settings()).toEqual({showSubtitles:true});
+  device.accountId = undefined;
+  expect(await settings()).toEqual({showSubtitles:true});
+  device.accountId = "account-a";
+  expect((await (await f.post("/login",{},{Cookie:""})).json()).taskListSettings).toEqual(hidden);
+  const reopened = new StateStore(path.join(f.root,"store.sqlite"));
+  try {
+    expect(reopened.workspaceTaskListSettings("owner","account-a")).toEqual(hidden);
+    expect(reopened.workspaceTaskListSettings("other","account-a")).toEqual({showSubtitles:true});
+  } finally { reopened.close(); }
+});
+
 function suggestionAgent() {
   let notify: (method:string, data:unknown) => void = () => {};
   const thread = {
@@ -2680,6 +2741,140 @@ function suggestionAgent() {
   const complete = (text:string) => notify("turn/completed",{turn:{status:"completed",items:[{type:"agentMessage",text}]}});
   return {thread, openReadOnlyThread, complete, tool:() => notify("item/started",{item:{type:"commandExecution"}})};
 }
+
+test("draft helpers default on independently and keep saved opt-outs", async () => {
+  const f = await fixture();
+  const preferences = async () => (await (await f.get("/session")).json()).suggestionSettings;
+  expect(await preferences()).toBeUndefined();
+  await f.login();
+  expect(await preferences()).toEqual({enabled:true,prediction:{enabled:true}});
+  expect(f.store.workspaceSuggestionSettings("owner")).toBeUndefined();
+  await f.post("/input-prediction-settings",{enabled:false});
+  expect(await preferences()).toEqual({enabled:true,prediction:{enabled:false}});
+  await f.post("/draft-suggestion-settings",{enabled:false});
+  expect(await preferences()).toEqual({enabled:false,prediction:{enabled:false}});
+});
+
+test("input prediction follows the selected task model and uses its lowest effort without changing the task", async () => {
+  const {thread,openReadOnlyThread,complete} = suggestionAgent();
+  const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
+  await f.login();
+  f.turn("task-a","one");
+  const selected = {model:"selected",modelProvider:"cloud",reasoningEffort:"high"};
+  f.store.updateRuntimeSession("task-a",selected);
+  f.controller.controlWorkspaceDraftSettings.mockResolvedValue({model:"other",provider:"cloud",providers:[],thinking:undefined,
+    models:[{id:"other",isDefault:true,supportedReasoningEfforts:[{value:"high"}]},
+      {id:"selected",isDefault:false,supportedReasoningEfforts:["high","low","minimal"].map(value => ({value}))}]});
+  const page = randomUUID(), reader = (await f.get("/events?page="+page)).body!.getReader();
+  try {
+    const first = f.post("/input-prediction",{page,action:"predict",task:"task-a",revision:1,draft:"为什么"});
+    await vi.waitFor(() => expect(thread.start).toHaveBeenCalledOnce());
+    expect(f.controller.controlWorkspaceDraftSettings).toHaveBeenCalledWith("test-agent","cloud");
+    expect(openReadOnlyThread).toHaveBeenCalledWith(expect.objectContaining({model:"selected",modelProvider:"cloud"}),
+      expect.objectContaining({effort:"minimal",textOnly:true}));
+    complete("没有显示？");
+    expect(await (await first).json()).toMatchObject({text:"没有显示？"});
+    expect(f.store.getSession("task-a")).toMatchObject(selected);
+  } finally { await reader.cancel(); }
+});
+
+test("input prediction reuses the page thread during active turns, edits, removals and subsequent turns", async () => {
+  const {thread,openReadOnlyThread,complete} = suggestionAgent();
+  const f = await fixture({appServers:new Map([["predictor",{openReadOnlyThread}]])});
+  await f.login();
+  f.turn("task-a","one",undefined,"running");
+  const page = randomUUID(), reader = (await f.get("/events?page="+page)).body!.getReader();
+  const settings = {enabled:true,agent:"predictor",provider:"cloud",model:"cloud-model",thinking:"high"};
+  const ask = (revision:number,draft:string,attachments:unknown[]=[]) =>
+    f.post("/input-prediction",{page,action:"predict",task:"task-a",revision,draft,attachments});
+  try {
+    expect(await (await ask(1,"为什么")).json()).toEqual({text:null});
+    await f.post("/input-prediction-settings",settings);
+    await f.post("/draft-suggestion-settings",{enabled:false});
+    expect(f.store.workspaceSuggestionSettings("owner")).toEqual({enabled:false,prediction:settings});
+    const file = {kind:"file",id:"attachment",name:"report.txt",size:42,type:"text/plain"};
+    expect((await ask(2,"",[{...file,data:"must not reach the model"}])).status).toBe(400);
+    const first = ask(3,"为什么",[file,{kind:"reference",id:"ref",title:"测试",quote:"message"}]);
+    await vi.waitFor(() => expect(thread.start).toHaveBeenCalledOnce());
+    expect(openReadOnlyThread).toHaveBeenCalledWith(expect.objectContaining({model:"cloud-model",modelProvider:"cloud"}),
+      expect.objectContaining({effort:"high",textOnly:true}));
+    expect(JSON.parse(thread.start.mock.calls[0]![0])).toMatchObject({
+      draft:"为什么",attachments:[file,{quote:"message"}],context:{history:[{user:["prompt-one"]}]},
+    });
+    complete("没有显示？");
+    expect(await (await first).json()).toMatchObject({text:"没有显示？"});
+    const changed = ask(4,"检查一下");
+    await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(2));
+    expect(JSON.parse(thread.start.mock.calls[1]![0])).toEqual({
+      draft:"检查一下",attachments:[],removed:["attachment","ref"],imageIds:[],
+    });
+    complete("状态"); await changed;
+    const finished = f.turn("task-a","one");
+    f.turn("task-a","two","one","running");
+    const next = ask(5,"然后");
+    await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(3));
+    expect(JSON.parse(thread.start.mock.calls[2]![0])).toEqual({
+      contextDelta:{history:[{user:[],assistantReply:finished.finalResponse},{user:["prompt-two"]}]},
+      draft:"然后",attachments:[],removed:[],imageIds:[],
+    });
+    complete("NONE");
+    expect(await (await next).json()).toMatchObject({text:null});
+    expect(openReadOnlyThread).toHaveBeenCalledOnce();
+    expect(thread.close).not.toHaveBeenCalled();
+    await f.post("/input-prediction-settings",{enabled:false});
+    await vi.waitFor(() => expect(thread.close).toHaveBeenCalledOnce());
+  } finally { await reader.cancel(); }
+});
+
+test("warm input prediction appends only new official rows, including same-turn steering, and rebases after reset", async () => {
+  const {thread,openReadOnlyThread,complete} = suggestionAgent();
+  const f = await fixture({appServers:new Map([["predictor",{openReadOnlyThread}]])});
+  await f.login();
+  await f.post("/input-prediction-settings",{enabled:true,agent:"predictor",provider:"cloud",model:"cloud-model",thinking:"high"});
+  for (let i=1;i<=20;i++) f.turn("task-a","t"+i,i>1 ? "t"+(i-1) : undefined);
+  const active = f.turn("task-a","current","t20","running");
+  const page = randomUUID(), reader = (await f.get("/events?page="+page)).body!.getReader();
+  thread.start.mockImplementation(async () => { queueMicrotask(() => complete("NONE")); return "draft-turn"; });
+  let revision = 0;
+  const predict = async () => {
+    const response = await f.post("/input-prediction",{page,action:"predict",task:"task-a",revision:++revision,draft:"接着"+revision});
+    expect(await response.json()).toMatchObject({text:null});
+    return JSON.parse(thread.start.mock.calls[revision-1]![0]);
+  };
+  try {
+    const first = await predict();
+    expect(first.context.history).toHaveLength(20);
+    expect(first.context.history[0]).toEqual({user:["prompt-t2"]});
+    expect(first.context.history.filter((row:{assistantReply?:string}) => row.assistantReply)).toHaveLength(2);
+    expect(first.context.history.at(-1)).toEqual({user:["prompt-current"]});
+    for (const id of ["one","two"]) {
+      active.activities.push({kind:"user",id:"steer:workspace:"+id,text:"补充"});
+      f.store.saveTurnSnapshot("current","task-a",active);
+      const request = await predict();
+      expect(request.context).toBeUndefined();
+      expect(request.contextDelta).toEqual({history:[{user:["补充"]}]});
+    }
+    f.store.updateRuntimeSession("task-a",{lastTurnStatus:"failed"});
+    expect(await predict()).toEqual({draft:"接着4",attachments:[],removed:[],imageIds:[]});
+    active.status = "completed";
+    active.finalResponse = "最终回复";
+    f.store.saveTurnSnapshot("current","task-a",active);
+    f.store.updateRuntimeSession("task-a",{lastTurnStatus:"completed"});
+    expect((await predict()).contextDelta).toEqual({history:[{user:[],assistantReply:"最终回复"}]});
+    expect(await predict()).toEqual({draft:"接着6",attachments:[],removed:[],imageIds:[]});
+    const pending = f.turn("task-a","pending_next","current","running");
+    expect(await predict()).toEqual({draft:"接着7",attachments:[],removed:[],imageIds:[]});
+    f.store.promotePendingTurn("pending_next","next","task-a",{...pending,turnId:"next"});
+    f.store.saveTurnParent("next","task-a","current");
+    f.store.updateRuntimeSession("task-a",{lastTurnId:"next"});
+    expect((await predict()).contextDelta).toEqual({history:[{user:[pending.prompt]}]});
+    f.store.updateRuntimeSession("task-a",{lastTurnId:"t2"});
+    const reset = await predict();
+    expect(reset.context.history.map((row:{user:string[]}) => row.user)).toEqual([["prompt-t1"],["prompt-t2"]]);
+    expect(reset.contextDelta).toBeUndefined();
+    expect(openReadOnlyThread).toHaveBeenCalledOnce();
+  } finally { await reader.cancel(); }
+});
 
 test("draft suggestions use only recent public branch messages in one temporary thread shared across tabs", async () => {
   const {thread,openReadOnlyThread,complete} = suggestionAgent();
@@ -2715,7 +2910,7 @@ test("draft suggestions use only recent public branch messages in one temporary 
   expect(await both).toEqual([{suggestion:"检查一下改动"},{suggestion:"检查一下改动"}]);
   const reopened = new StateStore(path.join(f.root,"store.sqlite"));
   try {
-    expect(reopened.workspaceSuggestionSettings("owner")).toEqual(settings);
+    expect(reopened.workspaceSuggestionSettings("owner")).toEqual({...settings,prediction:{enabled:true}});
     expect(reopened.getTaskMetadata("task-a","workspace-draft-suggestion","owner")).toContain("检查一下改动");
     expect(reopened.getTaskMetadata("task-a","workspace-draft-suggestion","other")).toBeUndefined();
   } finally { reopened.close(); }
@@ -2741,14 +2936,13 @@ test("draft suggestions use only recent public branch messages in one temporary 
   expect(f.store.getSession("task-a")?.lastTurnId).toBe("current");
 });
 
-test("draft suggestions bound escaped JSON, prefer low effort and restore up to 120 characters", async () => {
+test("draft suggestions default to the lowest supported effort, bound escaped JSON and restore up to 120 characters", async () => {
   const {thread,openReadOnlyThread,complete} = suggestionAgent();
   const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
   await f.login();
-  const levels = ["none","minimal","low","high"].map(value => ({value}));
+  const levels = ["high","minimal","low","none"].map(value => ({value}));
   f.controller.controlWorkspaceDraftSettings.mockResolvedValue({ model:"model-a", provider:"local", providers:[],
     models:[{id:"model-a",isDefault:true,supportedReasoningEfforts:levels}],thinking:undefined });
-  await f.post("/draft-suggestion-settings",{enabled:true});
   f.turn("task-a","first");
   const latest = f.turn("task-a","long","first");
   const long = '\n"\\'.repeat(6000);
@@ -2761,7 +2955,7 @@ test("draft suggestions bound escaped JSON, prefer low effort and restore up to 
   await vi.waitFor(() => expect(thread.start).toHaveBeenCalledOnce());
   expect(openReadOnlyThread).toHaveBeenCalledWith(expect.objectContaining({
     developerInstructions:expect.stringContaining("assistantReply"),
-  }),expect.objectContaining({effort:"low"}));
+  }),expect.objectContaining({effort:"none"}));
   const prompt = thread.start.mock.calls[0]![0];
   expect(prompt.length).toBeLessThanOrEqual(10_000);
   expect(JSON.parse(prompt).history[1]).toEqual({
@@ -2786,6 +2980,68 @@ test("draft suggestions bound escaped JSON, prefer low effort and restore up to 
   await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(2));
   complete(text+"x");
   expect(await tooLong).toEqual({suggestion:null});
+});
+
+test("draft suggestions skip active turns without an error and run before Feishu delivery", async () => {
+  const {thread,openReadOnlyThread,complete} = suggestionAgent();
+  const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
+  await f.login();
+  await f.post("/draft-suggestion-settings",{enabled:true});
+  const ask = () => f.post("/draft-suggestion",{task:"task-a",turn:"one"});
+  f.turn("task-a","one",undefined,"running");
+  const active = await ask();
+  expect(active.status).toBe(200);
+  expect(await active.json()).toEqual({suggestion:null});
+  expect(openReadOnlyThread).not.toHaveBeenCalled();
+
+  f.turn("task-a","one");
+  f.store.saveTurnDelivery("one",{progressMessageId:"thinking-card"});
+  const prediction = ask();
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledOnce());
+  complete("检查执行结果");
+  expect(await (await prediction).json()).toEqual({suggestion:"检查执行结果"});
+  expect(f.store.getTurnDelivery("one")?.finalDelivered).toBe(false);
+});
+
+test("draft suggestions use tool-free sampling when available and never fall back to a regular turn", async () => {
+  const {thread} = suggestionAgent();
+  const sample = vi.fn(async (_prompt:string,_images:readonly string[],_signal:AbortSignal) => "  能不能把日志也一起导出？  ");
+  const openReadOnlyThread = vi.fn(async () => ({...thread,sample}));
+  const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
+  await f.login();
+  await f.post("/draft-suggestion-settings",{enabled:true});
+  f.turn("task-a","one");
+  const ask = () => f.post("/draft-suggestion",{task:"task-a",turn:"one"});
+  sample.mockRejectedValueOnce(new Error("sample unavailable"));
+  expect((await ask()).status).toBe(503);
+  sample.mockResolvedValueOnce("不能\n换行");
+  expect(await (await ask()).json()).toEqual({suggestion:null});
+  expect(await (await ask()).json()).toEqual({suggestion:"能不能把日志也一起导出？"});
+  expect(await (await ask()).json()).toEqual({suggestion:"能不能把日志也一起导出？"});
+  expect(sample).toHaveBeenCalledTimes(3);
+  expect(sample).toHaveBeenCalledWith(expect.stringContaining("prompt-one"),[],expect.any(AbortSignal));
+  expect(openReadOnlyThread).toHaveBeenCalledWith(expect.objectContaining({
+    developerInstructions:expect.stringContaining("下一条消息"),
+  }),expect.objectContaining({textOnly:true}));
+  expect(thread.start).not.toHaveBeenCalled();
+  expect(thread.close).toHaveBeenCalledTimes(3);
+});
+
+test("draft suggestions retry a failed start but remember an explicit NONE", async () => {
+  const {thread,openReadOnlyThread,complete} = suggestionAgent();
+  const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
+  await f.login();
+  await f.post("/draft-suggestion-settings",{enabled:true});
+  f.turn("task-a","one");
+  const ask = () => f.post("/draft-suggestion",{task:"task-a",turn:"one"});
+  thread.start.mockRejectedValueOnce(new Error("unavailable"));
+  expect((await ask()).status).toBe(503);
+  const retry = ask();
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(2));
+  complete("NONE");
+  expect(await (await retry).json()).toEqual({suggestion:null});
+  expect(await (await ask()).json()).toEqual({suggestion:null});
+  expect(thread.start).toHaveBeenCalledTimes(2);
 });
 
 test("draft suggestions drop stale responses and interrupt on a new turn or unexpected tool", async () => {

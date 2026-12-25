@@ -17,6 +17,9 @@ function tickOffset(distance,step) {
   return Math.tanh(distance*.8)*spread*(1+Math.cos(distance*Math.PI/13))/2;
 }
 const promptLabel = item => item.text || (item.images ? '图片' : item.files ? '附件' : '未记录提问');
+const turnSuffix = (item,compact = false) => (item.row !== 'prompt' ? ' · 追加' : '')+
+  (!compact && item.stamp ? ' · '+time.format(item.stamp) : '');
+const turnLabel = item => '#'+item.number+turnSuffix(item);
 function replyLabel(item) {
   const outcome = item.status === 'cancelled' ? '已停止' : item.status === 'failed' ? '执行失败' : '';
   if (item.completedAt) return (outcome || '回答时间')+' · '+dayLabel(item.completedAt)+' '+time.format(item.completedAt);
@@ -27,13 +30,17 @@ function replyLabel(item) {
 }
 const replySummary = item => item.answer?.replace(/\s+/gu,' ').trim() || '暂无回答摘要';
 const listPath = 'M8 5h13M8 12h13M8 19h13M3 5h.5M3 12h.5M3 19h.5';
+const bookmarkPath = 'M6 4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v17l-6-4-6 4z';
 
 // The index is chronological. A follow-up has its own stop but shares its parent's turn number.
 export class TurnNavigation {
-  constructor(session,reading,footer,{make,button,iconButton,activeTurn,headerNumbers}) {
+  constructor(session,reading,footer,{make,button,iconButton,activeTurn,headerNumbers,read,save}) {
     this.session = session;
     this.make = make;
     this.button = button;
+    this.iconButton = iconButton;
+    this.read = read;
+    this.save = save;
     this.activeTurn = activeTurn;
     this.numbers = headerNumbers;
     const trigger = this.trigger = iconButton('对话导航',listPath,'session-turn-trigger',() => this.menu.hidden ? this.open() : this.close());
@@ -44,23 +51,23 @@ export class TurnNavigation {
     session.chatTurns.append(trigger);
     const rail = this.rail = make('div','session-turn-rail');
     rail.setAttribute('aria-hidden','true');
-    rail.onpointerenter = rail.onpointermove = event => {
-      if (event.pointerType === 'touch') return;
-      clearTimeout(this.leaveTimer);
+    // A jump can move the rail under a stationary pointer and emit another pointerenter.
+    rail.onpointermove = event => {
+      if (event.pointerType === 'touch' || event.buttons) return;
+      this.cancelLeave();
       if (this.nearbySearch) return;
       if (this.hoverY == null) {
-        const {clientX:x,clientY:y} = event;
-        const pending = this.pendingHover;
-        // Ignore small hand movements, but restart the dwell when scanning along the rail.
-        if (pending && Math.hypot(x-pending.x,y-pending.y) <= 5) {
-          pending.latestY = y;
-          return;
-        }
-        this.cancelHover();
-        this.pendingHover = {x,y,latestY:y,timer:setTimeout(() => this.activateHover(),turnHoverDelay)};
+        // Wait once on entry. Motion during that wait only changes the target.
+        this.pendingHover ??= {timer:setTimeout(() => this.activateHover(),turnHoverDelay)};
+        this.pendingHover.latestY = event.clientY;
         return;
       }
-      if (this.wheelOrigin && Math.abs(event.clientY-this.hoverY) < 8) return;
+      const origin = this.wheelOrigin;
+      if (origin?.pointerY != null) {
+        // Measure drift from the last wheel event, not the moving peak or each tiny pointer step.
+        const tolerance = event.timeStamp-this.wheelAt < 180 ? 18 : 12;
+        if (Math.abs(event.clientY-origin.pointerY) <= Math.min(tolerance,origin.height/4)) return;
+      } else if (event.clientY === this.hoverY || origin && Math.abs(event.clientY-this.hoverY) < 3) return;
       this.wheelOrigin = undefined;
       this.hoverY = event.clientY;
       if (!this.hoverFrame) this.hoverFrame = window.requestAnimationFrame(() => {
@@ -76,11 +83,12 @@ export class TurnNavigation {
       }
       const task = this.task;
       if (this.hoverFrame) this.showRailPreview();
-      const fraction = this.lens ? this.lens.index/Math.max(1,this.length-1) : this.fraction(event.clientY ?? this.pendingHover?.latestY);
+      const selected = this.items?.[this.lens?.index];
+      const fraction = selected ? undefined : this.fraction(event.clientY ?? this.pendingHover?.latestY);
       this.cancelHover();
       await this.load();
       if (this.disposed || this.task !== task) return;
-      const item = this.nearest(fraction);
+      const item = selected ?? this.nearest(fraction);
       if (item) void this.jump(item);
       else if (this.error) this.open();
     };
@@ -100,18 +108,23 @@ export class TurnNavigation {
     this.matchCount.setAttribute('aria-live','polite');
     find.append(session.app.createIcon('search'),query,this.matchCount);
     this.neighbors = make('div','session-turn-neighbors');
-    this.answer = make('p');
+    const detail = make('div','session-turn-detail');
+    this.detailHead = make('div','session-turn-detail-head');
+    this.detailPrompt = make('div','session-turn-original');
+    this.answer = make('p','session-turn-reply');
+    detail.append(this.detailHead,this.detailPrompt,this.answer);
     const controls = make('div','session-turn-steps');
     this.previous = iconButton('跳到上一条提问','M6 15l6-6 6 6','session-turn-step',() => this.step(-1,true));
     this.next = iconButton('跳到下一条提问','M6 9l6 6 6-6','session-turn-step',() => this.step(1,true));
     controls.append(make('span',null,'滚轮逐条预览 · 点击跳转'),this.previous,this.next);
-    nearby.append(find,this.neighbors,this.answer,controls);
+    nearby.append(find,this.neighbors,detail,controls);
     reading.append(rail,this.preview,nearby);
-    nearby.onpointerenter = () => clearTimeout(this.leaveTimer);
+    nearby.onpointerenter = rail.onpointerenter = () => this.cancelLeave();
     nearby.onpointerleave = rail.onpointerleave = () => {
       if (nearby.hidden) return this.hidePreview();
-      clearTimeout(this.leaveTimer);
+      if (this.leaveTimer != null) return;
       this.leaveTimer = setTimeout(() => {
+        this.leaveTimer = undefined;
         if (document.activeElement !== query) this.hidePreview();
       },180);
     };
@@ -136,7 +149,12 @@ export class TurnNavigation {
     input.placeholder = '搜索提问或输入 #轮次';
     input.setAttribute('aria-label','搜索提问或轮次');
     input.oninput = () => this.filter();
-    bar.append(input,iconButton('关闭对话导航','M6 6l12 12M18 6L6 18','session-turn-close',() => this.close(true)));
+    const marked = this.markFilter = iconButton('只看已标记的轮次',bookmarkPath,'session-turn-close session-turn-mark-filter',() => {
+      marked.setAttribute('aria-pressed',String(marked.getAttribute('aria-pressed') !== 'true'));
+      this.filter();
+    });
+    marked.dataset.tooltip = '只看已标记的轮次';
+    bar.append(input,marked,iconButton('关闭对话导航','M6 6l12 12M18 6L6 18','session-turn-close',() => this.close(true)));
     this.list = make('div','session-turn-list');
     this.list.onscroll = () => {
       if (this.list.scrollTop + this.list.clientHeight + 140 >= this.list.scrollHeight) this.appendResults();
@@ -168,6 +186,9 @@ export class TurnNavigation {
       this.close();
       this.forgetOrigin();
       this.task = task?.id;
+      this.markKey = task && !task.ephemeral ? 'agentbot-workspace-turn-marks:'+s.storageBase+':'+task.id : undefined;
+      const saved = this.markKey ? this.read(this.markKey,[]) : s.temporaryTurnMarks?.get(task?.id);
+      this.marks = new Set(Array.isArray(saved) ? saved.filter(id => typeof id === 'string') : []);
     }
     const last = s.turns?.at(-1);
     const running = this.activeTurn(s.headStatus);
@@ -185,7 +206,7 @@ export class TurnNavigation {
           this.nearbySearch = this.shown = undefined;
           this.neighbors.replaceChildren();
           this.matchCount.textContent = '';
-          this.answer.textContent = '正在读取提问…';
+          this.showDetail(undefined,'正在读取提问…');
           this.previous.disabled = this.next.disabled = true;
         } else this.hidePreview();
       }
@@ -193,7 +214,7 @@ export class TurnNavigation {
       this.controller?.abort();
       this.total = this.loading = this.items = this.error = this.byTurn = undefined;
       this.running = running;
-      if (!this.menu.hidden || this.hoverY != null) void this.load();
+      if (!this.menu.hidden || this.hoverY != null || this.marks.size) void this.load();
     }
     const size = task ? (this.total ?? count ?? s.turns?.length ?? 0) : 0;
     const partial = task && this.total == null && count == null && s.more;
@@ -223,6 +244,7 @@ export class TurnNavigation {
       if (controller.signal.aborted) return;
       this.loading = undefined;
       this.sync();
+      this.paintMarks();
       if (!this.menu.hidden) { this.filter(); this.onScroll(); }
       this.showRailPreview();
     });
@@ -256,8 +278,64 @@ export class TurnNavigation {
     this.items.forEach((item,i) => { item.index = i; });
   }
 
+  markButton(turn,className = '') {
+    const mark = this.iconButton('标记此轮',bookmarkPath,'session-turn-mark '+className,() => {
+      const id = mark.dataset.turnMark;
+      if (this.marks.has(id)) this.marks.delete(id);
+      else this.marks.add(id);
+      if (this.markKey) {
+        if (!this.save(this.markKey,[...this.marks])) this.session.setChatError('浏览器无法保存轮次标记，刷新后可能丢失。');
+      } else {
+        this.session.temporaryTurnMarks ??= new Map();
+        this.session.temporaryTurnMarks.set(this.task,[...this.marks]);
+      }
+      for (const control of this.session.chat.querySelectorAll('[data-turn-mark]')) {
+        if (control.dataset.turnMark === id) this.updateMark(control,id);
+      }
+      if (this.items) this.paintMarks();
+      else if (this.marks.size) void this.load();
+      if (!this.menu.hidden && this.markFilter.getAttribute('aria-pressed') === 'true') this.filter();
+    });
+    this.updateMark(mark,turn);
+    return mark;
+  }
+  updateMark(button,turn) {
+    const marked = this.marks.has(turn);
+    button.dataset.turnMark = turn;
+    button.dataset.tooltip = marked ? '取消标记' : '标记此轮';
+    button.setAttribute('aria-label',button.dataset.tooltip);
+    button.setAttribute('aria-pressed',String(marked));
+  }
+  paintMarks() {
+    for (const row of this.neighbors.children) {
+      row.classList.toggle('marked',this.marks.has(this.items?.[row.dataset.index]?.turn));
+    }
+    for (const tick of this.markedTicks?.keys() || []) tick.classList.remove('marked');
+    this.markedTicks = new Map();
+    if (!this.ticks?.length) return;
+    for (const id of this.marks) {
+      const item = this.byTurn?.get(id)?.[0];
+      if (!item) continue;
+      const tick = this.tickAt(item.index/Math.max(1,this.length-1));
+      if (!this.markedTicks.has(tick)) this.markedTicks.set(tick,[]);
+      this.markedTicks.get(tick).push(item);
+      tick.classList.add('marked');
+    }
+    this.focusMark();
+  }
+  focusMark() {
+    const item = this.items?.[this.lens?.index];
+    const origin = item && this.marks.has(item.turn) ? this.byTurn.get(item.turn)[0] : undefined;
+    const tick = origin && this.tickAt(origin.index/Math.max(1,this.length-1));
+    if (this.focusedMark === tick) return;
+    this.focusedMark?.classList.remove('focused-mark');
+    this.focusedMark = tick;
+    tick?.classList.add('focused-mark');
+    this.rail.classList.toggle('marked-focus',Boolean(tick));
+  }
   draw() {
     this.lens = undefined;
+    this.panelGeometry = undefined;
     if (this.rail.hidden || !this.rail.clientHeight) {
       if (this.hoverY != null || this.pendingHover) this.hidePreview();
       return;
@@ -270,6 +348,7 @@ export class TurnNavigation {
       return tick;
     });
     this.rail.replaceChildren(...this.ticks);
+    this.paintMarks();
     this.showRailPreview();
     this.onScroll();
   }
@@ -314,7 +393,13 @@ export class TurnNavigation {
     return clamp((y-bounds.top)/bounds.height,0,1);
   }
   tickAt(fraction) { return this.ticks[Math.round(fraction*(this.ticks.length-1))]; }
-  nearest(fraction) { return this.items?.[Math.round(fraction*(this.items.length-1))]; }
+  nearest(fraction) {
+    const position = fraction*(this.length-1);
+    // A single tick may represent several prompts. Entering a bookmark targets the marked turn.
+    const marked = this.markedTicks?.size && this.markedTicks.get(this.tickAt(fraction));
+    if (marked) return marked.reduce((a,b) => Math.abs(a.index-position) <= Math.abs(b.index-position) ? a : b);
+    return this.items?.[Math.round(position)];
+  }
 
   cancelHover() {
     clearTimeout(this.pendingHover?.timer);
@@ -324,23 +409,32 @@ export class TurnNavigation {
     if (!this.pendingHover) return;
     this.hoverY = this.pendingHover.latestY;
     this.cancelHover();
-    if (this.items) this.showRailPreview();
-    else void this.load();
+    this.showRailPreview();
+    if (!this.items) void this.load();
+  }
+  cancelLeave() {
+    clearTimeout(this.leaveTimer);
+    this.leaveTimer = undefined;
   }
   hidePreview() {
     this.cancelHover();
+    clearTimeout(this.detailTimer);
+    this.detailRow = undefined;
     clearTimeout(this.pressTimer);
-    clearTimeout(this.leaveTimer);
+    this.cancelLeave();
     this.wheelOrigin = this.wheelAt = this.scanStart = this.pendingJump = undefined;
     this.nearby.hidden = true;
+    this.panelGeometry = undefined;
     this.nearbySearch = this.searchAnchor = undefined;
     this.nearbyInput.value = this.matchCount.textContent = '';
     this.neighbors.replaceChildren();
     if (this.hoverFrame) window.cancelAnimationFrame(this.hoverFrame);
     this.hoverFrame = this.lens = undefined;
+    this.focusMark();
     this.hoverY = this.shown = undefined;
     this.preview.hidden = true;
     this.hoverTick?.classList.remove('hovered');
+    this.hoverTick = undefined;
     this.rail.classList.remove('magnified');
     this.rail.style.removeProperty('--preview-y');
     for (const tick of this.expanded || []) tick.style.removeProperty('transform');
@@ -352,29 +446,32 @@ export class TurnNavigation {
     const offset = distance => tickOffset(distance,step);
     const fraction = clamp(y/height,0,1);
     const previous = this.lens;
-    const delta = previous ? y-previous.center : Infinity;
-    let index = Math.round(fraction*(this.length-1));
+    const delta = previous ? y-previous.snap : Infinity;
+    let index = this.nearest(fraction)?.index ?? Math.round(fraction*(this.length-1));
     let center = this.length > this.ticks.length ? fraction*height : index*step;
     // Allow fine motion locally, then resume scanning the full range on long sweeps.
     this.scanStart ??= y;
-    if (previous && Math.abs(y-this.scanStart) < 40 && Math.abs(delta) <= 2*step+offset(2)+step/2) {
+    // A physical bookmark takes precedence over a nearby expanded stop during a slow scan.
+    if (previous && !this.marks.has(this.items?.[index]?.turn) && Math.abs(y-this.scanStart) < 40 && Math.abs(delta) <= 2*step+offset(2)+step/2) {
       // Hit-test the expanded gaps before moving the magnification to the next stop.
       const distance = Math.abs(delta);
       const steps = distance < (step+offset(1))/2 ? 0 : distance < (3*step+offset(1)+offset(2))/2 ? 1 : 2;
       const next = previous.index+Math.sign(delta)*steps;
       if (next >= 0 && next < this.length) {
         index = next;
-        center = clamp(previous.center+Math.sign(delta)*(steps*step+offset(steps)),0,height);
+        center = clamp(previous.snap+Math.sign(delta)*(steps*step+offset(steps)),0,height);
       }
     } else this.scanStart = y;
     if (y <= 1) { index = 0; center = 0; }
     if (y >= height-1) { index = this.length-1; center = height; }
-    this.paintFocus(index,center,height);
+    // Keep fine-grained hit testing independent from the cursor's visual position.
+    this.paintFocus(index,clamp(y,0,height),height,center);
   }
 
-  paintFocus(index,center,height) {
+  paintFocus(index,center,height,snap = center) {
     const last = this.ticks.length-1, step = height/last, slot = Math.round(center/step);
-    this.lens = {index,center,height};
+    this.lens = {index,center,height,snap};
+    this.focusMark();
     this.rail.classList.add('magnified');
     this.rail.style.setProperty('--preview-y',center+'px');
     if (this.hoverTick !== this.ticks[slot]) {
@@ -387,18 +484,18 @@ export class TurnNavigation {
       const tick = this.ticks[i], top = i*step+tickOffset(i-slot,step)+(center-slot*step)*Math.max(0,1-Math.abs(i-slot)/12);
       const amount = Math.max(0,1-Math.abs(top-center)/60);
       const scale = amount*amount*(3-2*amount);
-      const width = tick.classList.contains('running') ? 1+scale*.6 : 1+scale*2.8;
-      tick.style.transform = 'translateY('+(top-i*step)+'px) scale('+width+','+(1+scale*.85)+')';
+      tick.style.transform = 'translateY('+(top-i*step)+'px) scale('+(1+scale*2.8)+','+(1+scale*.85)+')';
       expanded.add(tick);
     }
     for (const tick of this.expanded || []) if (!expanded.has(tick)) tick.style.removeProperty('transform');
     this.expanded = expanded;
   }
   showRailPreview() {
-    if (this.hoverY == null || !this.ticks?.length || this.rail.hidden || !this.items && !this.error) return;
+    if (this.hoverY == null || !this.ticks?.length || this.rail.hidden) return;
     const bounds = this.rail.getBoundingClientRect();
     if (!bounds.height) return;
     if (this.searchAnchor != null) {
+      if (!this.items && !this.error) return;
       const index = this.searchAnchor;
       this.searchAnchor = undefined;
       if (this.items?.length) this.filterNearby(Math.min(index,this.items.length-1),bounds.height);
@@ -411,7 +508,8 @@ export class TurnNavigation {
     }
     this.railFocus(this.hoverY-bounds.top,bounds.height);
     const item = this.items?.[this.lens.index];
-    if (item && item !== this.shown) this.showNearby(item);
+    if (item && (item !== this.shown || this.detailRow?.dataset.index !== String(item.index))) this.showNearby(item);
+    else if (item && !this.wheelOrigin) this.positionNearby();
     else if (this.error && this.nearby.hidden) this.showNearby();
   }
 
@@ -426,8 +524,9 @@ export class TurnNavigation {
     if (!event.deltaMode && Math.abs(this.wheelDelta) < 36) return;
     this.wheelDelta = 0;
     this.activateHover();
+    const pointerY = event.currentTarget === this.rail ? event.clientY ?? this.hoverY : undefined;
     if (this.loading) await this.loading;
-    this.step(Math.sign(event.deltaY),false);
+    this.step(Math.sign(event.deltaY),false,pointerY);
   }
 
   filterNearby(origin = this.nearbySearch?.origin ?? this.lens?.index,height = this.lens?.height) {
@@ -474,7 +573,7 @@ export class TurnNavigation {
     event.preventDefault();
     event.stopPropagation();
   }
-  step(direction,jump) {
+  step(direction,jump,pointerY) {
     if (!this.lens) return;
     const search = this.nearbySearch;
     const item = search ? search.matches[search.cursor+direction] : this.items?.[this.lens.index+direction];
@@ -484,15 +583,16 @@ export class TurnNavigation {
     if (search) {
       search.cursor += direction;
       this.showMatch(this.lens.height);
-    } else this.stepAlongRail(item);
+    } else this.stepAlongRail(item,pointerY);
     if (jump) {
       if (this.jumping) this.pendingJump = item;
       else void this.jump(item,true);
     }
   }
-  stepAlongRail(item) {
+  stepAlongRail(item,pointerY) {
     // Expand the first few steps even when many prompts share a tick. Preserve both endpoints.
-    const origin = this.wheelOrigin ??= this.lens;
+    const origin = this.wheelOrigin ??= {...this.lens};
+    origin.pointerY = pointerY;
     const delta = item.index-origin.index;
     const distance = Math.abs(delta);
     const space = delta < 0 ? origin.center : origin.height-origin.center;
@@ -511,46 +611,99 @@ export class TurnNavigation {
     // Keep the hit targets still while the wheel changes the five visible prompts.
     const rows = this.neighbors.children;
     const count = item ? Math.min(5,items.length) : 0;
+    let selected;
     for (let i=0;i<count;i++) {
       const entry = items[start+i];
       let row = rows[i];
       if (!row) {
         row = this.button('',() => this.jump(this.items[row.dataset.index]),'session-turn-neighbor');
-        row.onpointerenter = () => { this.answer.textContent = this.items[row.dataset.index].answer || '暂无回答'; };
-        row.onpointerleave = () => { this.answer.textContent = this.shown?.answer || '暂无回答'; };
+        // Crossing other rows on the way to the bookmark must not retarget the button.
+        row.onpointerenter = row.onpointermove = () => {
+          clearTimeout(this.detailTimer);
+          if (row !== this.detailRow) this.detailTimer = setTimeout(() => this.showDetail(row),turnHoverDelay);
+        };
+        row.onpointerleave = () => clearTimeout(this.detailTimer);
         this.neighbors.append(row);
       }
       if (row.dataset.index !== String(entry.index)) {
         row.dataset.index = entry.index;
+        row.classList.toggle('marked',this.marks.has(entry.turn));
         const label = this.make('span');
         this.fillPrompt(label,entry,search?.query,6);
-        row.replaceChildren(this.summary(entry),label);
+        row.replaceChildren(this.summary(entry,{compact:true}),label);
       }
-      if (entry === item) row.setAttribute('aria-current','true');
-      else row.removeAttribute('aria-current');
+      if (entry === item) {
+        selected = row;
+        row.setAttribute('aria-current','true');
+      } else row.removeAttribute('aria-current');
     }
     this.shown = item;
-    this.answer.textContent = this.error || (search && !item ? '没有匹配的提问' : item?.answer || '暂无回答');
+    this.showDetail(selected,this.error || '没有匹配的提问');
     this.previous.disabled = !cursor;
     this.next.disabled = !item || cursor === items.length-1;
     // Follow deliberate pointer scans, but keep the panel and its buttons anchored during stepping.
     if (panel.hidden || !keepTop && !this.wheelOrigin) {
       panel.hidden = false;
-      const rect = panel.parentElement.getBoundingClientRect();
-      const selected = item && this.neighbors.children[cursor-start].getBoundingClientRect();
-      const center = selected ? selected.top+selected.height/2-panel.getBoundingClientRect().top : panel.offsetHeight/2;
-      panel.style.top = clamp(this.hoverY-rect.top-center,4,rect.height-panel.offsetHeight-4)+'px';
+      this.positionNearby();
     }
+  }
+
+  showDetail(row,emptyText) {
+    clearTimeout(this.detailTimer);
+    this.detailRow?.classList.remove('previewed');
+    this.detailRow = row;
+    const item = row && this.items[row.dataset.index];
+    this.detailHead.hidden = this.answer.hidden = !item;
+    this.detailPrompt.replaceChildren();
+    if (!item) {
+      this.detailHead.replaceChildren();
+      this.detailPrompt.textContent = emptyText;
+      this.answer.textContent = '';
+      return;
+    }
+    row.classList.add('previewed');
+    if (!this.detailHead.firstElementChild) {
+      this.detailMark = this.markButton(item.turn);
+      this.detailHead.append(this.make('span','session-turn-info'),this.detailMark);
+    } else this.updateMark(this.detailMark,item.turn);
+    this.detailHead.firstElementChild.textContent = turnLabel(item);
+    this.fillPrompt(this.detailPrompt,item,this.nearbySearch?.query,18);
+    this.answer.textContent = item.answer ? replySummary(item) : '暂无回答';
+  }
+
+  positionNearby() {
+    const panel = this.nearby;
+    if (!this.panelGeometry) {
+      const rect = panel.parentElement.getBoundingClientRect();
+      const first = this.neighbors.firstElementChild?.getBoundingClientRect();
+      this.panelGeometry = {top:rect.top,limit:rect.height-panel.offsetHeight-4,
+        inset:first ? first.top-panel.getBoundingClientRect().top : panel.offsetHeight/2,step:first?.height || 0};
+    }
+    const {top,limit,inset,step} = this.panelGeometry;
+    const index = this.shown?.index ?? 0;
+    const start = clamp(index-2,0,Math.max(0,this.length-5));
+    panel.style.top = clamp(this.hoverY-top-inset-(index-start+.5)*step,4,limit)+'px';
   }
 
   fillPrompt(label,item,query,leading = 14) {
     const text = promptLabel(item);
-    const at = query ? text.toLowerCase().indexOf(query) : -1;
-    if (at < 0) label.textContent = text.slice(0,240);
-    else {
-      const start = at <= leading+4 ? 0 : at-leading, stop = at+query.length;
-      label.append((start ? '…' : '') + text.slice(start,at),this.make('mark',null,text.slice(at,stop)),text.slice(stop,stop+160));
+    const lower = query && text.toLowerCase();
+    const at = query ? lower.indexOf(query) : -1;
+    if (at < 0) {
+      label.textContent = text.slice(0,240);
+      return;
     }
+    let start = at <= leading+4 ? 0 : at-leading;
+    // Keep a late match in view even when the original prompt contains blank lines.
+    if (label === this.detailPrompt) start = Math.max(start,text.lastIndexOf('\n',at-1)+1);
+    if (start) label.append('…');
+    const end = at+query.length+160;
+    for (let hit=at;hit !== -1 && hit < end;hit=lower.indexOf(query,start)) {
+      const stop = hit+query.length;
+      label.append(text.slice(start,hit),this.make('mark',null,text.slice(hit,stop)));
+      start = stop;
+    }
+    label.append(text.slice(start,end));
   }
 
   attachmentIcon() {
@@ -558,10 +711,13 @@ export class TurnNavigation {
     icon.innerHTML = '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m3 19 5-5 3 3 5-6 5 6"/>';
     return icon;
   }
-  summary(item) {
-    const meta = this.make('span','session-turn-info','#'+item.number);
-    if (item.row !== 'prompt') meta.append(' · 追加');
-    if (item.stamp) meta.append(' · '+time.format(item.stamp));
+  summary(item,{compact = false,bookmark = false} = {}) {
+    const meta = this.make('span','session-turn-info');
+    if (bookmark) {
+      const mark = this.markButton(item.turn);
+      mark.append(String(item.number));
+      meta.append(mark,turnSuffix(item));
+    } else meta.append('#'+item.number+turnSuffix(item,compact));
     if (item.images) meta.append(this.attachmentIcon());
     if (item.files) meta.append(this.session.app.createIcon('file'));
     return meta;
@@ -591,6 +747,7 @@ export class TurnNavigation {
     const target = this.trigger.getBoundingClientRect();
     this.menu.style.setProperty('--directory-left',clamp(target.left-bounds.left-16,8,bounds.width-this.menu.offsetWidth-8)+'px');
     this.input.value = '';
+    this.markFilter.setAttribute('aria-pressed','false');
     this.filter();
     this.onScroll();
     document.addEventListener('pointerdown',this.outside,true);
@@ -634,11 +791,12 @@ export class TurnNavigation {
     this.rendered = 0;
     this.query = this.input.value.trim().toLowerCase();
     const number = /^#(\d+)$/u.exec(this.query);
-    this.results = (this.items || []).filter(item => number
+    const markedOnly = this.markFilter.getAttribute('aria-pressed') === 'true';
+    this.results = (this.items || []).filter(item => (!markedOnly || this.marks.has(item.turn)) && (number
       ? item.number === Number(number[1]) && item.row === 'prompt'
-      : !this.query || promptLabel(item).toLowerCase().includes(this.query)).reverse();
+      : !this.query || promptLabel(item).toLowerCase().includes(this.query))).reverse();
     if (!this.results.length) {
-      const message = this.error || (this.items ? '没有匹配的提问' : '正在读取提问…');
+      const message = this.error || (!this.items ? '正在读取提问…' : markedOnly && !this.query ? '暂无已标记的轮次' : '没有匹配的提问');
       this.list.append(this.make('div','session-turn-empty',message));
       if (this.error) this.list.append(this.button('重试',() => { void this.load(); this.filter(); },'session-quiet'));
       return;
@@ -667,7 +825,8 @@ export class TurnNavigation {
       if (item.index === this.current) row.setAttribute('aria-current','true');
       const label = this.make('span','session-turn-text');
       this.fillPrompt(label,item,this.query);
-      row.append(label,this.summary(item));
+      row.append(label);
+      row.setAttribute('aria-label',turnLabel(item)+' '+label.textContent);
       row.onpointerdown = event => {
         this.held = undefined;
         if (event.pointerType !== 'touch') return;
@@ -678,7 +837,9 @@ export class TurnNavigation {
       };
       row.onpointerup = row.onpointercancel = row.onpointerleave = () => this.hidePreview();
       row.oncontextmenu = event => event.preventDefault();
-      this.list.append(row);
+      const entry = this.make('div','session-turn-entry');
+      entry.append(row,this.summary(item,{bookmark:true}));
+      this.list.append(entry);
     }
   }
   select(i) {

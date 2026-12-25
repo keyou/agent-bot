@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import MarkdownIt from "markdown-it";
+import { escapedAt, markdownCodeRanges } from "../presentation/MarkdownText.js";
 
 const MARKDOWN_LINK = /(!?)\[([^\]\r\n]*)\]\((<[^>\r\n]+>|[^)\r\n]+)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\)/g;
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".tiff", ".bmp", ".ico"]);
@@ -61,38 +62,6 @@ export async function renderMarkdownWithLocalImages(
 
   appendMarkdown(elements, markdown.slice(cursor));
   return elements;
-}
-
-function markdownCodeRanges(markdown: string): Array<[number, number]> {
-  const lineOffsets = [0, ...[...markdown.matchAll(/\r?\n/gu)].map(match => match.index + match[0].length)];
-  const ranges: Array<[number, number]> = [];
-  for (const token of markdownParser.parse(markdown, {})) {
-    if (!token.map) continue;
-    const start = lineOffsets[token.map[0]] ?? markdown.length;
-    const end = lineOffsets[token.map[1]] ?? markdown.length;
-    if (token.type === "fence" || token.type === "code_block") {
-      ranges.push([start, end]);
-    } else if (token.type === "inline") {
-      const text = markdown.slice(start, end);
-      const runs = [...text.matchAll(/`+/gu)];
-      for (let index = 0; index < runs.length; index += 1) {
-        const opener = runs[index]!;
-        if (escapedAt(text, opener.index)) continue;
-        const closing = runs.findIndex((run, candidate) => candidate > index && run[0].length === opener[0].length);
-        if (closing < 0) continue;
-        const closer = runs[closing]!;
-        ranges.push([start + opener.index, start + closer.index + closer[0].length]);
-        index = closing;
-      }
-    }
-  }
-  return ranges;
-}
-
-function escapedAt(text: string, offset: number): boolean {
-  let slashes = 0;
-  while (offset > 0 && text[--offset] === "\\") slashes += 1;
-  return slashes % 2 !== 0;
 }
 
 function markdownTarget(rawTarget: string): string {

@@ -616,7 +616,7 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .workspace-tooltip:is([data-commit],[data-restart-prompt]){max-width:min(360px,calc(100vw - 16px))}
 .workspace-tooltip:is([data-commit],[data-restart-prompt]) .workspace-tooltip-detail{display:block;max-height:min(16em,48dvh);overflow:auto;overscroll-behavior:contain;white-space:pre-line;scrollbar-width:thin;scrollbar-color:var(--scrollbar) transparent}
 .workspace-tooltip[data-restart-prompt] .workspace-tooltip-detail{white-space:pre-wrap}
-.workspace-tooltip[data-connection]{max-width:min(360px,calc(100vw - 16px))}
+.workspace-tooltip[data-connection]{max-width:min(360px,calc(100vw - 16px));row-gap:1em}
 .workspace-tooltip[data-connection] .workspace-tooltip-detail{display:block;max-height:min(24em,60dvh);overflow:auto;overscroll-behavior:contain;white-space:pre-line;line-height:1.6;scrollbar-width:thin;scrollbar-color:var(--scrollbar) transparent}
 .tree-directory-name{color:var(--folder-text)}
 .file-navigation{font-size:12px}.tree-git-meta{display:flex;align-items:center;justify-self:end;gap:4px;white-space:nowrap}.tree-git-meta>:is(.change-status,.directory-git-status){min-width:16px;text-align:center;font-size:10px}.tree-line-stats{display:inline-flex;align-items:center;flex-shrink:0;gap:4px;font:10px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums;color:var(--muted)}
@@ -771,6 +771,14 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .session-recent-divider:focus-visible{outline:none}
 .session-recent-divider:is(:hover,:focus-visible,.is-dragging)::before,.session-recent-divider:is(:hover,:focus-visible,.is-dragging)::after{background:var(--accent)}
 .session-recent-tasks .session-task{min-height:var(--recent-task-row-height)}
+.session-groups[data-hide-subtitles] .session-task-subtitle{display:none}
+.session-groups[data-hide-subtitles] .session-recent-tasks{--recent-task-row-height:30px}
+@media(max-width:950px){.session-groups[data-hide-subtitles] .session-recent-tasks{--recent-task-row-height:40px}}
+.session-recent-heading{display:flex;align-items:center;flex:none}
+.session-recent-heading .session-recent-toggle{flex:1;min-width:0}
+.session-subtitle-toggle{display:grid;place-items:center;flex:none;width:26px;height:26px;margin-inline-end:3px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--muted);opacity:0;pointer-events:none}
+.session-recent-heading:hover .session-subtitle-toggle,.session-subtitle-toggle:focus-visible{opacity:1;pointer-events:auto}
+.session-subtitle-toggle:is(:hover,:focus-visible){color:var(--accent);background:var(--surface-hover)}
 .session-recent-toggle{position:relative;display:flex;align-items:center;width:100%;min-height:30px;margin:0;padding:5px 5px 5px 22px;color:var(--muted);font-size:12px;font-weight:650;border:0;border-radius:6px;background:transparent;text-align:start}
 .session-recent-toggle::before{content:'';position:absolute;inset-inline-start:7px;width:5px;height:5px;border:solid currentColor;border-width:0 1px 1px 0;transform:rotate(-45deg)}
 .session-recent-toggle[aria-expanded=true]::before{transform:translateY(-1px) rotate(45deg)}
@@ -796,12 +804,9 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .session-task-subtitle>.workspace-icon{width:14px;height:14px;justify-self:center}
 .session-task-subtitle>.session-task-hourglass{height:13px;margin-block-start:.5px;color:var(--task-running)}
 .session-task-subtitle-text{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.session-dot{width:7px;height:7px;justify-self:center;border-radius:50%;background:var(--muted)}
-.session-dot:is([data-status=running],[data-status=starting],[data-status=tool_running]){background:var(--task-running)}
-.session-dot[data-status=completed]{background:var(--task-completed)}
-.session-dot[data-status=failed]{background:var(--task-failed)}
-.session-dot:is([data-status=waiting_for_approval],[data-status=unknown]){background:var(--task-waiting)}
-.session-dot[data-unread]{width:5px;height:5px;background:var(--task-unread);outline:1px solid color-mix(in srgb,var(--task-unread) 90%,transparent);outline-offset:1px}
+.session-dot{visibility:hidden;width:7px;height:7px;justify-self:center;border-radius:50%}
+.session-dot:is([data-status=running],[data-status=starting],[data-status=tool_running]){visibility:visible;background:var(--task-running)}
+.session-dot[data-unread]{visibility:visible;width:5px;height:5px;background:var(--task-unread);outline:1px solid color-mix(in srgb,var(--task-unread) 90%,transparent);outline-offset:1px}
 @media(prefers-reduced-motion:no-preference){
   .session-dot:is([data-status=running],[data-status=starting],[data-status=tool_running]){
     position:relative;animation:session-task-breathe 2.4s ease-in-out infinite
@@ -822,7 +827,7 @@ workspace-files[data-special-tab=true][data-view=content]:not([data-launcher-exp
 .session-empty{margin:auto;padding:18px 12px;color:var(--muted);text-align:center;overflow-wrap:anywhere;line-height:1.6}.session-task-pane .session-empty{margin:0;text-align:left}.session-empty strong{color:var(--text)}.session-empty p{margin:7px 0}.session-login{display:grid;gap:8px;margin-top:12px}.session-login label{font-size:12px;color:var(--text)}.session-login input{display:block;margin-top:4px}.session-login p:empty{display:none}
 .session-chat-pane{position:relative}.session-chat-meta{display:flex;align-items:center;gap:6px;min-width:0;overflow-x:auto;font-size:12px;color:var(--muted);white-space:nowrap}.session-chat-meta>span{flex:none}.session-chat-meta>span::before{content:'·';margin-inline-end:6px;color:var(--muted)}.session-state[data-status=running],.session-state[data-status=starting]{color:var(--accent)}.session-state[data-status=failed]{color:var(--session-error)}.session-state[data-status=waiting_for_approval],.session-state[data-status=unknown]{color:var(--session-waiting)}
 .session-task-loading{flex:none;margin-inline-start:auto;color:var(--muted);font-size:11px;white-space:nowrap}
-.session-chat-body{display:block;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;overflow-anchor:none;padding:12px min(4%,20px) 24px}.session-chat-body.session-empty{display:grid;place-content:center}.session-timeline{max-width:760px;margin:auto;min-width:0}
+.session-chat-body{display:block;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;overflow-anchor:none;padding:12px min(4%,20px) 24px clamp(13px,4%,20px)}.session-chat-body.session-empty{display:grid;place-content:center}.session-timeline{max-width:760px;margin:auto;min-width:0}
 .session-chat-body[data-sending]{margin-bottom:calc(-1 * var(--send-overlap))}
 .session-chat-body:focus{outline:none}
 .session-chat-pane .workspace-visualization{display:block;width:100%;min-height:48px;margin:12px 0;border:0;border-radius:12px;background:var(--surface-panel);box-shadow:0 0 0 1px var(--line);box-sizing:border-box}
@@ -1074,7 +1079,15 @@ button.session-fork-title:hover{text-decoration:underline;text-underline-offset:
 .session-chat-body img[data-chat-image]{cursor:zoom-in}
 @media(pointer:coarse){.session-execution summary,.session-tool>summary{min-height:36px}.session-image-remove{width:28px;height:28px}.session-image-dismiss{width:40px;height:40px}}
 .session-composer-field{position:relative;min-width:0}
-.session-composer textarea,.session-composer-field::after{min-width:0;min-height:49px;max-height:max(49px,var(--composer-limit));padding:9px 12px 3px;white-space:pre-wrap;overflow-wrap:anywhere}
+.session-composer textarea,.session-composer-field::after,.session-input-prediction{min-width:0;min-height:49px;max-height:max(49px,var(--composer-limit));padding:9px 12px 3px;white-space:pre-wrap;overflow-wrap:anywhere}
+.session-composer-field[data-input-prediction]{display:grid;grid-template-columns:minmax(0,1fr)}
+.session-composer-field[data-input-prediction] textarea{padding-bottom:calc(3px + var(--prediction-tail,0px))}
+/* Preserve the same fractional line width for the textarea and its prediction. */
+.session-composer-field[data-input-prediction]>*,.session-composer-field[data-input-prediction]::after{grid-area:1/1;width:100%}
+.session-composer-field[data-input-prediction] textarea::placeholder{color:transparent}
+.session-input-prediction{color:var(--muted);pointer-events:none;user-select:none;overflow:hidden;align-self:start}
+.session-input-prediction>span:first-child{color:transparent}
+.session-input-prediction[hidden]{display:none}
 .session-composer textarea{display:block;width:100%;border:0;outline:none;background:none;appearance:none;resize:none;overflow:auto;overscroll-behavior:contain}
 @supports(field-sizing:content){.session-composer textarea{field-sizing:content}}
 .session-composer textarea::placeholder{color:var(--muted);opacity:1;white-space:nowrap;text-overflow:ellipsis}

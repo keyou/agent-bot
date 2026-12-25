@@ -49,6 +49,9 @@ export class DeviceClient {
   get registeredDeviceId(): string | undefined {
     return this.abort.signal.aborted ? undefined : this.registration;
   }
+  get accountId(): string | undefined {
+    return this.registeredDeviceId ? this.identity?.credential.accountId : undefined;
+  }
   get account() {
     return this.registeredDeviceId ? this.profile : undefined;
   }

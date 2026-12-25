@@ -41,6 +41,17 @@ function message(role: string, text: string, phase?: string) {
     content: [{ type: "text", text }] } }) + "\n";
 }
 
+test("external prompt search matches the displayed entities without changing code or assistant replies", async () => {
+  const f = fixture();
+  const item = f.add("app_desktop");
+  item.path = path.join(f.root, "desktop.jsonl");
+  fs.writeFileSync(item.path, event("task_started", { turn_id: "turn" }) +
+    message("user", "&#x20;A&amp;B `x&amp;y`") + message("assistant", "one&amp;two", "final_answer"));
+  await f.refresh();
+  expect(await f.search("a&b")).toMatchObject([{ row: "prompt", excerpt: "A&B `x&amp;y`" }]);
+  expect(await f.search("one&amp;two")).toMatchObject([{ row: "answer" }]);
+});
+
 test("conversation index starts in recency order, reuses pages on restart and purges inactive, temporary and archived tasks", async () => {
   const f = fixture();
   const readRemoteHistoryPage = vi.fn(async (id: string) => ({

@@ -1,0 +1,258 @@
+// Draft files stay on the device. Only an explicitly enabled image preview may carry bytes.
+function metadata(item) {
+  const source = item.annotation || item.reference;
+  if (source) return {
+    kind:item.annotation ? 'annotation' : 'reference',id:item.id,
+    title:String(source.title || source.label || source.path?.split(/[\\/]/).pop() || '').slice(0,255),
+    quote:String(source.quote ?? '').slice(0,2000),note:source.note?.slice(0,1000),
+  };
+  const file = item.file;
+  return {kind:item.src ? 'image' : 'file',id:item.id,name:(file.name || 'file').split(/[\\/]/).pop().slice(0,255),
+    type:(file.type || '').slice(0,128),size:file.size};
+}
+
+async function thumbnail(item) {
+  const image = new Image();
+  image.src = item.src;
+  await image.decode();
+  const canvas = document.createElement('canvas');
+  const scale = Math.min(1,1024/Math.max(image.naturalWidth,image.naturalHeight));
+  canvas.width = Math.max(1,Math.round(image.naturalWidth*scale));
+  canvas.height = Math.max(1,Math.round(image.naturalHeight*scale));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.drawImage(image,0,0,canvas.width,canvas.height);
+  for (const quality of [.8,.55,.35]) {
+    const url = canvas.toDataURL('image/jpeg',quality);
+    if (url.length <= 512000) return {id:item.id,url};
+  }
+}
+
+export class InputPrediction {
+  constructor(session) {
+    this.session = session;
+    this.settings = {enabled:false};
+    this.revision = 0;
+  }
+
+  mount(input) {
+    this.clear();
+    const layer = this.layer = document.createElement('div');
+    layer.className = 'session-input-prediction';
+    layer.hidden = true;
+    layer.setAttribute('aria-hidden','true');
+    this.prefix = document.createElement('span');
+    this.suffix = document.createElement('span');
+    // Let the suffix wrap without pulling the last word of the draft onto a new line.
+    layer.append(this.prefix,document.createElement('wbr'),this.suffix);
+    input.after(layer);
+    this.resize = typeof ResizeObserver === 'function' ? new ResizeObserver(() => this.align()) : undefined;
+    input.addEventListener('scroll',() => { layer.scrollTop = input.scrollTop; });
+    input.addEventListener('selectionchange',() => {
+      if (this.layer === layer && this.settings.enabled) this.update();
+    });
+    input.addEventListener('touchstart',event => {
+      this.cancelPress();
+      const touch = event.touches[0];
+      if (layer.hidden || event.touches.length !== 1 || event.defaultPrevented) return;
+      const range = document.createRange();
+      range.selectNodeContents(this.suffix);
+      if (![...range.getClientRects()].some(r => touch.clientX >= r.left-5 && touch.clientX <= r.right+5 &&
+          touch.clientY >= r.top-5 && touch.clientY <= r.bottom+5)) return;
+      this.press = {x:touch.clientX,y:touch.clientY,timer:setTimeout(() => {
+        this.cancelPress();
+        if (this.layer === layer && !layer.hidden) this.accept();
+      },200)};
+    },{passive:true});
+    input.addEventListener('touchmove',event => {
+      const touch = event.touches[0];
+      if (this.press && (event.touches.length !== 1 || Math.hypot(touch.clientX-this.press.x,touch.clientY-this.press.y)>10)) this.cancelPress();
+    },{passive:true});
+    for (const name of ['touchcancel','touchend']) input.addEventListener(name,() => this.cancelPress());
+    input.addEventListener('contextmenu',event => { if (this.press) event.preventDefault(); });
+  }
+
+  cancelPress() {
+    clearTimeout(this.press?.timer);
+    this.press = undefined;
+  }
+
+  render(text = '') {
+    this.cancelPress();
+    if (!this.layer) return;
+    this.layer.hidden = !text;
+    this.layer.parentElement?.toggleAttribute('data-input-prediction',!!text);
+    this.prefix.textContent = text ? this.session.input.value : '';
+    this.suffix.textContent = text;
+    if (text) {
+      this.align();
+      this.resize?.observe(this.session.input);
+    } else {
+      this.resize?.disconnect();
+      this.layer.parentElement?.style.removeProperty('--prediction-tail');
+    }
+  }
+
+  align() {
+    const {input} = this.session, layer = this.layer;
+    if (layer.hidden || !input.clientWidth) return;
+    const field = layer.parentElement;
+    const previous = parseInt(field.style.getPropertyValue('--prediction-tail'),10) || 0;
+    const atEnd = input.scrollTop+input.clientHeight >= input.scrollHeight-6;
+    // The textarea must be able to scroll through lines occupied only by the suffix.
+    const extra = Math.max(0,layer.scrollHeight-input.scrollHeight+previous);
+    if (extra !== previous) field.style.setProperty('--prediction-tail',extra+'px');
+    if (atEnd && extra) input.scrollTop = input.scrollHeight;
+    layer.scrollTop = input.scrollTop;
+  }
+
+  accept() {
+    const {input} = this.session;
+    if (this.layer.hidden || input.value !== this.prefix.textContent || this.session.composing) return;
+    const suffix = this.suffix.textContent;
+    const value = input.value+suffix;
+    this.accepted = value;
+    this.pause();
+    input.focus({preventScroll:true});
+    input.setRangeText(suffix,input.value.length,input.value.length,'end');
+    input.dispatchEvent(new window.Event('input',{bubbles:true}));
+  }
+
+  keydown(event) {
+    if (!this.layer || this.layer.hidden || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return false;
+    if (event.key === 'Tab') this.accept();
+    else if (event.key === 'Escape') { this.dismissed = this.snapshot; this.pause(); }
+    else return false;
+    event.preventDefault();
+    return true;
+  }
+
+  request(action, fields, signal) {
+    const s = this.session;
+    return s.fetch('/input-prediction',{signal,timeout:action === 'predict' || action === 'prepare' ? 0 : 14000,
+      body:{page:s.page,revision:++this.revision,action,...this.scope,...fields}});
+  }
+
+  pause() {
+    clearTimeout(this.timer);
+    if (this.pending) {
+      this.pending.abort();
+      this.pending = undefined;
+      if (this.submitted && this.session.connected && this.scope) void this.request('cancel').catch(() => {});
+      this.submitted = false;
+    }
+    this.snapshot = undefined;
+    this.render();
+  }
+
+  clear() {
+    this.pause();
+    this.scope = this.scopeKey = this.prepared = this.cache = this.dismissed = this.accepted = undefined;
+  }
+
+  configure(settings) {
+    this.clear();
+    this.settings = settings ?? {enabled:false};
+  }
+
+  restore() {
+    this.update();
+  }
+
+
+  update() {
+    const s = this.session, input = s.input, task = s.newDraft ?? s.task;
+    if (!this.settings.enabled || this.editing || !this.layer || !s.csrf || s.disposed) return;
+    if (!s.connected || s.selecting) return this.pause();
+    if (document.hidden) return;
+    const scope = s.newDraft && task.agent
+      ? {draftTask:{request:task.request,ephemeral:task.ephemeral,agent:task.agent,provider:task.provider,model:task.model}}
+      : task && !task.external && !s.newDraft ? {task:task.id} : {};
+    const scopeKey = JSON.stringify([s.connectionEpoch,scope,task?.agent,task?.provider,task?.model]);
+    if (scopeKey !== this.scopeKey) {
+      this.clear();
+      this.scope = scope;
+      this.scopeKey = scopeKey;
+      void this.request('focus').catch(() => {});
+    }
+    if (!task || (!scope.task && !scope.draftTask) || input.disabled || s.composer.hidden || s.sentPromptEdit ||
+        s.composing || s.loadingDraftFiles.has(task.id) || s.clipboardPastes.has(task.id) || s.restoringFromQueue.has(task.id) ||
+        s.pendingSettings.has(task.id) || input.selectionStart !== input.value.length || input.selectionEnd !== input.value.length) {
+      return this.pause();
+    }
+    const items = s.images(task.id);
+    const draft = input.value;
+    if (this.accepted !== draft) this.accepted = undefined;
+    if ((!draft.trim() && !items.length) || /^\s*\//.test(draft) || draft.length >= input.maxLength || draft === this.accepted) {
+      if (!draft && !items.length) this.dismissed = this.cache = undefined;
+      if (this.snapshot || this.pending) this.pause();
+      return;
+    }
+    const attachments = items.slice(0,48).map(metadata);
+    const context = JSON.stringify([s.head,s.headStatus,attachments]);
+    // Status updates in the main task must not interrupt a prediction for unchanged input.
+    const snapshot = JSON.stringify([attachments,draft]);
+    if (snapshot === this.snapshot || snapshot === this.dismissed) return;
+    this.dismissed = undefined;
+    this.pause();
+    this.snapshot = snapshot;
+    const recommendation = !items.length && s.suggestions.settings.enabled && s.suggestions.pending;
+    const cached = this.cache?.context === context ? this.cache.text :
+      recommendation?.task === task.id && recommendation.turn === s.head ? recommendation.text : undefined;
+    if (draft && cached?.startsWith(draft) && cached.length > draft.length) {
+      this.render(cached.slice(draft.length));
+      return;
+    }
+    // Open the thread during the debounce interval; this does not submit a model turn.
+    this.prepared ??= this.request('prepare').catch(() => undefined);
+    this.timer = setTimeout(() => void this.generate(snapshot,context,draft,attachments,items),300);
+  }
+
+  async generate(snapshot,context,draft,attachments,items,retried = false) {
+    const controller = this.pending = new AbortController();
+    const {signal} = controller;
+    let retry = false;
+    try {
+      const prepared = await this.prepared;
+      if (signal.aborted) return;
+      if (typeof prepared?.vision !== 'boolean') {
+        this.prepared = undefined;
+        retry = !prepared || prepared.retryable;
+        return;
+      }
+      const images = [];
+      if (prepared.vision && this.settings.images) {
+        for (const item of items.slice(0,48).filter(item => item.src).slice(-4)) {
+          if (prepared.known?.includes(item.id)) continue;
+          const image = await thumbnail(item).catch(() => undefined);
+          if (signal.aborted) return;
+          if (image) images.push(image);
+        }
+      }
+      this.submitted = true;
+      const result = await this.request('predict',{draft,attachments,images},signal);
+      if (signal.aborted || this.snapshot !== snapshot || this.session.input.value !== draft) return;
+      this.prepared = typeof result.vision === 'boolean' ? Promise.resolve(result) : undefined;
+      retry = result.retryable;
+      if (!result.text || draft.length+result.text.length > this.session.input.maxLength) return;
+      this.cache = {context,text:draft+result.text};
+      this.render(result.text);
+    } catch (error) {
+      if (!signal.aborted) {
+        this.prepared = undefined;
+        retry = !error.status || error.status === 409 || error.status >= 500;
+      }
+    } finally {
+      if (this.pending === controller) {
+        this.pending = undefined;
+        this.submitted = false;
+        // Recover once from a broken thread or transport, never from an explicit NONE.
+        if (retry && !retried && this.snapshot === snapshot) this.timer = setTimeout(() => {
+          if (this.snapshot !== snapshot || this.session.input.value !== draft) return;
+          this.prepared = this.request('prepare').catch(() => undefined);
+          void this.generate(snapshot,context,draft,attachments,items,true);
+        },500);
+      }
+    }
+  }
+}

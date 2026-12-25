@@ -4,6 +4,7 @@ import type { AgentRuntime, RemoteSessionSummary } from "../runtime/types.js";
 import { supportsWorkspaceChat } from "../runtime/types.js";
 import type { SessionRecord, StateStore } from "../state/StateStore.js";
 import { createTurnViewState, hydrateTurnViewState } from "../presentation/TurnStateReducer.js";
+import { decodeMarkdownTextEntities } from "../presentation/MarkdownText.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
 
 export type WorkspaceAppServer = Pick<AgentRuntime, "listRemoteSessions" | "readRemoteHistoryPage" | "readRemoteTurn"
@@ -193,6 +194,7 @@ export class WorkspaceAppServerSessions {
   }
 
   private rememberLatestPrompt(task: ExternalSession, value?: string) {
+    if (value) value = decodeMarkdownTextEntities(value);
     const previous = this.prompts.get(task)?.value;
     this.prompts.set(task, { value, expires: Date.now() + 60_000 });
     if (previous !== value && !this.closed) this.changed();

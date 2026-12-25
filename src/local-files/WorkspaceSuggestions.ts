@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { CodexRuntime } from "../codex/CodexRuntime.js";
 import type { SessionRecord, StateStore } from "../state/StateStore.js";
 
-type Thread = Awaited<ReturnType<CodexRuntime["openReadOnlyThread"]>>;
+export type Thread = Awaited<ReturnType<CodexRuntime["openReadOnlyThread"]>>;
 export type SuggestionRuntime = Partial<Pick<CodexRuntime, "openReadOnlyThread">>;
 type Selection = { model: string; modelProvider?: string; effort?: string };
 type HistoryTurn = { user: string[]; assistantReply?: string };
@@ -74,20 +74,80 @@ async function recentConversation(store: StateStore, task: SessionRecord, head: 
   return encodeHistory(task.title, history.reverse());
 }
 
+export type PredictionCursor = { turn?: string; rows: ReadonlySet<string> };
+type Context = { title?: string; history: HistoryTurn[] };
+export type PredictionHistory = { cursor: PredictionCursor; context?: Context; contextDelta?: Context };
+
+// Revisit the last synced turn: steers and the final answer arrive after its prompt.
+export async function predictionHistory(store: StateStore, task: SessionRecord, previous: PredictionCursor | undefined,
+  signal: AbortSignal): Promise<PredictionHistory | undefined> {
+  const history: HistoryTurn[] = [];
+  let cursor: PredictionCursor | undefined;
+  let append = !!previous && !previous.turn;
+  let pending = false;
+  await store.visitWorkspaceMessages([task], (_id, turn, messages) => {
+    if (signal.aborted) return false;
+    // Pending snapshots are replaced with a different ID once the agent accepts the turn.
+    if (turn.startsWith("pending_")) {
+      pending = !cursor;
+      return false;
+    }
+    const known = previous?.turn === turn ? previous.rows : undefined;
+    const rows = new Set(known);
+    cursor ??= {turn, rows};
+    const user: string[] = [];
+    let assistantReply: string | undefined;
+    for (const {row, text} of messages) {
+      if (rows.has(row) || !text.trim()) continue;
+      rows.add(row);
+      if (row === "answer") assistantReply = text.trim();
+      else user.push(text.trim());
+    }
+    if (user.length || assistantReply) history.push({user, assistantReply});
+    if (known) {
+      append = true;
+      return false;
+    }
+  }, () => signal.aborted, userTurns);
+  if (pending || signal.aborted) return;
+  // A reset can remove the cursor from the current branch. Replace the context in that case.
+  if (!append) {
+    let replies = 0;
+    for (const turn of history) if (turn.assistantReply && ++replies > replyTurns) delete turn.assistantReply;
+  }
+  cursor ??= {rows:new Set<string>()};
+  if (append && !history.length) return {cursor};
+  const encoded = encodeHistory(append ? undefined : task.title, history.reverse());
+  if (!encoded) return;
+  const context: Context = JSON.parse(encoded);
+  return append ? {cursor, contextDelta:context} : {cursor, context};
+}
+
 const itemSchema = z.object({ type: z.string(), text: z.string().optional(), phase: z.string().nullish() });
 const notification = z.object({
   item: itemSchema.optional(),
   turn: z.object({ status: z.string(), items: z.array(itemSchema).optional() }).optional(),
 });
 
-function predict(thread: Thread, prompt: string, signal: AbortSignal): Promise<string | undefined> {
-  return new Promise(resolve => {
+// Only an explicit NONE (null) is a decision to leave this turn blank.
+type Prediction = string | null | undefined;
+
+function parseSuggestion(text?: string): Prediction {
+  const answer = text?.trim();
+  if (!answer || answer.length > SUGGESTION_MAX_LENGTH || /[\r\n\x00-\x1f]|^[\/>`]|https?:\/\//i.test(answer)) return;
+  return /^(?:NONE[.!。]?|null)$/i.test(answer) ? null : answer;
+}
+
+async function predict(thread: Thread, prompt: string, signal: AbortSignal): Promise<Prediction> {
+  if (thread.sample) return parseSuggestion(await thread.sample(prompt, [], signal));
+  return new Promise<Prediction>((resolve, reject) => {
     let answer: string | undefined, stopped = false, turnId: string | undefined;
-    const finish = (value?: string) => {
+    const finish = (value?: Prediction | Error) => {
       remove();
       signal.removeEventListener("abort", cancel);
       thread.signal.removeEventListener("abort", cancel);
-      resolve(value);
+      if (value instanceof Error) reject(value);
+      else resolve(value);
     };
     const cancel = () => {
       stopped = true;
@@ -103,17 +163,17 @@ function predict(thread: Thread, prompt: string, signal: AbortSignal): Promise<s
       if (!event.success) return cancel();
       for (const item of event.data.item ? [event.data.item] : event.data.turn?.items ?? []) {
         if (!["userMessage", "agentMessage", "reasoning"].includes(item.type)) return cancel();
-        if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) answer = item.text.trim();
+        if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) answer = item.text;
       }
       if (method !== "turn/completed") return;
-      if (event.data.turn?.status !== "completed" || !answer || answer.length > SUGGESTION_MAX_LENGTH ||
-          /^(?:NONE[.!。]?|null)$/i.test(answer) || /[\r\n\x00-\x1f]|^[\/>`]|https?:\/\//i.test(answer)) return finish();
-      finish(answer);
+      if (event.data.turn?.status === "failed") return finish(new Error("Suggestion turn failed"));
+      finish(event.data.turn?.status === "completed" ? parseSuggestion(answer) : undefined);
     });
     if (signal.aborted || thread.signal.aborted) return finish();
     signal.addEventListener("abort", cancel, { once: true });
     thread.signal.addEventListener("abort", cancel, { once: true });
-    thread.start(prompt).then(id => { turnId = id; if (stopped) cancel(); }, () => finish());
+    thread.start(prompt).then(id => { turnId = id; if (stopped) cancel(); },
+      () => finish(new Error("Suggestion turn failed to start")));
   });
 }
 
@@ -132,8 +192,8 @@ export async function generateSuggestion(runtime: SuggestionRuntime, store: Stat
   } finally { await rm(cwd, { recursive: true, force: true }); }
 }
 
-type Generate = (signal: AbortSignal) => Promise<string | undefined>;
-type Job = { task: string; result: Promise<string | undefined>; abort: AbortController; readers: number };
+type Generate = (signal: AbortSignal) => Promise<Prediction>;
+type Job = { task: string; result: Promise<Prediction>; abort: AbortController; readers: number };
 
 // Readers of the same turn and settings share one model call. Only remember empty results here:
 // successful predictions live in the task store, and interrupted calls can be retried.
@@ -172,7 +232,7 @@ export class WorkspaceSuggestions {
         run(signal),
         new Promise<undefined>(resolve => signal.addEventListener("abort", () => resolve(undefined), { once: true })),
       ]);
-      if (!result && !signal.aborted) {
+      if (result === null && !signal.aborted) {
         this.empty.set(task, key);
         if (this.empty.size > 256) this.empty.delete(this.empty.keys().next().value!);
       }

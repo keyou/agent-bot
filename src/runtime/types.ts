@@ -291,6 +291,7 @@ export interface RevertRuntimeSessionInput {
 export interface ModelOption {
   id: string;
   displayName?: string;
+  inputModalities?: string[];
   isDefault?: boolean;
   supportedReasoningEfforts: ReasoningEffortOption[];
   defaultReasoningEffort?: string;

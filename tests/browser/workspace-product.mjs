@@ -144,6 +144,27 @@ try {
       assert.equal(url.hash,'#size=160x80');
       assert.deepEqual([source.width,source.height],[240,120]);
       const draft=page.locator('.session-composer textarea');
+      if (mode==='local') {
+        const result=await draft.evaluate(input=>{
+          const prediction=document.querySelector('agentbot-workspace').sessions.suggestions.prediction;
+          const field=input.parentElement, previous=input.value, width=field.style.width;
+          try {
+            // Rounding up to clientWidth would let one extra CJK character fit on the first line.
+            const size=parseFloat(getComputedStyle(input).fontSize);
+            const columns=Math.floor((input.clientWidth-24)/size)-1;
+            field.style.width=(columns*size+24-.25)+'px';
+            input.value='文'.repeat(columns+2);
+            prediction.render('接着输入');
+            const box=input.getBoundingClientRect(), suffix=prediction.suffix.getBoundingClientRect();
+            const padding=parseFloat(getComputedStyle(input).paddingLeft);
+            return {width:prediction.layer.getBoundingClientRect().width===box.width,
+              aligned:Math.abs(suffix.left-box.left-padding-3*size)<1};
+          } finally {
+            prediction.render(); field.style.width=width; input.value=previous;
+          }
+        });
+        assert.deepEqual(result,{width:true,aligned:true});
+      }
       if (width===390 && mode==='local') {
         await page.evaluate(()=>document.documentElement.requestFullscreen());
         await draft.fill('长草稿\n'.repeat(24));

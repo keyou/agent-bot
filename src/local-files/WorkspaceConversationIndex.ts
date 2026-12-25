@@ -4,6 +4,7 @@ import { setImmediate as yieldLoop } from "node:timers/promises";
 import Database from "better-sqlite3";
 import type { Logger } from "pino";
 import { isTemporaryWorkspaceTask } from "../presentation/WorkspaceContext.js";
+import { decodeMarkdownTextEntities } from "../presentation/MarkdownText.js";
 import { matchWorkspaceMessage, type SessionRecord, type StateStore, type WorkspaceMessageMatch } from "../state/StateStore.js";
 import type { WorkspaceAppServer } from "./WorkspaceAppServerSessions.js";
 import { readSearchHistory, type Checkpoint, type SearchHistory } from "./WorkspaceHistorySource.js";
@@ -17,7 +18,11 @@ export type IndexTask = { task: SessionRecord; external: boolean; path?: string;
 type Catalogue = { tasks: IndexTask[]; incomplete: boolean };
 type Entry = { remote: string; revision: string; checkpoint: string | null; active: number };
 type Hit = { task: string; turn: string; row: string; message: number };
-function identity(task: SessionRecord) { return JSON.stringify([task.agentName, task.remoteSessionId]); }
+function identity(task: SessionRecord) {
+  const id = JSON.stringify([task.agentName, task.remoteSessionId]);
+  // Refresh pre-decoding external indexes without invalidating local conversations.
+  return task.localSessionId.startsWith("app_") ? id + ":entities" : id;
+}
 function revision(task: SessionRecord) { return JSON.stringify([task.updatedAt, task.lastTurnId, task.lastTurnStatus]); }
 
 // Disposable, separate from the user's state database. The public text is
@@ -166,7 +171,10 @@ export class WorkspaceConversationIndex {
     if (!source && !dirty && old?.revision === stamp) return;
     const local: SearchHistory = new Map();
     if (!external && (dirty || old?.revision !== stamp)) {
-      await this.store.visitWorkspaceMessages([task], (_, turn, messages) => local.set(turn, messages), cancelled);
+      await this.store.visitWorkspaceMessages([task], (_, turn, messages) => {
+        const imported = messages.some(m => m.row !== "answer" && m.text.includes("&")) && this.store.hasWorkspaceImportedTurn(id, turn);
+        local.set(turn, imported ? messages.map(m => m.row === "answer" ? m : { ...m, text: decodeMarkdownTextEntities(m.text) }) : messages);
+      }, cancelled);
       if (this.stopped) return;
       for (const group of this.store.workspaceRemovedTurns(id, this.store.workspaceTurnHead(task))) {
         for (const turn of group.ids) local.set(turn, []);
@@ -189,7 +197,7 @@ export class WorkspaceConversationIndex {
         for (const [turn, messages] of source.turns) {
           position++;
           for (const { row, text } of messages) {
-            const message = messageId(text);
+            const message = messageId((external || id.startsWith("app_")) && row !== "answer" ? decodeMarkdownTextEntities(text) : text);
             if (source.append && exists.get(id, turn, row, message)) continue;
             insert.run(id, turn, row, message, 0, position);
           }

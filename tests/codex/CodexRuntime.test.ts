@@ -247,7 +247,7 @@ describe("CodexRuntime", () => {
   ])("rejects a draft suggestion thread without confirmed settings: %j", async actual => {
     const client = new FakeAppServerClient();
     client.startResult = { thread: { id: "prediction", ephemeral: true }, ...actual };
-    const runtime = new CodexRuntime(provider(client), logger());
+    const runtime = new CodexRuntime({...provider(client), getAgentFamily: () => "traex"}, logger());
     const input = { cwd: process.cwd(), model: "selected", modelProvider: "expected", developerInstructions: "Predict" };
     const options = { textOnly: true as const, signal: new AbortController().signal };
     try {
@@ -256,10 +256,62 @@ describe("CodexRuntime", () => {
       expect(client.requests.some(request => request.method === "turn/start")).toBe(false);
       client.startResult = { thread: { id: "prediction", ephemeral: true }, modelProvider: "expected", model: "selected" };
       const thread = await runtime.openReadOnlyThread(input, options);
-      await thread.start("conversation");
-      expect(client.requests.at(-1)?.method).toBe("turn/start");
+      expect(thread.sample).toBeTypeOf("function");
       await thread.close();
     } finally { runtime.close(); }
+  });
+
+  test("TraeX predictions inject the draft and sample without a tool-capable turn, including after cancellation", async () => {
+    const client = new FakeAppServerClient();
+    const threadId = "prediction";
+    client.startResult = {thread:{id:threadId,ephemeral:true},model:"selected",modelProvider:"trae"};
+    const runtime = new CodexRuntime({...provider(client),getAgentFamily:() => "traex"},logger());
+    const stop = new AbortController();
+    try {
+      const thread = await runtime.openReadOnlyThread({cwd:process.cwd(),model:"selected",modelProvider:"trae",developerInstructions:"Complete drafts"},
+        {textOnly:true,effort:"low",signal:stop.signal});
+      const previous = new AbortController();
+      const first = thread.sample!("old",[],previous.signal);
+      await vi.waitFor(() => expect(client.requests.at(-1)?.method).toBe("turn/btw"));
+      previous.abort();
+      expect(await first).toBeUndefined();
+      expect(client.requests.at(-1)).toEqual({method:"turn/btw/cancel",params:{threadId,turnId:"first"}});
+      const next = thread.sample!("new",["thumbnail"],stop.signal);
+      await vi.waitFor(() => expect(client.requests.at(-1)?.method).toBe("turn/btw"));
+      expect(client.requests.at(-2)).toMatchObject({method:"thread/inject_items",params:{threadId,items:[
+        {role:"user",content:[{type:"input_text",text:"new"},{type:"input_image",image_url:"thumbnail"}]},
+      ]}});
+      expect(client.requests.at(-1)?.params).toMatchObject({effort:"low",question:"Complete drafts"});
+      client.emit("turn/btw/completed",{threadId,turnId:"first",answer:"late"});
+      client.emit("turn/btw/completed",{threadId:"other",turnId:"second",answer:"unrelated"});
+      client.emit("turn/btw/completed",{threadId,turnId:"second",answer:"new suffix"});
+      expect(await next).toBe("new suffix");
+      await expect(thread.start("no fallback")).rejects.toThrow("tool-free");
+      expect(client.requests.some(r => r.method === "turn/start")).toBe(false);
+      await thread.close();
+    } finally { runtime.close(); }
+  });
+
+  test("Codex predictions use a private tool-free catalog and no execution environment", async () => {
+    const client = new FakeAppServerClient();
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(),"prediction-test-"));
+    client.startResult = {thread:{id:"prediction",ephemeral:true},model:"selected",modelProvider:"openai"};
+    const runtime = new CodexRuntime({...provider(client),getAgentFamily:() => "codex"},logger());
+    try {
+      const thread = await runtime.openReadOnlyThread({cwd,model:"selected",modelProvider:"openai",developerInstructions:"Draft"},
+        {textOnly:true,signal:new AbortController().signal});
+      const file = path.join(cwd,"prediction-model.json");
+      expect(client.requests.find(r => r.method === "thread/start")?.params).toMatchObject({
+        environments:[],ephemeral:true,dynamicTools:[],config:{model_catalog_json:file,agents:{enabled:false},skills:{enabled:false},
+          features:{shell_tool:false,view_image:false,code_mode:false,plugins:false,apps:false}},
+      });
+      expect(JSON.parse(fs.readFileSync(file,"utf8")).models).toMatchObject([
+        {slug:"selected",experimental_supported_tools:[],tool_mode:"direct",shell_type:"disabled",multi_agent_version:"disabled"},
+      ]);
+      await thread.start("draft");
+      expect(client.requests.at(-1)).toMatchObject({method:"turn/start",params:{environments:[]}});
+      await thread.close();
+    } finally { runtime.close(); fs.rmSync(cwd,{force:true,recursive:true}); }
   });
 
   test("starts an ephemeral thread without persisted title or history requests", async () => {
@@ -4625,6 +4677,7 @@ class FakeAppServerClient {
   async request<T>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
     this.requests.push({ method, params });
     this.timeouts.push({ method, timeoutMs });
+    if (method === "turn/btw") return {turnId:this.requests.filter(r => r.method === method).length === 1 ? "first" : "second"} as T;
     if (method === "account/rateLimits/read") {
       if (this.quotaResult instanceof Error) throw this.quotaResult;
       return this.quotaResult as T;

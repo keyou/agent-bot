@@ -18,6 +18,10 @@ export class DeviceConnection {
     return this.client?.workspaceUrl;
   }
 
+  get accountId(): string | undefined {
+    return this.client?.accountId;
+  }
+
   get loginState() {
     const account = this.client?.account;
     return { signedIn: !!this.client?.registeredDeviceId, pending: !!this.enrollment, ...(account && { account }) };

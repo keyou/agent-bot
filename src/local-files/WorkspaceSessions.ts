@@ -15,11 +15,13 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import type { Duplex } from "node:stream";
 import path from "node:path";
 import MarkdownIt from "markdown-it";
+import { decodeMarkdownTextEntities } from "../presentation/MarkdownText.js";
 import type { MarkdownDocument } from "../protocol/WorkspaceContent.js";
 import { enableVisualizations } from "../rendering/Visualization.js";
 import { serveWorkspaceVisualization } from "./WorkspaceVisualization.js";
 import { z } from "zod";
 import { detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
+import { AppServerRequestError } from "../codex/AppServerConnection.js";
 import { baseChatContextKey } from "../feishu/contextKey.js";
 import type { Logger } from "pino";
 import type { ProxySessionController } from "../proxy/ProxySessionController.js";
@@ -39,7 +41,8 @@ import { formatPreviewToolCommand, normalizeToolOutput } from "./ToolCommandDisp
 import { recordedWorkspaceTimeline, workspaceTimeline, type WorkspaceActivity, type WorkspaceReasoning } from "./WorkspaceTimeline.js";
 import { WorkspaceAppServerSessions, type WorkspaceAppServer, type ExternalSession } from "./WorkspaceAppServerSessions.js";
 import { searchableConversation, WorkspaceConversationIndex } from "./WorkspaceConversationIndex.js";
-import { generateSuggestion, SUGGESTION_MAX_LENGTH, WorkspaceSuggestions, type SuggestionRuntime } from "./WorkspaceSuggestions.js";
+import { generateSuggestion, predictionHistory, SUGGESTION_MAX_LENGTH, WorkspaceSuggestions, type SuggestionRuntime } from "./WorkspaceSuggestions.js";
+import { predictionInput, WorkspaceInputPredictions, type PredictionInput } from "./WorkspaceInputPredictions.js";
 import { WORKSPACE_PNG_HEADER_BYTES, workspaceImageExtension, workspacePngDisplaySize } from "./WorkspaceImages.js";
 import { isWorkspaceChatImagePath, type LocalFileViewerServer, type LocalFileViewerService, type MountedViewerService } from "./LocalFileViewerServer.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
@@ -93,6 +96,8 @@ const key = z.uuid();
 const suggestionSettings = z.object({
   enabled: z.boolean(), agent: id.optional(), provider: id.optional(), model: id.optional(), thinking: id.optional(),
 }).strict();
+const predictionSettings = suggestionSettings.extend({ images:z.boolean().optional() });
+const assistantSettings = suggestionSettings.extend({ prediction:predictionSettings });
 const suggestionInput = z.object({ task: id, turn: id, dismiss: z.boolean().optional() }).strict();
 const suggestionRevision = 2;
 const savedSuggestion = z.object({
@@ -110,7 +115,8 @@ const savedWorkspacePrompt = z.object({
     files: z.array(z.object({ fileName: z.string(), filePath: z.string() })),
   }),
 });
-function displaySubmittedPrompt(text: string | null, saved?: z.output<typeof savedWorkspacePrompt>) {
+function displaySubmittedPrompt(text: string | null, saved?: z.output<typeof savedWorkspacePrompt>, imported = false) {
+  if (imported && text && !saved) return decodeMarkdownTextEntities(text);
   if (saved?.quotes?.length && !saved.text) {
     if (saved.quotes.some(quote => quote.kind === "annotation")) return text || PROMPT_ANNOTATION_INSTRUCTION;
     if (text === promptQuoteInstruction(saved.quotes)) return "";
@@ -264,6 +270,7 @@ type WorkspaceAccess =
   | { mode: "disabled"; credentials?: never; hint: string };
 interface Grant extends TerminalWorkspaceAccess {
   remote?: boolean;
+  remoteAccountId?: string;
   origin: string; csrf: string; abort: AbortController;
   directories: Map<string, string>;
 }
@@ -276,8 +283,12 @@ interface Stream {
 function isExternal(task: SessionRecord): task is ExternalSession {
   return "external" in task && task.external === true;
 }
+
+function displayTaskTitle(task: SessionRecord) {
+  return isExternal(task) && task.title ? decodeMarkdownTextEntities(task.title) : task.title;
+}
 interface WorkspaceSessionOptions {
-  deviceConnection?: Pick<DeviceConnection, "loginState" | "beginLogin" | "logout"> & Partial<Pick<DeviceConnection, "wishes">>;
+  deviceConnection?: Pick<DeviceConnection, "loginState" | "beginLogin" | "logout"> & Partial<Pick<DeviceConnection, "wishes" | "accountId">>;
   appServers?: ReadonlyMap<string, WorkspaceAppServer & SuggestionRuntime>;
   searchIndexPath?: string;
   isAcp?(agentName: string): boolean;
@@ -316,6 +327,7 @@ class RequestError extends Error {
 
 export class WorkspaceSessions implements LocalFileViewerService {
   private readonly suggestions = new WorkspaceSuggestions();
+  private readonly predictions = new WorkspaceInputPredictions();
   private mount!: MountedViewerService;
   private base!: URL;
   private readonly grants = new Map<string, Grant>();
@@ -350,10 +362,15 @@ export class WorkspaceSessions implements LocalFileViewerService {
     this.fileManager = options.fileManager ?? workspaceFileManager();
     this.external = new WorkspaceAppServerSessions(options.appServers ?? new Map(), options.logger, () => this.catalogue++);
   }
-  private suggestionPreferences(owner: string) {
-    return suggestionSettings.safeParse(this.options.store.workspaceSuggestionSettings(owner)).data;
+  private suggestionPreferences(owner: string): z.infer<typeof assistantSettings> {
+    const saved = this.options.store.workspaceSuggestionSettings(owner);
+    return assistantSettings.safeParse(saved).data ?? {enabled:true,prediction:{enabled:true}};
   }
-  private sessionInfo(url: URL, csrf?: string, owner?: string) {
+  private taskListAccount(grant: Grant) {
+    return grant.remoteAccountId ?? this.options.deviceConnection?.accountId ?? "";
+  }
+  private sessionInfo(url: URL, grant?: Grant) {
+    const { csrf, owner } = grant ?? {};
     const settings = csrf && owner ? this.suggestionPreferences(owner) : undefined;
     const task = settings?.enabled && owner ? id.safeParse(url.searchParams.get("task")).data : undefined;
     let openingSuggestion;
@@ -365,6 +382,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       if (turn && text && store?.getTurnPromptSummary(turn)?.status === "completed") openingSuggestion = { task, turn, text };
     }
     return { csrf, fileManager: csrf ? this.fileManager?.label : undefined, serverStashes: csrf ? true : undefined,
+      taskListSettings: grant && this.options.store.workspaceTaskListSettings(grant.owner, this.taskListAccount(grant)),
       suggestionSettings: settings, openingSuggestion };
   }
   private get stores() {
@@ -438,6 +456,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
   }
   async close(): Promise<void> {
     this.suggestions.cancel();
+    this.predictions.close();
     this.searchIndex?.close();
     this.external.close();
     this.options.pet?.close();
@@ -510,7 +529,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       const access = this.access(request);
       response.setHeader(WORKSPACE_REVISION_HEADER, WORKSPACE_REVISION);
       response.setHeader(WORKSPACE_INSTANCE_HEADER, WORKSPACE_INSTANCE);
-      this.json(response, 200, { available: access.mode !== "disabled", auth: access.mode, hint: access.hint, ...this.sessionInfo(url, grant?.csrf, grant?.owner) }); return;
+      this.json(response, 200, { available: access.mode !== "disabled", auth: access.mode, hint: access.hint, ...this.sessionInfo(url, grant) }); return;
     }
     if (route === "/login" && request.method === "POST") {
       const body = await this.body(request);
@@ -519,7 +538,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       const at = Date.now();
       parse(z.object({}).strict(), body);
       const existing = this.grant(request, origin);
-      if (existing) { this.json(response, 200, { ...this.sessionInfo(url, existing.csrf, existing.owner), auth: access.mode }); return; }
+      if (existing) { this.json(response, 200, { ...this.sessionInfo(url, existing), auth: access.mode }); return; }
       this.pruneGrants();
       const session = token(), csrf = token();
       // Keep idle browser tabs from exhausting the bounded grant pool.
@@ -530,9 +549,10 @@ export class WorkspaceSessions implements LocalFileViewerService {
         this.revoke(idle[0]);
       }
       const abort = new AbortController();
-      this.grants.set(session, { ...access.credentials, origin, csrf, expires: at + TTL, abort, signal: abort.signal, directories: new Map() });
+      const created = { ...access.credentials, origin, csrf, expires: at + TTL, abort, signal: abort.signal, directories: new Map<string, string>() };
+      this.grants.set(session, created);
       response.setHeader("Set-Cookie", this.cookie(session, TTL / 1000, origin));
-      this.json(response, 200, { ...this.sessionInfo(url, csrf, access.credentials.owner), auth: access.mode }); return;
+      this.json(response, 200, { ...this.sessionInfo(url, created), auth: access.mode }); return;
     }
     if (!grant) {
       response.setHeader(WORKSPACE_REVISION_HEADER, WORKSPACE_REVISION);
@@ -731,12 +751,46 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (route === "/task-agents" && request.method === "GET") {
       this.json(response, 200, this.options.controller.controlWorkspaceAgents()); return;
     }
+    if (route === "/task-list-settings" && request.method === "POST") {
+      const account = this.taskListAccount(grant);
+      const settings = parse(z.object({ showSubtitles: z.boolean() }).strict(), await this.body(request, 1024));
+      if (!this.valid(grant) || account !== this.taskListAccount(grant)) throw new RequestError(401, "工作台会话已变更，请刷新页面。");
+      this.options.store.saveWorkspaceTaskListSettings(grant.owner, account, settings.showSubtitles);
+      for (const stream of this.streams.values()) {
+        if (this.valid(stream.grant) && this.taskListAccount(stream.grant) === account) this.event(stream, "task-list-settings", settings);
+      }
+      this.json(response, 200, settings); return;
+    }
     if (route === "/draft-suggestion-settings" && request.method === "POST") {
       const settings = parse(suggestionSettings, await this.body(request, 4096));
       if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
-      this.options.store.saveWorkspaceSuggestionSettings(grant.owner, settings);
+      const { prediction } = this.suggestionPreferences(grant.owner);
+      this.options.store.saveWorkspaceSuggestionSettings(grant.owner, { ...settings, prediction });
       this.suggestions.cancel();
       this.json(response, 200, settings); return;
+    }
+    if (route === "/input-prediction-settings" && request.method === "POST") {
+      const prediction = parse(predictionSettings, await this.body(request, 4096));
+      if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+      const settings = this.suggestionPreferences(grant.owner);
+      this.options.store.saveWorkspaceSuggestionSettings(grant.owner, { ...settings, prediction });
+      this.predictions.close();
+      for (const stream of this.streams.values()) {
+        if (stream.grant.owner === grant.owner && this.valid(stream.grant)) this.event(stream,"input-prediction-settings",prediction);
+      }
+      this.json(response, 200, prediction); return;
+    }
+    if (route === "/input-prediction" && request.method === "POST") {
+      const input = parse(predictionInput, await this.body(request, 2_400_000));
+      const disconnected = new AbortController();
+      response.once("close", () => disconnected.abort());
+      const reader = AbortSignal.any([grant.signal,disconnected.signal]);
+      if (response.destroyed || !this.valid(grant) || this.streams.get(input.page)?.grant !== grant)
+        throw new RequestError(409, "实时连接尚未就绪。");
+      const prediction = await this.predictInput(input,grant,reader);
+      if (response.destroyed) return;
+      if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+      this.json(response,200,prediction ?? { text:null }); return;
     }
     if (route === "/draft-suggestion" && request.method === "POST") {
       const input = parse(suggestionInput, await this.body(request, 4096));
@@ -1282,6 +1336,54 @@ export class WorkspaceSessions implements LocalFileViewerService {
     throw new RequestError(404, "工作台接口不存在。");
   }
 
+  private async predictInput(input: PredictionInput, grant: Grant, reader: AbortSignal) {
+    const settings = this.suggestionPreferences(grant.owner).prediction;
+    if (!settings.enabled) return;
+    if (input.action === "focus" || input.action === "cancel")
+      return this.predictions.request(input,grant.signal,reader);
+    if (!this.options.canSubmit()) return;
+    const task = input.task ? this.task(input.task) : undefined;
+    if (task && (task.status === "closed" || this.temporaryEnded(task) || this.readOnlyHistory(task))) return;
+    const agent = settings.agent ?? task?.agentName ?? input.draftTask?.agent;
+    if (!agent || (!task && !input.draftTask)) return;
+    const runtime = this.options.appServers?.get(agent);
+    if (!runtime?.openReadOnlyThread) return;
+    const provider = settings.agent ? settings.provider : task?.modelProvider ?? input.draftTask?.provider;
+    const model = settings.agent ? settings.model : task?.model ?? input.draftTask?.model;
+    try {
+      return await this.predictions.request(input,grant.signal,reader,{
+        modelKey:JSON.stringify([agent,provider,model,settings.thinking,settings.images]),
+        history:task ? (cursor,signal) => predictionHistory(this.backend(task).store,task,cursor,signal) : undefined,
+        open:async (cwd,developerInstructions,signal) => {
+          const selection = await this.suggestionModel(agent,provider,model,settings.thinking);
+          if (!selection || signal.aborted || !this.valid(grant)) return;
+          const { selected,effort,modelProvider } = selection;
+          const thread = await runtime.openReadOnlyThread!({cwd,developerInstructions,model:selected.id,modelProvider},
+            {textOnly:true,effort,signal});
+          return {thread,vision:!!settings.images && selected.inputModalities?.includes("image") === true};
+        },
+      });
+    } catch (error) {
+      if (reader.aborted) return;
+      const reason = error instanceof AppServerRequestError ? error.method :
+        error instanceof Error && ["Unexpected prediction tool","Prediction generation failed","Prediction thread disconnected",
+          "Prediction thread closed","Prediction interrupt timed out","No prediction model"].includes(error.message)
+          ? error.message : "Prediction request failed";
+      this.options.logger.warn({agent,task:input.task,action:input.action,reason},"Input prediction unavailable.");
+      return {text:null,retryable:reason !== "Unexpected prediction tool" && reason !== "No prediction model"};
+    }
+  }
+  private async suggestionModel(agent: string, provider?: string, model?: string, thinking?: string) {
+    const catalog = await this.options.controller.controlWorkspaceDraftSettings(agent, provider);
+    if (provider && catalog.provider !== provider) return;
+    const selected = catalog.models.find(entry => entry.id === (model ?? catalog.model))
+      ?? (!model ? catalog.models.find(entry => entry.isDefault) : undefined);
+    if (!selected) return;
+    const levels = selected.supportedReasoningEfforts.map(option => option.value);
+    if (thinking && !levels.includes(thinking)) return;
+    const effort = thinking ?? ["none","minimal","low","medium","high","xhigh","max","ultra"].find(level => levels.includes(level)) ?? levels[0];
+    return { selected, effort, modelProvider:catalog.provider };
+  }
   private suggestionSource(task: string, turn: string) {
     const { store } = this.backend(task);
     const record = store.getSession(task);
@@ -1290,7 +1392,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       && !store.listQueuedPrompts(task).length && !store.listQueuedPromptDispatches(task).length ? record : undefined;
   }
   private suggestionContext(task: string, turn: string, owner: string, settings = this.suggestionPreferences(owner)) {
-    if (!settings?.enabled) return;
+    if (!settings.enabled) return;
     const source = this.suggestionSource(task, turn);
     if (!source) return;
     const { store } = this.backend(task);
@@ -1328,22 +1430,19 @@ export class WorkspaceSessions implements LocalFileViewerService {
       const runtime = this.options.appServers?.get(agent);
       if (!runtime?.openReadOnlyThread) return;
       const suggestion = await this.suggestions.request(task, key, reader, async signal => {
-        const catalog = await this.options.controller.controlWorkspaceDraftSettings(agent, provider);
-        if (signal.aborted || !current() || (provider && catalog.provider !== provider)) return;
-        const selected = catalog.models.find(entry => entry.id === (model ?? catalog.model))
-          ?? (!model ? catalog.models.find(entry => entry.isDefault) : undefined);
-        if (!selected) return;
-        const levels = selected.supportedReasoningEfforts.map(option => option.value);
-        if (settings.thinking && !levels.includes(settings.thinking)) return;
-        const effort = settings.thinking ?? ["low","none","minimal","medium","high","xhigh","max"].find(level => levels.includes(level)) ?? levels[0];
-        const text = await generateSuggestion(runtime, store, source, turn, { model: selected.id, modelProvider: catalog.provider, effort }, signal);
-        if (!text || signal.aborted || !current()) return;
-        save(text);
+        const selection = await this.suggestionModel(agent,provider,model,settings.thinking);
+        if (!selection || signal.aborted || !current()) return;
+        const { selected, effort, modelProvider } = selection;
+        const text = await generateSuggestion(runtime, store, source, turn, { model: selected.id, modelProvider, effort }, signal);
+        if (signal.aborted || !current()) return;
+        if (text) save(text);
         return text;
       });
       if (suggestion && !reader.aborted && current()) return suggestion;
     } catch {
-      this.options.logger.warn({ agent }, "Draft suggestion unavailable.");
+      if (reader.aborted || !current()) return;
+      this.options.logger.warn({ agent, task, turn }, "Draft suggestion unavailable.");
+      throw new RequestError(503, "暂时无法生成推荐。");
     }
   }
   private describeDirectory(id: string, root: string) {
@@ -1667,7 +1766,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
 
   private describe(task: SessionRecord, fileOrigin?: string) {
     const project = this.project(task);
-    return { id: task.localSessionId, title: task.title?.trim().slice(0, 200) || null, agent: task.agentName,
+    return { id: task.localSessionId, title: displayTaskTitle(task)?.trim().slice(0, 200) || null, agent: task.agentName,
       ...(isExternal(task) ? { external: true, remoteId: task.remoteSessionId } : this.readOnlyHistory(task) ? { external: true } : {}),
       ...(this.canChat(task) ? { codexChat: true } : {}),
       ...(isTemporaryWorkspaceTask(task.localSessionId) ? { ephemeral: true, ephemeralEnded: this.temporaryEnded(task) } : {}),
@@ -1740,7 +1839,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const messages = new Map<string, WorkspaceMessageMatch[]>();
     const metadata = new Set<string>();
     if (search) for (const task of candidates) {
-      const names = [task.title || "未命名任务", this.project(task).name, alias(task)?.title];
+      const alternate = alias(task);
+      const names = [displayTaskTitle(task) || "未命名任务", this.project(task).name, alternate && displayTaskTitle(alternate)];
       if (names.some(value => value?.toLowerCase().includes(search))) metadata.add(task.localSessionId);
       if (prompts && searchableConversation(task, now) && isExternal(task) && !this.searchIndex) {
         const prompt = this.external.latestPrompt(task);
@@ -1891,7 +1991,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private describeTaskPrompt(task: SessionRecord, head: string | undefined, turn?: { prompt?: string; taskNotification?: boolean }) {
     const taskNotification = Boolean(turn?.taskNotification);
     const prompt = taskNotification ? this.backend(task).store.workspacePromptBeforeNotifications(task.localSessionId, head) : turn?.prompt;
-    return { promptPreview: workspacePromptPreview(prompt), taskNotification };
+    const imported = prompt?.includes("&") && head && this.backend(task).store.hasWorkspaceImportedTurn(task.localSessionId, head);
+    return { promptPreview: workspacePromptPreview(imported && prompt ? decodeMarkdownTextEntities(prompt) : prompt), taskNotification };
   }
   private async externalPage(task: ExternalSession, before?: string, anchor?: string, abandoned?: () => boolean) {
     const page = await this.external.history(task, before, anchor, abandoned).catch(error => {
@@ -1915,7 +2016,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
         const changes = workspaceFileSummary(state, task.cwd);
         return {
           id: state.turnId, status: state.status, startedAt: state.startedAt || undefined,
-          completedAt: state.completedAt, durationMs: state.durationMs, prompt: state.prompt,
+          completedAt: state.completedAt, durationMs: state.durationMs, prompt: state.prompt && decodeMarkdownTextEntities(state.prompt),
           promptImages: this.attachments(task, state.promptImagePaths),
           answer: answer ? this.render(task, answer) : undefined, final: Boolean(state.finalResponse),
           answerExport: Boolean(state.finalResponse), workspaceOnly: true, error: state.error,
@@ -1959,9 +2060,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
         id: turn.turnId, startedAt: turn.startedAt, status: turn.status, completedAt: workspaceTurnTiming(turn).completedAt,
         answer: (turn.finalResponse || turn.assistantText)?.slice(0, 240),
         prompts: [
-          { row: "prompt", text: turn.prompt, images: Boolean(turn.promptImagePaths?.length) },
+          { row: "prompt", text: turn.prompt && decodeMarkdownTextEntities(turn.prompt), images: Boolean(turn.promptImagePaths?.length) },
           ...turn.activities.flatMap(item => item.kind === "user"
-            ? [{ row: "activity:" + item.id, text: item.text, images: Boolean(item.localImagePaths?.length), startedAt: item.startedAt }] : []),
+            ? [{ row: "activity:" + item.id, text: decodeMarkdownTextEntities(item.text), images: Boolean(item.localImagePaths?.length), startedAt: item.startedAt }] : []),
         ],
       })) };
     }
@@ -1970,10 +2071,11 @@ export class WorkspaceSessions implements LocalFileViewerService {
     if (!page) return;
     if (page.beforeMissing) throw new RequestError(409, "对话分支已有变更，请重新打开目录。");
     const turns = page.turns.map(turn => {
+      const imported = turn.owner.startsWith("app_") && store.hasWorkspaceImportedTurn(turn.owner, turn.id);
       const prompt = (row: string, text: string | null, request?: string, images?: number | null, startedAt?: number) => {
         const saved = this.savedPrompt(turn.owner, request);
         const scheduled = !saved && request ? this.scheduledAttachments(turn.owner, request) : undefined;
-        return { row, text: displaySubmittedPrompt(text, saved), startedAt,
+        return { row, text: displaySubmittedPrompt(text, saved, imported), startedAt,
           images: Boolean(images || saved?.attachments.images.length || scheduled?.images?.length),
           files: Boolean(saved?.attachments.files.length || saved?.quotes?.length || scheduled?.files?.length || scheduled?.quotes?.length) };
       };
@@ -2088,6 +2190,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       }
     }
     const originalPrompt = this.savedPrompt(row.ownerTask, row.promptRequestId ?? undefined);
+    const imported = row.ownerTask.startsWith("app_") && this.backend(task).store.hasWorkspaceImportedTurn(row.ownerTask, turnId);
     const scheduled = this.scheduledAttachments(row.ownerTask, row.promptRequestId ?? undefined);
     const { activities, reasoning } = recorded ? recordedWorkspaceTimeline(recorded) : {
       activities: JSON.parse(row.activities) as WorkspaceActivity[], reasoning: JSON.parse(row.reasoning) as WorkspaceReasoning[],
@@ -2108,7 +2211,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
         ? (this.backend(task).store.getTurnSnapshot(turnId) as TurnViewState | undefined)?.approval : undefined,
       editText: !row.taskNotification && terminal && !scheduled
         ? editablePromptText(originalPrompt?.text ?? row.prompt, Boolean(row.promptImages)) : undefined,
-      prompt: displaySubmittedPrompt(row.prompt, originalPrompt)?.slice(0, 24_000),
+      prompt: displaySubmittedPrompt(row.prompt, originalPrompt, imported)?.slice(0, 24_000),
       taskNotification: row.taskNotification ? true : undefined,
       usage: usage && (usage.tokens.length || usage.activity.length) ? [...usage.tokens, ...usage.activity] : undefined,
       promptRequestId: row.promptRequestId ?? undefined,
@@ -2119,7 +2222,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       answer: answer ? this.render(task, answer) : undefined, final: Boolean(answer && (finalAnswer || row.status === "completed")),
       answerExport: Boolean(finalAnswer), previewUrl: finalAnswer && !isTemporaryWorkspaceTask(task.localSessionId) ? this.viewer.createTurnPreviewUrl(turnId) : undefined,
       timeline: this.renderTimeline(task, workspaceTimeline(activities, reasoning, answer, current && activeTaskStatuses.has(row.status)),
-        row.ownerTask, terminal && !row.taskNotification),
+        row.ownerTask, terminal && !row.taskNotification, imported),
       hasDetails: changeCount > 0, fileChangeCount: changeCount || undefined,
       detailRevision: changeSummary && changeCount ? hash(changeSummary) : undefined,
       compact: recorded ? Boolean(recorded.activitiesTruncated) : Boolean(row.compact),
@@ -2129,7 +2232,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
         ? Boolean(this.backend(task).store.getTurnDelivery(turnId)?.finalDelivered) : undefined,
     };
   }
-  private renderTimeline(task: SessionRecord, timeline: ReturnType<typeof workspaceTimeline>, ownerTask: string, editable: boolean) {
+  private renderTimeline(task: SessionRecord, timeline: ReturnType<typeof workspaceTimeline>, ownerTask: string, editable: boolean,
+    imported = isExternal(task)) {
     return timeline.map((item) => {
       if (item.kind === "execution") return item;
       if (item.kind === "reasoning") return { id: item.id, kind: item.kind, title: item.title,
@@ -2139,7 +2243,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       const storedImages = original?.attachments.images;
       const images = item.kind === "user" ? this.attachments(task, storedImages?.length ? storedImages : item.images) : undefined;
       const rich = item.text && item.kind === "assistant" ? this.render(task, item.text, true) : undefined;
-      return { id: item.id, kind: item.kind, text: rich ? undefined : displaySubmittedPrompt(item.text, original), images, rich, requestId,
+      return { id: item.id, kind: item.kind, text: rich ? undefined : displaySubmittedPrompt(item.text, original, imported && item.kind === "user"), images, rich, requestId,
         editText: item.kind === "user" && editable
           ? editablePromptText(original?.text ?? item.text, Boolean(images?.length)) : undefined,
         startedAt: item.kind === "user" ? toolTimestamp(item.startedAt) : undefined,
@@ -2481,9 +2585,15 @@ export class WorkspaceSessions implements LocalFileViewerService {
       deviceAccount: grant.remote ? undefined : this.options.deviceConnection?.loginState.account,
       heartbeat: Date.now(), safeRestart: JSON.stringify(safeRestart) };
     this.streams.set(page, stream);
-    response.once("close", () => { if (this.streams.get(page) === stream) this.streams.delete(page); });
+    response.once("close", () => {
+      if (this.streams.get(page) !== stream) return;
+      this.streams.delete(page);
+      this.predictions.disconnected(page);
+    });
     // Reconnects always reconcile with an authoritative snapshot; no per-token replay is needed.
-    this.event(stream, "sync", { revision: WORKSPACE_REVISION, instance: WORKSPACE_INSTANCE, csrf: grant.csrf, safeRestart });
+    this.event(stream, "sync", { revision: WORKSPACE_REVISION, instance: WORKSPACE_INSTANCE, csrf: grant.csrf, safeRestart,
+      predictionSettings:this.suggestionPreferences(grant.owner).prediction,
+      taskListSettings: this.options.store.workspaceTaskListSettings(grant.owner, this.taskListAccount(grant)) });
   }
   private scheduleLiveTail(): void {
     if (!this.timer || this.polling || this.liveTailTimer || !this.pendingLiveTasks.size) return;
@@ -2532,6 +2642,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
         if (!stream.grant.remote && stream.deviceAccount !== deviceAccount) {
           stream.deviceAccount = deviceAccount;
           this.event(stream, "device-login", {});
+          this.event(stream, "task-list-settings", this.options.store.workspaceTaskListSettings(stream.grant.owner, this.taskListAccount(stream.grant)));
         }
         if (restartKey !== undefined && stream.safeRestart !== restartKey) {
           stream.safeRestart = restartKey; this.event(stream, "safe-restart", { status: safeRestart });
@@ -2859,7 +2970,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       this.pruneGrants();
       if (this.grants.size >= 128) return;
       const abort = new AbortController();
-      const grant: Grant = { remote: true, owner: remote.profileId, origin, csrf: token(), expires: Math.min(remote.expiresAt, Date.now() + TTL),
+      const grant: Grant = { remote: true, remoteAccountId: remote.accountId, owner: remote.profileId, origin, csrf: token(), expires: Math.min(remote.expiresAt, Date.now() + TTL),
         abort, signal: abort.signal, directories: new Map() };
       this.grants.set(id, grant);
       remote.signal.addEventListener("abort", () => this.revoke(id), { once: true, signal: abort.signal });

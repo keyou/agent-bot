@@ -1,3 +1,4 @@
+import { createElement, X } from 'lucide';
 import { accountClient } from './client/AccountClient.js';
 import { workspaceClient } from './client/WorkspaceClient.js';
 import { LocalWorkspaceLogin } from './client/LocalWorkspaceLogin.js';
@@ -123,16 +124,24 @@ export class WorkspaceAccountMenu {
   }
   settings() {
     const dialog = this.dialog('工作台设置');
+    dialog.classList.add('workspace-preferences');
+    dialog.querySelector('header button').replaceChildren(createElement(X));
+    const appearance = node('div', '', 'workspace-appearance');
     const themeLabel = node('label', '外观'), theme = node('select'); theme.setAttribute('aria-label', '外观');
     for (const [value, label] of [['system', '跟随系统'], ['light', '浅色'], ['dark', '深色']]) { const option = node('option', label); option.value = value; theme.append(option); }
     theme.value = this.app.themePreference || 'system'; theme.onchange = () => this.app.setThemePreference(theme.value);
-    themeLabel.append(theme); dialog.append(themeLabel);
+    themeLabel.append(theme);
     const fontLabel = node('label', '文件预览字号'), font = node('input'); font.type = 'number'; font.min = '8'; font.max = '28'; font.step = '1';
     font.value = String(this.app.previewFontSize || 12); font.setAttribute('aria-label', '文件预览字号');
-    font.onchange = () => { if (font.checkValidity()) this.app.setPreviewFontSize(Number(font.value)); }; fontLabel.append(font); dialog.append(fontLabel);
+    font.onchange = () => { if (font.checkValidity()) this.app.setPreviewFontSize(Number(font.value)); };
+    fontLabel.append(font);
+    appearance.append(themeLabel, fontLabel);
+    dialog.append(appearance);
     this.app.sessions?.renderSuggestionSettings(dialog);
-    dialog.append(node('p', '外观和字号保存在当前浏览器。', 'workspace-account-hint'));
-    if (this.account) { const link = node('a', '管理个人资料与邀请记录'); link.href = new URL('/#account-tools', this.accountOrigin).href; link.target = '_blank'; link.rel = 'noopener noreferrer'; dialog.append(link); }
+    const footer = node('footer', '', 'workspace-account-hint');
+    footer.append(node('span','外观和字号保存在当前浏览器。'));
+    dialog.append(footer);
+    if (this.account) { const link = node('a', '管理个人资料与邀请记录'); link.href = new URL('/#account-tools', this.accountOrigin).href; link.target = '_blank'; link.rel = 'noopener noreferrer'; footer.append(link); }
   }
   async invitation() {
     if (this.localLogin) {

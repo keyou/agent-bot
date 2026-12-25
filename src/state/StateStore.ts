@@ -1492,6 +1492,17 @@ export class StateStore {
     return readTaskMessageActivity(this.db, since, through);
   }
 
+  workspaceTaskListSettings(owner: string, account: string) {
+    const value = this.db.prepare("SELECT show_subtitles FROM workspace_task_list_settings WHERE owner_id = ? AND account_id = ?")
+      .pluck().get(owner, account);
+    return { showSubtitles: value !== 0 };
+  }
+
+  saveWorkspaceTaskListSettings(owner: string, account: string, showSubtitles: boolean) {
+    this.db.prepare(`INSERT INTO workspace_task_list_settings(owner_id, account_id, show_subtitles) VALUES (?, ?, ?)
+      ON CONFLICT(owner_id, account_id) DO UPDATE SET show_subtitles = excluded.show_subtitles`).run(owner, account, Number(showSubtitles));
+  }
+
   workspaceSuggestionSettings(owner: string): unknown {
     const row = this.db.prepare("SELECT value_json FROM workspace_suggestion_settings WHERE owner_id = ?")
       .get(owner) as { value_json: string } | undefined;
@@ -1683,7 +1694,7 @@ export class StateStore {
   }
 
   async visitWorkspaceMessages(tasks: SessionRecord[],
-    receive: (id: string, turn: string, messages: SearchMessages["messages"]) => void,
+    receive: (id: string, turn: string, messages: SearchMessages["messages"]) => void | false,
     cancelled: () => boolean, maxTurnsPerTask = Infinity): Promise<void> {
     this.validateWorkspaceSearchCache();
     const read = this.db.prepare(`SELECT rowid AS rid, updated_at AS revision, ${workspacePromptColumns},
@@ -1723,7 +1734,7 @@ export class StateStore {
             this.searchMessages.set(turn, cached);
           }
         }
-        receive(id, turn, cached?.messages ?? []);
+        if (receive(id, turn, cached?.messages ?? []) === false) break;
       }
     }
   }

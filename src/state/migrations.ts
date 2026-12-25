@@ -349,4 +349,10 @@ export const migrations = [
     owner_id TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
   );`,
+  `CREATE TABLE IF NOT EXISTS workspace_task_list_settings (
+    owner_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    show_subtitles INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, account_id)
+  );`,
 ] as const;
