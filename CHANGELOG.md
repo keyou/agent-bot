@@ -6,6 +6,9 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Workspace now tells you whether the cloud service, the connected device or both need an update for next-step suggestions and input prediction. Unavailable features keep their settings, and local connections do not require the cloud service.
+- Press Space twice within 300 ms to accept an inline prediction. A single space still types normally. On touchscreens, accepting a prediction with a long press leaves the cursor at the end of the draft.
+
 ## [0.1.29-alpha.9] - 2026-12-25
 
 - Preview LaTeX formulas in Workspace chat, turn history and Markdown files. Open a task's first file with the explorer collapsed and remember manual changes.
