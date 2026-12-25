@@ -206,11 +206,13 @@ Use `turns` to obtain a real Turn ID before `reset`. Reset retains the selected 
 
 ```powershell
 agentbot task dir [directory]
-agentbot task file <path>
+agentbot task file <path> --json
 agentbot task shell "<command>"
 ```
 
 Paths are resolved from the selected task's working directory; `~` means the operating-system user's home directory. `file` sends the file to the task's Feishu conversation. `shell` runs in the task directory.
+
+Verify the intended recipient before sending. A Workspace turn needs a single bound Feishu conversation; never pick a different task just because it looks like a private chat. Check the returned `messageId` before reporting that Feishu accepted the file. This is not a read receipt. If the ID is missing, check the target conversation before retrying to avoid duplicate sends.
 
 ### Record directories used by the task
 

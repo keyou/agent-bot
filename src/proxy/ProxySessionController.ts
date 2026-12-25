@@ -2809,13 +2809,25 @@ export class ProxySessionController {
     };
   }
 
-  async controlSendTaskFile(localSessionId: string, requestedFilePath: string): Promise<string | undefined> {
+  async controlSendTaskFile(localSessionId: string, requestedFilePath: string): Promise<string> {
     const record = this.requireControlSession(localSessionId);
     const filePath = resolveUserPath(requestedFilePath, record.cwd);
     await this.assertSendableFile(filePath);
-    const contextKey = this.controlSessionContextKey(record);
-    const replyTarget = this.controlSessionReplyTarget(record);
-    return this.outbound.withReplyTarget(contextKey, replyTarget, () => this.outbound.sendFile(contextKey, filePath));
+    const routed = this.controlSessionContextKey(record);
+    const bindings = this.store.listSessionContextKeys(localSessionId)
+      .filter(key => key.startsWith("chat_id:") || key.startsWith("open_id:"));
+    // Workspace turns have no file transport. Never guess between multiple recipients.
+    const contextKey = isWorkspaceContextKey(routed) && bindings.length === 1 ? bindings[0] : routed;
+    if (!contextKey || !bindings.includes(contextKey)) {
+      throw new Error("无法确定任务绑定的飞书会话，请用 --task 指定已绑定的任务。");
+    }
+    const replyTarget = this.controlSessionReplyTarget(record, contextKey);
+    if (isThreadContextKey(contextKey) && !replyTarget) {
+      throw new Error("无法定位目标飞书话题，文件未发送。");
+    }
+    const messageId = await this.outbound.withReplyTarget(contextKey, replyTarget, () => this.outbound.sendFile(contextKey, filePath));
+    if (!messageId?.trim()) throw new Error("未收到飞书文件消息 ID，请先核实会话记录再重试。");
+    return messageId;
   }
 
   private cardActionContextKey(action: CardAction): string {

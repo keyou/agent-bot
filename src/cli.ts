@@ -1670,15 +1670,21 @@ async function taskCommand(input: string[]): Promise<void> {
       return;
     }
     if (action === "file") {
-      const target = resolveTaskCommandTarget(allSessions, rest, action);
+      const json = rest.includes("--json");
+      const target = resolveTaskCommandTarget(allSessions, rest.filter(arg => arg !== "--json"), action);
       const filePath = target.args.join(" ").trim();
       if (!filePath) throw new Error(cliText("task file requires a path.", "task file 需要文件路径。"));
-      ensureOk(await sendControlRequest(controlEndpoint(config.storage.sqlitePath), {
+      const { messageId } = controlData<{ messageId?: string }>(await sendControlRequest(controlEndpoint(config.storage.sqlitePath), {
         action: "task_send_file",
         localSessionId: target.session.localSessionId,
         filePath,
       }, 120_000));
-      process.stdout.write(cliText("File sent to the task conversation.\n", "文件已发送到任务会话。\n"));
+      if (!messageId?.trim()) throw new Error(cliText(
+        "No file message ID returned. Check the conversation before retrying.",
+        "未收到文件消息 ID，请先核实会话记录再重试。",
+      ));
+      if (json) printJson({ messageId });
+      else process.stdout.write(cliText(`File accepted by Lark. Message ID: ${messageId}\n`, `飞书已接收文件消息，消息 ID：${messageId}\n`));
       return;
     }
     if (action === "restart") {

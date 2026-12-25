@@ -56,7 +56,7 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
   task dir [任务] [目录]            浏览任务目录；支持 --page、--json
   task metadata [任务] directory add <路径> [--user-directory] | list | remove <ID>
                                    管理工作台新标签页中的任务目录；支持 --task、--json
-  task file [任务] <路径>           将文件发送到任务绑定的飞书会话
+  task file [任务] <路径> [--json]  发送到绑定的飞书会话，返回消息 ID
   task shell [任务] <命令>          在任务目录执行本地命令
   task stop [任务]                  停止任务
   task archive [任务]               归档任务
@@ -167,7 +167,7 @@ Task commands:
   task dir [task] [directory]       Browse task files; supports --page and --json
   task metadata [task] directory add <path> [--user-directory] | list | remove <id>
                                    Manage directories in Workspace new tabs; supports --task and --json
-  task file [task] <path>           Send a file to the task's Lark conversation
+  task file [task] <path> [--json]  Send a file to the task's Lark conversation and return the message ID
   task shell [task] <command>       Run a local command in the task directory
   task stop [task]                  Stop a task
   task archive [task]               Archive a task

@@ -65,7 +65,7 @@ export interface OutboundRoute {
 export function workspaceOutboundRoute(presenter: TurnPresenter): OutboundRoute {
   const local = async () => undefined;
   return { matches: isWorkspaceContextKey, presenter, outbound: {
-    sendText: local, sendFile: local, sendPromptImages: local, sendMarkdown: local,
+    sendText: local, sendPromptImages: local, sendMarkdown: local,
     sendInteractiveCard: local, updateInteractiveCard: local,
   } };
 }

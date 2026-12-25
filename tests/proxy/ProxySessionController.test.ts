@@ -13899,6 +13899,49 @@ describe("ProxySessionController", () => {
     }));
   });
 
+  test("task file uses the sole bound Feishu recipient after a Workspace turn and requires a receipt", async () => {
+    const { controller, store, outbound } = fixture();
+    const id = "private";
+    store.createSession({ localSessionId: id, contextKey: "open_id:owner", agentName: "codex", cwd: process.cwd(), status: "ready" });
+    store.attachSessionToContext("workspace:private", id);
+    store.saveTurnSnapshot("last", id, { sessionId: id, turnId: "last", status: "completed", startedAt: 1 }, "workspace:private");
+    store.updateRuntimeSession(id, { lastTurnId: "last", lastTurnStatus: "completed" });
+    const send = () => controller.controlSendTaskFile(id, "README.md");
+    await expect(send()).resolves.toBe("file");
+    expect(outbound.sendFile).toHaveBeenCalledWith("open_id:owner", path.resolve("README.md"));
+    vi.mocked(outbound.sendFile!).mockResolvedValueOnce(undefined);
+    await expect(send()).rejects.toThrow("消息 ID");
+    expect(outbound.sendFile).toHaveBeenCalledTimes(2);
+  });
+
+  test("task file refuses missing or ambiguous Workspace recipients and never falls back from a topic to its group", async () => {
+    const { controller, store, outbound } = fixture();
+    const id = "local";
+    store.createSession({ localSessionId: id, contextKey: "workspace:local", agentName: "codex", cwd: process.cwd(), status: "ready" });
+    const send = () => controller.controlSendTaskFile(id, "README.md");
+    await expect(send()).rejects.toThrow("绑定");
+    store.attachSessionToContext("chat_id:group:thread_id:topic", id);
+    await expect(send()).rejects.toThrow("话题");
+    store.attachSessionToContext("open_id:owner", id);
+    await expect(send()).rejects.toThrow("绑定");
+    expect(outbound.sendFile).not.toHaveBeenCalled();
+    expect(outbound.replyFile).not.toHaveBeenCalled();
+  });
+
+  test("task file replies to the original Feishu topic when its anchor is available", async () => {
+    const { controller, store, outbound } = fixture();
+    const contextKey = "chat_id:group:thread_id:topic";
+    const replyTarget = { messageId: "om_source", replyInThread: true as const };
+    store.createSession({ localSessionId: "topic", contextKey, agentName: "codex", cwd: process.cwd(), status: "ready" });
+    store.saveTurnSnapshot("last", "topic", {
+      sessionId: "topic", turnId: "last", status: "completed", startedAt: 1, replyTarget,
+    }, contextKey);
+    store.updateRuntimeSession("topic", { lastTurnId: "last", lastTurnStatus: "completed" });
+    await expect(controller.controlSendTaskFile("topic", "README.md")).resolves.toBe("thread_file");
+    expect(outbound.replyFile).toHaveBeenCalledWith(contextKey, replyTarget, path.resolve("README.md"));
+    expect(outbound.sendFile).not.toHaveBeenCalled();
+  });
+
   test("supports targeted CLI Agent, execution setting, Goal, mute, shell, and directory controls", async () => {
     const { controller, runtime, outbound, shellCommandExecutor, store } = fixture();
     const project = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-cli-controls-"));
