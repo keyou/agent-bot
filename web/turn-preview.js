@@ -1,5 +1,6 @@
 import './turn-preview.css';
 import './shared/diagrams.css';
+import './shared/math.css';
 import './shared/syntax.css';
 import './fonts.css';
 import { renderTurnPreviewBody, renderTurnPreviewSnapshot, renderTurnPreviewDetail, renderToolFooter } from '../src/rendering/TurnPreview.js';

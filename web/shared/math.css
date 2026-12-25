@@ -1,0 +1,20 @@
+.markdown-math {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
+  scrollbar-width: thin;
+}
+
+.markdown-math-display {
+  display: block;
+  margin-block: .75em;
+  padding-block: .25em;
+}
+
+.markdown-math > .katex {
+  display: block;
+  width: max-content;
+  margin-inline: auto;
+  white-space: nowrap;
+}

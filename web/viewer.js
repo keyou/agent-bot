@@ -3,6 +3,7 @@ import "./shared/file-icons.css";
 import './viewer.css';
 import './fonts.css';
 import './shared/diagrams.css';
+import './shared/math.css';
 import './shared/diff.css';
 import './shared/syntax.css';
 import './csv.css';

@@ -43,7 +43,7 @@ const common = [
   "dist/web/workspace-terminal.html", "dist/web/assets/kaka-canvas.html",
   "dist/web/assets/agent-bot.ico", "dist/web/assets/kaka.svg",
   "dist/web/assets/mermaid.js", "dist/web/assets/zip-reader.js",
-  ...["mermaid", "zip.js", "addon-fit", "xterm"].map(name => "dist/web/licenses/" + name + ".txt"),
+  ...["mermaid", "katex", "zip.js", "addon-fit", "xterm"].map(name => "dist/web/licenses/" + name + ".txt"),
   ...["32", "48", "64", "96", "128", "192", "256", "384", "512", "1024", "touch"].map(size => "dist/web/assets/app-icon-" + size + ".png"),
   ...["workspace", "preview", "viewer", "turn-preview", "terminal"].flatMap(name => [
     "dist/web/" + name + ".html", "dist/web/assets/" + name + ".js",

@@ -28,7 +28,7 @@ export default defineConfig({
       { from: 'node_modules/@xterm/xterm/lib/xterm.js', to: 'assets/xterm.js' },
       { from: 'node_modules/@xterm/addon-fit/lib/addon-fit.js', to: 'assets/fit.js' },
       { from: 'node_modules/@xterm/xterm/css/xterm.css', to: 'assets/xterm.css' },
-      ...['mermaid', '@zip.js/zip.js', '@xterm/xterm', '@xterm/addon-fit'].map(name => ({
+      ...['mermaid', 'katex', '@zip.js/zip.js', '@xterm/xterm', '@xterm/addon-fit'].map(name => ({
         from: 'node_modules/' + name + '/LICENSE', to: 'licenses/' + name.split('/').pop() + '.txt',
       })),
     ],

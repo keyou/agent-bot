@@ -53,5 +53,6 @@ import "../assets/pet/windowsill.css";
 import "../web/shared/diff.css";
 import "../web/shared/syntax.css";
 import "../web/shared/diagrams.css";
+import "./shared/math.css";
 import "../assets/workspace-theme.css";
 import "../web/fonts.css";

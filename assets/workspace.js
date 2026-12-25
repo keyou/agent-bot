@@ -8277,6 +8277,7 @@ import { measureResize } from "./workspace-performance.js";
       }
     }
     globalLayout() { const saved = stored('agentbot-workspace-layout') || {}; return {
+      explorerCollapsed:true,
       ...(typeof saved.sidebar === 'number' ? {sidebar:saved.sidebar} : {}),
       ...(typeof saved.sidebarCollapsed === 'boolean' ? {sidebarCollapsed:saved.sidebarCollapsed} : {}),
     }; }

@@ -116,6 +116,7 @@
     "@xterm/xterm": "6.0.0",
     "@zip.js/zip.js": "2.27.0",
     "eslint": "10.17.0",
+    "katex": "0.18.10",
     "linkedom": "0.18.13",
     "lucide": "1.94.0",
     "mermaid": "12.4.1",

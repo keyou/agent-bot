@@ -10319,10 +10319,16 @@ test("opens external chat file links in a top-level file tab and reuses it when 
     expect(click(links()[0]!)).toBe(false);
     await vi.waitFor(() => expect(f.document.querySelector(".content-body #L6")?.textContent).toBe("example"));
     const tab = f.document.querySelector<HTMLElement>(".file-tab.is-active")!;
+    const files = tab.closest<HTMLElement>("workspace-files")!;
+    expect(files.dataset.explorerCollapsed).toBe("true");
+    const explorer = files.querySelector<HTMLButtonElement>(".toggle-explorer")!;
+    expect(explorer.getAttribute("aria-pressed")).toBe("false");
+    explorer.click();
     expect(tab.textContent).toContain("runtime_limits.h");
     expect(f.history.state?.route.tab).toMatchObject({ id: tab.dataset.key, kind: "file", source: directory.id, hash: "#L6" });
     expect(click(links()[1]!)).toBe(false);
     await vi.waitFor(() => expect(f.history.state?.route.tab).toMatchObject({ id: tab.dataset.key, hash: "#L9" }));
+    expect(files.dataset.explorerCollapsed).toBe("false");
     expect(f.document.querySelectorAll(".file-tab")).toHaveLength(1);
     expect(f.document.querySelector("iframe")).toBeNull();
   } finally { f.document.body.replaceChildren(); }

@@ -1,5 +1,6 @@
 import MarkdownIt from "markdown-it";
 import { enableDiagramFences } from "./Diagram.js";
+import { enableMath } from "./Math.js";
 import { enableVisualizations, visualizationHtml, type Visualization } from "./Visualization.js";
 import { highlightPreviewCode, highlightLines, MAX_SYNTAX_HIGHLIGHT_BYTES } from "./Syntax.js";
 import type { MarkdownDocument } from "../protocol/WorkspaceContent.js";
@@ -11,6 +12,7 @@ const markdown: InstanceType<typeof MarkdownIt> = new MarkdownIt({ html: false, 
   return '<pre class="markdown-code-block hljs"><code' + (language ? ' class="language-' + markdown.utils.escapeHtml(language) + '"' : '')
     + '>' + content + '</code></pre>';
 } : highlightPreviewCode });
+enableMath(markdown);
 enableDiagramFences(markdown, { noscript: false });
 if (!file) {
   enableVisualizations(markdown);
