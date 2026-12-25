@@ -8288,7 +8288,8 @@ test("draft suggestions retry after a missed running event and only send on a bu
   } finally { document.body.replaceChildren(); }
 });
 
-test("running-task predictions are ghost text until Tab and matching input consumes the cached suffix", async () => {
+test("running-task predictions accept Tab, double Space or a long press and keep the caret at the end", async () => {
+  vi.useFakeTimers();
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = {id:"task-a",title:"Task",agent:"codex",status:"running",project:{name:"project",root:"/project"},workspace};
   const calls:string[] = [];
@@ -8313,7 +8314,15 @@ test("running-task predictions are ghost text until Tab and matching input consu
       input.value = text; input.selectionStart = input.selectionEnd = text.length;
       input.dispatchEvent(new window.Event("input"));
     };
-    input.setRangeText = (suffix:string) => { input.value += suffix; };
+    input.setRangeText = (suffix:string,start:number = input.selectionStart,end:number = input.selectionEnd) => {
+      input.value = input.value.slice(0,start)+suffix+input.value.slice(end);
+      input.selectionStart = input.selectionEnd = start+suffix.length;
+    };
+    const space = (repeat = false) => {
+      input.dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key:" ",repeat}));
+      if (input.dispatchEvent(Object.assign(new window.Event("beforeinput",{cancelable:true}),{inputType:"insertText",data:" "})))
+        type(input.value+" ");
+    };
     const press = (key:string) => input.dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key}));
     const suffix = () => document.querySelector(".session-input-prediction span:last-child")?.textContent;
     await vi.waitFor(() => expect(input.disabled).toBe(false));
@@ -8326,9 +8335,36 @@ test("running-task predictions are ghost text until Tab and matching input consu
     expect(press("Tab")).toBe(false);
     expect(input.value).toBe("请先检查进度");
     expect(suffix()).toBe("");
+    type("请先");
+    space();
+    expect(input.value).toBe("请先 ");
+    space();
+    expect(input.value).toBe("请先检查进度");
+    expect(input.selectionStart).toBe(input.value.length);
+    type("请先"); space(); space(true);
+    expect(input.value).toBe("请先  ");
+    type("请先"); space(); type("请先 另"); space();
+    expect(input.value).toBe("请先 另 ");
+    type("请先");
+    space(); vi.advanceTimersByTime(350); space();
+    expect(input.value).toBe("请先  ");
+    type("请先");
+    const range = document.createRange();
+    range.getClientRects = () => [{left:0,top:0,right:100,bottom:20}] as unknown as DOMRectList;
+    document.createRange = () => range;
+    input.setSelectionRange = (start,end) => { input.selectionStart = start ?? 0; input.selectionEnd = end ?? 0; };
+    input.dispatchEvent(Object.assign(new window.Event("touchstart"),{touches:[{clientX:10,clientY:10}]}));
+    vi.advanceTimersByTime(200);
+    expect(input.value).toBe("请先检查进度");
+    input.selectionStart = input.selectionEnd = 2;
+    expect(input.dispatchEvent(new window.Event("touchend",{cancelable:true}))).toBe(false);
+    expect([input.selectionStart,input.selectionEnd]).toEqual([6,6]);
+    input.selectionStart = input.selectionEnd = 1;
+    input.dispatchEvent(new window.Event("selectionchange"));
+    expect(input.selectionStart).toBe(1);
     expect(calls).toEqual(["请先"]);
     expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/operation")).toBe(false);
-  } finally { document.body.replaceChildren(); }
+  } finally { vi.useRealTimers(); document.body.replaceChildren(); }
 });
 
 test("input prediction survives edits during warmup, retries a broken thread and waits for slow output", async () => {

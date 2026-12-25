@@ -48,11 +48,20 @@ export class InputPrediction {
     input.after(layer);
     this.resize = typeof ResizeObserver === 'function' ? new ResizeObserver(() => this.align()) : undefined;
     input.addEventListener('scroll',() => { layer.scrollTop = input.scrollTop; });
+    let held = false;
+    const keepAtEnd = () => {
+      if (held && this.session.input === input && input.value === this.accepted &&
+          (input.selectionStart !== input.value.length || input.selectionEnd !== input.value.length)) {
+        input.setSelectionRange(input.value.length,input.value.length);
+      }
+    };
     input.addEventListener('selectionchange',() => {
+      keepAtEnd();
       if (this.layer === layer && this.settings.enabled) this.update();
     });
     input.addEventListener('touchstart',event => {
       this.cancelPress();
+      held = false;
       const touch = event.touches[0];
       if (layer.hidden || event.touches.length !== 1 || event.defaultPrevented) return;
       const range = document.createRange();
@@ -61,15 +70,39 @@ export class InputPrediction {
           touch.clientY >= r.top-5 && touch.clientY <= r.bottom+5)) return;
       this.press = {x:touch.clientX,y:touch.clientY,timer:setTimeout(() => {
         this.cancelPress();
-        if (this.layer === layer && !layer.hidden) this.accept();
+        if (this.layer === layer) held = this.accept();
       },200)};
     },{passive:true});
     input.addEventListener('touchmove',event => {
       const touch = event.touches[0];
       if (this.press && (event.touches.length !== 1 || Math.hypot(touch.clientX-this.press.x,touch.clientY-this.press.y)>10)) this.cancelPress();
     },{passive:true});
-    for (const name of ['touchcancel','touchend']) input.addEventListener(name,() => this.cancelPress());
-    input.addEventListener('contextmenu',event => { if (this.press) event.preventDefault(); });
+    input.addEventListener('touchcancel',() => { this.cancelPress(); held = false; });
+    input.addEventListener('contextmenu',event => { if (this.press || held) event.preventDefault(); });
+    input.addEventListener('touchend',event => {
+      this.cancelPress();
+      // The synthesized tap would otherwise move the caret back to the touched word.
+      if (held && event.cancelable) event.preventDefault();
+      keepAtEnd();
+      held = false;
+    },{passive:false});
+
+    // Use beforeinput for both physical and software keyboards; the first space stays native.
+    input.addEventListener('beforeinput',event => {
+      const first = this.firstSpace;
+      this.firstSpace = undefined;
+      if (event.inputType !== 'insertText' || event.data !== ' ' || event.defaultPrevented ||
+          event.isComposing || this.session.composing || this.skipSpace || input.disabled ||
+          input.selectionStart !== input.value.length || input.selectionEnd !== input.value.length) return;
+      if (first && first.draft === input.value && Date.now()-first.at <= 300 && event.cancelable) {
+        event.preventDefault();
+        this.insert(first.suffix,input.value.length-1);
+      } else if (!layer.hidden && input.value === this.prefix.textContent) {
+        this.firstSpace = {draft:input.value+' ',suffix:this.suffix.textContent,at:Date.now()};
+      }
+    });
+    input.addEventListener('keyup',() => { this.skipSpace = false; });
+    input.addEventListener('blur',() => { this.firstSpace = undefined; this.skipSpace = false; });
   }
 
   cancelPress() {
@@ -108,18 +141,25 @@ export class InputPrediction {
 
   accept() {
     const {input} = this.session;
-    if (this.layer.hidden || input.value !== this.prefix.textContent || this.session.composing) return;
-    const suffix = this.suffix.textContent;
-    const value = input.value+suffix;
-    this.accepted = value;
+    if (this.layer.hidden || input.value !== this.prefix.textContent || this.session.composing || input.disabled) return false;
+    this.insert(this.suffix.textContent,input.value.length);
+    return true;
+  }
+
+  insert(suffix,start) {
+    const {input} = this.session;
+    this.accepted = input.value.slice(0,start)+suffix;
     this.pause();
     input.focus({preventScroll:true});
-    input.setRangeText(suffix,input.value.length,input.value.length,'end');
+    input.setRangeText(suffix,start,input.value.length,'end');
     input.dispatchEvent(new window.Event('input',{bubbles:true}));
   }
 
   keydown(event) {
-    if (!this.layer || this.layer.hidden || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return false;
+    const modified = event.ctrlKey || event.altKey || event.metaKey || event.shiftKey;
+    this.skipSpace = event.key === ' ' && (event.repeat || modified);
+    if (event.key !== ' ' || this.skipSpace) this.firstSpace = undefined;
+    if (!this.layer || this.layer.hidden || modified) return false;
     if (event.key === 'Tab') this.accept();
     else if (event.key === 'Escape') { this.dismissed = this.snapshot; this.pause(); }
     else return false;
@@ -135,6 +175,7 @@ export class InputPrediction {
   }
 
   pause() {
+    this.firstSpace = undefined;
     clearTimeout(this.timer);
     if (this.pending) {
       this.pending.abort();
@@ -195,7 +236,9 @@ export class InputPrediction {
     const snapshot = JSON.stringify([attachments,draft]);
     if (snapshot === this.snapshot || snapshot === this.dismissed) return;
     this.dismissed = undefined;
+    const first = this.firstSpace;
     this.pause();
+    if (first?.draft === draft) this.firstSpace = first;
     this.snapshot = snapshot;
     const recommendation = !items.length && s.suggestions.enabled && s.suggestions.pending;
     const cached = this.cache?.context === context ? this.cache.text :
