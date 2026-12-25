@@ -288,7 +288,7 @@ async function fixture(options: {
 test("Workspace advertises its API contract and rejects mismatched writes before executing them", async () => {
   const f = await fixture();
   const protocol = await (await f.get('/protocol', false)).json();
-  expect(protocol).toMatchObject({ version: 1, capabilities: expect.arrayContaining(['tasks', 'events', 'terminal']),
+  expect(protocol).toMatchObject({ version: 1, capabilities: expect.arrayContaining(['tasks', 'events', 'terminal','draft-suggestion','input-prediction']),
     host: { version: expect.any(String), instance: expect.any(String) } });
   await f.login();
   const response = await f.post('/operation', {}, { 'x-workspace-protocol': '2' });
@@ -2753,6 +2753,9 @@ test("draft helpers default on independently and keep saved opt-outs", async () 
   expect(await preferences()).toEqual({enabled:true,prediction:{enabled:false}});
   await f.post("/draft-suggestion-settings",{enabled:false});
   expect(await preferences()).toEqual({enabled:false,prediction:{enabled:false}});
+  const previous = {enabled:false,agent:"test-agent",model:"model-a"};
+  f.store.saveWorkspaceSuggestionSettings("owner",previous);
+  expect(await preferences()).toEqual({...previous,prediction:{enabled:true}});
 });
 
 test("input prediction follows the selected task model and uses its lowest effort without changing the task", async () => {

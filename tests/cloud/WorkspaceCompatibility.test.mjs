@@ -17,6 +17,34 @@ function client(value) {
   client.transport.fallback.fetch = vi.fn(async()=>Response.json(value));
   return client;
 }
+test.each([
+  [true,true,''],
+  [true,false,'请升级设备上的 AgentBot'],
+  [false,true,'请升级云端服务'],
+  [false,false,'请升级云端服务和设备上的 AgentBot'],
+])('optional capabilities: cloud %s and device %s can still use tasks',async (cloud,device,issue)=>{
+  const c=client(descriptor({capabilities:[...WORKSPACE_REQUIRED_CAPABILITIES,...(device ? ['input-prediction'] : [])]}));
+  c.authorize('token',cloud ? ['input-prediction'] : undefined);
+  await c.negotiate();
+  expect(c.capabilityIssue('input-prediction')).toBe(issue);
+  expect(c.capabilityIssue('draft-suggestion')).not.toBe('');
+  expect((await c.fetch('/workspace/tasks')).ok).toBe(true);
+  c.close();
+});
+test('optional capabilities are rechecked when either endpoint changes',async()=>{
+  const capability='input-prediction';
+  const c=client(descriptor({capabilities:[...WORKSPACE_REQUIRED_CAPABILITIES,capability]}));
+  c.authorize('token',[capability]);
+  await c.negotiate();
+  const notify=vi.fn(), stop=c.watchCapability(capability,notify);
+  c.setServerCapabilities([]);
+  c.setServerCapabilities([capability]);
+  c.transport.fallback.fetch.mockImplementation(async()=>Response.json(descriptor()));
+  await c.negotiate();
+  await c.negotiate();
+  expect(notify.mock.calls).toEqual([['请升级云端服务'],[''],['请升级设备上的 AgentBot']]);
+  stop(); c.close();
+});
 test.each(['0.1.0','9.0.0'])('package release %s stays compatible when its API and required capabilities match',async version=>{
   const c=client(descriptor({host:{version,instance:'restart-a'},capabilities:[...WORKSPACE_REQUIRED_CAPABILITIES,'future-feature'],futureField:true}));
   await c.negotiate();

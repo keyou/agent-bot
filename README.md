@@ -459,6 +459,8 @@ Temporary tasks stay in Workspace. Feishu group linking, scheduling, sharing, re
 
 **Next-step suggestions** and **input prediction** are on by default. Both follow the current task's Agent, provider and model and use the lowest reasoning effort the model supports, without changing the main task. In the user menu under Workspace settings, you can turn either feature off or choose its own model and effort. Saved choices are preserved.
 
+Remote Workspace checks each feature against both the cloud service and the connected AgentBot device. If either side does not advertise support, the switch is disabled and indicates which side needs an upgrade. The saved preference is unchanged. Local connections do not require a cloud service.
+
 Generating a suggestion uses that model's quota. It receives the task title, user messages and follow-ups from up to 20 recent turns on the current branch, and only the two latest final replies. This context is limited to 10,000 characters. The model is instructed to treat assistant proposals as context, not user decisions. Each prediction has 30 seconds to generate up to 120 characters.
 
 After a successful turn, or when opening or switching back to a task, Workspace shows a suggestion if there is no draft, attachment or queued message. Preferences and the latest suggestion per task are stored on the device running AgentBot, so you can reopen the task in another browser. Temporary tasks keep suggestions in memory only. Workspace reuses the saved suggestion for the same turn and model settings, starting a separate ephemeral thread with no tools only when needed.

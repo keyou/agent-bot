@@ -13,6 +13,7 @@ import { BrowserSessions } from "./BrowserSessions.js";
 import { PasswordAccounts, accountsSettingsSchema, type AccountsSettings } from "./PasswordAccounts.js";
 import { DeviceRelayHub } from "./DeviceRelayHub.js";
 import { WORKSPACE_PROTOCOL_VERSION } from "../protocol/WorkspaceProtocol.js";
+import { WORKSPACE_OPTIONAL_CAPABILITIES } from "../protocol/WorkspaceContract.js";
 import { DEVICE_PROFILE_HEADER } from "../protocol/DeviceStatusProtocol.js";
 import { WISH_BODY_LIMIT, wishRequestSchema } from "../protocol/WorkspaceWishes.js";
 import { CLOUD_TIME_HEADER } from "../protocol/CloudIdentity.js";
@@ -193,7 +194,14 @@ export class CloudServer {
       json(response, 200, { active: this.store.loginStateActive(state, local) }); return;
     }
     const token = this.sessions.token(request), session = this.store.session(token);
-    if (route === "/auth/session" && request.method === "GET") { this.requests.acquire()(); json(response, 200, session ? { authenticated: true, accountId: session.accountId, account: this.store.accountById(session.accountId), csrf: csrfToken(token), expiresAt: session.expiresAt } : { authenticated: false }); return; }
+    if (route === "/auth/session" && request.method === "GET") {
+      this.requests.acquire()();
+      json(response, 200, session ? {
+        authenticated: true, accountId: session.accountId, account: this.store.accountById(session.accountId),
+        csrf: csrfToken(token), expiresAt: session.expiresAt, workspaceCapabilities: WORKSPACE_OPTIONAL_CAPABILITIES,
+      } : { authenticated: false });
+      return;
+    }
     if (route === "/auth/session/activity") {
       if (request.method !== "POST") throw new HttpError(405, "Method not allowed.");
       if (!session) throw new HttpError(401, "Please sign in.");

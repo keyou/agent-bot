@@ -59,7 +59,8 @@ test("activity refreshes both cookie and persisted expiry while reads, CSRF fail
   vi.spyOn(Date, "now").mockReturnValue(now + 86400_000);
   const read = await fetch(origin + "/auth/session", { headers: { cookie } });
   expect(read.headers.get("set-cookie")).toBeNull();
-  expect((await read.json() as { expiresAt: number }).expiresAt).toBe(created.expiresAt);
+  expect(await read.json()).toMatchObject({expiresAt:created.expiresAt,
+    workspaceCapabilities:expect.arrayContaining(["draft-suggestion","input-prediction"])});
   const missingCsrf = await fetch(origin + "/auth/session/activity", { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: "{}" });
   expect(missingCsrf.status).toBe(403);
   const crossOrigin = await fetch(origin + "/auth/session/activity", { method: "POST", headers: { ...headers, origin: "https://other.test" }, body: "{}" });

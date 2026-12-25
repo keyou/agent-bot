@@ -1,5 +1,6 @@
 import { ChevronDown, createElement, TextCursorInput, WandSparkles } from 'lucide';
 import { InputPrediction } from './workspace-input-prediction.js';
+import { workspaceClient } from '../web/client/WorkspaceClient.js';
 
 const node = (tag, text) => {
   const el = document.createElement(tag);
@@ -12,6 +13,29 @@ export class DraftSuggestions {
     this.session = session;
     this.settings = {enabled:false};
     this.prediction = new InputPrediction(session);
+    this.watch(this,'draft-suggestion');
+    this.watch(this.prediction,'input-prediction');
+  }
+
+  watch(feature, capability) {
+    feature.issue = workspaceClient.capabilityIssue(capability);
+    feature.unwatch = workspaceClient.watchCapability(capability,issue => {
+      feature.issue = issue;
+      if (issue) feature.clear();
+      else if (this.session.csrf) feature.restore();
+      feature.refreshAvailability?.();
+    });
+  }
+
+  dispose() {
+    for (const feature of [this,this.prediction]) {
+      feature.unwatch();
+      feature.clear();
+    }
+  }
+
+  get enabled() {
+    return !this.issue && this.settings.enabled;
   }
 
   renderSettings(dialog, effortLabel) {
@@ -74,6 +98,7 @@ export class DraftSuggestions {
     const grant = this.session.csrf;
     let changed = false;
     const commit = next => {
+      if (feature.issue) return;
       const settings = inline ? {...next,images:images.checked} : next;
       if (inline) feature.editing = true;
       feature.clear();
@@ -82,7 +107,7 @@ export class DraftSuggestions {
       feature.settings = settings;
       // Keep fast Agent/model/effort changes in order, even on a slow connection.
       feature.saving = Promise.resolve(feature.saving).then(async () => {
-        if (grant !== this.session.csrf || feature.settings !== settings) return;
+        if (feature.issue || grant !== this.session.csrf || feature.settings !== settings) return;
         try {
           await this.session.fetch(inline ? '/input-prediction-settings' : '/draft-suggestion-settings',{body:settings});
         } catch {
@@ -106,11 +131,12 @@ export class DraftSuggestions {
     };
     const refresh = async () => {
       const saved = renderedSettings = feature.settings;
-      enabled.checked = saved.enabled;
+      enabled.disabled = !!feature.issue;
+      enabled.checked = !feature.issue && saved.enabled;
       images.checked = !!saved.images;
-      fields.hidden = !saved.enabled;
-      status.textContent = '';
-      if (!saved.enabled) return;
+      fields.hidden = !enabled.checked;
+      status.textContent = feature.issue;
+      if (fields.hidden) return;
       if (!saved.agent) return display({text:'跟随当前任务 · 最低可用',imagesDisabled:false});
       // Keep only the last resolved label and image capability, not the live model catalog.
       const key = JSON.stringify([saved.agent,saved.provider,saved.model,saved.thinking]);
@@ -126,7 +152,7 @@ export class DraftSuggestions {
       const [list,catalog] = await Promise.all([
         read('/task-agents'), read('/draft-settings',{agent:saved.agent,provider:saved.provider}),
       ]).catch(() => []);
-      if (renderedSettings !== saved || this.session.csrf !== grant || !dialog.open) return;
+      if (feature.issue || renderedSettings !== saved || this.session.csrf !== grant || !dialog.open) return;
       // A workspace sync can replace the settings object while the catalog is loading.
       if (feature.settings !== saved) return refresh();
       const agent = list?.agents.find(item => item.name === saved.agent);
@@ -147,6 +173,7 @@ export class DraftSuggestions {
         status.textContent = '模型不可用，请重选';
     };
     picker.onclick = () => {
+      if (feature.issue) return;
       if (closePicker) { closePicker(true,true); return; }
       const saved = feature.settings, version = ++revision;
       status.textContent = '';
@@ -170,7 +197,13 @@ export class DraftSuggestions {
     };
     enabled.onchange = () => { commit({...feature.settings,enabled:enabled.checked}); void refresh(); };
     section.append(title,hint,fields); dialog.append(section);
+    const refreshAvailability = feature.refreshAvailability = () => {
+      ++revision;
+      closePicker?.(false,false);
+      void refresh();
+    };
     dialog.addEventListener('close',async () => {
+      if (feature.refreshAvailability === refreshAvailability) feature.refreshAvailability = undefined;
       closePicker?.(false,true);
       if (changed) {
         await feature.saving;
@@ -293,7 +326,7 @@ export class DraftSuggestions {
 
   available(preview = false) {
     const s = this.session, id = s.task?.id;
-    return this.settings.enabled && id && !s.disposed && s.csrf && !document.hidden && (!s.selecting || preview && s.target === id) && !s.newDraft &&
+    return this.enabled && id && !s.disposed && s.csrf && !document.hidden && (!s.selecting || preview && s.target === id) && !s.newDraft &&
       !s.task.external && !s.composer.hidden && !s.input.disabled && this.empty(id);
   }
 
@@ -304,7 +337,7 @@ export class DraftSuggestions {
 
   loadPage({task,head,headStatus,draftSuggestion}) {
     this.clear();
-    if (!this.settings.enabled || task.external || !head || headStatus !== 'completed' || draftSuggestion === null) return;
+    if (!this.enabled || task.external || !head || headStatus !== 'completed' || draftSuggestion === null) return;
     this.pending = {task:task.id,turn:head,text:draftSuggestion};
   }
 
@@ -327,7 +360,7 @@ export class DraftSuggestions {
 
   completed(task,turn) {
     const s = this.session;
-    if (!turn || !task || !this.settings.enabled || s.task?.id !== task || s.task.external || s.newDraft || s.selecting) return;
+    if (!turn || !task || !this.enabled || s.task?.id !== task || s.task.external || s.newDraft || s.selecting) return;
     if (this.pending?.task === task && this.pending.turn === turn) return this.update();
     this.clear();
     this.pending = {task,turn};
@@ -349,7 +382,7 @@ export class DraftSuggestions {
     const s = this.session, pending = this.pending;
     // A reload can preview the authenticated hint before history arrives. Only a confirmed turn can accept it.
     if (this.opening && !s.task && !s.newDraft && s.selecting && s.target === this.opening.task) {
-      const show = this.settings.enabled && !document.hidden && !s.draft(s.target) && this.empty(s.target);
+      const show = this.enabled && !document.hidden && !s.draft(s.target) && this.empty(s.target);
       return s.setComposerPlaceholder(show ? this.opening.text : undefined);
     }
     if (!pending) return s.setComposerPlaceholder();
@@ -404,6 +437,7 @@ export class DraftSuggestions {
   }
 
   dismiss() {
+    if (!this.enabled) return;
     const {task,turn} = this.pending;
     this.remember(null);
     this.clear();

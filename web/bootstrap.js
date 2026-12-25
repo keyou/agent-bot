@@ -53,7 +53,7 @@ if (config.root === undefined || routePrefix) {
       const session = await accountClient.session();
       if (!session.authenticated) throw connectionError(401);
       workspaceClient.account = session.account;
-      workspaceClient.authorize(session.csrf);
+      workspaceClient.authorize(session.csrf,session.workspaceCapabilities);
       await workspaceClient.negotiate();
     },error => { status.hidden = true; notice.show({error,title:'暂时无法连接工作台'}); },controller.signal,retryControl);
     if (config.workspaceUrl) workspaceClient.trustResource(new URL(config.workspaceUrl).origin);

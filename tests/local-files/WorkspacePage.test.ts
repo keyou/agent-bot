@@ -1,7 +1,7 @@
 import { settleStream } from "./BrowserStream.js";
 import { renderBrowserPage } from "./BrowserDocument.js";
 import { renderFileDocument } from "../../src/rendering/FileDocument.js";
-import { WORKSPACE_REQUIRED_CAPABILITIES } from "../../src/protocol/WorkspaceContract.js";
+import { WORKSPACE_DEVICE_CAPABILITIES, WORKSPACE_REQUIRED_CAPABILITIES } from "../../src/protocol/WorkspaceContract.js";
 import fs from "node:fs";
 import { webcrypto } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -1045,7 +1045,7 @@ type WorkspaceHistoryState = { workspace: string; index: number; url?: string; r
 type WorkspaceResponse = { ok: boolean; status?: number; headers?: Headers; json(): Promise<unknown> };
 // Compile the bundled client once, but keep a separate global environment for every window.
 const workspaceScript = new Script(WORKSPACE_SCRIPT, { filename: "workspace.js" });
-function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL, init?: RequestInit) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>(), appBase?: string, sessionStorage = new Map<string,string>(), mobile = false, locale?: { language?: string; platform?: string }, width = 1280) {
+function client(initialState: WorkspaceHistoryState | null = null, initialEntry = "", initialUrl?: string, response?: (input: URL, init?: RequestInit) => Promise<WorkspaceResponse>, projectRoot = "/project", storage = new Map<string,string>(), appBase?: string, sessionStorage = new Map<string,string>(), mobile = false, locale?: { language?: string; platform?: string }, width = 1280, capabilities: readonly string[] = WORKSPACE_DEVICE_CAPABILITIES) {
   const { document, window: domWindow } = parseHTML(renderWorkspacePage(projectRoot, "http://localhost/workspace/token?path=/project", "/assets/workspace.js", appBase));
   // LinkeDOM proxies window properties to globalThis; delayed callbacks need their own history and storage.
   const window = new Proxy({} as typeof domWindow, {
@@ -1152,7 +1152,7 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
     NodeFilter: { SHOW_TEXT:4 }, Highlight: TestHighlight, get CSS() { return window.CSS; }, getComputedStyle: (node: Element) => window.getComputedStyle(node),
     CustomEvent: window.CustomEvent, URL, crypto: webcrypto, fetch: async (input: URL, init?: RequestInit) => {
       const url = new URL(String(input),location.href);
-      if (url.pathname.endsWith('/protocol')) return Response.json({version:1,capabilities:WORKSPACE_REQUIRED_CAPABILITIES,basePath:'',resourceOrigin:new URL(location.href).origin});
+      if (url.pathname.endsWith('/protocol')) return Response.json({version:1,capabilities,basePath:'',resourceOrigin:new URL(location.href).origin});
       if (url.pathname.endsWith('/events') || url.searchParams.get('api') === 'events') {
         const stream = new TestEventStream(url); init?.signal?.addEventListener('abort',() => stream.close(),{once:true});
         return new Response(stream.body,{headers:{'content-type':'text/event-stream'}});
@@ -3042,6 +3042,34 @@ test("selects draft Agents and Providers in submenus and returns to the updated 
     expect(open()).toBe(true);
     expect(document.querySelector('[data-settings-submenu="provider"]')?.textContent).toBe("ProviderCloud");
   } finally { document.body.replaceChildren(); }
+});
+
+test("a device without input prediction disables only that setting and never submits prediction requests", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",agent:"codex",status:"running",project:{name:"project",root:"/project"},workspace};
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => {
+    if (url.pathname === base+"/session") return Response.json({csrf:"grant",suggestionSettings:{enabled:true,prediction:{enabled:true}}});
+    if (url.pathname === base+"/task") return Response.json({task,head:"turn",headStatus:"running",turns:[],version:1});
+    return Response.json({groups:[]});
+  },"/project",undefined,base,undefined,false,undefined,1280,[...WORKSPACE_REQUIRED_CAPABILITIES,"draft-suggestion"]);
+  const {document} = f, window = document.defaultView!;
+  const dialog = document.createElement("dialog");
+  try {
+    await vi.waitFor(() => expect(f.eventSources.length).toBeGreaterThan(0));
+    await f.eventSources[0]!.emit("sync",{predictionSettings:{enabled:true}});
+    const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    await vi.waitFor(() => expect(input.disabled).toBe(false));
+    input.value = "请确认"; input.selectionStart = input.selectionEnd = input.value.length;
+    input.dispatchEvent(new window.Event("input"));
+    const app = document.querySelector<HTMLElement & {sessions:{renderSuggestionSettings(dialog:HTMLDialogElement):void}}>("agentbot-workspace")!;
+    app.append(dialog); dialog.showModal(); app.sessions.renderSuggestionSettings(dialog);
+    const [recommend,predict] = dialog.querySelectorAll<HTMLInputElement>('[role="switch"]');
+    expect(recommend!.checked).toBe(true);
+    expect(predict!.checked).toBe(false);
+    expect(predict!.disabled).toBe(true);
+    expect(dialog.textContent).toContain("请升级设备上的 AgentBot");
+    expect(f.fetcher.mock.calls.some(([url]) => url.pathname.includes("/input-prediction"))).toBe(false);
+  } finally { dialog.dispatchEvent(new window.Event("close")); document.body.replaceChildren(); }
 });
 
 test("suggestion and prediction settings share the draft model picker but save only the dismissed selection", async () => {

@@ -7,6 +7,6 @@ export async function prepareConnection(resourceUrls = []) {
   workspaceClient.configure({mode:'cloud',prefix});
   const session = await accountClient.session();
   if (!session.authenticated) throw new Error('登录已过期，请回到设备列表重新登录。');
-  workspaceClient.authorize(session.csrf);
+  workspaceClient.authorize(session.csrf,session.workspaceCapabilities);
   await workspaceClient.negotiate();
 }

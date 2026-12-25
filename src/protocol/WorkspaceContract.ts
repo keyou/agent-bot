@@ -3,6 +3,9 @@ import { z } from 'zod';
 // API compatibility evolves independently from the device wire format and package releases.
 export const WORKSPACE_API_VERSION = 1;
 export const WORKSPACE_REQUIRED_CAPABILITIES = ['tasks', 'files', 'terminal', 'schedules', 'events', 'cancellation', 'flow-control'] as const;
+// Optional features are negotiated individually. Never add them to the connection requirements.
+export const WORKSPACE_OPTIONAL_CAPABILITIES = ['draft-suggestion', 'input-prediction'] as const;
+export const WORKSPACE_DEVICE_CAPABILITIES = [...WORKSPACE_REQUIRED_CAPABILITIES, ...WORKSPACE_OPTIONAL_CAPABILITIES] as const;
 export const WORKSPACE_API_HEADER = 'x-workspace-protocol';
 
 // Additive fields and unknown capabilities are allowed within a protocol major.

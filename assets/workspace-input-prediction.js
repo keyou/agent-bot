@@ -128,6 +128,7 @@ export class InputPrediction {
   }
 
   request(action, fields, signal) {
+    if (this.issue) return Promise.resolve();
     const s = this.session;
     return s.fetch('/input-prediction',{signal,timeout:action === 'predict' || action === 'prepare' ? 0 : 14000,
       body:{page:s.page,revision:++this.revision,action,...this.scope,...fields}});
@@ -162,7 +163,7 @@ export class InputPrediction {
 
   update() {
     const s = this.session, input = s.input, task = s.newDraft ?? s.task;
-    if (!this.settings.enabled || this.editing || !this.layer || !s.csrf || s.disposed) return;
+    if (this.issue || !this.settings.enabled || this.editing || !this.layer || !s.csrf || s.disposed) return;
     if (!s.connected || s.selecting) return this.pause();
     if (document.hidden) return;
     const scope = s.newDraft && task.agent
@@ -196,7 +197,7 @@ export class InputPrediction {
     this.dismissed = undefined;
     this.pause();
     this.snapshot = snapshot;
-    const recommendation = !items.length && s.suggestions.settings.enabled && s.suggestions.pending;
+    const recommendation = !items.length && s.suggestions.enabled && s.suggestions.pending;
     const cached = this.cache?.context === context ? this.cache.text :
       recommendation?.task === task.id && recommendation.turn === s.head ? recommendation.text : undefined;
     if (draft && cached?.startsWith(draft) && cached.length > draft.length) {

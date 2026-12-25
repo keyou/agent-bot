@@ -97,7 +97,12 @@ export class WorkspaceAccountMenu {
     dialog.append(node('p', '退出后，账号将无法再远程访问这台电脑。浏览器中的网站登录不受影响。'), confirm);
   }
   async refreshAccount() {
-    try { const session = await accountClient.session(); if (!this.events.signal.aborted) this.renderAccount(session.authenticated ? session.account : undefined); } catch { /* Keep the last known avatar during reconnection. */ }
+    try {
+      const session = await accountClient.session();
+      if (this.events.signal.aborted) return;
+      workspaceClient.setServerCapabilities(session.workspaceCapabilities);
+      this.renderAccount(session.authenticated ? session.account : undefined);
+    } catch { /* Keep the last known avatar during reconnection. */ }
   }
   open() {
     void this.localLogin?.refresh();

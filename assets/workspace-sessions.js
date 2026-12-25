@@ -631,7 +631,10 @@ import { measureSwitch } from "./workspace-performance.js";
         const task = this.app.taskFromUrl(window.location.href) || undefined;
         // Overlap the read-only draft lookup with authentication, but restore only after authorization.
         const files = task && !temporaryTask(task) && !this.fileLoads.has(task) ? this.readDraftFiles(task) : undefined;
-        let data = await this.fetch('/session',{params:{task}});
+        // Cloud pages negotiate before mounting. Local pages need the device offer before restoring drafts.
+        let [data] = await Promise.all([
+          this.fetch('/session',{params:{task}}), workspaceClient.protocol ?? workspaceClient.negotiate(this.base),
+        ]);
         if (this.disposed || data.reloading) return;
         if (!data.csrf && data.auth === 'automatic') {
           data = await this.fetch('/login',{params:{task},body:{}});
@@ -806,8 +809,7 @@ import { measureSwitch } from "./workspace-performance.js";
       window.removeEventListener('resize',this.syncChatImageDpr);
       this.scheduleDialog?.close();
       this.draftFiles.dispose();
-      this.suggestions.clear();
-      this.suggestions.prediction.clear();
+      this.suggestions.dispose();
       clearTimeout(this.catalogueTimer);
       this.disposed = true; this.stream?.close(); this.selection?.abort(); this.groupRequest?.abort(); this.resetNewer(); clearTimeout(this.searchTimer); clearTimeout(this.watchdog);
       clearTimeout(this.executionTimer); clearTimeout(this.safeRestartHoverTimer); clearTimeout(this.slowHeartbeat);

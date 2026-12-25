@@ -3,7 +3,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { remoteWorkspacePrincipal } from "../connection/RemoteRequestRegistry.js";
 import type { DeviceConnection } from "../connection/DeviceConnection.js";
 import { WISH_BODY_LIMIT, wishRequestSchema } from "../protocol/WorkspaceWishes.js";
-import { WORKSPACE_API_VERSION, WORKSPACE_REQUIRED_CAPABILITIES, WORKSPACE_API_HEADER } from "../protocol/WorkspaceContract.js";
+import { WORKSPACE_API_VERSION, WORKSPACE_DEVICE_CAPABILITIES, WORKSPACE_API_HEADER } from "../protocol/WorkspaceContract.js";
 import { ATTACHMENT_LIMIT_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_OPERATION_BYTES } from "../protocol/WorkspaceAttachments.js";
 import { readPackageVersion } from "../cli/packageVersion.js";
 import { PetError } from "../pet/Companion.js";
@@ -97,7 +97,7 @@ const suggestionSettings = z.object({
   enabled: z.boolean(), agent: id.optional(), provider: id.optional(), model: id.optional(), thinking: id.optional(),
 }).strict();
 const predictionSettings = suggestionSettings.extend({ images:z.boolean().optional() });
-const assistantSettings = suggestionSettings.extend({ prediction:predictionSettings });
+const assistantSettings = suggestionSettings.extend({ prediction:predictionSettings.default({enabled:true}) });
 const suggestionInput = z.object({ task: id, turn: id, dismiss: z.boolean().optional() }).strict();
 const suggestionRevision = 2;
 const savedSuggestion = z.object({
@@ -518,7 +518,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const grant = this.grant(request, origin);
     if (route === "/protocol" && request.method === "GET") {
       if (this.access(request).mode === "disabled") throw new RequestError(401, "连接尚未授权。");
-      this.json(response, 200, { version: WORKSPACE_API_VERSION, capabilities: WORKSPACE_REQUIRED_CAPABILITIES,
+      this.json(response, 200, { version: WORKSPACE_API_VERSION, capabilities: WORKSPACE_DEVICE_CAPABILITIES,
         host: { version: readPackageVersion(), instance: WORKSPACE_INSTANCE },
         basePath: this.base.pathname.slice(0, -"/workspace".length), resourceOrigin: this.mount.publicOrigin }); return;
     }
