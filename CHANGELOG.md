@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.10] - 2026-12-25
+
 - Workspace now tells you whether the cloud service, the connected device or both need an update for next-step suggestions and input prediction. Unavailable features keep their settings, and local connections do not require the cloud service.
 - Press Space twice within 300 ms to accept an inline prediction. A single space still types normally. On touchscreens, accepting a prediction with a long press leaves the cursor at the end of the draft.
 
