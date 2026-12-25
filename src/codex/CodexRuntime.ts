@@ -111,6 +111,9 @@ interface CodexSession extends RuntimeSession {
   modelQueue?: ModelQueueStatus;
   providerQueues?: Map<symbol, ModelQueueStatus>;
   terminalTurnIds: Set<string>;
+  ignoredTurnIds: Set<string>;
+  deferredTurnStart?: Extract<MappedCodexNotification, { kind: "turn_started" }>;
+  startingTurn?: boolean;
   modeChangeRequestIds: Set<string>;
   planContinuationTurnId?: string;
   traeTaskPlan?: TraeTaskPlan;
@@ -628,25 +631,30 @@ export class CodexRuntime implements AgentRuntime {
         throw new TurnNotSubmittedError(error);
       }
     })();
-    const start = async () => client.request<{ turn: { id: string } }>("turn/start", {
-      threadId: session.remoteSessionId,
-      input: responseContinuation ? [] : codexUserInput(prompt),
-      cwd: session.cwd,
-      ...workspaceRootParams(session),
-      model: session.model,
-      effort: session.reasoningEffort,
-      ...(this.provider.getAgentFamily?.() === "traex" || session.modelBackendVariant
-        ? { modelBackendVariant: session.modelBackendVariant ?? null } : {}),
-      ...(typeof prompt !== "string" && prompt.collaborationMode ? {
-        collaborationMode: {
-          mode: prompt.collaborationMode,
-          settings: { model: session.model, reasoning_effort: session.reasoningEffort ?? null, developer_instructions: null },
-        },
-      } : {}),
-      summary: "auto",
-      approvalPolicy: session.permissionMode === "auto" ? "never" : "on-request",
-      sandboxPolicy,
-    }, SESSION_REQUEST_TIMEOUT_MS);
+    const start = async () => {
+      session.startingTurn = true;
+      try {
+        return await client.request<{ turn: { id: string } }>("turn/start", {
+          threadId: session.remoteSessionId,
+          input: responseContinuation ? [] : codexUserInput(prompt),
+          cwd: session.cwd,
+          ...workspaceRootParams(session),
+          model: session.model,
+          effort: session.reasoningEffort,
+          ...(this.provider.getAgentFamily?.() === "traex" || session.modelBackendVariant
+            ? { modelBackendVariant: session.modelBackendVariant ?? null } : {}),
+          ...(typeof prompt !== "string" && prompt.collaborationMode ? {
+            collaborationMode: {
+              mode: prompt.collaborationMode,
+              settings: { model: session.model, reasoning_effort: session.reasoningEffort ?? null, developer_instructions: null },
+            },
+          } : {}),
+          summary: "auto",
+          approvalPolicy: session.permissionMode === "auto" ? "never" : "on-request",
+          sandboxPolicy,
+        }, SESSION_REQUEST_TIMEOUT_MS);
+      } finally { session.startingTurn = false; }
+    };
     let response: { turn: { id: string } };
     try {
       response = await start();
@@ -820,6 +828,15 @@ export class CodexRuntime implements AgentRuntime {
       cursor = nextCursor;
     } while (cursor);
     return { turnIds, more: false };
+  }
+
+  async readSubagentProgress(remoteSessionId: string) {
+    // The dispatch tool completes before its child. A thread can be unloaded in
+    // this App Server while the parent in another process is still running it.
+    const [last] = await this.readLatestThreadTurns(await this.client(), remoteSessionId, "summary");
+    if (!last) return;
+    const statuses = { inProgress: "running", completed: "completed", failed: "failed", interrupted: "cancelled" } as const;
+    return { status: statuses[last.status], completedAt: last.completedAt == null ? undefined : last.completedAt * 1000 };
   }
 
   async readRemoteHistoryPage(remoteSessionId: string, input: { cursor?: string; limit: number }): Promise<RemoteHistoryPage> {
@@ -1786,6 +1803,18 @@ export class CodexRuntime implements AgentRuntime {
       }
       return;
     }
+    if ((method === "item/started" || method === "item/completed") && isRecord(params) && isRecord(params.item)) {
+      const session = [...this.sessions.values()].find(candidate => candidate.remoteSessionId === params.threadId);
+      const deferred = session?.deferredTurnStart;
+      if (session && !session.startingTurn && session.terminalTurnIds.size && this.provider.getAgentFamily?.() === "traex"
+        && typeof params.turnId === "string" && session.activeTurnId !== params.turnId && params.item.type === "taskNotification") {
+        this.ignoreBackgroundTurn(session, params.turnId);
+        return;
+      }
+      if (session && deferred && deferred.turnId === params.turnId && params.item.type === "userMessage") {
+        this.adoptTurn(session, deferred.turnId, deferred.startedAt ?? Date.now());
+      }
+    }
     const mapped = mapCodexNotification(method, params);
     if (!mapped) return;
     if ((mapped.kind === "turn_started" || mapped.kind === "terminal") && this.subagents.size) {
@@ -1800,7 +1829,15 @@ export class CodexRuntime implements AgentRuntime {
       }
     }
     const session = [...this.sessions.values()].find((candidate) => candidate.remoteSessionId === mapped.threadId);
-    if (!session) return;
+    if (!session || session.ignoredTurnIds.has(mapped.turnId)) return;
+    if (session.deferredTurnStart?.turnId === mapped.turnId && mapped.kind !== "turn_started") {
+      if (mapped.kind === "terminal" && isRecord(params) && isRecord(params.turn) && isTaskNotificationTurn(params.turn.items)) {
+        this.ignoreBackgroundTurn(session, mapped.turnId);
+        return;
+      }
+      if (mapped.kind === "model_queue") return;
+      this.adoptTurn(session, mapped.turnId, session.deferredTurnStart.startedAt ?? Date.now());
+    }
     if (session.terminalTurnIds.has(mapped.turnId)) {
       this.logger.debug(
         { sessionId: session.localSessionId, turnId: mapped.turnId, method },
@@ -1829,6 +1866,15 @@ export class CodexRuntime implements AgentRuntime {
           },
           "Ignoring a replayed historical App Server turn start.",
         );
+        return;
+      }
+      // TraeX may start a notification-only turn after the requested work has ended.
+      // Wait for its first item before publishing a new turn; turn/start replies adopt normal requests directly.
+      if (!session.activeTurnId && !session.startingTurn && session.terminalTurnIds.size && this.provider.getAgentFamily?.() === "traex") {
+        session.deferredTurnStart = mapped;
+        if (isRecord(params) && isRecord(params.turn) && isTaskNotificationTurn(params.turn.items)) {
+          this.ignoreBackgroundTurn(session, mapped.turnId);
+        }
         return;
       }
       if (session.activeTurnId) this.supersedeTurn(session, session.activeTurnId);
@@ -2218,14 +2264,28 @@ export class CodexRuntime implements AgentRuntime {
   private reconcileThreadSnapshot(session: CodexSession, thread: ThreadReadResponse["thread"]): void {
     if (this.subagents.get(session.localSessionId)?.waiting) return;
     session.rolloutPath = stringValue(thread.path)?.trim() || session.rolloutPath;
-    const turns = Array.isArray(thread.turns) ? thread.turns : [];
+    const turns = (Array.isArray(thread.turns) ? thread.turns : []).filter(turn => !session.ignoredTurnIds.has(turn.id));
     const latest = turns.at(-1);
     const latestInProgress = [...turns].reverse().find((turn) => turn.status === "inProgress");
     const activeTurnId = session.activeTurnId;
 
     if (!activeTurnId) {
-      if (latestInProgress && thread.status?.type === "active") {
-        this.adoptTurn(session, latestInProgress.id, turnStartedAt(latestInProgress), false);
+      const next = latestInProgress && thread.status?.type === "active" ? latestInProgress
+        : latest?.id === session.deferredTurnStart?.turnId ? latest : undefined;
+      if (next) {
+        if (!session.startingTurn && session.terminalTurnIds.size && this.provider.getAgentFamily?.() === "traex") {
+          if (isTaskNotificationTurn(next.items)) {
+            this.ignoreBackgroundTurn(session, next.id);
+            return;
+          }
+          if (next.status === "inProgress" && !next.items?.length) {
+            session.deferredTurnStart = { kind: "turn_started", threadId: session.remoteSessionId,
+              turnId: next.id, startedAt: turnStartedAt(next) };
+            return;
+          }
+        }
+        this.adoptTurn(session, next.id, turnStartedAt(next), false);
+        if (next.status !== "inProgress") this.finishSnapshotTurn(session, next);
       }
       return;
     }
@@ -2266,7 +2326,15 @@ export class CodexRuntime implements AgentRuntime {
     this.finishSnapshotTurn(session, latest);
   }
 
+  private ignoreBackgroundTurn(session: CodexSession, turnId: string): void {
+    session.ignoredTurnIds.add(turnId);
+    if (session.deferredTurnStart?.turnId === turnId) session.deferredTurnStart = undefined;
+    this.logger.debug({ sessionId: session.localSessionId, turnId }, "Ignoring a background notification turn after task completion.");
+  }
+
   private adoptTurn(session: CodexSession, turnId: string, startedAt: number, observedStart = true): void {
+    session.deferredTurnStart = undefined;
+    session.ignoredTurnIds.delete(turnId);
     if (!session.knownTurnIds.has(turnId)) {
       session.knownTurnIds.add(turnId);
       if (session.turnCount !== undefined) session.turnCount += 1;
@@ -2384,6 +2452,7 @@ export class CodexRuntime implements AgentRuntime {
           ? [input.lastTurnId]
           : [],
       ),
+      ignoredTurnIds: new Set(),
       modeChangeRequestIds: new Set(),
       finalText: "",
       generatedImagePaths: [],
@@ -2539,6 +2608,7 @@ export class CodexRuntime implements AgentRuntime {
         continue;
       }
       session.needsResume = true;
+      session.deferredTurnStart = undefined;
       session.planContinuationTurnId = undefined;
       session.responseFailureTurnId = undefined;
       const turnId = session.activeTurnId;
@@ -2587,6 +2657,7 @@ interface ThreadTurnsListResponse {
 
 interface CodexThreadSnapshot {
   id: string;
+  agentNickname?: string | null;
   model?: string | null;
   modelBackendVariant?: string | null;
   reasoningEffort?: string | null;
@@ -2681,6 +2752,11 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function isTaskNotificationTurn(items: unknown): boolean {
+  return Array.isArray(items) && items.some(item => isRecord(item) && item.type === "taskNotification")
+    && !items.some(item => isRecord(item) && item.type === "userMessage");
+}
+
 function fallbackProviderModel(
   catalog: ModelOption[],
   requestedModel?: string,
@@ -2772,6 +2848,20 @@ function isInvalidWorkingDirectoryError(error: unknown): boolean {
     && /invalid cwd/i.test(`${error.serverMessage} ${error.data === undefined ? "" : JSON.stringify(error.data)}`);
 }
 
+function threadSpawn(thread: CodexThreadSnapshot): RemoteSessionSummary["subagent"] {
+  const source = thread.source;
+  if (!isRecord(source)) return;
+  const agent = source.subAgent ?? source.subagent;
+  if (!isRecord(agent)) return;
+  const spawn = agent.thread_spawn ?? agent.threadSpawn;
+  if (!isRecord(spawn)) return;
+  const parentThreadId = stringValue(spawn.parent_thread_id ?? spawn.parentThreadId)?.trim();
+  if (!parentThreadId || parentThreadId === thread.id) return;
+  const nickname = thread.agentNickname?.trim() || stringValue(spawn.agent_nickname ?? spawn.agentNickname)?.trim()
+    || stringValue(spawn.agent_path ?? spawn.agentPath)?.split("/").at(-1);
+  return { parentThreadId, nickname };
+}
+
 function remoteSessionSummary(thread: CodexThreadSnapshot): RemoteSessionSummary {
   const lastTurn = thread.turns?.at(-1);
   const lastCompletedTurn = [...(thread.turns ?? [])]
@@ -2806,6 +2896,7 @@ function remoteSessionSummary(thread: CodexThreadSnapshot): RemoteSessionSummary
     preview: normalizeTaskTitle(thread.preview),
     cwd: thread.cwd ?? "",
     source: codexSourceLabel(thread.source),
+    subagent: threadSpawn(thread),
     status,
     modelProvider: thread.modelProvider,
     model: thread.model ?? undefined,
@@ -2950,7 +3041,7 @@ function codexSourceLabel(source: unknown): string {
   if (typeof source === "string") return source;
   if (isRecord(source)) {
     if (typeof source.custom === "string") return source.custom;
-    if (source.subAgent !== undefined) return "subAgent";
+    if (source.subAgent !== undefined || source.subagent !== undefined) return "subAgent";
   }
   return "unknown";
 }

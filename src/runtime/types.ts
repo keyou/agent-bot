@@ -43,6 +43,7 @@ export interface PlanStep {
 }
 
 export interface ToolState {
+  spawnedThreads?: string[];
   previewRevision?: number;
   id: string;
   title: string;
@@ -189,6 +190,7 @@ export interface RemoteHistoryPage {
 
 export interface RemoteSessionSummary {
   id: string;
+  subagent?: { parentThreadId: string; nickname?: string };
   rolloutPath?: string;
   title?: string;
   preview?: string;
@@ -370,6 +372,7 @@ export interface AgentRuntime {
   readSessionMetadata(remoteSessionId: string): Promise<RuntimeSessionMetadata>;
   listRemoteSessions?(input?: { searchTerm?: string; cursor?: string; limit?: number; catalogue?: boolean; archived?: boolean }): Promise<RemoteSessionPage>;
   readRemoteHistoryPage?(remoteSessionId: string, input: { cursor?: string; limit: number }): Promise<RemoteHistoryPage>;
+  readSubagentProgress?(remoteSessionId: string): Promise<{ status: "running" | "completed" | "failed" | "cancelled"; completedAt?: number } | undefined>;
   readRemoteSession?(remoteSessionId: string, view?: "metadata" | "latest" | "latest-full"): Promise<RemoteSessionSummary>;
   readRemoteLatestUserPrompt?(remoteSessionId: string): Promise<string | undefined>;
   readRemoteSessionMetrics?(remoteSessionId: string): Promise<RemoteSessionMetrics>;

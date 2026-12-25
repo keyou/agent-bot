@@ -34,6 +34,7 @@ export function collaborationTool(item: unknown, threadId: string, started: bool
   const label = agentNickname?.trim().slice(0, 48) || targets.slice(0, 3).map(t => t.slice(-8)).join("、");
   const tool: ToolState = {
     id, kind: "subagent", title: label ? title + " · " + label : title,
+    ...(action === "spawnAgent" && targets.length ? { spawnedThreads: targets } : {}),
     status: status === "failed" || status === "interrupted" ? "failed"
       : started || status === "inProgress" ? "running" : "completed",
     startedAt, completedAt,

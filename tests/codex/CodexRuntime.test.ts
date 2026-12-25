@@ -517,6 +517,140 @@ describe("CodexRuntime", () => {
     expect(client.requests.some(({ method }) => method === "turn/start")).toBe(false);
   });
 
+  test.each(["item/started", "item/completed", "start payload", "terminal payload", "snapshot", "active snapshot", "empty snapshot"])(
+    "ignores post-completion background turns from %s without filtering reply text", async source => {
+      const client = new FakeAppServerClient();
+      const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+      const events: RuntimeEvent[] = [];
+      runtime.onEvent(event => events.push(event));
+      await runtime.createSession({ localSessionId: "s1", agentName: "traex", cwd: process.cwd(), permissionMode: "auto" });
+      const threadId = "thr_1", first = await runtime.startTurn("s1", "Run tests");
+      client.emit("turn/completed", { threadId, turn: { id: first, status: "completed" } });
+      const original = [...events];
+      try {
+        for (const status of ["completed", "failed"]) {
+          const turnId = "background-" + status;
+          const item = { type: "taskNotification", id: "notice-" + status, content: [{ type: "text", text:
+            `<task-notification>\n<task-id>44288</task-id>\n<status>${status}</status>\n<summary>Shell task ${status} with exit code ${status === "completed" ? 0 : 1}</summary>\n</task-notification>` }] };
+          const followUp = "Any follow-up, including a detailed report with [a link](https://example.test).";
+          const turn = { id: turnId, status: "completed", items: [item,
+            { type: "agentMessage", id: "answer", phase: "final_answer", text: followUp }] };
+          if (source !== "active snapshot") {
+            client.emit("turn/started", { threadId, turn: { id: turnId, ...(source === "start payload" ? { items: [item] } : {}) } });
+            client.emit("queue/status", { threadId, turnId, state: "waiting", position: 2 });
+          }
+          expect(events).toEqual(original);
+          if (source === "empty snapshot") {
+            client.readResult = { thread: { id: threadId, status: { type: "active" }, turns: [{ id: turnId, status: "inProgress", items: [] }] } };
+            await runtime.synchronizeSession("s1");
+            expect(events).toEqual(original);
+            client.emit("item/completed", { threadId, turnId, item });
+          } else if (source === "snapshot" || source === "active snapshot") {
+            client.readResult = { thread: { id: threadId, status: { type: source === "snapshot" ? "idle" : "active" },
+              turns: [{ ...turn, status: source === "snapshot" ? "completed" : "inProgress" }] } };
+            await runtime.synchronizeSession("s1");
+          } else if (source === "terminal payload") {
+            client.emit("turn/completed", { threadId, turn });
+          } else {
+            client.emit(source === "start payload" ? "item/completed" : source, { threadId, turnId, item });
+          }
+          client.emit("item/started", { threadId, turnId, item: turn.items[1] });
+          client.emit("item/agentMessage/delta", { threadId, turnId, itemId: "answer", delta: followUp });
+          client.emit("turn/completed", { threadId, turn });
+          client.emit("turn/started", { threadId, turn: { id: turnId } });
+          client.readResult = { thread: { id: threadId, status: { type: "idle" }, turns: [turn] } };
+          await runtime.synchronizeSession("s1");
+          expect(events).toEqual(original);
+          expect(runtime.getSession("s1")?.activeTurnId).toBeUndefined();
+        }
+        expect(client.requests.some(({ method }) => method === "turn/interrupt")).toBe(false);
+        client.nextTurnId = "next-user-turn";
+        const next = await runtime.startTurn("s1", "Another request");
+        client.emit("item/started", { threadId, turnId: "out-of-order-notice", item: { type: "taskNotification", id: "late" } });
+        client.emit("turn/completed", { threadId, turn: { id: "out-of-order-notice", status: "completed" } });
+        expect(runtime.getSession("s1")?.activeTurnId).toBe(next);
+        client.emit("item/started", { threadId, turnId: next, item: { type: "agentMessage", id: "next-answer", phase: "final_answer" } });
+        client.emit("item/agentMessage/delta", { threadId, turnId: next, itemId: "next-answer", delta: "Normal answer" });
+        client.emit("turn/completed", { threadId, turn: { id: next, status: "completed" } });
+        expect(events.slice(original.length).map(event => event.type)).toEqual(["turn_started", "agent_text_delta", "turn_completed"]);
+        expect(events.at(-1)).toMatchObject({ turnId: next, finalResponse: "Normal answer" });
+      } finally { runtime.close(); }
+    },
+  );
+
+  test.each(["user item", "terminal payload", "snapshot"])("keeps a new external user turn containing notifications (%s)", async source => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.createSession({ localSessionId: "s1", agentName: "traex", cwd: process.cwd(), permissionMode: "auto" });
+    const threadId = "thr_1", first = await runtime.startTurn("s1", "First request");
+    client.emit("turn/completed", { threadId, turn: { id: first, status: "completed" } });
+    const turnId = "external-user-turn", user = { type: "userMessage", id: "user", content: [{ type: "text", text: "Next request" }] };
+    const item = { type: "taskNotification", id: "notice", content: [{ type: "text", text:
+      "<task-notification>\n<task-id>42</task-id>\n<status>completed</status>\n<summary>Shell task completed with exit code 0</summary>\n</task-notification>" }] };
+    const turn = { id: turnId, status: "completed", items: [user, item,
+      { type: "agentMessage", id: "answer", phase: "final_answer", text: "Normal reply" }] };
+    try {
+      client.emit("turn/started", { threadId, turn: { id: turnId } });
+      if (source === "user item") {
+        client.emit("item/completed", { threadId, turnId, item: user });
+        client.emit("item/completed", { threadId, turnId, item });
+      }
+      if (source === "snapshot") {
+        client.readResult = { thread: { id: threadId, status: { type: "idle" }, turns: [turn] } };
+        await runtime.synchronizeSession("s1");
+      } else client.emit("turn/completed", { threadId, turn });
+      expect(events.filter(event => event.type === "turn_started").map(event => event.turnId)).toEqual([first, turnId]);
+      expect(events.at(-1)).toMatchObject({ type: "turn_completed", turnId, finalResponse: "Normal reply" });
+      expect(events).toContainEqual(expect.objectContaining({ type: "progress", turnId, activityId: "commentary:task-notification:notice" }));
+    } finally { runtime.close(); }
+  });
+
+  test("keeps a requested turn when notifications arrive before the turn/start response", async () => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.createSession({ localSessionId: "s1", agentName: "traex", cwd: process.cwd(), permissionMode: "auto" });
+    const threadId = "thr_1", first = await runtime.startTurn("s1", "First request");
+    client.emit("turn/completed", { threadId, turn: { id: first, status: "completed" } });
+    client.nextTurnId = "requested";
+    const request = client.request.bind(client);
+    const spy = vi.spyOn(client, "request").mockImplementation(<T>(method: string, params?: unknown, timeout?: number): Promise<T> => {
+      if (method === "turn/start") {
+        client.emit("turn/started", { threadId, turn: { id: "requested" } });
+        client.emit("item/completed", { threadId, turnId: "requested", item: {
+          type: "taskNotification", id: "notice", content: [{ type: "text", text:
+            "<task-notification>\n<status>completed</status>\n<summary>Shell task completed with exit code 0</summary>\n</task-notification>" }],
+        } });
+      }
+      return request<T>(method, params, timeout);
+    });
+    try {
+      await runtime.startTurn("s1", "Next request");
+      expect(events.filter(event => event.type === "turn_started").map(event => event.turnId)).toEqual([first, "requested"]);
+      expect(events.at(-1)).toMatchObject({ type: "progress", turnId: "requested", activityId: "commentary:task-notification:notice" });
+      expect(runtime.getSession("s1")?.activeTurnId).toBe("requested");
+    } finally { spy.mockRestore(); runtime.close(); }
+  });
+
+  test("ignores a late notification after restoring a completed session", async () => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.resumeSession({ localSessionId: "s1", remoteSessionId: "thr_1", agentName: "traex", cwd: process.cwd(),
+      permissionMode: "auto", lastTurnId: "finished", lastTurnStatus: "completed" });
+    try {
+      client.emit("turn/started", { threadId: "thr_1", turn: { id: "late" } });
+      client.emit("item/started", { threadId: "thr_1", turnId: "late", item: { type: "taskNotification", id: "notice" } });
+      client.emit("turn/completed", { threadId: "thr_1", turn: { id: "late", status: "completed" } });
+      expect(events).toEqual([]);
+      expect(runtime.getSession("s1")?.activeTurnId).toBeUndefined();
+    } finally { runtime.close(); }
+  });
+
   test("reports the active turn's output rate without input, queued time or overlapping tools", async () => {
     const client = new FakeAppServerClient();
     const runtime = new CodexRuntime(provider(client), logger());
@@ -3051,6 +3185,24 @@ describe("CodexRuntime", () => {
         sourceKinds: ["cli", "vscode", "exec", "appServer"],
       }),
     }));
+  });
+
+  test("Workspace preserves explicit child threads and checks the last turn independently of thread load state", async () => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime(provider(client), logger());
+    client.listResult = { data: [
+      { id: "child", source: { subAgent: { thread_spawn: { parent_thread_id: "parent", agent_nickname: "验收" } } } },
+      { id: "nested", agentNickname: "检查", source: { subAgent: { threadSpawn: { parentThreadId: "child" } } } },
+      { id: "fork", forkedFromId: "parent", source: "vscode" },
+    ] };
+    const { sessions } = await runtime.listRemoteSessions({ catalogue: true });
+    expect(sessions.map(s => s.subagent)).toEqual([{ parentThreadId: "parent", nickname: "验收" },
+      { parentThreadId: "child", nickname: "检查" }, undefined]);
+    client.turnListResults.push({ data: [{ id: "work", status: "inProgress" }] },
+      { data: [{ id: "work", status: "failed", completedAt: 123 }] });
+    expect(await runtime.readSubagentProgress("child")).toEqual({ status: "running" });
+    expect(await runtime.readSubagentProgress("child")).toEqual({ status: "failed", completedAt: 123000 });
+    expect(client.requests.map(r => r.method)).toEqual(["thread/list", "thread/turns/list", "thread/turns/list"]);
   });
 
   test("Workspace enumerates sources and archived providers without reading or resuming each thread", async () => {
