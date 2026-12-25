@@ -42,8 +42,9 @@ export function connectionDetails(value) {
   const rtc = value.rtc === 'connected';
   const secure = globalThis.location?.protocol === 'https:';
   const webTransport = secure ? 'HTTPS / WSS · TLS 加密' : 'HTTP / WebSocket · 未加密';
-  const rtcRoute = path?.kind === 'turn' ? 'WebRTC · TURN 中继' : path?.kind === 'p2p' ? 'WebRTC · 点对点直连' : 'WebRTC · 正在确认路径';
-  const routes = {local:'本机直连 · '+webTransport,relay:'云端转发 · '+webTransport,webrtc:rtcRoute+' · DTLS 加密'};
+  const rtcRoute = path?.kind === 'turn' ? 'WebRTC · TURN 中继' : path?.kind === 'p2p' ? 'WebRTC · P2P 直连' : 'WebRTC · 正在确认路径';
+  const rtt = rtc && Number.isFinite(path?.rtt) ? ' · '+path.rtt+'ms' : '';
+  const routes = {local:'本机直连 · '+webTransport,relay:'云端转发 · '+webTransport,webrtc:rtcRoute+' · DTLS 加密'+rtt};
   const dataPath = !cloud ? 'local' : rtc ? 'webrtc' : 'relay';
   const events = value.events;
   const eventState = { idle:'尚未连接', connecting:'正在连接', online:'已连接', switching:'正在切换通道', reconnecting:'正在重连', closed:'已关闭' }[events.state] || events.state;
@@ -53,8 +54,9 @@ export function connectionDetails(value) {
     : ['数据链路：'+routes[dataPath],'消息链路：'+eventState+(eventPath ? ' · '+eventPath : '')];
   const request = value.lastRequest;
   if (request) {
-    const server = request.serverMs === undefined ? '' : '（服务端处理 '+request.serverMs+' ms）';
-    lines.unshift('最近请求延迟：'+request.ms+' ms'+server+' · '+time(request.at));
+    const kbps = request.bytesPerSecond / 1024;
+    const speed = Number.isFinite(kbps) ? ' · '+(kbps < 0.1 ? '<0.1' : kbps < 1 ? kbps.toFixed(1) : Math.round(kbps))+' KB/s' : '';
+    lines.unshift('请求延迟：'+request.ms+' ms'+speed);
   }
   if (value.compatibility) {
     const contract = value.compatibility;
@@ -63,9 +65,6 @@ export function connectionDetails(value) {
   if (value.lastHeartbeatAt) lines.push('最近心跳：'+time(value.lastHeartbeatAt));
   if (cloud) {
     if (!rtc) lines.push('WebRTC：'+(phases[value.rtc] || value.rtc)+(value.stage ? ' · '+value.stage : ''));
-    if (rtc && path) {
-      lines.push('往返延迟：'+(path.rtt === undefined ? '暂未测得' : path.rtt+' ms')+' · '+time(path.at));
-    }
     if (value.retryAt) lines.push('下次重连：'+time(value.retryAt)+' · 第 '+value.retries+' 次');
     if (value.fallbacks) lines.push('只读请求回退：'+value.fallbacks+' 次');
     if (value.lastConnectedAt) lines.push('最近建连：'+time(value.lastConnectedAt));

@@ -67,13 +67,33 @@ test('the latest request includes reading the body and ignores failed reads and 
   await c.readJson('/workspace/focus',{},() => vi.advanceTimersByTime(1781));
   const sample = c.connection.value.lastRequest;
   expect(sample).toEqual({ms:1781,serverMs:126,at:Date.now()});
-  expect(connectionDetails(c.connection.value)).toContain('最近请求延迟：1781 ms（服务端处理 126 ms）');
+  expect(connectionDetails(c.connection.value).split('\n')[0]).toBe('请求延迟：1781 ms');
   await c.fetch('/workspace/events');
   c.transport.direct.channel.fetch.mockResolvedValueOnce(Response.json({}, {status:503}));
   await c.readJson('/workspace/task');
   expect(c.connection.value.lastRequest).toBe(sample);
   await c.readJson('/workspace/session',{},() => vi.advanceTimersByTime(45));
   expect(c.connection.value.lastRequest.ms).toBe(45);
+});
+test('tooltip pairs the latest successful request rate with its latency and keeps RTT on the RTC route', async () => {
+  vi.useFakeTimers();
+  const c = client(async () => Response.json({serverMs:5},{headers:{'Content-Length':'922'}}));
+  await c.readJson('/workspace/task',{},() => vi.advanceTimersByTime(30));
+  c.connection.update({rtc:'connected',events:{state:'online',path:'webrtc'},path:{kind:'p2p',rtt:1},
+    compatibility:{state:'compatible',version:1,hostVersion:'0.1.29-alpha.8'},
+    lastHeartbeatAt:new Date(2026,11,25,10,51,22).getTime(),lastConnectedAt:new Date(2026,11,25,10,37,48).getTime()});
+  expect(connectionDetails(c.connection.value).split('\n')).toEqual([
+    '请求延迟：30 ms · 30 KB/s',
+    '通信链路：WebRTC · P2P 直连 · DTLS 加密 · 1ms',
+    '通信协议：v1 · 兼容 · 0.1.29-alpha.8',
+    '最近心跳：10:51:22',
+    '最近建连：10:37:48',
+  ]);
+  c.connection.update({path:{kind:'p2p'}});
+  await c.readJson('/workspace/task');
+  expect(connectionDetails(c.connection.value).split('\n').slice(0,2)).toEqual([
+    '请求延迟：0 ms','通信链路：WebRTC · P2P 直连 · DTLS 加密',
+  ]);
 });
 test('a disconnected read falls back once while preserving its scope and caller signal',async () => {
   const c = client(async () => {throw new TransportError('closed');}), signal = new AbortController().signal;
@@ -253,16 +273,15 @@ test('connection details keep request and event paths distinct and preserve a bo
   const state = new ConnectionState('cloud');
   state.update({rtc:'connected',events:{state:'online',path:'relay'},path:selectedRtcPath(stats({remote:'relay'}))});
   state.failure(new TransportError('timeout'),'读取请求');
-  expect(connectionDetails(state.value)).toContain('数据链路：WebRTC · TURN 中继 · DTLS 加密');
+  expect(connectionDetails(state.value)).toContain('数据链路：WebRTC · TURN 中继 · DTLS 加密 · 48ms');
   expect(connectionDetails(state.value)).toContain('消息链路：已连接 · 云端转发');
-  expect(connectionDetails(state.value)).toContain('48 ms');
   expect(connectionDetails(state.value)).toContain('云端转发 · HTTPS / WSS · TLS 加密');
   expect(connectionDetails(state.value)).not.toMatch(/通信链路：|ICE 路径：|WebRTC：已连接|传输协议：|UDP|TCP|请求路径：|实时更新：/);
   state.update({path:undefined});
   expect(connectionDetails(state.value)).toContain('正在确认路径');
-  expect(connectionDetails(state.value)).not.toContain('点对点直连');
+  expect(connectionDetails(state.value)).not.toContain('P2P 直连');
   state.update({events:{state:'online',path:'webrtc'},path:selectedRtcPath(stats())});
-  expect(connectionDetails(state.value)).toContain('通信链路：WebRTC · 点对点直连 · DTLS 加密');
+  expect(connectionDetails(state.value)).toContain('通信链路：WebRTC · P2P 直连 · DTLS 加密 · 48ms');
   expect(connectionDetails(state.value)).not.toMatch(/数据链路：|消息链路：|UDP|TCP/);
   state.update({events:{state:'reconnecting',path:'webrtc'}});
   expect(connectionDetails(state.value)).toContain('消息链路：正在重连');

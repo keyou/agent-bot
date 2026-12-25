@@ -435,10 +435,10 @@ try {
     await network.click();
     const tooltip = page.locator('.workspace-tooltip[data-connection]:not([hidden])');
     await tooltip.waitFor();
-    await page.waitForFunction(() => document.querySelector('.workspace-tooltip[data-connection]')?.textContent.includes('往返延迟：'));
+    await page.waitForFunction(() => /通信链路：WebRTC · (P2P 直连|TURN 中继) · DTLS 加密/.test(document.querySelector('.workspace-tooltip[data-connection]')?.textContent));
     const detail = await tooltip.innerText();
-    assert.match(detail,/WebRTC · (点对点直连|TURN 中继)/);
-    assert.match(detail,/通信链路：WebRTC · (点对点直连|TURN 中继) · DTLS 加密/);
+    assert.match(detail,/请求延迟：\d+ ms · [\d.<]+ KB\/s/);
+    assert.doesNotMatch(detail,/往返延迟：|最近请求延迟：/);
     assert.match(detail,/通信协议：v1 · 兼容/);
     assert.doesNotMatch(detail,/通信链路：已连接| · 本机 |数据链路：|消息链路：|请求路径：|实时更新：|UDP|TCP|ICE 路径：|WebRTC：已连接|传输协议：/);
     assert.match(detail,/最近心跳：/);

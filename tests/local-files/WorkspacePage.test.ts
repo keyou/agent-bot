@@ -2326,7 +2326,7 @@ test("Workspace network icon tracks late heartbeats, recovery and disconnection 
     await vi.advanceTimersByTimeAsync(207);
     expect(tip.textContent).toBe(initial);
     await vi.advanceTimersByTimeAsync(1);
-    expect(tip.textContent).toContain("最近请求延迟：42 ms");
+    expect(tip.textContent).toContain("请求延迟：42 ms");
     await vi.advanceTimersByTimeAsync(1349);
     expect(button.dataset.bars).toBe("4");
     await vi.advanceTimersByTimeAsync(1);
@@ -2341,7 +2341,7 @@ test("Workspace network icon tracks late heartbeats, recovery and disconnection 
       await stream.emit("heartbeat");
       expect(button.dataset.bars).toBe(bars);
       expect(button.dataset.tooltip).toContain(quality);
-      expect(details()).toContain("最近请求延迟："+ms+" ms");
+      expect(details()).toContain("请求延迟："+ms+" ms");
     }
     await vi.advanceTimersByTimeAsync(15_500);
     await stream.emit("heartbeat");

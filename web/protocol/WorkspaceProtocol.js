@@ -31,8 +31,12 @@ export class WorkspaceProtocol {
     });
     if (result.response.ok && !options.signal?.aborted && !this.closed) {
       const serverMs = result.data?.serverMs;
+      const elapsed = now() - started;
+      // Content-Length is the encoded body size; don't re-encode JSON just for the tooltip.
+      const bytes = Number(result.response.headers?.get?.('content-length'));
       this.transport.connection.update({lastRequest:{
-        ms:Math.max(0,Math.round(now()-started)), at:Date.now(),
+        ms:Math.max(0,Math.round(elapsed)), at:Date.now(),
+        bytesPerSecond:Number.isSafeInteger(bytes) && bytes > 0 && elapsed > 0 ? bytes * 1000 / elapsed : undefined,
         serverMs:Number.isFinite(serverMs) ? serverMs : undefined,
       }});
     }
