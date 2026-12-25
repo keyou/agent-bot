@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.11] - 2026-12-25
+
 - `agentbot task file` now returns the Feishu message ID and supports `--json`. After a Workspace turn, it sends only to a single unambiguous Feishu binding and no longer reports success without a receipt.
 - Inspect Codex and TraeX subagent instructions, tools, file changes and replies in expandable rows under the parent task. Search results open the matching row.
 - Ignore automatic TraeX background notifications after a task finishes so they no longer produce extra progress cards or replies.
