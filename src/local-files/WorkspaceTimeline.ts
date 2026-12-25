@@ -2,10 +2,11 @@ import type { ToolStatus } from "../runtime/types.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
 import { toolTimestamp } from "../utils/toolTimestamp.js";
 import { previewToolHeading, type PreviewToolHeading } from "./ToolCommandDisplay.js";
+import type { ExternalSession } from "./WorkspaceAppServerSessions.js";
 
 export type WorkspaceActivity = { id: string } & (
   | { kind: "assistant" | "user" | "system" | "reasoning"; text: string | null; images: unknown; startedAt?: number | null }
-  | { kind: "tool"; heading: PreviewToolHeading; toolKind: string | null; status: ToolStatus; startedAt?: number | null; completedAt?: number | null }
+  | { kind: "tool"; heading: PreviewToolHeading; toolKind: string | null; status: ToolStatus; startedAt?: number | null; completedAt?: number | null; spawnedThreads?: string[] | null }
 );
 export interface WorkspaceReasoning {
   id: string;
@@ -22,7 +23,7 @@ export function recordedWorkspaceTimeline(state: TurnViewState) {
     const { tool } = activity;
     const heading = previewToolHeading(tool, "命令");
     return { id, kind, heading: { ...heading, title: heading.title.slice(0, 240) }, toolKind: tool.kind ?? null,
-      status: tool.status, startedAt: tool.startedAt, completedAt: tool.completedAt };
+      status: tool.status, startedAt: tool.startedAt, completedAt: tool.completedAt, spawnedThreads: tool.spawnedThreads };
   });
   const reasoning = (state.reasoningItems ?? []).map((item): WorkspaceReasoning => ({
     id: item.itemId, after: item.afterActivityId ?? null,
@@ -39,6 +40,58 @@ interface ExecutionGroup {
 }
 type WorkspaceMessage = { id: string; kind: "assistant" | "user" | "system"; text: string | null; images: unknown; startedAt?: number | null };
 type ThinkingSummary = { title?: string; detail?: string };
+
+interface SubagentRow {
+  kind: "subagent";
+  id: string;
+  title: string;
+  status: "running" | "failed" | "unknown";
+  startedAt?: number;
+}
+
+// Older journals have no receiver IDs. Only consider children of this exact
+// thread, created during this turn (thread/list timestamps have second precision).
+function subagentPositions(activities: WorkspaceActivity[], children: ExternalSession[], start?: number, end?: number) {
+  const positions = new Map<number, { rows: SubagentRow[]; replace: boolean }>();
+  if (!children.length) return positions;
+  const dispatched = new Map<string, number>();
+  const legacy = new Map<number, string>();
+  for (const [i, item] of activities.entries()) {
+    if (item.kind !== "tool" || item.toolKind !== "subagent" || item.status === "failed") continue;
+    if (item.spawnedThreads?.length) {
+      for (const id of item.spawnedThreads) dispatched.set(id, i);
+    } else if (item.heading.title.startsWith("派发子代理")) legacy.set(i, item.heading.title);
+  }
+  const ordered = [...children].sort((a,b) => a.createdAt.localeCompare(b.createdAt));
+  for (const child of ordered) {
+    const at = Date.parse(child.createdAt);
+    let index = dispatched.get(child.remoteSessionId) ?? -1;
+    if (index < 0) {
+      if (!start || !at || at < Math.floor(start / 1000) * 1000 || end && at > end) continue;
+      const label = child.subagent?.nickname;
+      for (const [i, title] of legacy) {
+        if (title === "派发子代理" && index < 0) index = i;
+        if ((label && title.endsWith(label)) || title.endsWith(child.remoteSessionId.slice(-8))) {
+          index = i;
+          break;
+        }
+      }
+      if (index >= 0) legacy.delete(index);
+      else if (!end && !activities.some(item => item.id.startsWith("subagents:"))) continue;
+    }
+    const replace = index >= 0;
+    if (!replace) {
+      index = activities.findIndex(item => item.id.startsWith("subagents:") || (item.startedAt ?? 0) > at);
+      if (index < 0) index = activities.length;
+    }
+    const group = positions.get(index) ?? { rows: [], replace };
+    group.rows.push({ kind: "subagent", id: child.localSessionId,
+      title: child.subagent?.nickname || "子代理", startedAt: at || undefined,
+      status: child.status === "running" || child.status === "failed" ? child.status : "unknown" });
+    positions.set(index, group);
+  }
+  return positions;
+}
 
 const reasoningPart = /^reasoning:(.+):(\d+)$/u;
 const isNativeReasoning = (activity: WorkspaceActivity) => activity.kind === "reasoning" && !activity.id.startsWith("commentary:");
@@ -95,9 +148,11 @@ function reasoningUpdates(activities: WorkspaceActivity[], saved: WorkspaceReaso
 /** Visible messages split execution stretches; native summary sections update the title in arrival order. */
 export function workspaceTimeline(
   activities: WorkspaceActivity[], saved: WorkspaceReasoning[], answer?: string | null, showThinking = false,
+  children: ExternalSession[] = [], startedAt?: number, completedAt?: number,
 ) {
   const reasoningAt = reasoningUpdates(activities, saved);
-  const rows: Array<ExecutionGroup | WorkspaceMessage | { kind: "reasoning"; id: string; title: string; detail?: string }> = [];
+  const childrenAt = subagentPositions(activities, children, startedAt, completedAt);
+  const rows: Array<ExecutionGroup | WorkspaceMessage | SubagentRow | { kind: "reasoning"; id: string; title: string; detail?: string }> = [];
   let group: ExecutionGroup | undefined, title: string | undefined, thinking: ThinkingSummary | undefined;
   for (let index = 0; index <= activities.length; index++) {
     const next = reasoningAt.get(index);
@@ -106,7 +161,14 @@ export function workspaceTimeline(
       if (next.title) { title = next.title; if (group) group.title = title; }
     }
     const activity = activities[index];
+    const spawned = childrenAt.get(index);
+    if (spawned) {
+      rows.push(...spawned.rows);
+      group = title = undefined; thinking = undefined;
+      if (spawned.replace) continue;
+    }
     if (!activity) break;
+    if (childrenAt.size && activity.id.startsWith("subagents:")) continue;
     if (isNativeReasoning(activity)) continue;
     if (activity.kind === "tool") {
       if (!group) {

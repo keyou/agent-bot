@@ -1,4 +1,4 @@
-import { createElement, ListChevronsDownUp, ListChevronsUpDown } from "lucide";
+import { Bot, createElement, ListChevronsDownUp, ListChevronsUpDown } from "lucide";
 import { richHtml } from "../web/rendering/rich-content.js";
 import { highlightRecordedPatch } from "../src/rendering/Diff.js";
 import { workspaceClient } from "../web/client/WorkspaceClient.js";
@@ -802,6 +802,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.clearChatMotion();
       this.setRemovedHistory();
       this.timelineObserver?.disconnect(); this.turnVisibility?.disconnect(); this.turnVisibilityEvents?.abort();
+      this.subagentVisibility?.disconnect();
       this.planEvents?.abort();
       this.composerModelCatalog?.controller.abort();
       this.closeSettingsMenu(); this.resetImageDrafts(); this.resetOutboxes(); this.clearImageInteractions();
@@ -2171,12 +2172,49 @@ import { measureSwitch } from "./workspace-performance.js";
       return '';
     }
     matchPreview(match) {
-      return match ? (match.row === 'answer' ? '回答：' : '提问：')+match.excerpt : '';
+      return match ? (match.subagents ? '子代理 · ' : '')+(match.row === 'answer' ? '回答：' : '提问：')+match.excerpt : '';
     }
     chooseResult(item,inputTime) {
       const match = item.match;
+      if (match?.subagents?.length) return this.chooseSubagentResult(item.id,match,inputTime);
       if (!match?.turn) return this.choose(item.id,{inputTime});
       return this.choose(item.id,{inputTime,position:{chat:{turn:match.turn,offset:0,target:{row:match.row,offset:0}}}});
+    }
+    async chooseSubagentResult(task,match,inputTime) {
+      const position = {chat:{turn:match.parentTurn,offset:0,target:{row:'activity:'+match.subagents[0],offset:0}}};
+      await this.choose(task,{inputTime,position});
+      const generation = this.generation;
+      const current = () => this.task?.id === task && this.generation === generation && !this.disposed;
+      let entries = this.turnNodes, parent;
+      for (const id of match.subagents) {
+        const find = () => [...entries.values()].find(entry => entry.rows.has('activity:'+id));
+        let entry = find();
+        while (!entry && current() && (parent ? !parent.more.hidden : this.more)) {
+          const size = entries.size;
+          if (parent) await this.loadSubagent(parent,parent.first);
+          else await this.loadOlder();
+          if (size === entries.size) break;
+          entry = find();
+        }
+        if (!entry || !current()) return;
+        if (!parent) this.revealChatTurn(entry.node);
+        parent = entry.rows.get('activity:'+id);
+        parent.node.open = true;
+        parent.summary.scrollIntoView({block:'nearest'});
+        await this.loadSubagent(parent);
+        entries = parent.entries;
+      }
+      while (current() && !entries.has(match.turn) && !parent.more.hidden) {
+        const first = parent.first;
+        await this.loadSubagent(parent,first);
+        if (first === parent.first) break;
+      }
+      if (!current()) return;
+      const target = entries.get(match.turn)?.rows.get(match.row)?.node;
+      if (!target) return;
+      if (target.localName === 'details') target.open = true;
+      this.pendingPosition = this.restoredPosition = undefined;
+      target.scrollIntoView({block:'center'});
     }
     taskButton(item,view) {
       const node = button('',event => this.chooseResult(item,event?.timeStamp),'session-task'), title = make('span','session-task-title');
@@ -2441,7 +2479,7 @@ import { measureSwitch } from "./workspace-performance.js";
           this.pet?.life?.locationChanged();
           this.setPlanOpen(false); this.updatePlan(data.plan);
           this.setRemovedHistory();
-          this.turns = [...data.turns]; this.more = data.more; this.turnVisibility?.disconnect(); this.turnNodes.clear(); this.timeline.replaceChildren();
+          this.turns = [...data.turns]; this.more = data.more; this.turnVisibility?.disconnect(); this.subagentVisibility?.disconnect(); this.turnNodes.clear(); this.timeline.replaceChildren();
           this.setRemovedHistory(data.removedHistory);
           this.clearChatImageHandoffs();
           this.older.disabled = false; this.older.textContent = '加载更早的对话';
@@ -2782,6 +2820,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.older = button('加载更早的对话',() => this.loadOlder(),'session-more session-older'); this.older.hidden = true;
       this.setRemovedHistory();
       this.timeline = make('div','session-timeline'); this.turnNodes = new Map();
+      this.subagentVisibility?.disconnect(); this.subagentVisibility = undefined;
       this.turnVisibility?.disconnect(); this.turnVisibility = undefined; this.turnVisibilityEvents?.abort();
       if ('onbeforematch' in this.timeline && typeof IntersectionObserver === 'function') {
         const timeline = this.timeline, {signal} = this.turnVisibilityEvents = new AbortController();
@@ -3933,19 +3972,26 @@ import { measureSwitch } from "./workspace-performance.js";
       meta.hidden = true; node.append(content);
       return {node,content,meta,rows:new Map()};
     }
-    renderTurn(turn,op,steers,live = false) {
-      let entry = this.turnNodes.get(turn.id);
+    renderTurn(turn,op,steers,live = false,child) {
+      const entries = child?.entries ?? this.turnNodes;
+      let entry = entries.get(turn.id);
       if (!entry) {
-        const outgoing = turn.removed ? undefined : this.outboxRows.get(turn.promptRequestId);
+        const outgoing = child || turn.removed ? undefined : this.outboxRows.get(turn.promptRequestId);
         entry = outgoing?.meta ? outgoing : this.createTurnEntry(true);
-        entry.node.dataset.turn = turn.id; this.turnNodes.set(turn.id,entry);
-        if (!turn.removed) this.turnVisibility?.observe(entry.node);
+        entries.set(turn.id,entry);
+        if (child) {
+          entry.node.className = 'session-subagent-turn';
+          entry.node.dataset.childTurn = turn.id;
+        } else {
+          entry.node.dataset.turn = turn.id;
+          if (!turn.removed) this.turnVisibility?.observe(entry.node);
+        }
       }
       const error = op?.error, closed = this.task.status === 'closed';
-      const editable = !this.task.external && !this.task.ephemeral && !closed && !turn.removed && Boolean(this.head);
-      const active = !closed && turn.id === this.head && !turn.final && (turn.status === 'starting' || turn.status === 'running' || turn.status === 'tool_running');
+      const editable = !child && !this.task.external && !this.task.ephemeral && !closed && !turn.removed && Boolean(this.head);
+      const active = !child && !closed && turn.id === this.head && !turn.final && (turn.status === 'starting' || turn.status === 'running' || turn.status === 'tool_running');
       const steerState = steers && JSON.stringify(steers.map(([id,message]) => [id,message.error,message.stale,message.accepted,message.restored]));
-      const forkSource = this.task.forkSource?.turn === turn.id ? this.task.forkSource : undefined;
+      const forkSource = !child && this.task.forkSource?.turn === turn.id ? this.task.forkSource : undefined;
       if (entry.turn === turn && entry.error === error && entry.closed === closed && entry.active === active && entry.steerState === steerState && entry.editable === editable && entry.forkSource === forkSource) return entry.node;
       const signature = JSON.stringify([turn,error,closed,active,steerState,editable,forkSource]);
       Object.assign(entry,{turn,error,closed,active,steerState,editable,forkSource});
@@ -3967,6 +4013,15 @@ import { measureSwitch } from "./workspace-performance.js";
         rows.set(key,old?.signature === signature ? old : {signature,node:build()});
       };
       const message = (key, role, text, images, answer, note, outgoing, files, request, startedAt, quotes, editText, messageId) => {
+        if (child && role === 'user') {
+          place(key,[text,images],() => {
+            const prompt = this.disclosure('session-tool session-subagent-prompt',key === 'prompt' ? '任务指令' : '追加指令');
+            this.setExecutionIcon(prompt,'think');
+            prompt.body.append(this.messageNode(role,text,images?.map(src => src && workspaceClient.resource(src))));
+            return prompt.node;
+          });
+          return;
+        }
         const previous = entry.rows.get(key) ?? this.outboxRows.get(request)?.rows.get('prompt');
         startedAt ??= previous?.startedAt;
         const edit = editable && !outgoing?.error && editText !== undefined
@@ -4014,7 +4069,10 @@ import { measureSwitch } from "./workspace-performance.js";
       for (const item of turn.timeline) {
         if (active && item.kind === 'system' && item.id === turn.modelQueue?.id) continue;
         const key = item.kind === 'user' && item.requestId ? 'steer:'+item.requestId : 'activity:'+item.id;
-        if (item.kind === 'execution') {
+        if (item.kind === 'subagent') {
+          if (!child?.path.includes(item.id)) rows.set(key,this.subagentGroup(turn,item,entry.rows.get(key),child));
+        }
+        else if (item.kind === 'execution') {
           const exact = entry.rows.get(key);
           const old = exact && !usedGroups.has(exact) ? exact
             : item.tools.map(tool => groupsByTool.get(tool.id)).find(group => group && !usedGroups.has(group));
@@ -4052,7 +4110,7 @@ import { measureSwitch } from "./workspace-performance.js";
       if (turn.status === 'waiting_for_approval' && turn.approval)
         place('approval',turn.approval,() => this.approvalNode(turn));
       const answerActions = Boolean(turn.final && turn.answerExport);
-      if (answerActions || turn.completedAt != null || turn.durationMs != null || turn.usage?.length) {
+      if (!child && (answerActions || turn.completedAt != null || turn.durationMs != null || turn.usage?.length)) {
         place('answer-actions',[turn.status,turn.previewUrl,closed,answerActions,turn.removed],
           () => this.answerActions(turn,closed,answerActions));
         const actions = rows.get('answer-actions');
@@ -4786,6 +4844,126 @@ import { measureSwitch } from "./workspace-performance.js";
       }
       return row;
     }
+    subagentGroup(turn,item,existing,parent) {
+      if (existing) {
+        setText(existing.label,item.title);
+        existing.active = activeTurn(turn.status);
+        return existing;
+      }
+      const group = this.disclosure('session-execution session-subagent',item.title);
+      const {node,summary,body} = group;
+      node.dataset.subagent = item.id;
+      const icon = createElement(Bot,{width:14,height:14,'stroke-width':1.8,'aria-hidden':'true'});
+      icon.classList.add('session-tool-icon');
+      summary.prepend(icon);
+      summary.title = '子代理 · '+item.title;
+      group.entries = new Map();
+      group.path = [...(parent?.path ?? []),item.id];
+      group.active = activeTurn(turn.status);
+      group.item = item;
+      group.more = button('加载更早的执行记录',() => this.loadSubagent(group,group.first),'session-more');
+      group.more.hidden = true;
+      group.note = make('div','session-muted');
+      group.content = make('div','session-subagent-content');
+      body.append(group.more,group.content,group.note);
+      this.subagentBadge(group,item);
+      const storageKey = 'agentbot-workspace-open-subagents';
+      const saved = () => {
+        const ids = read(storageKey,[],'sessionStorage');
+        return new Set(Array.isArray(ids) ? ids : []);
+      };
+      node.open = saved().has(item.id);
+      node.ontoggle = () => {
+        const ids = saved();
+        if (node.open) ids.add(item.id); else ids.delete(item.id);
+        save(storageKey,[...ids].slice(-100),'sessionStorage');
+        if (node.open && group.visible !== false) void this.loadSubagent(group);
+        else if (group.loadingFull) group.controller?.abort();
+      };
+      // Don't issue a thread read for every offscreen turn in a long history.
+      if (typeof IntersectionObserver === 'function') {
+        this.subagentVisibility ??= new IntersectionObserver(entries => {
+          for (const {target,isIntersecting} of entries) {
+            const row = target.subagentGroup;
+            row.visible = isIntersecting;
+            if (isIntersecting && !row.loaded) void this.loadSubagent(row);
+            if (!isIntersecting) { clearTimeout(row.timer); row.loaded = false; }
+          }
+        },{root:this.body});
+        node.subagentGroup = group;
+        this.subagentVisibility.observe(node);
+      } else queueMicrotask(() => this.loadSubagent(group));
+      return group;
+    }
+    subagentBadge(group,progress) {
+      const state = progress.status || group.item.status;
+      group.state = state;
+      const end = progress.completedAt ?? (state === 'running' ? Date.now() : undefined);
+      const elapsed = end && group.item.startedAt && end >= group.item.startedAt
+        ? executionClock(Math.floor((end-group.item.startedAt)/1000)) : '';
+      group.badge.dataset.status = state;
+      setText(group.badge,[status(state),group.count && group.count+' 项工具',elapsed].filter(Boolean).join(' · '));
+    }
+    loadSubagent(group,before) {
+      if (group.loadingFull && group.node.open && !before && !group.controller.signal.aborted) return group.pending;
+      return group.pending = this.fetchSubagent(group,before);
+    }
+    async fetchSubagent(group,before) {
+      const {node,item,summary,entries} = group, full = node.open;
+      if (!node.isConnected || this.disposed) return;
+      clearTimeout(group.timer);
+      group.controller?.abort();
+      const controller = group.controller = new AbortController();
+      const current = () => !controller.signal.aborted && node.isConnected && this.body.contains(node);
+      group.loadingFull = full;
+      group.more.disabled = true;
+      if (full && !entries.size) setText(group.note,'正在读取…');
+      try {
+        const data = await this.fetch('/subagent',{params:{task:item.id,before,summary:full ? undefined : 1},signal:controller.signal});
+        if (!current()) return;
+        group.loaded = group.visible !== false;
+        if (!full) {
+          this.subagentBadge(group,data);
+          return;
+        }
+        this.keepExecutionTitle(summary,() => {
+          group.note.replaceChildren();
+          const turns = data.turns;
+          const latest = turns.at(-1);
+          if (!group.first || before) {
+            group.first = turns[0]?.id;
+            group.more.hidden = !data.more;
+          }
+          const newNodes = [];
+          for (const turn of turns) {
+            const child = this.renderTurn({...turn,childTask:item.id},undefined,undefined,false,group);
+            if (!child.parentNode) newNodes.push(child);
+          }
+          if (before) group.content.prepend(...newNodes);
+          else group.content.append(...newNodes);
+          if (!entries.size) setText(group.note,'暂无执行记录');
+          group.count = group.more.hidden && [...entries.values()].reduce((count,{turn}) =>
+            count + turn.timeline.reduce((n,row) => n+(row.tools?.length || 0),0),0);
+          if (!before && latest) this.subagentBadge(group,latest);
+        });
+      } catch (error) {
+        if (current() && full) group.note.replaceChildren(make('span','session-error',error.message),
+          button('重试',() => this.loadSubagent(group,before),'session-quiet'));
+      } finally {
+        if (group.controller === controller) {
+          group.loadingFull = false;
+          group.more.disabled = false;
+          if (node.isConnected && group.visible !== false && (group.active || group.state === 'running')) {
+            const refresh = () => {
+              if (!node.isConnected || this.disposed || group.visible === false) return;
+              if (document.hidden) group.timer = setTimeout(refresh,2500);
+              else void this.loadSubagent(group);
+            };
+            group.timer = setTimeout(refresh,2500);
+          }
+        }
+      }
+    }
     executionGroup(turn,item,existing,visibleTools) {
       let group = existing;
       if (!group) {
@@ -4822,14 +5000,14 @@ import { measureSwitch } from "./workspace-performance.js";
       row.label.textContent = tool.title?.replace(/\s+/gu,' ').trim() || '工具';
       row.label.classList.toggle('session-tool-command-title',tool.command === true);
       row.badge.textContent = tool.status === 'completed' ? '' : status(tool.status); row.badge.dataset.status = tool.status;
-      row.request = {route:'/tool',params:{turn:turn.id,tool:tool.id},tool,revision:`${turn.id}:${tool.status}:${tool.completedAt}:${tool.status === 'running' ? turn.status : ''}`};
+      row.request = {route:'/tool',params:{...(turn.childTask && {task:turn.childTask}),turn:turn.id,tool:tool.id},tool,revision:`${turn.id}:${tool.status}:${tool.completedAt}:${tool.status === 'running' ? turn.status : ''}`};
       return row;
     }
     executionOverview(turn,existing) {
       const row = existing || this.disclosure('session-execution','文件变更');
       this.setExecutionIcon(row,'file_change');
       setText(row.badge,turn.fileChangeCount ? ` · ${turn.fileChangeCount}` : '');
-      row.request = {route:'/detail',params:{turn:turn.id},revision:turn.detailRevision || turn.status};
+      row.request = {route:'/detail',params:{...(turn.childTask && {task:turn.childTask}),turn:turn.id},revision:turn.detailRevision || turn.status};
       row.node.ontoggle = () => { if (row.node.open) void this.loadExecution(row.body,row.request); };
       if (row.node.open) void this.loadExecution(row.body,row.request);
       return row;
@@ -4897,7 +5075,7 @@ import { measureSwitch } from "./workspace-performance.js";
           numberChatCode(code,true);
           patch.append(code); preview.append(patch);
           if (tool && file.patchId) {
-            const ref = JSON.stringify([tool.turn,tool.tool,file.patchId]);
+            const ref = JSON.stringify([tool.turn,tool.tool,file.patchId,...(tool.task ? [tool.task] : [])]);
             const open = iconButton('在 Tab 中打开本次修改','M14 3h7v7M21 3l-8 8m7 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h6','session-tool-patch-open',
               () => this.app.openChatFile(file.entry || file.name,'diff',undefined,file.source,file.original,ref));
             preview.append(open);

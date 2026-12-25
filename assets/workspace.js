@@ -177,7 +177,7 @@ import { measureResize } from "./workspace-performance.js";
     if (!appBase || !fileKind(kind) || typeof value !== 'string' || value.length > 4096) throw new Error('补丁标识无效。');
     const ref = JSON.parse(value);
     const id = part => typeof part === 'string' && part.length > 0 && part.length <= 200 && !/[\x00-\x1f\x7f]/u.test(part);
-    if (!Array.isArray(ref) || ref.length !== 3 || !id(ref[0]) || !id(ref[1])
+    if (!Array.isArray(ref) || !(ref.length === 3 || ref.length === 4 && /^app_[a-f0-9]{64}$/u.test(ref[3])) || !id(ref[0]) || !id(ref[1])
       || typeof ref[2] !== 'string' || !/^[a-f0-9]{32}$/u.test(ref[2])) throw new Error('补丁标识无效。');
     return JSON.stringify(ref);
   };
@@ -5675,21 +5675,27 @@ import { measureResize } from "./workspace-performance.js";
       });
     }
     openNew() { this.openFile(instanceId(),'new'); }
-    ensureLaunchTab(openList) {
-      if (this.tabs.size) return;
+    ensureLaunchTab(openList,restore = true) {
+      if (this.tabs.size) {
+        if (restore && !this.tabs.has(this.activeKey)) {
+          const key = this.recentTabs.findLast(key => this.tabs.has(key));
+          this.showTab(this.tabs.get(key) ?? [...this.tabs.values()].at(-1));
+        }
+        return;
+      }
       const key = instanceId(), tab = this.tabView(key,key,'new');
       tab.automaticLaunch = true;
       this.showTab(tab);
       if (openList) this.showList();
     }
     previewLaunchTab() {
-      if (this.tabs.size || !(appBase || this.fileApi)) return;
-      const view = this.dataset.view;
+      if (this.tabs.has(this.activeKey) || !(appBase || this.fileApi)) return;
+      const view = this.dataset.view, retained = this.tabs.size > 0, recentTabs = this.recentTabs;
       this.ensureLaunchTab();
       const key = this.activeKey;
       return () => {
-        this.tabs.delete(key); this.closeViews(key);
-        this.recentTabs = this.recentTabs.filter(current => current !== key);
+        if (!retained) { this.tabs.delete(key); this.closeViews(key); }
+        this.recentTabs = recentTabs;
         this.dataset.view = view; this.restoreTab(null); this.syncFrames();
       };
     }
@@ -7310,8 +7316,8 @@ import { measureResize } from "./workspace-performance.js";
     }
     resizeTabs() { this.resizePinnedTabs(); this.scrollTabs(this.rememberTabsScroll()); }
     loadRecordedDiff(tab,signal) {
-      const [turn,tool,patch] = JSON.parse(tab.patch);
-      return this.closest('agentbot-workspace').sessions.fetch('/tool',{params:{task:this.taskId,turn,tool,patch},signal});
+      const [turn,tool,patch,child] = JSON.parse(tab.patch);
+      return this.closest('agentbot-workspace').sessions.fetch('/tool',{params:{task:child ?? this.taskId,turn,tool,patch},signal});
     }
     previewParams(tab,line) {
       const baseline = this.previewBaseline(tab);
@@ -8318,7 +8324,7 @@ import { measureResize } from "./workspace-performance.js";
     }
     ensureFileLaunchTab(openList) {
       const visible = window.innerWidth > 950 ? !this.panelCollapsed('files') : this.dataset.pane === 'files';
-      if (visible && (appBase || this.filesPanel.fileApi)) this.filesPanel.ensureLaunchTab(openList);
+      if (visible && (appBase || this.filesPanel.fileApi)) this.filesPanel.ensureLaunchTab(openList,!this.restoring);
     }
     createFilesPanel(taskId, fileApi, projectRoot) {
       const files = document.createElement('workspace-files');

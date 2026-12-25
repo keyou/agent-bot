@@ -411,6 +411,66 @@ test("Workspace merges all App Server pages by Agent and thread, opens external 
   expect(f.store.getTurnSnapshot("new")).toBeUndefined();
 });
 
+test("Workspace folds each child into the dispatch in its parent, loading child turns and tools only on demand", async () => {
+  const start = Math.floor(Date.now()/1000)-100;
+  const child = (id:string, parentThreadId:string, nickname:string) => ({
+    id, subagent:{parentThreadId,nickname}, cwd:"/external", source:"subAgent", status:"active" as const, createdAt:start+2, updatedAt:start+70,
+  });
+  const listRemoteSessions = async () => ({ sessions: [child("second","task-a-remote","测试"),child("first","task-a-remote","检查"),
+    child("nested","first","复核")] });
+  const readRemoteHistoryPage = vi.fn(async () => ({ turns: [
+    {turnId:"next", status:"completed" as const, startedAt:(start+60)*1000, finalResponse:"done", items:[]},
+    {turnId:"first", status:"completed" as const, startedAt:(start+2)*1000, completedAt:(start+55)*1000, finalResponse:"",
+      items:[{kind:"message" as const,role:"user" as const,id:"question",text:"details"},
+        {kind:"tool" as const,tool:{id:"tool",kind:"command",title:"git status",status:"completed" as const,output:"clean"}}]},
+  ] }));
+  const f = await fixture({ appServers:new Map([["test-agent",{listRemoteSessions, readRemoteHistoryPage,
+    readSubagentProgress:async () => ({status:"running" as const})}]]) });
+  const state = f.turn("task-a","parent",undefined,"completed",start*1000);
+  state.completedAt = (start+90)*1000;
+  state.activities = [
+    {id:"spawn",kind:"tool",tool:{id:"spawn",kind:"subagent",title:"派发子代理",status:"completed",spawnedThreads:["first"]}},
+    {id:"other",kind:"tool",tool:{id:"other",kind:"subagent",title:"派发子代理 · 测试",status:"completed"}},
+    {id:"subagents:parent",kind:"assistant",text:"已派发 2 个子代理"},
+  ];
+  f.store.saveTurnSnapshot("parent","task-a",state);
+  await f.login();
+  const data = await (await f.get("/task?task=task-a")).json();
+  const rows = data.turns[0].timeline;
+  expect(rows).toMatchObject([{kind:"subagent",title:"检查"},{kind:"subagent",title:"测试"}]);
+  const childId = rows[0].id;
+  expect(JSON.stringify(await (await f.get("/tasks?recent=all")).json())).not.toContain(childId);
+  expect((await f.get("/task?task="+childId)).status).toBe(404);
+  expect((await f.get("/chat-access?task="+childId)).status).toBe(409);
+  expect((await f.get("/subagent?task=task-a")).status).toBe(404);
+  expect(await (await f.get("/subagent?summary=1&task="+childId)).json()).toMatchObject({status:"running"});
+  expect(readRemoteHistoryPage).not.toHaveBeenCalled();
+  const page = await (await f.get("/subagent?task="+childId)).json();
+  expect(page.turns).toMatchObject([{id:"first",prompt:"details",timeline:[{kind:"execution"},{kind:"subagent",title:"复核"}]},
+    {id:"next",timeline:[]}]);
+  expect(await (await f.get("/tool?task="+childId+"&turn=first&tool=tool")).json()).toMatchObject({output:"clean"});
+  expect(f.store.getSession(childId)).toBeUndefined();
+});
+
+test("a newly dispatched child can appear between catalogue refreshes without re-enumerating threads", async () => {
+  const listRemoteSessions = vi.fn(async () => ({sessions:[]}));
+  const readRemoteSession = vi.fn(async (id:string) => ({id,source:"subAgent",cwd:"/demo",status:"active" as const,
+    subagent:{parentThreadId:id === "child" ? "task-a-remote" : "different-parent",nickname:"运行测试"}}));
+  const f = await fixture({appServers:new Map([["test-agent",{listRemoteSessions,readRemoteSession}]])});
+  await f.login();
+  await f.get("/tasks");
+  const state = f.turn("task-a","active",undefined,"running");
+  state.activities = [{id:"dispatch",kind:"tool",tool:{id:"dispatch",kind:"subagent",status:"completed",
+    title:"派发子代理",spawnedThreads:["child","unrelated"]}}];
+  f.store.saveTurnSnapshot("active","task-a",state);
+  await vi.waitFor(async () => {
+    const {turns} = await (await f.get("/task?task=task-a")).json();
+    expect(turns[0].timeline).toMatchObject([{kind:"subagent",title:"运行测试",status:"running"}]);
+  });
+  expect(listRemoteSessions).toHaveBeenCalledTimes(1);
+  expect(readRemoteSession.mock.calls).toEqual([["child","metadata"],["unrelated","metadata"]]);
+});
+
 test("external Codex answers open linked files outside the project without taking over the thread", async () => {
   const remote = { id: "desktop-links", cwd: "", source: "vscode", status: "active" as const };
   let answer = "";
@@ -3985,6 +4045,22 @@ test("keeps the task Prompt preview across standalone TraeX notifications", asyn
       turn: { id: "next-user-turn", status: "running" } } });
   } finally { await reader.cancel(); }
 }, 10_000);
+
+test("a child message hit points to the parent task and the original launch turn", async () => {
+  const now = Math.floor(Date.now()/1000);
+  const listRemoteSessions = async () => ({sessions:[{id:"child",subagent:{parentThreadId:"task-a-remote",nickname:"检查"},
+    source:"subAgent",cwd:"/demo",status:"idle" as const,createdAt:now-3,updatedAt:now}]});
+  const readRemoteHistoryPage = async (id:string) => ({turns:id === "child"
+    ? [{turnId:"child-turn",status:"completed" as const,finalResponse:"unique_check",items:[]}] : []});
+  const f = await fixture({index:true,appServers:new Map([["test-agent",{listRemoteSessions,readRemoteHistoryPage}]])});
+  f.turn("task-a","launch",undefined,"completed",(now-5)*1000);
+  f.turn("task-a","later","launch","completed",now*1000);
+  await f.login();
+  await vi.waitFor(async () => {
+    const result = await (await f.get("/tasks?view=search&answers=1&q=unique_check")).json();
+    expect(result.items).toMatchObject([{id:"task-a",match:{turn:"child-turn",parentTurn:"launch",subagents:[expect.stringMatching(/^app_/)]}}]);
+  });
+});
 
 test("indexed task search includes every matching external message and only names for inactive tasks", async () => {
   const listRemoteSessions = async () => ({ sessions: [{ id:"ext", title:"Imported", source:"cli", cwd:"/demo",

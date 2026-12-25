@@ -923,6 +923,14 @@ button.session-fork-title:hover{text-decoration:underline;text-underline-offset:
 .session-execution>summary,.session-execution .session-tool-file-patch>summary{width:fit-content;max-width:100%}
 .session-execution>summary{grid-template-columns:var(--tool-group-gutter) minmax(0,max-content) max-content;padding-inline:0}
 .session-execution[data-execution-group]>.session-execution-body{padding-inline-start:0}
+.session-subagent>.session-execution-body{margin-inline-start:6.5px;padding:4px 0 4px 12px;border-inline-start:1px solid var(--line);color:var(--text)}
+.session-subagent .session-subagent .session-subagent>.session-execution-body{margin-inline-start:0;padding-inline-start:0;border:0}
+.session-subagent-content{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.session-subagent-turn+.session-subagent-turn{border-top:1px solid var(--line);padding-top:8px}
+.session-subagent-turn>.session-turn-content{gap:6px}
+.session-subagent-prompt{color:var(--muted)}
+.session-subagent-prompt>summary{width:fit-content;max-width:100%;padding-inline-start:0}
+.session-subagent-prompt>.session-execution-body{color:var(--text)}
 .session-execution-title-viewport{position:relative;justify-self:start;max-width:100%;overflow:hidden}
 .session-execution-title-viewport>span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .session-execution-title-outgoing{position:absolute;inset:0 0 auto;pointer-events:none;user-select:none}

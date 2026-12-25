@@ -8068,6 +8068,45 @@ test("keeps the posted message and visible chat nodes through turn promotion and
   } finally { finish?.(json({status:'accepted'})); f.document.body.replaceChildren(); }
 });
 
+test("subagents use an inline bot disclosure with a text status and lazy child tools", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/tasks") return {groups:[]};
+    if (url.pathname === base+"/task") return {
+      task:{id:"task-a",title:"Parent",project:{name:"project",root:"/project"},workspace},
+      turns:[{id:"parent",status:"completed",timeline:[{id:"app_child",kind:"subagent",title:"检查窄屏显示",status:"unknown",startedAt:1000}]}],
+    };
+    if (url.pathname === base+"/subagent") return url.searchParams.has("summary") ? {status:"completed",completedAt:7000} : {
+      turns:[{id:"child",status:"completed",prompt:"check my layout",completedAt:7000,answer:{html:"<p>Verified</p>"},final:true,answerExport:true,
+        timeline:[{id:"tools:test",kind:"execution",title:"检查页面",tools:[{id:"read",kind:"command",title:"git diff",status:"completed"}]}]}],
+    };
+    if (url.pathname === base+"/tool") return {command:"git diff",output:"No changes"};
+    return {entries:[],total:0,page:0,totalPages:1};
+  }}),"/project",undefined,base);
+  try {
+    const {document} = f;
+    await vi.waitFor(() => expect(document.querySelector("[data-subagent]")).not.toBeNull());
+    const group = document.querySelector<HTMLDetailsElement>("[data-subagent]")!;
+    expect(group.open).toBeFalsy();
+    expect(group.querySelectorAll("summary svg")).toHaveLength(1);
+    expect(group.querySelector(".session-dot,.session-subagent-turn")).toBeNull();
+    const open = (element:HTMLDetailsElement) => {
+      element.open = true;
+      element.dispatchEvent(new document.defaultView!.Event("toggle"));
+    };
+    open(group);
+    await vi.waitFor(() => expect(group.querySelector("[data-tool=read]")).not.toBeNull());
+    expect(group.querySelector("summary")?.textContent).toContain("已完成 · 1 项工具 · 00:06");
+    expect(group.querySelector<HTMLDetailsElement>(".session-subagent-prompt")?.open).toBeFalsy();
+    expect(group.querySelector("[data-turn],.session-answer-actions")).toBeNull();
+    open(group.querySelector<HTMLDetailsElement>("[data-execution-group]")!);
+    open(group.querySelector<HTMLDetailsElement>("[data-tool=read]")!);
+    await vi.waitFor(() => expect(group.textContent).toContain("No changes"));
+    expect(f.fetcher.mock.calls.find(([url]) => url.pathname === base+"/tool")?.[0].searchParams.get("task")).toBe("app_child");
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("uses tool kind icons and keeps quiet error labels and timing inside expanded tool logs", async () => {
   const base = '/workspace-app', workspace = 'http://localhost/workspace/token?path=/project';
   const command = 'git status\n  --short', output = 'First line\n  indented line', error = 'Check input';
@@ -12418,6 +12457,123 @@ test.each([[390,844],[850,430]])("prepares an empty file pane before swiping it 
     expect(f.history.length).toBe(historyLength+1);
     expect(f.history.state?.route).toMatchObject({pane:"files",view:"content",tab:{kind:"new"}});
     expect(f.history.pushState.mock.calls.at(-1)?.[0].index).toBe((initialState?.index ?? 0)+1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each([false,true])("restores a projectless HTML preview after browser Back and another swipe (reduced motion: %s)", async reducedMotion => {
+  const base = "/workspace-app", directory = {id:"a".repeat(32),name:"outputs",path:"/outputs"};
+  const task = {id:"projectless",title:"HTML preview",project:{id:"",name:"无项目"},directories:[directory],directoryPanel:{tabs:[],active:null,directories:[directory]}};
+  const f = client(null,"",`http://localhost${base}?task=projectless&pane=chat`,async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task") return {task,turns:[]};
+    if (url.pathname === base+"/directory") return {html:'<iframe class="html-preview" src="http://localhost/report.html" sandbox="allow-scripts"></iframe>'};
+    return {groups:[],entries:[],total:0,page:0,totalPages:1};
+  }}),"",undefined,base,undefined,true,undefined,390);
+  try {
+    const {document} = f, window = document.defaultView!;
+    const app = document.querySelector<HTMLElement>("agentbot-workspace")! as HTMLElement & {openChatFile(path:string,kind:string,hash:undefined,source:string):void};
+    await vi.waitFor(() => expect(app.dataset.hasTask).toBe("true"));
+    const files = app.querySelector<HTMLElement>('workspace-files:not([hidden])')! as HTMLElement & {
+      tabs:Map<string,{htmlFrame?:HTMLIFrameElement}>;views:Map<string,unknown>;recentTabs:string[];activeKey?:string;controllers:Set<AbortController>;
+    };
+    const chat = app.querySelector<HTMLElement>("workspace-chat")!;
+    await vi.waitFor(() => expect(files.controllers.size).toBe(0));
+    expect(files.dataset.view).toBe("list");
+    app.openChatFile("report.html","file",undefined,directory.id);
+    await vi.waitFor(() => expect(files.querySelector("iframe.html-preview")).not.toBeNull());
+    const key = files.activeKey!, tab = files.tabs.get(key)!, preview = files.querySelector("iframe.html-preview");
+    expect(app.dataset.pane).toBe("files");
+    expect(files.dataset.view).toBe("content");
+    f.history.back();
+    expect(app.dataset.pane).toBe("chat");
+    expect(files.dataset.view).toBe("list");
+    expect(files.activeKey).toBeUndefined();
+    expect(files.tabs.get(key)).toBe(tab);
+    window.dispatchEvent(new window.Event("beforeunload"));
+    const initialUrl = f.location.href, state = structuredClone(f.history.state), historyLength = f.history.length;
+    const recent = [...files.recentTabs], requests = f.fetcher.mock.calls.length;
+    const frame = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+    const finishes:Array<() => void> = [];
+    const animate = () => {
+      let finish!:() => void, reject!:() => void;
+      const finished = new Promise<void>((resolve,fail) => { finish = resolve; reject = fail; });
+      finishes.push(finish);
+      return {finished,cancel:reject};
+    };
+    for (const panel of [chat,files]) Object.defineProperty(panel,"animate",{value:animate});
+    Object.defineProperty(window,"matchMedia",{value:(query:string) => ({matches:query === "(pointer: coarse)" || reducedMotion && query === "(prefers-reduced-motion: reduce)"}),configurable:true});
+    const touch = (type:string,x:number,timeStamp = 1000) => {
+      const point = {identifier:1,clientX:x,clientY:150}, ended = type === "touchend" || type === "touchcancel";
+      const event = Object.assign(new window.Event(type,{bubbles:true,cancelable:true}),{touches:ended ? [] : [point],changedTouches:[point]});
+      Object.defineProperty(event,"timeStamp",{value:timeStamp}); chat.dispatchEvent(event);
+    };
+    const finish = async () => { finishes.splice(0).forEach(resolve => resolve()); await frame(); };
+    for (const cancellation of ["touchcancel","short"]) {
+      touch("touchstart",260); touch("touchmove",240);
+      if (!reducedMotion) {
+        expect(files.dataset.paneSwipePanel).toBe("incoming");
+        expect(files.dataset.view).toBe("content");
+        expect(files.activeKey).toBe(key);
+        expect(files.querySelector("iframe.html-preview")).toBe(preview);
+      }
+      window.dispatchEvent(new window.Event("beforeunload"));
+      expect(f.history.state).toEqual(state);
+      if (cancellation === "touchcancel") touch("touchcancel",240);
+      else { touch("touchend",236,1400); await finish(); }
+      expect(app.dataset.pane).toBe("chat");
+      expect(app.dataset.paneSwipe).toBeUndefined();
+      expect(files.dataset.view).toBe("list");
+      expect(files.activeKey).toBeUndefined();
+      expect(files.tabs.size).toBe(1);
+      expect(files.tabs.get(key)).toBe(tab);
+      expect(files.views.has(key)).toBe(true);
+      expect(files.recentTabs).toEqual(recent);
+      expect(f.history.state).toEqual(state);
+      expect(f.location.href).toBe(initialUrl);
+      expect(f.history.length).toBe(historyLength);
+    }
+    touch("touchstart",260); touch("touchmove",160); touch("touchend",80,1400); await finish();
+    expect(app.dataset.pane).toBe("files");
+    expect(files.dataset.view).toBe("content");
+    expect(files.activeKey).toBe(key);
+    expect(files.tabs.size).toBe(1);
+    expect(files.querySelector("iframe.html-preview")).toBe(preview);
+    expect(f.history.state?.route).toMatchObject({pane:"files",view:"content",tab:{path:"report.html",source:directory.id}});
+    expect(f.history.length).toBe(historyLength);
+    expect(f.fetcher.mock.calls).toHaveLength(requests);
+    f.history.back();
+    expect(app.dataset.pane).toBe("chat"); expect(files.activeKey).toBeUndefined();
+    f.history.forward();
+    expect(app.dataset.pane).toBe("files"); expect(files.activeKey).toBe(key);
+    expect(files.querySelector("iframe.html-preview")).toBe(preview);
+    f.history.back();
+    app.querySelector<HTMLButtonElement>('.workspace-nav [data-pane="files"]')!.click();
+    expect(files.activeKey).toBe(key); expect(files.dataset.view).toBe("content");
+    expect(files.tabs.size).toBe(1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
+test.each(["recent","stale","missing"])("restores retained tabs using %s visit order when reentering Files", async order => {
+  const f = client(null,"","http://localhost/workspace/token?path=/project&pane=chat",undefined,"/project",undefined,undefined,undefined,true,undefined,390);
+  try {
+    const files = f.files as typeof f.files & {openFile(path:string,kind:string):void;selectTab(key:string):void;tabs:Map<string,{path:string}>;recentTabs:string[];activeKey?:string};
+    await vi.waitFor(() => expect(files.controllers.size).toBe(0));
+    files.openFile("one.ts","file");
+    await vi.waitFor(() => expect(files.controllers.size).toBe(0));
+    const first = files.activeKey!;
+    files.openFile("two.ts","file");
+    await vi.waitFor(() => expect(files.controllers.size).toBe(0));
+    const second = files.activeKey!;
+    files.selectTab(first);
+    f.history.go(-3);
+    expect(files.activeKey).toBeUndefined();
+    expect(files.tabs.size).toBe(2);
+    if (order === "stale") files.recentTabs.push("closed-tab");
+    if (order === "missing") files.recentTabs = [];
+    f.document.querySelector<HTMLButtonElement>('.workspace-nav [data-pane="files"]')!.click();
+    expect(files.activeKey).toBe(order === "missing" ? second : first);
+    expect(files.dataset.view).toBe("content");
+    expect(files.tabs.size).toBe(2);
   } finally { f.document.body.replaceChildren(); }
 });
 

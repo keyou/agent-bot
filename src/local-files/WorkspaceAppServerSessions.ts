@@ -6,10 +6,11 @@ import type { SessionRecord, StateStore } from "../state/StateStore.js";
 import { createTurnViewState, hydrateTurnViewState } from "../presentation/TurnStateReducer.js";
 import { decodeMarkdownTextEntities } from "../presentation/MarkdownText.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
+import type { WorkspaceActivity } from "./WorkspaceTimeline.js";
 
 export type WorkspaceAppServer = Pick<AgentRuntime, "listRemoteSessions" | "readRemoteHistoryPage" | "readRemoteTurn"
-  | "readRemoteSession" | "readRemoteLatestUserPrompt" | "getAgentFamily">;
-export type ExternalSession = SessionRecord & { remoteSessionId: string; external: true; rolloutPath?: string };
+  | "readRemoteSession" | "readSubagentProgress" | "readRemoteLatestUserPrompt" | "getAgentFamily">;
+export type ExternalSession = SessionRecord & { remoteSessionId: string; external: true; rolloutPath?: string; subagent?: RemoteSessionSummary["subagent"] };
 type LatestPrompt = { value?: string; expires: number; pending?: Promise<void> };
 type Catalogue = {
   agent: string;
@@ -33,7 +34,7 @@ function externalSessionId(agentName: string, remoteSessionId: string): string {
 function externalSession(agentName: string, remote: RemoteSessionSummary, archived: boolean): ExternalSession {
   return {
     external: true, localSessionId: externalSessionId(agentName, remote.id), remoteSessionId: remote.id, contextKey: "", runtimeKind: "codex",
-    agentName, cwd: remote.cwd, title: remote.title || remote.preview || remote.id, rolloutPath: remote.rolloutPath,
+    agentName, cwd: remote.cwd, title: remote.title || remote.preview || remote.id, rolloutPath: remote.rolloutPath, subagent: remote.subagent,
     modelProvider: remote.modelProvider, model: remote.model, modelBackendVariant: remote.modelBackendVariant, reasoningEffort: remote.reasoningEffort, permissionMode: remote.permissionMode,
     createdAt: timestamp(remote.createdAt), updatedAt: timestamp(remote.recencyAt ?? remote.updatedAt ?? remote.createdAt),
     status: archived ? "closed" : remote.status === "active" ? "running" : remote.status === "error" ? "failed" : "ready",
@@ -44,6 +45,8 @@ function externalSession(agentName: string, remote: RemoteSessionSummary, archiv
 // never registers a local task, subscribes to a writer, or changes a chat binding.
 export class WorkspaceAppServerSessions {
   private readonly catalogues = new Map<boolean, Catalogue[]>();
+  private readonly children = new Map<string, Map<string, ExternalSession>>();
+  private readonly discoveries = new Map<string, number>();
   private readonly cursors = new Map<string, { cursor: string; before?: string }>();
   private readonly repairing = new Map<string, Promise<boolean>>();
   private readonly details = new Map<string, TurnViewState>();
@@ -56,6 +59,8 @@ export class WorkspaceAppServerSessions {
   close() {
     this.closed = true;
     this.catalogues.clear();
+    this.children.clear();
+    this.discoveries.clear();
     this.cursors.clear();
     this.details.clear();
   }
@@ -93,7 +98,14 @@ export class WorkspaceAppServerSessions {
     const changed = failed !== list.failed || rows.size !== list.rows.size
       || [...rows].some(([id, row]) => JSON.stringify(row) !== JSON.stringify(list.rows.get(id)));
     list.rows = rows;
-    if (changed && !this.closed) this.changed();
+    if (changed && !this.closed) {
+      this.children.clear();
+      for (const lists of this.catalogues.values()) for (const catalogue of lists) {
+        for (const row of catalogue.rows.values()) this.indexChild(row);
+      }
+      for (const [id, expires] of this.discoveries) if (expires <= Date.now()) this.discoveries.delete(id);
+      this.changed();
+    }
   }
 
   private refresh(archived: boolean) {
@@ -149,6 +161,51 @@ export class WorkspaceAppServerSessions {
     return this.get(externalSessionId(agentName, remoteSessionId));
   }
 
+  private indexChild(row: ExternalSession) {
+    if (!row.subagent) return;
+    const key = externalSessionId(row.agentName, row.subagent.parentThreadId);
+    const children = this.children.get(key) ?? new Map<string, ExternalSession>();
+    children.set(row.remoteSessionId, row);
+    this.children.set(key, children);
+  }
+
+  private async discoverChild(list: Catalogue, parent: string, id: string) {
+    const runtime = this.servers.get(list.agent);
+    if (!runtime?.readRemoteSession) return;
+    try {
+      const summary = await runtime.readRemoteSession(id, "metadata");
+      if (this.closed || summary.id !== id || summary.subagent?.parentThreadId !== parent) return;
+      const row = externalSession(list.agent, summary, false);
+      if (list.rows.has(row.localSessionId)) return;
+      list.rows.set(row.localSessionId, row);
+      this.indexChild(row);
+    } catch (error) {
+      this.logger.warn({ error, agentName: list.agent }, "Could not read newly dispatched Workspace subagent.");
+    }
+  }
+
+  async childrenFor(task: SessionRecord, activities: WorkspaceActivity[], initial: boolean) {
+    if (!task.remoteSessionId || !this.servers.has(task.agentName)) return [];
+    const key = externalSessionId(task.agentName, task.remoteSessionId);
+    const dispatches = activities.filter(item => item.id.startsWith("subagents:") || item.kind === "tool" && item.toolKind === "subagent");
+    if (dispatches.length) {
+      const list = this.refresh(false).find(list => list.agent === task.agentName);
+      if (initial && list && !list.expires) await list.pending;
+      // During a live turn only look up newly dispatched IDs. Never block the
+      // shared tail event loop on a thread read or reload the entire catalogue.
+      if (list && !list.pending) for (const item of dispatches) {
+        if (item.kind !== "tool" || item.status !== "completed") continue;
+        for (const id of item.spawnedThreads ?? []) {
+          const child = externalSessionId(task.agentName, id);
+          if (list.rows.has(child) || (this.discoveries.get(child) ?? 0) > Date.now()) continue;
+          this.discoveries.set(child, Date.now() + 10_000);
+          void this.discoverChild(list, task.remoteSessionId, id);
+        }
+      }
+    }
+    return Array.from(this.children.get(key)?.values() ?? []);
+  }
+
   async resolve(id: string) {
     if (!id.startsWith("app_")) return;
     const cached = this.get(id);
@@ -161,7 +218,8 @@ export class WorkspaceAppServerSessions {
   }
 
   supportsChat(task: SessionRecord) {
-    return Boolean(task.remoteSessionId && task.status !== "closed" && supportsWorkspaceChat(this.servers.get(task.agentName)));
+    return Boolean(task.remoteSessionId && task.status !== "closed" && !("subagent" in task && task.subagent)
+      && supportsWorkspaceChat(this.servers.get(task.agentName)));
   }
 
   latestPrompt(task: ExternalSession) {

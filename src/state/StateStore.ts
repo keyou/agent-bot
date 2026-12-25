@@ -1632,6 +1632,13 @@ export class StateStore {
       { remote: string; anchor: string | null } | undefined;
   }
 
+  workspaceTurnAt(localSessionId: string, timestamp: number): string | undefined {
+    return this.db.prepare(`SELECT turn_id FROM turn_snapshots WHERE local_session_id = ?
+      AND coalesce(json_extract(snapshot_json, '$.startedAt'), 0) <= ?
+      ORDER BY coalesce(json_extract(snapshot_json, '$.startedAt'), 0) DESC, updated_at DESC LIMIT 1`)
+      .pluck().get(localSessionId, timestamp) as string | undefined;
+  }
+
   workspaceTurnPage(localSessionId: string, head: string | undefined, before?: string, limit = 20): {
     ids: string[]; more: boolean; beforeMissing: boolean;
   } {
@@ -1945,12 +1952,13 @@ export class StateStore {
       json_extract(snapshot_json, '$.continuedToTurnId') AS continuedToTurnId,
       coalesce(json_extract(snapshot_json, '$.activitiesTruncated'), 0) AS compact,
       (SELECT json_group_array(json_object('kind', kind, 'id', id, 'text', body, 'images', json(images),
-          'heading', json(heading), 'toolKind', toolKind, 'status', status, 'startedAt', activityStart, 'completedAt', toolEnd) ORDER BY ordinal) FROM (
+          'heading', json(heading), 'toolKind', toolKind, 'spawnedThreads', json(spawnedThreads), 'status', status, 'startedAt', activityStart, 'completedAt', toolEnd) ORDER BY ordinal) FROM (
         SELECT key AS ordinal, json_extract(value, '$.kind') AS kind, json_extract(value, '$.id') AS id,
           json_extract(value, '$.text') AS body, value -> '$.localImagePaths' AS images,
           CASE WHEN json_extract(value, '$.kind') = 'tool' THEN workspace_tool_heading(json_extract(value, '$.tool.title'),
             json_extract(value, '$.tool.kind'), json_extract(value, '$.tool.command')) END AS heading,
           json_extract(value, '$.tool.kind') AS toolKind, json_extract(value, '$.tool.status') AS status,
+          json_extract(value, '$.tool.spawnedThreads') AS spawnedThreads,
           coalesce(json_extract(value, '$.tool.startedAt'), json_extract(value, '$.startedAt')) AS activityStart,
           json_extract(value, '$.tool.completedAt') AS toolEnd
         FROM json_each(snapshot_json, '$.activities'))) AS activities,

@@ -419,7 +419,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       this.searchIndex = new WorkspaceConversationIndex(this.options.searchIndexPath, this.options.store, async () => {
         const { rows, syncing, failed } = await this.external.list(false);
         const { all, alias } = this.mergeTasks(rows, false, true);
-        return { incomplete: syncing || failed.length > 0, tasks: all.map(task => ({
+        return { incomplete: syncing || failed.length > 0, tasks: [...all,...rows.filter(row => row.subagent)].map(task => ({
           task, external: isExternal(task), path: alias(task)?.rolloutPath, runtime: this.options.appServers?.get(task.agentName),
         })) };
       }, this.options.logger);
@@ -1010,6 +1010,18 @@ export class WorkspaceSessions implements LocalFileViewerService {
       if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
       this.json(response, 200, page); return;
     }
+    if (route === "/subagent" && request.method === "GET") {
+      const child = await this.external.resolve(parse(id, url.searchParams.get("task")));
+      if (!child?.subagent) throw new RequestError(404, "子代理记录已不可用。");
+      const before = parse(id.optional(), url.searchParams.get("before") ?? undefined);
+      const anchor = parse(id.optional(), url.searchParams.get("anchor") ?? undefined);
+      const data = url.searchParams.get("summary") === "1"
+        ? await this.options.appServers?.get(child.agentName)?.readSubagentProgress?.(child.remoteSessionId)
+        : await this.externalTurns(child, before, anchor, () => response.destroyed);
+      if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+      this.json(response, 200, data ?? {});
+      return;
+    }
     if (route === "/task" && request.method === "GET") {
       const started = performance.now();
       const task = await this.conversationTask(parse(id, url.searchParams.get("task")));
@@ -1549,7 +1561,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private async conversationTask(key: string) {
     const local = this.options.store.getSession(key);
     if (local && this.readOnlyHistory(local)) return local;
-    return this.viewTask(key);
+    const task = await this.viewTask(key);
+    if (isExternal(task) && task.subagent) throw new RequestError(404, "请在父任务中查看子代理。");
+    return task;
   }
   private async viewTask(key: string): Promise<SessionRecord> {
     if (key.startsWith("app_") && this.options.store.getSession(key)) return this.task(key);
@@ -1807,6 +1821,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const known = new Set(rows.length ? this.stores.flatMap(store => store.listReplacedResetThreads().map(threadKey)) : []);
     for (const task of local) {
       if (task.remoteSessionId) known.add(threadKey(task));
+      if (remote.get(threadKey(task))?.subagent) continue;
       if ((task.status === "closed") !== archived) continue;
       const activity = searching ? remote.get(threadKey(task))?.updatedAt : undefined;
       all.push(activity && activity > task.updatedAt ? { ...task, updatedAt: activity } : task);
@@ -1814,7 +1829,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     // A reset can move an adopted task to a new thread while its original
     // thread is still present in the catalogue under the same Workspace ID.
     const adopted = new Set(local.filter(task => task.localSessionId.startsWith("app_")).map(task => task.localSessionId));
-    for (const [key, row] of remote) if (!known.has(key) && !adopted.has(row.localSessionId)) all.push(row);
+    for (const [key, row] of remote) if (!row.subagent && !known.has(key) && !adopted.has(row.localSessionId)) all.push(row);
     if (rows.length) all.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.createdAt.localeCompare(a.createdAt));
     return { all, alias: (task: SessionRecord) => remote.get(threadKey(task)) };
   }
@@ -1836,7 +1851,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
     }
     const candidates = (search || palette) && archived ? [] : all.filter(task =>
       (project === null || this.project(task).id === project) && (since === undefined || Date.parse(task.updatedAt) >= since));
-    const messages = new Map<string, WorkspaceMessageMatch[]>();
+    type SearchMatch = WorkspaceMessageMatch & { subagents?: string[]; parentTurn?: string };
+    const messages = new Map<string, SearchMatch[]>();
     const metadata = new Set<string>();
     if (search) for (const task of candidates) {
       const alternate = alias(task);
@@ -1902,14 +1918,43 @@ export class WorkspaceSessions implements LocalFileViewerService {
       };
       update();
       const include = (row: string) => row === "answer" ? answers : prompts;
-      const receive = (id: string, match: WorkspaceMessageMatch) => {
+      const active = candidates.filter(task => searchableConversation(task, now));
+      const children = new Map<string,{ root: SessionRecord; path: string[]; first: ExternalSession }>();
+      if (this.searchIndex) {
+        const parents = new Map(active.filter(task => task.remoteSessionId)
+          .map(task => [JSON.stringify([task.agentName, task.remoteSessionId]), task]));
+        for (const child of rows) {
+          if (!child.subagent || !searchableConversation(child, now)) continue;
+          let first = child;
+          const path: string[] = [];
+          while (first.subagent && !path.includes(first.localSessionId)) {
+            path.unshift(first.localSessionId);
+            const parentId = first.subagent.parentThreadId;
+            const root = parents.get(JSON.stringify([child.agentName, parentId]));
+            if (root) {
+              children.set(child.localSessionId, { root, path, first });
+              active.push(child);
+              break;
+            }
+            const parent = this.external.getByRemoteId(child.agentName, parentId);
+            if (!parent) break;
+            first = parent;
+          }
+        }
+      }
+      const receive = (id: string, match: SearchMatch) => {
         if (!include(match.row)) return;
+        const child = children.get(id);
+        if (child) {
+          id = child.root.localSessionId;
+          match = { ...match, subagents: child.path, parentTurn: isExternal(child.root) ? undefined
+            : this.backend(child.root).store.workspaceTurnAt(id, Date.parse(child.first.createdAt) + 999) };
+        }
         let hits = messages.get(id);
         if (!hits) messages.set(id, hits = []);
         hits.push(match);
         update();
       };
-      const active = candidates.filter(task => searchableConversation(task, now));
       await this.searchIndex?.search(active, search, receive, cancelled, include);
       const localTasks = active.filter(task => !isExternal(task) && (!this.searchIndex || isTemporaryWorkspaceTask(task.localSessionId)));
       let index = 0;
@@ -2003,14 +2048,20 @@ export class WorkspaceSessions implements LocalFileViewerService {
     return page;
   }
   private async externalHistory(task: ExternalSession, origin: string, before?: string, anchor?: string, abandoned?: () => boolean) {
-    const page = await this.externalPage(task, before, anchor, abandoned);
-    const head = page.turns[0];
+    const history = await this.externalTurns(task, before, anchor, abandoned);
     const project = this.project(task);
     return {
       task: { ...this.describeTaskRow(task), workspace: project.root && this.viewer.createWorkspaceUrl(project.root, origin),
         directories: [], directoryPanel: this.describeDirectoryPanel(task.localSessionId), queuedPrompts: [] },
+      ...history,
+    };
+  }
+  private async externalTurns(task: ExternalSession, before?: string, anchor?: string, abandoned?: () => boolean) {
+    const page = await this.externalPage(task, before, anchor, abandoned);
+    const head = page.turns[0];
+    return {
       head: head?.turnId, headStatus: head?.status, plan: head?.plan ?? [], more: page.more,
-      turns: page.turns.reverse().map(state => {
+      turns: await Promise.all(page.turns.reverse().map(async state => {
         const answer = state.finalResponse || state.assistantText;
         const { activities, reasoning } = recordedWorkspaceTimeline(state);
         const changes = workspaceFileSummary(state, task.cwd);
@@ -2020,10 +2071,11 @@ export class WorkspaceSessions implements LocalFileViewerService {
           promptImages: this.attachments(task, state.promptImagePaths),
           answer: answer ? this.render(task, answer) : undefined, final: Boolean(state.finalResponse),
           answerExport: Boolean(state.finalResponse), workspaceOnly: true, error: state.error,
-          timeline: this.renderTimeline(task, workspaceTimeline(activities, reasoning, answer), task.localSessionId, false),
+          timeline: this.renderTimeline(task, workspaceTimeline(activities, reasoning, answer, false,
+            await this.external.childrenFor(task, activities, true), state.startedAt, state.completedAt), task.localSessionId, false),
           hasDetails: Boolean(changes.length), fileChangeCount: changes.length || undefined,
         };
-      }),
+      })),
     };
   }
   private describeForkSource(task: SessionRecord) {
@@ -2221,7 +2273,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
         : row.promptImages ? JSON.parse(row.promptImages) : undefined),
       answer: answer ? this.render(task, answer) : undefined, final: Boolean(answer && (finalAnswer || row.status === "completed")),
       answerExport: Boolean(finalAnswer), previewUrl: finalAnswer && !isTemporaryWorkspaceTask(task.localSessionId) ? this.viewer.createTurnPreviewUrl(turnId) : undefined,
-      timeline: this.renderTimeline(task, workspaceTimeline(activities, reasoning, answer, current && activeTaskStatuses.has(row.status)),
+      timeline: this.renderTimeline(task, workspaceTimeline(activities, reasoning, answer, current && activeTaskStatuses.has(row.status),
+        await this.external.childrenFor(task, activities, hydrate), startedAt, completedAt),
         row.ownerTask, terminal && !row.taskNotification, imported),
       hasDetails: changeCount > 0, fileChangeCount: changeCount || undefined,
       detailRevision: changeSummary && changeCount ? hash(changeSummary) : undefined,
@@ -2235,7 +2288,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private renderTimeline(task: SessionRecord, timeline: ReturnType<typeof workspaceTimeline>, ownerTask: string, editable: boolean,
     imported = isExternal(task)) {
     return timeline.map((item) => {
-      if (item.kind === "execution") return item;
+      if (item.kind === "execution" || item.kind === "subagent") return item;
       if (item.kind === "reasoning") return { id: item.id, kind: item.kind, title: item.title,
         detail: item.detail ? this.render(task, item.detail, true) : undefined };
       const requestId = !isExternal(task) && item.kind === "user" && item.id.startsWith("steer:workspace:") ? item.id.slice("steer:workspace:".length) : undefined;
