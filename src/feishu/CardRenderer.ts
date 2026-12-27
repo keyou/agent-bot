@@ -183,6 +183,7 @@ export interface ExecutionSettingsCardView {
 export interface CardSection {
   title?: string;
   lines: string[];
+  englishContent?: string;
   collapsible?: boolean;
   elementId?: string;
 }
@@ -993,11 +994,14 @@ export class CardRenderer {
       : view.status === "cancelled" ? "已取消本版本自动更新，不再提醒。"
         : view.status === "preparing" ? "正在下载并校验更新；任务结束后自动安装并重启。"
           : view.status === "scheduled" ? "更新已就绪，等待任务和结果投递完成后自动重启。"
+            : view.status === "installing" ? "正在安装更新。"
             : view.status === "completed" ? "更新已完成。"
               : "自动更新未完成，当前版本继续运行。";
     const elements = [
       markdown(`**Agent Bot** ${inlineCode(view.currentVersion)} → ${inlineCode(view.version)}`),
-      markdown(`**本版更新**\n${truncateText(view.notes, 4_000)}`),
+      { ...markdown(`**本版更新**\n${truncateText(view.notes, 600)}`),
+        ...(view.englishNotes ? { i18n_content: { zh_cn: `**本版更新**\n${view.notes}`, en_us: `**What's new**\n${view.englishNotes}` } } : {}) },
+      markdown(`[完整更新日志](https://github.com/keyou/agent-bot/releases/tag/v${view.version})`),
       { tag: "hr" },
       markdown(status),
     ];
@@ -1542,7 +1546,9 @@ export class CardRenderer {
         elements.push(collapsiblePanel(section.title, [markdown(content)], { elementId: section.elementId }));
       } else {
         const heading = section.title ? `**${section.title}**\n` : "";
-        elements.push(markdown(`${heading}${content}`));
+        const block = markdown(`${heading}${content}`);
+        if (section.englishContent) block.i18n_content = { zh_cn: block.content, en_us: section.englishContent };
+        elements.push(block);
       }
     });
     if (actions.length > 0) elements.push({ tag: "hr" }, taskActionRow(actions));

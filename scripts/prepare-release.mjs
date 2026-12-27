@@ -69,6 +69,22 @@ function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
 }
 
+function releaseHighlights(section) {
+  const groups = section.split(/^### +/m).slice(1);
+  const bullets = (language, limit) => {
+    const group = groups.find(value => value.split("\n", 1)[0].trim() === language);
+    const lines = group?.trim().split("\n").slice(1).map(line => line.trim()).filter(Boolean) ?? [];
+    if (!lines.length || lines.length > 5 || new Set(lines).size !== lines.length ||
+        lines.some(line => !/^- \S/.test(line) || line.length > limit)) {
+      throw new Error(`CHANGELOG.md needs 1-5 short, distinct user-facing bullets under ### ${language}.`);
+    }
+    return lines;
+  };
+  const zh = bullets("中文", 70), en = bullets("English", 140);
+  if (zh.length !== en.length) throw new Error("Provide matching Chinese and English release highlights.");
+  return ["### 中文", "", ...zh, "", "### English", "", ...en].join("\n");
+}
+
 function prepareChangelog(contents, version, promotedAlphaVersion) {
   if (
     new RegExp(`^## \\[${escapeRegExp(version)}\\](?:\\s|$)`, "m").test(
@@ -90,9 +106,14 @@ function prepareChangelog(contents, version, promotedAlphaVersion) {
   nextHeader.lastIndex = sectionStart;
   const sectionEnd = nextHeader.exec(normalized)?.index ?? normalized.length;
   const pendingEntries = normalized.slice(sectionStart, sectionEnd).trim();
-  const entries = pendingEntries || (promotedAlphaVersion
-    ? `- Promote ${promotedAlphaVersion} to the stable release channel.`
-    : "");
+  let entries = pendingEntries;
+  if (entries) releaseHighlights(entries);
+  else if (promotedAlphaVersion) {
+    const source = normalized.split(/^## /m).find(section => section.startsWith(`[${promotedAlphaVersion}]`));
+    const highlights = source && /^### (中文|English)$/m.test(source) ? releaseHighlights(source) : "";
+    const promotion = `- Promote ${promotedAlphaVersion} to the stable release channel.`;
+    entries = highlights ? highlights + "\n\n### Technical\n\n" + promotion : promotion;
+  }
   if (!entries) {
     throw new Error("CHANGELOG.md has no Unreleased entries to publish.");
   }

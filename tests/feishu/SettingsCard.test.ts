@@ -111,6 +111,15 @@ describe("renderSettingsCard", () => {
     },
   );
 
+  test("shows the direct access policy beside the listener and flags unrestricted network access", () => {
+    const store = fixture(), view = store.read("services");
+    const card = renderSettingsCard(view, "chat_id:c1");
+    expect(nodes(card).find(node => node.name === "allowFrom")).toMatchObject({ default_value: "all" });
+    const changed = store.saveField("services", undefined, "host", view.fieldRevisions.host, "0.0.0.0");
+    expect(JSON.stringify(renderSettingsCard(changed, "chat_id:c1"))).toContain("免登录使用工作台和终端");
+    expect(JSON.stringify(card)).not.toContain("免登录使用工作台和终端");
+  });
+
   test("autosaves individual controls with only a separate safe restart button", () => {
     const card = renderSettingsCard(fixture().read(), "chat_id:c1");
     const all = nodes(card);

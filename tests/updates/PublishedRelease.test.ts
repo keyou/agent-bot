@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { extractReleaseNotes, readLatestStableVersion, readReleaseNotes, readPublishedReleases } from "../../src/updates/PublishedRelease.js";
+import { extractReleaseNotes, highlights, latestClientVersion, readLatestStableVersion, readReleaseNotes, readPublishedReleases } from "../../src/updates/PublishedRelease.js";
 
 vi.mock("node:fs/promises", () => ({ readFile: vi.fn() }));
 beforeEach(() => vi.mocked(readFile).mockResolvedValue(""));
@@ -83,15 +83,24 @@ describe("manual release choices", () => {
     const fetchMock = vi.fn(async (url: string) => {
       if (url.endsWith("/latest")) return new Response(JSON.stringify({ version: "0.1.24" }));
       if (url.endsWith("/alpha")) return new Response(JSON.stringify({ version: "0.1.25-alpha.3" }));
-      return new Response("## [0.1.25-alpha.3]\n- Alpha feature\n## [0.1.24]\n- Stable fix");
+      return new Response("## [0.1.25-alpha.3]\n### 中文\n- 新功能\n### English\n- Alpha feature\n## [0.1.24]\n### 中文\n- 问题修复\n### English\n- Stable fix");
     });
     vi.stubGlobal("fetch", fetchMock);
     await expect(readPublishedReleases()).resolves.toEqual([
-      { channel: "latest", version: "0.1.24", notes: "- Stable fix" },
-      { channel: "alpha", version: "0.1.25-alpha.3", notes: "- Alpha feature" },
+      { channel: "latest", version: "0.1.24", notes: "- 问题修复", englishNotes: "- Stable fix" },
+      { channel: "alpha", version: "0.1.25-alpha.3", notes: "- 新功能", englishNotes: "- Alpha feature" },
     ]);
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("/v0.1.25-alpha.3/CHANGELOG.md"), expect.any(Object));
+  });
+
+  test("selects the newest eligible channel, not a stale Alpha tag", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ latest: "1.0.1", alpha: "1.0.1-alpha.2" })));
+    await expect(latestClientVersion(true)).resolves.toBe("1.0.1");
+  });
+  test("keeps highlights ranked, bounded, localized and distinct across skipped releases", () => {
+    const notes = "## [1.0.2]\n### 中文\n- 甲\n- 乙\n### Technical\n- internal\n## [1.0.1]\n### 中文\n- 甲\n- 丙\n- 丁\n- 戊\n- 己";
+    expect(highlights(notes, "1.0.2", "1.0.0").notes).toBe("- 甲\n- 乙\n- 丙\n- 丁\n- 戊");
   });
 
   test("keeps a valid channel when the other fails and missing notes do not block explicit updates", async () => {

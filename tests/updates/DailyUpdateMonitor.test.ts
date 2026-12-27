@@ -124,16 +124,46 @@ describe("daily update scheduling", () => {
     expect(f.options.outbound.sendInteractiveCard).not.toHaveBeenCalled();
   });
 
-  test("does not check or update without a private notification recipient", async () => {
+  test("updates independently of a private notification recipient", async () => {
     const f = fixture();
     f.options.userOpenId.mockReturnValue(undefined);
     await f.start();
+    expect(f.monitor.snapshot().status).toBe("countdown");
     await vi.advanceTimersByTimeAsync(65_000);
+    expect(f.options.applyUpdate).toHaveBeenCalledOnce();
+    expect(f.options.outbound.sendInteractiveCard).not.toHaveBeenCalled();
+  });
+
+  test("manual Alpha checks work with automatic updates and Feishu disabled; only the offered version is installable", async () => {
+    const f = fixture();
+    const monitor = new DailyUpdateMonitor({ ...f.options, outbound: undefined, preferences: () => ({ enabled: false, alpha: true }) });
+    monitors.push(monitor);
+    f.options.readLatest.mockResolvedValue("0.1.23-alpha.1");
+    await monitor.start();
+    await vi.advanceTimersByTimeAsync(3000);
     expect(f.options.readLatest).not.toHaveBeenCalled();
+    monitor.requestCheck();
+    monitor.requestCheck();
+    await vi.advanceTimersByTimeAsync(65000);
+    expect(f.options.readLatest).toHaveBeenCalledExactlyOnceWith(true);
+    expect(monitor.snapshot()).toMatchObject({ status: "available", version: "0.1.23-alpha.1" });
+    expect(() => monitor.act("install", "0.1.23")).toThrow();
     expect(f.options.applyUpdate).not.toHaveBeenCalled();
-    f.options.userOpenId.mockReturnValue("ou_owner");
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(f.options.outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+    monitor.act("install", "0.1.23-alpha.1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.options.applyUpdate).toHaveBeenCalledExactlyOnceWith("0.1.23-alpha.1");
+  });
+
+  test("a slow Feishu acknowledgement does not reset Workspace cancellation", async () => {
+    const f = fixture();
+    let acknowledge!: (id: string) => void;
+    f.options.outbound.sendInteractiveCard.mockReturnValue(new Promise(resolve => { acknowledge = resolve; }));
+    await f.start();
+    f.monitor.act("cancel", "0.1.23");
+    acknowledge("om_update");
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(f.monitor.snapshot().status).toBe("cancelled");
+    expect(f.options.applyUpdate).not.toHaveBeenCalled();
   });
 });
 
@@ -276,13 +306,13 @@ describe("update notification and countdown", () => {
     expect(f.store.getUpdateNotice("0.1.23")?.status).toBe("failed");
   });
 
-  test("disarms the countdown when the configured private recipient changes", async () => {
+  test("does not grant a new recipient access to an old card or block installation", async () => {
     const f = fixture();
     await f.start();
     f.options.userOpenId.mockReturnValue("ou_replacement");
+    await expect(f.monitor.cancel(f.action())).rejects.toThrow("无权操作");
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(f.store.getUpdateNotice("0.1.23")?.status).toBe("cancelled");
-    expect(f.options.applyUpdate).not.toHaveBeenCalled();
+    expect(f.options.applyUpdate).toHaveBeenCalledOnce();
     expect(f.options.outbound.sendInteractiveCard).toHaveBeenCalledOnce();
   });
 
@@ -300,7 +330,7 @@ describe("update notification and countdown", () => {
     expect(f.options.applyUpdate).not.toHaveBeenCalled();
   });
 
-  test.each(["notes", "send", "unconfirmed", "refresh", "prepare"])("fails closed when %s fails", async (phase) => {
+  test.each(["notes", "send", "unconfirmed", "refresh", "prepare"])("does not require Feishu for updates (%s failure)", async (phase) => {
     const f = fixture();
     if (phase === "notes") f.options.readNotes.mockRejectedValue(new Error("no notes"));
     if (phase === "send") f.options.outbound.sendInteractiveCard.mockRejectedValue(new Error("delivery failed"));
@@ -311,9 +341,9 @@ describe("update notification and countdown", () => {
     await vi.advanceTimersByTimeAsync(65_000);
     await f.restart();
     await vi.advanceTimersByTimeAsync(65_000);
-    expect(f.options.applyUpdate).toHaveBeenCalledTimes(phase === "prepare" ? 1 : 0);
-    expect(f.options.outbound.sendInteractiveCard).toHaveBeenCalledTimes(phase === "notes" ? 0 : 1);
-    if (phase !== "notes") expect(f.store.getUpdateNotice("0.1.23")?.status).toBe("failed");
+    expect(f.options.applyUpdate).toHaveBeenCalledOnce();
+    expect(f.options.outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+    if (phase === "prepare") expect(f.store.getUpdateNotice("0.1.23")?.status).toBe("failed");
   });
 
   test("does not show a duplicate card when prior delivery acknowledgement was lost", async () => {
@@ -324,7 +354,7 @@ describe("update notification and countdown", () => {
     await f.restart();
     await vi.advanceTimersByTimeAsync(65_000);
     expect(f.options.outbound.sendInteractiveCard).toHaveBeenCalledOnce();
-    expect(f.options.applyUpdate).not.toHaveBeenCalled();
+    expect(f.options.applyUpdate).toHaveBeenCalledOnce();
   });
 
   test("recovers prepared updates without preparing twice and marks successful activation on the same card", async () => {
@@ -341,6 +371,22 @@ describe("update notification and countdown", () => {
     expect(f.store.getUpdateNotice("0.1.23")?.status).toBe("completed");
     expect(f.options.applyUpdate).toHaveBeenCalledOnce();
     expect(f.options.outbound.sendInteractiveCard).toHaveBeenCalledOnce();
+  });
+
+  test("waits for the detached installer's receipt and reports sanitized rollback details", async () => {
+    const f = fixture();
+    await f.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    const receipt = path.join(path.dirname(f.database), "result.json");
+    f.monitor.installing("0.1.23", receipt);
+    const restarted = await f.restart();
+    expect(restarted.snapshot().status).toBe("restarting");
+    fs.writeFileSync(receipt, JSON.stringify({ fromVersion: "0.1.22", toVersion: "0.1.23", status: "rolled-back", error: "ENOSPC token=secret-value" }));
+    await vi.advanceTimersByTimeAsync(2000);
+    await vi.waitFor(() => expect(restarted.snapshot().status).toBe("failed"));
+    expect(restarted.snapshot().error).toMatch(/已回滚.*ENOSPC/u);
+    expect(JSON.stringify(restarted.snapshot())).not.toContain("secret-value");
+    expect(restarted.snapshot()).not.toHaveProperty("resultPath");
   });
 
   test("stopping the service disarms the countdown", async () => {

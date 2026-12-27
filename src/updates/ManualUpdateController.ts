@@ -3,7 +3,7 @@ import type { Logger } from "pino";
 import { truncateText } from "../utils/markdown.js";
 import { compareSemver } from "../cli/SelfUpdater.js";
 import { sanitizeUpdateDiagnostic } from "../cli/SelfUpdateRunner.js";
-import { CardRenderer, type TaskListCardAction } from "../feishu/CardRenderer.js";
+import { CardRenderer, type CardSection, type TaskListCardAction } from "../feishu/CardRenderer.js";
 import type { CardAction, MessageReplyTarget } from "../feishu/types.js";
 import type { OutboundRouter } from "../presentation/OutboundRouter.js";
 import type { StateStore } from "../state/StateStore.js";
@@ -45,7 +45,7 @@ export class ManualUpdateController {
     const now = this.options.now?.() ?? Date.now();
     const bindings: Array<{ token: string; value: Record<string, string> }> = [];
     const actions: TaskListCardAction[] = [];
-    const sections = [{ title: "当前版本", lines: [`${this.options.currentVersion}`] }];
+    const sections: CardSection[] = [{ title: "当前版本", lines: [this.options.currentVersion] }];
     for (const release of releases) {
       const label = release.channel === "latest" ? "正式版" : "Alpha";
       if (!release.version) {
@@ -54,7 +54,13 @@ export class ManualUpdateController {
       }
       const version = publishedVersionSchema.parse(release.version);
       const comparison = compareSemver(version, this.options.currentVersion);
-      sections.push({ title: `${label} ${version}`, lines: [
+      sections.push({ title: `${label} ${version}`,
+        englishContent: [
+          `**${release.channel === "latest" ? "Stable" : "Alpha"} ${version}**`,
+          comparison > 0 ? "Update available" : comparison === 0 ? "Installed" : "Older than your current version",
+          release.englishNotes || "No English highlights available.",
+          `[Full release notes](https://github.com/keyou/agent-bot/releases/tag/v${version})`,
+        ].join("\n"), lines: [
         comparison > 0 ? "有新版本" : comparison === 0 ? "当前已安装" : "早于当前版本，不提供降级",
         truncateText(release.notes ?? "暂无更新简介。", 2000),
         `[完整更新日志](https://github.com/keyou/agent-bot/releases/tag/v${version})`,

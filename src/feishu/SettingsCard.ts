@@ -37,7 +37,7 @@ const NOTES = {
   agents: "仅影响新任务，继承的任务设置优先。",
   naming:
     "仅影响新群。必须包含一个 {taskname}；可用 {agent}、{project}、{os}、{date}。",
-  services: "终端与预览共用地址；更改地址或端口可能使旧链接失效。",
+  services: "工作台、终端与预览共用监听地址。127.0.0.1 仅限本机；0.0.0.0 监听所有 IPv4 网卡。",
 };
 
 const PAIRED_FIELDS: Record<string, string> = {
@@ -177,6 +177,12 @@ export function renderSettingsCard(
       index++;
     } else {
       elements.push(...controls);
+    }
+    if (entry.name === "allowFrom") {
+      elements.push(md("填写 `all` 允许所有来源，`none` 关闭直连，或用逗号分隔 IP / CIDR。"));
+      if (snapshot.values.allowFrom === "all" && snapshot.values.host !== "127.0.0.1") {
+        elements.push(md("<font color='orange'>所有能连接到该地址的设备都可免登录使用工作台和终端。</font>"));
+      }
     }
   }
   elements.push(

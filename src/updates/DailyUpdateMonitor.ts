@@ -1,20 +1,32 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import type { Logger } from "pino";
 import { compareSemver } from "../cli/SelfUpdater.js";
 import { CardRenderer } from "../feishu/CardRenderer.js";
 import type { CardAction, FeishuOutbound } from "../feishu/types.js";
 import type { StateStore } from "../state/StateStore.js";
-import { stableVersionSchema } from "./PublishedRelease.js";
+import { sanitizeUpdateDiagnostic } from "../cli/SelfUpdateRunner.js";
+import { publishedVersionSchema, stableVersionSchema } from "./PublishedRelease.js";
 import type { UpdateCheckSchedule, UpdateNotice } from "./types.js";
+
+function diagnostic(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/fetch failed|ENOTFOUND|ECONNREFUSED/iu.test(message)) return "无法连接版本仓库，请检查网络后重试。";
+  if (/timeout|timed out/iu.test(message)) return "请求超时，请稍后重试。";
+  return sanitizeUpdateDiagnostic(message).slice(-500);
+}
 
 interface DailyUpdateOptions {
   store: StateStore;
-  outbound: Pick<FeishuOutbound, "sendInteractiveCard" | "updateInteractiveCard">;
+  outbound?: Pick<FeishuOutbound, "sendInteractiveCard" | "updateInteractiveCard">;
   logger: Pick<Logger, "warn" | "info">;
   currentVersion: string;
   userOpenId(): string | undefined;
-  readLatest(): Promise<string>;
-  readNotes(version: string): Promise<string>;
+  preferences?(): { enabled: boolean; alpha?: boolean } | undefined;
+  onChange?(): void;
+  configure?(field: "enabled" | "alpha", value: boolean): void;
+  readLatest(alpha: boolean): Promise<string>;
+  readNotes(version: string): Promise<string | { notes: string; englishNotes: string }>;
   checkSupport(): Promise<void>;
   applyUpdate(version: string): Promise<void>;
   hasPendingUpdate(): boolean;
@@ -68,7 +80,7 @@ export class DailyUpdateMonitor {
     this.stopped = true;
     clearInterval(this.timer);
     await this.work;
-    await this.cardWrites;
+    await Promise.all([this.checking, this.applying]);
   }
 
   async cancel(action: CardAction): Promise<void> {
@@ -78,7 +90,7 @@ export class DailyUpdateMonitor {
       || (notice.deadline !== undefined && this.now() >= notice.deadline)) {
       throw new Error("取消倒计时已结束，请查看安全重启卡片中的更新状态。");
     }
-    this.options.store.saveUpdateNotice({ ...notice, messageId: action.messageId, status: "cancelled" });
+    this.save({ ...notice, messageId: action.messageId, status: "cancelled" });
     this.options.logger.info({ version: notice.version }, "Cancelled automatic Agent Bot update.");
     await this.refreshCard(notice.version);
   }
@@ -91,16 +103,16 @@ export class DailyUpdateMonitor {
     }
     const now = this.now();
     if (notice.deadline !== undefined && now < notice.deadline) {
-      this.options.store.saveUpdateNotice({ ...notice, deadline: now });
+      this.save({ ...notice, deadline: now });
       this.options.logger.info({ version: notice.version }, "Owner requested immediate Agent Bot update preparation.");
     }
-    this.poll();
+    if (this.active?.status === "countdown") this.begin(this.active);
   }
 
   private requireActionNotice(action: CardAction): UpdateNotice {
     if (this.stopped) throw new Error("自动更新已停止。");
     const notice = this.options.store.getUpdateNotice(String(action.value.version ?? ""));
-    if (!notice || !action.messageId || action.userId !== notice.userOpenId
+    if (!notice || notice.token !== this.active?.token || !action.messageId || action.userId !== notice.userOpenId
       || action.userId !== this.options.userOpenId() || action.value.token !== notice.token
       || (notice.messageId && notice.messageId !== action.messageId)) {
       throw new Error("更新卡片已失效或无权操作。");
@@ -111,7 +123,7 @@ export class DailyUpdateMonitor {
   async cancelPreparedUpdate(version: string): Promise<void> {
     const notice = this.options.store.getUpdateNotice(version);
     if (!notice || (notice.status !== "preparing" && notice.status !== "scheduled")) return;
-    this.options.store.saveUpdateNotice({ ...notice, status: "cancelled" });
+    this.save({ ...notice, status: "cancelled" });
     await this.refreshCard(version).catch((error: unknown) => this.logError(error));
   }
 
@@ -122,29 +134,23 @@ export class DailyUpdateMonitor {
   }
 
   private async tick(): Promise<void> {
-    for (const notice of this.options.store.listPendingUpdateNotices()) {
-      if (this.stopped) return;
-      if (notice.status !== "countdown") continue;
-      if (notice.userOpenId !== this.options.userOpenId()) {
-        this.options.store.saveUpdateNotice({ ...notice, status: "cancelled" });
-        await this.refreshCard(notice.version);
-      } else if (this.now() < notice.deadline!) {
-        try {
-          await this.refreshCard(notice.version);
-        } catch (error) {
-          await this.fail(notice.version, error);
-        }
-      } else {
-        await this.apply(notice);
-      }
+    const notice = this.active;
+    if (notice?.status === "installing" && this.waitingSince !== undefined) {
+      await this.readInstallationResult(notice);
+      return;
     }
-    if (this.stopped) return;
+    if (notice?.status === "countdown") {
+      if (this.now() >= notice.deadline!) this.begin(notice);
+      else this.refreshCard(notice.version);
+      return;
+    }
+    if (!this.preferences().enabled || this.inProgress() || this.checking) return;
     const now = this.now();
     let schedule = this.options.store.getUpdateCheckSchedule();
     if (!schedule || schedule.day !== localDay(now)) {
       // Keep tomorrow's persisted random slot when starting after the daily window.
       if (!schedule || schedule.dueAt <= now) {
-        schedule = scheduleDailyUpdate(now, this.options.random);
+        schedule = { ...scheduleDailyUpdate(now, this.options.random), lastCheck: this.check };
         this.options.store.saveUpdateCheckSchedule(schedule);
         this.options.logger.info({ dueAt: new Date(schedule.dueAt).toISOString() }, "Scheduled daily Agent Bot update check.");
       }
@@ -152,117 +158,267 @@ export class DailyUpdateMonitor {
     if (schedule.checked || now < schedule.dueAt) return;
     const hour = new Date(now).getHours();
     if (hour < 10 || hour >= 17) return;
-    const owner = this.options.userOpenId();
-    if (!owner || this.options.hasPendingUpdate()) return;
+    if (this.options.hasPendingUpdate()) return;
     this.options.store.saveUpdateCheckSchedule({ ...schedule, checked: true });
-    const version = stableVersionSchema.parse(await this.options.readLatest());
-    if (this.stopped || compareSemver(version, this.options.currentVersion) <= 0
-      || this.options.store.getUpdateNotice(version)) return;
-    const notes = await this.options.readNotes(version);
-    if (this.stopped || owner !== this.options.userOpenId()) return;
-    if (!notes.trim()) throw new Error(`Release notes are unavailable for Agent Bot ${version}.`);
-    let supportError: string | undefined;
-    try {
-      await this.options.checkSupport();
-    } catch (error) {
-      supportError = error instanceof Error ? error.message : String(error);
-    }
-    if (this.stopped || owner !== this.options.userOpenId()) return;
-    await this.announce({
-      version, currentVersion: this.options.currentVersion, userOpenId: owner,
-      token: randomUUID(), notes, status: supportError ? "failed" : "announcing", error: supportError,
-    });
+    this.requestCheck(true);
   }
 
-  private async announce(notice: UpdateNotice): Promise<void> {
+  private checking?: Promise<void>;
+  private applying?: Promise<void>;
+  private active?: UpdateNotice;
+  private check?: UpdateCheckSchedule["lastCheck"];
+  private progress?: string;
+  private waitingSince?: number;
+
+  private preferences() {
+    const settings = this.options.preferences?.();
+    return { enabled: settings?.enabled !== false, alpha: settings?.alpha === true };
+  }
+
+  snapshot() {
+    const notice = this.active;
+    const pending = notice && ["countdown", "preparing", "scheduled", "installing"].includes(notice.status);
+    return {
+      ...this.preferences(), currentVersion: this.options.currentVersion, serverTime: this.now(),
+      checkedAt: this.check?.at, version: notice?.version,
+      status: this.waitingSince !== undefined ? "restarting" : this.checking && !pending ? "checking"
+        : notice?.status ?? (this.check?.error ? "failed" : this.check ? "current" : "idle"),
+      notes: notice?.notes, englishNotes: notice?.englishNotes,
+      deadline: notice?.status === "countdown" ? notice.deadline : undefined,
+      error: notice?.error ?? this.check?.error, unsupported: notice?.unsupported,
+      progress: notice?.status === "preparing" ? this.progress : undefined,
+    };
+  }
+
+  private save(notice: UpdateNotice) {
     this.options.store.saveUpdateNotice(notice);
-    try {
-      const messageId = await this.options.outbound.sendInteractiveCard(
-        `open_id:${notice.userOpenId}`, this.renderer.renderUpdateNotice(notice, this.now()), notice.token,
-      );
-      if (!messageId) throw new Error("Update notification delivery was not confirmed; automatic update stopped.");
-      const current = this.options.store.getUpdateNotice(notice.version)!;
-      this.options.store.saveUpdateNotice({
-        ...current, messageId, status: current.status === "announcing" ? "countdown" : current.status,
-        deadline: current.status === "announcing" ? this.now() + 60_000 : undefined,
-      });
-      this.options.logger.info({ version: notice.version }, "Delivered private Agent Bot update notice.");
-      if (!this.stopped) await this.refreshCard(notice.version);
-    } catch (error) {
-      await this.fail(notice.version, error);
-    }
+    this.active = notice;
+    this.options.onChange?.();
   }
 
-  private async apply(notice: UpdateNotice): Promise<void> {
-    if (this.stopped) return;
-    const current = this.options.store.getUpdateNotice(notice.version)!;
-    if (current.status !== "countdown") return;
-    this.options.store.saveUpdateNotice({ ...current, status: "preparing" });
-    try {
-      await this.refreshCard(current.version);
-      if (this.stopped) return;
-      if (this.options.hasPendingUpdate()) throw new Error("已有更新或重启正在等待执行，本次自动更新已停止。");
-      await this.options.applyUpdate(current.version);
-      const latest = this.options.store.getUpdateNotice(current.version)!;
-      if (latest.status !== "cancelled") this.options.store.saveUpdateNotice({ ...latest, status: "scheduled" });
-    } catch (error) {
-      await this.fail(current.version, error);
+  private remember(version?: string, error?: string) {
+    const schedule = this.options.store.getUpdateCheckSchedule() ?? scheduleDailyUpdate(this.now(), this.options.random);
+    this.check = { at: this.now(), alpha: this.preferences().alpha, version, error };
+    this.options.store.saveUpdateCheckSchedule({ ...schedule, lastCheck: this.check });
+  }
+
+  configure(field: "enabled" | "alpha", value: boolean) {
+    if (!this.options.configure) throw new Error("当前环境不支持修改更新设置。");
+    this.options.configure(field, value);
+    const notice = this.active;
+    if (notice?.status === "countdown" && !value && (field === "enabled" || notice.version.includes("-alpha."))) {
+      this.cancelCountdown(notice);
+    }
+    if (field === "alpha" && !this.inProgress()) {
+      this.active = this.check = undefined;
+      const schedule = this.options.store.getUpdateCheckSchedule();
+      if (schedule) this.options.store.saveUpdateCheckSchedule({ ...schedule, lastCheck: undefined });
+    }
+    this.options.onChange?.();
+  }
+
+  private inProgress() {
+    return !!this.active && ["countdown", "preparing", "scheduled", "installing"].includes(this.active.status);
+  }
+
+  requestCheck(automatic = false) {
+    if (this.checking || this.inProgress()) return;
+    if (this.stopped || this.options.hasPendingUpdate()) throw new Error("设备正在更新或等待重启，请稍后再试。");
+    const alpha = this.preferences().alpha;
+    this.checking = this.inspect(automatic, alpha).catch((error: unknown) => {
+      if (!this.stopped && this.preferences().alpha === alpha) {
+        this.active = undefined;
+        this.remember(undefined, diagnostic(error));
+      }
+      this.logError(error);
+    }).finally(() => { this.checking = undefined; this.options.onChange?.(); });
+    this.options.onChange?.();
+  }
+
+  private async inspect(automatic: boolean, alpha: boolean) {
+    const version = (alpha ? publishedVersionSchema : stableVersionSchema).parse(await this.options.readLatest(alpha));
+    const stale = () => this.stopped || this.preferences().alpha !== alpha || !!this.applying || this.options.hasPendingUpdate();
+    if (stale()) return;
+    if (compareSemver(version, this.options.currentVersion) <= 0) {
+      this.active = undefined;
+      this.remember();
       return;
     }
-    if (!this.stopped) await this.refreshCard(current.version).catch((error: unknown) => this.logError(error));
+    const previous = this.options.store.getUpdateNotice(version);
+    if (automatic && previous && previous.status !== "available") {
+      this.active = previous;
+      this.remember(version);
+      return;
+    }
+    const [summary, error] = await Promise.all([
+      this.options.readNotes(version).catch((reason: unknown) => {
+        this.logError(reason);
+        return "更新简介暂时无法读取。";
+      }),
+      this.options.checkSupport().then(() => undefined, diagnostic),
+    ]);
+    if (stale()) return;
+    const auto = this.preferences().enabled && previous?.status !== "cancelled" && !error;
+    const notice: UpdateNotice = {
+      version, currentVersion: this.options.currentVersion, userOpenId: this.options.userOpenId() ?? "",
+      token: randomUUID(), ...(typeof summary === "string" ? { notes: summary } : summary),
+      status: error ? "failed" : auto ? "countdown" : previous?.status === "cancelled" ? "cancelled" : "available",
+      error, unsupported: !!error, deadline: auto ? this.now() + 60_000 : undefined,
+    };
+    this.save(notice);
+    this.remember(version);
+    if (auto || (automatic && error)) this.announce(notice);
   }
 
-  private async recover(): Promise<void> {
-    for (const notice of this.options.store.listPendingUpdateNotices()) {
-      if (this.stopped) return;
-      let recovered: UpdateNotice;
-      if (compareSemver(this.options.currentVersion, notice.version) >= 0) {
-        recovered = { ...notice, status: "completed" };
-      } else if (notice.userOpenId !== this.options.userOpenId()) {
-        recovered = { ...notice, status: "cancelled" };
-      } else if (notice.status === "countdown" && notice.messageId) {
-        // Renew the cancellation window on the same card after downtime.
-        recovered = { ...notice, deadline: this.now() + 60_000 };
-      } else if ((notice.status === "scheduled" || notice.status === "preparing") && this.options.pendingVersion() === notice.version) {
-        recovered = { ...notice, status: "scheduled" };
-      } else {
-        recovered = { ...notice, status: "failed", error: "上次自动更新被中断，未自动重试。" };
-      }
-      this.options.store.saveUpdateNotice(recovered);
-      try {
-        await this.refreshCard(recovered.version);
-        if (recovered.status === "countdown" && !this.stopped) {
-          const current = this.options.store.getUpdateNotice(recovered.version)!;
-          if (current.status === "countdown") this.options.store.saveUpdateNotice({ ...current, deadline: this.now() + 60_000 });
-        }
-      } catch (error) {
-        if (recovered.status === "countdown") await this.fail(recovered.version, error);
-        else this.logError(error);
-      }
+  private announce(notice: UpdateNotice) {
+    const outbound = this.options.outbound;
+    if (!outbound || !notice.userOpenId) return;
+    // Delivery is optional. A delayed receipt must never reset a cancelled or expired countdown.
+    void (async () => {
+      const messageId = await outbound.sendInteractiveCard(
+        `open_id:${notice.userOpenId}`, this.renderer.renderUpdateNotice(notice, this.now()), notice.token,
+      );
+      if (this.stopped || !messageId || this.active?.token !== notice.token) return;
+      this.save({ ...this.active, messageId });
+      this.refreshCard(notice.version);
+    })().catch((error: unknown) => this.logError(error));
+  }
+
+  private cancelCountdown(notice: UpdateNotice) {
+    this.save({ ...notice, status: "cancelled" });
+    this.refreshCard(notice.version);
+  }
+
+  act(action: "install" | "cancel", version: string) {
+    const notice = this.active;
+    if (this.stopped || this.checking || !notice || notice.version !== version || notice.unsupported
+        || !["available", "cancelled", "countdown"].includes(notice.status)
+        || (!this.preferences().alpha && version.includes("-alpha."))) {
+      throw new Error("更新状态已变化，请重新检查。");
+    }
+    if (action === "cancel") {
+      if (notice.status !== "countdown" || this.now() >= notice.deadline!) throw new Error("取消倒计时已结束。");
+      this.cancelCountdown(notice);
+    } else {
+      this.begin(notice);
     }
   }
 
-  private async fail(version: string, error: unknown): Promise<void> {
-    const notice = this.options.store.getUpdateNotice(version)!;
-    if (notice.status !== "cancelled") {
-      this.options.store.saveUpdateNotice({ ...notice, status: "failed", error: error instanceof Error ? error.message : String(error) });
+  private begin(notice: UpdateNotice) {
+    if (this.applying || this.stopped) return;
+    this.applying = this.apply(notice).catch((error: unknown) => this.logError(error))
+      .finally(() => { this.applying = undefined; });
+  }
+
+  private async apply(notice: UpdateNotice) {
+    this.progress = undefined;
+    this.save({ ...notice, status: "preparing" });
+    this.refreshCard(notice.version);
+    try {
+      if (this.options.hasPendingUpdate()) throw new Error("已有更新或重启正在等待执行，请稍后重试。");
+      await this.options.applyUpdate(notice.version);
+      if (this.active?.status === "preparing") this.save({ ...this.active, status: "scheduled" });
+    } catch (error) {
+      this.installFailed(error);
+    }
+    this.refreshCard(notice.version);
+  }
+
+  preparing(version: string, progress: string) {
+    if (this.active?.version === version) {
+      this.progress = diagnostic(progress);
+      this.options.onChange?.();
+    }
+  }
+
+  // Manual selections from other channels still use the same device status and restart gate.
+  async selected(version: string, prepare: () => Promise<void>) {
+    if (this.inProgress() || this.checking || this.stopped) throw new Error("正在检查或安装更新，请稍后再试。");
+    this.progress = undefined;
+    this.save({ version, currentVersion: this.options.currentVersion, userOpenId: "", token: randomUUID(),
+      status: "preparing", notes: this.active?.version === version ? this.active.notes : "" });
+    this.remember(version);
+    try {
+      await prepare();
+      if (this.active?.status === "preparing") this.save({ ...this.active, status: "scheduled" });
+    } catch (error) {
+      this.installFailed(error);
+      throw error;
+    }
+  }
+
+  installing(version: string, resultPath: string) {
+    if (this.active?.version === version) {
+      this.save({ ...this.active, status: "installing", resultPath });
+    }
+  }
+
+  installFailed(error: unknown) {
+    this.waitingSince = undefined;
+    if (this.active && this.inProgress()) {
+      this.save({ ...this.active, status: "failed", error: diagnostic(error) });
+      this.refreshCard(this.active.version);
     }
     this.logError(error);
-    if (!this.stopped) await this.refreshCard(version).catch((cardError: unknown) => this.logError(cardError));
+  }
+
+  // The detached installer cannot write its receipt until this service reports ready.
+  private async readInstallationResult(notice: UpdateNotice) {
+    try {
+      const result = JSON.parse(await readFile(notice.resultPath!, "utf8")) as Record<string, unknown>;
+      if (result.toVersion !== notice.version || result.fromVersion !== notice.currentVersion) throw new Error("安装结果与目标版本不匹配。");
+      this.waitingSince = undefined;
+      if (result.status === "updated" && this.options.currentVersion === notice.version) {
+        this.save({ ...notice, status: "completed" });
+        this.refreshCard(notice.version);
+      } else {
+        const detail = [result.error, result.rollbackError].filter(Boolean).join("；") || "运行版本与安装目标不一致。";
+        this.installFailed(new Error((result.status === "rolled-back" ? "已回滚至 " + this.options.currentVersion + "：" : "") + detail));
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.installFailed(error);
+      else if (this.now() - this.waitingSince! > 90_000) this.installFailed(new Error("安装器未返回结果，请检查更新日志。"));
+    }
+  }
+
+  private async recover() {
+    this.check = this.options.store.getUpdateCheckSchedule()?.lastCheck;
+    const remembered = this.check?.version && this.options.store.getUpdateNotice(this.check.version);
+    if (remembered && this.check?.alpha === this.preferences().alpha && compareSemver(remembered.version, this.options.currentVersion) > 0) {
+      this.active = remembered;
+    }
+    for (const notice of this.options.store.listPendingUpdateNotices()) {
+      if (notice.status === "installing" && notice.resultPath) {
+        this.waitingSince = this.now();
+        this.active = notice;
+        continue;
+      } else if (compareSemver(this.options.currentVersion, notice.version) >= 0) {
+        this.save({ ...notice, status: "completed" });
+      } else if (notice.status === "countdown" || notice.status === "announcing") {
+        const { enabled, alpha } = this.preferences();
+        const resume = enabled && (alpha || !notice.version.includes("-alpha."));
+        this.save({ ...notice, status: resume ? "countdown" : "cancelled", deadline: this.now() + 60_000 });
+      } else if (this.options.pendingVersion() === notice.version) {
+        this.save({ ...notice, status: "scheduled" });
+      } else {
+        this.save({ ...notice, status: "failed", error: "上次更新中断，当前版本未变，请重新检查。" });
+      }
+      this.refreshCard(notice.version);
+    }
   }
 
   private refreshCard(version: string): Promise<void> {
     const write = this.cardWrites.then(async () => {
       if (this.stopped) return;
       const notice = this.options.store.getUpdateNotice(version)!;
-      if (!notice.messageId) return;
+      if (!notice.messageId || !this.options.outbound || notice.userOpenId !== this.options.userOpenId()) return;
       const key = `${notice.status}:${notice.status === "countdown" ? Math.ceil((notice.deadline! - this.now()) / 5_000) : ""}`;
       if (this.lastCardState.get(version) === key) return;
       await this.options.outbound.updateInteractiveCard(notice.messageId, this.renderer.renderUpdateNotice(notice, this.now()));
       this.lastCardState.set(version, key);
     });
-    this.cardWrites = write.catch(() => undefined);
-    return write;
+    this.cardWrites = write.catch((error: unknown) => this.logError(error));
+    return this.cardWrites;
   }
 
   private logError(error: unknown): void {

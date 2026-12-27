@@ -36,6 +36,14 @@ describe("prepare-release", { timeout: 30_000 }, () => {
     expect(result.stdout).toContain("npm dist-tag: alpha");
   });
 
+  it("rejects releases missing localized user-facing highlights before changing versions", () => {
+    const root = createRepository("1.2.3", ["### English", "- Update directly in Workspace."]);
+    const result = run(root);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("### 中文");
+    expect(readJson(root,"package.json").version).toBe("1.2.3");
+  });
+
   it("supports named version increments", () => {
     const root = createRepository();
 
@@ -93,7 +101,8 @@ describe("prepare-release", { timeout: 30_000 }, () => {
 
 function createRepository(
   currentVersion = "1.2.3",
-  unreleasedEntries = ["- Pending change.", "", "- Another pending change."],
+  unreleasedEntries = ["- Pending change.", "", "- Another pending change.", "",
+    "### 中文", "- 可以在工作台更新。", "", "### English", "- Update directly in Workspace."],
 ): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-release-"));
   temporaryRoots.push(root);
