@@ -3044,6 +3044,18 @@ test("selects draft Agents and Providers in submenus and returns to the updated 
   } finally { document.body.replaceChildren(); }
 });
 
+function renderInputPreferences(app: HTMLElement, dialog: HTMLDialogElement) {
+  const sessions = (app as HTMLElement & { sessions: {
+    renderSuggestionSettings(dialog: HTMLDialogElement, addPage: (key:string) => HTMLElement): void;
+  }}).sessions;
+  sessions.renderSuggestionSettings(dialog, key => {
+    const page = dialog.ownerDocument.createElement("section");
+    page.id = "pref-page-" + key;
+    dialog.append(page);
+    return page;
+  });
+}
+
 test("a device without input prediction disables only that setting and never submits prediction requests", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = {id:"task-a",title:"Task",agent:"codex",status:"running",project:{name:"project",root:"/project"},workspace};
@@ -3061,8 +3073,8 @@ test("a device without input prediction disables only that setting and never sub
     await vi.waitFor(() => expect(input.disabled).toBe(false));
     input.value = "请确认"; input.selectionStart = input.selectionEnd = input.value.length;
     input.dispatchEvent(new window.Event("input"));
-    const app = document.querySelector<HTMLElement & {sessions:{renderSuggestionSettings(dialog:HTMLDialogElement):void}}>("agentbot-workspace")!;
-    app.append(dialog); dialog.showModal(); app.sessions.renderSuggestionSettings(dialog);
+    const app = document.querySelector<HTMLElement>("agentbot-workspace")!;
+    app.append(dialog); dialog.showModal(); renderInputPreferences(app,dialog);
     const [recommend,predict] = dialog.querySelectorAll<HTMLInputElement>('[role="switch"]');
     expect(recommend!.checked).toBe(true);
     expect(predict!.checked).toBe(false);
@@ -3072,14 +3084,62 @@ test("a device without input prediction disables only that setting and never sub
   } finally { dialog.dispatchEvent(new window.Event("close")); document.body.replaceChildren(); }
 });
 
+test("draft settings preview is local and a successful endpoint test restores the selected model", async () => {
+  const base = "/workspace-app", writes:unknown[] = [];
+  const selection = {enabled:true,agent:"@agentbot",provider:"api",model:"manual"};
+  const api = {id:"api",name:"Local",url:"https://example.org/v1/responses",models:["manual","remote"],
+    manualModels:["manual"],discovered:[{id:"remote"}],unavailable:["manual"],hasKey:true};
+  const {document} = client(null,"","http://localhost"+base+"?pane=tasks",async (url,init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"grant",suggestionSettings:{...selection,prediction:selection}};
+    if (url.pathname === base+"/task-agents") return {agents:[{name:"codex"}]};
+    if (url.pathname === base+"/draft-responses") {
+      if (init?.method !== "POST") return {apis:[api]};
+      writes.push(JSON.parse(String(init.body)));
+      return {api:{...api,unavailable:[]},result:{ok:true,elapsedMs:123}};
+    }
+    if (init?.method === "POST" && url.pathname.endsWith("settings")) writes.push(url.pathname);
+    return {groups:[],entries:[]};
+  }}),"/project",undefined,base);
+  const app = document.querySelector<HTMLElement>("agentbot-workspace")!;
+  const dialog = document.createElement("dialog");
+  const click = (selector:string) => dialog.querySelector<HTMLElement>(selector)!.click();
+  try {
+    await vi.waitFor(() => expect(document.querySelector(".session-new-task")).not.toBeNull());
+    app.append(dialog); dialog.showModal(); renderInputPreferences(app,dialog);
+    await vi.waitFor(() => expect(dialog.querySelectorAll(".workspace-suggestion-model s")).toHaveLength(2));
+    expect(dialog.querySelector("#pref-page-advanced .workspace-responses")).not.toBeNull();
+    expect(dialog.querySelector("details")).toBeNull();
+    click('[aria-label="输入预测示例"]');
+    expect(dialog.querySelector(".workspace-example-demo:not([hidden])")?.textContent).toContain("移到标题右侧");
+    click('[aria-label="输入预测示例"]');
+    click(".workspace-suggestion-model");
+    await vi.waitFor(() => expect(dialog.querySelector('[data-model="manual"] s')?.textContent).toBe("manual"));
+    click(".workspace-suggestion-model");
+    click('[aria-label="Local 模型测试"]');
+    expect(writes).toEqual([]);
+    click('[aria-label="测试 manual"]');
+    await vi.waitFor(() => expect(dialog.querySelector(".workspace-test-ok")?.textContent).toContain("123 ms"));
+    expect(dialog.querySelector(".workspace-suggestion-model s, .workspace-test-model s")).toBeNull();
+    expect(writes).toEqual([{action:"test",id:"api",model:"manual"}]);
+    click('[aria-label="编辑 Local"]');
+    expect(dialog.querySelector(".workspace-responses form")?.textContent).not.toMatch(/yaml|明文/);
+  } finally { dialog.dispatchEvent(new document.defaultView!.Event("close")); document.body.replaceChildren(); }
+});
+
 test("suggestion and prediction settings share the draft model picker but save only the dismissed selection", async () => {
   const base = "/workspace-app", writes: unknown[] = [];
+  let statsReads = 0;
   const agents = [{name:"codex",title:"Codex"},{name:"traex",title:"TraeX"}];
   const saved = {enabled:true,agent:"codex",provider:"openai",model:"one",thinking:"low"};
   let releaseCloud!: () => void;
   const cloud = new Promise<void>(resolve => { releaseCloud = resolve; });
   const {document} = client(null,"","http://localhost"+base+"?pane=tasks",async (url,init) => ({ok:true,json:async () => {
     if (url.pathname === base+"/session") return {csrf:"grant",suggestionSettings:{...saved,prediction:{...saved,images:true}}};
+    if (url.pathname === base+"/draft-statistics") {
+      statsReads++;
+      return {suggestion:{executions:6,generated:4,accepted:1,elapsedMs:6400,completed:5,tokens:12125,reported:6},
+        prediction:{executions:3,generated:2,accepted:0,elapsedMs:400,completed:2,tokens:103,reported:1}};
+    }
     if (url.pathname === base+"/task-agents") return {agents,defaultAgent:"codex"};
     if (url.pathname === base+"/draft-settings") {
       const trae = url.searchParams.get("agent") === "traex";
@@ -3093,22 +3153,26 @@ test("suggestion and prediction settings share the draft model picker but save o
     if (init?.method === "POST" && url.pathname.endsWith("settings")) writes.push([url.pathname,JSON.parse(String(init.body))]);
     return {groups:[],entries:[]};
   }}),"/project",undefined,base);
-  const app = document.querySelector<HTMLElement & {sessions:{renderSuggestionSettings(dialog:HTMLDialogElement):void}}>("agentbot-workspace")!;
+  const app = document.querySelector<HTMLElement>("agentbot-workspace")!;
   const dialog = document.createElement("dialog");
   const click = (selector:string) => dialog.querySelector<HTMLElement>(selector)!.click();
   const select = (key:string) => { click('[data-settings-submenu="'+key+'"]'); click('[data-setting="'+key+'"] button:last-child'); };
   const loaded = () => vi.waitFor(() => expect(dialog.querySelector('[data-model="two"]')).not.toBeNull());
   try {
     await vi.waitFor(() => expect(document.querySelector(".session-new-task")).not.toBeNull());
-    app.append(dialog); dialog.showModal(); app.sessions.renderSuggestionSettings(dialog);
+    app.append(dialog); dialog.showModal(); renderInputPreferences(app,dialog);
     const labels = () => Array.from(dialog.querySelectorAll(".workspace-suggestion-model"),button => button.textContent);
     const vision = () => dialog.querySelector<HTMLInputElement>('[aria-label="图片理解"]')!;
     expect(labels()).toEqual(["",""]);
     await vi.waitFor(() => expect(labels()).toEqual(["Codex · openai · one · 低","Codex · openai · one · 低"]));
+    expect(statsReads).toBe(1);
+    expect(dialog.querySelector("#pref-page-stats")).toBeNull();
+    expect(Array.from(dialog.querySelectorAll("#pref-page-input .workspace-draft-stats dd"),cell => cell.textContent))
+      .toEqual(["6","25%","1.28 s","12,125","3","0%","200 ms","≥ 103"]);
     expect(vision().disabled).toBe(false);
     const resolved = labels();
     dialog.close(); dialog.dispatchEvent(new document.defaultView!.Event("close")); dialog.replaceChildren();
-    dialog.showModal(); app.sessions.renderSuggestionSettings(dialog);
+    dialog.showModal(); renderInputPreferences(app,dialog);
     // Reopening must not show raw IDs or temporarily disable image support during validation.
     expect(labels()).toEqual(resolved);
     expect(vision().disabled).toBe(false);
@@ -7091,6 +7155,42 @@ test("shows outgoing messages immediately and retries only the failed bubble wit
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("a single completed external chat turn supports both draft helpers while keeping its external label", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"app_a",title:"查找磁盘空间占用",agent:"codex",external:true,codexChat:true,status:"ready",
+    project:{name:"project",root:"/project"},workspace};
+  const requests:unknown[] = [];
+  const f = client(null,"",workspace+"&task=app_a&pane=chat",async (url,init) => {
+    if (url.pathname === base+"/session") return Response.json({csrf:"grant",suggestionSettings:{enabled:true,prediction:{enabled:true}}});
+    if (url.pathname === base+"/chat-access") return Response.json({occupied:false});
+    if (url.pathname === base+"/task" || url.pathname === base+"/focus") return Response.json({
+      task,head:"one",headStatus:"completed",turns:[{id:"one",status:"completed",timeline:[],prompt:"检查磁盘",answer:{html:"已检查"}}],version:1});
+    if (url.pathname === base+"/draft-suggestion") {
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({suggestion:"哪些缓存能清理？"});
+    }
+    if (url.pathname === base+"/input-prediction") {
+      const body = JSON.parse(String(init?.body));
+      if (body.action === "predict") requests.push(body);
+      return Response.json({text:"空间",vision:false,known:[]});
+    }
+    return Response.json({groups:[]});
+  },"/project",undefined,base);
+  try {
+    const {document} = f;
+    const input = () => document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    await vi.waitFor(() => expect(input()).not.toBeNull());
+    await f.eventSources[0]!.emit("sync");
+    await vi.waitFor(() => expect(input()?.placeholder).toBe("哪些缓存能清理？"),{timeout:2000});
+    expect(document.querySelector(".session-chat-meta")?.textContent).toContain("外部会话");
+    expect(requests).toEqual([{task:task.id,turn:"one"}]);
+    input().value = "查看";
+    input().selectionStart = input().selectionEnd = 2;
+    input().dispatchEvent(new document.defaultView!.Event("input"));
+    await vi.waitFor(() => expect(requests[1]).toMatchObject({task:task.id,action:"predict",draft:"查看"}),{timeout:2000});
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("external Codex chat offers retry and fork without replaying a blocked draft", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const sends: unknown[] = [];
@@ -7165,6 +7265,8 @@ test("sends and steers through the same composer while keeping the queue and sta
     type("  /QU Next turn prefix");
     input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
     type("/queueing is ordinary text"); pressEnter();
+    expect(document.querySelector('.session-chat-error')?.textContent ?? document.body.textContent).toContain('未知命令 /queueing');
+    [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '作为普通文本发送')!.click();
     type("/q  "); expect(send.disabled).toBe(true); pressEnter();
     type("Draft line");
     expect(pressEnter({shiftKey:true})).toBe(true);
@@ -8295,7 +8397,7 @@ test("draft suggestions retry after a missed running event and only send on a bu
     if (url.pathname === base+"/draft-suggestion") {
       attempts.push(JSON.parse(String(init!.body)).turn);
       if (attempts.length === 1) return Response.json({error:"任务仍在收尾。"},{status:503});
-      return Response.json({suggestion:"继续检查测试"});
+      return Response.json({suggestion:"继续检查测试",receipt:"recommendation"});
     }
     if (url.pathname === base+"/operation" && init?.method === "POST") {
       sent.push(JSON.parse(String(init.body)));
@@ -8322,12 +8424,14 @@ test("draft suggestions retry after a missed running event and only send on a bu
     send().click();
     send().click();
     await vi.waitFor(() => expect(sent).toEqual([expect.objectContaining({task:"a",action:"send",text:"继续检查测试"})]));
+    await vi.waitFor(() => expect(f.fetcher.mock.calls.filter(([url]) => url.pathname === base+"/draft-statistics")
+      .map(([,init]) => JSON.parse(String(init?.body)))).toEqual([{receipt:"recommendation"}]));
     expect(input().hasAttribute("data-suggestion")).toBe(false);
     expect(send().disabled).toBe(true);
   } finally { document.body.replaceChildren(); }
 });
 
-test("running-task predictions accept Tab, double Space or a long press and keep the caret at the end", async () => {
+test("running-task predictions accept Tab, Space or a long press; double Space types one literal space", async () => {
   vi.useFakeTimers();
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = {id:"task-a",title:"Task",agent:"codex",status:"running",project:{name:"project",root:"/project"},workspace};
@@ -8339,7 +8443,7 @@ test("running-task predictions accept Tab, double Space or a long press and keep
     if (url.pathname === base+"/input-prediction") {
       const body = JSON.parse(String(init?.body));
       if (body.action === "predict") calls.push(body.draft);
-      return Response.json({vision:false,known:[],text:"检查进度"});
+      return Response.json({vision:false,known:[],text:"检查进度",receipt:"inline"});
     }
     return Response.json({groups:[]});
   },"/project",undefined,base);
@@ -8368,7 +8472,6 @@ test("running-task predictions accept Tab, double Space or a long press and keep
     type("请"); type("请先");
     await vi.waitFor(() => expect(suffix()).toBe("检查进度"));
     expect(input.value).toBe("请先");
-    expect(press(" ")).toBe(true);
     type("请先检查");
     expect(suffix()).toBe("进度");
     expect(press("Tab")).toBe(false);
@@ -8376,17 +8479,25 @@ test("running-task predictions accept Tab, double Space or a long press and keep
     expect(suffix()).toBe("");
     type("请先");
     space();
-    expect(input.value).toBe("请先 ");
-    space();
     expect(input.value).toBe("请先检查进度");
     expect(input.selectionStart).toBe(input.value.length);
-    type("请先"); space(); space(true);
+    vi.advanceTimersByTime(150);
+    space();
+    expect(input.value).toBe("请先 ");
+    expect([input.selectionStart,input.selectionEnd]).toEqual([3,3]);
+    const accepted = () => f.fetcher.mock.calls.filter(([url]) => url.pathname === base+"/draft-statistics")
+      .map(([,init]) => JSON.parse(String(init?.body)));
+    await vi.advanceTimersByTimeAsync(310);
+    expect(accepted()).toEqual([{receipt:"inline"}]);
+    space();
     expect(input.value).toBe("请先  ");
-    type("请先"); space(); type("请先 另"); space();
-    expect(input.value).toBe("请先 另 ");
+    type("请先"); space(); space(true);
+    expect(input.value).toBe("请先检查进度 ");
+    type("请先"); space(); type("请先检查进度另"); space();
+    expect(input.value).toBe("请先检查进度另 ");
     type("请先");
     space(); vi.advanceTimersByTime(350); space();
-    expect(input.value).toBe("请先  ");
+    expect(input.value).toBe("请先检查进度 ");
     type("请先");
     const range = document.createRange();
     range.getClientRects = () => [{left:0,top:0,right:100,bottom:20}] as unknown as DOMRectList;
@@ -8646,7 +8757,7 @@ test.each(["view_image", "Read"])("displays the recorded path and preview when e
   const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
     if (url.pathname === base+"/session") return {csrf:"test-grant"};
     if (url.pathname === base+"/task") return {task,turns:[{id:"turn-a",status:"completed",timeline:[{
-      id:"tools:image",kind:"execution",title:"Tools",tools:[{id:"image",kind:read?"command":"image_view",title:command,status:"completed"}],
+      id:"tools:image",kind:"execution",title:"Tools",tools:[{id:"image",kind:read?"command":"image_view",title:command,status:"completed",imageCount:1}],
     }]}]};
     if (url.pathname === base+"/tool") return {command,...(read ? {images:[image]} : {image})};
     return {groups:[]};
@@ -8655,6 +8766,7 @@ test.each(["view_image", "Read"])("displays the recorded path and preview when e
     const {document} = f;
     const tool = () => document.querySelector<HTMLDetailsElement>("[data-tool=image]")!;
     await vi.waitFor(() => expect(tool()).not.toBeNull());
+    expect(tool().closest("[data-execution-group]")?.querySelector("summary")?.textContent).toContain("· 1 项工具 · 1 张图片");
     expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/tool")).toBe(false);
     for (const details of [tool().closest<HTMLDetailsElement>("[data-execution-group]")!,tool()]) {
       details.open = true; details.dispatchEvent(new document.defaultView!.Event("toggle"));

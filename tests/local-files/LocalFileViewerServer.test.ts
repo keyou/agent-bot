@@ -51,7 +51,8 @@ describe("LocalFileViewerServer", () => {
     });
     const interfaces = vi.spyOn(os, "networkInterfaces").mockReturnValue({ Ethernet: [nic("10.1.2.3")] });
     try {
-      const viewer = new LocalFileViewerServer({ host: "0.0.0.0", port: 0, stateDirectory: directory, getTurnSnapshot: () => undefined });
+      const viewer = new LocalFileViewerServer({ host: "0.0.0.0", port: 0, stateDirectory: directory, getTurnSnapshot: () => undefined,
+        directAccess: { allowFrom: ["192.168.0.33"] } });
       servers.push(viewer);
       const address = await viewer.start();
       viewer.enableWorkspaceApp("/workspace");
@@ -61,6 +62,7 @@ describe("LocalFileViewerServer", () => {
       ];
       const before = links();
       expect(before.every(link => new URL(link).hostname === "10.1.2.3")).toBe(true);
+      expect(viewer.createSharedWorkspaceEntryUrl(directory, "task-1")).toBe(before[0]);
       await Promise.resolve();
       interfaces.mockClear().mockReturnValue({ "Wi-Fi": [nic("192.168.0.7")] });
       expect(links()).toEqual(before.map(link => link.replace("10.1.2.3", "192.168.0.7")));
@@ -71,10 +73,35 @@ describe("LocalFileViewerServer", () => {
       await Promise.resolve();
       interfaces.mockReturnValue({});
       expect(new URL(viewer.createWorkspaceEntryUrl()!).hostname).toBe("127.0.0.1");
+      expect(viewer.createSharedWorkspaceEntryUrl()).toBeUndefined();
       await Promise.resolve();
       interfaces.mockReturnValue({ "Wi-Fi": [nic("192.168.0.8")] });
       expect(new URL(viewer.createWorkspaceEntryUrl()!).hostname).toBe("192.168.0.8");
     } finally { interfaces.mockRestore(); }
+  });
+
+  test("all sources on a loopback listener do not advertise direct access to other devices", async () => {
+    const viewer = new LocalFileViewerServer({ host: "127.0.0.1", port: 0, stateDirectory: createTemporaryDirectory(),
+      publicBaseUrl: "https://preview.example" });
+    servers.push(viewer);
+    await viewer.start();
+    viewer.enableWorkspaceApp("/workspace");
+    expect(viewer.createSharedWorkspaceEntryUrl()).toBeUndefined();
+    expect(viewer.createSharedWorkspaceEntryUrl(undefined, undefined, "https://online.example/workspace"))
+      .toBe("https://online.example/workspace");
+  });
+
+  test("a loopback-only wildcard listener keeps Workspace local without changing signed preview URLs", async () => {
+    const directory = createTemporaryDirectory();
+    const viewer = new LocalFileViewerServer({ host: "0.0.0.0", port: 0, stateDirectory: directory });
+    servers.push(viewer);
+    const { port, publicBaseUrl } = await viewer.start();
+    viewer.enableWorkspaceApp("/workspace");
+    expect(viewer.createWorkspaceEntryUrl()).toBe(`http://127.0.0.1:${port}/workspace`);
+    expect(viewer.createSharedWorkspaceEntryUrl(directory, "task")).toBeUndefined();
+    expect(new URL(viewer.createWorkspaceUrl(directory)!).origin).toBe(publicBaseUrl);
+    const cloud = "https://server.test/workspace?device=d&profile=p";
+    expect(viewer.createSharedWorkspaceEntryUrl(directory, "task", cloud)).toBe(cloud + "&task=task&pane=chat&list=changes");
   });
 
   test.each([["127.0.0.1", undefined], ["0.0.0.0", "https://example.test/bot"]] as const)(

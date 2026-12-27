@@ -1,5 +1,9 @@
+import { workspaceClient } from '../web/client/WorkspaceClient.js';
+import { WORKSPACE_NATIVE_AGENT } from '../src/protocol/WorkspaceContract.js';
+
 // Draft files stay on the device. Only an explicitly enabled image preview may carry bytes.
 function metadata(item) {
+  if (item.skill) return {kind:'reference',id:item.id,title:('Skill · $'+item.skill.name).slice(0,255),quote:''};
   const source = item.annotation || item.reference;
   if (source) return {
     kind:item.annotation ? 'annotation' : 'reference',id:item.id,
@@ -87,18 +91,21 @@ export class InputPrediction {
       held = false;
     },{passive:false});
 
-    // Use beforeinput for both physical and software keyboards; the first space stays native.
+    // Accept immediately. A second space can replace only the suffix we just inserted.
     input.addEventListener('beforeinput',event => {
       const first = this.firstSpace;
       this.firstSpace = undefined;
-      if (event.inputType !== 'insertText' || event.data !== ' ' || event.defaultPrevented ||
+      if (event.inputType !== 'insertText' || event.data !== ' ' || event.defaultPrevented || !event.cancelable ||
           event.isComposing || this.session.composing || this.skipSpace || input.disabled ||
           input.selectionStart !== input.value.length || input.selectionEnd !== input.value.length) return;
-      if (first && first.draft === input.value && Date.now()-first.at <= 300 && event.cancelable) {
+      const at = Date.now();
+      if (first && this.accepted === input.value && at-first.at <= 300) {
         event.preventDefault();
-        this.insert(first.suffix,input.value.length-1);
+        clearTimeout(first.timer);
+        this.insert(' ',first.start);
       } else if (!layer.hidden && input.value === this.prefix.textContent) {
-        this.firstSpace = {draft:input.value+' ',suffix:this.suffix.textContent,at:Date.now()};
+        event.preventDefault();
+        this.accept(at);
       }
     });
     input.addEventListener('keyup',() => { this.skipSpace = false; });
@@ -110,8 +117,9 @@ export class InputPrediction {
     this.press = undefined;
   }
 
-  render(text = '') {
+  render(text = '',receipt) {
     this.cancelPress();
+    this.receipt = receipt;
     if (!this.layer) return;
     this.layer.hidden = !text;
     this.layer.parentElement?.toggleAttribute('data-input-prediction',!!text);
@@ -139,10 +147,15 @@ export class InputPrediction {
     layer.scrollTop = input.scrollTop;
   }
 
-  accept() {
+  accept(spaceAt) {
     const {input} = this.session;
     if (this.layer.hidden || input.value !== this.prefix.textContent || this.session.composing || input.disabled) return false;
-    this.insert(this.suffix.textContent,input.value.length);
+    const start = input.value.length, receipt = this.receipt;
+    this.insert(this.suffix.textContent,start);
+    const report = () => this.session.suggestions.reportAcceptance(receipt);
+    // Commit only after the double-space undo window, without delaying the edit.
+    if (spaceAt !== undefined) this.firstSpace = {start,at:spaceAt,timer:setTimeout(report,301)};
+    else report();
     return true;
   }
 
@@ -204,12 +217,13 @@ export class InputPrediction {
 
   update() {
     const s = this.session, input = s.input, task = s.newDraft ?? s.task;
+    if (this.settings.agent === WORKSPACE_NATIVE_AGENT && workspaceClient.capabilityIssue('draft-responses')) return this.pause();
     if (this.issue || !this.settings.enabled || this.editing || !this.layer || !s.csrf || s.disposed) return;
     if (!s.connected || s.selecting) return this.pause();
     if (document.hidden) return;
     const scope = s.newDraft && task.agent
       ? {draftTask:{request:task.request,ephemeral:task.ephemeral,agent:task.agent,provider:task.provider,model:task.model}}
-      : task && !task.external && !s.newDraft ? {task:task.id} : {};
+      : task && !s.newDraft ? {task:task.id} : {};
     const scopeKey = JSON.stringify([s.connectionEpoch,scope,task?.agent,task?.provider,task?.model]);
     if (scopeKey !== this.scopeKey) {
       this.clear();
@@ -218,7 +232,7 @@ export class InputPrediction {
       void this.request('focus').catch(() => {});
     }
     if (!task || (!scope.task && !scope.draftTask) || input.disabled || s.composer.hidden || s.sentPromptEdit ||
-        s.composing || s.loadingDraftFiles.has(task.id) || s.clipboardPastes.has(task.id) || s.restoringFromQueue.has(task.id) ||
+        s.composing || s.completions?.active || s.loadingDraftFiles.has(task.id) || s.clipboardPastes.has(task.id) || s.restoringFromQueue.has(task.id) ||
         s.pendingSettings.has(task.id) || input.selectionStart !== input.value.length || input.selectionEnd !== input.value.length) {
       return this.pause();
     }
@@ -236,15 +250,13 @@ export class InputPrediction {
     const snapshot = JSON.stringify([attachments,draft]);
     if (snapshot === this.snapshot || snapshot === this.dismissed) return;
     this.dismissed = undefined;
-    const first = this.firstSpace;
     this.pause();
-    if (first?.draft === draft) this.firstSpace = first;
     this.snapshot = snapshot;
     const recommendation = !items.length && s.suggestions.enabled && s.suggestions.pending;
-    const cached = this.cache?.context === context ? this.cache.text :
-      recommendation?.task === task.id && recommendation.turn === s.head ? recommendation.text : undefined;
-    if (draft && cached?.startsWith(draft) && cached.length > draft.length) {
-      this.render(cached.slice(draft.length));
+    const cached = this.cache?.context === context ? this.cache :
+      recommendation?.task === task.id && recommendation.turn === s.head ? recommendation : undefined;
+    if (draft && cached?.text?.startsWith(draft) && cached.text.length > draft.length) {
+      this.render(cached.text.slice(draft.length),cached.receipt);
       return;
     }
     // Open the thread during the debounce interval; this does not submit a model turn.
@@ -279,8 +291,8 @@ export class InputPrediction {
       this.prepared = typeof result.vision === 'boolean' ? Promise.resolve(result) : undefined;
       retry = result.retryable;
       if (!result.text || draft.length+result.text.length > this.session.input.maxLength) return;
-      this.cache = {context,text:draft+result.text};
-      this.render(result.text);
+      this.cache = {context,text:draft+result.text,receipt:result.receipt};
+      this.render(result.text,result.receipt);
     } catch (error) {
       if (!signal.aborted) {
         this.prepared = undefined;

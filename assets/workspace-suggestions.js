@@ -1,5 +1,7 @@
-import { ChevronDown, createElement, TextCursorInput, WandSparkles } from 'lucide';
+import { ChevronDown, CirclePlay, createElement, Keyboard, SlidersHorizontal, TextCursorInput, WandSparkles } from 'lucide';
 import { InputPrediction } from './workspace-input-prediction.js';
+import { apiCatalog, responsesSettings } from './workspace-responses.js';
+import { WORKSPACE_NATIVE_AGENT } from '../src/protocol/WorkspaceContract.js';
 import { workspaceClient } from '../web/client/WorkspaceClient.js';
 
 const node = (tag, text) => {
@@ -7,6 +9,57 @@ const node = (tag, text) => {
   if (text) el.textContent = text;
   return el;
 };
+
+const compact = new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:1});
+const count = n => n >= 100000 ? compact.format(n) : n.toLocaleString('en-US');
+const duration = ms => ms < 1000 ? Math.round(ms)+' ms' : (ms/1000).toFixed(2)+' s';
+
+function example(inline) {
+  const hint = node('div'), copy = node('p'), toggle = node('button');
+  hint.className = 'workspace-example';
+  copy.className = 'workspace-account-hint';
+  copy.append(node('span',inline ? '写到一半时，帮你补全后半句。' : '每轮对话结束后，建议你接下来可以问什么。'));
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded','false');
+  toggle.setAttribute('aria-label',(inline ? '输入预测' : '下一步推荐')+'示例');
+  toggle.append(createElement(CirclePlay),'示例');
+  copy.append(toggle);
+  const demo = node('div'), line = node('div');
+  demo.className = 'workspace-example-demo';
+  demo.hidden = true;
+  demo.append(node('small',inline ? '正在输入' : '助手：桌面端已验证，手机端还没测试。'));
+  const suggestion = node('span',inline ? '移到标题右侧' : '也在手机上试一下。');
+  line.append(inline ? '把搜索框' : '',suggestion,node('kbd','Tab'));
+  demo.append(line);
+  toggle.onclick = () => {
+    demo.hidden = !demo.hidden;
+    toggle.setAttribute('aria-expanded',String(!demo.hidden));
+  };
+  hint.append(copy,demo);
+  return hint;
+}
+
+function statistics(feature,read) {
+  const row = node('dl');
+  row.className = 'workspace-draft-stats';
+  row.setAttribute('aria-label','本机累计统计');
+  const cells = ['执行次数','采纳率','平均耗时','非缓存 Token'].map(label => {
+    const cell = node('div'), value = node('dd','—');
+    cell.append(node('dt',label),value);
+    row.append(cell);
+    return (text,title) => { value.textContent = text; cell.title = title; };
+  });
+  void read('/draft-statistics').then(data => {
+    const {executions=0,generated=0,accepted=0,elapsedMs=0,completed=0,tokens=0,reported=0} = data[feature] ?? {};
+    cells[0](count(executions),'本机累计执行 '+executions+' 次，生成有效内容 '+generated+' 次');
+    cells[1](generated ? parseFloat((accepted*100/generated).toFixed(1))+'%' : '—',
+      '已采纳 '+accepted+' 次 / 有效生成 '+generated+' 次');
+    cells[2](completed ? duration(elapsedMs/completed) : '—','已完成 '+completed+' 次，不含失败和中断');
+    cells[3](reported ? (reported < executions ? '≥ ' : '')+count(tokens) : '—',
+      '非缓存输入与输出合计 '+(reported ? tokens.toLocaleString('en-US') : '未知')+'，'+reported+' / '+executions+' 次返回用量');
+  }).catch(() => { row.title = '统计暂不可用'; });
+  return row;
+}
 
 export class DraftSuggestions {
   constructor(session) {
@@ -35,10 +88,11 @@ export class DraftSuggestions {
   }
 
   get enabled() {
-    return !this.issue && this.settings.enabled;
+    return !this.issue && this.settings.enabled &&
+      !(this.settings.agent === WORKSPACE_NATIVE_AGENT && workspaceClient.capabilityIssue('draft-responses'));
   }
 
-  renderSettings(dialog, effortLabel) {
+  renderSettings(dialog, effortLabel, addPage) {
     if (!this.session.csrf) return;
     const controller = new AbortController(), requests = new Map();
     dialog.addEventListener('close',() => controller.abort(),{once:true});
@@ -52,14 +106,37 @@ export class DraftSuggestions {
       }
       return requests.get(key);
     };
-    this.renderSection(dialog,effortLabel,this,read);
-    this.renderSection(dialog,effortLabel,this.prediction,read);
-    const note = node('p','两项功能都会向所选模型发送对话摘录并消耗模型额度。');
+    const region = document.createDocumentFragment();
+    const apis = responsesSettings(region,this.session,read,id => {
+      for (const feature of [this,this.prediction]) {
+        if (id && feature.settings.agent === WORKSPACE_NATIVE_AGENT && feature.settings.provider === id) {
+          feature.clear();
+          if (feature === this) {
+            for (const page of this.session.taskPages.values()) delete page.data.draftSuggestion;
+          }
+          feature.restore();
+        }
+        feature.refreshAvailability?.();
+      }
+    },id => dialog.dispatchEvent(new CustomEvent('responses-catalog',{detail:id})),controller.signal);
+    const input = addPage('input',Keyboard,'智能输入');
+    this.renderSection(dialog,effortLabel,this,read,apis,input);
+    this.renderSection(dialog,effortLabel,this.prediction,read,apis,input);
+    const note = node('p','开启后，所选模型会收到相关对话或草稿，并消耗模型额度。');
     note.className = 'workspace-account-hint workspace-model-notice';
-    dialog.append(note);
+    const stats = node('section');
+    stats.className = 'workspace-input-usage';
+    stats.append(node('h4','智能输入使用统计'));
+    const issue = workspaceClient.capabilityIssue('draft-statistics');
+    if (issue) stats.append(node('p',issue));
+    else stats.append(node('strong','下一步推荐'),statistics('suggestion',read),
+      node('strong','输入预测'),statistics('prediction',read));
+    const advanced = addPage('advanced',SlidersHorizontal,'高级设置');
+    advanced.append(region);
+    input.append(note,stats);
   }
 
-  renderSection(dialog, effortLabel, feature, read) {
+  renderSection(dialog, effortLabel, feature, read, apis, input) {
     const inline = feature === this.prediction;
     const name = inline ? '输入预测' : '下一步推荐';
     const section = node('section'), title = node('label'), enabled = node('input');
@@ -74,10 +151,7 @@ export class DraftSuggestions {
     const status = node('span');
     status.setAttribute('role','status');
     title.append(icon,node('strong',name),status,enabled);
-    const hint = node('p',inline
-      ? '续写未发送的草稿，参考引用和附件信息。普通文件只发送名称、类型和大小。'
-      : '根据最近 20 轮提问和 2 轮回答，推荐下一条消息。');
-    hint.className = 'workspace-account-hint';
+    const hint = example(inline);
     const fields = node('div'), picker = node('button'), summary = node('span');
     fields.className = 'workspace-suggestion-controls';
     picker.type = 'button';
@@ -92,7 +166,7 @@ export class DraftSuggestions {
       label.className = 'workspace-prediction-images';
       images.type = 'checkbox'; images.setAttribute('aria-label','图片理解');
       images.onchange = () => commit(feature.settings);
-      label.append(images,node('span','图片理解'),node('small','发送压缩预览图'));
+      label.append(images,node('span','图片理解'),node('small','允许模型参考草稿里的图片'));
       fields.append(label);
     }
     const grant = this.session.csrf;
@@ -121,11 +195,13 @@ export class DraftSuggestions {
       });
     };
     let closePicker, revision = 0, renderedSettings;
-    const display = ({text,imagesDisabled}) => {
+    const display = ({text,imagesDisabled,parts}) => {
       picker.removeAttribute('aria-busy');
-      if (summary.textContent !== text) {
-        summary.textContent = picker.title = text;
-        picker.setAttribute('aria-label',name+'模型：'+text);
+      if (summary.textContent !== text || !!summary.querySelector('s') !== !!parts) {
+        if (parts) summary.replaceChildren(parts[0],node('s',parts[1]),parts[2]);
+        else summary.textContent = text;
+        picker.title = text+(parts ? '（不可用）' : '');
+        picker.setAttribute('aria-label',name+'模型：'+picker.title);
       }
       images.disabled = imagesDisabled;
     };
@@ -137,6 +213,24 @@ export class DraftSuggestions {
       fields.hidden = !enabled.checked;
       status.textContent = feature.issue;
       if (fields.hidden) return;
+      if (saved.agent === WORKSPACE_NATIVE_AGENT) {
+        const showApi = (apiName,unavailable) => {
+          const parts = ['AgentBot · '+(apiName || 'Responses API')+' · ',saved.model,
+            ' · '+(saved.thinking ? effortLabel(saved.thinking) : '接口默认')];
+          display({text:parts.join(''),imagesDisabled:!apiName,parts:unavailable ? parts : undefined});
+        };
+        if (feature.apiSummary?.id === saved.provider && feature.apiSummary.grant === grant)
+          showApi(feature.apiSummary.name,feature.apiSummary.unavailable === saved.model);
+        else picker.setAttribute('aria-busy','true');
+        const api = (await apis()).find(entry => entry.id === saved.provider);
+        if (renderedSettings !== saved || grant !== this.session.csrf || !dialog.open) return;
+        const unavailable = !api?.models.includes(saved.model) || api.unavailable?.includes(saved.model) ? saved.model : undefined;
+        if (api) feature.apiSummary = {id:api.id,name:api.name,grant,unavailable};
+        showApi(api?.name,unavailable);
+        if (unavailable)
+          status.textContent = workspaceClient.capabilityIssue('draft-responses') || '接口或模型不可用，请重选';
+        return;
+      }
       if (!saved.agent) return display({text:'跟随当前任务 · 最低可用',imagesDisabled:false});
       // Keep only the last resolved label and image capability, not the live model catalog.
       const key = JSON.stringify([saved.agent,saved.provider,saved.model,saved.thinking]);
@@ -177,14 +271,14 @@ export class DraftSuggestions {
       if (closePicker) { closePicker(true,true); return; }
       const saved = feature.settings, version = ++revision;
       status.textContent = '';
-      closePicker = this.openPicker(dialog,picker,saved,read,async (selection,pending) => {
+      closePicker = this.openPicker(dialog,picker,saved,read,apis,async (selection,pending) => {
         closePicker = undefined;
         if (!selection) return;
         // Dismissal can precede the default model for a newly chosen Agent or Provider.
         if (selection.agent && !selection.model) {
           const data = await pending?.catch(() => undefined);
           if (version !== revision || grant !== this.session.csrf || feature.settings !== saved || !dialog.open) return;
-          const model = data?.models.find(item => item.id === data.model) ?? data?.models.find(item => item.isDefault) ?? data?.models[0];
+          const model = data?.models.find(item => item.id === data.model) ?? data?.models.find(item => item.isDefault) ?? data?.models.find(item => !item.unavailable);
           if (!model) { status.textContent = '未能加载模型，已保留原设置'; return; }
           selection.provider = data.provider;
           selection.model = model.id;
@@ -196,12 +290,16 @@ export class DraftSuggestions {
       });
     };
     enabled.onchange = () => { commit({...feature.settings,enabled:enabled.checked}); void refresh(); };
-    section.append(title,hint,fields); dialog.append(section);
+    section.append(title,hint,fields);
+    input.append(section);
     const refreshAvailability = feature.refreshAvailability = () => {
       ++revision;
       closePicker?.(false,false);
       void refresh();
     };
+    dialog.addEventListener('responses-catalog',event => {
+      if (feature.settings.agent === WORKSPACE_NATIVE_AGENT && feature.settings.provider === event.detail) void refresh();
+    });
     dialog.addEventListener('close',async () => {
       if (feature.refreshAvailability === refreshAvailability) feature.refreshAvailability = undefined;
       closePicker?.(false,true);
@@ -214,7 +312,7 @@ export class DraftSuggestions {
     void refresh();
   }
 
-  openPicker(dialog,anchor,saved,read,done) {
+  openPicker(dialog,anchor,saved,read,apis,done) {
     const session = this.session, grant = session.csrf;
     const menu = node('div');
     menu.className = 'session-settings-picker workspace-suggestion-picker';
@@ -250,24 +348,30 @@ export class DraftSuggestions {
     window.addEventListener('resize',position,{signal});
     menu.showPopover?.();
     const view = session.bindSettingsMenu({menu,anchor,events},'模型设置',current,close);
-    void read('/task-agents').then(({agents,defaultAgent}) => {
+    void Promise.all([read('/task-agents').catch(() => ({agents:[]})),apis()]).then(([{agents,defaultAgent},connections]) => {
       if (!current()) return;
-      if (!agents.length) { view.showNote('没有可用的 Agent。',true); return; }
+      if (!agents.length && !connections.length) { view.showNote('没有可用的 Agent。',true); return; }
       const task = session.newDraft ?? session.task;
       const active = agents.some(item => item.name === task?.agent) ? task : undefined;
-      view.follow = {agent:active?.agent || defaultAgent || agents[0].name,provider:active?.provider,model:active?.model};
-      if (draft.follow || !agents.some(item => item.name === draft.agent)) Object.assign(draft,view.follow);
-      draft.agents = agents;
-      session.mountDraftModelPicker(view,draft,'model',follow => {
+      view.follow = {agent:active?.agent || defaultAgent || agents[0]?.name,provider:active?.provider,model:active?.model};
+      view.nativeAgent = connections.length ? WORKSPACE_NATIVE_AGENT : undefined;
+      draft.agents = connections.length ? [{name:WORKSPACE_NATIVE_AGENT,title:'AgentBot（内置）'},...agents] : agents;
+      if (draft.follow || !draft.agents.some(item => item.name === draft.agent)) Object.assign(draft,view.follow);
+      const reload = session.mountDraftModelPicker(view,draft,'model',follow => {
         changed = true;
         draft.follow = !!follow;
       },(agent,provider) => {
+        if (agent === WORKSPACE_NATIVE_AGENT) return pending = Promise.resolve(apiCatalog(connections,provider));
+        if (!agent) return pending = Promise.resolve({models:[],providers:[]});
         pending = read('/draft-settings',{agent,provider}).then(data => {
           if (provider && data.provider !== provider) throw new Error('服务商不可用，请重新选择。');
           return data;
         });
         return pending;
       });
+      dialog.addEventListener('responses-catalog',event => {
+        if (current() && draft.agent === WORKSPACE_NATIVE_AGENT && draft.provider === event.detail) void reload();
+      },{signal});
     }).catch(() => { if (current()) view.showNote('读取失败，请重试。',true); });
     return close;
   }
@@ -318,7 +422,7 @@ export class DraftSuggestions {
 
   empty(id) {
     const s = this.session;
-    return !s.composing && !s.input.value &&
+    return !s.composing && !s.completions?.active && !s.input.value &&
       !s.images(id).length && !s.loadingDraftFiles.has(id) && !s.clipboardPastes.has(id) && !s.restoringFromQueue.has(id) &&
       !s.taskHasQueuedPrompts(id,s.task) && !s.pendingSettings.has(id) && !s.sentPromptEdit &&
       ![...s.messages(id).values()].some(message => !message.accepted);
@@ -327,7 +431,7 @@ export class DraftSuggestions {
   available(preview = false) {
     const s = this.session, id = s.task?.id;
     return this.enabled && id && !s.disposed && s.csrf && !document.hidden && (!s.selecting || preview && s.target === id) && !s.newDraft &&
-      !s.task.external && !s.composer.hidden && !s.input.disabled && this.empty(id);
+      !s.composer.hidden && !s.input.disabled && this.empty(id);
   }
 
   restore() {
@@ -335,32 +439,38 @@ export class DraftSuggestions {
     if (s.headStatus === 'completed') this.completed(s.task?.id,s.head);
   }
 
-  loadPage({task,head,headStatus,draftSuggestion}) {
+  loadPage({task,head,headStatus,draftSuggestion,draftSuggestionReceipt}) {
     this.clear();
-    if (!this.enabled || task.external || !head || headStatus !== 'completed' || draftSuggestion === null) return;
-    this.pending = {task:task.id,turn:head,text:draftSuggestion};
+    if (!this.enabled || !head || headStatus !== 'completed' || draftSuggestion === null) return;
+    this.pending = {task:task.id,turn:head,text:draftSuggestion,receipt:draftSuggestionReceipt};
   }
 
   refreshPage(data) {
     if (data.headStatus !== 'completed') return;
     const {task,head,draftSuggestion} = data;
     const cached = this.session.taskPages.get(task.id)?.data;
-    if (cached?.head === head && draftSuggestion !== undefined) cached.draftSuggestion = draftSuggestion;
+    if (cached?.head === head && draftSuggestion !== undefined) {
+      cached.draftSuggestion = draftSuggestion;
+      cached.draftSuggestionReceipt = data.draftSuggestionReceipt;
+    }
     // A partial page or an overlapping refresh need not restart a live prediction.
     if (this.pending?.task === task.id && this.pending.turn === head &&
-        (draftSuggestion === undefined || draftSuggestion === this.pending.text)) return;
+        (draftSuggestion === undefined || draftSuggestion === this.pending.text && this.pending.receipt === data.draftSuggestionReceipt)) return;
     this.loadPage(data);
   }
 
   remember(text) {
     const {task,turn} = this.pending;
     const data = this.session.taskPages.get(task)?.data;
-    if (data?.head === turn) data.draftSuggestion = text;
+    if (data?.head === turn) {
+      data.draftSuggestion = text;
+      data.draftSuggestionReceipt = text ? this.pending.receipt : undefined;
+    }
   }
 
   completed(task,turn) {
     const s = this.session;
-    if (!turn || !task || !this.enabled || s.task?.id !== task || s.task.external || s.newDraft || s.selecting) return;
+    if (!turn || !task || !this.enabled || s.task?.id !== task || s.newDraft || s.selecting) return;
     if (this.pending?.task === task && this.pending.turn === turn) return this.update();
     this.clear();
     this.pending = {task,turn};
@@ -407,12 +517,13 @@ export class DraftSuggestions {
     const {signal} = pending.request = new AbortController();
     try {
       // Allow a queued request to wait for a slot before its 30-second generation window.
-      const {suggestion} = await s.fetch('/draft-suggestion',{signal,timeout:65_000,
+      const {suggestion,receipt} = await s.fetch('/draft-suggestion',{signal,timeout:65_000,
         body:{task:pending.task,turn:pending.turn}});
       if (signal.aborted || this.pending !== pending) return;
       if (!suggestion || !this.available() || s.task.id !== pending.task || s.head !== pending.turn || s.headStatus !== 'completed') return this.clear();
       pending.request = undefined;
       pending.text = suggestion;
+      pending.receipt = receipt;
       this.remember(suggestion);
       this.update();
     } catch (error) {
@@ -444,8 +555,14 @@ export class DraftSuggestions {
     void this.session.fetch('/draft-suggestion',{body:{task,turn,dismiss:true}}).catch(() => {});
   }
 
+  reportAcceptance(receipt) {
+    if (!receipt || !this.session.csrf || workspaceClient.capabilityIssue('draft-statistics')) return;
+    void this.session.fetch('/draft-statistics',{body:{receipt}}).catch(() => {});
+  }
+
   accept() {
     const s = this.session;
+    this.reportAcceptance(this.pending.receipt);
     s.input.value = this.pending.text;
     s.input.dispatchEvent(new window.Event('input',{bubbles:true}));
     s.input.focus({preventScroll:true});

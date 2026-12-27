@@ -96,6 +96,7 @@ describe("SettingsStore", () => {
     expect(f.store.read().values).toEqual({
       agent: "codex",
       updates: true,
+      alphaUpdates: false,
       ownerOnly: true,
       allGroupMessages: true,
     });
@@ -117,6 +118,7 @@ describe("SettingsStore", () => {
       "ownerOnly",
       "allGroupMessages",
       "updates",
+      "alphaUpdates",
     ]);
     expect(f.store.read("services").fields.map((entry) => entry.name)).toEqual([
       "console",
@@ -124,6 +126,7 @@ describe("SettingsStore", () => {
       "preview",
       "host",
       "port",
+      "allowFrom",
       "logLevel",
     ]);
     const paths = Object.keys(SETTINGS_SECTIONS).flatMap((section) =>
@@ -131,7 +134,7 @@ describe("SettingsStore", () => {
         .read(section, "codex")
         .fields.map((entry) => entry.path.join(".")),
     );
-    expect(paths).toHaveLength(16);
+    expect(paths).toHaveLength(18);
     expect(paths).not.toContain("fileViewer.publicBaseUrl");
     expect(paths).not.toContain("agents.codex.defaults.modelProvider");
     expect(paths).not.toContain("feishu.thinkingCardLayout");
@@ -521,6 +524,37 @@ describe("SettingsStore", () => {
     expect(fs.readdirSync(f.directory)).toEqual(["config.yaml"]);
   });
 
+  test("edits direct access independently of the listener and compares saved ranges by value", () => {
+    const f = fixture(yaml + "fileViewer:\n  host: 127.0.0.1\n  directAccess:\n    allowFrom: all\n");
+    const view = f.store.read("services");
+    expect(view.values.allowFrom).toBe("all");
+    const update = (value: string) => f.store.saveField("services", undefined, "allowFrom",
+      f.store.read("services").fieldRevisions.allowFrom, value);
+    const custom = update("127.0.0.1， 10.1.2.0/24, ::1");
+    expect(custom.pendingRestart).toBe(true);
+    expect(parse(f.read()).fileViewer.directAccess.allowFrom).toEqual(["127.0.0.1", "10.1.2.0/24", "::1"]);
+    expect(() => f.store.saveField("services", undefined, "host", view.fieldRevisions.host, "0.0.0.0")).toThrow("已变化");
+    const restarted = new SettingsStore(f.file, appConfigSchema.parse(parse(f.read())));
+    expect(restarted.read("services").pendingRestart).toBe(false);
+    for (const invalid of ["", "*", "10.1.0.0/33", "all, 127.0.0.1", "1.1.1.1,"]) {
+      expect(() => update(invalid)).toThrow("免登录直连来源");
+    }
+    expect(update("none").values.allowFrom).toBe("none");
+    expect(parse(f.read()).fileViewer.directAccess.allowFrom).toEqual([]);
+    expect(update("all").pendingRestart).toBe(false);
+    expect(parse(f.read()).fileViewer.directAccess.allowFrom).toBe("all");
+  });
+
+  test("does not silently widen access for old LAN listeners without an allowlist", () => {
+    const f = fixture(yaml + "fileViewer:\n  host: 0.0.0.0\n");
+    const view = f.store.read("services");
+    expect(view.values.allowFrom).toBe("127.0.0.0/8, ::1/128");
+    f.store.saveField("services", undefined, "logLevel", view.fieldRevisions.logLevel, "warn");
+    expect(parse(f.read()).fileViewer.directAccess).toBeUndefined();
+    f.store.saveField("services", undefined, "host", view.fieldRevisions.host, "127.0.0.1");
+    expect(parse(f.read()).fileViewer.directAccess.allowFrom).toEqual(["127.0.0.0/8", "::1/128"]);
+  });
+
   test("hides and rejects the address control without changing the existing URL", () => {
     const contents =
       yaml + 'fileViewer:\n  publicBaseUrl: "https://bot.example/prefix"\n';
@@ -558,6 +592,7 @@ describe("SettingsStore", () => {
       "ownerOnly",
       "allGroupMessages",
       "updates",
+      "alphaUpdates",
     ]);
     expect(f.store.read("agents").fields.map((entry) => entry.name)).toEqual([
       "reasoningEffort",

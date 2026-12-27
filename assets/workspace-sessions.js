@@ -13,6 +13,7 @@ import { FilePreview } from "./file-preview.js";
 import { FileUpload } from "./workspace-file-upload.js";
 import { TurnNavigation } from "./workspace-turn-navigation.js";
 import { DraftSuggestions } from "./workspace-suggestions.js";
+import { ComposerCommands, promptSkills, validSkill, hasInlineSkill, inlineSkillText } from "./workspace-composer.js";
 import { measureSwitch } from "./workspace-performance.js";
 (() => {
   const make = (tag, className, text) => {
@@ -171,6 +172,7 @@ import { measureSwitch } from "./workspace-performance.js";
   const imageTypes = ['image/png','image/jpeg','image/gif','image/webp'];
   const imageTypesByExtension = {png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp'};
   const draftClipboardType = 'application/x-agentbot-workspace-draft';
+  const draftClipboardText = 'application/x-agentbot-workspace-text';
   const draftClipboardId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
   const quoteLimitMessage = '文字附件合计不能超过 20,000 字符。';
   const chatImageSizeLimit = 256;
@@ -328,10 +330,10 @@ import { measureSwitch } from "./workspace-performance.js";
   const exceedsQuoteLimit = attachments => draftQuoteTextLength(attachments) > workspacePromptQuoteTextLimit;
   const draftQuote = ({kind,source,quote,note}) => ({id:uuid(),...(kind === 'annotation'
     ? {annotation:{...source,quote,note}} : {reference:{...source,quote}})});
-  const attachmentName = item => item.file?.name || item.name || sourceTitle(item.annotation || item.reference || {});
-  const packDraftAttachment = ({id,file,src,annotation,reference}) => ({id,file,preview:Boolean(src),annotation,reference});
-  const unpackDraftAttachments = attachments => (attachments || []).map(({id,file,preview,annotation,reference}) => annotation || reference
-    ? {id,annotation,reference} : preview ? draftAttachment(file,{id}) : {id,file});
+  const attachmentName = item => item.skill ? '$'+item.skill.name : item.file?.name || item.name || sourceTitle(item.annotation || item.reference || {});
+  const packDraftAttachment = ({id,file,src,annotation,reference,skill}) => ({id,file,preview:Boolean(src),annotation,reference,skill});
+  const unpackDraftAttachments = attachments => (attachments || []).map(({id,file,preview,annotation,reference,skill}) => skill
+    ? {id,skill} : annotation || reference ? {id,annotation,reference} : preview ? draftAttachment(file,{id}) : {id,file});
   const draftPreview = text => {
     if (typeof text !== 'string') return '';
     const compact = text.replace(/\s+/gu,' ').trim();
@@ -344,9 +346,10 @@ import { measureSwitch } from "./workspace-performance.js";
     action:'save',id:entry.id,text:entry.text,files:attachmentDraftPreview(entry.attachments),
     attachments:await Promise.all(entry.attachments.map(async item => item.file
       ? {name:item.file.name || 'file',type:item.file.type || '',preview:item.preview,data:await readAttachment(item.file)}
-      : {quote:promptQuotes([item])[0],anchor:(item.annotation || item.reference).anchor})),
+      : item.skill ? {skill:item.skill} : {quote:promptQuotes([item])[0],anchor:(item.annotation || item.reference).anchor})),
   });
   const decodeStash = entry => entry.attachments.map(item => {
+    if (item.skill) return {id:uuid(),skill:item.skill};
     if (item.quote) {
       const attachment = draftQuote(item.quote);
       if (item.anchor) (attachment.annotation || attachment.reference).anchor = item.anchor;
@@ -376,7 +379,8 @@ import { measureSwitch } from "./workspace-performance.js";
     const images = entries.filter(({attachment})=>attachment.src).map(({data})=>data);
     const files = entries.filter(({attachment})=>!attachment.src).map(({attachment,data})=>({name:attachment.file.name?.slice(0,255) || 'file',data}));
     // Keep file data first so progress tracking never has to re-encode image payloads.
-    return {...(files.length?{files}:{}),...(images.length?{images}:{}),...(quotes.length?{quotes}:{})};
+    const skills = promptSkills(attachments);
+    return {...(files.length?{files}:{}),...(images.length?{images}:{}),...(quotes.length?{quotes}:{}),...(skills.length?{skills}:{})};
   };
   const timeTool = tool => {
     const start = tool.startedAt, end = tool.completedAt;
@@ -536,6 +540,7 @@ import { measureSwitch } from "./workspace-performance.js";
       // Keep the pre-rename storage namespace, including IndexedDB attachments in open tabs.
       this.storageBase = base.replace(/\/workspace$/u,'/workspace-app');
       this.suggestions = new DraftSuggestions(this);
+      this.completions = new ComposerCommands(this);
       this.seenReplies = new Map();
       this.pendingReplyReads = new Map();
       this.left = app.querySelector('workspace-task-list'); this.chat = app.querySelector('workspace-chat');
@@ -616,6 +621,7 @@ import { measureSwitch } from "./workspace-performance.js";
         const reloading = (route === '/session' || response.status === 401)
           && this.app.reloadWorkspaceIfUpdated(response.headers?.get('X-AgentBot-Workspace-Revision'),response.headers?.get('X-AgentBot-Workspace-Instance'));
         if (!response.ok) {
+          if (route === '/login') throw connectionError(response.status,response.headers,data.code);
           if (response.status === 401 && route !== '/login' && this.csrf && !reloading) this.expire(connectionError(401));
           throw Object.assign(new Error(data.error || `请求失败（HTTP ${response.status}）`),{status:response.status,retryAfterMs:retryAfterMs(response.headers.get('retry-after'))});
         }
@@ -702,7 +708,7 @@ import { measureSwitch } from "./workspace-performance.js";
             const control = button(action.label,() => {
               if (action.id === 'retry') void this.reconnect();
               else if (action.id === 'refresh') window.location.reload();
-              else window.location.assign(action.id === 'login' ? workspaceLoginUrl(window.location.href) : '/#workspace');
+              else window.location.assign(action.href ?? (action.id === 'login' ? workspaceLoginUrl(window.location.href) : '/#workspace'));
             },index === 0 ? 'session-primary' : 'session-quiet');
             control.dataset.recoveryAction = action.id; actions.append(control);
           }
@@ -717,7 +723,9 @@ import { measureSwitch } from "./workspace-performance.js";
         return;
       }
     }
-    unlock({csrf,fileManager,serverStashes,suggestionSettings,openingSuggestion,taskListSettings}) {
+    unlock({csrf,fileManager,serverStashes,suggestionSettings,openingSuggestion,taskListSettings,canManageNetwork,softwareUpdate}) {
+      this.app.accountMenu?.updates?.receive(softwareUpdate);
+      this.canManageNetwork = canManageNetwork === true;
       this.connectionFailure = undefined;
       this.sessionFailures = 0;
       this.csrf = csrf;
@@ -811,6 +819,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.scheduleDialog?.close();
       this.draftFiles.dispose();
       this.suggestions.dispose();
+      this.completions.dispose();
       clearTimeout(this.catalogueTimer);
       this.disposed = true; this.stream?.close(); this.selection?.abort(); this.groupRequest?.abort(); this.resetNewer(); clearTimeout(this.searchTimer); clearTimeout(this.watchdog);
       clearTimeout(this.executionTimer); clearTimeout(this.safeRestartHoverTimer); clearTimeout(this.slowHeartbeat);
@@ -894,6 +903,7 @@ import { measureSwitch } from "./workspace-performance.js";
         try {
           const version = JSON.parse(event.data);
           if (version?.csrf) this.csrf = version.csrf;
+          this.app.accountMenu?.updates?.receive(version?.softwareUpdate);
           if (this.app.reloadWorkspaceIfUpdated(version?.revision,version?.instance)) return;
           this.applyTaskListSettings(version?.taskListSettings);
           if (version?.predictionSettings && !this.suggestions.prediction.editing) this.suggestions.prediction.configure(version.predictionSettings);
@@ -919,6 +929,9 @@ import { measureSwitch } from "./workspace-performance.js";
           this.taskPages.delete(activity.id);
           if (this.task?.id === activity.id) this.suggestions.clear();
         }
+      });
+      stream.addEventListener('software-update',event => {
+        if (this.stream === stream) this.app.accountMenu?.updates?.receive(JSON.parse(event.data));
       });
       stream.addEventListener('safe-restart',event => {
         if (this.stream !== stream) return;
@@ -1421,7 +1434,7 @@ import { measureSwitch } from "./workspace-performance.js";
       summary.append(heading,make('small','session-muted',details.join(' · ')),unread);
       row.append(summary);
       if (job.prompt) row.append(make('p','session-schedule-preview',job.prompt));
-      const names = [...(job.images ? [`${job.images} 张图片`] : []),...(job.files || []),...(job.quotes ? [`${job.quotes} 条引用或批注`] : [])];
+      const names = [...(job.images ? [`${job.images} 张图片`] : []),...(job.files || []),...(job.quotes ? [`${job.quotes} 条引用或批注`] : []),...(job.skills || []).map(name => '$'+name)];
       if (names.length) row.append(make('div','session-muted session-schedule-attachments',names.join(' · ')));
       if (job.notice) row.append(make('p','session-muted',job.notice));
       const actions = make('div','session-schedule-actions'), feedback = make('div','session-muted'); feedback.setAttribute('role','status');
@@ -1564,7 +1577,7 @@ import { measureSwitch } from "./workspace-performance.js";
         message = make('textarea'); message.rows = 3; message.maxLength = 24_000; message.value = job.prompt || '';
         this.dialogField(form,'Prompt',message);
       } else if (prompt) form.append(make('p','session-schedule-preview',prompt));
-      const names = job ? [...(job.images ? [`${job.images} 张图片`] : []),...(job.files || []),...(job.quotes ? [`${job.quotes} 条引用或批注`] : [])]
+      const names = job ? [...(job.images ? [`${job.images} 张图片`] : []),...(job.files || []),...(job.quotes ? [`${job.quotes} 条引用或批注`] : []),...(job.skills || []).map(name => '$'+name)]
         : attachments.map(attachmentName);
       if (names.length) form.append(make('div','session-muted session-schedule-attachments',names.join(' · ')));
       const advanced = make('details','session-schedule-advanced'), settings = make('div','session-schedule-fields');
@@ -1687,10 +1700,11 @@ import { measureSwitch } from "./workspace-performance.js";
       this.clearChatMotion();
       this.app.annotations?.cancel();
       if (this.selecting) this.cancelSelection();
+      this.completions.close();
       const task = this.task, resume = this.newDraft || restored || this.parkedDrafts.get(task?.id);
       this.newDraft = resume || {
         id:uuid(),request:uuid(),text:'',sourceTask:task?.id,directory:task?.project.root || this.app.filesPanel?.projectRoot || undefined,
-        agent:task?.agent,provider:task?.provider,model:task?.model,context:task?.context,thinking:task?.thinking,
+        agent:task?.agent,provider:task?.provider,model:task?.model,context:task?.context,thinking:task?.thinking,permissions:task?.permissions,
       };
       const draft = this.newDraft;
       this.parkedDrafts.delete(draft.sourceTask);
@@ -1708,7 +1722,7 @@ import { measureSwitch } from "./workspace-performance.js";
         if (this.csrf !== grant || (this.newDraft !== draft && this.parkedDrafts.get(draft.sourceTask) !== draft)) return;
         draft.agents = data.agents;
         if (!data.agents.some(agent=>agent.name === draft.agent)) {
-          Object.assign(draft,{agent:data.defaultAgent ?? data.agents[0]?.name,provider:undefined,model:undefined,context:undefined,thinking:undefined,request:uuid()});
+          Object.assign(draft,{agent:data.defaultAgent ?? data.agents[0]?.name,provider:undefined,model:undefined,context:undefined,thinking:undefined,permissions:undefined,request:uuid()});
         }
         if (this.newDraft === draft) { this.updateDraftView(); if (!draft.agent) this.setChatError('未配置支持 Workspace 的 App Server Agent。'); }
       }).catch(error => { if (this.newDraft === draft && this.csrf === grant) this.setChatError(error.message); });
@@ -1730,8 +1744,8 @@ import { measureSwitch } from "./workspace-performance.js";
       if (this.newDraft && !this.newDraft.ephemeral) drafts.push(this.newDraft);
       if (drafts.length) {
         this.newDraftSaved = save(this.newDraftKey,{active:(this.newDraft ?? this.resumeNewDraft)?.id,
-          drafts:drafts.map(({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,context,thinking,creationTitle,directoryPrompt,filesCollapsed}) =>
-            ({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,context,thinking,creationTitle,directoryPrompt,filesCollapsed}))},'sessionStorage');
+          drafts:drafts.map(({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,context,thinking,permissions,creationTitle,directoryPrompt,filesCollapsed}) =>
+            ({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,context,thinking,permissions,creationTitle,directoryPrompt,filesCollapsed}))},'sessionStorage');
       } else if (this.newDraftSaved) {
         this.newDraftSaved = false;
         save(this.newDraftKey,null,'sessionStorage');
@@ -2938,6 +2952,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.input.onbeforeinput = () => { beforeEdit = this.position(true); };
       this.input.oninput = () => {
         const position = beforeEdit; beforeEdit = undefined;
+        this.completions.inputChanged();
         if (this.newDraft) { this.newDraft.text = this.input.value; this.saveNewTaskDraft(); }
         else if (this.task) this.setDraft(this.task.id,this.input.value);
         this.updateComposer();
@@ -2945,19 +2960,28 @@ import { measureSwitch } from "./workspace-performance.js";
       };
       this.input.onkeydown = event => {
         if (event.isComposing || this.composing || event.keyCode === 229) return;
+        if (this.completions.keydown(event)) return;
         if (this.suggestions.keydown(event)) return;
         if (event.key !== 'Enter' || event.shiftKey) return;
         event.preventDefault();
         this.submit(event.ctrlKey || event.metaKey || event.altKey ? 'queue' : 'send');
       };
       this.input.setAttribute('aria-keyshortcuts','Enter Shift+Enter Tab Space Escape '+queueShortcuts);
-      this.input.oncompositionstart = () => { this.composing = true; this.suggestions.update(); this.suggestions.prediction.pause(); };
-      this.input.oncompositionend = () => { this.composing = false; this.suggestions.update(); this.suggestions.prediction.update(); };
+      this.input.addEventListener('compositionstart',() => { this.composing = true; this.completions.update(); this.suggestions.update(); this.suggestions.prediction.pause(); });
+      this.input.addEventListener('compositionend',() => { this.composing = false; input.dispatchEvent(new window.Event('input',{bubbles:true})); });
       this.opNote = make('div','session-operation'); this.opNote.setAttribute('role','status'); this.opNote.hidden = true;
       const actions = make('div','session-composer-actions');
       const picker = make('input'); picker.type = 'file'; picker.multiple = true; picker.hidden = true;
       picker.onchange = () => { this.addAttachments(picker.files); picker.value = ''; };
-      this.attach = iconButton('添加附件','M12 5v14M5 12h14','session-attach',() => picker.click());
+      this.attach = iconButton('添加附件','M12 5v14M5 12h14','session-attach',() => {
+        this.completions.close();
+        const view = this.openComposerMenu(this.attach,'添加到消息',this.annotationTask(),this.newDraft);
+        if (!view) return;
+        view.showNote('');
+        view.choices.append(button('添加文件或图片',() => { this.closeSettingsMenu(); picker.click(); },'session-settings-option'),
+          button('选择技能',() => this.completions.open('skills'),'session-settings-option'));
+      });
+      this.attach.setAttribute('aria-haspopup','dialog');
       this.stash = iconButton('暂存草稿','M12 3v10m-4-4 4 4 4-4M6 7H5L2.5 14v5a1.5 1.5 0 0 0 1.5 1.5h16a1.5 1.5 0 0 0 1.5-1.5v-5L19 7h-1M3 14h5l1.5 3h5l1.5-3h5',
         'session-stash',() => this.stashDraft());
       this.stashBadge = make('span','session-stash-count');
@@ -2972,7 +2996,10 @@ import { measureSwitch } from "./workspace-performance.js";
         }
         const id = event.clipboardData?.getData?.(draftClipboardType);
         if (event.target === input && id && draftClipboardId.test(id)) {
-          // The browser inserts plain text at the caret using its normal paste behavior.
+          if (event.clipboardData.types?.includes(draftClipboardText)) {
+            event.preventDefault(); input.setRangeText(event.clipboardData.getData(draftClipboardText),input.selectionStart,input.selectionEnd,'end');
+            input.dispatchEvent(new window.Event('input',{bubbles:true}));
+          }
           this.pasteDraftAttachments(this.annotationTask(),id);
         }
       });
@@ -3002,7 +3029,10 @@ import { measureSwitch } from "./workspace-performance.js";
       form.onsubmit = event => { event.preventDefault(); void this.submit('send'); };
       this.attachments = make('div','session-draft-images'); this.attachments.setAttribute('role','group'); this.attachments.setAttribute('aria-label','待发送附件');
       this.attachments.addEventListener('wheel',this.app.scrollbars.scrollStrip,{passive:false});
-      this.bindPromptSelection(form,input,this.attachments,() => this.images(this.annotationTask()));
+      this.bindPromptSelection(form,input,this.attachments,() => this.images(this.annotationTask()),items => {
+        const task = this.annotationTask();
+        this.replaceImages(task,this.images(task).filter(item => !items.includes(item) || item.skill && hasInlineSkill(input.value,item.skill)));
+      });
       this.imageNotice = make('div','session-image-notice session-error'); this.imageNotice.setAttribute('role','status'); this.imageNotice.hidden = true;
       this.draftStorageNote = make('div','session-image-notice session-error','草稿附件暂未保存，刷新可能会丢失。');
       this.draftStorageNote.setAttribute('role','status'); this.draftStorageNote.hidden = true;
@@ -3038,6 +3068,7 @@ import { measureSwitch } from "./workspace-performance.js";
       const trailing = make('div','session-composer-trailing'), controls = make('div','session-composer-controls');
       controls.append(this.stop,this.schedule,this.send); trailing.append(settings,controls); actions.append(this.attach,this.stash,trailing);
       form.append(this.attachments,field,actions,menu);
+      this.completions.mount(form,input);
       this.draftTools = make('div','session-new-draft-tools'); this.draftTools.hidden = true;
       this.executionBar = make('div','session-run-status'); this.executionBar.hidden = true; this.executionBar.tabIndex = 0;
       this.executionBar.setAttribute('role','group'); this.executionBar.setAttribute('aria-label','本轮执行信息');
@@ -3158,6 +3189,7 @@ import { measureSwitch } from "./workspace-performance.js";
       const current = () => this.settingsMenuState === view && menu.isConnected && this.csrf === grant
         && (draft ? this.newDraft === draft : this.task?.id === task);
       menu.classList.toggle('session-stash-picker',anchor === this.stash);
+      menu.classList.toggle('session-attach-picker',anchor === this.attach);
       return this.bindSettingsMenu(view,title,current,focus => this.closeSettingsMenu(focus,true));
     }
     bindSettingsMenu(view,title,current,close) {
@@ -3211,7 +3243,11 @@ import { measureSwitch } from "./workspace-performance.js";
         const row = button('',() => pick(model.id),'session-settings-option session-model-option');
         row.dataset.model = model.id;
         row.setAttribute('aria-pressed',String(active));
-        row.append(make('span','session-model-name',model.displayName || model.id));
+        row.append(make(model.unavailable ? 's' : 'span','session-model-name',model.displayName || model.id));
+        if (model.unavailable) {
+          row.title = '模型不可用';
+          row.append(make('span','session-model-load','不可用'));
+        }
         if (Number.isFinite(model.loadPercent)) {
           const load = make('span','session-model-load','负载 '+Math.round(model.loadPercent)+'%');
           row.append(load);
@@ -3301,7 +3337,73 @@ import { measureSwitch } from "./workspace-performance.js";
         }
       }
     }
+    async openPermissions() {
+      const draft = this.newDraft, task = draft ?? this.task;
+      if (!task || this.attach.disabled) return;
+      this.completions.close();
+      const view = this.openComposerMenu(this.modelButton,'权限模式',task.id,draft);
+      if (!view) return;
+      try {
+        const data = await this.fetch(draft ? '/draft-settings' : '/task-settings',
+          {params:draft ? {agent:draft.agent,provider:draft.provider} : {task:task.id},timeout:60_000});
+        if (!view.current()) return;
+        const selected = draft?.permissions ?? data.permissions ?? 'auto';
+        view.showNote('');
+        this.settingsOptions(view.choices,[['auto','自动执行 · auto'],['confirm','执行前确认 · confirm']],selected,async value => {
+          if (!view.current() || this.pendingSettings.has(task.id)) return;
+          if (draft) {
+            draft.permissions = value; draft.request = uuid(); this.saveNewTaskDraft();
+            this.closeSettingsMenu(); this.input.focus({preventScroll:true}); return;
+          }
+          this.pendingSettings.add(task.id); this.updateComposer(); view.showNote('正在保存…');
+          try {
+            const result = await this.fetch('/task-settings',{body:{task:task.id,setting:'permissions',value},timeout:60_000});
+            if (view.current()) {
+              task.permissions = result.permissions;
+              this.taskSettingsCache.delete(task.id); this.closeSettingsMenu(); this.input.focus({preventScroll:true});
+            }
+          } catch (error) { if (view.current()) view.showNote(error.message,true); }
+          finally { this.pendingSettings.delete(task.id); this.updateComposer(); }
+        });
+        view.choices.querySelector('[aria-pressed=true]')?.focus({preventScroll:true});
+      } catch (error) { if (view.current()) view.showNote(error.message,true); }
+    }
+    async composerTaskAction(action) {
+      if (this.newDraft) { this.setChatError(action === 'new' ? '已经在新任务草稿中。' : '请先发送消息，再创建分支。'); return; }
+      const source = this.task?.id, grant = this.csrf;
+      if (!source || this.pendingTurnActions.has(source)) return;
+      const text = this.input.value, original = this.images(source), attachments = original.map(packDraftAttachment);
+      if (action === 'new') {
+        const parked = this.parkedDrafts.get(source);
+        const combined = [parked?.text,text].filter(Boolean).join('\n\n');
+        if (combined.length > 24_000) { this.setChatError('请先处理已有的新任务草稿，合并后的消息过长。'); return; }
+        if (parked) {
+          await this.restoreDraftFiles(parked.id);
+          if (this.csrf !== grant || this.disposed || this.task?.id !== source || this.newDraft || this.input.value !== text
+            || this.images(source).length !== original.length || this.images(source).some((item,index) => item !== original[index])) return;
+        }
+        this.openNewTask();
+        this.input.value = this.newDraft.text = combined;
+        this.addDraftAttachments(this.newDraft.id,attachments);
+        this.setDraft(source,''); this.replaceImages(source,[]);
+        this.saveNewTaskDraft(); this.updateComposer(); this.input.focus({preventScroll:true}); return;
+      }
+      this.pendingTurnActions.add(source);
+      this.setChatError('正在创建分支…');
+      try {
+        const result = await this.fetch(this.task.external ? '/chat-access' : '/task-fork',
+          {body:this.task.external ? {task:source,action:'fork'} : {task:source},timeout:300_000});
+        if (this.csrf !== grant || this.disposed) return;
+        this.setDraft(result.id,text); this.addDraftAttachments(result.id,attachments);
+        if (this.draft(source) === text) this.setDraft(source,'');
+        this.replaceImages(source,this.images(source).filter(item => !original.includes(item)));
+        if (this.task?.id === source && !this.newDraft) await this.choose(result.id);
+        void this.loadGroups(true);
+      } catch (error) { if (this.task?.id === source && this.csrf === grant) this.setChatError(error.message); }
+      finally { this.pendingTurnActions.delete(source); }
+    }
     openTaskSettings(preferred) {
+      this.completions.close();
       if (this.newDraft) { this.openDraftSettings(this.newDraft,preferred); return; }
       const task = this.task?.id, grant = this.csrf;
       if (!task || !grant || this.selecting || this.task.status === 'closed') return;
@@ -3563,8 +3665,8 @@ import { measureSwitch } from "./workspace-performance.js";
       const replaced = view.onClose?.(dismissed);
       if (focus && !replaced && !view.anchor.disabled) view.anchor.focus({preventScroll:true});
     }
-    renderSuggestionSettings(dialog) {
-      this.suggestions.renderSettings(dialog,value => Object.hasOwn(effortNames,value) ? effortNames[value] : value);
+    renderSuggestionSettings(dialog,addPage) {
+      this.suggestions.renderSettings(dialog,value => Object.hasOwn(effortNames,value) ? effortNames[value] : value,addPage);
     }
     readComposerModelCatalog(agent,provider,refresh = false) {
       const previous = this.composerModelCatalog, grant = this.csrf;
@@ -3610,12 +3712,13 @@ import { measureSwitch } from "./workspace-performance.js";
         const sections = thinkingOnly ? [] : [
           {setting:'agent',label:'Agent',items:agents,selected:draft.agent},
           {setting:'provider',label:'Provider',items:providers.map(item=>[item.id,item.displayName || item.id]),selected:catalog?.provider},
-        ].filter(section=>section.items.length > 1);
+        ].filter(section=>section.items.length > 1 || section.setting === 'provider' && catalog?.responses ||
+          section.setting === 'agent' && view.nativeAgent);
         const selected = readPreferences ? settingsModel(catalog,draft.model) : composerModel(catalog,draft);
         const levels = selected?.supportedReasoningEfforts ?? [];
         const effort = readPreferences ? draft.thinking ?? '' : modelReasoningEffort(selected,draft.thinking,catalog?.thinking);
         const efforts = levels.map(item=>[item.value,effortLabel(item.value,' · ')]);
-        if (readPreferences && levels.length) efforts.unshift(['','最低可用']);
+        if (readPreferences && levels.length) efforts.unshift(['',catalog.responses ? '接口默认' : '最低可用']);
         if (!thinkingOnly && efforts.length) sections.push({setting:'thinking',label:'思考强度',items:efforts,selected:effort});
         const section = sections.find(item=>item.setting === submenu);
         submenu = section?.setting;
@@ -3633,8 +3736,9 @@ import { measureSwitch } from "./workspace-performance.js";
           }
           if (section) {
             if (value === chosen) { back(); return; }
+            if (setting === 'agent' && value === view.nativeAgent) chosenEffort = undefined;
             Object.assign(draft,{provider:undefined,model:undefined,context:undefined,thinking:readPreferences ? chosenEffort : undefined,
-              defaultModel:undefined,[setting]:value});
+              ...(setting === 'agent' ? {permissions:undefined} : {}),defaultModel:undefined,[setting]:value});
             expandedModel = undefined;
             catalog = setting === 'provider' ? {providers,provider:value,models:[]} : undefined;
             save(); showNote('正在读取…'); back(); void load();
@@ -3705,7 +3809,7 @@ import { measureSwitch } from "./workspace-performance.js";
           if (!current() || loading !== pending) return;
           const providers = data.providers ?? [], unavailable = requestedProvider && data.provider !== requestedProvider;
           if (readPreferences) {
-            const model = settingsModel(data,draft.model) ?? settingsModel(data) ?? data.models[0];
+            const model = settingsModel(data,draft.model) ?? settingsModel(data) ?? data.models.find(item => !item.unavailable);
             const missing = draft.model && draft.model !== model?.id;
             catalog = data;
             draft.provider = data.provider;
@@ -3741,6 +3845,7 @@ import { measureSwitch } from "./workspace-performance.js";
       };
       render();
       void load();
+      return load;
     }
     setChatError(message, retry = false, action) {
       if (!this.chatError?.isConnected) return;
@@ -4012,7 +4117,7 @@ import { measureSwitch } from "./workspace-performance.js";
         const old = entry.rows.get(key), signature = JSON.stringify(value);
         rows.set(key,old?.signature === signature ? old : {signature,node:build()});
       };
-      const message = (key, role, text, images, answer, note, outgoing, files, request, startedAt, quotes, editText, messageId) => {
+      const message = (key, role, text, images, answer, note, outgoing, files, request, startedAt, quotes, editText, messageId, skills) => {
         if (child && role === 'user') {
           place(key,[text,images],() => {
             const prompt = this.disclosure('session-tool session-subagent-prompt',key === 'prompt' ? '任务指令' : '追加指令');
@@ -4026,14 +4131,14 @@ import { measureSwitch } from "./workspace-performance.js";
         startedAt ??= previous?.startedAt;
         const edit = editable && !outgoing?.error && editText !== undefined
           ? {turn:turn.id,message:messageId,text:editText} : undefined;
-        const signature = JSON.stringify([role,text,images,answer,note,outgoing?.error,outgoing?.error && this.task.status,files,startedAt,quotes,edit]);
+        const signature = JSON.stringify([role,text,images,answer,note,outgoing?.error,outgoing?.error && this.task.status,files,startedAt,quotes,edit,skills]);
         if (previous?.signature === signature) { rows.set(key,previous); return; }
         if (this.sentPromptEdit && previous?.node.contains(this.sentPromptEdit.form)) { rows.set(key,previous); return; }
         const animate = key === revealing && this.outputReveal.enabled && !this.newDraft && this.body.clientHeight;
         const before = animate ? outputBody(previous?.node)?.textContent ?? '' : undefined;
         if (before === undefined) this.outputReveal.finish(previous?.node);
         const imageUrls = images?.map(src => src && workspaceClient.resource(src));
-        const node = this.messageNode(role,text,imageUrls,answer,note,outgoing,files,startedAt,quotes,edit);
+        const node = this.messageNode(role,text,imageUrls,answer,note,outgoing,files,startedAt,quotes,edit,skills);
         if (previous?.node.localName === node.localName && !outgoing?.error && !previous.node.querySelector('.session-send-retry')) {
           if (role === 'user' && request) {
             const oldImages = previous.node.querySelectorAll('.session-message-images > *');
@@ -4058,14 +4163,14 @@ import { measureSwitch } from "./workspace-performance.js";
         if (edit) {
           // Live updates clone newly added controls. Bind to the row that survived the patch.
           const row = rows.get(key).node, control = row.querySelector('.session-edit-sent-message');
-          control.onclick = () => this.openSentPromptEdit(row,row.querySelector('.session-message.user'),control,{...edit,head:this.head,images:imageUrls,files,quotes});
+          control.onclick = () => this.openSentPromptEdit(row,row.querySelector('.session-message.user'),control,{...edit,head:this.head,images:imageUrls,files,quotes,skills});
         }
         if (richHtml(answer).includes('data-diagram')) bindChatDiagrams(rows.get(key).node);
         if (before !== undefined) this.outputReveal.update(rows.get(key).node,before);
       };
       let awaitingOutput = !turn.answer;
-      if (turn.prompt || turn.promptImages?.length || turn.promptFiles?.length || turn.promptQuotes?.length)
-        message('prompt','user',turn.prompt,turn.promptImages,undefined,undefined,op,turn.promptFiles,turn.promptRequestId,turn.startedAt,turn.promptQuotes,turn.editText);
+      if (turn.prompt || turn.promptImages?.length || turn.promptFiles?.length || turn.promptQuotes?.length || turn.promptSkills?.length)
+        message('prompt','user',turn.prompt,turn.promptImages,undefined,undefined,op,turn.promptFiles,turn.promptRequestId,turn.startedAt,turn.promptQuotes,turn.editText,undefined,turn.promptSkills);
       for (const item of turn.timeline) {
         if (active && item.kind === 'system' && item.id === turn.modelQueue?.id) continue;
         const key = item.kind === 'user' && item.requestId ? 'steer:'+item.requestId : 'activity:'+item.id;
@@ -4080,7 +4185,7 @@ import { measureSwitch } from "./workspace-performance.js";
           usedGroups.add(group); rows.set(key,group);
         }
         else if (item.kind === 'reasoning') rows.set(key,this.thinkingSummary(item,entry.rows.get(key)));
-        else if (item.kind === 'user') message(key,'user',item.text,item.images,undefined,undefined,undefined,item.files,item.requestId,item.startedAt,item.quotes,item.editText,item.id);
+        else if (item.kind === 'user') message(key,'user',item.text,item.images,undefined,undefined,undefined,item.files,item.requestId,item.startedAt,item.quotes,item.editText,item.id,item.skills);
         else message(key,'assistant',item.text,undefined,item.rich,item.kind === 'system' ? 'session-system' : 'session-commentary');
         if (item.kind !== 'system') awaitingOutput = item.kind === 'user';
       }
@@ -4249,7 +4354,7 @@ import { measureSwitch } from "./workspace-performance.js";
       if (source.url) return () => this.app.openQuoteWeb(source.url);
       if (source.commitId) return () => void this.app.openQuoteCommit(source);
     }
-    messageNode(role,text,images,answer,note,outgoing,files,startedAt,quotes,edit) {
+    messageNode(role,text,images,answer,note,outgoing,files,startedAt,quotes,edit,skills) {
       const node = make('section','session-message '+role+(note?' '+note:''));
       node.setAttribute('aria-label',role === 'user' ? '你的消息' : note === 'session-commentary' ? '进展说明'
         : note ? '运行提示' : 'Agent 回答');
@@ -4263,6 +4368,13 @@ import { measureSwitch } from "./workspace-performance.js";
           if (item.displaySize) void item.displaySize.then(size => this.applyChatImageSize(image,size));
         }
         node.append(attachments);
+      }
+      if (skills?.length) {
+        const list = make('div','session-message-skills');
+        for (const skill of skills) {
+          const label = make('span','session-message-skill','$'+skill.name); label.dataset.tooltip = skill.path; list.append(label);
+        }
+        node.append(list);
       }
       const promptText = text || (role === 'user' && quotes?.some(item => item.kind === 'annotation')
         ? workspacePromptAnnotationInstruction : '');
@@ -4327,7 +4439,7 @@ import { measureSwitch } from "./workspace-performance.js";
       if (meta.childElementCount) row.append(meta);
       return row;
     }
-    bindPromptSelection(form,input,strip,attachments) {
+    bindPromptSelection(form,input,strip,attachments,onCut) {
       const clear = () => form.removeAttribute('data-attachments-selected');
       const full = () => input.selectionStart === 0 && input.selectionEnd === input.value.length;
       const selectAll = () => {
@@ -4379,18 +4491,26 @@ import { measureSwitch } from "./workspace-performance.js";
         window.addEventListener('pointercancel',finish,true);
         window.addEventListener('blur',finish);
       });
-      input.addEventListener('copy',event => {
-        if (event.defaultPrevented || !event.clipboardData || !form.hasAttribute('data-attachments-selected') || !full()) return;
+      for (const type of ['copy','cut']) input.addEventListener(type,event => {
+        if (event.defaultPrevented || !event.clipboardData || type === 'cut' && (input.readOnly || input.disabled)) return;
         if ((this.newDraft ?? this.task)?.ephemeral) return;
-        const items = attachments();
+        const text = input.value.slice(input.selectionStart,input.selectionEnd);
+        const items = form.hasAttribute('data-attachments-selected') && full() ? attachments()
+          : attachments().filter(item => item.skill && hasInlineSkill(text,item.skill));
         if (!items.length) return;
         const id = uuid();
         // Only the token crosses the clipboard. Resolve previously sent files on paste.
-        event.clipboardData.setData('text/plain',input.value);
+        const content = inlineSkillText(text,items);
+        event.clipboardData.setData('text/plain',content);
+        if (items.some(item => item.skill)) event.clipboardData.setData(draftClipboardText,content);
         event.clipboardData.setData(draftClipboardType,id);
         event.preventDefault();
         this.draftFiles.writeClipboard(id,items.map(item => item.imageIndex !== undefined || item.fileIndex !== undefined
           ? {download:item.src || item.url,name:item.name,preview:item.imageIndex !== undefined} : packDraftAttachment(item)));
+        if (type === 'cut') {
+          input.setRangeText('',input.selectionStart,input.selectionEnd,'end');
+          onCut?.(items); input.dispatchEvent(new window.Event('input',{bubbles:true}));
+        }
       });
     }
     openSentPromptEdit(row,bubble,control,prompt) {
@@ -4406,12 +4526,21 @@ import { measureSwitch } from "./workspace-performance.js";
         ...(prompt.images || []).map((src,imageIndex) => ({id:uuid(),imageIndex,src,name:src ? '图片 '+(imageIndex+1) : '图片不可用'})),
         ...(prompt.files || []).map(({name,url},fileIndex) => ({id:uuid(),fileIndex,name,url})),
         ...(prompt.quotes || []).map(draftQuote),
+        ...(prompt.skills || []).map(skill => ({id:uuid(),skill})),
       ];
+      input.value = inlineSkillText(input.value,items);
       const edit = this.sentPromptEdit = {row,bubble,control,form,input,note,cancel,send,prompt,items,task:this.task.id};
       actions.append(note,cancel,send); form.append(input,actions); bubble.hidden = control.hidden = true;
       row.prepend(form);
       this.setupSentPromptAttachments(edit,actions);
-      input.oninput = edit.update;
+      input.oninput = event => {
+        if (!event.isComposing) {
+          const keep = edit.items.filter(item => !item.skill || hasInlineSkill(input.value,item.skill));
+          if (keep.length !== edit.items.length) edit.replace(keep);
+        }
+        edit.update();
+      };
+      input.addEventListener('compositionend',() => input.dispatchEvent(new window.Event('input',{bubbles:true})));
       input.onkeydown = event => {
         if (event.isComposing || event.keyCode === 229) return;
         if (event.key === 'Escape') { event.stopPropagation(); this.closeSentPromptEdit(true); }
@@ -4424,7 +4553,9 @@ import { measureSwitch } from "./workspace-performance.js";
       const {form,input,note,send,items} = edit;
       const strip = make('div','session-draft-images');
       strip.setAttribute('role','group'); strip.setAttribute('aria-label','编辑消息附件');
-      this.bindPromptSelection(form,input,strip,() => edit.items);
+      this.bindPromptSelection(form,input,strip,() => edit.items,items => {
+        edit.replace(edit.items.filter(item => !items.includes(item) || item.skill && hasInlineSkill(input.value,item.skill)));
+      });
       strip.addEventListener('wheel',this.app.scrollbars.scrollStrip,{passive:false});
       const picker = make('input'); picker.type = 'file'; picker.multiple = true; picker.hidden = true;
       const attach = iconButton('添加附件','M12 5v14M5 12h14','session-attach',() => picker.click());
@@ -4444,6 +4575,8 @@ import { measureSwitch } from "./workspace-performance.js";
         for (const item of edit.items) if (item.file && !next.includes(item)) revokeAttachment(item);
         if (!next.includes(edit.editing)) { edit.editing = undefined; annotation.hidden = true; }
         edit.items = next; edit.changed = true; edit.payload = undefined; setText(note,'');
+        const text = inlineSkillText(input.value,next);
+        if (input.value !== text) input.value = text;
         this.renderAttachmentStrip(edit.task,strip,next,edit);
         if (added) strip.scrollLeft = strip.scrollWidth;
         edit.update();
@@ -4482,6 +4615,10 @@ import { measureSwitch } from "./workspace-performance.js";
         if (files.length) { event.preventDefault(); addFiles(files); return; }
         const id = event.clipboardData?.getData?.(draftClipboardType);
         if (!id || !draftClipboardId.test(id)) return;
+        if (event.clipboardData.types?.includes(draftClipboardText)) {
+          event.preventDefault(); input.setRangeText(event.clipboardData.getData(draftClipboardText),input.selectionStart,input.selectionEnd,'end');
+          input.dispatchEvent(new window.Event('input',{bubbles:true}));
+        }
         edit.pasting = (edit.pasting || 0)+1; edit.update();
         try {
           const pasted = await this.readClipboardAttachments(id);
@@ -4590,7 +4727,7 @@ import { measureSwitch } from "./workspace-performance.js";
     outgoingNode(message) {
       return this.messageNode('user',message.payload.text,message.images.filter(image=>image.src),
         undefined,undefined,message,message.images.filter(isFileAttachment)
-          .map(image=>({name:image.file.name,id:image.id})),message.startedAt,promptQuotes(message.images));
+          .map(image=>({name:image.file.name,id:image.id})),message.startedAt,promptQuotes(message.images),undefined,promptSkills(message.images));
     }
     outgoingRow(message,previous) {
       const signature = JSON.stringify([message.error,message.error && message.stale,this.task.status === 'closed']);
@@ -4979,7 +5116,9 @@ import { measureSwitch } from "./workspace-performance.js";
       this.updateRollingTitle(group,item.title);
       const rows = new Map(visibleTools ? [...group.rows].filter(([id,row]) => row.node.open && !visibleTools.has(id)) : []);
       for (const tool of item.tools) rows.set(tool.id,this.executionTool(turn,tool,group));
-      setText(group.badge,rows.size ? `· ${rows.size} 项工具` : '');
+      let images = 0;
+      for (const row of rows.values()) images += row.request.tool.imageCount || 0;
+      setText(group.badge,rows.size ? `· ${rows.size} 项工具` + (images ? ` · ${images} 张图片` : '') : '');
       syncRows(group.tools,group.rows,rows); group.rows = rows;
       this.refreshExecutionGroup(group);
       return group;
@@ -5527,8 +5666,13 @@ import { measureSwitch } from "./workspace-performance.js";
       let total = images.reduce((size,image) => size+attachmentBytes(image),0);
       let quoteLength = draftQuoteTextLength(images);
       const issues = new Set();
-      for (const {file,preview,annotation,reference} of items) {
-        if (file) {
+      for (const {file,preview,annotation,reference,skill} of items) {
+        if (skill) {
+          if (!validSkill(skill)) { issues.add('技能引用无效，请重新选择。'); continue; }
+          if (added.some(item => item.skill?.path === skill.path)) continue;
+          if (promptSkills(added).length >= 64) { issues.add('每条消息最多选择 64 个技能。'); continue; }
+          added.push({id:uuid(),skill:{name:skill.name,path:skill.path}});
+        } else if (file) {
           if (total+file.size > MAX_ATTACHMENT_BYTES) {
             issues.add(ATTACHMENT_LIMIT_MESSAGE); continue;
           }
@@ -5804,7 +5948,9 @@ import { measureSwitch } from "./workspace-performance.js";
           }
           const position = visible() && this.position(true);
           if (useFullText) { optimistic = full; write(full); }
-          restored = [...files.map(file => draftAttachment(file)),...quotes];
+          const skills = (queued.skills || []).filter(skill => !previous.some(item => item.skill?.path === skill.path));
+          if (promptSkills(previous).length+skills.length > 64) throw new Error('请先处理已有技能，合并后超过 64 个技能。');
+          restored = [...files.map(file => draftAttachment(file)),...quotes,...skills.map(skill => ({id:uuid(),skill}))];
           if (restored.length) this.replaceImages(task,[...previous,...restored]);
           restore.attachments = false;
           if (visible()) { this.updateComposer(); this.keepComposerPosition(position); }
@@ -5850,14 +5996,14 @@ import { measureSwitch } from "./workspace-performance.js";
     renderDraftImages(task) {
       const all = this.images(task);
       if (this.renderedDraftTask !== task || !all.length) this.composer.removeAttribute('data-attachments-selected');
-      if (this.renderedDraftImages === all && this.renderedDraftTask === task && this.attachments.childElementCount === all.length) return;
+      if (this.renderedDraftImages === all && this.renderedDraftTask === task && this.attachments.childElementCount === all.filter(item => !item.skill).length) return;
       this.renderedDraftImages = all; this.renderedDraftTask = task;
       this.app.annotations?.updateDrafts(task,all);
       this.renderAttachmentStrip(task,this.attachments,all);
     }
     renderAttachmentStrip(task,strip,all,edit) {
       const existing = new Map([...strip.children].map(node => [node.dataset.image,node]));
-      const nodes = all.map((image,index) => {
+      const nodes = all.filter(item => !item.skill).map((image,index) => {
         const name = attachmentName(image) || `附件 ${index+1}`;
         if (existing.has(image.id)) return existing.get(image.id);
         const tile = make('div','session-image-tile'); tile.dataset.image = image.id;
@@ -6363,7 +6509,7 @@ import { measureSwitch } from "./workspace-performance.js";
     updateSendButton() {
       const draft = this.newDraft, task = draft ?? this.task, queuedText = queueCommandText(this.input.value);
       const suggestion = this.suggestions.sendableText();
-      this.send.disabled = this.attach.disabled || this.clipboardPastes.has(task?.id) || this.restoringFromQueue.has(task?.id)
+      this.send.disabled = this.attach.disabled || this.completions.blocked || this.clipboardPastes.has(task?.id) || this.restoringFromQueue.has(task?.id)
         || this.pendingSettings.has(task?.id) || Boolean(draft && !draft.agent)
         || !((queuedText ?? this.input.value).trim() || this.images(task?.id).length || suggestion);
       labelButton(this.send,suggestion ? '发送推荐' : !draft && queuedText !== undefined ? '排队发送'
@@ -6415,6 +6561,9 @@ import { measureSwitch } from "./workspace-performance.js";
       this.thinkingButton.firstElementChild.textContent = thinking || '思考强度';
       const pastingAttachments = this.clipboardPastes.has(task?.id);
       this.updateStash(task?.id,this.attach.disabled || pastingAttachments || Boolean(restoring));
+      this.completions.restoreSkills();
+      this.renderDraftImages(task?.id);
+      this.completions.update();
       this.suggestions.update();
       this.suggestions.prediction.update();
       this.schedule.hidden = Boolean(draft || task?.ephemeral || task?.external);
@@ -6593,6 +6742,8 @@ import { measureSwitch } from "./workspace-performance.js";
       if (!this.csrf || this.selecting || this.disposed) return;
       const task = this.task?.id;
       if (action === 'stop') { if (task && !this.stop.disabled && !this.stop.hidden) void this.submitStop(task); return; }
+      if (this.attach.disabled) return;
+      if (action !== 'suggestion' && this.completions.beforeSubmit()) return;
       if (this.send.disabled) return;
       const queuedText = queueCommandText(this.input.value);
       const images = this.images(this.newDraft?.id ?? task);
@@ -6605,6 +6756,7 @@ import { measureSwitch } from "./workspace-performance.js";
         return;
       }
       if (!task) return;
+      const suggestionReceipt = action === 'suggestion' ? this.suggestions.pending.receipt : undefined;
       if (action === 'suggestion') { this.suggestions.clear(); action = 'send'; }
       else if (queuedText !== undefined) action = 'queue';
       else if (action === 'queue' && !forceQueue && !this.shouldQueuePrompt()) action = 'send';
@@ -6612,7 +6764,8 @@ import { measureSwitch } from "./workspace-performance.js";
       const request = uuid();
       const position = action === 'queue' ? this.position() : {bottom:true};
       const turn = action === 'send' && !this.task.external && activeTurn(this.headStatus) ? this.head : undefined;
-      const message = {payload:{task,request,text:text.trim(),...(turn ? {action:'steer',turn} : {action})},images,startedAt:Date.now()};
+      const message = {payload:{task,request,text:text.trim(),...(turn ? {action:'steer',turn} : {action})},images,agent:this.task.agent,startedAt:Date.now()};
+      if (suggestionReceipt) message.suggestionReceipt = suggestionReceipt;
       const messages = this.messages(task);
       messages.set(request,message); this.outboxes.set(task,messages);
       this.input.value = ''; this.setDraft(task,''); this.imageDrafts.delete(task); this.noticeImages('');
@@ -6635,7 +6788,7 @@ import { measureSwitch } from "./workspace-performance.js";
     async submitDraft(draft,prompt) {
       const origin = this.sendOrigin(false);
       const grant = this.csrf, images = this.images(draft.id), text = prompt.trim();
-      const message = {payload:{request:draft.request,action:'send',text},images,startedAt:Date.now()};
+      const message = {payload:{request:draft.request,action:'send',text},images,agent:draft.agent,startedAt:Date.now()};
       if (images.some(isFileAttachment)) message.upload = new FileUpload();
       const submission = draft.sending = {message,label:'正在创建任务'};
       this.setChatError(''); this.updateDraftView(); this.setChatScrollTop(this.body.scrollHeight);
@@ -6651,7 +6804,7 @@ import { measureSwitch } from "./workspace-performance.js";
           stashIds:this.serverStashes ? this.stashes.get(draft.id)?.filter(entry => entry.saved).map(entry => entry.id) : undefined,
           ...(draft.ephemeral ? {ephemeral:true} : {}),
           sourceTask:draft.sourceTask,agent:draft.agent,directory:draft.directory,additionalDirectories:draft.additionalDirectories,
-          provider:draft.provider,model:draft.model,context:draft.context,thinking:draft.thinking},timeout:60_000});
+          provider:draft.provider,model:draft.model,context:draft.context,thinking:draft.thinking,permissions:draft.permissions},timeout:60_000});
         await this.restoreDraftFiles(result.id);
         if (this.csrf !== grant) return;
         message.payload.task = result.id; message.encoded = encoded;
@@ -6736,7 +6889,9 @@ import { measureSwitch } from "./workspace-performance.js";
       }
       message.stale = result.status === 'stale';
       if (result.status === 'accepted') {
+        if (!message.accepted) this.completions.sent(message.images,message.agent ?? (this.task?.id === task ? this.task.agent : undefined));
         message.accepted = true; message.queued = Boolean(result.queued); message.error = undefined;
+        if (message.suggestionReceipt) this.suggestions.reportAcceptance(message.suggestionReceipt);
         this.updateOutbox(task);
         if (this.task?.id === task && (this.task.external || !this.connected)) void this.refreshConversation(true,{anchor:null});
       } else this.failMessage(message,result.status === 'pending' ? '暂未确认送达，点击重试。'

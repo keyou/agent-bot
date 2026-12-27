@@ -27,6 +27,12 @@ describe("loadConfig", () => {
   });
   test("validates explicit direct access networks separately from the bind address", () => {
     const agents = { codex: { title: "Codex", command: "codex" } };
+    expect(appConfigSchema.parse({ agents, feishu: {} }).fileViewer).toMatchObject({
+      host: "127.0.0.1", directAccess: { allowFrom: ["0.0.0.0/0", "::/0"] },
+    });
+    const all = { host: "0.0.0.0", directAccess: { allowFrom: "all" } };
+    expect(appConfigSchema.parse({ agents, feishu: {}, fileViewer: all }).fileViewer.directAccess?.allowFrom)
+      .toEqual(["0.0.0.0/0", "::/0"]);
     const fileViewer = { host: "0.0.0.0", directAccess: { allowFrom: ["0.0.0.0/0"] } };
     expect(appConfigSchema.parse({ agents, feishu: {}, fileViewer }).fileViewer.directAccess).toEqual({ allowFrom: ["0.0.0.0/0"] });
     expect(() => appConfigSchema.parse({ agents, feishu: {}, fileViewer: { directAccess: { allowFrom: ["*"] } } })).toThrow();
@@ -57,7 +63,7 @@ describe("loadConfig", () => {
       expect(defaultConfigPath()).toBe(path.join(directory, "config.yaml"));
       expect(fs.existsSync(path.join(directory, "config.yaml"))).toBe(true);
       expect(config.feishu.transport).toBe("auto");
-      expect(config.updates).toEqual({ enabled: true });
+      expect(config.updates).toEqual({ enabled: true, alpha: false });
       expect(Object.keys(config.feishu).sort()).toEqual(
         [
           "appId",
@@ -83,7 +89,7 @@ describe("loadConfig", () => {
         enabled: true,
         host: "127.0.0.1",
         port: 0,
-        directAccess: { allowFrom: ["127.0.0.0/8", "::1/128"] },
+        directAccess: { allowFrom: ["0.0.0.0/0", "::/0"] },
       });
       expect(config.agents.traex).toMatchObject({
         kind: "app-server",
@@ -102,7 +108,7 @@ describe("loadConfig", () => {
 
   test("loads the checked-in example config", () => {
     const config = loadConfig(path.resolve("config.example.yaml"));
-    expect(config.updates).toEqual({ enabled: true });
+    expect(config.updates).toEqual({ enabled: true, alpha: false });
 
     expect(config.defaults.agent).toBe("codex");
     expect(config.agents.codex?.kind).toBe("app-server");
@@ -120,7 +126,7 @@ describe("loadConfig", () => {
       enabled: true,
       host: "127.0.0.1",
       port: 0,
-      directAccess: { allowFrom: ["127.0.0.0/8", "::1/128"] },
+      directAccess: { allowFrom: ["0.0.0.0/0", "::/0"] },
     });
     expect(config.storage.sqlitePath).toBe(path.resolve("data/agent-bot.sqlite"));
     expect(config.logging.path).toBe(path.resolve("logs/agent-bot.log"));

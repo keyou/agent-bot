@@ -6,7 +6,7 @@ import type { MarkdownDocument, RecordedDiffDocument } from "../../src/protocol/
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,6 +27,8 @@ import { WorkspaceSessions } from "../../src/local-files/WorkspaceSessions.js";
 import { applyWorkspaceTailEdit } from "../../src/local-files/WorkspaceTail.js";
 import { renderTurnPreviewSnapshot } from "./TurnPresentation.js";
 import { inboundImageDirectory } from "../../src/config/paths.js";
+import { appConfigSchema } from "../../src/config/schema.js";
+import { SettingsStore } from "../../src/config/SettingsStore.js";
 const DEFAULT_TERMINAL_PASSWORD = "123456";
 import { TerminalServer } from "../../src/terminal/TerminalServer.js";
 import { SafeRestartScheduler, type SafeRestartStatus } from "../../src/supervision/SafeRestartScheduler.js";
@@ -70,6 +72,8 @@ async function fixture(options: {
   host?: string;
   publicBaseUrl?: string;
   directAccess?: { allowFrom: string[] };
+  networkRestart?: () => void;
+  updates?: ConstructorParameters<typeof WorkspaceSessions>[1]["updates"];
   storageBytes?: number;
   safeRestartStatus?: () => SafeRestartStatus | undefined;
   safeRestartControls?: ConstructorParameters<typeof WorkspaceSessions>[1]["safeRestartControls"];
@@ -93,14 +97,18 @@ async function fixture(options: {
   const models = [{ id: "model-a", isDefault: true, supportedReasoningEfforts: reasoningOptions }];
   const providers = [{ id: "local", isDefault: true }, { id: "cloud" }];
   const getFeishuGroupName = vi.fn(async (_chatId: string) => "项目讨论群");
+  const skills = [{name:"review",path:path.join(cwd,"SKILL.md"),enabled:true,scope:"repo",description:"Review code"}];
+  fs.writeFileSync(skills[0]!.path,"# Review\nRead the changes.");
   const controller = {
+    controlWorkspaceSkills: vi.fn(async (_agent: string, _cwd?: string, _refresh?: boolean) => ({skills,errors:[]})),
+    controlValidateWorkspaceSkills: vi.fn(async (_task: string, _skills?: Array<{name:string;path:string}>) => {}),
     controlWorkspaceQuota: vi.fn(async (_agent: string, _task?: string, _provider?: string) => ({
       plan: "plus", buckets: [{ windows: [{ remaining: 42 }] }],
     })),
     controlWorkspaceAgents: vi.fn(() => ({ agents: [{ name: "test-agent", title: "Test Agent" }], defaultAgent: "test-agent" })),
     controlWorkspaceDraftSettings: vi.fn(async (_agent: string, provider?: string) => provider === "cloud"
-      ? { model: "cloud-model", provider, providers, thinking: undefined, models: [{ ...models[0]!, id: "cloud-model" }] }
-      : { model: "model-a", provider: "local", providers, thinking: undefined, models }),
+      ? { model: "cloud-model", provider, providers, thinking: undefined, permissions:"auto" as const, models: [{ ...models[0]!, id: "cloud-model" }] }
+      : { model: "model-a", provider: "local", providers, thinking: undefined, permissions:"auto" as const, models }),
     controlWorkspaceFeishuContext: (task: SessionRecord) => store.listSessionContextKeys(task.localSessionId)
       .find(key => store.getChatContext(baseChatContextKey(key))),
     controlCreateWorkspaceTaskGroup: vi.fn(async (task: string, _owner: string) => {
@@ -183,7 +191,15 @@ async function fixture(options: {
   let password: string | undefined = "isolated-workspace-password";
   const browserPassword = () => password ?? DEFAULT_TERMINAL_PASSWORD;
   let acceptingInbound = true;
+  const configFile = path.join(root, "config.yaml");
+  const config = { agents: { codex: { title: "Codex", command: "codex" } }, feishu: { appSecret: "never-return" } };
+  if (options.networkRestart) fs.writeFileSync(configFile, JSON.stringify(config));
   const service = new WorkspaceSessions(viewer, { store, controller, pet: options.pet, inboundImageDirectory: images, owner: () => owner,
+    updates: options.updates,
+    networkSettings: options.networkRestart && {
+      store: new SettingsStore(configFile, appConfigSchema.parse(config)), restart: options.networkRestart,
+    },
+    profilePath: root,
     deviceConnection: options.deviceConnection,
     appServers: options.appServers,
     searchIndexPath: options.index ? path.join(root, "search.sqlite") : undefined,
@@ -284,6 +300,56 @@ async function fixture(options: {
     pauseInbound: () => { acceptingInbound = false; },
     setPassword: (value?: string) => { password = value; }, setOwner: (value?: string) => { owner = value; } };
 }
+
+test("lists device skills and only signs previews from the current catalog", async () => {
+  const f = await fixture();
+  expect((await f.get("/skills?task=task-a")).status).toBe(401);
+  await f.login();
+  const result = await (await f.get("/skills?task=task-a&refresh=1")).json();
+  expect(result.skills).toEqual([{name:"review",path:path.join(f.cwd,"SKILL.md"),scope:"repo",enabled:true,description:"Review code"}]);
+  expect(f.controller.controlWorkspaceSkills).toHaveBeenCalledWith("test-agent",f.cwd,true);
+  expect((await f.get("/skills?agent=test-agent")).status).toBe(200);
+  expect(f.controller.controlWorkspaceSkills).toHaveBeenLastCalledWith("test-agent",undefined,false);
+  expect((await f.get("/skills?task=task-a&entry="+encodeURIComponent(path.join(f.cwd,"file.txt")))).status).toBe(404);
+  expect(await (await f.get("/skills?task=task-a&entry="+encodeURIComponent(result.skills[0].path))).json()).toMatchObject({url:expect.any(String)});
+});
+
+test("preserves skill-only prompts in stashes, history, queues and edited messages", async () => {
+  const f = await fixture(); await f.login();
+  const task = "task-a", skills = [{name:"review",path:path.join(f.cwd,"SKILL.md")}], request = randomUUID();
+  const stash = {action:"save",id:randomUUID(),text:"",files:"$review",attachments:skills.map(skill => ({skill}))};
+  expect((await f.post("/stashes?task="+task,stash)).status).toBe(200);
+  expect(await (await f.get(`/stashes?task=${task}&id=${stash.id}`)).json()).toMatchObject({attachments:stash.attachments});
+  const input = {task,request,action:"send",text:"",skills};
+  expect(await (await f.post("/operation",input)).json()).toMatchObject({status:"accepted"});
+  expect(f.controller.controlValidateWorkspaceSkills).toHaveBeenCalledWith(task,skills);
+  const original = f.turn(task,"skill-turn"); original.promptRequestId=request; f.store.saveTurnSnapshot(original.turnId,task,original);
+  expect((await (await f.get("/task?task="+task)).json()).turns[0]).toMatchObject({promptSkills:skills});
+  const edit = {task,turn:original.turnId,head:original.turnId,request:randomUUID(),text:"Use the same skill"};
+  expect(await (await f.post("/prompt-edit",edit)).json()).toMatchObject({status:"accepted"});
+  expect(JSON.parse(f.store.getTaskMetadata(task,"workspace-prompt",edit.request)!)).toMatchObject({skills});
+  const queuedRequest = randomUUID();
+  expect(await (await f.post("/operation",{...input,request:queuedRequest,action:"queue"})).json()).toMatchObject({status:"accepted"});
+  const queued = await (await f.get(`/queue?task=${task}&prompt=workspace:${queuedRequest}`)).json();
+  expect(queued).toMatchObject({text:"",skills});
+  expect((await f.post("/operation",{...input,request:randomUUID(),skills:[...skills,...skills]})).status).toBe(400);
+  f.controller.controlValidateWorkspaceSkills.mockRejectedValue(new Error("Skill unavailable"));
+  const calls = f.controller.controlSendTaskPrompt.mock.calls.length;
+  expect((await f.post("/prompt-edit",{...edit,request:randomUUID()})).status).toBeGreaterThanOrEqual(400);
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledTimes(calls);
+});
+
+test.each(["", "Review code"])("restores skill references from scheduled queue items with prompt %s", async prompt => {
+  const f = await fixture(); await f.login();
+  const task = "task-a", skills = [{name:"review",path:path.join(f.cwd,"SKILL.md")}];
+  const result = await f.post("/schedules",{task,request:randomUUID(),skills,
+    schedule:{name:"Review",prompt,cron:"0 9 * * 1-5",timeZone:"Asia/Singapore"}});
+  expect(result.status).toBe(201);
+  const job = f.store.schedules.require((await result.json()).id);
+  expect(job.attachments).toMatchObject({skills});
+  const run = f.store.schedules.dispatch(job,Date.now(),Date.now(),{manual:true})!;
+  expect(await (await f.get(`/queue?task=${task}&prompt=${run.id}`)).json()).toMatchObject({text:job.spec.prompt,skills});
+});
 
 test("Workspace advertises its API contract and rejects mismatched writes before executing them", async () => {
   const f = await fixture();
@@ -1090,7 +1156,7 @@ test("validates context variants and passes the selected or standard context to 
       { id: "standard" as const, modelBackendVariant: "extended__std", contextWindow: 256000 },
       { id: "max" as const, modelBackendVariant: "extended__max", contextWindow: 1000000 },
     ] }];
-  f.controller.controlWorkspaceDraftSettings.mockResolvedValue({ model: "extended", provider: "local", providers: [], models, thinking: undefined });
+  f.controller.controlWorkspaceDraftSettings.mockResolvedValue({ permissions:"auto", model: "extended", provider: "local", providers: [], models, thinking: undefined });
   for (const context of [undefined, "extended__max"]) {
     const response = await f.post("/tasks", { request: randomUUID(), agent: "test-agent", directory: f.cwd, model: "extended", context });
     expect(response.status).toBe(201);
@@ -1351,10 +1417,33 @@ test("ends a task directory live stream when its registration is removed", async
   } finally { await reader.cancel(); }
 }, 10_000);
 
+test("only saves validated local listener settings with a current session, CSRF token and revision", async () => {
+  const restart = vi.fn(), f = await fixture({ networkRestart: restart });
+  expect((await f.get("/network-settings")).status).toBe(401);
+  expect((await f.login()).session.canManageNetwork).toBe(true);
+  const settings = await (await f.get("/network-settings")).json();
+  expect(settings).toEqual({ host: "127.0.0.1", allowFrom: "all", revision: expect.any(String) });
+  const change = { ...settings, host: "0.0.0.0", allowFrom: "127.0.0.1, 192.168.0.0/24" };
+  expect((await f.post("/network-settings", change, { "x-workspace-csrf": "" })).status).toBe(403);
+  expect((await f.post("/network-settings", { ...change, logLevel: "debug" })).status).toBe(400);
+  expect((await f.post("/network-settings", { ...change, allowFrom: "bad-ip" })).status).toBe(400);
+  expect((await f.post("/network-settings", settings)).status).toBe(200);
+  expect(restart).not.toHaveBeenCalled();
+  expect((await f.post("/network-settings", change)).status).toBe(200);
+  expect(await (await f.get("/network-settings")).json()).toMatchObject({ host: change.host, allowFrom: change.allowFrom });
+  expect((await f.post("/network-settings", settings)).status).toBe(409);
+  expect(restart).toHaveBeenCalledTimes(1);
+});
+
 test("an empty direct access policy disables unauthenticated Workspace even on loopback", async () => {
   const f = await fixture({ directAccess: { allowFrom: [] } });
+  expect(f.viewer.createWorkspaceEntryUrl()).toBeUndefined();
+  expect(f.viewer.createSharedWorkspaceEntryUrl()).toBeUndefined();
+  const protocol = await f.get("/protocol");
+  expect(protocol.status).toBe(403);
+  expect(await protocol.json()).toMatchObject({ code: "direct_access_denied" });
   expect(await (await f.get("/session")).json()).toMatchObject({ available: false });
-  expect((await f.post("/login", {})).status).toBe(503);
+  expect((await f.post("/login", {})).status).toBe(403);
   expect((await f.get("/tasks")).status).toBe(401);
 });
 
@@ -1551,7 +1640,9 @@ test("local trust is independent of legacy password configuration and fails clos
 test.each(["http://192.168.4.20:1423/work", "https://workspace.example.test/work"])("requires cloud authentication for %s", async publicBaseUrl => {
   const f = await fixture({ publicBaseUrl });
   expect(await (await f.get("/session")).json()).toMatchObject({ available: false, auth: "disabled" });
-  expect((await f.post("/login", {})).status).toBe(503);
+  const login = await f.post("/login", {});
+  expect(login.status).toBe(403);
+  expect(await login.json()).toMatchObject({ code: "direct_access_denied" });
   expect((await f.get("/tasks")).status).toBe(401);
 });
 
@@ -1982,6 +2073,58 @@ test("only an authenticated Workspace follows external local links in Markdown f
   src.searchParams.set("entry", text);
   expect((await fetch(src, { headers: { Cookie } })).status).toBe(403);
   expect((await render({ Cookie, "Sec-Fetch-Site": "cross-site" })).querySelector("img[src],a[data-workspace-entry]")).toBeNull();
+});
+
+test("workspace usage aggregates unique finished turns across agents by local day", async () => {
+  const f = await fixture();
+  expect((await f.get("/usage-statistics", false)).status).toBe(401);
+  const day = new Date();
+  day.setHours(0, 0, 0, 0);
+  day.setDate(day.getDate() - 1);
+  const midnight = day.getTime(), minute = 60_000;
+  const first = { status: "completed", startedAt: midnight - minute, completedAt: midnight + 2 * minute,
+    totalTokens: 45, totalTokensIncludingCache: 60, tokenUsageTotalCumulative: 9000 };
+  f.store.saveTurnSnapshot("cross", "task-a", first);
+  f.store.saveTurnSnapshot("cross", "task-a", first);
+  f.store.saveTurnSnapshot("segment", "task-a", { ...first, continuedToTurnId: "cross" });
+  f.store.saveTurnSnapshot("overlap", "hidden-acp", { status: "failed", startedAt: midnight + minute,
+    durationMs: 4 * minute, totalTokens: 40, cachedInputTokens: 10 });
+  f.store.saveTurnSnapshot("stop", "task-b", { status: "cancelled", startedAt: midnight + 2 * minute, durationMs: minute });
+  f.store.saveTurnSnapshot("notify", "task-b", { ...first, taskNotificationCard: [{}] });
+  f.store.saveTurnSnapshot("active", "task-b", { ...first, status: "running" });
+  for (let i = 0; i < 33; i++) f.store.saveTurnSnapshot("old"+i, "task-b", { ...first, startedAt: 1, completedAt: 2 });
+  f.store.saveTurnSnapshot("last", "task-b", { ...first, startedAt: midnight + 6 * minute, completedAt: midnight + 7 * minute });
+  await f.login();
+  const { days } = await (await f.get("/usage-statistics")).json();
+  expect(days).toHaveLength(30);
+  expect(days[0]).toMatchObject({ turns: 0, durationMs: 0, tokens: 0 });
+  expect(days[1]).toMatchObject({ turns: 3, durationMs: 6 * minute, reported: 2, tokens: 110 });
+  expect(days[2]).toMatchObject({ turns: 1, durationMs: minute, reported: 1, tokens: 60 });
+});
+
+test.each([false, true])("counts grouped tool images before opening details (journal: %s)", async journaled => {
+  const f = await fixture(), turn = f.turn("task-a", "images");
+  const tools = [
+    { id: "view", kind: "image_view", imagePath: "private-file.png" },
+    { id: "legacy", kind: "image_view", command: "view_image image.png" },
+    { id: "read", kind: "command", command: "Read file.js\nRead one.PNG\nRead one.PNG\nRead two.jpg" },
+    { id: "create", kind: "image_generation", imagePath: "output.png" },
+    { id: "shell", kind: "command", command: "echo Read two.jpg" },
+  ].map(tool => ({ title: tool.kind, status: "completed" as const, ...tool }));
+  if (journaled) {
+    f.store.previews.seed({ ...turn, status: "running" });
+    for (const tool of tools) {
+      f.store.previews.event({ sessionId: "task-a", turnId: turn.turnId, type: "tool_started", tool: { ...tool, status: "running" } });
+      f.store.previews.event({ sessionId: "task-a", turnId: turn.turnId, type: "tool_updated", tool });
+    }
+    f.store.previews.flush(turn.turnId);
+  } else turn.activities = tools.map(tool => ({ kind: "tool", id: tool.id, tool }));
+  f.store.saveTurnSnapshot(turn.turnId, "task-a", { ...turn, previewJournal: journaled });
+  await f.login();
+  const { turns } = await (await f.get("/task?task=task-a")).json();
+  const rows = turns[0].timeline[0].tools;
+  expect(rows.map((tool: { imageCount?: number }) => tool.imageCount)).toEqual([1, 1, 2, 1, undefined]);
+  expect(JSON.stringify(rows)).not.toContain("private-file.png");
 });
 
 test.each([false, true])("serves only the recorded view_image file through an authenticated link (journal: %s)", async (journaled) => {
@@ -2719,10 +2862,92 @@ test("a late device profile notifies the local Workspace without streaming accou
   } finally { await reader.cancel(); }
 });
 
-test("only a direct Workspace grant can request the host's own device login or logout", async () => {
+test("mode switching checks live connectivity, policy and a credential-free same-instance probe", async () => {
+  const origin = "https://workspace.example", workspaceUrl = origin + "/workspace?device=test&profile=owner";
+  const deviceConnection = { online: false, workspaceUrl, loginState: { signedIn: true, pending: false },
+    beginLogin: vi.fn(async () => origin), logout: vi.fn(async () => {}) };
+  const f = await fixture({ deviceConnection });
+  expect((await f.get("/connection-mode")).status).toBe(401);
+  await f.login();
+  expect(await (await f.get("/connection-mode")).json()).toEqual({ reason: expect.stringContaining("尚未连接") });
+  deviceConnection.online = true;
+  expect(await (await f.get("/connection-mode")).json()).toEqual({ online: workspaceUrl });
+  const remote = { accountId: "test", profileId: "owner", sessionId: "test", origin,
+    signal: new AbortController().signal, expiresAt: Date.now() + 60_000 };
+  const relay = (viewer: LocalFileViewerServer) => ({ Origin: origin, "x-agentbot-relay-authorization": viewer.remoteRequests.issue(remote) });
+  const mode = await (await f.get("/connection-mode", false, relay(f.viewer))).json();
+  expect(mode.local).toBe(f.base);
+  const probe = new URL("/.well-known/agentbot-workspace", f.base);
+  const check = await fetch(probe, { headers: { Origin: origin, "Sec-Fetch-Site": "cross-site" } });
+  expect(check.headers.get("access-control-allow-origin")).toBe(origin);
+  expect(check.headers.has("access-control-allow-credentials")).toBe(false);
+  expect(check.headers.has("set-cookie")).toBe(false);
+  expect(await check.text()).toBe(mode.instance);
+  const invalidHeaders: Record<string, string>[] = [{ Origin: "https://elsewhere.example" }, { Origin: origin, Cookie: "session=test" },
+    { Origin: origin, "X-Forwarded-For": "127.0.0.1" }, relay(f.viewer)];
+  for (const headers of invalidHeaders) {
+    const blocked = await fetch(probe, { headers });
+    expect(blocked.status).toBe(403);
+    expect(blocked.headers.has("access-control-allow-origin")).toBe(false);
+  }
+  const closed = await fixture({ deviceConnection, directAccess: { allowFrom: [] } });
+  expect(await (await closed.get("/connection-mode", false, relay(closed.viewer))).json()).toEqual({
+    reason: expect.stringContaining("不允许本机访问"),
+  });
+  expect((await fetch(new URL(probe.pathname, closed.base), { headers: { Origin: origin } })).status).toBe(403);
+});
+
+test.each(["direct", "online"])("a valid %s Workspace session can manage updates and receive progress", async mode => {
+  const updates = {
+    snapshot: () => ({ enabled: false, alpha: true, currentVersion: "1.0.0", status: "idle", serverTime: 1,
+      checkedAt: undefined, version: undefined, notes: undefined, englishNotes: undefined, deadline: undefined,
+      error: undefined, unsupported: undefined, progress: undefined }),
+    configure: vi.fn(), requestCheck: vi.fn(), act: vi.fn(),
+  };
+  const f = await fixture({ updates });
+  expect((await f.get("/updates", false)).status).toBe(401);
+  expect((await f.post("/updates", { action: "check" })).status).toBe(401);
+  expect(await (await f.get("/session", false)).json()).not.toHaveProperty("softwareUpdate");
+  const remote = { accountId: "authorized", profileId: "owner", sessionId: "test", origin: "https://example.com",
+    signal: new AbortController().signal, expiresAt: Date.now() + 60_000 };
+  const headers = (): Record<string, string> => mode === "online"
+    ? { Origin: remote.origin, "x-agentbot-relay-authorization": f.viewer.remoteRequests.issue(remote) } : {};
+  const session = mode === "direct" ? (await f.login()).session : await (await f.get("/session", false, headers())).json();
+  expect(session.softwareUpdate).toEqual(updates.snapshot());
+  const get = (route: string) => f.get(route, true, headers());
+  const post = (body: object, csrf = session.csrf) => f.post("/updates", body, { ...headers(), "x-workspace-csrf": csrf });
+  expect(await (await get("/updates")).json()).toEqual(updates.snapshot());
+  expect((await post({ action: "check" }, "invalid")).status).toBe(403);
+  expect(updates.requestCheck).not.toHaveBeenCalled();
+  expect((await post({ action: "check" })).status).toBe(200);
+  expect(updates.requestCheck).toHaveBeenCalledOnce();
+  expect((await post({ action: "configure", field: "alpha", value: false })).status).toBe(200);
+  expect(updates.configure).toHaveBeenCalledWith("alpha", false);
+  for (const action of ["install", "cancel"]) {
+    expect((await post({ action, version: "1.0.1" })).status).toBe(200);
+    expect(updates.act).toHaveBeenCalledWith(action, "1.0.1");
+  }
+  const reader = (await get("/events?page=" + randomUUID())).body!.getReader();
+  try {
+    const decoder = new TextDecoder();
+    let data = "";
+    f.service.publishUpdate();
+    while (!data.includes("event: software-update\n")) {
+      const chunk = await reader.read();
+      if (chunk.done) throw new Error("Missing Workspace update event");
+      data += decoder.decode(chunk.value, { stream: true });
+    }
+    expect(data).toContain('"softwareUpdate":' + JSON.stringify(updates.snapshot()));
+  } finally { await reader.cancel(); }
+  f.setOwner("different-profile");
+  expect((await post({ action: "check" })).status).toBe(401);
+  expect(updates.requestCheck).toHaveBeenCalledOnce();
+});
+
+test("a cloud grant shares direct access settings but does not switch the host's device login", async () => {
   const deviceConnection = { loginState: { signedIn: false, pending: false },
     beginLogin: vi.fn(async () => "https://example.com/?login=test"), logout: vi.fn(async () => {}) };
-  const f = await fixture({ deviceConnection });
+  const f = await fixture({ deviceConnection, networkRestart: vi.fn() });
   const login = { action: "login" };
   expect((await f.get("/device-login")).status).toBe(401);
   await f.login();
@@ -2734,6 +2959,14 @@ test("only a direct Workspace grant can request the host's own device login or l
   const relay = () => ({ Origin: remote.origin, "x-agentbot-relay-authorization": f.viewer.remoteRequests.issue(remote) });
   const session = await (await f.get("/session", false, relay())).json();
   expect(session.csrf).toBeTruthy();
+  expect(session.canManageNetwork).toBe(true);
+  const settings = await (await f.get("/network-settings", false, relay())).json();
+  expect(settings).toEqual(await (await f.get("/network-settings")).json());
+  expect((await f.post("/network-settings", settings, { ...relay(), "x-workspace-csrf": "bad" })).status).toBe(403);
+  const saved = await f.post("/network-settings", { ...settings, allowFrom: "192.168.0.0/24" },
+    { ...relay(), "x-workspace-csrf": session.csrf });
+  expect(saved.status).toBe(200);
+  expect(await (await f.get("/network-settings")).json()).toMatchObject({ allowFrom: "192.168.0.0/24" });
   expect((await f.get("/device-login", false, relay())).status).toBe(403);
   expect((await f.post("/device-login", { action: "logout" }, { ...relay(), "x-workspace-csrf": session.csrf })).status).toBe(403);
   expect(deviceConnection.beginLogin).not.toHaveBeenCalled();
@@ -2788,6 +3021,141 @@ test("task subtitles are stored on the AgentBot device per profile and signed-in
   } finally { reopened.close(); }
 });
 
+test("model tests use a fixed prompt, distinguish transient failures and clear unavailable models on recovery", async () => {
+  const calls:unknown[] = [];
+  let status = 404;
+  const endpoint = createServer(async (req,res) => {
+    if (req.method === "GET") {
+      res.end(JSON.stringify({data:[{id:"remote",available:false},{id:"limited",usage_limited:true}]}));
+      return;
+    }
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    calls.push(JSON.parse(text));
+    res.writeHead(status);
+    res.end(JSON.stringify(status === 200 ? {output_text:"OK"} : {error:"private upstream message"}));
+  });
+  await new Promise<void>(resolve => endpoint.listen(0,"127.0.0.1",resolve));
+  try {
+    const address = endpoint.address();
+    if (!address || typeof address === "string") throw new Error("No test endpoint");
+    const f = await fixture();
+    await f.login();
+    f.turn("task-a","one");
+    const route = "/draft-responses";
+    const config = {action:"save",name:"Local",models:["manual"],url:"http://127.0.0.1:"+address.port,apiKey:"secret"};
+    const {id} = (await (await f.post(route,config)).json()).apis[0];
+    const request = {action:"test",id,model:"manual"};
+    const before = await (await f.get("/draft-statistics")).json();
+    expect((await f.post(route,request,{"x-workspace-csrf":"bad"})).status).toBe(403);
+    expect((await f.post(route,{...request,model:"other"})).status).toBe(409);
+    expect((await f.post(route,{...request,text:"not allowed"})).status).toBe(400);
+    expect(calls).toHaveLength(0);
+    const list = async () => (await (await f.get(route)).json()).apis[0].unavailable;
+    await f.post(route,{action:"refresh",id});
+    expect(await list()).toEqual(["remote","limited"]);
+    const check = async () => {
+      const result = await (await f.post(route,request)).json();
+      expect(JSON.stringify(result)).not.toMatch(/secret|private upstream message/);
+      return result;
+    };
+    expect(await check()).toMatchObject({result:{ok:false,message:expect.stringContaining("404")}});
+    expect(calls[0]).toMatchObject({model:"manual",store:false,tools:[],tool_choice:"none",
+      input:[{role:"user",content:[{type:"input_text",text:"Hello"}]}]});
+    expect(JSON.stringify(calls)).not.toContain("prompt-one");
+    expect(await list()).toContain("manual");
+    status = 200;
+    expect(await check()).toMatchObject({result:{ok:true,elapsedMs:expect.any(Number)}});
+    for (status of [401,429,503]) expect(await check()).toMatchObject({result:{ok:false}});
+    expect(await list()).toEqual(["remote","limited"]);
+    expect(await (await f.get("/draft-statistics")).json()).toEqual(before);
+  } finally { endpoint.closeAllConnections(); endpoint.close(); }
+});
+
+test("direct Responses APIs use private profile YAML, separate models, bounded history and actual non-cached usage", async () => {
+  const calls: {url?:string; auth?:string; body:Record<string,unknown>}[] = [];
+  const endpoint = createServer(async (req,res) => {
+    if (req.method === "GET" && req.url === "/v1/models" && req.headers.authorization === "Bearer test-secret") {
+      res.end(JSON.stringify({data:[{id:"inline"},{id:"inline"}]})); return;
+    }
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    calls.push({url:req.url,auth:req.headers.authorization,body:JSON.parse(text)});
+    res.setHeader("Content-Type","application/json");
+    res.end(JSON.stringify({status:"completed",output:[
+      {type:"reasoning"},{type:"message",role:"assistant",content:[{type:"output_text",text:"验证边界条件"}]},
+    ],usage:{input_tokens:100,input_tokens_details:{cached_tokens:96},output_tokens:8}}));
+  });
+  await new Promise<void>(resolve => endpoint.listen(0,"127.0.0.1",resolve));
+  try {
+    const address = endpoint.address();
+    if (!address || typeof address === "string") throw new Error("No test endpoint");
+    const url = "http://127.0.0.1:"+address.port+"/v1";
+    const f = await fixture();
+    await f.login();
+    f.turn("task-a","one");
+    const route = "/draft-responses";
+    const config = {action:"save",name:"Local",models:["suggest"],url,apiKey:"test-secret"};
+    expect((await f.post(route,config,{"x-workspace-csrf":"bad"})).status).toBe(403);
+    expect((await f.post(route,{...config,url:"http://example.org"})).status).toBe(400);
+    const response = await (await f.post(route,config)).json();
+    expect(response.apis).toMatchObject([{id:expect.any(String),name:"Local",url:url+"/responses",models:config.models,hasKey:true,stale:true}]);
+    const api = response.apis[0].id;
+    const refresh = {action:"refresh",id:api};
+    expect((await f.post(route,refresh,{"x-workspace-csrf":"bad"})).status).toBe(403);
+    expect(await (await f.post(route,refresh)).json()).toMatchObject({
+      refreshed:true,api:{manualModels:["suggest"],models:["suggest","inline"],stale:false},
+    });
+    expect(fs.readFileSync(path.join(f.root,"responses-apis.yaml"),"utf8")).toContain("test-secret");
+    expect((await f.post(route,{...config,id:api,url:url+"/other",apiKey:""})).status).toBe(400);
+    expect((await f.post(route,{...config,id:api,name:"Edited",apiKey:""})).status).toBe(200);
+    expect(await (await f.get(route)).text()).not.toContain("test-secret");
+    const native = {enabled:true,agent:"@agentbot",provider:api};
+    expect((await f.post("/draft-suggestion-settings",{...native,model:"unknown"})).status).toBe(400);
+    expect((await f.post("/draft-suggestion-settings",{...native,model:"suggest",thinking:"low"})).status).toBe(200);
+    expect((await f.post("/input-prediction-settings",{...native,model:"inline"})).status).toBe(200);
+    expect((await f.post(route,{...config,id:api,models:[]})).status).toBe(409);
+    expect((await f.post(route,{...config,id:api,models:["suggest","extra"]})).status).toBe(200);
+    expect(JSON.stringify(f.store.workspaceSuggestionSettings("owner"))).not.toContain("test-secret");
+    expect(await (await f.post("/draft-suggestion",{task:"task-a",turn:"one"})).json()).toMatchObject({suggestion:"验证边界条件"});
+    const page = randomUUID(), reader = (await f.get("/events?page="+page)).body!.getReader();
+    try {
+      for (const revision of [1,2]) {
+        const result = await f.post("/input-prediction",{page,task:"task-a",revision,action:"predict",draft:"请帮我"+revision});
+        expect(await result.json()).toMatchObject({text:"验证边界条件"});
+      }
+    } finally { await reader.cancel(); }
+    expect(calls).toHaveLength(3);
+    expect(calls[0]!.body).toMatchObject({model:"suggest",reasoning:{effort:"low"}});
+    for (const call of calls) {
+      expect(call).toMatchObject({url:"/v1/responses",auth:"Bearer test-secret",
+        body:{tools:[],tool_choice:"none",store:false,stream:false}});
+      expect(JSON.stringify(call.body.input)).toContain("prompt-one");
+    }
+    expect(calls[2]!.body.model).toBe("inline");
+    expect(calls[2]!.body.reasoning).toBeUndefined();
+    expect(JSON.stringify(calls[2]!.body.input)).not.toContain("请帮我1");
+    expect(f.store.workspaceDraftStats("owner")).toMatchObject({
+      suggestion:{tokens:12,reported:1,executions:1},prediction:{tokens:24,reported:2,executions:2}});
+    f.turn("task-a","two","one");
+    await f.post("/draft-suggestion",{task:"task-a",turn:"two"});
+    const text = (i:number) => (calls[i]!.body.input as {content:{text:string}[]}[])[0]!.content[0]!.text;
+    expect(text(3).startsWith(text(0)+"\n")).toBe(true);
+    expect(text(3).slice(text(0).length)).toContain("prompt-two");
+    expect(text(3).slice(text(0).length)).not.toContain("prompt-one");
+    expect(calls[3]!.body.store).toBe(false);
+    f.turn("task-a","other-branch","one");
+    await f.post("/draft-suggestion",{task:"task-a",turn:"other-branch"});
+    expect(text(4)).toContain("prompt-other-branch");
+    expect(text(4)).not.toContain("prompt-two");
+    expect((await f.post(route,{action:"remove",id:api})).status).toBe(409);
+    await f.post("/draft-suggestion-settings",{enabled:true});
+    await f.post("/input-prediction-settings",{enabled:true});
+    expect(await (await f.post(route,{action:"remove",id:api})).json()).toEqual({apis:[]});
+    expect(fs.readFileSync(path.join(f.root,"responses-apis.yaml"),"utf8")).not.toContain("test-secret");
+  } finally { endpoint.closeAllConnections(); endpoint.close(); }
+});
+
 function suggestionAgent() {
   let notify: (method:string, data:unknown) => void = () => {};
   const thread = {
@@ -2798,9 +3166,98 @@ function suggestionAgent() {
     close:vi.fn(async () => {}),
   };
   const openReadOnlyThread = vi.fn(async () => thread);
-  const complete = (text:string) => notify("turn/completed",{turn:{status:"completed",items:[{type:"agentMessage",text}]}});
-  return {thread, openReadOnlyThread, complete, tool:() => notify("item/started",{item:{type:"commandExecution"}})};
+  const complete = (text:string,id?:string) => notify("turn/completed",{turn:{id,status:"completed",items:[{type:"agentMessage",text}]}});
+  const usage = (outputTokens:number, turnId = "draft-turn") => notify("thread/tokenUsage/updated",{
+    turnId,tokenUsage:{last:{inputTokens:120,cachedInputTokens:100,outputTokens},total:{totalTokens:10000}},
+  });
+  return {thread, openReadOnlyThread, complete, usage, tool:() => notify("item/started",{item:{type:"commandExecution"}})};
 }
+
+test.each(["codex","traex"] as const)("draft helpers use a single external %s turn without attaching it", async family => {
+  const {thread} = suggestionAgent();
+  const sample = vi.fn(async (_prompt:string) => "哪些文件可以安全清理？");
+  const openReadOnlyThread = vi.fn(async () => ({...thread,sample}));
+  const remote = {id:"desktop",title:"磁盘空间",cwd:"/external",status:"idle" as const,source:"cli",model:"cloud-model",modelProvider:"cloud"};
+  const readRemoteHistoryPage = vi.fn(async () => ({turns:[{turnId:"latest",status:"completed" as const,startedAt:1234,
+    items:[{kind:"message" as const,role:"user" as const,id:"ask",text:"查一下 A&amp;B"},
+      {kind:"message" as const,role:"assistant" as const,id:"note",text:"private progress"},
+      {kind:"message" as const,role:"user" as const,id:"extra",text:"只分析"}],
+    finalResponse:"缓存占用 10 GB"}]}));
+  const f = await fixture({appServers:new Map([["test-agent",{getAgentFamily:()=>family,openReadOnlyThread,
+    listRemoteSessions:async()=>({sessions:[remote]}),readRemoteHistoryPage}]])});
+  await f.login();
+  const project = (await (await f.get("/tasks")).json()).groups.find((g:{name:string})=>g.name==="external").id;
+  const task = (await (await f.get("/tasks?project="+encodeURIComponent(project))).json()).items[0].id;
+  const history = async () => (await f.get("/task?task="+task)).json();
+  const ask = async (turn="latest",dismiss=false) => (await f.post("/draft-suggestion",{task,turn,dismiss})).json();
+  expect(await history()).toMatchObject({task:{external:true,codexChat:true},head:"latest",headStatus:"completed"});
+  expect(await ask("stale")).toEqual({suggestion:null});
+  const result = await ask();
+  expect(result).toMatchObject({suggestion:"哪些文件可以安全清理？",receipt:expect.any(String)});
+  const context = {title:"磁盘空间",history:[{user:["查一下 A&B","只分析"],assistantReply:"缓存占用 10 GB"}]};
+  expect(JSON.parse(sample.mock.calls[0]![0])).toEqual(context);
+  expect(openReadOnlyThread).toHaveBeenCalledWith(expect.objectContaining({model:"cloud-model",modelProvider:"cloud"}),expect.anything());
+  expect(await ask()).toEqual(result);
+  expect(sample).toHaveBeenCalledTimes(1);
+  expect(readRemoteHistoryPage).toHaveBeenCalledTimes(1);
+  expect(await history()).toMatchObject({draftSuggestion:result.suggestion,draftSuggestionReceipt:result.receipt});
+  expect(await (await f.get("/session?task="+task)).json()).toMatchObject({openingSuggestion:{task,turn:"latest",text:result.suggestion}});
+  await ask("latest",true);
+  expect(await history()).toMatchObject({draftSuggestion:null});
+  expect(await ask()).toEqual({suggestion:null});
+  expect(sample).toHaveBeenCalledTimes(1);
+  const page = randomUUID(), reader = (await f.get("/events?page="+page)).body!.getReader();
+  try {
+    const response = await f.post("/input-prediction",{page,task,revision:1,action:"predict",draft:"请确认"});
+    expect(await response.json()).toMatchObject({text:"哪些文件可以安全清理？"});
+    expect(JSON.parse(sample.mock.calls[1]![0]).context).toEqual(context);
+  } finally { await reader.cancel(); }
+  const latest = await readRemoteHistoryPage();
+  readRemoteHistoryPage.mockResolvedValueOnce({turns:[{...latest.turns[0]!,turnId:"new",
+    items:[{kind:"message",role:"user",id:"second",text:"看一下日志"}],finalResponse:"日志占用 4 GB"},...latest.turns]});
+  expect(await history()).toMatchObject({head:"new"});
+  expect(await ask("new")).toMatchObject({suggestion:result.suggestion});
+  expect(JSON.parse(sample.mock.calls[2]![0])).toEqual({history:[{user:["看一下日志"],assistantReply:"日志占用 4 GB"}]});
+  expect(openReadOnlyThread).toHaveBeenCalledTimes(2); // One recommendation thread and one private draft thread.
+  expect(f.controller.controlAttachWorkspaceChat).not.toHaveBeenCalled();
+  expect(f.store.getSession(task)).toBeUndefined();
+  expect(f.store.getTurnSnapshot("latest")).toBeUndefined();
+});
+
+test("external suggestions use the latest branch, stop at 20 turns and discard stale results", async () => {
+  const {thread,openReadOnlyThread,complete} = suggestionAgent();
+  let head = 21;
+  const pages:number[] = [];
+  const f = await fixture({appServers:new Map([["test-agent",{
+    getAgentFamily:()=>"codex" as const,openReadOnlyThread,
+    listRemoteSessions:async()=>({sessions:[{id:"desktop",cwd:"/external",status:"idle" as const,source:"cli"}]}),
+    readRemoteHistoryPage:async (_id,{cursor,limit})=>{
+      const first = cursor ? Number(cursor) : head;
+      pages.push(first);
+      return {turns:Array.from({length:Math.min(limit,first)},(_,index)=>{
+        const n = first-index;
+        return {turnId:"turn-"+n,status:"completed" as const,finalResponse:"answer-"+n,
+          items:[{kind:"message" as const,role:"user" as const,id:"user",text:"question-"+n}]};
+      }),nextCursor:first>limit?String(first-limit):undefined};
+    },
+  }]])});
+  await f.login();
+  const project = (await (await f.get("/tasks")).json()).groups.find((g:{name:string})=>g.name==="external").id;
+  const task = (await (await f.get("/tasks?project="+encodeURIComponent(project))).json()).items[0].id;
+  await f.get("/task?task="+task);
+  const pending = f.post("/draft-suggestion",{task,turn:"turn-21"});
+  await vi.waitFor(()=>expect(thread.start).toHaveBeenCalledOnce());
+  expect(pages).toEqual([21,17,13,9,5]);
+  const {history} = JSON.parse(thread.start.mock.calls[0]![0]);
+  expect(history).toHaveLength(20);
+  expect(history[0]).toEqual({user:["question-2"]});
+  expect(history.at(-1)).toEqual({user:["question-21"],assistantReply:"answer-21"});
+  head++;
+  await f.get("/task?task="+task);
+  complete("obsolete");
+  expect(await (await pending).json()).toEqual({suggestion:null});
+  expect(f.store.getTaskMetadata(task,"workspace-draft-suggestion","owner")).toBeUndefined();
+});
 
 test("draft helpers default on independently and keep saved opt-outs", async () => {
   const f = await fixture();
@@ -2825,7 +3282,7 @@ test("input prediction follows the selected task model and uses its lowest effor
   f.turn("task-a","one");
   const selected = {model:"selected",modelProvider:"cloud",reasoningEffort:"high"};
   f.store.updateRuntimeSession("task-a",selected);
-  f.controller.controlWorkspaceDraftSettings.mockResolvedValue({model:"other",provider:"cloud",providers:[],thinking:undefined,
+  f.controller.controlWorkspaceDraftSettings.mockResolvedValue({ permissions:"auto",model:"other",provider:"cloud",providers:[],thinking:undefined,
     models:[{id:"other",isDefault:true,supportedReasoningEfforts:[{value:"high"}]},
       {id:"selected",isDefault:false,supportedReasoningEfforts:["high","low","minimal"].map(value => ({value}))}]});
   const page = randomUUID(), reader = (await f.get("/events?page="+page)).body!.getReader();
@@ -2836,7 +3293,13 @@ test("input prediction follows the selected task model and uses its lowest effor
     expect(openReadOnlyThread).toHaveBeenCalledWith(expect.objectContaining({model:"selected",modelProvider:"cloud"}),
       expect.objectContaining({effort:"minimal",textOnly:true}));
     complete("没有显示？");
-    expect(await (await first).json()).toMatchObject({text:"没有显示？"});
+    const prediction = await (await first).json();
+    expect(prediction).toMatchObject({text:"没有显示？",receipt:expect.any(String)});
+    expect((await f.post("/draft-statistics",{receipt:prediction.receipt},{"x-workspace-csrf":"invalid"})).status).toBe(403);
+    await f.post("/draft-statistics",{receipt:prediction.receipt});
+    expect(await (await f.get("/draft-statistics")).json()).toEqual({prediction:{
+      executions:1, completed:1, generated:1, accepted:1, tokens:0, reported:0, elapsedMs:expect.any(Number),
+    }});
     expect(f.store.getSession("task-a")).toMatchObject(selected);
   } finally { await reader.cancel(); }
 });
@@ -2882,11 +3345,42 @@ test("input prediction reuses the page thread during active turns, edits, remova
     });
     complete("NONE");
     expect(await (await next).json()).toMatchObject({text:null});
+    expect(f.store.workspaceDraftStats("owner")).toMatchObject({prediction:{executions:3,completed:3,generated:2,accepted:0}});
     expect(openReadOnlyThread).toHaveBeenCalledOnce();
     expect(thread.close).not.toHaveBeenCalled();
     await f.post("/input-prediction-settings",{enabled:false});
     await vi.waitFor(() => expect(thread.close).toHaveBeenCalledOnce());
   } finally { await reader.cancel(); }
+});
+
+test("input prediction survives credential renewal on the same page but closes on logout", async () => {
+  const {thread} = suggestionAgent();
+  const sample = vi.fn(async (_prompt:string) => "哪些文件？");
+  const openReadOnlyThread = vi.fn(async () => ({...thread,sample}));
+  const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
+  await f.login();
+  f.turn("task-a","one");
+  const page = randomUUID();
+  const predict = (revision:number) => f.post("/input-prediction",{page,task:"task-a",revision,action:"predict",draft:"请检查"+revision});
+  let reader = (await f.get("/events?page="+page)).body!.getReader();
+  try {
+    expect(await (await predict(1)).json()).toMatchObject({text:"哪些文件？"});
+    await reader.cancel();
+    vi.useFakeTimers({toFake:["Date"]});
+    vi.setSystemTime(Date.now()+24*60*60_000);
+    expect((await predict(2)).status).toBe(401);
+    await f.login();
+    reader = (await f.get("/events?page="+page)).body!.getReader();
+    expect(await (await predict(3)).json()).toMatchObject({text:"哪些文件？"});
+    expect(openReadOnlyThread).toHaveBeenCalledOnce();
+    expect(sample.mock.calls[0]![0]).toContain("prompt-one");
+    expect(sample.mock.calls[1]![0]).not.toContain("prompt-one");
+    await f.post("/logout",{});
+    await vi.waitFor(() => expect(thread.close).toHaveBeenCalledOnce());
+  } finally {
+    vi.useRealTimers();
+    await reader.cancel();
+  }
 });
 
 test("warm input prediction appends only new official rows, including same-turn steering, and rebases after reset", async () => {
@@ -2935,12 +3429,13 @@ test("warm input prediction appends only new official rows, including same-turn 
     const reset = await predict();
     expect(reset.context.history.map((row:{user:string[]}) => row.user)).toEqual([["prompt-t1"],["prompt-t2"]]);
     expect(reset.contextDelta).toBeUndefined();
-    expect(openReadOnlyThread).toHaveBeenCalledOnce();
+    expect(openReadOnlyThread).toHaveBeenCalledTimes(2);
+    expect(thread.close).toHaveBeenCalledOnce();
   } finally { await reader.cancel(); }
 });
 
 test("draft suggestions use only recent public branch messages in one temporary thread shared across tabs", async () => {
-  const {thread,openReadOnlyThread,complete} = suggestionAgent();
+  const {thread,openReadOnlyThread,complete,usage} = suggestionAgent();
   const f = await fixture({appServers:new Map([["predictor",{openReadOnlyThread}]])});
   await f.login();
   for (let i = 1; i <= 21; i++) f.turn("task-a","t"+i,i > 1 ? "t"+(i-1) : undefined);
@@ -2969,10 +3464,22 @@ test("draft suggestions use only recent public branch messages in one temporary 
   expect(history[18]).toEqual({user:["prompt-t21"],assistantReply:expect.stringContaining("**answer**")});
   expect(history[19]).toEqual({user:["prompt-current","include followup"],assistantReply:"public answer"});
   expect(prompt).not.toMatch(/private commentary|removed/);
+  usage(1); usage(5); usage(700,"unrelated");
   complete("检查一下改动");
-  expect(await both).toEqual([{suggestion:"检查一下改动"},{suggestion:"检查一下改动"}]);
+  const [first,second] = await both;
+  expect(first).toEqual({suggestion:"检查一下改动",receipt:expect.any(String)});
+  expect(second).toEqual(first);
+  const {receipt} = first;
+  expect((await (await f.get("/task?task=task-a&initial=1")).json()).draftSuggestionReceipt).toBe(receipt);
+  f.store.acceptWorkspaceDraft("other",receipt);
+  expect(f.store.workspaceDraftStats("other")).toEqual({});
+  expect(f.store.workspaceDraftStats("owner")).toMatchObject({suggestion:{accepted:0}});
+  await Promise.all([f.post("/draft-statistics",{receipt}),f.post("/draft-statistics",{receipt})]);
   const reopened = new StateStore(path.join(f.root,"store.sqlite"));
   try {
+    expect(reopened.workspaceDraftStats("owner")).toEqual({suggestion:{
+      executions:1,completed:1,generated:1,accepted:1,tokens:25,reported:1,elapsedMs:expect.any(Number),
+    }});
     expect(reopened.workspaceSuggestionSettings("owner")).toEqual({...settings,prediction:{enabled:true}});
     expect(reopened.getTaskMetadata("task-a","workspace-draft-suggestion","owner")).toContain("检查一下改动");
     expect(reopened.getTaskMetadata("task-a","workspace-draft-suggestion","other")).toBeUndefined();
@@ -2988,7 +3495,8 @@ test("draft suggestions use only recent public branch messages in one temporary 
   expect((await (await f.get("/session?task=task-a")).json()).openingSuggestion).toBeUndefined();
   expect((await (await f.get("/task?task=task-a")).json()).draftSuggestion).toBeUndefined();
   await f.post("/draft-suggestion-settings",settings);
-  expect(await ask()).toEqual({suggestion:"检查一下改动"});
+  expect(await ask()).toEqual(first);
+  expect(f.store.workspaceDraftStats("owner")).toMatchObject({suggestion:{executions:1,accepted:1}});
   await f.post("/draft-suggestion",{...input,dismiss:true});
   expect((await (await f.get("/session?task=task-a")).json()).openingSuggestion).toBeUndefined();
   expect((await (await f.get("/task?task=task-a")).json()).draftSuggestion).toBeNull();
@@ -2999,12 +3507,82 @@ test("draft suggestions use only recent public branch messages in one temporary 
   expect(f.store.getSession("task-a")?.lastTurnId).toBe("current");
 });
 
+test("draft suggestions reuse the task thread across NONE, skipped turns and new sends, rebuilding on reset", async () => {
+  const {thread,openReadOnlyThread,complete} = suggestionAgent();
+  const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
+  await f.login();
+  const ask = (turn:string) => f.post("/draft-suggestion",{task:"task-a",turn}).then(r => r.json());
+  f.turn("task-a","one");
+  const first = ask("one");
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledOnce());
+  complete("NONE");
+  expect(await first).toEqual({suggestion:null});
+  const opened = f.controller.controlWorkspaceDraftSettings.mock.calls.length;
+  f.store.previews.event({type:"turn_started",sessionId:"task-a",turnId:"two",startedAt:Date.now()});
+  f.turn("task-a","two","one");
+  const latest = f.turn("task-a","three","two");
+  latest.activities.push({kind:"user",id:"steer:workspace:added",text:"再看这个边界"});
+  f.store.saveTurnSnapshot("three","task-a",latest);
+  thread.start.mockImplementationOnce(async () => {
+    complete("上一轮迟到的结果","draft-turn");
+    return "new-turn";
+  });
+  const next = ask("three");
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(2));
+  expect(JSON.parse(thread.start.mock.calls[1]![0])).toEqual({history:[
+    {user:["prompt-two"],assistantReply:latest.finalResponse},
+    {user:["prompt-three","再看这个边界"],assistantReply:latest.finalResponse},
+  ]});
+  complete("验证边界","new-turn");
+  expect(await next).toMatchObject({suggestion:"验证边界"});
+  expect(openReadOnlyThread).toHaveBeenCalledOnce();
+  expect(f.controller.controlWorkspaceDraftSettings.mock.calls).toHaveLength(opened);
+  expect(thread.close).not.toHaveBeenCalled();
+
+  f.turn("task-a","after-reset","one");
+  const reset = ask("after-reset");
+  await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(3));
+  expect(thread.close).toHaveBeenCalledOnce();
+  expect(openReadOnlyThread).toHaveBeenCalledTimes(2);
+  const prompt = thread.start.mock.calls[2]![0];
+  expect(prompt).toContain("prompt-one");
+  expect(prompt).toContain("prompt-after-reset");
+  expect(prompt).not.toMatch(/prompt-two|prompt-three/);
+  complete("检查新分支");
+  expect(await reset).toMatchObject({suggestion:"检查新分支"});
+  await f.post("/draft-suggestion-settings",{enabled:false});
+  await vi.waitFor(() => expect(thread.close).toHaveBeenCalledTimes(2));
+});
+
+test("draft suggestions survive credential expiry for the same owner but close on explicit logout", async () => {
+  const {thread} = suggestionAgent();
+  const sample = vi.fn(async (_prompt:string) => "检查一下");
+  const openReadOnlyThread = vi.fn(async () => ({...thread,sample}));
+  const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
+  const ask = (turn:string) => f.post("/draft-suggestion",{task:"task-a",turn});
+  await f.login();
+  f.turn("task-a","one");
+  expect(await (await ask("one")).json()).toMatchObject({suggestion:"检查一下"});
+  vi.useFakeTimers({toFake:["Date"]});
+  try {
+    vi.setSystemTime(Date.now()+24*60*60_000);
+    f.turn("task-a","two","one");
+    expect((await ask("two")).status).toBe(401);
+    await f.login();
+    expect(await (await ask("two")).json()).toMatchObject({suggestion:"检查一下"});
+    expect(openReadOnlyThread).toHaveBeenCalledOnce();
+    expect(sample.mock.calls[1]![0]).not.toContain("prompt-one");
+    expect((await f.post("/logout",{})).status).toBe(200);
+    await vi.waitFor(() => expect(thread.close).toHaveBeenCalledOnce());
+  } finally { vi.useRealTimers(); }
+});
+
 test("draft suggestions default to the lowest supported effort, bound escaped JSON and restore up to 120 characters", async () => {
   const {thread,openReadOnlyThread,complete} = suggestionAgent();
   const f = await fixture({appServers:new Map([["test-agent",{openReadOnlyThread}]])});
   await f.login();
   const levels = ["high","minimal","low","none"].map(value => ({value}));
-  f.controller.controlWorkspaceDraftSettings.mockResolvedValue({ model:"model-a", provider:"local", providers:[],
+  f.controller.controlWorkspaceDraftSettings.mockResolvedValue({ permissions:"auto", model:"model-a", provider:"local", providers:[],
     models:[{id:"model-a",isDefault:true,supportedReasoningEfforts:levels}],thinking:undefined });
   f.turn("task-a","first");
   const latest = f.turn("task-a","long","first");
@@ -3028,9 +3606,9 @@ test("draft suggestions default to the lowest supported effort, bound escaped JS
   });
   const text = "x".repeat(120);
   complete(text);
-  expect(await response).toEqual({suggestion:text});
+  expect(await response).toMatchObject({suggestion:text});
   expect((await (await f.get("/session?task=task-a")).json()).openingSuggestion?.text).toBe(text);
-  expect(await ask("long")).toEqual({suggestion:text});
+  expect(await ask("long")).toMatchObject({suggestion:text});
   const kind = "workspace-draft-suggestion";
   const {key} = JSON.parse(f.store.getTaskMetadata("task-a",kind,"owner")!);
   f.store.setTaskMetadata("task-a",kind,"owner",JSON.stringify({key,text:"old prediction"}));
@@ -3062,7 +3640,7 @@ test("draft suggestions skip active turns without an error and run before Feishu
   const prediction = ask();
   await vi.waitFor(() => expect(thread.start).toHaveBeenCalledOnce());
   complete("检查执行结果");
-  expect(await (await prediction).json()).toEqual({suggestion:"检查执行结果"});
+  expect(await (await prediction).json()).toMatchObject({suggestion:"检查执行结果"});
   expect(f.store.getTurnDelivery("one")?.finalDelivered).toBe(false);
 });
 
@@ -3079,15 +3657,19 @@ test("draft suggestions use tool-free sampling when available and never fall bac
   expect((await ask()).status).toBe(503);
   sample.mockResolvedValueOnce("不能\n换行");
   expect(await (await ask()).json()).toEqual({suggestion:null});
-  expect(await (await ask()).json()).toEqual({suggestion:"能不能把日志也一起导出？"});
-  expect(await (await ask()).json()).toEqual({suggestion:"能不能把日志也一起导出？"});
+  expect(await (await ask()).json()).toMatchObject({suggestion:"能不能把日志也一起导出？"});
+  expect(await (await ask()).json()).toMatchObject({suggestion:"能不能把日志也一起导出？"});
   expect(sample).toHaveBeenCalledTimes(3);
-  expect(sample).toHaveBeenCalledWith(expect.stringContaining("prompt-one"),[],expect.any(AbortSignal));
+  expect(sample).toHaveBeenCalledWith(expect.stringContaining("prompt-one"),[],expect.any(AbortSignal),expect.any(Object));
   expect(openReadOnlyThread).toHaveBeenCalledWith(expect.objectContaining({
     developerInstructions:expect.stringContaining("下一条消息"),
   }),expect.objectContaining({textOnly:true}));
   expect(thread.start).not.toHaveBeenCalled();
-  expect(thread.close).toHaveBeenCalledTimes(3);
+  expect(thread.close).toHaveBeenCalledTimes(2); // Failed and malformed samples only.
+  f.turn("task-a","two","one");
+  await f.post("/draft-suggestion",{task:"task-a",turn:"two"});
+  expect(openReadOnlyThread).toHaveBeenCalledTimes(3);
+  expect(sample.mock.calls[3]![0]).not.toContain("prompt-one");
 });
 
 test("draft suggestions retry a failed start but remember an explicit NONE", async () => {
@@ -3130,14 +3712,17 @@ test("draft suggestions drop stale responses and interrupt on a new turn or unex
   await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(3));
   f.store.previews.event({ type:"turn_started",sessionId:"task-a",turnId:"next",startedAt:Date.now() });
   expect(await third).toEqual({suggestion:null});
-  expect(thread.close).toHaveBeenCalledTimes(2);
+  expect(thread.close).toHaveBeenCalledOnce(); // Only the unexpected tool invalidated the thread.
   acknowledge("late-turn");
-  await vi.waitFor(() => expect(thread.close).toHaveBeenCalledTimes(3));
-  expect(thread.interrupt).toHaveBeenCalledTimes(2);
-  const retry = ask("three");
+  await vi.waitFor(() => expect(thread.interrupt).toHaveBeenCalledTimes(2));
+  f.turn("task-a","next","three");
+  const retry = ask("next");
+  complete("interrupted stale answer");
   await vi.waitFor(() => expect(thread.start).toHaveBeenCalledTimes(4));
+  expect(openReadOnlyThread).toHaveBeenCalledTimes(2);
+  expect(thread.start.mock.calls[3]![0]).not.toContain("prompt-three");
   complete("继续验证");
-  expect(await retry).toEqual({suggestion:"继续验证"});
+  expect(await retry).toMatchObject({suggestion:"继续验证"});
   expect(thread.interrupt).toHaveBeenLastCalledWith("late-turn");
 });
 
@@ -3985,6 +4570,55 @@ test("uses a short latest Prompt for the Workspace title even when opening older
   expect(missing.task.project).not.toHaveProperty("root");
 });
 
+test("hides saved notification-only turns from history and counts without removing records", async () => {
+  const f = await fixture(); await f.login();
+  const task = "task-a", now = Date.now();
+  for (let i = 0; i < 12; i++) f.turn(task, "history-" + i, i === 0 || i === 4 ? undefined : "history-" + (i - 1), "completed", now - 20000 + i * 1000);
+  let parent = "history-11";
+  for (const status of ["completed", "failed", "cancelled"] as const) {
+    const id = "notice-" + status;
+    const state = createTurnViewState(task, id, now - 3000 + ["completed", "failed", "cancelled"].indexOf(status) * 1000);
+    state.status = status;
+    state.taskNotificationCard = [{ id: TASK_NOTIFICATION_ACTIVITY_PREFIX + id, text: "notification" }];
+    state.finalResponse = "Arbitrary assistant output, not text-filtered";
+    f.store.saveTurnSnapshot(id, task, state);
+    f.store.saveTurnParent(id, task, parent);
+    parent = id;
+  }
+  f.store.updateRuntimeSession(task, { lastTurnId: parent, lastTurnStatus: "cancelled" });
+  const history = await (await f.get("/task?task=" + task)).json();
+  expect(history).toMatchObject({ head: "history-11", headStatus: "completed", more: false, task: { status: "completed", metrics: { turnCount: 12 } } });
+  const listed = await (await f.get("/tasks?project=" + encodeURIComponent(history.task.project.id))).json();
+  expect(listed.items.find((row: { id: string }) => row.id === task)).toMatchObject({ status: "completed", promptPreview: "prompt-history-11" });
+  expect(history.turns.map((turn: { id: string }) => turn.id)).toEqual(Array.from({ length: 12 }, (_, i) => "history-" + i));
+  const directory = await (await f.get("/task-prompts?task=" + task)).json();
+  expect(directory.turns.map((turn: { id: string }) => turn.id)).toEqual(history.turns.map((turn: { id: string }) => turn.id).reverse());
+  f.turn(task, "next-user", parent, "completed", now);
+  const next = await (await f.get("/task?task=" + task)).json();
+  expect(next.task.metrics.turnCount).toBe(13);
+  expect(next.turns.at(-2).id).toBe("history-11");
+  for (const status of ["completed", "failed", "cancelled"]) expect(f.store.getTurnSnapshot("notice-" + status)).toBeDefined();
+});
+
+test.each(["prompt", "image", "followup", "request", "provenance"])("keeps real user turns with notification metadata and %s", async source => {
+  const f = await fixture(); await f.login();
+  const task = "task-a", state = f.turn(task, "user-turn");
+  state.prompt = undefined;
+  state.taskNotificationCard = [{ id: TASK_NOTIFICATION_ACTIVITY_PREFIX + "mixed", text: "notification" }];
+  if (source === "prompt") state.prompt = "Real request";
+  if (source === "image") state.promptImagePaths = ["image.png"];
+  if (source === "followup") state.activities = [{ id: "user-followup", kind: "user", text: "Next request" }];
+  if (source === "request") state.promptRequestId = "workspace-request";
+  if (source === "provenance") {
+    const submission = f.store.provenance.recordSubmission({ localSessionId: task, attemptId: "attempt", trigger: "response_continuation",
+      settings: { agentName: "test-agent", cwd: f.cwd, permissionMode: "auto" } });
+    f.store.provenance.bindTurn(submission.submissionId, state.turnId);
+  }
+  f.store.saveTurnSnapshot(state.turnId, task, state);
+  const directory = await (await f.get("/task-prompts?task=" + task)).json();
+  expect(directory.turns.map((turn: { id: string }) => turn.id)).toEqual([state.turnId]);
+});
+
 test("keeps the task Prompt preview across standalone TraeX notifications", async () => {
   const f = await fixture(); await f.login();
   const task = "task-a", page = randomUUID(), now = Date.now();
@@ -4009,9 +4643,9 @@ test("keeps the task Prompt preview across standalone TraeX notifications", asyn
     const expected = { promptPreview: "prompt-original", taskNotification: true };
     const focused = await (await f.post("/focus", { page, task, generation: 1 })).json();
     expect(focused).toMatchObject({ head: "second-notice", headStatus: "running", task: expected });
-    expect(focused.turns.map((turn: { id: string }) => turn.id)).toEqual(["original", "first-notice", "second-notice"]);
-    expect(focused.turns[1]).toMatchObject({ answer: { text: "通知回复" } });
-    expect(focused.turns[2].prompt).toBeUndefined();
+    expect(focused.turns.map((turn: { id: string }) => turn.id)).toEqual(["original", "second-notice"]);
+    expect(focused.turns[1].prompt).toBeUndefined();
+    expect(focused.task.metrics.turnCount).toBe(2);
     const firstList = await (await f.get("/tasks")).json();
     expect(firstList.recent).toContainEqual(expect.objectContaining({ id: task, status: "running", ...expected }));
     const project = encodeURIComponent(focused.task.project.id);
@@ -4036,8 +4670,11 @@ test("keeps the task Prompt preview across standalone TraeX notifications", asyn
     };
     expect(await nextTail()).toMatchObject({ value: { task: expected, turn: { id: "second-notice", status: "running" } } });
     saveNotification("second-notice", "first-notice", now - 1000, true);
-    expect(await nextTail()).toMatchObject({ value: { task: expected, turn: { id: "second-notice", status: "completed" } } });
-    expect(await readRow()).toMatchObject({ status: "completed", ...expected });
+    expect(await nextTail()).toMatchObject({ value: { task: { promptPreview: "prompt-original", taskNotification: false },
+      turn: { id: "original", status: "completed" } } });
+    expect(await readRow()).toMatchObject({ status: "completed", promptPreview: "prompt-original", taskNotification: false });
+    expect(f.store.getTurnSnapshot("first-notice")).toBeDefined();
+    expect(f.store.getTurnSnapshot("second-notice")).toBeDefined();
 
     f.turn(task, "next-user-turn", "second-notice", "running", now);
     f.store.updateSession(task, { status: "running" });

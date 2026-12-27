@@ -120,9 +120,101 @@ try {
   await inspect(origin + '/', origin + '/', 'cloud-device-offline');
   await context.clearCookies();
   await inspect(origin + '/', origin + '/', 'cloud-after-logout');
+  await inspectReminder(page, cdp, localOrigin + base);
   assert.deepEqual(issues, []);
   console.log(JSON.stringify({ passed: true, report }, null, 2));
 } finally {
   await browser?.close(); await device?.close(); await cloud?.close(); await viewer.close(); store.close();
   fs.writeFileSync(path.join(root, 'report.json'), JSON.stringify({ report, issues }, null, 2));
+}
+
+async function inspectReminder(page, cdp, url) {
+  const key = 'agentbot.workspace.install.v1', week = 7 * 86400000;
+  await page.goto(url);
+  await page.evaluate(key => localStorage.removeItem(key), key);
+  const reminder = page.getByRole('region', { name: '安装 AgentBot 工作台' });
+  const state = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+  const age = days => page.evaluate(({ key, days }) => {
+    const current = JSON.parse(localStorage.getItem(key));
+    localStorage.setItem(key, JSON.stringify({ ...current, shownAt: Date.now() - days * 86400000 }));
+  }, { key, days });
+  // Chrome controls eligibility and the native dialog. Exercise both outcomes without installing on the test host.
+  await page.addInitScript(() => {
+    window.addEventListener('beforeinstallprompt', event => {
+      if (event.isTrusted) { event.preventDefault(); event.stopImmediatePropagation(); }
+    }, true);
+    if (sessionStorage.getItem('standalone')) Object.defineProperty(navigator, 'standalone', { value: true });
+    document.addEventListener('DOMContentLoaded', () => {
+      if (sessionStorage.getItem('manual')) return;
+      const offer = new Event('beforeinstallprompt', { cancelable: true });
+      offer.prompt = async () => {
+        sessionStorage.setItem('prompted', 'yes');
+        return { outcome: sessionStorage.getItem('choice') || 'dismissed' };
+      };
+      window.dispatchEvent(offer);
+    });
+  });
+  const open = async visible => {
+    await page.goto(url);
+    await page.waitForFunction(() => document.querySelector('.workspace-network')?.dataset.quality === 'good');
+    if (visible) await reminder.waitFor({ timeout: 5000 });
+    else {
+      await page.waitForTimeout(1500);
+      assert(await reminder.isHidden());
+    }
+  };
+  await open(true);
+  assert.equal((await state()).state, 'shown');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('prompted')), null);
+  assert.doesNotMatch(await reminder.innerText(), /一周|7 天/u);
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 720 });
+    await page.emulateMedia({ colorScheme: width === 390 ? 'dark' : 'light' });
+    assert(await reminder.evaluate(el => {
+      const box = el.getBoundingClientRect(), icon = el.querySelector('img');
+      const buttons = [...el.querySelectorAll('button')].map(item => item.getBoundingClientRect());
+      return box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight && el.scrollWidth <= el.clientWidth
+        && icon.naturalWidth > 0 && buttons[1].right <= buttons[2].left && buttons[0].bottom <= buttons[2].top
+        && buttons.every(b => b.left >= box.left && b.right <= box.right);
+    }), 'Install reminder layout: ' + width);
+  }
+  await reminder.getByRole('button', { name: '关闭安装提醒' }).click();
+  const shown = await state();
+  await open(false);
+  assert.deepEqual(await state(), shown);
+  await age(8);
+  await open(true);
+  assert(Date.now() - (await state()).shownAt < week);
+  await reminder.getByRole('button', { name: '不再提醒' }).click();
+  assert.equal((await state()).state, 'dismissed');
+  await age(30);
+  await open(false);
+  for (const choice of ['dismissed', 'accepted']) {
+    await page.evaluate(({ key, choice }) => {
+      localStorage.removeItem(key); sessionStorage.clear(); sessionStorage.setItem('choice', choice);
+    }, { key, choice });
+    await open(true);
+    await reminder.getByRole('button', { name: '立即安装' }).click();
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('prompted')), 'yes');
+    assert.equal((await state()).state, choice === 'accepted' ? 'installed' : 'dismissed');
+    await age(30);
+    await open(false);
+  }
+  await page.evaluate(key => localStorage.removeItem(key), key);
+  await open(true);
+  await page.evaluate(() => window.dispatchEvent(new Event('appinstalled')));
+  assert(await reminder.isHidden());
+  assert.equal((await state()).state, 'installed');
+  await page.evaluate(key => { localStorage.removeItem(key); sessionStorage.setItem('standalone', '1'); }, key);
+  await open(false);
+  assert.equal((await state()).state, 'installed');
+  await page.evaluate(key => {
+    localStorage.removeItem(key); sessionStorage.clear(); sessionStorage.setItem('manual', '1');
+  }, key);
+  await cdp.send('Emulation.setUserAgentOverride', { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1' });
+  await open(true);
+  assert.match(await reminder.innerText(), /添加到主屏幕/u);
+  await reminder.getByRole('button', { name: '已添加' }).click();
+  assert.equal((await state()).state, 'installed');
+  report.push({ installReminder: true, widths: [1280, 390, 320], weekly: true, noRepeatAfterCancel: true, standalone: true, iosGuide: true });
 }

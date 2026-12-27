@@ -4,6 +4,18 @@ import { IpAllowList, LOOPBACK_NETWORKS } from "../utils/IpAllowList.js";
 
 const loopback = new IpAllowList(LOOPBACK_NETWORKS);
 
+export function isLoopbackHost(host: string): boolean {
+  return host === "localhost" || loopback.includes(ipAddress(host.replace(/^\[|\]$/gu, "")) ?? "");
+}
+
+// These ranges describe clients, not the address advertised by the listener.
+export function allowsRemoteWorkspaceClients(ranges: readonly string[]): boolean {
+  return ranges.some(range => {
+    const [address = "", prefix] = range.split("/");
+    return !isLoopbackHost(address) || (prefix !== undefined && Number(prefix) < (isIP(address) === 4 ? 8 : 128));
+  });
+}
+
 export function ipAddress(address: string | undefined): string | undefined {
   const ip = address?.split("%")[0] ?? "";
   const family = isIP(ip);

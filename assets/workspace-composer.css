@@ -1,0 +1,18 @@
+.session-completions{position:absolute;z-index:12;inset:auto 0 calc(100% + 6px);display:flex;flex-direction:column;min-height:0;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--panel);box-shadow:0 5px 20px var(--shadow-soft);text-align:left}
+.session-completion-header{display:flex;align-items:center;gap:4px;padding:5px 8px;flex:none;color:var(--muted);font-size:11px;border-bottom:1px solid var(--line)}
+.session-completion-header>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.session-completion-header button{border:0;background:transparent;min-width:28px;min-height:28px;padding:2px;font-size:16px}
+.session-completion-search{margin:6px 8px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;min-width:0;background:var(--surface-field);flex:none}
+.session-completion-list{overflow:auto;min-height:0;padding:4px;overscroll-behavior:contain}
+.session-completion-option{display:flex;align-items:stretch;gap:4px;border-radius:6px}
+.session-completion-option[aria-selected=true]{background:var(--surface-hover)}
+.session-completion-pick{flex:1;min-width:0;text-align:left;background:transparent;border:0;padding:7px 8px;display:flex;flex-direction:column;gap:3px}
+.session-completion-title{display:flex;align-items:baseline;gap:8px;overflow-wrap:anywhere;font-weight:600}
+.session-completion-title small{margin-left:auto;flex:none;font-size:10px;font-weight:400;color:var(--muted)}
+.session-completion-description{font-size:11px;line-height:1.4;color:var(--muted);display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
+.session-completion-detail{align-self:center;flex:none;background:transparent;border:0;color:var(--muted);padding:6px;min-width:30px;min-height:30px}
+.session-completion-note{flex:none;padding:6px 10px;border-top:1px solid var(--line);font-size:10px;color:var(--muted);overflow-wrap:anywhere}
+.session-composer-skill-error{color:var(--session-error);font-size:11px;line-height:1.4;padding:2px 6px;overflow-wrap:anywhere}
+.session-message-skills{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:5px}
+.session-message-skill{display:inline-flex;max-width:100%;padding:2px 6px;border:1px solid var(--line);border-radius:5px;color:var(--accent);font-size:11px;overflow-wrap:anywhere}
+@media(max-width:650px){.session-completion-pick{min-height:48px}.session-completion-detail{min-width:36px;min-height:36px}.session-completion-note{font-size:11px}.session-completion-title small{max-width:35%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}

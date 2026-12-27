@@ -458,6 +458,11 @@ function initializeConfig(templatePath: string, configPath: string): Initialized
     ));
   }
 
+  // Never copy the new unrestricted policy onto an existing non-loopback listener.
+  const host = configDocument.getIn(["fileViewer", "host"]);
+  if (host !== undefined && host !== "127.0.0.1" && templateDocument.getIn(["fileViewer", "directAccess", "allowFrom"]) === "all") {
+    templateDocument.deleteIn(["fileViewer", "directAccess"]);
+  }
   const updated = mergeMissingConfiguration(
     configDocument.contents,
     templateDocument.contents,

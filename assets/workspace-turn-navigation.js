@@ -43,7 +43,7 @@ export class TurnNavigation {
     this.save = save;
     this.activeTurn = activeTurn;
     this.numbers = headerNumbers;
-    const trigger = this.trigger = iconButton('对话导航',listPath,'session-turn-trigger',() => this.menu.hidden ? this.open() : this.close());
+    const trigger = this.trigger = iconButton('对话导航',listPath,'session-turn-trigger',() => this.menu.inert ? this.open() : this.close());
     trigger.setAttribute('aria-expanded','false');
     trigger.setAttribute('aria-haspopup','dialog');
     this.label = make('span');
@@ -140,6 +140,8 @@ export class TurnNavigation {
     footer.append(back);
 
     const menu = this.menu = make('section','session-turn-directory');
+    // The directory becomes inert immediately, but stays visible during its exit.
+    menu.inert = true;
     menu.hidden = true;
     menu.setAttribute('role','dialog');
     menu.setAttribute('aria-label','对话导航');
@@ -214,7 +216,7 @@ export class TurnNavigation {
       this.controller?.abort();
       this.total = this.loading = this.items = this.error = this.byTurn = undefined;
       this.running = running;
-      if (!this.menu.hidden || this.hoverY != null || this.marks.size) void this.load();
+      if (!this.menu.inert || this.hoverY != null || this.marks.size) void this.load();
     }
     const size = task ? (this.total ?? count ?? s.turns?.length ?? 0) : 0;
     const partial = task && this.total == null && count == null && s.more;
@@ -245,7 +247,7 @@ export class TurnNavigation {
       this.loading = undefined;
       this.sync();
       this.paintMarks();
-      if (!this.menu.hidden) { this.filter(); this.onScroll(); }
+      if (!this.menu.inert) { this.filter(); this.onScroll(); }
       this.showRailPreview();
     });
     return this.loading;
@@ -294,7 +296,7 @@ export class TurnNavigation {
       }
       if (this.items) this.paintMarks();
       else if (this.marks.size) void this.load();
-      if (!this.menu.hidden && this.markFilter.getAttribute('aria-pressed') === 'true') this.filter();
+      if (!this.menu.inert && this.markFilter.getAttribute('aria-pressed') === 'true') this.filter();
     });
     this.updateMark(mark,turn);
     return mark;
@@ -354,7 +356,7 @@ export class TurnNavigation {
   }
 
   onScroll() {
-    if (this.disposed || this.frame || this.rail.hidden || narrowWorkspaceLayout() && this.menu.hidden) return;
+    if (this.disposed || this.frame || this.rail.hidden || narrowWorkspaceLayout() && this.menu.inert) return;
     this.frame = window.requestAnimationFrame(() => {
       this.frame = undefined;
       const {body,turns,turnNodes} = this.session;
@@ -373,7 +375,7 @@ export class TurnNavigation {
         const current = group?.findLast(item => turnNodes.get(id)?.rows.get(item.row)?.node.getBoundingClientRect().top <= y);
         index = current?.index ?? group?.[0]?.index ?? Math.max(0,this.length-turns.length+low);
       }
-      if (this.current !== index && !this.menu.hidden) {
+      if (this.current !== index && !this.menu.inert) {
         this.list.querySelector('[aria-current]')?.removeAttribute('aria-current');
         this.list.querySelector('[data-stop="'+index+'"]')?.setAttribute('aria-current','true');
       }
@@ -741,11 +743,13 @@ export class TurnNavigation {
   open() {
     if (!this.task || this.trigger.disabled) return;
     this.hidePreview();
+    this.exit = undefined;
     this.menu.hidden = false;
     this.trigger.setAttribute('aria-expanded','true');
     const bounds = this.session.chat.getBoundingClientRect();
     const target = this.trigger.getBoundingClientRect();
     this.menu.style.setProperty('--directory-left',clamp(target.left-bounds.left-16,8,bounds.width-this.menu.offsetWidth-8)+'px');
+    this.menu.inert = false;
     this.input.value = '';
     this.markFilter.setAttribute('aria-pressed','false');
     this.filter();
@@ -766,11 +770,20 @@ export class TurnNavigation {
     document.removeEventListener('pointerdown',this.outside,true);
     document.removeEventListener('keydown',this.escape,true);
     this.hidePreview();
-    this.menu.hidden = true;
+    if (this.menu.inert) return;
+    this.menu.inert = true;
     this.trigger.setAttribute('aria-expanded','false');
-    this.list.replaceChildren();
     this.results = this.selected = this.held = undefined;
     if (focus) this.trigger.focus({preventScroll:true});
+    const exit = this.exit = this.menu.getAnimations?.().find(animation => animation.transitionProperty === 'transform');
+    const clear = () => {
+      if (this.exit !== exit) return;
+      this.exit = undefined;
+      this.menu.hidden = true;
+      this.list.replaceChildren();
+    };
+    if (exit) exit.finished.then(clear,clear);
+    else clear();
   }
   onKey(event) {
     if (event.isComposing || !this.results?.length) return;
@@ -789,6 +802,9 @@ export class TurnNavigation {
     this.list.scrollTop = 0;
     this.selected = this.lastDay = undefined;
     this.rendered = 0;
+    const loading = !this.items && !this.error;
+    this.list.setAttribute('aria-busy',String(loading));
+    if (loading) this.list.style.setProperty('--loading-turns',String(this.length));
     this.query = this.input.value.trim().toLowerCase();
     const number = /^#(\d+)$/u.exec(this.query);
     const markedOnly = this.markFilter.getAttribute('aria-pressed') === 'true';

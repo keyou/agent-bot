@@ -1,7 +1,12 @@
 import { z } from "zod";
 import { DEFAULT_LOG_PATH, DEFAULT_SQLITE_PATH } from "./paths.js";
 import { connectionSchema } from "./connection.js";
-import { isIpRange, LOOPBACK_NETWORKS } from "../utils/IpAllowList.js";
+import { ALL_NETWORKS, defaultAllowFrom, isIpRange } from "../utils/IpAllowList.js";
+
+export const allowFromSchema = z.union([
+  z.literal("all").transform(() => [...ALL_NETWORKS]),
+  z.array(z.string().refine(isIpRange, "Expected an IP address or CIDR network.")).max(128),
+]);
 
 const envRecordSchema = z.record(z.string(), z.string()).default({});
 
@@ -63,7 +68,7 @@ export const appConfigSchema = z.object({
   terminal: z.object({
     enabled: z.boolean().default(true),
   }).default({ enabled: true }),
-  updates: z.object({ enabled: z.boolean().default(true) }).default({ enabled: true }),
+  updates: z.object({ enabled: z.boolean().default(true), alpha: z.boolean().optional() }).default({ enabled: true }),
   console: z
     .object({
       enabled: z.boolean().default(true),
@@ -74,13 +79,18 @@ export const appConfigSchema = z.object({
     host: z.string().min(1).default("127.0.0.1"),
     port: z.number().int().min(0).max(65_535).default(0),
     directAccess: z.object({
-      allowFrom: z.array(z.string().refine(isIpRange, "Expected an IP address or CIDR network.")).max(128).default([...LOOPBACK_NETWORKS]),
+      allowFrom: allowFromSchema.optional(),
     }).strict().optional(),
     publicBaseUrl: z.string().url().refine(
       (value) => ["http:", "https:"].includes(new URL(value).protocol),
       "fileViewer.publicBaseUrl must use http or https.",
     ).optional(),
-  }).default({ enabled: true, host: "127.0.0.1", port: 0 }),
+  }).prefault({}).transform(({ directAccess, ...viewer }) => ({
+    ...viewer,
+    ...(!directAccess && viewer.host !== "127.0.0.1" ? {} : {
+      directAccess: { allowFrom: directAccess?.allowFrom ?? [...defaultAllowFrom(viewer.host)] },
+    }),
+  })),
   feishu: z.object({
     transport: z.enum(["auto", "sdk", "console"]).default("auto"),
     appId: z.string().optional(),
@@ -117,6 +127,6 @@ export type AgentConfig = Omit<ParsedAgentConfig, "defaults"> & {
 };
 export type GroupNameFormatConfig = z.infer<typeof groupNameFormatSchema>;
 export type AppConfig = Omit<z.infer<typeof appConfigSchema>, "updates" | "terminal"> & {
-  updates?: { enabled: boolean };
+  updates?: { enabled: boolean; alpha?: boolean };
   terminal?: z.infer<typeof appConfigSchema>["terminal"];
 };

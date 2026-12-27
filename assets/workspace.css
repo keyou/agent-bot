@@ -1137,7 +1137,8 @@ button.session-fork-title:hover{text-decoration:underline;text-underline-offset:
 .session-compose-settings button:not(:disabled):is(:hover,[aria-expanded=true]){background:var(--surface-hover);color:var(--text)}
 .session-settings-picker{position:absolute;z-index:24;inset-inline-end:8px;inset-block-end:calc(var(--composer-button) + 12px);width:min(272px,calc(100% - 16px));padding:4px;border:1px solid var(--line);border-radius:12px;background:var(--panel);box-shadow:0 3px 10px var(--shadow-soft);font-size:13px;line-height:1.4}
 .session-settings-options{max-height:min(300px,40dvh);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--scrollbar) transparent}
-.session-settings-picker.session-stash-picker{inset-inline:8px auto;width:min(328px,calc(100% - 16px))}
+.session-settings-picker:is(.session-attach-picker,.session-stash-picker){inset-inline:8px auto}
+.session-settings-picker.session-stash-picker{width:min(328px,calc(100% - 16px))}
 .session-stash-heading{display:flex;align-items:center;justify-content:space-between;padding:5px 8px 7px;color:var(--muted);font-size:12px}
 .session-stash-heading strong{font-size:13px;color:var(--text)}
 .session-settings-option.session-stash-option{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;padding-block:7px}

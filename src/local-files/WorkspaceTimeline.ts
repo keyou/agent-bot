@@ -2,11 +2,12 @@ import type { ToolStatus } from "../runtime/types.js";
 import type { TurnViewState } from "../presentation/turnViewTypes.js";
 import { toolTimestamp } from "../utils/toolTimestamp.js";
 import { previewToolHeading, type PreviewToolHeading } from "./ToolCommandDisplay.js";
+import { workspaceToolImagePaths } from "./WorkspaceToolImages.js";
 import type { ExternalSession } from "./WorkspaceAppServerSessions.js";
 
 export type WorkspaceActivity = { id: string } & (
   | { kind: "assistant" | "user" | "system" | "reasoning"; text: string | null; images: unknown; startedAt?: number | null }
-  | { kind: "tool"; heading: PreviewToolHeading; toolKind: string | null; status: ToolStatus; startedAt?: number | null; completedAt?: number | null; spawnedThreads?: string[] | null }
+  | { kind: "tool"; heading: PreviewToolHeading; imageCount?: number; toolKind: string | null; status: ToolStatus; startedAt?: number | null; completedAt?: number | null; spawnedThreads?: string[] | null }
 );
 export interface WorkspaceReasoning {
   id: string;
@@ -23,6 +24,7 @@ export function recordedWorkspaceTimeline(state: TurnViewState) {
     const { tool } = activity;
     const heading = previewToolHeading(tool, "命令");
     return { id, kind, heading: { ...heading, title: heading.title.slice(0, 240) }, toolKind: tool.kind ?? null,
+      imageCount: workspaceToolImagePaths(tool).length,
       status: tool.status, startedAt: tool.startedAt, completedAt: tool.completedAt, spawnedThreads: tool.spawnedThreads };
   });
   const reasoning = (state.reasoningItems ?? []).map((item): WorkspaceReasoning => ({
@@ -31,7 +33,7 @@ export function recordedWorkspaceTimeline(state: TurnViewState) {
   }));
   return { activities, reasoning };
 }
-type WorkspaceTool = { id: string; title: string; kind: string; command?: true; status: ToolStatus; startedAt?: number; completedAt?: number };
+type WorkspaceTool = { id: string; title: string; kind: string; command?: true; imageCount?: number; status: ToolStatus; startedAt?: number; completedAt?: number };
 interface ExecutionGroup {
   kind: "execution";
   id: string;
@@ -177,7 +179,7 @@ export function workspaceTimeline(
       }
       const { heading } = activity;
       group.tools.push({ id: activity.id, title: heading.title, kind: heading.repl ? "repl" : activity.toolKind || "tool",
-        command: heading.command, status: activity.status,
+        command: heading.command, status: activity.status, imageCount: activity.imageCount || undefined,
         startedAt: toolTimestamp(activity.startedAt), completedAt: toolTimestamp(activity.completedAt) });
     } else {
       const kind = activity.kind === "assistant" && /^(?:model-queue|context-compaction):/u.test(activity.id) ? "system"

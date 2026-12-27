@@ -94,6 +94,15 @@ agentbot-workspace[data-task-overlay] .session-turn-rail{--turn-rail-left:3px}
   .session-turn-count{order:-1}
   .session-turn-trigger{height:32px;gap:4px}
   .session-turn-directory{top:auto;bottom:0;left:0;width:100%;max-height:60%;border-radius:16px 16px 0 0;padding:12px 10px max(10px,env(safe-area-inset-bottom))}
+  /* Reserve one date heading and a single line per turn while the sheet opens. */
+  .session-turn-list[aria-busy=true]{height:calc(27px + var(--loading-turns) * 46px)}
+  @media(prefers-reduced-motion:no-preference){
+    .session-turn-directory{transition:transform .24s cubic-bezier(.22,.8,.25,1),opacity .12s cubic-bezier(.1,.8,.25,1)}
+    .session-turn-directory[inert]{
+      transform:translateY(100%);opacity:0;pointer-events:none;
+      transition:transform .18s cubic-bezier(.3,0,.6,1),opacity .18s cubic-bezier(.6,0,.9,.4);
+    }
+  }
   .session-turn-preview{left:8px;width:calc(100% - 16px)}
   .session-turn-choice{padding-block:12px;font-size:14px}
   .session-turn-entry .session-turn-mark::after{inset:-10px -2px}

@@ -2,7 +2,8 @@ import fs from "node:fs";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isMap, parseDocument } from "yaml";
 import { z } from "zod";
-import { appConfigSchema, type AppConfig } from "./schema.js";
+import { allowFromSchema, appConfigSchema, type AppConfig } from "./schema.js";
+import { ALL_NETWORKS, defaultAllowFrom } from "../utils/IpAllowList.js";
 import type { ModelListResult, ModelProviderOption } from "../runtime/types.js";
 
 export interface SettingsCatalog extends ModelListResult {
@@ -47,6 +48,17 @@ const text = z
   .max(1000)
   .refine((value) => !/[\r\n\0]/u.test(value), "不能包含换行或空字符");
 const option = (value: string, label = value) => ({ value, label });
+const allowFromPath = ["fileViewer", "directAccess", "allowFrom"];
+function allowFromText(viewer?: AppConfig["fileViewer"]): string {
+  const ranges = viewer?.directAccess?.allowFrom ?? defaultAllowFrom(viewer?.host ?? "127.0.0.1");
+  if (ALL_NETWORKS.every(range => ranges.includes(range)) && ranges.length === ALL_NETWORKS.length) return "all";
+  return ranges.length ? ranges.join(", ") : "none";
+}
+function allowFromValue(value: string) {
+  if (value === "all") return value;
+  return value === "none" ? [] : value.split(/[,，]/u).map(range => range.trim());
+}
+export const allowFromInput = z.string().trim().max(6400).refine(value => allowFromSchema.safeParse(allowFromValue(value)).success);
 const field = (
   name: string,
   label: string,
@@ -106,7 +118,8 @@ function fieldsFor(
           "feishu",
           "respondToAllGroupMessages",
         ]),
-        bool("updates", "自动检查并安装正式版更新", ["updates", "enabled"]),
+        bool("updates", "自动检查并安装更新", ["updates", "enabled"]),
+        bool("alphaUpdates", "检查时包含 Alpha 版", ["updates", "alpha"], false),
       ];
     case "agents": {
       if (!agentName || !Object.hasOwn(config.agents, agentName))
@@ -263,6 +276,14 @@ function fieldsFor(
           z.number().int().min(0).max(65535),
         ),
         field(
+          "allowFrom",
+          "免登录直连来源",
+          allowFromPath,
+          "text",
+          "all",
+          allowFromInput,
+        ),
+        field(
           "logLevel",
           "日志级别",
           ["logging", "level"],
@@ -359,7 +380,10 @@ export class SettingsStore {
     let pendingRestart = false;
     for (const entry of fields) {
       const raw = document.getIn(entry.path);
-      const effective = getValue(config, entry.path) ?? entry.fallback;
+      const fieldValue = (source: AppConfig) => entry.name === "allowFrom"
+        ? allowFromText(source.fileViewer)
+        : getValue(source, entry.path) ?? entry.fallback;
+      const effective = fieldValue(config);
       values[entry.name] = entry.kind === "secret" ? "" :
         entry.kind === "text" && typeof raw === "string"
           ? raw
@@ -368,13 +392,13 @@ export class SettingsStore {
               typeof effective === "number"
             ? effective
             : entry.fallback;
-      const active = getValue(this.activeConfig, entry.path) ?? entry.fallback;
-      pendingRestart ||= effective !== active;
+      pendingRestart ||= effective !== fieldValue(this.activeConfig);
       const fieldRevision =
         JSON.stringify([
           entry.path,
           raw,
           effective,
+          entry.name === "host" ? allowFromText(config.fileViewer) : entry.name === "allowFrom" ? config.fileViewer.host : undefined,
           agentName &&
           ["modelProvider", "model", "reasoningEffort"].includes(entry.name)
             ? {
@@ -522,8 +546,13 @@ export class SettingsStore {
       if (parsed.data === snapshot.values[entry.name]) continue;
       changed = true;
       next[entry.name] = parsed.data as string | number | boolean;
-      if (entry.optional && parsed.data === "") document.deleteIn(entry.path);
+      if (entry.name === "allowFrom") document.setIn(entry.path, allowFromValue(String(parsed.data)));
+      else if (entry.optional && parsed.data === "") document.deleteIn(entry.path);
       else document.setIn(entry.path, parsed.data);
+    }
+    // Changing the listener must preserve the policy shown in the form, even on legacy configs.
+    if (snapshot.section === "services" && next.host !== snapshot.values.host && !document.hasIn(allowFromPath)) {
+      document.setIn(allowFromPath, allowFromValue(String(next.allowFrom)));
     }
     if (
       snapshot.section === "agents" &&

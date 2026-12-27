@@ -1,6 +1,12 @@
 import { BlockList, isIP } from "node:net";
 
 export const LOOPBACK_NETWORKS: readonly string[] = Object.freeze(["127.0.0.0/8", "::1/128"]);
+export const ALL_NETWORKS: readonly string[] = Object.freeze(["0.0.0.0/0", "::/0"]);
+
+// Older installations may already listen on a LAN address without an explicit policy.
+export function defaultAllowFrom(host: string): readonly string[] {
+  return host === "127.0.0.1" ? ALL_NETWORKS : LOOPBACK_NETWORKS;
+}
 
 function parseRange(value: string) {
   const [address, prefix, extra] = value.split("/"), family = isIP(address ?? "");

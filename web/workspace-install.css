@@ -1,0 +1,22 @@
+.workspace-install {
+  position:fixed;z-index:24;top:calc(52px + env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right));
+  box-sizing:border-box;width:min(344px,calc(100% - 24px));padding:14px;
+  display:grid;grid-template-columns:42px minmax(0,1fr) 24px;gap:12px 10px;align-items:start;
+  border:1px solid var(--line);border-radius:8px;box-shadow:0 6px 24px var(--shadow-soft),0 1px 3px var(--shadow-faint);
+  background:var(--bg);color:var(--text);font:13px/1.5 system-ui;
+}
+.workspace-install img{object-fit:contain;align-self:center}
+.workspace-install strong{font-size:14px;font-weight:600}
+.workspace-install p{margin:3px 0 0;color:var(--muted);font-size:12px}
+.workspace-install button{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:5px 10px;border:0;border-radius:6px;background:transparent;color:var(--muted);font:inherit;cursor:pointer}
+.workspace-install button:hover{background:var(--surface-hover);color:var(--text)}
+.workspace-install button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.workspace-install button svg{width:16px;height:16px}
+.workspace-install .workspace-install-close{width:28px;height:28px;padding:0;margin:-4px}
+.workspace-install-actions{grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px}
+.workspace-install-actions button:last-child{background:var(--session-action);color:var(--primary-text);font-weight:500;padding-inline:13px}
+.workspace-install-actions button:last-child:hover{background:var(--session-action-hover)}
+@media(pointer:coarse){
+  .workspace-install button{min-height:36px}
+  .workspace-install .workspace-install-close{width:36px;margin:-6px}
+}

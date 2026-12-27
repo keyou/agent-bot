@@ -109,7 +109,8 @@ try {
     assert(await menu.evaluate(menu => { const rect = menu.getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth; }));
     await capture(page, 'menu-' + width);
     await menu.getByRole('menuitem', { name: '工作台设置' }).click();
-    const settings = page.getByRole('dialog', { name: '工作台设置' });
+    const settings = page.locator('dialog.workspace-preferences');
+    if (width <= 640) await settings.getByRole('button',{name:'显示',exact:true}).click();
     await settings.getByLabel('外观', { exact: true }).selectOption('dark');
     assert.equal(await page.locator('html').getAttribute('data-workspace-theme'), 'dark');
     await settings.getByLabel('文件预览字号', { exact: true }).fill('16'); await settings.getByLabel('文件预览字号', { exact: true }).press('Tab');
@@ -182,7 +183,7 @@ try {
   assert.equal(cloud.relay.online(enrolled.id), true); assert.equal(cloud.relay.online(other.id), true);
   report.push({ logoutRetriesAfterFailure: true, logoutRevokesSession: true, deviceRegistrationPreserved: true });
   const destination = '/workspace?device=' + enrolled.id + '&profile=' + encodeURIComponent(profile)
-    + '#workspace=' + encodeURIComponent(JSON.stringify({v:1,layout:{filesCollapsed:true}}));
+    + '#workspace=' + encodeURIComponent(JSON.stringify({v:1,layout:{explorerCollapsed:true,filesCollapsed:true}}));
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto(origin + destination);
   await page.getByRole('link', { name: '重新登录', exact: true }).click();
@@ -272,6 +273,22 @@ try {
   const login = menu.getByRole('menuitem', { name: '登录', exact: true });
   const logout = menu.getByRole('menuitem', { name: '退出登录', exact: true });
   const localPage = page.url();
+  const modes = menu.getByRole('group', { name: '连接模式' });
+  const onlineMode = modes.getByRole('menuitemradio', { name: '在线模式' });
+  const localMode = modes.getByRole('menuitemradio', { name: '本机模式' });
+  await login.waitFor();
+  assert(await modes.isVisible());
+  const [left, right] = await Promise.all([localMode.boundingBox(), onlineMode.boundingBox()]);
+  assert(left && right && left.y === right.y && left.x + left.width === right.x && left.width === right.width);
+  await menu.locator('.workspace-account-name').click({ button: 'right' });
+  assert.equal(await page.locator('[role=menu]:popover-open').count(), 1);
+  assert(await localMode.evaluate(el => el === document.activeElement));
+  assert(await login.isVisible());
+  await modes.locator('button[data-tooltip*="授权这台设备"]').waitFor({ timeout: 5000 });
+  assert(await onlineMode.isDisabled());
+  assert.equal(await localMode.getAttribute('aria-checked'), 'true');
+  await onlineMode.hover();
+  await page.locator('.workspace-tooltip:visible').getByText(/授权这台设备/).waitFor({ timeout: 5000 });
   context.on('dialog', async dialog => { errors.push('Unexpected login confirmation'); await dialog.dismiss(); });
   context.on('request', req => { if (req.url().includes('/login-state')) errors.push('Unexpected browser login sync'); });
   const popup = async (control = login) => {
@@ -365,6 +382,27 @@ try {
   await draft.getByLabel('愿望',{exact:true}).fill('登录前的草稿');
   const first = await consent(await popup(draft.getByRole('button', { name: '登录' })), draft);
   await page.reload(); await avatar.locator('img').waitFor();
+  await avatar.click({ button: 'right' });
+  await modes.locator('button[aria-checked=false]:enabled').waitFor({ timeout: 7000 });
+  await page.keyboard.press('ArrowRight');
+  assert(await onlineMode.evaluate(el => el === document.activeElement));
+  await onlineMode.click({ timeout: 7000 });
+  await page.waitForURL(url => url.origin === origin && url.searchParams.get('device') === first && url.searchParams.get('profile') === profile);
+  await page.waitForFunction(() => document.querySelector('agentbot-workspace')?.sessions?.csrf);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const probe = '**/.well-known/agentbot-workspace';
+  await page.route(probe, route => route.fulfill({ status: 200, body: 'another-instance', headers: { 'access-control-allow-origin': origin } }));
+  await avatar.click({ button: 'right' });
+  await modes.locator('button[data-tooltip*="不一致"]').waitFor({ timeout: 6000 });
+  assert.equal(await onlineMode.getAttribute('aria-checked'), 'true');
+  assert(await localMode.isDisabled());
+  assert(await modes.evaluate(el => el.getBoundingClientRect().right <= innerWidth && el.getBoundingClientRect().left >= 0));
+  await page.keyboard.press('Escape'); await page.unroute(probe);
+  await avatar.click({ button: 'right' });
+  await localMode.click({ timeout: 7000 });
+  await page.waitForURL(url => url.origin === new URL(localPage).origin && !url.searchParams.has('device') && !url.searchParams.has('profile'));
+  await avatar.locator('img').waitFor();
+  report.push({ workspaceModeRoundTrip: true, mismatchedHostBlocked: true });
   for (const [width, remote] of [[1280, false], [390, false], [390, true]]) {
     await page.setViewportSize({ width, height: 844 });
     if (remote) {

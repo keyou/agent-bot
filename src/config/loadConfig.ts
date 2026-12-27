@@ -27,8 +27,9 @@ console:
   enabled: true
 
 updates:
-  # Daily stable update check, private 60-second cancellation window, then safe update.
+  # Daily check with a 60-second cancellation window. Alpha builds are opt-in.
   enabled: true
+  alpha: false
 
 terminal:
   enabled: true
@@ -44,11 +45,11 @@ connection:
 
 fileViewer:
   enabled: true
-  # Bind address and account-free client access are configured independently.
+  # Local only. Restrict allowFrom before listening on other interfaces.
   host: "127.0.0.1"
   directAccess:
-    # Physical client IP/CIDR ranges. [] disables direct access; 0.0.0.0/0 allows all IPv4.
-    allowFrom: ["127.0.0.0/8", "::1/128"]
+    # all = every reachable client without login. Use an IP/CIDR list or [] to disable.
+    allowFrom: all
   # 0 selects a free port once and reuses it for this Profile.
   port: 0
   # Overrides the automatically selected URL for domains or reverse proxies.

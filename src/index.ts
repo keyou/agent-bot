@@ -43,7 +43,7 @@ import { StateStore } from "./state/StateStore.js";
 import { ManualUpdateController } from "./updates/ManualUpdateController.js";
 import { DailyUpdateMonitor } from "./updates/DailyUpdateMonitor.js";
 import { TaskScheduler } from "./scheduling/TaskScheduler.js";
-import { readLatestStableVersion, readReleaseNotes, readPublishedReleases } from "./updates/PublishedRelease.js";
+import { latestClientVersion, readHighlights, readPublishedReleases } from "./updates/PublishedRelease.js";
 import { checkAutomaticUpdateSupport, prepareAutomaticUpdate, prepareSelectedUpdate } from "./updates/AutomaticUpdatePreparer.js";
 import { startupAgents, StartupNotifier } from "./startup/StartupNotifier.js";
 import { SessionMetadataHydrator } from "./startup/SessionMetadataHydrator.js";
@@ -77,7 +77,7 @@ import {
   launchSelfUpdateRunner,
   readPendingSelfUpdate,
   releaseSelfUpdatePlan,
-  SelfUpdatePreparationError,
+  readSelfUpdatePlan,
 } from "./cli/SelfUpdater.js";
 
 const processStartedAt = new Date();
@@ -150,14 +150,13 @@ let feishuLifecycle: ConnectorLifecycle | undefined;
 let consoleConnector: ConsoleConnector | undefined;
 let startupNotifier: StartupNotifier | undefined;
 let safeRestartNotifier: SafeRestartNotifier | undefined;
-let dailyUpdateMonitor: DailyUpdateMonitor | undefined;
 let taskScheduler: TaskScheduler | undefined;
 let controlServer: LocalControlServer | undefined;
 let serverReady = false;
 
 const feishuOutbound = transport === "sdk" ? new FeishuMessageClient(config, logger) : undefined;
 const feishuWorkspaceUrl = (directory?: string, sessionId?: string) =>
-  localFileViewer?.createWorkspaceEntryUrl(directory, sessionId, deviceConnection?.workspaceUrl);
+  localFileViewer?.createSharedWorkspaceEntryUrl(directory, sessionId, deviceConnection?.workspaceUrl);
 if (feishuOutbound) {
   const renderer = new CardRenderer((filePath) => localFileViewer?.createFileUrl(filePath, undefined, { diff: true }));
   const presenter = new FeishuTurnPresenter(feishuOutbound, store, renderer, {
@@ -219,38 +218,47 @@ const safeRestart = new SafeRestartScheduler({
   onStatus: (status) => safeRestartNotifier?.update(status),
   onStatusError: (error) => logger.warn({ error }, "Failed to publish safe restart status."),
 });
-if (feishuOutbound && config.updates?.enabled !== false) {
-  dailyUpdateMonitor = new DailyUpdateMonitor({
+const dailyUpdateMonitor = new DailyUpdateMonitor({
     store, outbound: feishuOutbound, logger, currentVersion: agentBotVersion,
     userOpenId: () => config.feishu.userOpenId,
-    readLatest: readLatestStableVersion,
-    readNotes: readReleaseNotes,
+    readLatest: latestClientVersion,
+    readNotes: version => readHighlights(version, agentBotVersion),
+    preferences: () => config.updates,
+    onChange: () => workspaceSessions?.publishUpdate(),
+    configure: (field, value) => {
+      const key = field === "enabled" ? "updates" : "alphaUpdates";
+      const view = settings.read("general");
+      const saved = settings.saveField("general", undefined, key, view.fieldRevisions[key], value);
+      config.updates = { enabled: saved.values.updates === true, alpha: saved.values.alphaUpdates === true };
+    },
     checkSupport: () => checkAutomaticUpdateSupport({ home: agentBotHome(), configPath: activeConfigPath }),
     hasPendingUpdate: () => preparingSelfUpdate || shuttingDown || restartRequested || !!pendingSelfUpdatePlanPath || safeRestart.scheduled,
     pendingVersion: () => pendingSelfUpdatePlanPath ? readPendingSelfUpdate(agentBotHome())?.plan.toVersion : undefined,
-    applyUpdate: (version) => prepareAndScheduleUpdate(version, privateRestartNotificationTarget(config.feishu.userOpenId)),
-  });
-}
+    applyUpdate: (version) => prepareAndScheduleUpdate(version, inferServerRestartTarget()),
+});
 const manualUpdates = new ManualUpdateController({
   store, outbound, logger, currentVersion: agentBotVersion,
   ownerOpenId: () => config.feishu.userOpenId,
   readReleases: readPublishedReleases,
   checkSupport: () => checkAutomaticUpdateSupport({ home: agentBotHome(), configPath: activeConfigPath }),
   hasPendingUpdate: () => preparingSelfUpdate || shuttingDown || restartRequested || !!pendingSelfUpdatePlanPath || safeRestart.scheduled,
-  applyUpdate: (version, contextKey, replyTarget, progress) => prepareAndScheduleUpdate(version, {
+  applyUpdate: (version, contextKey, replyTarget, progress) => dailyUpdateMonitor.selected(version, () => prepareAndScheduleUpdate(version, {
     contextKey,
     ...(replyTarget ? { replyMessageId: replyTarget.messageId } : {}),
-  }, true, progress),
+  }, true, progress)),
 });
 
-async function prepareAndScheduleUpdate(version: string, target: RestartNotificationTarget, manual = false, progress?: { messageId: string; update(message: string): Promise<void> }): Promise<void> {
+async function prepareAndScheduleUpdate(version: string, target: RestartNotificationTarget | undefined, manual = false, progress?: { messageId: string; update(message: string): Promise<void> }): Promise<void> {
   if (preparingSelfUpdate || shuttingDown || restartRequested || pendingSelfUpdatePlanPath || safeRestart.scheduled) {
     throw new Error("已有更新或重启正在进行，请稍后重试。");
   }
   preparingSelfUpdate = true;
   try {
-    const prepare = manual ? prepareSelectedUpdate : prepareAutomaticUpdate;
-    const prepared = await prepare(version, { home: agentBotHome(), configPath: activeConfigPath }, undefined, progress?.update);
+    const prepare = manual || version.includes("-alpha.") ? prepareSelectedUpdate : prepareAutomaticUpdate;
+    const prepared = await prepare(version, { home: agentBotHome(), configPath: activeConfigPath }, undefined, async message => {
+      dailyUpdateMonitor.preparing(version, message);
+      await progress?.update(message);
+    });
     try {
       if (shuttingDown || restartRequested || pendingSelfUpdatePlanPath || safeRestart.scheduled) {
         throw new Error("服务正在停止或已有更新/重启等待执行，本次更新已停止。");
@@ -274,12 +282,6 @@ async function prepareAndScheduleUpdate(version: string, target: RestartNotifica
       }
       throw error;
     }
-  } catch (error) {
-    if (error instanceof SelfUpdatePreparationError && !shuttingDown && !restartRequested && !pendingSelfUpdatePlanPath && !safeRestart.scheduled) {
-      safeRestart.schedule("更新准备失败，重启当前版本", target);
-      throw new Error(`更新准备失败，已安排安全重启。\n${error.message}`, { cause: error });
-    }
-    throw error;
   } finally {
     preparingSelfUpdate = false;
   }
@@ -329,8 +331,9 @@ function canDispatchWork(): boolean {
   return serverReady && !shuttingDown && controller?.acceptingInboundMessages === true;
 }
 
+const settings = new SettingsStore(activeConfigPath, config);
 controller = new ProxySessionController(config, store, runtimes, outbound, logger, {
-  settings: new SettingsStore(activeConfigPath, config),
+  settings,
   canStartScheduledTasks: canDispatchWork,
   supervised,
   terminalUrl: (jobId) => terminalServer?.createUrl(jobId),
@@ -347,14 +350,8 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
   selectUpdate: (action, replyTarget) => manualUpdates.select(action, replyTarget),
   restart: requestRestart,
   forceSafeRestart,
-  cancelAutomaticUpdate: async (action) => {
-    if (!dailyUpdateMonitor) throw new Error("自动更新功能未启用。");
-    await dailyUpdateMonitor.cancel(action);
-  },
-  startAutomaticUpdateNow: (action) => {
-    if (!dailyUpdateMonitor) throw new Error("自动更新功能未启用。");
-    dailyUpdateMonitor.updateNow(action);
-  },
+  cancelAutomaticUpdate: (action) => dailyUpdateMonitor.cancel(action),
+  startAutomaticUpdateNow: (action) => dailyUpdateMonitor.updateNow(action),
   cancelSafeRestart: async (scheduleId) => {
     const cancelled = await safeRestart.cancelScheduled(scheduleId);
     if (cancelled) await resumeRestartPauses();
@@ -362,7 +359,7 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
       const version = readPendingSelfUpdate(agentBotHome())?.plan.toVersion;
       releaseSelfUpdatePlan(pendingSelfUpdatePlanPath);
       pendingSelfUpdatePlanPath = undefined;
-      if (version) await dailyUpdateMonitor?.cancelPreparedUpdate(version);
+      if (version) await dailyUpdateMonitor.cancelPreparedUpdate(version);
     }
     return cancelled;
   },
@@ -398,6 +395,14 @@ if (localFileViewer) {
       onError: error => logger.warn({ error }, "Cloud device connection failed.") });
   }
   workspaceSessions = new WorkspaceSessions(localFileViewer, {
+    updates: dailyUpdateMonitor,
+    profilePath: agentBotHome(),
+    networkSettings: {
+      store: settings,
+      restart: () => {
+        if (!safeRestart.scheduled && !pendingSelfUpdatePlanPath) safeRestart.schedule("工作台直连设置已更改");
+      },
+    },
     deviceConnection,
     store, controller, logger, temporary: temporaryWorkspace,
     searchIndexPath: store.inMemory ? ":memory:" : config.storage.sqlitePath + ".search.sqlite",
@@ -485,7 +490,7 @@ if (!shuttingDown) {
   });
   consoleConnector?.start();
   recoverPendingSelfUpdate();
-  await dailyUpdateMonitor?.start();
+  await dailyUpdateMonitor.start();
   await taskScheduler.start();
 }
 
@@ -630,6 +635,8 @@ async function initiateSelfUpdate(
   if (!commitRestart(force, activity.latestInboundAt)) return false;
   try {
     assertSelfUpdatePlanPath(planPath, agentBotHome());
+    const plan = readSelfUpdatePlan(planPath);
+    dailyUpdateMonitor.installing(plan.toVersion, plan.resultPath);
     const recoveryAttemptIds = store.listIncompleteTurnAttempts().filter((attempt) => {
       const session = store.getSession(attempt.localSessionId);
       return session && (session.status === "starting" || session.status === "running")
@@ -663,6 +670,7 @@ async function initiateSelfUpdate(
     releaseSelfUpdatePlan(planPath);
     pendingSelfUpdatePlanPath = undefined;
     logger.error({ error, planPath }, "Failed to launch Agent Bot self-update; keeping the current service online.");
+    dailyUpdateMonitor.installFailed(error);
     await sendRestartTexts(
       allNotificationTargets,
       `Agent Bot 更新未启动，当前服务保持在线：${error instanceof Error ? error.message : String(error)}`,
@@ -880,7 +888,7 @@ async function shutdown(
   shuttingDown = true;
   controller.pauseInboundMessages();
   await taskScheduler?.stop();
-  await dailyUpdateMonitor?.stop();
+  await dailyUpdateMonitor.stop();
   if (pendingSelfUpdatePlanPath) {
     releaseSelfUpdatePlan(pendingSelfUpdatePlanPath);
     pendingSelfUpdatePlanPath = undefined;

@@ -9,6 +9,7 @@ import { FilePreview } from "./file-preview.js";
 import { WorkspacePagedComparison, WorkspaceComparison } from "./workspace-comparison.js";
 import { WorkspaceMarkdownDiff } from "./workspace-markdown-diff.js";
 import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
+import { WorkspaceInstall } from "../web/WorkspaceInstall.js";
 import { measureResize } from "./workspace-performance.js";
 (() => {
   // A proxy may forward its upstream Host. Keep signed file requests on the page origin.
@@ -25,6 +26,7 @@ import { measureResize } from "./workspace-performance.js";
   const workspaceInstance = document.body.dataset.workspaceInstance;
   const workspaceScript = document.getElementById('workspace-script')?.getAttribute('src');
   const appBase = document.body.dataset.workspaceApp;
+  const installReminder = appBase && window.isSecureContext && window.top === window ? new WorkspaceInstall() : undefined;
   const applePlatform = /^(?:Mac|iPhone|iPad|iPod)/iu.test(navigator.userAgentData?.platform || navigator.platform || '');
   const historyScope = workspaceClient.pageUrl(appBase || apiBase).href;
   const isWindowsRoot = base => /^[a-z]:/iu.test(base) || base.startsWith(String.fromCharCode(92));
@@ -7981,6 +7983,7 @@ import { measureResize } from "./workspace-performance.js";
       this.cancelPaneSwipe();
       this.statusBar?.dispose();
       this.accountMenu?.dispose();
+      installReminder?.connect(null);
       this.connectionChanged?.();
       this.resetNetworkSamples();
       this.connectionNotice?.dispose();
@@ -8498,6 +8501,7 @@ import { measureResize } from "./workspace-performance.js";
       if (document.title !== title) document.title = title;
     }
     updateSessionStatus(quality,label) {
+      installReminder?.connect(quality === 'good' ? this : null);
       if (quality === 'good') {
         this.connectionNotice?.hide();
         if (this.networkButton.dataset.quality === 'good') return;

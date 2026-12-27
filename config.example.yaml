@@ -17,9 +17,10 @@ console:
   enabled: true
 
 # Check npm latest once daily between 10:00 and 17:00 (server local time).
-# Notify the owner privately; allow 60 seconds to cancel, then update when idle.
+# Allow 60 seconds to cancel in Workspace or Feishu, then update when idle.
 updates:
   enabled: true
+  alpha: false
 
 # Interactive terminal: full host-user Shell, authorized by local access or cloud session.
 terminal:
@@ -38,13 +39,12 @@ connection:
 fileViewer:
   enabled: true
   # The safe default only accepts connections from this computer.
-  # Use 0.0.0.0 to accept LAN connections. Generated links then prefer
-  # wired, Wi-Fi, other physical, and finally VPN interface addresses.
+  # Before binding to 0.0.0.0, restrict allowFrom to trusted clients.
   host: "127.0.0.1"
   directAccess:
-    # Physical client IP/CIDR ranges, independent of host. Defaults to loopback.
-    # [] disables account-free access. 0.0.0.0/0 explicitly allows all IPv4 clients.
-    allowFrom: ["127.0.0.0/8", "::1/128"]
+    # all = every reachable IPv4/IPv6 client without login. [] disables direct access.
+    # Example: ["127.0.0.0/8", "::1/128", "192.168.1.42"]
+    allowFrom: all
   # 0 selects a free port once and reuses it for this Profile.
   port: 0
   # Override automatic selection for a domain, HTTPS proxy, or port mapping.

@@ -12,6 +12,19 @@ export type WorkspaceAppServer = Pick<AgentRuntime, "listRemoteSessions" | "read
   | "readRemoteSession" | "readSubagentProgress" | "readRemoteLatestUserPrompt" | "getAgentFamily">;
 export type ExternalSession = SessionRecord & { remoteSessionId: string; external: true; rolloutPath?: string; subagent?: RemoteSessionSummary["subagent"] };
 type LatestPrompt = { value?: string; expires: number; pending?: Promise<void> };
+type DraftPage = { turns: ReturnType<typeof draftTurn>[]; cursor?: string };
+
+function draftTurn(turn: TurnViewState) {
+  const messages: { row: string; text: string }[] = [];
+  if (turn.prompt) messages.push({ row: "prompt", text: decodeMarkdownTextEntities(turn.prompt) });
+  for (const item of turn.activities) {
+    if (item.kind === "user" && item.text) messages.push({ row: "activity:" + item.id, text: decodeMarkdownTextEntities(item.text) });
+  }
+  const answer = turn.finalResponse || turn.assistantText;
+  if (turn.status === "completed" && answer) messages.push({ row: "answer", text: answer });
+  return { id: turn.turnId, status: turn.status, messages };
+}
+
 type Catalogue = {
   agent: string;
   fetchPage: NonNullable<WorkspaceAppServer["listRemoteSessions"]>;
@@ -50,6 +63,7 @@ export class WorkspaceAppServerSessions {
   private readonly cursors = new Map<string, { cursor: string; before?: string }>();
   private readonly repairing = new Map<string, Promise<boolean>>();
   private readonly details = new Map<string, TurnViewState>();
+  private readonly draftPages = new Map<ExternalSession, DraftPage>();
   private readonly prompts = new WeakMap<ExternalSession, LatestPrompt>();
   private closed = false;
 
@@ -63,6 +77,7 @@ export class WorkspaceAppServerSessions {
     this.discoveries.clear();
     this.cursors.clear();
     this.details.clear();
+    this.draftPages.clear();
   }
 
   private async load(list: Catalogue) {
@@ -278,6 +293,50 @@ export class WorkspaceAppServerSessions {
     }
   }
 
+  // Share the visible history with both draft helpers without importing the thread.
+  private rememberDraftPage(task: ExternalSession, turns: TurnViewState[], cursor?: string) {
+    if (this.closed || !this.supportsChat(task)) return;
+    this.draftPages.delete(task);
+    this.draftPages.set(task, { turns: turns.map(draftTurn), cursor });
+    while (this.draftPages.size > 8) this.draftPages.delete(this.draftPages.keys().next().value!);
+  }
+
+  completedHead(task: ExternalSession) {
+    const head = this.draftPages.get(task)?.turns[0];
+    return head?.status === "completed" ? head.id : undefined;
+  }
+
+  async prepareDraft(task: ExternalSession) {
+    if (this.draftPages.has(task) || this.closed || !this.supportsChat(task)) return;
+    const page = await this.readPage(task);
+    if (!this.draftPages.has(task)) this.rememberDraftPage(task, page.turns, page.cursor);
+  }
+
+  async visitWorkspaceMessages(tasks: SessionRecord[], receive: Parameters<StateStore["visitWorkspaceMessages"]>[1],
+    cancelled: () => boolean, maxTurnsPerTask = 20) {
+    for (const task of tasks) {
+      const remote = this.get(task.localSessionId);
+      if (!remote || remote !== task || cancelled()) continue;
+      await this.prepareDraft(remote);
+      const page = this.draftPages.get(remote);
+      if (!page) continue;
+      for (let i = 0; i < maxTurnsPerTask && !cancelled(); i++) {
+        if (i >= page.turns.length && page.cursor) {
+          const cursor = page.cursor;
+          const older = await this.readPage(remote, cursor);
+          if (cancelled()) return;
+          // A suggestion and an inline prediction may have requested the same cursor.
+          if (page.cursor === cursor) {
+            page.turns.push(...older.turns.map(draftTurn));
+            page.cursor = older.cursor;
+          }
+        }
+        const turn = page.turns[i];
+        if (!turn || receive(task.localSessionId, turn.id, turn.messages) === false) break;
+      }
+    }
+  }
+
   // Save only the first page on attachment. Older turns stay paged across restarts.
   async importPage(store: StateStore, task: SessionRecord, before?: string, register?: () => SessionRecord) {
     const key = task.localSessionId;
@@ -395,6 +454,7 @@ export class WorkspaceAppServerSessions {
     if (before && !cursor) return;
     let { turns, cursor: next } = await this.readPage(task, cursor);
     if (!before) {
+      this.rememberDraftPage(task, turns, next);
       const prompt = turns.map(turn => turn.activities.filter(item => item.kind === "user")
         .reverse().find(item => item.text.trim())?.text ?? turn.prompt).find(value => value?.trim());
       this.rememberLatestPrompt(task, prompt);

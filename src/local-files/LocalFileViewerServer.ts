@@ -2,11 +2,12 @@ import { turnPreviewDocument, selectTurnPreviewDetail } from "./TurnPreviewDocum
 import { isBrowserPortAllowed } from "../utils/browserPort.js";
 import { renderWebBootstrap } from "./WebBootstrap.js";
 import { workspaceManifest } from "./WorkspaceManifest.js";
-import { directWorkspaceOrigin, isDirectWorkspaceRequest } from "./WorkspaceOrigin.js";
-import { IpAllowList, LOOPBACK_NETWORKS } from "../utils/IpAllowList.js";
+import { allowsRemoteWorkspaceClients, directWorkspaceOrigin, isDirectWorkspaceRequest, isLoopbackHost } from "./WorkspaceOrigin.js";
+import { IpAllowList, defaultAllowFrom } from "../utils/IpAllowList.js";
 import { TurnPreviewProjection, type TurnPreviewJournal } from "../state/TurnPreviewJournal.js";
 import type { WorkspaceDocument, MarkdownDocument, MediaDocument, ViewerDocument, DirectoryDocument } from "../protocol/WorkspaceContent.js";
 import { RemoteRequestRegistry, remoteWorkspacePrincipal } from "../connection/RemoteRequestRegistry.js";
+import { WORKSPACE_LOOPBACK_CHECK } from "../protocol/WorkspaceContract.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -23,6 +24,8 @@ import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
 import { serveWorkspaceHtml } from "./WorkspaceHtmlPreview.js";
 import { WorkspaceSourcePreview, type WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
 import { VIDEO_CONTENT_TYPES, ZIP_EXTENSIONS, hasZipSignature } from "./FilePreview.js";
+import { imageContentTypes, isWorkspaceChatImagePath } from "./WorkspaceToolImages.js";
+export { isWorkspaceChatImagePath } from "./WorkspaceToolImages.js";
 import { MAX_PAGED_DIFF_BYTES } from "./WorkspaceFiles.js";
 import { sendWorkspaceText } from "./WorkspaceTransfer.js";
 import { WorkspaceDiffPreview, needsDiffWindow } from "./WorkspaceDiffPreview.js";
@@ -184,6 +187,16 @@ export class LocalFileViewerServer {
 
   enableWorkspaceApp(base: string): void { this.workspaceAppBase = base; }
 
+  loopbackWorkspace(): URL | undefined {
+    const bound = this.server?.address();
+    if (!bound || typeof bound === "string" || !this.workspaceAppBase) return;
+    const peers = bound.address === "::" ? ["127.0.0.1", "::1"]
+      : bound.address === "0.0.0.0" ? ["127.0.0.1"] : [bound.address];
+    const peer = peers.find(ip => (ip === "127.0.0.1" || ip === "::1") && this.directAccess.includes(ip));
+    if (!peer) return;
+    return new URL(this.workspaceAppBase, `http://${peer === "::1" ? "localhost" : peer}:${bound.port}`);
+  }
+
   connectionEndpoint(): { target: URL; basePath: string } {
     if (!this.address) throw new Error("Workspace is not listening.");
     const host = this.options.host === "::1" || this.options.host === "::" ? "[::1]" : "127.0.0.1";
@@ -195,9 +208,12 @@ export class LocalFileViewerServer {
   }
 
   private readonly directAccess: IpAllowList;
+  private readonly allowsRemoteClients: boolean;
 
   constructor(private readonly options: LocalFileViewerServerOptions) {
-    this.directAccess = new IpAllowList(options.directAccess?.allowFrom ?? LOOPBACK_NETWORKS);
+    const ranges = options.directAccess?.allowFrom ?? defaultAllowFrom(options.host);
+    this.directAccess = new IpAllowList(ranges);
+    this.allowsRemoteClients = !isLoopbackHost(options.host) && allowsRemoteWorkspaceClients(ranges);
   }
 
   allowsDirectAccess(request: IncomingMessage): boolean {
@@ -356,6 +372,13 @@ export class LocalFileViewerServer {
     return timingSafeEqual(Buffer.from(expected), Buffer.from(scope)) ? root : undefined;
   }
 
+  createSharedWorkspaceEntryUrl(directory?: string, taskId?: string, cloudWorkspaceUrl?: string): string | undefined {
+    if (!cloudWorkspaceUrl && !this.allowsRemoteClients) return;
+    const entry = this.createWorkspaceEntryUrl(directory, taskId, cloudWorkspaceUrl);
+    if (entry && !isLoopbackHost(new URL(entry).hostname)) return entry;
+    return undefined;
+  }
+
   createWorkspaceEntryUrl(directory?: string, taskId?: string, cloudWorkspaceUrl?: string): string | undefined {
     if (!this.address) return undefined;
     const project = directory && !detectProjectlessWorkspace(directory);
@@ -367,7 +390,16 @@ export class LocalFileViewerServer {
       return files.href;
     }
     // The authenticated task response supplies the file scope, even if the project has moved.
-    const url = new URL(cloudWorkspaceUrl ?? this.workspaceAppBase, this.address.publicBaseUrl);
+    let base: string | undefined;
+    if (!cloudWorkspaceUrl && !this.allowsRemoteClients) {
+      const { host, port } = this.address;
+      const candidates = host === "::" || host === "localhost" ? ["::1", "127.0.0.1"]
+        : host === "0.0.0.0" ? ["127.0.0.1"] : [host];
+      const local = candidates.find(ip => this.directAccess.includes(ip));
+      if (!local) return;
+      if (!this.options.publicBaseUrl) base = `http://${urlHost(local)}:${port}`;
+    }
+    const url = cloudWorkspaceUrl ? new URL(cloudWorkspaceUrl) : new URL(this.workspaceAppBase, base ?? this.address.publicBaseUrl);
     if (taskId) {
       url.searchParams.set("task", taskId);
       url.searchParams.set("pane", "chat");
@@ -424,7 +456,8 @@ export class LocalFileViewerServer {
       return;
     }
     const scoped = route === "/workspace" && (params.has("scope") || params.has("api"));
-    const service = scoped ? undefined : this.serviceFor(requestUrl);
+    const service = requestUrl.pathname === WORKSPACE_LOOPBACK_CHECK && this.workspaceAppBase
+      ? this.services.get(this.workspaceAppBase) : scoped ? undefined : this.serviceFor(requestUrl);
     if (service) { service.handleRequest(request, response); return; }
     if (request.method !== "GET" && request.method !== "HEAD") {
       response.setHeader("Allow", "GET, HEAD");
@@ -1847,21 +1880,17 @@ function isMarkdownFile(filePath: string): boolean {
   return MARKDOWN_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
-export function isWorkspaceChatImagePath(file: string): boolean {
-  return contentTypeFor(path.extname(file).toLowerCase()).startsWith("image/");
-}
-
 function contentTypeFor(extension: string): string {
   const known: Record<string, string> = {
-    ".aac": "audio/aac", ".bmp": "image/bmp", ".css": "text/css; charset=utf-8",
-    ".csv": "text/csv; charset=utf-8", ".gif": "image/gif", ".htm": "text/html; charset=utf-8",
-    ".html": "text/html; charset=utf-8", ".ico": "image/x-icon", ".jpeg": "image/jpeg", ".jpg": "image/jpeg",
+    ...imageContentTypes,
+    ".aac": "audio/aac", ".css": "text/css; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8", ".htm": "text/html; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8", ".m4a": "audio/mp4",
     ".md": "text/markdown; charset=utf-8", ".mp3": "audio/mpeg",
     ".oga": "audio/ogg", ".ogg": "audio/ogg", ".pdf": "application/pdf",
-    ".png": "image/png", ".svg": "image/svg+xml", ".tif": "image/tiff", ".tiff": "image/tiff",
     ".ts": "text/plain; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".wav": "audio/wav",
-    ".webp": "image/webp", ".xml": "application/xml; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
     ".yaml": "text/yaml; charset=utf-8", ".yml": "text/yaml; charset=utf-8",
   };
   return VIDEO_CONTENT_TYPES.get(extension) ?? known[extension] ?? "application/octet-stream";

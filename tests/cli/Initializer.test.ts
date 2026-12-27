@@ -114,6 +114,21 @@ describe("initializeAgentBot", () => {
     expect(fs.readFileSync(result.env.path, "utf8")).toBe(userEnv);
   });
 
+  test.each(["", "  directAccess: {}\n", "  directAccess: {allowFrom: []}\n"])(
+    "does not backfill all sources into a legacy network listener: %j", (access) => {
+      const fixture = createFixture();
+      fs.writeFileSync(fixture.options.configTemplatePath!,
+        "fileViewer:\n  host: 127.0.0.1\n  port: 0\n  directAccess:\n    allowFrom: all\n");
+      const config = initializeAgentBot(fixture.options).config.path;
+      expect(parseYaml(fs.readFileSync(config, "utf8")).fileViewer.directAccess.allowFrom).toBe("all");
+      const original = "fileViewer:\n  host: 0.0.0.0\n" + access;
+      fs.writeFileSync(config, original);
+      initializeAgentBot(fixture.options);
+      expect(parseYaml(fs.readFileSync(config, "utf8")).fileViewer).toEqual({ ...parseYaml(original).fileViewer, port: 0 });
+      expect(initializeAgentBot(fixture.options).config.status).toBe("existing");
+    },
+  );
+
   test("upgrades an existing environment file with missing template variables", () => {
     const fixture = createFixture();
     fs.writeFileSync(fixture.options.envTemplatePath!, [
