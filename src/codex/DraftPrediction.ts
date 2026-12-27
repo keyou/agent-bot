@@ -18,11 +18,12 @@ export async function predictionCatalog(cwd: string, model: string) {
 }
 
 const sideResult = z.object({threadId:z.string(),turnId:z.string(),answer:z.string().optional()});
+export type DraftUsageObserver = { turnId?: string; read(raw: unknown): void };
 
 // TraeX still exposes native tools on a read-only turn. BTW samples the thread
 // with zero tools and doesn't append its question or answer to the conversation.
 export async function sampleTraeDraft(client: AppServerClient, threadId: string, instructions: string, effort: string | undefined,
-  prompt: string, images: readonly string[], reader: AbortSignal, closed: AbortSignal) {
+  prompt: string, images: readonly string[], reader: AbortSignal, closed: AbortSignal, usage?: DraftUsageObserver) {
   closed.throwIfAborted();
   reader.throwIfAborted();
   await client.request("thread/inject_items", {
@@ -41,9 +42,11 @@ export async function sampleTraeDraft(client: AppServerClient, threadId: string,
   let id: string | undefined;
   const early: Result[] = [];
   const off = client.onNotification((method, value) => {
-    if (method !== "turn/btw/completed" && method !== "turn/btw/failed") return;
+    if (!["turn/btw/completed","turn/btw/failed","thread/tokenUsage/updated"].includes(method)) return;
     const { data } = sideResult.safeParse(value);
     if (!data || data.threadId !== threadId) return;
+    usage?.read(value);
+    if (method === "thread/tokenUsage/updated") return;
     const result = { id:data.turnId, answer:method === "turn/btw/completed" ? data.answer : undefined };
     if (!id) early.push(result);
     else if (result.id === id) resolve(result);
@@ -54,6 +57,7 @@ export async function sampleTraeDraft(client: AppServerClient, threadId: string,
     }, 60_000);
     id = accepted.turnId;
     if (!id) throw new Error("Invalid prediction request ID");
+    if (usage) usage.turnId = id;
     const result = early.find(item => item.id === id) ?? await done;
     closed.throwIfAborted();
     if (!result) {

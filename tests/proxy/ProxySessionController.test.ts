@@ -13681,6 +13681,31 @@ describe("ProxySessionController", () => {
     await vi.waitFor(() => expect(store.getSession(task.localSessionId)?.title).toBe("Startup flow review"));
   });
 
+  test("validates and carries Workspace skills through a first turn, steer and queue", async () => {
+    const { config, controller, store, runtime, sessions } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
+    const cwd = process.cwd(), task = "sess_skills", skills = [{name:"review",path:path.join(cwd,"SKILL.md")}];
+    runtime.listSkills = vi.fn(async () => ({skills:skills.map(skill => ({...skill,enabled:true,scope:"repo",description:"Review"})),errors:[]}));
+    controller.controlCreateWorkspaceTask(task,"owner","Skills","codex",cwd);
+    const save = (request: string) => store.setTaskMetadata(task,"workspace-prompt",request,JSON.stringify({text:"",skills}));
+    save("first");
+    await controller.controlSendTaskPrompt(task,"",{requestId:"first",onSubmitting(){},onPosted(){}});
+    expect(runtime.startTurn).toHaveBeenLastCalledWith(task,{text:"",localImagePaths:undefined,skills});
+    const turn = sessions.get(task)!.activeTurnId!;
+    save("steer");
+    await controller.controlSendTaskPrompt(task,"More",{requestId:"steer",expectedTurnId:turn,onSubmitting(){},onPosted(){}});
+    expect(runtime.steerTurn).toHaveBeenLastCalledWith(task,turn,{text:"More",localImagePaths:undefined,skills});
+    save("queued");
+    const queued = await controller.controlQueueTaskPrompt(task,"",undefined,"queued");
+    expect(store.getQueuedPrompt(task,queued.promptId)?.text).toBe("");
+    await controller.controlSendWorkspaceQueuedPrompt(store.getQueuedPrompt(task,queued.promptId)!,{requestId:"now",onSubmitting(){},onPosted(){}});
+    expect(runtime.steerTurn).toHaveBeenLastCalledWith(task,turn,{text:"",localImagePaths:undefined,skills});
+    vi.mocked(runtime.listSkills).mockResolvedValue({skills:[],errors:[]});
+    save("missing");
+    await expect(controller.controlSendTaskPrompt(task,"No",{requestId:"missing",onSubmitting(){},onPosted(){}})).rejects.toThrow("不可用");
+    expect(runtime.listSkills).toHaveBeenCalledWith(cwd,true);
+  });
+
   test("keeps the default Workspace task name for an image-only first turn", async () => {
     const { config, controller, store, runtime } = fixture();
     config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");

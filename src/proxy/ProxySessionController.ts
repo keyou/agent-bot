@@ -75,6 +75,7 @@ import type { AgentRuntimeRegistry } from "../runtime/AgentRuntimeRegistry.js";
 import { displayRuntimeError, isResponseContinuationError } from "../runtime/responseErrors.js";
 import { ThreadOccupiedError, TurnNotSubmittedError, TurnStoppedBeforeSubmissionError } from "../runtime/submissionErrors.js";
 import { supportsWorkspaceChat } from "../runtime/types.js";
+import { skillReferencesSchema, validateSkills, type SkillReference } from "../runtime/skills.js";
 import type {
   AgentRuntime,
   ApprovalDecision,
@@ -1681,11 +1682,13 @@ export class ProxySessionController {
     const files = workspace?.files;
     const quotes = workspace?.quotes;
     const queued = workspace?.queuedPrompt;
+    const skills = this.workspacePromptSkills(localSessionId, workspace?.requestId);
+    await this.controlValidateWorkspaceSkills(localSessionId, skills);
     const promptText = queued ? queued.displayPrompt ?? queued.text
       : text.trim() || promptQuoteInstruction(quotes) || (files?.length ? defaultResourcePromptFromCounts(images?.length ?? 0, files.length) : "");
     const modelPrompt = queued?.text ?? appendPromptQuotes(promptText, quotes);
     const echoedPrompt = files?.length ? `${promptText}\n\n附件：${files.map((file) => file.fileName).join("、")}` : promptText;
-    if (!modelPrompt.trim() && !images?.length) throw new Error("The Prompt cannot be empty.");
+    if (!modelPrompt.trim() && !images?.length && !skills?.length) throw new Error("The Prompt cannot be empty.");
     const submissionText = !queued && files?.length ? appendDownloadedFiles(modelPrompt, files) : modelPrompt;
     const record = this.store.getSession(localSessionId);
     if (!record || record.status === "closed") throw new Error(`Task not found: ${localSessionId}`);
@@ -2039,6 +2042,30 @@ export class ProxySessionController {
     return { agents, defaultAgent: agents.find(({ name }) => name === this.config.defaults.agent)?.name ?? agents[0]?.name };
   }
 
+  async controlWorkspaceSkills(agentName: string, cwd?: string, forceReload = false) {
+    const agent = this.ensureAgent(agentName);
+    const runtime = this.runtimes.forAgent(agentName);
+    if (agent.kind !== "app-server" || !runtime.listSkills) throw new Error("当前 Agent 不支持技能选择。");
+    const result = await runtime.listSkills(cwd ?? os.homedir(), forceReload);
+    return cwd ? result : { ...result, skills: result.skills.filter(skill => skill.scope !== "repo") };
+  }
+
+  async controlValidateWorkspaceSkills(localSessionId: string, skills?: SkillReference[]) {
+    const task = this.requireControlSession(localSessionId);
+    await validateSkills(this.runtimes.forAgent(task.agentName), task.cwd, skills);
+  }
+
+  private workspacePromptSkills(localSessionId: string, request?: string): SkillReference[] | undefined {
+    if (!request) return;
+    const saved = this.store.getTaskMetadata(localSessionId, "workspace-prompt", request);
+    if (!saved) {
+      const run = this.store.schedules.getRun('schedule_run_' + request);
+      return run ? this.store.schedules.get(run.jobId)?.attachments?.skills : undefined;
+    }
+    const skills = skillReferencesSchema.optional().parse((JSON.parse(saved) as { skills?: unknown }).skills);
+    return skills?.length ? skills : undefined;
+  }
+
   async controlWorkspaceQuota(agentName: string, localSessionId?: string, provider?: string) {
     const agent = this.config.agents[agentName];
     if (agent?.kind !== "app-server") return;
@@ -2063,7 +2090,7 @@ export class ProxySessionController {
     });
     return { ...result, providers, provider,
       model: useDefaults ? model ?? result.models.find((item) => item.isDefault)?.id : selectProviderModel(result.models)?.id,
-      thinking: useDefaults ? reasoningEffort : undefined };
+      thinking: useDefaults ? reasoningEffort : undefined, permissions: agent.defaults?.permissionMode ?? "auto" };
   }
 
   controlCreateWorkspaceTask(localSessionId: string, _owner: string, title: string | undefined, agentName: string, cwd?: string,
@@ -2467,7 +2494,9 @@ export class ProxySessionController {
     files?: Array<{ fileName: string; filePath: string }>, quotes?: PromptQuote[]): Promise<{ promptId: string; queued: number }> {
     const promptText = text.trim() || promptQuoteInstruction(quotes) || (files?.length ? defaultResourcePromptFromCounts(localImagePaths?.length ?? 0, files.length) : "");
     const modelPrompt = appendPromptQuotes(promptText, quotes);
-    if (!promptText && !localImagePaths?.length) throw new Error("The queued Prompt cannot be empty.");
+    const skills = this.workspacePromptSkills(localSessionId, workspaceRequestId);
+    await this.controlValidateWorkspaceSkills(localSessionId, skills);
+    if (!promptText && !localImagePaths?.length && !skills?.length) throw new Error("The queued Prompt cannot be empty.");
     const record = this.requireControlSession(localSessionId);
     const contextKey = workspaceRequestId ? this.workspaceSessionContextKey(record) : this.controlSessionContextKey(record);
     const replyTarget = this.controlSessionReplyTarget(record, workspaceRequestId ? contextKey : undefined);
@@ -2917,7 +2946,7 @@ export class ProxySessionController {
       case "workspace": {
         const session = this.currentSession(contextKey);
         const url = this.lifecycle?.workspaceUrl?.(session?.cwd ?? context.boundProjectCwd, session?.localSessionId);
-        if (!url) throw new Error("工作台暂不可用。");
+        if (!url) throw new Error("当前没有可分享的工作台地址。请在运行 AgentBot 的电脑上执行 agentbot login，完成设备授权后再发送 /workspace。");
         await this.outbound.sendInteractiveCard(contextKey, this.cardRenderer.renderWorkspaceEntry(url));
         return;
       }
@@ -3994,6 +4023,7 @@ export class ProxySessionController {
     this.recoverySupersededSessions.add(record.localSessionId);
     const executionGeneration = this.store.executionGeneration(record.localSessionId);
     const workspaceRequestId = workspace?.requestId;
+    const skills = this.workspacePromptSkills(record.localSessionId, workspaceRequestId);
     const workspaceMessageId = workspaceRequestId ? `workspace:${workspaceRequestId}` : undefined;
     const startOptions = { messageId, displayPrompt, executionGeneration, workspaceRequestId,
       onWorkspaceClaim: workspace?.onClaim, onWorkspaceSubmitting: workspace?.onSubmitting };
@@ -4094,7 +4124,7 @@ export class ProxySessionController {
       try {
         workspace?.onClaim?.();
         workspace?.onSubmitting();
-        await loaded.runtime.steerTurn(record.localSessionId, activeTurnId, runtimePrompt(text, localImagePaths));
+        await loaded.runtime.steerTurn(record.localSessionId, activeTurnId, runtimePrompt(text, localImagePaths, skills));
         await this.presentSteerMessage(record.localSessionId, activeTurnId, displayPrompt ?? text, workspaceMessageId ?? messageId, localImagePaths);
         if (messageId) await this.bindMessageReactionToTurn(messageId, record.localSessionId, activeTurnId);
         return;
@@ -4123,7 +4153,7 @@ export class ProxySessionController {
             await loaded.runtime.steerTurn(
               record.localSessionId,
               current.activeTurnId,
-              runtimePrompt(text, localImagePaths),
+              runtimePrompt(text, localImagePaths, skills),
             );
             await this.presentSteerMessage(
               record.localSessionId,
@@ -5296,6 +5326,10 @@ export class ProxySessionController {
     if (!currentRecord?.title && title) this.store.updateRuntimeSession(loaded.record.localSessionId, { title });
     if (title) this.outbound.updateSessionTitle(loaded.record.localSessionId, title);
     const attemptId = options.attemptId ?? createId("attempt");
+    const savedSkills = this.store.getTaskMetadata(loaded.record.localSessionId, "turn-skills", attemptId);
+    const skills = savedSkills ? skillReferencesSchema.parse(JSON.parse(savedSkills))
+      : this.workspacePromptSkills(loaded.record.localSessionId, options.workspaceRequestId);
+    if (skills?.length && !savedSkills) this.store.setTaskMetadata(loaded.record.localSessionId, "turn-skills", attemptId, JSON.stringify(skills));
     if (options.attemptId) {
       this.store.updateTurnAttempt(attemptId, {
         executionGeneration,
@@ -5395,7 +5429,7 @@ export class ProxySessionController {
               loaded.record.localSessionId,
               options.approvedPlanTurnId
                 ? { text: runtimeText, collaborationMode: "default" }
-                : runtimePrompt(runtimeText, localImagePaths),
+                : runtimePrompt(runtimeText, localImagePaths, skills),
             );
           }
           break;
@@ -6650,7 +6684,7 @@ export class ProxySessionController {
       if (scheduledRun && job) {
         if (!this.store.schedules.canSubmit(scheduledRun.id)
           || this.lifecycle?.canStartScheduledTasks?.() === false) throw new Error("定时任务已取消、过期或服务已暂停派发。");
-        if (job.attachments?.files.length || job.attachments?.quotes?.length) workspaceRequestId = scheduledRun.id.slice("schedule_run_".length);
+        if (job.attachments?.files.length || job.attachments?.quotes?.length || job.attachments?.skills?.length) workspaceRequestId = scheduledRun.id.slice("schedule_run_".length);
         this.assertScheduleTarget(job);
         let missingAttachment = false;
         try {
@@ -11382,8 +11416,8 @@ function commandDefersReactionFinalization(command: Command): boolean {
   return command.type === "prompt" || command.type === "nosteer" || command.type === "shell";
 }
 
-function runtimePrompt(text: string, localImagePaths?: string[]): RuntimePrompt {
-  return localImagePaths?.length ? { text, localImagePaths } : text;
+function runtimePrompt(text: string, localImagePaths?: string[], skills?: SkillReference[]): RuntimePrompt {
+  return localImagePaths?.length || skills?.length ? { text, localImagePaths, ...(skills?.length ? { skills } : {}) } : text;
 }
 
 function mergedForwardPrompt(

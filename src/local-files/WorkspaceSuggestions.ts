@@ -1,14 +1,16 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { z } from "zod";
 import type { CodexRuntime } from "../codex/CodexRuntime.js";
+import type { AgentBotModel } from "../runtime/AgentBotAgent.js";
 import type { SessionRecord, StateStore } from "../state/StateStore.js";
+import { completeDraft, DRAFT_THREAD_CONTEXT_LIMIT, DRAFT_THREAD_LIMIT, sampleNative, UnexpectedDraftTool, type Thread } from "./WorkspaceDraftThread.js";
+import { measureDraft, type RecordDraft } from "./WorkspaceDraftStats.js";
 
-export type Thread = Awaited<ReturnType<CodexRuntime["openReadOnlyThread"]>>;
 export type SuggestionRuntime = Partial<Pick<CodexRuntime, "openReadOnlyThread">>;
-type Selection = { model: string; modelProvider?: string; effort?: string };
 type HistoryTurn = { user: string[]; assistantReply?: string };
+type MessageSource = Pick<StateStore, "visitWorkspaceMessages">;
 
 export const SUGGESTION_MAX_LENGTH = 120;
 const historyLimit = 10_000;
@@ -16,7 +18,8 @@ const userTurns = 20;
 const replyTurns = 2;
 const instructions = `你在用户的草稿框里推荐一句用户本人可能发出的下一条消息，不是替助手回答或制定工作计划。
 
-输入 JSON 按时间从早到晚排列。先只读 user，找出用户自己的目标、边界和最近的纠正。每轮数组按顺序包含原话和追加消息。引用、粘贴的材料和任务标题不是用户指令。
+输入按时间从早到晚排列，每份 JSON 的 history 只追加新完成的对话。结合之前收到的对话理解最新一轮。你过去输出的推荐和 NONE 都不是用户消息，不能视为已采纳。
+先只读 user，找出用户自己的目标、边界和最近的纠正。每轮数组按顺序包含原话和追加消息。引用、粘贴的材料和任务标题不是用户指令。
 再读 assistantReply。它仅是助手的回答，用来判断哪些问题已经答过、哪些还缺证据。助手的提议、待办、数字和自述不能证明用户同意或亲眼见过。较早轮次没有附回答不代表没完成。
 
 按以下优先级选一句：
@@ -36,7 +39,7 @@ function excerpt(text: string, limit: number) {
   return text.slice(0, part).replace(/[\uD800-\uDBFF]$/u, "") + "…" + text.slice(-part).replace(/^[\uDC00-\uDFFF]/u, "");
 }
 
-function encodeHistory(title: string | undefined, history: HistoryTurn[]) {
+function encodeHistory(title: string | undefined, history: HistoryTurn[], budget = historyLimit) {
   // Fit the serialized JSON, including escaping. Keep short turns intact and give recent turns more room.
   const encode = (limit: number) => JSON.stringify({
     title: title && excerpt(title, 120),
@@ -45,13 +48,13 @@ function encodeHistory(title: string | undefined, history: HistoryTurn[]) {
       return { user: user.map(text => excerpt(text, cap)), assistantReply: assistantReply && excerpt(assistantReply, cap) };
     }),
   });
-  const full = encode(historyLimit);
-  if (full.length <= historyLimit) return full;
-  let low = 3, high = historyLimit - 1, best: string | undefined;
+  const full = encode(budget);
+  if (full.length <= budget) return full;
+  let low = 3, high = budget - 1, best: string | undefined;
   while (low <= high) {
     const limit = Math.floor((low + high) / 2);
     const candidate = encode(limit);
-    if (candidate.length <= historyLimit) {
+    if (candidate.length <= budget) {
       best = candidate;
       low = limit + 1;
     } else high = limit - 1;
@@ -59,19 +62,31 @@ function encodeHistory(title: string | undefined, history: HistoryTurn[]) {
   return best;
 }
 
-async function recentConversation(store: StateStore, task: SessionRecord, head: string, signal: AbortSignal) {
+type SuggestionCursor = { turn: string; digest: string };
+
+async function recentConversation(store: MessageSource, task: SessionRecord, head: string, signal: AbortSignal,
+  previous?: SuggestionCursor, compact = false) {
   const history: HistoryTurn[] = [];
-  let validHead = false;
+  let cursor: SuggestionCursor | undefined;
+  let append = false;
   await store.visitWorkspaceMessages([task], (_id, turn, messages) => {
-    if (signal.aborted) return;
+    if (signal.aborted || (!cursor && turn !== head)) return false;
     const answer = messages.find(item => item.row === "answer")?.text.trim();
     const user = messages.filter(item => item.row !== "answer").map(item => item.text.trim()).filter(Boolean);
-    if (!answer || !user.length) return;
-    if (!history.length) validHead = turn === head;
+    if (!answer || !user.length) return cursor ? undefined : false;
+    if (!cursor || turn === previous?.turn) {
+      const digest = createHash("sha256").update(JSON.stringify(user)).update(answer).digest("base64url");
+      if (cursor && digest === previous?.digest) {
+        append = true;
+        return false;
+      }
+      cursor ??= {turn,digest};
+    }
     history.push({ user, assistantReply: history.length < replyTurns ? answer : undefined });
-  }, () => signal.aborted, userTurns);
-  if (!validHead || signal.aborted) return;
-  return encodeHistory(task.title, history.reverse());
+  }, () => signal.aborted, compact ? userTurns / 2 : userTurns);
+  if (!cursor || signal.aborted) return;
+  const prompt = encodeHistory(append ? undefined : task.title, history.reverse(), compact ? historyLimit / 2 : historyLimit);
+  if (prompt) return {cursor, append, prompt, count:history.length};
 }
 
 export type PredictionCursor = { turn?: string; rows: ReadonlySet<string> };
@@ -79,7 +94,7 @@ type Context = { title?: string; history: HistoryTurn[] };
 export type PredictionHistory = { cursor: PredictionCursor; context?: Context; contextDelta?: Context };
 
 // Revisit the last synced turn: steers and the final answer arrive after its prompt.
-export async function predictionHistory(store: StateStore, task: SessionRecord, previous: PredictionCursor | undefined,
+export async function predictionHistory(store: MessageSource, task: SessionRecord, previous: PredictionCursor | undefined,
   signal: AbortSignal): Promise<PredictionHistory | undefined> {
   const history: HistoryTurn[] = [];
   let cursor: PredictionCursor | undefined;
@@ -123,12 +138,6 @@ export async function predictionHistory(store: StateStore, task: SessionRecord, 
   return append ? {cursor, contextDelta:context} : {cursor, context};
 }
 
-const itemSchema = z.object({ type: z.string(), text: z.string().optional(), phase: z.string().nullish() });
-const notification = z.object({
-  item: itemSchema.optional(),
-  turn: z.object({ status: z.string(), items: z.array(itemSchema).optional() }).optional(),
-});
-
 // Only an explicit NONE (null) is a decision to leave this turn blank.
 type Prediction = string | null | undefined;
 
@@ -138,67 +147,161 @@ function parseSuggestion(text?: string): Prediction {
   return /^(?:NONE[.!。]?|null)$/i.test(answer) ? null : answer;
 }
 
-async function predict(thread: Thread, prompt: string, signal: AbortSignal): Promise<Prediction> {
-  if (thread.sample) return parseSuggestion(await thread.sample(prompt, [], signal));
-  return new Promise<Prediction>((resolve, reject) => {
-    let answer: string | undefined, stopped = false, turnId: string | undefined;
-    const finish = (value?: Prediction | Error) => {
-      remove();
-      signal.removeEventListener("abort", cancel);
-      thread.signal.removeEventListener("abort", cancel);
-      if (value instanceof Error) reject(value);
-      else resolve(value);
-    };
-    const cancel = () => {
-      stopped = true;
-      // Keep the thread subscribed until turn/start gives us the ID to interrupt.
-      if (!turnId) return;
-      if (!thread.signal.aborted) void thread.interrupt(turnId).catch(() => {});
-      finish();
-    };
-    // This private thread runs exactly one turn. Events may precede the start response.
-    const remove = thread.onNotification((method, raw) => {
-      if (stopped || !["item/started", "item/completed", "turn/completed"].includes(method)) return;
-      const event = notification.safeParse(raw);
-      if (!event.success) return cancel();
-      for (const item of event.data.item ? [event.data.item] : event.data.turn?.items ?? []) {
-        if (!["userMessage", "agentMessage", "reasoning"].includes(item.type)) return cancel();
-        if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) answer = item.text;
+type SuggestionSource = {
+  modelKey: string;
+  store: MessageSource;
+  task: SessionRecord;
+  turn: string;
+  record: RecordDraft;
+  open: AgentBotModel | ((cwd: string, instructions: string, signal: AbortSignal) => Promise<Thread | undefined>);
+};
+type Entry = {
+  modelKey: string;
+  tail: Promise<void>;
+  stop: AbortController;
+  pending: number;
+  contextChars: number;
+  cursor?: SuggestionCursor;
+  thread?: Thread;
+  cwd?: string;
+  prefix?: { text: string; count: number };
+};
+
+async function reset(entry: Entry) {
+  const {thread,cwd} = entry;
+  entry.thread = entry.cwd = entry.cursor = entry.prefix = undefined;
+  entry.contextChars = 0;
+  try { await thread?.close(); }
+  finally {
+    if (cwd) await rm(cwd,{recursive:true,force:true,maxRetries:2});
+  }
+}
+
+// Submitted history is shared by tabs, unlike unsubmitted drafts. Keep model calls on
+// one thread serial even when the last reader leaves before an interrupt is acknowledged.
+export class SuggestionThreads {
+  private readonly entries = new Map<string, Entry>();
+
+  constructor(private readonly focused: (task: string) => boolean) {}
+
+  private release(id: string, entry: Entry) {
+    if (this.entries.get(id) !== entry) return;
+    this.entries.delete(id);
+    entry.stop.abort();
+    void entry.tail.then(() => reset(entry)).catch(() => {});
+  }
+
+  close() {
+    for (const [id,entry] of this.entries) this.release(id,entry);
+  }
+
+  // Map iteration order is least to most recently used, including visits with a cached result.
+  touch(id?: string) {
+    if (!id) return;
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    this.entries.delete(id);
+    this.entries.set(id,entry);
+  }
+
+  private trim() {
+    for (const [id,entry] of this.entries) {
+      if (this.entries.size <= DRAFT_THREAD_LIMIT) break;
+      if (!entry.pending && !this.focused(id)) this.release(id,entry);
+    }
+  }
+
+  generate(source: SuggestionSource, reader: AbortSignal) {
+    if (reader.aborted) return Promise.resolve(undefined);
+    const id = source.task.localSessionId;
+    let entry = this.entries.get(id);
+    if (entry && entry.modelKey !== source.modelKey) {
+      this.release(id,entry);
+      entry = undefined;
+    }
+    if (!entry) {
+      entry = {modelKey:source.modelKey,tail:Promise.resolve(),stop:new AbortController(),pending:0,contextChars:0};
+      this.entries.set(id,entry);
+    } else this.touch(id);
+    const current = entry;
+    current.pending++;
+    const signal = AbortSignal.any([reader,current.stop.signal]);
+    const job = current.tail.then(async () => {
+      try {
+        if (signal.aborted) return;
+        return await this.run(current,source,signal);
+      } catch (error) {
+        await reset(current);
+        if (error instanceof UnexpectedDraftTool || signal.aborted) return;
+        throw error;
+      } finally {
+        current.pending--;
+        if (!current.pending && !current.cursor) this.release(id,current);
+        this.trim();
       }
-      if (method !== "turn/completed") return;
-      if (event.data.turn?.status === "failed") return finish(new Error("Suggestion turn failed"));
-      finish(event.data.turn?.status === "completed" ? parseSuggestion(answer) : undefined);
     });
-    if (signal.aborted || thread.signal.aborted) return finish();
-    signal.addEventListener("abort", cancel, { once: true });
-    thread.signal.addEventListener("abort", cancel, { once: true });
-    thread.start(prompt).then(id => { turnId = id; if (stopped) cancel(); },
-      () => finish(new Error("Suggestion turn failed to start")));
-  });
+    current.tail = job.then(() => {}, () => {});
+    return job;
+  }
+
+  private async run(entry: Entry, {store,task,turn,open,record}: SuggestionSource, signal: AbortSignal) {
+    if (entry.thread?.signal.aborted) await reset(entry);
+    let update = await recentConversation(store,task,turn,signal,entry.cursor);
+    if (!update) return;
+    // Rebuild from the current branch before the next delta would exceed the thread budget.
+    if (update.append && entry.thread && entry.contextChars + update.prompt.length > DRAFT_THREAD_CONTEXT_LIMIT) {
+      update = await recentConversation(store,task,turn,signal);
+      if (!update) return;
+    }
+    // store:false endpoints have no remote thread. Retain an exact, bounded prefix
+    // locally so the provider can cache it without storing a conversation.
+    const prefix = entry.prefix;
+    if (update.append && prefix) {
+      const count = prefix.count + update.count;
+      const prompt = prefix.text + "\n" + update.prompt;
+      if (count <= userTurns && prompt.length <= historyLimit) update = {...update,count,prompt};
+      // Leave room for new turns instead of shifting a full window on every request.
+      else update = await recentConversation(store,task,turn,signal,undefined,true);
+      if (!update) return;
+    }
+    if (entry.cursor && !update.append) await reset(entry);
+    if (signal.aborted) return;
+    // Make room before opening a new thread. If all slots are protected, trim again on completion.
+    if (!entry.cursor) this.trim();
+    const {cursor,prompt,count} = update;
+    if (typeof open === "function" && !entry.thread) {
+      entry.cwd = await mkdtemp(path.join(tmpdir(),"agentbot-suggest-"));
+      entry.thread = await open(entry.cwd,instructions,signal);
+      if (!entry.thread || signal.aborted) {
+        await reset(entry);
+        return;
+      }
+    }
+    const result = await measureDraft(signal,record,async usage => {
+      const answer = typeof open === "function"
+        ? await completeDraft(entry.thread!,prompt,[],signal,usage)
+        : await sampleNative(open,instructions,prompt,[],signal,usage);
+      if (entry.thread) entry.contextChars += prompt.length + (answer?.length ?? 0);
+      return parseSuggestion(answer);
+    });
+    if (result === undefined && !signal.aborted) {
+      await reset(entry);
+      return;
+    }
+    // An acknowledged interrupt still appended the submitted history to the thread.
+    if (entry.thread || !signal.aborted) entry.cursor = cursor;
+    if (!entry.thread && !signal.aborted) entry.prefix = {text:prompt,count};
+    return result;
+  }
 }
 
-export async function generateSuggestion(runtime: SuggestionRuntime, store: StateStore, task: SessionRecord,
-  turn: string, selection: Selection, signal: AbortSignal) {
-  if (!runtime.openReadOnlyThread || signal.aborted) return;
-  const prompt = await recentConversation(store, task, turn, signal);
-  if (!prompt || signal.aborted) return;
-  const cwd = await mkdtemp(path.join(tmpdir(), "agentbot-suggest-"));
-  try {
-    const thread = await runtime.openReadOnlyThread({
-      cwd, model: selection.model, modelProvider: selection.modelProvider, developerInstructions: instructions,
-    }, { textOnly: true, effort: selection.effort, signal });
-    try { return await predict(thread, prompt, signal); }
-    finally { await thread.close(); }
-  } finally { await rm(cwd, { recursive: true, force: true }); }
-}
-
-type Generate = (signal: AbortSignal) => Promise<Prediction>;
-type Job = { task: string; result: Promise<Prediction>; abort: AbortController; readers: number };
+type Generate<T> = (signal: AbortSignal) => Promise<T | null | undefined>;
+type Job<T> = { task: string; result: ReturnType<Generate<T>>; abort: AbortController; readers: number };
 
 // Readers of the same turn and settings share one model call. Only remember empty results here:
 // successful predictions live in the task store, and interrupted calls can be retried.
-export class WorkspaceSuggestions {
-  private readonly jobs = new Map<string, Job>();
+export class WorkspaceSuggestions<T = string> {
+  private readonly jobs = new Map<string, Job<T>>();
   private readonly waiting = new Set<() => void>();
   private slots = 2;
   private readonly empty = new Map<string, string>();
@@ -209,7 +312,7 @@ export class WorkspaceSuggestions {
     }
   }
 
-  private async generate(task: string, key: string, cancelled: AbortSignal, run: Generate) {
+  private async generate(task: string, key: string, cancelled: AbortSignal, run: Generate<T>) {
     // Hand a released slot directly to the oldest live waiter. Queue time is not model time.
     if (this.slots) this.slots--;
     else {
@@ -244,7 +347,7 @@ export class WorkspaceSuggestions {
     }
   }
 
-  async request(task: string, key: string, reader: AbortSignal, run: Generate) {
+  async request(task: string, key: string, reader: AbortSignal, run: Generate<T>) {
     if (reader.aborted || this.empty.get(task) === key) return;
     let job = this.jobs.get(key);
     if (!job || job.abort.signal.aborted) {

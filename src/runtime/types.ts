@@ -1,3 +1,5 @@
+import type { RuntimeSkills, SkillReference } from "./skills.js";
+
 export type RuntimeKind = "acp" | "codex";
 export interface AgentProcessInfo {
   pid?: number;
@@ -35,6 +37,7 @@ export type RuntimePrompt = string | {
   text: string;
   localImagePaths?: string[];
   collaborationMode?: "default";
+  skills?: SkillReference[];
 };
 
 export interface PlanStep {
@@ -405,6 +408,7 @@ export interface AgentRuntime {
     persist?: (session: RuntimeSession, replacement?: RuntimeSettingsReplacement) => Promise<void>,
   ): Promise<RuntimeSession>;
   respondToApproval(sessionId: string, requestId: string, decision: ApprovalDecision): Promise<void>;
+  listSkills?(cwd: string, forceReload?: boolean): Promise<RuntimeSkills>;
   listModels(modelProvider?: string, fallbackModel?: string): Promise<ModelOption[]>;
   listModelsWithStatus?(modelProvider?: string, fallbackModel?: string): Promise<ModelListResult>;
   listModelProviders?(): Promise<ModelProviderOption[]>;

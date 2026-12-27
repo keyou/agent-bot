@@ -1,9 +1,11 @@
 import { existsSync, statSync } from "node:fs";
+import { z } from "zod";
+import { skillReferenceSchema, validateSkills, type RuntimeSkills } from "../runtime/skills.js";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
 import { AppServerQuota } from "./SubscriptionQuota.js";
-import { predictionCatalog, sampleTraeDraft } from "./DraftPrediction.js";
+import { predictionCatalog, sampleTraeDraft, type DraftUsageObserver } from "./DraftPrediction.js";
 import { modelContextMetadata, modelWithContext } from "../runtime/ModelContext.js";
 import type {
   AgentRuntime,
@@ -272,8 +274,8 @@ export class CodexRuntime implements AgentRuntime {
     return {
       signal,
       ...(traePrediction ? {
-        sample: (prompt: string, images: readonly string[], reader: AbortSignal) =>
-          sampleTraeDraft(client, threadId, input.developerInstructions, options.effort, prompt, images, reader, signal),
+        sample: (prompt: string, images: readonly string[], reader: AbortSignal, usage?: DraftUsageObserver) =>
+          sampleTraeDraft(client, threadId, input.developerInstructions, options.effort, prompt, images, reader, signal, usage),
       } : {}),
       onNotification: (listener: (method: string, data: unknown) => void) =>
         client.onNotification((method, data) => {
@@ -622,6 +624,7 @@ export class CodexRuntime implements AgentRuntime {
   private async startTurnNow(sessionId: string, prompt: RuntimePrompt, responseContinuation = false): Promise<string> {
     const session = this.requireSession(sessionId);
     if (this.subagents.get(sessionId)?.waiting) throw new TurnNotSubmittedError("正在等待子代理结束。");
+    await validateSkills(this, session.cwd, typeof prompt === "string" ? undefined : prompt.skills);
     let { client, sandboxPolicy } = await (async () => {
       try {
         const client = await this.client();
@@ -1075,6 +1078,7 @@ export class CodexRuntime implements AgentRuntime {
   async steerTurn(sessionId: string, turnId: string, prompt: RuntimePrompt): Promise<void> {
     const session = this.requireActiveTurn(sessionId, turnId);
     if (this.subagents.get(sessionId)?.waiting) throw new TurnNotSubmittedError("正在等待子代理结束。");
+    await validateSkills(this, session.cwd, typeof prompt === "string" ? undefined : prompt.skills);
     await (await this.client()).request("turn/steer", {
       threadId: session.remoteSessionId,
       expectedTurnId: turnId,
@@ -1557,6 +1561,22 @@ export class CodexRuntime implements AgentRuntime {
     return false;
   }
 
+  async listSkills(cwd: string, forceReload = false): Promise<RuntimeSkills> {
+    const response = await (await this.client()).request("skills/list", { cwds: [cwd], forceReload }, CONTROL_REQUEST_TIMEOUT_MS);
+    const skill = skillReferenceSchema.extend({
+      description: z.string().default(""), shortDescription: z.string().optional(), scope: z.string(), enabled: z.boolean(),
+      interface: z.object({ shortDescription: z.string().optional() }).nullish(),
+    }).strip();
+    const result = z.object({ data: z.array(z.object({
+      cwd: z.string(), skills: z.array(skill), errors: z.array(z.object({ path: z.string(), message: z.string() })).default([]),
+    })) }).parse(response);
+    const normalized = (value: string) => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
+    const entry = result.data.find(item => normalized(item.cwd) === normalized(cwd));
+    if (!entry) throw new Error("Agent 未返回当前项目的技能列表。");
+    return { skills: entry.skills.map(item => ({ name: item.name, path: item.path, scope: item.scope, enabled: item.enabled,
+      description: item.interface?.shortDescription ?? item.shortDescription ?? item.description })), errors: entry.errors };
+  }
+
   async listModels(modelProvider?: string, fallbackModel?: string): Promise<ModelOption[]> {
     return (await this.listModelsWithStatus(modelProvider, fallbackModel)).models;
   }
@@ -1835,7 +1855,9 @@ export class CodexRuntime implements AgentRuntime {
         this.ignoreBackgroundTurn(session, mapped.turnId);
         return;
       }
-      if (mapped.kind === "model_queue") return;
+      // Telemetry is not evidence of a new user turn. TraeX can send it before taskNotification.
+      if (mapped.kind === "model_queue" || mapped.kind === "token_usage" || mapped.kind === "context_compaction"
+        || mapped.kind === "runtime_error" || mapped.kind === "plan") return;
       this.adoptTurn(session, mapped.turnId, session.deferredTurnStart.startedAt ?? Date.now());
     }
     if (session.terminalTurnIds.has(mapped.turnId)) {
@@ -1872,8 +1894,11 @@ export class CodexRuntime implements AgentRuntime {
       // Wait for its first item before publishing a new turn; turn/start replies adopt normal requests directly.
       if (!session.activeTurnId && !session.startingTurn && session.terminalTurnIds.size && this.provider.getAgentFamily?.() === "traex") {
         session.deferredTurnStart = mapped;
-        if (isRecord(params) && isRecord(params.turn) && isTaskNotificationTurn(params.turn.items)) {
-          this.ignoreBackgroundTurn(session, mapped.turnId);
+        if (isRecord(params) && isRecord(params.turn)) {
+          if (isTaskNotificationTurn(params.turn.items)) this.ignoreBackgroundTurn(session, mapped.turnId);
+          else if (Array.isArray(params.turn.items) && params.turn.items.some(item => isRecord(item) && item.type === "userMessage")) {
+            this.adoptTurn(session, mapped.turnId, mapped.startedAt ?? Date.now());
+          }
         }
         return;
       }
@@ -2264,7 +2289,13 @@ export class CodexRuntime implements AgentRuntime {
   private reconcileThreadSnapshot(session: CodexSession, thread: ThreadReadResponse["thread"]): void {
     if (this.subagents.get(session.localSessionId)?.waiting) return;
     session.rolloutPath = stringValue(thread.path)?.trim() || session.rolloutPath;
-    const turns = (Array.isArray(thread.turns) ? thread.turns : []).filter(turn => !session.ignoredTurnIds.has(turn.id));
+    const turns = (Array.isArray(thread.turns) ? thread.turns : []).filter(turn => {
+      if (!session.startingTurn && (session.terminalTurnIds.size || session.activeTurnId)
+        && this.provider.getAgentFamily?.() === "traex" && turn.id !== session.activeTurnId && isTaskNotificationTurn(turn.items)) {
+        this.ignoreBackgroundTurn(session, turn.id);
+      }
+      return !session.ignoredTurnIds.has(turn.id);
+    });
     const latest = turns.at(-1);
     const latestInProgress = [...turns].reverse().find((turn) => turn.status === "inProgress");
     const activeTurnId = session.activeTurnId;
@@ -2278,7 +2309,7 @@ export class CodexRuntime implements AgentRuntime {
             this.ignoreBackgroundTurn(session, next.id);
             return;
           }
-          if (next.status === "inProgress" && !next.items?.length) {
+          if (next.status === "inProgress" && (!next.items?.length || next.items.every(item => item.type === "contextCompaction"))) {
             session.deferredTurnStart = { kind: "turn_started", threadId: session.remoteSessionId,
               turnId: next.id, startedAt: turnStartedAt(next) };
             return;
@@ -3027,6 +3058,7 @@ function codexUserInput(prompt: RuntimePrompt): Array<Record<string, unknown>> {
   return [
     ...(normalized.text.trim() ? [{ type: "text", text: normalized.text, text_elements: [] }] : []),
     ...normalized.localImagePaths.map((imagePath) => ({ type: "localImage", path: imagePath })),
+    ...(typeof prompt === "string" ? [] : prompt.skills ?? []).map(skill => ({ type: "skill", name: skill.name, path: skill.path })),
   ];
 }
 

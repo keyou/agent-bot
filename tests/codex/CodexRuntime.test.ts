@@ -432,6 +432,7 @@ describe("CodexRuntime", () => {
       client.emit("turn/completed", { threadId, turn: { id: "current", status: "completed" } });
 
       client.emit("turn/started", { threadId, turn: { id: "next", startedAt: time + 10 } });
+      client.emit("item/completed", { threadId, turnId: "next", item: { type: "userMessage", id: "next-prompt", content: [] } });
       plan("next", [old, { ...pending, status: "completed" }, current]);
       expect(events.at(-1)).toMatchObject({ type: "plan_updated", turnId: "next", steps: [] });
       plan("next", [{ step: "Ordinary turn-local plan", status: "pending" }], null);
@@ -578,7 +579,68 @@ describe("CodexRuntime", () => {
     },
   );
 
-  test.each(["user item", "terminal payload", "snapshot"])("keeps a new external user turn containing notifications (%s)", async source => {
+  test.each(["usage", "compaction", "error", "plan"])("does not adopt a background turn from early %s telemetry", async source => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.createSession({ localSessionId: "s1", agentName: "traex", cwd: process.cwd(), permissionMode: "auto" });
+    try {
+      const threadId = "thr_1", first = await runtime.startTurn("s1", "First request");
+      client.emit("turn/completed", { threadId, turn: { id: first, status: "completed" } });
+      const original = [...events], turnId = "background", ids = { threadId, turnId };
+      client.emit("turn/started", { threadId, turn: { id: turnId } });
+      if (source === "usage") client.emit("thread/tokenUsage/updated", { ...ids,
+        tokenUsage: { last: { inputTokens: 100, outputTokens: 0 }, total: { inputTokens: 100, outputTokens: 0 } } });
+      if (source === "compaction") {
+        client.emit("item/started", { ...ids, item: { id: "compact", type: "contextCompaction" } });
+        client.emit("thread/compacted", ids);
+        client.readResult = { thread: { id: threadId, status: { type: "active" }, turns: [
+          { id: turnId, status: "inProgress", items: [{ id: "compact", type: "contextCompaction" }] },
+        ] } };
+        await runtime.synchronizeSession("s1");
+      }
+      if (source === "error") client.emit("error", { ...ids, willRetry: true, error: { message: "Request failed (3003)" } });
+      if (source === "plan") client.emit("turn/plan/updated", { ...ids, plan: [{ step: "old plan", status: "completed" }] });
+      expect(events).toEqual(original);
+      const item = { type: "taskNotification", id: "notice", content: [{ type: "text", text:
+        "<task-notification>\n<status>completed</status>\n<summary>Shell task completed with exit code 0</summary>\n</task-notification>" }] };
+      client.emit("item/completed", { ...ids, item });
+      client.emit("turn/completed", { threadId, turn: { id: turnId, status: "failed", items: [item], error: { message: "3003" } } });
+      expect(events).toEqual(original);
+      expect(runtime.getSession("s1")?.activeTurnId).toBeUndefined();
+      expect(client.requests.some(request => request.method === "turn/interrupt")).toBe(false);
+      client.nextTurnId = "next-user";
+      await runtime.startTurn("s1", "Next request");
+      client.emit("thread/tokenUsage/updated", { threadId, turnId: "next-user",
+        tokenUsage: { last: { inputTokens: 100, outputTokens: 5 }, total: { inputTokens: 100, outputTokens: 5 } } });
+      expect(events.at(-1)).toMatchObject({ type: "token_usage_updated", turnId: "next-user" });
+    } finally { runtime.close(); }
+  });
+
+  test("reconciles the requested completion without adopting a later notification snapshot", async () => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.createSession({ localSessionId: "s1", agentName: "traex", cwd: process.cwd(), permissionMode: "auto" });
+    try {
+      const first = await runtime.startTurn("s1", "First request");
+      client.readResult = { thread: { id: "thr_1", status: { type: "active" }, turns: [
+        { id: first, status: "completed", items: [{ type: "agentMessage", phase: "final_answer", text: "Done" }] },
+        { id: "notice", status: "inProgress", items: [{ type: "taskNotification", id: "notice-item" }] },
+      ] } };
+      await runtime.synchronizeSession("s1");
+      expect(events.map(event => event.type)).toEqual(["turn_started"]);
+      expect(runtime.getSession("s1")?.activeTurnId).toBe(first);
+      client.emit("turn/completed", { threadId: "thr_1", turn: { id: first, status: "completed" } });
+      expect(events.map(event => event.type)).toEqual(["turn_started", "turn_completed"]);
+      expect(events.at(-1)).toMatchObject({ turnId: first });
+      expect(runtime.getSession("s1")?.activeTurnId).toBeUndefined();
+    } finally { runtime.close(); }
+  });
+
+  test.each(["user item", "start payload", "terminal payload", "snapshot"])("keeps a new external user turn containing notifications (%s)", async source => {
     const client = new FakeAppServerClient();
     const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => "traex" }, logger());
     const events: RuntimeEvent[] = [];
@@ -592,8 +654,8 @@ describe("CodexRuntime", () => {
     const turn = { id: turnId, status: "completed", items: [user, item,
       { type: "agentMessage", id: "answer", phase: "final_answer", text: "Normal reply" }] };
     try {
-      client.emit("turn/started", { threadId, turn: { id: turnId } });
-      if (source === "user item") {
+      client.emit("turn/started", { threadId, turn: { id: turnId, ...(source === "start payload" ? { items: [user, item] } : {}) } });
+      if (source === "user item" || source === "start payload") {
         client.emit("item/completed", { threadId, turnId, item: user });
         client.emit("item/completed", { threadId, turnId, item });
       }
@@ -4783,7 +4845,40 @@ describe("CodexRuntime mode confirmations", () => {
   });
 });
 
+describe("native skills", () => {
+  test.each(["codex", "traex"] as const)("maps %s skills and sends typed input on start and steer", async family => {
+    const client = new FakeAppServerClient();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => family }, logger());
+    const cwd = process.cwd(), skill = { name:"review", path:path.join(cwd,"SKILL.md") };
+    client.skillsResult = {data:[{cwd,skills:[{...skill,enabled:true,scope:"repo",description:"Long",interface:{shortDescription:"Short"},extra:true}],errors:[]}]};
+    try {
+      expect(await runtime.listSkills(cwd)).toEqual({skills:[{...skill,enabled:true,scope:"repo",description:"Short"}],errors:[]});
+      await runtime.createSession({localSessionId:"s",agentName:family,cwd,permissionMode:"auto"});
+      await runtime.startTurn("s", {text:"Review",skills:[skill]});
+      await runtime.steerTurn("s", "turn_1", {text:"",skills:[skill]});
+      expect(client.requests.find(item => item.method === "turn/start")?.params).toMatchObject({input:[{type:"text",text:"Review"},{type:"skill",...skill}]});
+      expect(client.requests.find(item => item.method === "turn/steer")?.params).toMatchObject({input:[{type:"skill",...skill}]});
+      expect(client.requests.filter(item => item.method === "skills/list").map(item => item.params))
+        .toEqual([{cwds:[cwd],forceReload:false},{cwds:[cwd],forceReload:true},{cwds:[cwd],forceReload:true}]);
+      client.skillsResult = {data:[{cwd,skills:[{...skill,enabled:false,scope:"repo"}],errors:[]}]};
+      await expect(runtime.steerTurn("s","turn_1",{text:"Continue",skills:[skill]})).rejects.toThrow("不可用");
+      expect(client.requests.filter(item => item.method === "turn/steer")).toHaveLength(1);
+    } finally { runtime.close(); }
+  });
+  test("rejects a missing project response and preserves skill loader errors", async () => {
+    const client = new FakeAppServerClient(), runtime = new CodexRuntime(provider(client),logger());
+    try {
+      client.skillsResult = {data:[]};
+      await expect(runtime.listSkills(process.cwd())).rejects.toThrow("当前项目");
+      const errors = [{path:"bad/SKILL.md",message:"invalid metadata"}];
+      client.skillsResult = {data:[{cwd:process.cwd(),skills:[],errors}]};
+      expect(await runtime.listSkills(process.cwd(),true)).toEqual({skills:[],errors});
+    } finally { runtime.close(); }
+  });
+});
+
 class FakeAppServerClient {
+  skillsResult: unknown;
   quotaResult: unknown;
   requests: Array<{ method: string; params: unknown }> = [];
   timeouts: Array<{ method: string; timeoutMs: number | undefined }> = [];
@@ -4830,6 +4925,7 @@ class FakeAppServerClient {
     this.requests.push({ method, params });
     this.timeouts.push({ method, timeoutMs });
     if (method === "turn/btw") return {turnId:this.requests.filter(r => r.method === method).length === 1 ? "first" : "second"} as T;
+    if (method === "skills/list") return this.skillsResult as T;
     if (method === "account/rateLimits/read") {
       if (this.quotaResult instanceof Error) throw this.quotaResult;
       return this.quotaResult as T;
