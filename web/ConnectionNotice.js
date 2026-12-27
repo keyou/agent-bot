@@ -62,7 +62,11 @@ export class ConnectionNotice {
       control.hidden = !recovery.actions.some(action => action.id === id);
       control.dataset.primary = String(recovery.actions[0].id === id);
     }
-    if (!this.login.hidden) this.login.setAttribute('href',workspaceLoginUrl(window.location.href));
+    const login = recovery.actions.find(action => action.id === 'login');
+    if (login) {
+      this.login.textContent = login.label;
+      this.login.setAttribute('href',login.href ?? workspaceLoginUrl(window.location.href));
+    }
     this.retryUntil = recovery.retryable ? Math.max(this.retryUntil || 0,Date.now()+retryAfterMs) : 0; this.controls();
   }
   controls() {

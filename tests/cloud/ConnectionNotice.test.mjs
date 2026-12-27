@@ -68,6 +68,26 @@ test.each([
   } finally { notice.dispose(); }
 });
 
+test('local access denial offers the configured cloud without forwarding a private URL or confusing expiry', () => {
+  const document = environment();
+  document.body.dataset.cloudServer = 'https://private.example';
+  const notice = new ConnectionNotice({retry:vi.fn()});
+  try {
+    notice.show({error:connectionError(403)});
+    expect(notice.login.hidden).toBe(true);
+    notice.show({error:connectionError(403,undefined,'direct_access_denied')});
+    expect(notice.title.textContent).toContain('无法直连');
+    expect(notice.login.getAttribute('href')).toBe('https://private.example/#workspace');
+    expect(notice.login.hidden).toBe(false);
+    expect(notice.refresh.hidden).toBe(true);
+    expect(notice.retry.hidden).toBe(true);
+    notice.show({error:connectionError(401)});
+    expect(notice.title.textContent).toContain('会话已失效');
+    expect(notice.login.hidden).toBe(true);
+    expect(notice.refresh.hidden).toBe(false);
+  } finally { notice.dispose(); }
+});
+
 test('confirmed auth failures take precedence over offline detection and clear retry timers', async () => {
   vi.useFakeTimers(); environment();
   const retry = vi.fn(), notice = new ConnectionNotice({retry,cloud:true});

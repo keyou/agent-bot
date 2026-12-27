@@ -12,10 +12,13 @@ export class DeviceConnection {
   private enrollment?: { owner: AbortSignal; url: Promise<string>; cancel: AbortController; done: Promise<void> };
   private signingOut?: Promise<void>;
 
-  constructor(private readonly options: DeviceClientOptions & { server?: string }) {}
+  constructor(private readonly options: DeviceClientOptions) {}
 
   get workspaceUrl(): string | undefined {
     return this.client?.workspaceUrl;
+  }
+  get online(): boolean {
+    return this.client?.online === true && !this.signingOut;
   }
 
   get accountId(): string | undefined {

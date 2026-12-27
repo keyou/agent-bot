@@ -22,7 +22,7 @@ export async function deviceCommand(entry: "login" | "logout" | "device", args: 
   const { values } = parseArgs({ args: rest, strict: true, options: { server: { type: "string" }, name: { type: "string", default: os.hostname() }, development: { type: "boolean", default: false } } });
   const config = loadConfig(), credentials = new DeviceCredentialStore(deviceCredentialPath(config.storage.sqlitePath));
   if (command === "status") {
-    const status = await inspectDeviceRegistration(credentials, { development: values.development || config.connection?.development });
+    const status = await inspectDeviceRegistration(credentials, { server: config.connection?.server, development: values.development || config.connection?.development });
     process.stdout.write(JSON.stringify(status) + "\n");
     if (status.valid === null) process.exitCode = 2;
     return;

@@ -14,7 +14,10 @@ import { cloudIdentitySchema, type CloudIdentity } from "../protocol/CloudIdenti
 const legacyCredentialSchema = z.object({ version: z.literal(1), origin: z.string().url(), deviceId: z.uuid(), accountId: z.uuid(),
   profileId: z.string().min(1), name: z.string(), publicKey: devicePublicKeySchema, protectedKey: z.string().min(1),
   protection: z.enum(["windows-dpapi", "posix-owner"]) }).strict();
-const credentialSchema = legacyCredentialSchema.extend({ version: z.literal(2), server: cloudIdentitySchema });
+// origin is the last working transport endpoint. Older v2 records did not retain the enrollment URL.
+const credentialSchema = legacyCredentialSchema.extend({
+  version: z.literal(2), server: cloudIdentitySchema, serviceOrigin: z.string().url().optional(),
+});
 const storedCredentialSchema = z.discriminatedUnion("version", [legacyCredentialSchema, credentialSchema]);
 export type StoredDeviceCredential = z.infer<typeof storedCredentialSchema>;
 export type DeviceCredential = z.infer<typeof credentialSchema>;
@@ -100,7 +103,8 @@ export class DeviceCredentialStore {
     const raw = Buffer.from(JSON.stringify(await exportJWK(key)));
     try {
       const protectedKey = process.platform === "win32" ? await dpapi(raw, false) : raw;
-      const record = credentialSchema.parse({ ...input, version: 2, protection: process.platform === "win32" ? "windows-dpapi" : "posix-owner", protectedKey: protectedKey.toString("base64") });
+      const record = credentialSchema.parse({ ...input, serviceOrigin: input.origin, version: 2,
+        protection: process.platform === "win32" ? "windows-dpapi" : "posix-owner", protectedKey: protectedKey.toString("base64") });
       this.mutate(() => {
         if (!previous) { syncFs.writeFileSync(this.filename, JSON.stringify(record), { flag: "wx", mode: 0o600 }); return; }
         if (!this.matches(previous)) throw new Error("Device credentials changed while login was pending. Start login again.");
@@ -115,13 +119,14 @@ export class DeviceCredentialStore {
       syncFs.renameSync(temporary, this.filename);
     } finally { syncFs.rmSync(temporary, { force: true }); }
   }
-  async rememberServer(expected: DeviceCredential, origin: string, server: CloudIdentity): Promise<DeviceCredential> {
-    if (!server.origins.includes(origin) || expected.server.key !== server.key) throw new Error("Cloud identity mismatch.");
-    if (origin === expected.origin && JSON.stringify(server) === JSON.stringify(expected.server)) return expected;
+  async rememberServer(expected: DeviceCredential, origin: string, server: CloudIdentity, serviceOrigin = expected.serviceOrigin ?? expected.origin): Promise<DeviceCredential> {
+    if (!server.origins.includes(origin) || expected.server.key !== server.key
+        || (serviceOrigin !== expected.serviceOrigin && !server.origins.includes(serviceOrigin))) throw new Error("Cloud identity mismatch.");
+    if (origin === expected.origin && serviceOrigin === expected.serviceOrigin && isDeepStrictEqual(server, expected.server)) return expected;
     await this.checkDirectory();
     return this.mutate(() => {
       if (!this.matches(expected)) throw new Error("Device credentials changed during address update.");
-      const updated = credentialSchema.parse({ ...expected, origin, server });
+      const updated = credentialSchema.parse({ ...expected, origin, serviceOrigin, server });
       this.replace(updated);
       return updated;
     });

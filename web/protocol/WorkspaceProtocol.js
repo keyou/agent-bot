@@ -49,7 +49,7 @@ export class WorkspaceProtocol {
     let data;
     try {
       const descriptor = await this.readJson(base+'/protocol',{handshake:true,cache:'no-store',signal:AbortSignal.timeout(10_000)});
-      if (!descriptor.response.ok) throw connectionError(descriptor.response.status,descriptor.response.headers);
+      if (!descriptor.response.ok) throw connectionError(descriptor.response.status,descriptor.response.headers,descriptor.data?.code);
       data = descriptor.data;
     } catch (error) {
       if (error instanceof SyntaxError) throw this.incompatible('设备返回了无效的工作台协议，请更新 AgentBot。');

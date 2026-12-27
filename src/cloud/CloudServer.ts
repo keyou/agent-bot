@@ -13,7 +13,7 @@ import { BrowserSessions } from "./BrowserSessions.js";
 import { PasswordAccounts, accountsSettingsSchema, type AccountsSettings } from "./PasswordAccounts.js";
 import { DeviceRelayHub } from "./DeviceRelayHub.js";
 import { WORKSPACE_PROTOCOL_VERSION } from "../protocol/WorkspaceProtocol.js";
-import { WORKSPACE_OPTIONAL_CAPABILITIES } from "../protocol/WorkspaceContract.js";
+import { WORKSPACE_OPTIONAL_CAPABILITIES, WORKSPACE_LOOPBACK_CHECK } from "../protocol/WorkspaceContract.js";
 import { DEVICE_PROFILE_HEADER } from "../protocol/DeviceStatusProtocol.js";
 import { WISH_BODY_LIMIT, wishRequestSchema } from "../protocol/WorkspaceWishes.js";
 import { CLOUD_TIME_HEADER } from "../protocol/CloudIdentity.js";
@@ -361,8 +361,9 @@ export class CloudServer {
     let bytes: Buffer;
     try { bytes = fs.readFileSync(path.join(directory, name)); } catch { throw new HttpError(404, "Not found."); }
     const mime: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".webp": "image/webp", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".woff2": "font/woff2" };
+    const probe = route === "/workspace" ? ` http://127.0.0.1:*${WORKSPACE_LOOPBACK_CHECK} http://localhost:*${WORKSPACE_LOOPBACK_CHECK}` : "";
     response.writeHead(200, { "Content-Type": mime[path.extname(name)] ?? "application/octet-stream", "Cache-Control": "no-cache",
-      "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'" });
+      "Content-Security-Policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'${probe}; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'` });
     response.end(request.method === "HEAD" ? undefined : bytes);
   }
 }

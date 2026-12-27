@@ -7,7 +7,10 @@ export class WorkspaceConnectionError extends Error {
   }
 }
 
-export function connectionError(status, headers) {
+export function connectionError(status, headers, code) {
+  if (status === 403 && code === 'direct_access_denied') {
+    return new WorkspaceConnectionError('当前设备无法直连工作台',{status,code});
+  }
   const retryable = status === 408 || status === 429 || status >= 500;
   const message = status === 401 ? '登录已过期，请重新登录后继续使用工作台。'
     : status === 403 ? '当前账号无权访问此设备，授权可能已撤销。请选择有权访问的设备。'

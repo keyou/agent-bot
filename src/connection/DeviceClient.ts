@@ -11,7 +11,7 @@ import type { RemoteRequestRegistry } from "./RemoteRequestRegistry.js";
 import { DEVICE_LEASE_MS, MAX_FRAME_BYTES, WORKSPACE_PROTOCOL_VERSION } from "../protocol/WorkspaceProtocol.js";
 import { requireSecureUrl } from "../protocol/HttpSecurity.js";
 import { CLOUD_CHALLENGE_HEADER, clientNonce, serverProofSchema, verifyCloud } from "../protocol/CloudIdentity.js";
-import { deviceChallenge, resolveDeviceServer, VerificationHttpError } from "./DeviceStatus.js";
+import { deviceChallenge, deviceServiceOrigin, resolveDeviceServer, VerificationHttpError } from "./DeviceStatus.js";
 import type { WishRequest } from "../protocol/WorkspaceWishes.js";
 import { isDeviceCredentialInvalidated, type DeviceDisplayProfile } from "../protocol/DeviceStatusProtocol.js";
 import { reconnectDelay, retryAfterMs } from '../protocol/RetryPolicy.js';
@@ -19,8 +19,8 @@ import { reconnectDelay, retryAfterMs } from '../protocol/RetryPolicy.js';
 const challenge = z.object({ type: z.literal("challenge"), nonce: z.string().min(32).max(128), server: serverProofSchema, protocol: z.literal(WORKSPACE_PROTOCOL_VERSION) }).strict();
 const ready = z.object({ type: z.literal("ready"), protocol: z.literal(WORKSPACE_PROTOCOL_VERSION), capabilities: z.array(z.string()).max(64) }).strict();
 
-function deviceWorkspaceUrl({ origin, deviceId, profileId }: DeviceCredential): string {
-  const url = new URL("/workspace", origin);
+function deviceWorkspaceUrl({ deviceId, profileId }: DeviceCredential, serviceOrigin: string): string {
+  const url = new URL("/workspace", serviceOrigin);
   url.searchParams.set("device", deviceId);
   url.searchParams.set("profile", profileId);
   return url.href;
@@ -28,7 +28,7 @@ function deviceWorkspaceUrl({ origin, deviceId, profileId }: DeviceCredential): 
 
 export interface DeviceClientOptions {
   credentials: DeviceCredentialStore; profileId: string; target: URL; basePath: string; registry: RemoteRequestRegistry;
-  development?: boolean;
+  development?: boolean; server?: string;
   onStatus?(status: "connecting" | "online" | "offline" | "stopped" | "revoked" | "account_disabled"): void;
   onError?(error: unknown): void;
 }
@@ -58,18 +58,21 @@ export class DeviceClient {
   get workspaceUrl(): string | undefined {
     return this.abort.signal.aborted ? undefined : this.workspaceEntry;
   }
+  get online(): boolean {
+    return !this.abort.signal.aborted && !!this.peer && this.socket?.readyState === WebSocket.OPEN;
+  }
   async start(login?: { deviceId: string; accountName: string }): Promise<void> {
     if (this.running) return;
     const identity = await this.options.credentials.load();
     if (identity.credential.profileId !== this.options.profileId) throw new Error("This device registration belongs to another Profile.");
     requireSecureUrl(identity.credential.origin, this.options.development);
+    const serviceOrigin = deviceServiceOrigin(identity.credential, this.options);
+    requireSecureUrl(serviceOrigin, this.options.development);
     this.registration = identity.credential.deviceId;
     this.identity = identity;
-    this.profile = { origin: identity.credential.origin, name: login?.deviceId === this.registration ? login.accountName : "在线用户" };
+    this.profile = { origin: serviceOrigin, name: login?.deviceId === this.registration ? login.accountName : "在线用户" };
     // Startup cards can precede the relay handshake. Reconnecting does not sign the device out.
-    if (identity.credential.server.origins.includes(identity.credential.origin)) {
-      this.workspaceEntry = deviceWorkspaceUrl(identity.credential);
-    }
+    this.workspaceEntry = deviceWorkspaceUrl(identity.credential, serviceOrigin);
     this.running = this.run(identity.credential, identity.key).catch(error => { if (!this.abort.signal.aborted) this.options.onError?.(error); });
   }
   async wishes(request: WishRequest, owner: AbortSignal, accountId?: string) {
@@ -113,11 +116,12 @@ export class DeviceClient {
           return;
         }
         if (verification.status === "valid" && server && serverNow) {
-          credential = await this.options.credentials.rememberServer(credential, origin, server);
+          const serviceOrigin = deviceServiceOrigin(credential, this.options, server);
+          credential = await this.options.credentials.rememberServer(credential, origin, server, credential.serviceOrigin ?? serviceOrigin);
           if (this.abort.signal.aborted) return;
           this.identity = { credential, key };
-          this.workspaceEntry = deviceWorkspaceUrl(credential);
-          this.profile = { name: "在线用户", ...(account ?? this.profile), origin: credential.origin };
+          this.workspaceEntry = deviceWorkspaceUrl(credential, serviceOrigin);
+          this.profile = { name: "在线用户", ...(account ?? this.profile), origin: serviceOrigin };
           // HTTPS can work even while a proxy blocks the WebSocket upgrade.
           preferred = server.origins[(server.origins.indexOf(origin) + 1) % server.origins.length]!;
           await this.connect(credential, key, serverNow, () => { preferred = origin; onlineAt = Date.now(); this.options.onStatus?.("online"); });
@@ -163,7 +167,7 @@ export class DeviceClient {
     const [confirmation] = await authenticated;
     ready.parse(JSON.parse(String(confirmation)));
     const bridge = this.bridge = new LocalWorkspaceBridge(this.options.target, this.options.basePath, this.options.registry,
-      { origin: credential.origin, accountId: credential.accountId, profileId: credential.profileId,
+      { origin: deviceServiceOrigin(credential, this.options), accountId: credential.accountId, profileId: credential.profileId,
         prefix: "/api/devices/" + credential.deviceId + "/profiles/" + encodeURIComponent(credential.profileId) });
     let leaseUntil = Date.now() + DEVICE_LEASE_MS;
     const lease = setInterval(() => { if (Date.now() >= leaseUntil) { this.rtc?.close(); bridge.close(); socket.terminate(); } }, 1000); lease.unref();

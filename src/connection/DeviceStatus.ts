@@ -1,7 +1,8 @@
 import { DEVICE_PROFILE_HEADER, deviceChallengeSchema, deviceStatusWithProfileSchema,
   type DeviceAuthorizationStatus, type DeviceDisplayProfile } from "../protocol/DeviceStatusProtocol.js";
 import { requireSecureUrl } from "../protocol/HttpSecurity.js";
-import { DeviceCredentialStore, LegacyDeviceCredentialError, signDeviceProof } from "./DeviceCredentialStore.js";
+import { DeviceCredentialStore, LegacyDeviceCredentialError, signDeviceProof, type DeviceCredential } from "./DeviceCredentialStore.js";
+import { cloudServerOrigin } from "../config/connection.js";
 import { retryAfterMs } from '../protocol/RetryPolicy.js';
 import { CLOUD_TIME_HEADER, clientNonce, serverProofSchema, verifyCloud, type CloudIdentity } from "../protocol/CloudIdentity.js";
 import type { JWK } from "jose";
@@ -77,6 +78,19 @@ async function checkAddress(identity: StoredIdentity, origin: string, options: D
   }
 }
 
+export function deviceServiceOrigin(credential: DeviceCredential, options: { server?: string; development?: boolean },
+  server = credential.server): string {
+  const { origins } = server;
+  if (!credential.serviceOrigin) {
+    // Recover pre-split logins only from addresses approved by this deployment.
+    const configured = cloudServerOrigin(options.server, options.development);
+    if (origins.includes(configured)) return configured;
+  }
+  const selected = credential.serviceOrigin ?? credential.origin;
+  // If a deployment retired an address, use its signed primary, not the endpoint that answered first.
+  return origins.includes(selected) ? selected : origins[0]!;
+}
+
 export async function resolveDeviceServer(identity: StoredIdentity, options: DeviceVerificationOptions = {}, preferred?: string): Promise<Resolution> {
   // A legacy key can only be retired at the exact origin that registered it.
   if (identity.credential.version === 1) return checkAddress(identity, identity.credential.origin, options);
@@ -104,10 +118,10 @@ export async function changeDeviceServer(credentials: DeviceCredentialStore, add
   if (origin.pathname !== "/" || origin.protocol !== new URL(identity.credential.origin).protocol) throw new Error("Expected a server origin using the original protocol.");
   const result = await checkAddress(identity, origin.origin, options);
   if (!result.verification.valid || !result.server) throw new Error("Could not verify the same server and device registration. Original settings retained.");
-  await credentials.rememberServer(identity.credential, result.origin, result.server);
+  await credentials.rememberServer(identity.credential, result.origin, result.server, result.origin);
 }
 
-export async function inspectDeviceRegistration(credentials: DeviceCredentialStore, options: DeviceVerificationOptions = {}) {
+export async function inspectDeviceRegistration(credentials: DeviceCredentialStore, options: DeviceVerificationOptions & { server?: string } = {}) {
   if (!await credentials.exists()) return { paired: false, valid: false, status: "signed_out" as const, credentialPresent: false };
   let identity: Identity;
   try { identity = await credentials.load(); }
@@ -117,12 +131,12 @@ export async function inspectDeviceRegistration(credentials: DeviceCredentialSto
     return { paired: null, valid: null, status: "credential_error" as const, credentialPresent: true,
       message: "Cannot read or unlock the local device credential. No credentials were removed." };
   }
-  const { verification: result, origin } = await resolveDeviceServer(identity, options), { credential } = identity;
+  const { verification: result, server } = await resolveDeviceServer(identity, options), { credential } = identity;
   const credentialPresent = await credentials.exists();
   if (!await credentials.isCurrent(credential)) {
     return { paired: null, valid: null, status: "credential_changed" as const, credentialPresent,
       message: "The local credential changed during verification. Run device status again to check the new registration." };
   }
   return { paired: result.valid, ...result, credentialPresent,
-    server: result.valid === null ? credential.origin : origin, accountId: credential.accountId, deviceId: credential.deviceId, profileId: credential.profileId, name: credential.name };
+    server: deviceServiceOrigin(credential, options, server), accountId: credential.accountId, deviceId: credential.deviceId, profileId: credential.profileId, name: credential.name };
 }

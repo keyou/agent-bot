@@ -18,6 +18,15 @@ export function workspaceRecovery(error, {cloud = false, online = true} = {}) {
     reason = cloud ? connectionError(401).message : '请刷新页面，重新建立本机工作台会话。';
     available = cloud ? ['login'] : ['refresh'];
   } else if (status === 403) {
+    const server = !cloud && error.code === 'direct_access_denied' && globalThis.document?.body?.dataset?.cloudServer;
+    if (server) {
+      const href = new URL('/#workspace',server).href;
+      return {
+        title:'当前设备无法直连工作台',
+        reason:'请在线登录并选择目标电脑。若列表中没有它，请先在那台电脑上执行 agentbot login。',
+        retryable:false, actions:[{id:'login',label:'在线登录',href}],
+      };
+    }
     title = '无权访问工作台';
     reason = cloud ? connectionError(403).message : '当前地址没有本机访问权限，请使用允许直连的地址。';
     available = cloud ? ['devices'] : ['refresh'];

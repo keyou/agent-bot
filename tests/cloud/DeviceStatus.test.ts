@@ -118,6 +118,50 @@ test("a second public entry cannot consume the device challenge from the origina
   expect((await f.post("status", data)).status).toBe(200);
 });
 
+test("relay failover to an IP keeps the enrolled service URL across reconnects and reloads", async () => {
+  const f = await fixture(true), domain = f.origin.replace("127.0.0.1", "localhost");
+  await f.credentials.save({ ...f.identity.credential, origin: domain }, f.key, true, f.identity.credential);
+  const fetch = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => String(input).startsWith(domain + "/")
+    ? Promise.reject(new TypeError("unreachable")) : fetch(input, init));
+  const host = new DeviceConnection({ credentials: f.credentials, profileId: f.device.profileId, server: f.origin,
+    target: new URL("http://127.0.0.1:1"), basePath: "", registry: new RemoteRequestRegistry(), development: true });
+  cleanup.push(() => host.close());
+  const entry = "/workspace?device=" + f.device.id + "&profile=profile%3Atest";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await host.reload();
+    expect(host.workspaceUrl).toBe(domain + entry);
+    await expect.poll(() => host.online, { timeout: 5000 }).toBe(true);
+    expect(host.workspaceUrl).toBe(domain + entry);
+    expect(host.loginState.account?.origin).toBe(domain);
+  }
+  expect((await f.credentials.load()).credential).toMatchObject({ origin: f.origin, serviceOrigin: domain });
+  expect(await inspectDeviceRegistration(f.credentials, { development: true })).toMatchObject({ server: domain, valid: true });
+  // Explicitly selecting the already active relay must still change the service URL.
+  await changeDeviceServer(f.credentials, f.origin, { development: true });
+  await host.reload();
+  expect(host.workspaceUrl).toBe(f.origin + entry);
+}, 20_000);
+
+test("old v2 logins recover a trusted configured service on first verified connection only", async () => {
+  const f = await fixture(true), domain = f.origin.replace("127.0.0.1", "localhost");
+  const { serviceOrigin, ...old } = f.identity.credential;
+  expect(serviceOrigin).toBe(f.origin);
+  await fs.writeFile(f.credentials.filename, JSON.stringify(old));
+  const options = { credentials: f.credentials, profileId: f.device.profileId, target: new URL("http://127.0.0.1:1"),
+    basePath: "", registry: new RemoteRequestRegistry(), development: true };
+  expect(await inspectDeviceRegistration(f.credentials, { development: true, server: "https://another.example" }))
+    .toMatchObject({ valid: true, server: f.origin });
+  const host = new DeviceConnection({ ...options, server: domain });
+  cleanup.push(() => host.close());
+  await host.reload();
+  expect(host.loginState.account?.origin).toBe(domain);
+  await expect.poll(() => host.online, { timeout: 5000 }).toBe(true);
+  expect((await f.credentials.load()).credential).toEqual({ ...old, serviceOrigin: domain });
+  expect(await inspectDeviceRegistration(f.credentials, { development: true, server: f.origin }))
+    .toMatchObject({ valid: true, server: domain });
+}, 15_000);
+
 test("removing the IP keeps the same device online through a known domain, even after a server restart", async () => {
   const f = await fixture(true), alias = f.origin.replace("127.0.0.1", "localhost");
   await f.stop();
@@ -385,7 +429,7 @@ test("the CLI exposes account login and logout only for binding and unbinding", 
 }, 35_000);
 
 async function useLegacyLogin(f: Awaited<ReturnType<typeof fixture>>, origin = f.origin) {
-  const { server: _, ...record } = f.identity.credential;
+  const { server: _, serviceOrigin: _service, ...record } = f.identity.credential;
   const saved = JSON.stringify({ ...record, version: 1, origin });
   await fs.writeFile(f.credentials.filename, saved);
   return saved;
