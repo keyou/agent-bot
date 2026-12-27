@@ -1356,6 +1356,54 @@ describe("StateStore runtime metadata", () => {
     });
   });
 
+  test("repairs null parents for Workspace pages and metrics without a CLI graph read", async () => {
+    const store = new StateStore(":memory:");
+    stores.push(store);
+    const task = store.createSession({ localSessionId: "history", contextKey: "workspace:history", agentName: "traex", cwd: "/fixture", status: "ready" });
+    for (let i = 1; i <= 12; i++) {
+      const id = "turn-" + i;
+      store.saveTurnSnapshot(id, task.localSessionId, { turnId: id, status: "completed", startedAt: i * 1000, prompt: "Request " + i });
+      store.saveTurnParent(id, task.localSessionId, i === 1 || i === 5 ? undefined : "turn-" + (i - 1));
+    }
+    expect(store.workspaceTurnPage(task.localSessionId, "turn-12", undefined, 5)).toEqual({
+      ids: ["turn-12", "turn-11", "turn-10", "turn-9", "turn-8"], more: true, beforeMissing: false,
+    });
+    expect(store.refreshTaskMetrics(task, "turn-12").turnCount).toBe(12);
+    expect((await store.workspacePromptPage(task.localSessionId, "turn-12", undefined, () => false))?.turns).toHaveLength(12);
+    expect(store.workspaceTurnPage(task.localSessionId, "turn-12", "turn-5").ids).toEqual(["turn-4", "turn-3", "turn-2", "turn-1"]);
+  });
+
+  test.each(["root reset", "selected reset", "import boundary"])("keeps the %s boundary while repairing null parents", source => {
+    const store = new StateStore(":memory:");
+    stores.push(store);
+    const task = "boundary", now = Date.now();
+    for (const [id, at] of [["old-root", now - 3000], ["discarded", now - 2000]] as const) {
+      store.saveTurnSnapshot(id, task, { status: "completed", startedAt: at });
+      store.saveTurnParent(id, task, id === "discarded" ? "old-root" : undefined);
+    }
+    if (source !== "import boundary") store.audit("workspace:boundary", "session_reset_to_turn", {
+      localSessionId: task, resetTurnId: source === "root reset" ? null : "old-root", forkedRemoteSessionId: "new-thread",
+    });
+    store.saveTurnSnapshot("new", task, { status: "completed", startedAt: now + 1000 });
+    store.saveTurnParent("new", task);
+    if (source === "import boundary") store.setTaskMetadata(task, "workspace-app-parent", "new", "");
+    expect(store.workspaceTurnPage(task, "new").ids).toEqual(source === "selected reset" ? ["new", "old-root"] : ["new"]);
+    expect(store.getTurnSnapshot("discarded")).toBeDefined();
+  });
+
+  test("does not reconnect a root through its descendant when old timestamps sort after newer records", () => {
+    const store = new StateStore(":memory:");
+    stores.push(store);
+    store.saveTurnSnapshot("root", "task", { status: "completed", startedAt: 2000 });
+    store.saveTurnParent("root", "task");
+    store.saveTurnSnapshot("sibling", "task", { status: "completed", startedAt: 1000 });
+    store.saveTurnParent("sibling", "task", "root");
+    store.saveTurnSnapshot("current", "task", { status: "running", startedAt: 3000 });
+    store.saveTurnParent("current", "task", "root");
+    expect(store.workspaceTurnPage("task", "current").ids).toEqual(["current", "root"]);
+    expect(store.getTurnParent("root", "task")).toBeUndefined();
+  });
+
   test("repairs a missing parent recorded before crash recovery completed", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bot-state-"));
     tempDirectories.push(directory);

@@ -15,6 +15,8 @@ import { readTaskMessageActivity, type TaskMessageActivity } from "./TaskMessage
 import type { UpdateCheckSchedule, UpdateNotice } from "../updates/types.js";
 import type { ConversationTurn, PlanStep, RuntimeExecutionSettings, RuntimeSession } from "../runtime/types.js";
 import { previewToolHeading } from "../local-files/ToolCommandDisplay.js";
+import { workspaceToolImagePaths } from "../local-files/WorkspaceToolImages.js";
+import { dailyUsage, usageWindowStart, type UsageTurn } from "./WorkspaceUsage.js";
 
 export interface PendingProviderSettings {
   localSessionId: string;
@@ -164,7 +166,18 @@ export interface WorkspaceMessageMatch {
   excerpt: string;
 }
 
-type WorkspaceTurnNode = { owner: string; linked: string | null; parent: string | null; workspaceParent: string | null };
+type WorkspaceTurnNode = { owner: string; linked: string | null; parent: string | null; workspaceParent: string | null; notification: number };
+
+// Hide only structurally identified, finished notification turns; retain the stored records and branch links.
+const WORKSPACE_NOTIFICATION_TURN_SQL = `EXISTS (
+  SELECT 1 FROM turn_snapshots n INDEXED BY idx_workspace_notification_turn
+  WHERE n.turn_id = s.turn_id AND json_array_length(n.snapshot_json, '$.taskNotificationCard') > 0
+    AND json_extract(n.snapshot_json, '$.status') IN ('completed', 'failed', 'cancelled')
+    AND coalesce(json_extract(n.snapshot_json, '$.prompt'), '') = ''
+    AND coalesce(json_array_length(n.snapshot_json, '$.promptImagePaths'), 0) = 0
+    AND json_extract(n.snapshot_json, '$.promptRequestId') IS NULL
+    AND NOT EXISTS (SELECT 1 FROM json_each(n.snapshot_json, '$.activities') a WHERE json_extract(a.value, '$.kind') = 'user')
+    AND NOT EXISTS (SELECT 1 FROM execution_provenance e WHERE e.turn_id = n.turn_id AND e.local_session_id = n.local_session_id))`;
 type WorkspacePromptRow = {
   owner: string; startedAt: number | null; prompt: string | null; request: string | null;
   status: string; completedAt: number | null; durationMs: number | null;
@@ -358,6 +371,13 @@ interface TurnAttemptRow {
   updated_at: string;
 }
 
+export type DraftFeature = "suggestion" | "prediction";
+export type DraftMeasurement = { elapsedMs?: number; tokens?: number; receipt?: string };
+type DraftStats = {
+  executions: number; completed: number; elapsedMs: number; generated: number;
+  accepted: number; tokens: number; reported: number;
+};
+
 export class StateStore {
   readonly identity: ProfileIdentityStore;
   readonly approvals: ApprovalDecisionStore;
@@ -397,6 +417,8 @@ export class StateStore {
       const heading = previewToolHeading({ title: title ?? "", kind: kind ?? "工具", command: command ?? undefined }, "命令");
       return JSON.stringify({ ...heading, title: heading.title.slice(0, 240) });
     });
+    this.db.function("workspace_image_count", { deterministic: true },
+      (kind, status, imagePath, command) => workspaceToolImagePaths({ kind, status, imagePath, command }).length);
     this.db.pragma("journal_mode = WAL");
     for (const migration of migrations) {
       this.db.exec(migration);
@@ -475,7 +497,7 @@ export class StateStore {
 
   listPendingUpdateNotices(): UpdateNotice[] {
     const rows = this.db.prepare(`SELECT value_json FROM update_notices
-      WHERE status IN ('announcing', 'countdown', 'preparing', 'scheduled')`)
+      WHERE status IN ('announcing', 'countdown', 'preparing', 'scheduled', 'installing')`)
       .all() as Array<{ value_json: string }>;
     return rows.map((row) => JSON.parse(row.value_json) as UpdateNotice);
   }
@@ -1503,6 +1525,77 @@ export class StateStore {
       ON CONFLICT(owner_id, account_id) DO UPDATE SET show_subtitles = excluded.show_subtitles`).run(owner, account, Number(showSubtitles));
   }
 
+  private pendingUsage?: Promise<{ days: ReturnType<typeof dailyUsage> }>;
+
+  workspaceUsage() {
+    return this.pendingUsage ??= this.readWorkspaceUsage().finally(() => { this.pendingUsage = undefined; });
+  }
+
+  private async readWorkspaceUsage() {
+    const now = new Date();
+    const since = usageWindowStart(now).toISOString();
+    // Read the unique snapshots, not branch links or cumulative per-thread token counters.
+    const query = this.db.prepare(`SELECT s.rowid AS id,
+      json_extract(snapshot_json, '$.status') AS status,
+      json_extract(snapshot_json, '$.startedAt') AS startedAt,
+      json_extract(snapshot_json, '$.completedAt') AS completedAt,
+      json_extract(snapshot_json, '$.durationMs') AS durationMs,
+      coalesce(json_extract(snapshot_json, '$.totalTokensIncludingCache'),
+        json_extract(snapshot_json, '$.totalTokens') + coalesce(json_extract(snapshot_json, '$.cachedInputTokens'), 0)) AS tokens
+      FROM turn_snapshots s WHERE s.rowid > ? AND s.updated_at >= ?
+        AND json_extract(snapshot_json, '$.continuedToTurnId') IS NULL AND NOT ${WORKSPACE_NOTIFICATION_TURN_SQL}
+      ORDER BY s.rowid LIMIT 32`);
+    const turns: UsageTurn[] = [];
+    let cursor = 0;
+    for (;;) {
+      const rows = query.all(cursor, since) as (UsageTurn & { id: number })[];
+      turns.push(...rows);
+      if (rows.length < 32) break;
+      cursor = rows[rows.length - 1].id;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    return { days: dailyUsage(turns, now) };
+  }
+
+  workspaceDraftStats(owner: string) {
+    const rows = this.db.prepare(`SELECT feature, executions, completed, elapsed_ms AS elapsedMs,
+      generated, accepted, tokens, reported FROM workspace_draft_stats WHERE owner_id = ?`)
+      .all(owner) as (DraftStats & {feature: DraftFeature})[];
+    return Object.fromEntries(rows.map(({feature, ...values}) => [feature, values]));
+  }
+
+  recordWorkspaceDraft(owner: string, feature: DraftFeature, run: DraftMeasurement, slot?: string) {
+    this.db.transaction(() => {
+      this.db.prepare(`INSERT INTO workspace_draft_stats
+        (owner_id, feature, executions, completed, elapsed_ms, generated, tokens, reported)
+        VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+        ON CONFLICT(owner_id, feature) DO UPDATE SET executions = executions + 1,
+          completed = completed + excluded.completed, elapsed_ms = elapsed_ms + excluded.elapsed_ms,
+          generated = generated + excluded.generated, tokens = tokens + excluded.tokens,
+          reported = reported + excluded.reported`)
+        .run(owner, feature, Number(run.elapsedMs !== undefined), run.elapsedMs ?? 0,
+          Number(!!run.receipt), run.tokens ?? 0, Number(run.tokens !== undefined));
+      if (!run.receipt) return;
+      // Keep one receipt per saved suggestion. Inline completions are transient and have no task cache.
+      this.db.prepare(`INSERT INTO workspace_draft_receipts (id, owner_id, feature, slot) VALUES (?, ?, ?, ?)
+        ON CONFLICT(owner_id, feature, slot) DO UPDATE SET id = excluded.id`)
+        .run(run.receipt, owner, feature, slot ?? null);
+      if (!slot) this.db.prepare(`DELETE FROM workspace_draft_receipts
+        WHERE owner_id = ? AND feature = ? AND slot IS NULL AND rowid <= (
+          SELECT rowid FROM workspace_draft_receipts WHERE owner_id = ? AND feature = ? AND slot IS NULL
+          ORDER BY rowid DESC LIMIT 1 OFFSET 512)`).run(owner, feature, owner, feature);
+    })();
+  }
+
+  acceptWorkspaceDraft(owner: string, id: string) {
+    this.db.transaction(() => {
+      const receipt = this.db.prepare("DELETE FROM workspace_draft_receipts WHERE owner_id = ? AND id = ? RETURNING feature")
+        .get(owner, id) as {feature: DraftFeature} | undefined;
+      if (receipt) this.db.prepare(`UPDATE workspace_draft_stats SET accepted = accepted + 1
+        WHERE owner_id = ? AND feature = ?`).run(owner, receipt.feature);
+    })();
+  }
+
   workspaceSuggestionSettings(owner: string): unknown {
     const row = this.db.prepare("SELECT value_json FROM workspace_suggestion_settings WHERE owner_id = ?")
       .get(owner) as { value_json: string } | undefined;
@@ -1580,14 +1673,21 @@ export class StateStore {
     this.db.prepare("UPDATE workspace_requests SET posted = 1 WHERE id = ?").run(id);
   }
 
+  isWorkspaceNotificationTurn(turnId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT ${WORKSPACE_NOTIFICATION_TURN_SQL} FROM turn_snapshots s WHERE s.turn_id = ?`).pluck().get(turnId));
+  }
+
   workspaceTurnHead(task: SessionRecord): string | undefined {
-    if (task.lastTurnId && task.status !== "running" && task.status !== "starting"
-      && this.db.prepare("SELECT 1 FROM turn_snapshots WHERE turn_id = ?").get(task.lastTurnId)) return task.lastTurnId;
     if (!task.lastTurnId && task.remoteSessionId && this.isRootReset(task.localSessionId, task.remoteSessionId)) return undefined;
-    const row = this.db.prepare(`SELECT turn_id AS id FROM turn_snapshots
-      WHERE local_session_id = ? ORDER BY coalesce(json_extract(snapshot_json, '$.startedAt'), 0) DESC, updated_at DESC, rowid DESC LIMIT 1`)
-      .get(task.localSessionId) as { id: string } | undefined;
-    return row?.id ?? this.findForkSourceTurnId(task.localSessionId);
+    let head = task.lastTurnId && task.status !== "running" && task.status !== "starting"
+      && this.db.prepare("SELECT 1 FROM turn_snapshots WHERE turn_id = ?").get(task.lastTurnId) ? task.lastTurnId : undefined;
+    if (!head) {
+      const row = this.db.prepare(`SELECT turn_id AS id FROM turn_snapshots
+        WHERE local_session_id = ? ORDER BY coalesce(json_extract(snapshot_json, '$.startedAt'), 0) DESC, updated_at DESC, rowid DESC LIMIT 1`)
+        .get(task.localSessionId) as { id: string } | undefined;
+      head = row?.id ?? this.findForkSourceTurnId(task.localSessionId);
+    }
+    return this.workspaceTurnChain(task.localSessionId, head).next().value;
   }
 
   private isRootReset(task: string, remote: string): boolean {
@@ -1821,6 +1921,7 @@ export class StateStore {
         previousHead: string | null; legacy: number; previousRemote: string | null; reverted: number | null }>;
     if (!resets.length) return [];
     const claimed = new Set(this.workspaceTurnChain(localSessionId, head));
+    const notification = this.db.prepare(`SELECT ${WORKSPACE_NOTIFICATION_TURN_SQL} FROM turn_snapshots s WHERE s.turn_id = ?`).pluck();
     // Shared snapshots use the importing task's links, just as in workspaceTurnChain.
     const parent = this.db.prepare(`SELECT coalesce(w.value, p.parent_turn_id) FROM turn_snapshots s
       LEFT JOIN task_metadata w ON w.local_session_id = @task AND w.kind = 'workspace-app-parent' AND w.key = s.turn_id
@@ -1849,7 +1950,7 @@ export class StateStore {
       while (id && id !== anchor && !claimed.has(id) && !seen.has(id)) {
         const next = parent.get({ task: localSessionId, turn: id }) as string | null | undefined;
         if (next === undefined) break;
-        ids.push(id);
+        if (!notification.get(id)) ids.push(id);
         seen.add(id);
         id = next;
       }
@@ -1898,7 +1999,7 @@ export class StateStore {
 
   private *workspaceTurnChain(localSessionId: string, head: string | undefined, shared?: Map<string, WorkspaceTurnNode>): IterableIterator<string> {
     const read = this.db.prepare(`SELECT s.local_session_id AS owner, p.turn_id AS linked,
-        p.parent_turn_id AS parent, w.value AS workspaceParent
+        p.parent_turn_id AS parent, w.value AS workspaceParent, (${WORKSPACE_NOTIFICATION_TURN_SQL}) AS notification
       FROM turn_snapshots s LEFT JOIN turn_parent_links p ON p.turn_id = s.turn_id
       LEFT JOIN task_metadata w ON w.local_session_id = ? AND w.kind = 'workspace-app-parent' AND w.key = s.turn_id
       WHERE s.turn_id = ?`);
@@ -1909,13 +2010,13 @@ export class StateStore {
       let node = shared?.get(id) ?? read.get(localSessionId, id) as WorkspaceTurnNode | undefined;
       if (!node || seen.size === 1 && node.owner !== localSessionId
         && node.workspaceParent === null && !this.hasTaskHistoryTurn(localSessionId, id)) break;
-      if (node.workspaceParent === null && !node.linked && !backfilled.has(node.owner)) {
-        this.backfillTurnParents(node.owner);
+      if (node.workspaceParent === null && (!node.linked || !node.parent) && !backfilled.has(node.owner)) {
+        this.backfillTurnParents(node.owner, node.linked ? id : undefined);
         backfilled.add(node.owner);
         node = read.get(localSessionId, id) as WorkspaceTurnNode;
       }
       if (node.linked && node.workspaceParent === null) shared?.set(id, node);
-      yield id;
+      if (!node.notification) yield id;
       if (node.workspaceParent !== null) {
         id = node.workspaceParent || undefined;
         continue;
@@ -1952,12 +2053,15 @@ export class StateStore {
       json_extract(snapshot_json, '$.continuedToTurnId') AS continuedToTurnId,
       coalesce(json_extract(snapshot_json, '$.activitiesTruncated'), 0) AS compact,
       (SELECT json_group_array(json_object('kind', kind, 'id', id, 'text', body, 'images', json(images),
-          'heading', json(heading), 'toolKind', toolKind, 'spawnedThreads', json(spawnedThreads), 'status', status, 'startedAt', activityStart, 'completedAt', toolEnd) ORDER BY ordinal) FROM (
+          'heading', json(heading), 'toolKind', toolKind, 'imageCount', imageCount, 'spawnedThreads', json(spawnedThreads), 'status', status, 'startedAt', activityStart, 'completedAt', toolEnd) ORDER BY ordinal) FROM (
         SELECT key AS ordinal, json_extract(value, '$.kind') AS kind, json_extract(value, '$.id') AS id,
           json_extract(value, '$.text') AS body, value -> '$.localImagePaths' AS images,
           CASE WHEN json_extract(value, '$.kind') = 'tool' THEN workspace_tool_heading(json_extract(value, '$.tool.title'),
             json_extract(value, '$.tool.kind'), json_extract(value, '$.tool.command')) END AS heading,
           json_extract(value, '$.tool.kind') AS toolKind, json_extract(value, '$.tool.status') AS status,
+          CASE WHEN json_extract(value, '$.tool.kind') IN ('image_view','image_generation','command')
+            THEN workspace_image_count(json_extract(value, '$.tool.kind'), json_extract(value, '$.tool.status'),
+              json_extract(value, '$.tool.imagePath'), json_extract(value, '$.tool.command')) END AS imageCount,
           json_extract(value, '$.tool.spawnedThreads') AS spawnedThreads,
           coalesce(json_extract(value, '$.tool.startedAt'), json_extract(value, '$.startedAt')) AS activityStart,
           json_extract(value, '$.tool.completedAt') AS toolEnd
@@ -2491,7 +2595,7 @@ export class StateStore {
     return row?.parent_turn_id;
   }
 
-  private backfillTurnParents(localSessionId: string): void {
+  private backfillTurnParents(localSessionId: string, missingParentTurnId?: string): void {
     const turns = this.db.prepare(`
       SELECT
         turn_id,
@@ -2504,9 +2608,9 @@ export class StateStore {
       FROM turn_snapshots
       WHERE local_session_id = ?
         AND json_extract(snapshot_json, '$.status') = 'completed'
-      ORDER BY started_at ASC, updated_at ASC
+      ORDER BY started_at ASC, updated_at ASC, rowid ASC
     `).all(localSessionId) as Array<{ turn_id: string; started_at: number }>;
-    if (turns.length === 0) return;
+    if (turns.length === 0 || turns[0]!.turn_id === missingParentTurnId) return;
 
     const resets = (this.db.prepare(`
       SELECT payload_json, created_at
@@ -2535,6 +2639,13 @@ export class StateStore {
         parent_turn_id = excluded.parent_turn_id
       WHERE turn_parent_links.parent_turn_id IS NULL
         AND excluded.parent_turn_id IS NOT NULL
+        AND NOT EXISTS (
+          WITH RECURSIVE ancestors(id) AS (
+            SELECT excluded.parent_turn_id UNION
+            SELECT p.parent_turn_id FROM turn_parent_links p JOIN ancestors a ON p.turn_id = a.id
+            WHERE p.parent_turn_id IS NOT NULL
+          ) SELECT 1 FROM ancestors WHERE id = excluded.turn_id
+        )
     `);
     const backfill = this.db.transaction(() => {
       for (const turn of turns) {

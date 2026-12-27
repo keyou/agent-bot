@@ -51,8 +51,9 @@ export class ScheduledTaskStore {
     }
     if (!spec.prompt) {
       const attachments = upload?.attachments;
-      if (!attachments || (!attachments.images.length && !attachments.files.length && !attachments.quotes?.length)) throw new Error("请输入 Prompt 或添加附件。");
-      spec.prompt = promptQuoteInstruction(attachments.quotes) || defaultResourcePromptFromCounts(attachments.images.length, attachments.files.length);
+      if (!attachments || (!attachments.images.length && !attachments.files.length && !attachments.quotes?.length && !attachments.skills?.length)) throw new Error("请输入 Prompt 或添加附件。");
+      spec.prompt = promptQuoteInstruction(attachments.quotes) || (attachments.images.length || attachments.files.length
+        ? defaultResourcePromptFromCounts(attachments.images.length, attachments.files.length) : "");
     }
     const nextRunAt = nextScheduleTime(spec, now);
     if (nextRunAt === undefined) throw new Error("执行时间必须在将来。");
@@ -224,7 +225,8 @@ export class ScheduledTaskStore {
       const job = this.require(id, revision);
       if (!spec.prompt) {
         if (!job.attachments) throw new Error("请输入 Prompt 或添加附件。");
-        spec.prompt = promptQuoteInstruction(job.attachments.quotes) || defaultResourcePromptFromCounts(job.attachments.images.length, job.attachments.files.length);
+        spec.prompt = promptQuoteInstruction(job.attachments.quotes) || (job.attachments.images.length || job.attachments.files.length
+          ? defaultResourcePromptFromCounts(job.attachments.images.length, job.attachments.files.length) : "");
       }
       const status = job.status === "paused" ? "paused" : "enabled";
       this.cancelPending(id, "计划已编辑，已取消按旧设置排队的运行。");

@@ -349,10 +349,35 @@ export const migrations = [
     owner_id TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
   );`,
+  `CREATE TABLE IF NOT EXISTS workspace_draft_stats (
+    owner_id TEXT NOT NULL,
+    feature TEXT NOT NULL,
+    executions INTEGER NOT NULL,
+    completed INTEGER NOT NULL,
+    elapsed_ms INTEGER NOT NULL,
+    generated INTEGER NOT NULL,
+    accepted INTEGER NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL,
+    reported INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, feature)
+  );`,
+  `CREATE TABLE IF NOT EXISTS workspace_draft_receipts (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    feature TEXT NOT NULL,
+    slot TEXT,
+    UNIQUE(owner_id, feature, slot)
+  );`,
   `CREATE TABLE IF NOT EXISTS workspace_task_list_settings (
     owner_id TEXT NOT NULL,
     account_id TEXT NOT NULL,
     show_subtitles INTEGER NOT NULL,
     PRIMARY KEY (owner_id, account_id)
   );`,
+  `CREATE INDEX IF NOT EXISTS idx_workspace_notification_turn ON turn_snapshots(turn_id)
+    WHERE json_array_length(snapshot_json, '$.taskNotificationCard') > 0;
+  CREATE INDEX IF NOT EXISTS idx_turn_parent_backfill ON turn_snapshots(local_session_id,
+    coalesce(json_extract(snapshot_json, '$.startedAt'), json_extract(snapshot_json, '$.completedAt'),
+      cast(strftime('%s', updated_at) AS INTEGER) * 1000, 0), updated_at, turn_id)
+    WHERE json_extract(snapshot_json, '$.status') = 'completed';`,
 ] as const;
