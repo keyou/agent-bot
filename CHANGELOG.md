@@ -6,6 +6,47 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 中文
+
+- 从工作台检查和安装更新，等任务结束后再重启，无需连接飞书。
+- 点击头像，在本机和在线模式之间切换，继续当前任务。
+- 在工作台按天查看所有任务的使用时长、对话轮数和 Token 消耗。
+- 在工作台设置中选择哪些设备可以直连这台电脑。
+- 把工作台安装到桌面，下次直接打开。
+
+### English
+
+- Update from Workspace without Feishu. Agent Bot waits for your tasks to finish before restarting.
+- Switch between local and online access from your avatar without losing your place.
+- See daily run time, conversation turns and tokens across tasks in Workspace.
+- Choose which devices can connect directly to this computer in Workspace settings.
+- Install Workspace on your home screen for quick access.
+
+### Technical
+
+- Offer installation from Workspace at most weekly per browser site. Stop after installation, explicit dismissal or cancelling the browser's install dialog.
+
+- Keep the registered service address for online Workspace and account links when the device reconnects through a different endpoint.
+
+- Switch between local and online access to the same task in the Workspace account menu. Right-click the avatar to focus the switch. Unavailable modes explain why on hover.
+
+- Default new Workspace listeners to `127.0.0.1` with `allowFrom: all`. Edit direct access in local Workspace settings or Feishu `/setting` without widening existing LAN configurations on upgrade.
+
+- Insert selected Workspace skills as `$name` or `@name` references at the message cursor instead of attachment cards, preserving the typed prefix; preserve structured references when restoring drafts or copying/pasting selected text, and deselect skills when their inline references are deleted.
+
+- Fix Workspace skill-file previews passing signed URLs as filesystem paths; open both project and user-installed skills through the existing local-file preview flow.
+
+- Keep early TraeX usage, compaction, plan and retry events from adopting post-completion notification turns; ignore notification snapshots without replacing the requested turn's result. Hide saved, finished notification-only turns in Workspace without deleting records.
+- Repair missing legacy parent links when Workspace reads history so its timeline, directory and turn count do not stop early; preserve Reset, Fork and imported-history boundaries.
+
+- Add a built-in AgentBot option for Workspace suggestions and inline prediction. Configure Responses API providers in the active profile and select a model and reasoning effort for each feature independently.
+
+- Select installed Codex and TraeX skills from the Workspace composer with `$`, `@`, `/skills` or the attachment menu. Preserve structured references through drafts, copy/paste, queues, schedules and edited prompts, and validate them against the current execution device and project.
+- Add Workspace composer commands for skills, model, thinking, permissions, new tasks, forks, queues and help, with keyboard/mobile selection and IME-safe completion. Unknown commands require an explicit plain-text send; `/stop` and `/status` are not included.
+
+- Workspace settings show separate device totals for next-step suggestions and inline predictions: model calls, acceptance rate, average generation time and non-cached tokens.
+- Space now accepts an inline prediction immediately. Press it again within 300 ms to type a single space instead.
+
 ## [0.1.29-alpha.11] - 2026-12-25
 
 - `agentbot task file` now returns the Feishu message ID and supports `--json`. After a Workspace turn, it sends only to a single unambiguous Feishu binding and no longer reports success without a receipt.

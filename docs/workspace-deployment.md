@@ -14,7 +14,7 @@ Browsers and operating systems can cache icons in existing shortcuts. After depl
 
 Install, then run `agentbot init --skip-feishu` to initialize and start the host. Use `agentbot server start` after a later stop. Feishu is optional; omit both application credentials to disable it. Partial credentials fail validation. The default fileViewer.host is 127.0.0.1. The agentbot server status output includes the local Workspace URL; the saved port is under the Profile data directory, file-viewer/port. A Profile has a persistent profile:UUID owner independent of Feishu identity.
 
-Account-free direct access is controlled separately from the listener address. The physical socket peer must match `fileViewer.directAccess.allowFrom`, which defaults to `["127.0.0.0/8", "::1/128"]` when omitted. Literal IPs and IPv4/IPv6 CIDRs are accepted; an empty list disables direct access. All Workspace task, file, event and terminal operations share this policy. To explicitly allow every IPv4 client:
+Account-free direct access is controlled separately from the listener address. The physical socket peer must match `fileViewer.directAccess.allowFrom`, which defaults to `all` (both IP families) with the default loopback listener. An existing explicit list stays in effect. For backward compatibility, other listeners with no list still only trust loopback clients. Literal IPs and IPv4/IPv6 CIDRs are accepted; an empty list disables direct access. All Workspace task, file, event and terminal operations share this policy. Use Workspace settings (direct or online) or Feishu `/setting` → 高级 to change the listener and allowed sources. To permit loopback and a trusted subnet:
 
 ```yaml
 fileViewer:
@@ -22,10 +22,10 @@ fileViewer:
   host: "0.0.0.0"
   port: 0
   directAccess:
-    allowFrom: ["0.0.0.0/0"]
+    allowFrom: ["127.0.0.0/8", "::1/128", "192.168.1.0/24"]
 ```
 
-Use a narrower range such as `192.168.1.0/24` to trust only that network. `0.0.0.0` by itself is one address; `/0` is the IPv4 wildcard. IPv6 is separate. Host, Origin, physical socket address and forwarded-header checks remain mandatory, even with the wildcard. A reverse proxy cannot assert direct trust through headers. Cloud requests always require account/device authorization. Signed read-only file links retain their existing bearer-link semantics. Build source changes and use `agentbot server restart --reason "Update direct access policy"` to activate YAML changes safely.
+On a non-loopback listener, `all` grants every reachable client account-free access to files, terminals, software updates and direct access settings. `0.0.0.0` by itself is one address; `/0` is the IPv4 wildcard. IPv6 is separate. Host, Origin, physical socket address and forwarded-header checks remain mandatory, even with the wildcard. A reverse proxy cannot assert direct trust through headers. Cloud requests always require account/device authorization. Signed read-only file links retain their existing bearer-link semantics. Build source changes and use `agentbot server restart --reason "Update direct access policy"` to activate YAML changes safely.
 
 The old terminal.password setting is ignored and removed from editable settings. No shared password can grant remote access. Existing Profile YAML and SQLite data remain readable. Back up the entire Profile before upgrading; stop the service or use SQLite's backup mechanism to obtain a consistent database copy, including WAL state.
 

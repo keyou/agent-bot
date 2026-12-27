@@ -4,7 +4,11 @@ Guidance for agents working in this repository.
 
 ## Project Overview
 
-Agent Bot is a Feishu-first bridge to local App Server agents such as Codex and TraeX, plus compatible ACP agents, with a console entry point for local testing. The runtime is a Node.js 22+ TypeScript application using ESM, strict TypeScript, Vitest, SQLite persistence, and YAML configuration.
+Agent Bot connects Workspace, Feishu and the console to local App Server agents such as Codex and TraeX, plus compatible ACP agents. The runtime is a Node.js 22+ TypeScript application using ESM, strict TypeScript, Vitest, SQLite persistence, and YAML configuration.
+
+Architecture rule: AgentBot's core capabilities must work without Feishu. Feishu is one optional interaction channel. Keep business state and lifecycle decisions in the application layer. Workspace must be usable and updatable without a bot, owner open ID, or confirmed card delivery. Test changes to core flows with Feishu disabled and with failed notification delivery.
+
+Workspace authorization belongs at the device entry point. Once a Workspace session is valid, expose the same device features, settings, updates and event streams for loopback, allowed direct clients and authenticated online connections. Do not add per-feature address or account checks. Preserve session expiry, origin, CSRF, input and revision validation.
 
 Primary user-facing behavior is documented in `README.md`. Keep that document in sync when changing commands, message routing, Feishu card behavior, task/session semantics, restart behavior, configuration, or install/start instructions.
 
@@ -45,6 +49,8 @@ npm run package:smoke
 Release preparation requires a clean worktree. `npm run release` prepares the next Alpha by default. `npm run release:stable` can promote the current Alpha directly even when `Unreleased` is empty; when starting from an existing stable version, it still requires non-empty `Unreleased` notes before preparing the next stable patch.
 
 Only publish the client package (`@keyou007/agent-bot`) to npm, for both Alpha and stable releases. Never publish the server package (`@keyou007/agent-bot-server`) to npm. Keep it as a separate build and deployment artifact.
+
+In `CHANGELOG.md` put matching `### 中文` and `### English` highlights in Unreleased, most important first. Write at most five short bullets per language, one user-visible benefit per line, not implementation details. Keep developer notes under `### Technical`. Workspace and Feishu share these highlights.
 
 Run focused tests, typecheck, and package smoke before pushing a release. Run the full suite locally for broad runtime changes, reusing passing results for the same code rather than repeating the suite for release metadata. CI runs exactly ten core tests per platform (`npm run test:core`, one worker) and checks the package in parallel. Publish the same tested client tarball to npm and GitHub Releases. Target five minutes from push to upload and GitHub Release, excluding external runner queues and registry propagation. Report upload and public registry availability separately. Confirm the intended dist-tag and tarball before claiming the version is installable via npm.
 
@@ -91,7 +97,7 @@ When changing runtime behavior, run the focused Vitest file(s) first, then run `
 
 ## Feishu And Presentation Behavior
 
-- Feishu is the primary interface. Avoid changes that create extra progress cards or duplicate final messages.
+- Within the Feishu adapter, avoid changes that create extra progress cards or duplicate final messages.
 - Each turn should have one progress card that is updated in place, followed by a separate final Markdown reply.
 - Preserve card throttling behavior unless intentionally changing UX: normal updates are throttled, critical status updates may refresh faster.
 - Slash-prefixed messages are commands. Unknown slash commands must not fall through to the model.

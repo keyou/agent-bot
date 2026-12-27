@@ -6,6 +6,10 @@ This document covers deployment, configuration, runtime behavior, persistence, a
 
 ## Runtime Architecture
 
+**Architecture rule: AgentBot's core capabilities must work independently of Feishu. Feishu is one optional interaction channel.** The application owns state and lifecycle decisions. Workspace must operate, check for updates, install and restart safely without a bot, owner open ID, live Feishu connection or successful notification. Channel-specific authorization and delivery guarantees stay with that channel. Test core flows with Feishu disabled and with failed notifications.
+
+**Authorize access at the Workspace device boundary.** Direct connections require an allowed physical client address. Online connections require an authorized account, device and Profile. All valid sessions on the same device share its settings, updates and progress streams, without another account, loopback or transport check per feature. Keep session expiry, origin, CSRF, input and configuration revision checks.
+
 The application layer owns Profile identity, durable approvals and turn-state persistence independently of the Feishu presentation adapter. web/ and src/rendering/ own browser views; src/protocol/ defines raw documents and transport contracts; src/cloud/ owns account/session/device authorization; src/connection/ connects an outbound local device to relay/WebRTC. Rsbuild emits dist/web for either deployment. See [deployment architecture](workspace-deployment.md).
 
 Agent Bot is a Node.js 22+ ESM TypeScript application built around these components:
@@ -264,7 +268,7 @@ Git runs without a shell or visible Windows console, with literal single-file pa
 
 ## Interactive browser terminal
 
-Terminal uses the same physical-client IP/CIDR policy as Workspace (`fileViewer.directAccess.allowFrom`, loopback by default), or a scoped cloud account/device/Profile session. terminal.password is retired; forwarding headers cannot confer direct trust. Page, HTTP and socket access all require authorization; embedded terminals also bind the current Workspace grant. Links locate a command, directory or running Shell without granting execution by themselves.
+Terminal uses the same physical-client IP/CIDR policy as Workspace (`fileViewer.directAccess.allowFrom: all` with a loopback-only listener by default), or a scoped cloud account/device/Profile session. terminal.password is retired; forwarding headers cannot confer direct trust. Page, HTTP and socket access all require authorization; embedded terminals also bind the current Workspace grant. Links locate a command, directory or running Shell without granting execution by themselves.
 
 Browser xterm uses the Client SDK over WebSocket or explicitly framed WebRTC messages. Only authorized attachment creates a PTY. cwd, original command and management-card routing come from server records. Input is never automatically replayed. Refresh restores the original session/output while suppressing historical terminal-query responses. Independent thirty-minute background-idle/disconnect and eight-hour absolute limits remain. Safe restart waits for active commands; prior PTYs do not survive service restart. Set terminal.enabled: false to disable.
 

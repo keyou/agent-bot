@@ -6,6 +6,10 @@
 
 ## 运行架构
 
+**架构约束：AgentBot 的核心能力必须能够脱离飞书独立运行，飞书只是其中一个交互渠道。** 业务状态和生命周期由应用层管理，工作台可独立使用、检查更新、安装和安全重启。未配置飞书、未绑定私聊用户、飞书离线或通知投递失败，都不能阻断这些操作。渠道专属的授权和投递保证仅作用于该渠道。核心流程须覆盖未启用飞书和通知失败的测试场景。
+
+**工作台只在入口做设备访问授权。** 直连校验真实来源地址和允许列表，在线连接校验账号、设备与 Profile。进入同一设备后，所有有效会话都可操作该设备提供的功能，包括直连设置、软件更新和进度订阅。功能内部不再按回环地址、连接方式或账号做第二次授权。仍需校验会话有效期、请求来源、CSRF、输入和配置版本。
+
 应用层独立管理 Profile 身份、持久化审批与 Turn 状态；飞书适配器负责卡片及投递账本。web/ 与 src/rendering/ 负责浏览器视图，src/protocol/ 定义原始数据及传输协议，src/cloud/ 管理账号/会话/设备授权，src/connection/ 负责本机主动连接中继与 WebRTC。Rsbuild 产出的 dist/web 同时用于本机与云端。详见[部署架构](workspace-deployment.md)。
 
 Agent Bot 是基于 Node.js 22+、ESM 和 TypeScript 的应用，主要组件如下：
@@ -264,7 +268,7 @@ Git 不经过 Shell，Windows 隐藏控制台，使用单文件 literal pathspec
 
 ## 交互式网页终端
 
-终端与 Workspace 共用 `fileViewer.directAccess.allowFrom` 物理客户端 IP/CIDR 策略，默认仅允许回环地址；云端连接使用账号/设备/Profile 会话授权。terminal.password 不再读取；代理头不能赋予直连信任。页面、HTTP 请求和 socket 均经过授权，内嵌终端还绑定当前 Workspace grant；链接只定位命令、工作目录或运行中的 Shell。
+终端与 Workspace 共用 `fileViewer.directAccess.allowFrom` 物理客户端 IP/CIDR 策略，默认监听 `127.0.0.1`，来源设置为 `all`；云端连接使用账号/设备/Profile 会话授权。terminal.password 不再读取；代理头不能赋予直连信任。页面、HTTP 请求和 socket 均经过授权，内嵌终端还绑定当前 Workspace grant；链接只定位命令、工作目录或运行中的 Shell。
 
 浏览器 xterm 通过 Client SDK 使用 WebSocket 或 WebRTC 中的显式消息帧，只有授权连接才能启动 PTY。cwd、命令来源和管理卡路由来自服务端记录。输入绝不自动重放；刷新恢复原会话及输出，历史输出恢复期间禁止终端查询回写。后台空闲/断线各 30 分钟、绝对八小时的限制保留。安全重启等待活动命令，服务重启后旧 PTY 不可恢复。设置 terminal.enabled: false 可禁用。
 
