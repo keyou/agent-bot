@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.12] - 2026-12-27
+
 ### 中文
 
 - 从工作台检查和安装更新，等任务结束后再重启，无需连接飞书。
