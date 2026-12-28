@@ -7,7 +7,6 @@ import { IpAllowList, defaultAllowFrom } from "../utils/IpAllowList.js";
 import { TurnPreviewProjection, type TurnPreviewJournal } from "../state/TurnPreviewJournal.js";
 import type { WorkspaceDocument, MarkdownDocument, MediaDocument, ViewerDocument, DirectoryDocument } from "../protocol/WorkspaceContent.js";
 import { RemoteRequestRegistry, remoteWorkspacePrincipal } from "../connection/RemoteRequestRegistry.js";
-import { WORKSPACE_LOOPBACK_CHECK } from "../protocol/WorkspaceContract.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -186,6 +185,17 @@ export class LocalFileViewerServer {
   private workspaceAppBase?: string;
 
   enableWorkspaceApp(base: string): void { this.workspaceAppBase = base; }
+
+  async verifyWorkspacePage(): Promise<void> {
+    const bound = this.server?.address();
+    if (!bound || typeof bound === "string" || !this.workspaceAppBase) throw new Error("Workspace is not listening.");
+    const url = new URL(`http://${urlHost(bound.address)}:${bound.port}`);
+    url.pathname = this.workspaceAppBase;
+    const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(5_000) });
+    if (!response.ok || !(await response.text()).includes("workspace-bootstrap")) {
+      throw new Error(`Workspace recovery probe failed: HTTP ${response.status}.`);
+    }
+  }
 
   loopbackWorkspace(): URL | undefined {
     const bound = this.server?.address();
@@ -456,8 +466,7 @@ export class LocalFileViewerServer {
       return;
     }
     const scoped = route === "/workspace" && (params.has("scope") || params.has("api"));
-    const service = requestUrl.pathname === WORKSPACE_LOOPBACK_CHECK && this.workspaceAppBase
-      ? this.services.get(this.workspaceAppBase) : scoped ? undefined : this.serviceFor(requestUrl);
+    const service = scoped ? undefined : this.serviceFor(requestUrl);
     if (service) { service.handleRequest(request, response); return; }
     if (request.method !== "GET" && request.method !== "HEAD") {
       response.setHeader("Allow", "GET, HEAD");

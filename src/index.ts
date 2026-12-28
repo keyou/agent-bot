@@ -1,3 +1,4 @@
+import { agentCapabilities } from "./runtime/AgentCapabilities.js";
 import { TurnStateService } from "./application/TurnStateService.js";
 import type { ConnectorLifecycle } from "./application/ConnectorLifecycle.js";
 import { DeviceConnection } from "./connection/DeviceConnection.js";
@@ -5,6 +6,7 @@ import { cloudServerOrigin } from "./config/connection.js";
 import { DeviceCredentialStore } from "./connection/DeviceCredentialStore.js";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { TerminalServer } from "./terminal/TerminalServer.js";
 import { sendTerminalAuthorization } from "./terminal/TerminalCards.js";
@@ -44,12 +46,13 @@ import { ManualUpdateController } from "./updates/ManualUpdateController.js";
 import { DailyUpdateMonitor } from "./updates/DailyUpdateMonitor.js";
 import { TaskScheduler } from "./scheduling/TaskScheduler.js";
 import { latestClientVersion, readHighlights, readPublishedReleases } from "./updates/PublishedRelease.js";
-import { checkAutomaticUpdateSupport, prepareAutomaticUpdate, prepareSelectedUpdate } from "./updates/AutomaticUpdatePreparer.js";
+import { checkAutomaticUpdateSupport, prepareAutomaticUpdate, prepareSelectedUpdate, recheckPreparedUpdate } from "./updates/AutomaticUpdatePreparer.js";
 import { startupAgents, StartupNotifier } from "./startup/StartupNotifier.js";
 import { SessionMetadataHydrator } from "./startup/SessionMetadataHydrator.js";
 import { createFeishuLifecycle } from "./startup/startFeishu.js";
+import { migrateWorkspaceSettings } from "./startup/migrateWorkspaceSettings.js";
 import { STOP_EXIT_CODE } from "./supervision/restartPolicy.js";
-import { readSelfUpdateRecoveryAttemptIds, SELF_UPDATE_RECOVERY_ATTEMPTS_ENV } from "./cli/SelfUpdateRunner.js";
+import { readSelfUpdateRecoveryAttemptIds, ROLLBACK_VERSION_ENV, SELF_UPDATE_RECOVERY_ATTEMPTS_ENV } from "./cli/SelfUpdateRunner.js";
 import {
   RESTART_GROUP_CONTEXTS_ENV,
   RESTART_NOTIFICATION_TARGETS_ENV,
@@ -70,21 +73,29 @@ import {
   prepareCrashReportDirectory,
   resolveSupervisorDiagnosticsPaths,
 } from "./supervision/SupervisorDiagnostics.js";
-import { refreshedSystemEnvironment } from "./supervision/systemEnvironment.js";
+import { refreshedSystemEnvironment, refreshUpdateEnvironment } from "./supervision/systemEnvironment.js";
 import {
   assertSelfUpdatePlanPath,
   finalizeSelfUpdatePlan,
   launchSelfUpdateRunner,
   readPendingSelfUpdate,
+  runningSelfUpdate,
+  waitForUpdateCommit,
   releaseSelfUpdatePlan,
   readSelfUpdatePlan,
 } from "./cli/SelfUpdater.js";
 
 const processStartedAt = new Date();
 const agentBotVersion = readPackageVersion();
+const verifyingUpdate = runningSelfUpdate(agentBotVersion);
 const updateRecoveryAttemptIds = readSelfUpdateRecoveryAttemptIds(process.env[SELF_UPDATE_RECOVERY_ATTEMPTS_ENV]);
 delete process.env[SELF_UPDATE_RECOVERY_ATTEMPTS_ENV];
 const supervised = process.env.AGENT_BOT_SUPERVISED === "1";
+const recoveryPlan = supervised && !verifyingUpdate && process.env[ROLLBACK_VERSION_ENV] === agentBotVersion
+  ? runningSelfUpdate(agentBotVersion, undefined, agentBotHome(), true) : undefined;
+delete process.env[ROLLBACK_VERSION_ENV];
+const updatePlan = verifyingUpdate ?? recoveryPlan;
+const previousWorkspace = updatePlan?.workspace;
 const startupReason = process.env.AGENT_BOT_RESTART_REASON?.trim()
   || (supervised ? "Supervisor 启动" : "直接启动");
 const restartNotificationTargets = mergeRestartNotificationTargets(
@@ -93,6 +104,9 @@ const restartNotificationTargets = mergeRestartNotificationTargets(
     .map((contextKey) => ({ contextKey })),
 );
 const consoleOnly = process.env.AGENT_BOT_CONSOLE_ONLY === "1";
+// Do not pass values loaded from .env as shell overrides to the next process.
+// In particular, the initial empty bot credentials must not shadow a later setup.
+const launchEnvironment = { ...process.env };
 const config = loadConfig();
 const transport = consoleOnly ? "console" : requireServerFeishuTransport(config.feishu);
 const logger = createLogger(config);
@@ -106,11 +120,12 @@ let terminalServer: TerminalServer | undefined;
 let deviceConnection: DeviceConnection | undefined;
 const shellCommandJobs = new ShellCommandJobManager(path.join(path.dirname(config.storage.sqlitePath), "command-jobs"));
 let loadTurnDetails: ((turnId: string) => Promise<unknown>) | undefined;
-if (config.fileViewer.enabled) {
+async function startFileViewer(): Promise<void> {
+  if (!config.fileViewer.enabled) return;
   const viewer = new LocalFileViewerServer({
     cloudServer: cloudServerOrigin(config.connection?.server, config.connection?.development),
     host: config.fileViewer.host,
-    port: config.fileViewer.port,
+    port: config.fileViewer.port || previousWorkspace?.port || 0,
     directAccess: config.fileViewer.directAccess,
     publicBaseUrl: config.fileViewer.publicBaseUrl,
     stateDirectory: path.join(path.dirname(config.storage.sqlitePath), "file-viewer"),
@@ -123,7 +138,21 @@ if (config.fileViewer.enabled) {
     loadTurnSnapshot: (turnId) => loadTurnDetails?.(turnId) ?? Promise.resolve(store.getTurnSnapshot(turnId)),
   });
   try {
-    const address = await viewer.start();
+    // Do not silently switch a remote user's saved URL to another random port.
+    const deadline = Date.now() + 45_000;
+    const listen = async () => {
+      for (;;) {
+        try { return await viewer.start(); }
+        catch (error) {
+          if (shuttingDown || !previousWorkspace || Date.now() >= deadline ||
+              !["EADDRINUSE", "EADDRNOTAVAIL"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+          await delay(1_000);
+          if (shuttingDown) return;
+        }
+      }
+    };
+    const address = await listen();
+    if (shuttingDown) return viewer.close();
     localFileViewer = viewer;
     logger.info(address, "Local file viewer started.");
   } catch (error) {
@@ -133,6 +162,7 @@ if (config.fileViewer.enabled) {
 
 const configuredConfigPath = process.env.AGENT_BOT_CONFIG?.trim();
 const activeConfigPath = configuredConfigPath ? resolveUserPath(configuredConfigPath) : defaultConfigPath();
+const updateProfile = { home: agentBotHome(), configPath: activeConfigPath, environment: launchEnvironment };
 const agentEnvironmentContext: AgentEnvironmentContext = {
   profilePath: agentBotHome(),
   configPath: activeConfigPath,
@@ -153,6 +183,9 @@ let safeRestartNotifier: SafeRestartNotifier | undefined;
 let taskScheduler: TaskScheduler | undefined;
 let controlServer: LocalControlServer | undefined;
 let serverReady = false;
+let localReady = false;
+let workspaceStarting = true;
+let startupError: string | undefined;
 
 const feishuOutbound = transport === "sdk" ? new FeishuMessageClient(config, logger) : undefined;
 const feishuWorkspaceUrl = (directory?: string, sessionId?: string) =>
@@ -231,7 +264,7 @@ const dailyUpdateMonitor = new DailyUpdateMonitor({
       const saved = settings.saveField("general", undefined, key, view.fieldRevisions[key], value);
       config.updates = { enabled: saved.values.updates === true, alpha: saved.values.alphaUpdates === true };
     },
-    checkSupport: () => checkAutomaticUpdateSupport({ home: agentBotHome(), configPath: activeConfigPath }),
+    checkSupport: version => checkAutomaticUpdateSupport(updateProfile, undefined, version),
     hasPendingUpdate: () => preparingSelfUpdate || shuttingDown || restartRequested || !!pendingSelfUpdatePlanPath || safeRestart.scheduled,
     pendingVersion: () => pendingSelfUpdatePlanPath ? readPendingSelfUpdate(agentBotHome())?.plan.toVersion : undefined,
     applyUpdate: (version) => prepareAndScheduleUpdate(version, inferServerRestartTarget()),
@@ -240,7 +273,8 @@ const manualUpdates = new ManualUpdateController({
   store, outbound, logger, currentVersion: agentBotVersion,
   ownerOpenId: () => config.feishu.userOpenId,
   readReleases: readPublishedReleases,
-  checkSupport: () => checkAutomaticUpdateSupport({ home: agentBotHome(), configPath: activeConfigPath }),
+  checkSupport: () => checkAutomaticUpdateSupport(updateProfile),
+  checkRelease: version => checkAutomaticUpdateSupport(updateProfile, undefined, version),
   hasPendingUpdate: () => preparingSelfUpdate || shuttingDown || restartRequested || !!pendingSelfUpdatePlanPath || safeRestart.scheduled,
   applyUpdate: (version, contextKey, replyTarget, progress) => dailyUpdateMonitor.selected(version, () => prepareAndScheduleUpdate(version, {
     contextKey,
@@ -255,7 +289,7 @@ async function prepareAndScheduleUpdate(version: string, target: RestartNotifica
   preparingSelfUpdate = true;
   try {
     const prepare = manual || version.includes("-alpha.") ? prepareSelectedUpdate : prepareAutomaticUpdate;
-    const prepared = await prepare(version, { home: agentBotHome(), configPath: activeConfigPath }, undefined, async message => {
+    const prepared = await prepare(version, updateProfile, undefined, async message => {
       dailyUpdateMonitor.preparing(version, message);
       await progress?.update(message);
     });
@@ -288,13 +322,14 @@ async function prepareAndScheduleUpdate(version: string, target: RestartNotifica
 }
 
 
-if (localFileViewer && config.terminal?.enabled !== false) {
+async function startTerminal(viewer: LocalFileViewerServer): Promise<void> {
+  if (config.terminal?.enabled === false) return;
   const server = new TerminalServer({
     stateDirectory: path.join(path.dirname(config.storage.sqlitePath), "terminal"),
     ownerId: profileOwner,
     isOwner: (subject) => store.identity.isOwner(subject),
     workspaceAccess: (request, origin) => workspaceSessions?.terminalAccess(request, origin),
-    canStart: () => !shuttingDown && !restartRequested && !safeRestart.restarting,
+    canStart: canDispatchWork,
     canAcceptInput: () => !shuttingDown && controller?.acceptingInboundMessages === true,
     readJob: (jobId) => shellCommandJobs.readJob(jobId),
     requestApproval: (authorization) => feishuOutbound ? sendTerminalAuthorization(feishuOutbound, authorization) : Promise.resolve(undefined),
@@ -302,7 +337,7 @@ if (localFileViewer && config.terminal?.enabled !== false) {
     logger,
   });
   try {
-    const publicBaseUrl = await server.start(localFileViewer);
+    const publicBaseUrl = await server.start(viewer);
     terminalServer = server;
     logger.info({ publicBaseUrl }, "Interactive terminal service started.");
   } catch (error) {
@@ -377,7 +412,11 @@ controller = new ProxySessionController(config, store, runtimes, outbound, logge
   },
 }, undefined, undefined, shellCommandJobs);
 loadTurnDetails = (turnId) => controller.loadTurnDetails(turnId);
-if (localFileViewer) {
+async function startWorkspace(): Promise<void> {
+  await startFileViewer();
+  if (!localFileViewer || shuttingDown) return;
+  await startTerminal(localFileViewer);
+  if (shuttingDown) return;
   const memory = new StateStore(":memory:");
   const presenter = new TurnStateService(memory, {
     onError: (error) => logger.warn({ error }, "Failed to update temporary task."),
@@ -387,26 +426,37 @@ if (localFileViewer) {
     store: memory, outbound: localOnly,
     controller: new ProxySessionController(config, memory, runtimes, localOnly, logger),
   };
+  temporaryWorkspace.controller.pauseInboundMessages();
   if (config.connection?.enabled !== false) {
     const credentials = new DeviceCredentialStore(path.join(path.dirname(config.storage.sqlitePath), "device.json"));
     deviceConnection = new DeviceConnection({ credentials, profileId: profileOwner(), ...localFileViewer.connectionEndpoint(),
       registry: localFileViewer.remoteRequests, development: config.connection?.development, server: config.connection?.server,
+      deviceName: () => settings.workspace.deviceName,
       onStatus: status => logger.info({ status }, "Cloud device connection changed."),
       onError: error => logger.warn({ error }, "Cloud device connection failed.") });
+  }
+  try {
+    migrateWorkspaceSettings(store, settings, deviceConnection?.accountId);
+  } catch {
+    logger.warn("Workspace setting migration failed. Check config.yaml and write permissions; will retry on next startup.");
   }
   workspaceSessions = new WorkspaceSessions(localFileViewer, {
     updates: dailyUpdateMonitor,
     profilePath: agentBotHome(),
-    networkSettings: {
-      store: settings,
-      restart: () => {
-        if (!safeRestart.scheduled && !pendingSelfUpdatePlanPath) safeRestart.schedule("工作台直连设置已更改");
-      },
+    settings,
+    restartForNetworkSettings: () => {
+      if (!safeRestart.scheduled && !pendingSelfUpdatePlanPath) safeRestart.schedule("工作台直连设置已更改");
     },
     deviceConnection,
     store, controller, logger, temporary: temporaryWorkspace,
     searchIndexPath: store.inMemory ? ":memory:" : config.storage.sqlitePath + ".search.sqlite",
-    isAcp: name => Boolean(config.agents[name]) && config.agents[name]?.kind !== "app-server",
+    isAcp: name => config.agents[name]?.kind === "acp",
+    capabilities: task => {
+      if (!Object.hasOwn(config.agents, task.agentName)) return;
+      const runtime = runtimes.forAgent(task.agentName);
+      if (task.runtimeKind && task.runtimeKind !== runtime.kind) return;
+      return agentCapabilities(runtime, task.localSessionId);
+    },
     appServers: new Map(runtimes.entries("codex")),
     pet: workspacePet(config, logger, runtimes),
     getFeishuGroupName: feishuOutbound ? (chatId) => feishuOutbound.getGroupName(chatId) : undefined,
@@ -430,7 +480,22 @@ if (localFileViewer) {
     },
     canSubmit: canDispatchWork,
   });
+  try { await deviceConnection?.reload(); }
+  catch (error) { logger.error({ error }, "Device registration could not be loaded; starting signed out."); }
+}
+
+async function enableWorkspace(): Promise<void> {
+  if (!localFileViewer || !workspaceSessions || shuttingDown) return;
   localFileViewer.enableWorkspaceApp(workspaceSessions.start());
+  if (recoveryPlan?.workspace) {
+    const check = localFileViewer.verifyWorkspacePage();
+    if (recoveryPlan.workspace.online || recoveryPlan.feishuAppId) {
+      void check.catch(error => logger.warn({ error }, "Local Workspace recovery probe failed."));
+    } else {
+      await check;
+    }
+  }
+  if (!shuttingDown) temporaryWorkspace?.controller.resumeInboundMessages();
 }
 
 if (feishuOutbound) {
@@ -457,25 +522,58 @@ const startControlServer = async (): Promise<void> => {
   logger.info({ endpoint: controlEndpoint(config.storage.sqlitePath) }, "Local Agent Bot control endpoint started.");
 };
 
+controller.pauseInboundMessages();
 await startControlServer();
-// Listen before the first read so a login during startup cannot miss both paths.
-try { await deviceConnection?.reload(); }
-catch (error) { logger.error({ error }, "Device registration could not be loaded; local Workspace remains available."); }
+// Listen before reading credentials so a login during startup cannot be missed.
+// The updater can accept the bot even while Workspace retries a busy port.
+const parallelWorkspace = !!(previousWorkspace && updatePlan?.feishuAppId && feishuConnector);
+const workspaceStartup = startWorkspace().catch(error => {
+  if (!parallelWorkspace) throw error;
+  logger.error({ error }, "Workspace startup failed during update.");
+}).finally(() => { workspaceStarting = false; });
+if (!parallelWorkspace) await workspaceStartup;
+localReady = true;
+const committed = verifyingUpdate ? waitForUpdateCommit(verifyingUpdate, () => shuttingDown) : Promise.resolve();
 if (feishuConnector && startupNotifier) {
+  const notifier = startupNotifier;
   feishuLifecycle = createFeishuLifecycle(
     feishuConnector,
-    startupNotifier,
+    { notify: async (...args) => {
+      await committed;
+      if (!shuttingDown) await notifier.notify(...args);
+    } },
     processStartedAt,
     startupReason,
     restartNotificationTargets,
     (error) => logger.warn({ error }, "Feishu connection or startup notification failed."),
   );
-  await feishuLifecycle.start();
-  if (feishuLifecycle.status === "failed") {
-    logger.warn("Feishu could not connect after 3 attempts. Local services will start without Feishu. Check the connection and restart Agent Bot to retry.");
+  if (!parallelWorkspace && !deviceConnection?.loginState.signedIn && !recoveryPlan) {
+    await feishuLifecycle.start();
+    if (!shuttingDown && feishuConnector.getConnectionStatus()?.state !== "connected") {
+      startupError = "当前 Profile 未登录，飞书连接失败。请检查网络和机器人凭据，或执行 agentbot login。";
+    }
+  } else {
+    void feishuLifecycle.runInBackground().catch(error => logger.warn({ error }, "Feishu connection failed."));
   }
 }
-if (!shuttingDown) {
+if (startupError && !shuttingDown) {
+  logger.error({ startupError }, "Agent Bot cannot complete startup.");
+  // The installer stops an unverified candidate itself. Otherwise publish the
+  // reason to CLI health polling, then stop without a Supervisor crash loop.
+  if (!verifyingUpdate) {
+    if (consoleOnly) process.stderr.write(startupError + "\n");
+    else await delay(1_500);
+    await shutdown(STOP_EXIT_CODE);
+  }
+}
+await committed;
+if (!shuttingDown && !startupError) {
+  if (parallelWorkspace) {
+    void workspaceStartup.then(enableWorkspace).catch(error => logger.error({ error }, "Workspace activation failed."));
+  } else {
+    await enableWorkspace();
+  }
+  controller.resumeInboundMessages();
   serverReady = true;
   taskScheduler = new TaskScheduler({
     store, logger,
@@ -492,6 +590,23 @@ if (!shuttingDown) {
   recoverPendingSelfUpdate();
   await dailyUpdateMonitor.start();
   await taskScheduler.start();
+}
+
+function workspaceAccess() {
+  if (!localFileViewer) return;
+  const { target, basePath } = localFileViewer.connectionEndpoint();
+  const port = Number(target.port || 80);
+  const device = deviceConnection?.registeredDeviceId;
+  const viewer = config.fileViewer;
+  // Keep credentials and private addresses out of the installer receipt.
+  const fingerprint = (values: unknown[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
+  return {
+    port,
+    binding: fingerprint([profileOwner(), viewer.host, port, basePath, viewer.publicBaseUrl, viewer.directAccess]),
+    device: device ? fingerprint([device, deviceConnection?.accountId,
+      deviceConnection?.workspaceUrl && new URL(deviceConnection.workspaceUrl).origin]) : undefined,
+    online: deviceConnection?.online === true,
+  };
 }
 
 function recoverPendingSelfUpdate(): void {
@@ -616,6 +731,32 @@ async function initiateSelfUpdate(
   const planPath = pendingSelfUpdatePlanPath;
   if (!planPath) return false;
   restartRequested = true;
+  const beforeCheck = serverActivity();
+  const environmentRefresh = await refreshUpdateEnvironment(launchEnvironment);
+  if (environmentRefresh.error) {
+    logger.warn({ error: environmentRefresh.error }, "Failed to refresh the environment for Agent Bot update.");
+  }
+  try {
+    await recheckPreparedUpdate({
+      ...updateProfile, environment: environmentRefresh.environment,
+    }, planPath);
+  } catch (error) {
+    restartRequested = false;
+    if (pendingSelfUpdatePlanPath !== planPath) return false;
+    safeRestart.cancel();
+    pendingSelfUpdatePlanPath = undefined;
+    releaseSelfUpdatePlan(planPath, error);
+    dailyUpdateMonitor.installFailed(error);
+    await resumeRestartPauses();
+    await sendRestartTexts(notificationTargets, `更新已取消，当前服务保持在线：${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+  const afterCheck = serverActivity();
+  if (pendingSelfUpdatePlanPath !== planPath || shuttingDown ||
+    (!force && (!isServerIdle(afterCheck) || beforeCheck.latestInboundAt !== afterCheck.latestInboundAt))) {
+    restartRequested = false;
+    return false;
+  }
   if (force && !await pauseBeforeImmediateRestart()) return false;
   const activity = serverActivity();
   await safeRestartNotifier?.flush();
@@ -627,10 +768,6 @@ async function initiateSelfUpdate(
     allNotificationTargets,
     "Agent Bot 正在更新，完成或回滚后会自动恢复服务并发送启动状态通知。",
   );
-  const environmentRefresh = refreshedSystemEnvironment();
-  if (environmentRefresh.error) {
-    logger.warn({ error: environmentRefresh.error }, "Failed to refresh the environment for Agent Bot update.");
-  }
   // No awaits between this last check and stopping message dispatch.
   if (!commitRestart(force, activity.latestInboundAt)) return false;
   try {
@@ -645,7 +782,7 @@ async function initiateSelfUpdate(
     }).map((attempt) => attempt.attemptId);
     finalizeSelfUpdatePlan(planPath, {
       controlEndpoint: controlEndpoint(config.storage.sqlitePath), databasePath: config.storage.sqlitePath,
-      restartService: true, recoveryAttemptIds,
+      restartService: true, recoveryAttemptIds, workspace: workspaceAccess(),
     });
     await launchSelfUpdateRunner(planPath, {
       waitPids: [
@@ -667,7 +804,7 @@ async function initiateSelfUpdate(
     temporaryWorkspace?.controller.resumeInboundMessages();
     safeRestart.cancel();
     await resumeRestartPauses();
-    releaseSelfUpdatePlan(planPath);
+    releaseSelfUpdatePlan(planPath, error);
     pendingSelfUpdatePlanPath = undefined;
     logger.error({ error, planPath }, "Failed to launch Agent Bot self-update; keeping the current service online.");
     dailyUpdateMonitor.installFailed(error);
@@ -692,20 +829,35 @@ function commitRestart(force: boolean, latestInboundAt: string | undefined): boo
 }
 
 async function handleControlRequest(request: ControlRequest): Promise<ControlResponse> {
+  if (!serverReady && request.action !== "health" && request.action !== "server_stop" &&
+      (verifyingUpdate || request.action !== "device_reload")) {
+    return { ok: false, message: startupError ?? "Agent Bot 尚未完成启动，请稍后再试。" };
+  }
   switch (request.action) {
-    case "health":
+    case "health": {
+      const state = feishuLifecycle?.status === "failed" ? "failed" :
+        feishuConnector?.getConnectionStatus()?.state ?? feishuLifecycle?.status ?? (feishuConnector ? "connecting" : "disabled");
+      // An older runner only understands ready and has no separate Lark verification.
+      const legacyReady = verifyingUpdate && !verifyingUpdate.configPath && localReady && !startupError &&
+        (!feishuConnector || state === "connected");
       return {
         ok: true,
         data: {
-          ready: serverReady,
-          phase: serverReady ? "ready" : "starting",
-          feishu: { enabled: !!feishuConnector, state: feishuConnector?.getConnectionStatus()?.state ?? feishuLifecycle?.status ?? (feishuConnector ? "connecting" : "disabled") },
+          version: agentBotVersion,
+          localReady: localReady && !shuttingDown,
+          ready: serverReady || !!legacyReady,
+          phase: startupError ? "failed" : serverReady ? "ready" : "starting",
+          startupError,
+          signedIn: deviceConnection?.loginState.signedIn === true,
+          workspaceStarting,
+          workspace: workspaceAccess(),
+          feishu: { enabled: !!feishuConnector, state },
           pid: process.pid,
           startedAt: processStartedAt.toISOString(),
           supervised,
           supervisorPid: supervised ? process.ppid : null,
           feishuAppId: config.feishu.appId ?? null,
-          workspaceUrl: localFileViewer?.createWorkspaceEntryUrl() ?? null,
+          workspaceUrl: serverReady ? localFileViewer?.createWorkspaceEntryUrl() ?? null : null,
           profileId: store.identity.profile.id,
           agents: runtimes.entries().map(([name, runtime]) => {
             const processInfo = runtime.getProcessInfo?.() ?? {};
@@ -722,10 +874,12 @@ async function handleControlRequest(request: ControlRequest): Promise<ControlRes
           activity: serverActivity(),
         },
       };
+    }
     case "device_reload": {
       if (shuttingDown || restartRequested) return { ok: true, message: "The host will load the registration on its next start." };
       if (!deviceConnection) return { ok: true, message: config.connection?.enabled === false
         ? "Cloud connections are disabled for this Profile." : "The local Workspace is not running." };
+      settings.reloadWorkspace();
       await deviceConnection.reload();
       return { ok: true, message: deviceConnection.workspaceUrl ? "Connecting this device to the cloud." : "Cloud device disconnected." };
     }
@@ -923,7 +1077,7 @@ function startReplacementSupervisor(
   const supervisorEntry = fileURLToPath(new URL("./supervisor.js", import.meta.url));
   const reportDirectory = resolveSupervisorDiagnosticsPaths(config).crashReportDirectory;
   prepareCrashReportDirectory(reportDirectory);
-  const environmentRefresh = refreshedSystemEnvironment();
+  const environmentRefresh = refreshedSystemEnvironment(launchEnvironment);
   if (environmentRefresh.error) {
     logger.warn({ error: environmentRefresh.error }, "Failed to refresh the Windows environment for the replacement Supervisor.");
   } else if (environmentRefresh.refreshed) {

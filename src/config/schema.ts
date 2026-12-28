@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { DEFAULT_LOG_PATH, DEFAULT_SQLITE_PATH } from "./paths.js";
 import { connectionSchema } from "./connection.js";
+import { deviceNameSchema } from "../protocol/DeviceStatusProtocol.js";
 import { ALL_NETWORKS, defaultAllowFrom, isIpRange } from "../utils/IpAllowList.js";
 
 export const allowFromSchema = z.union([
@@ -63,7 +64,28 @@ export const agentConfigSchema = z.object({
   defaults: agentExecutionDefaultsSchema,
 });
 
+const workspaceModelId = z.string().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/u)
+  .refine(value => !/\$\{[A-Z0-9_]+\}/i.test(value));
+export const suggestionSettings = z.object({
+  enabled: z.boolean(), agent: workspaceModelId.optional(), provider: workspaceModelId.optional(),
+  model: workspaceModelId.optional(), thinking: workspaceModelId.optional(),
+}).strict();
+export const predictionSettings = suggestionSettings.extend({ images: z.boolean().optional() });
+export const displaySettings = z.object({
+  theme: z.enum(["system", "light", "dark"]).optional(),
+  previewFontSize: z.number().int().min(8).max(28).optional(),
+  previewWrap: z.boolean().optional(),
+}).strict();
+export const workspaceSettings = displaySettings.extend({
+  deviceName: deviceNameSchema.optional(),
+  showSubtitles: z.boolean().optional(),
+  suggestion: suggestionSettings.optional(),
+  prediction: predictionSettings.optional(),
+});
+export type WorkspaceSettings = z.infer<typeof workspaceSettings>;
+
 export const appConfigSchema = z.object({
+  workspace: workspaceSettings.optional(),
   connection: connectionSchema.optional(),
   terminal: z.object({
     enabled: z.boolean().default(true),

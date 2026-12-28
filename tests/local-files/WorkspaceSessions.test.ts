@@ -1,3 +1,4 @@
+import { appServerCapabilities, basicCapabilities } from "../../src/runtime/AgentCapabilities.js";
 import { renderFileDocument } from "../../src/rendering/FileDocument.js";
 import { highlightRecordedPatch } from "../../src/rendering/Diff.js";
 import { renderMarkdownDocument } from "../../src/rendering/Markdown.js";
@@ -29,6 +30,9 @@ import { renderTurnPreviewSnapshot } from "./TurnPresentation.js";
 import { inboundImageDirectory } from "../../src/config/paths.js";
 import { appConfigSchema } from "../../src/config/schema.js";
 import { SettingsStore } from "../../src/config/SettingsStore.js";
+import YAML from "yaml";
+import Database from "better-sqlite3";
+import { migrateWorkspaceSettings } from "../../src/startup/migrateWorkspaceSettings.js";
 const DEFAULT_TERMINAL_PASSWORD = "123456";
 import { TerminalServer } from "../../src/terminal/TerminalServer.js";
 import { SafeRestartScheduler, type SafeRestartStatus } from "../../src/supervision/SafeRestartScheduler.js";
@@ -65,6 +69,7 @@ afterEach(async () => { await Promise.all(cleanup.splice(0).map((close) => close
 async function fixture(options: {
   index?: boolean;
   isAcp?: (agent: string) => boolean;
+  capabilities?: ConstructorParameters<typeof WorkspaceSessions>[1]["capabilities"];
   deviceConnection?: ConstructorParameters<typeof WorkspaceSessions>[1]["deviceConnection"];
   appServers?: ConstructorParameters<typeof WorkspaceSessions>[1]["appServers"];
   temporary?: StateStore;
@@ -105,8 +110,10 @@ async function fixture(options: {
     controlWorkspaceQuota: vi.fn(async (_agent: string, _task?: string, _provider?: string) => ({
       plan: "plus", buckets: [{ windows: [{ remaining: 42 }] }],
     })),
-    controlWorkspaceAgents: vi.fn(() => ({ agents: [{ name: "test-agent", title: "Test Agent" }], defaultAgent: "test-agent" })),
-    controlWorkspaceDraftSettings: vi.fn(async (_agent: string, provider?: string) => provider === "cloud"
+    controlWorkspaceAgents: vi.fn(() => ({ agents: [{ name: "test-agent", title: "Test Agent", capabilities: appServerCapabilities }], defaultAgent: "test-agent" })),
+    controlWorkspaceDraftSettings: vi.fn(async (_agent: string, provider?: string) => _agent === "antigravity"
+      ? { useAgentDefault: true, provider: undefined, model: undefined, thinking: undefined, providers: [], models: [], permissions: "confirm" as const }
+      : provider === "cloud"
       ? { model: "cloud-model", provider, providers, thinking: undefined, permissions:"auto" as const, models: [{ ...models[0]!, id: "cloud-model" }] }
       : { model: "model-a", provider: "local", providers, thinking: undefined, permissions:"auto" as const, models }),
     controlWorkspaceFeishuContext: (task: SessionRecord) => store.listSessionContextKeys(task.localSessionId)
@@ -193,17 +200,16 @@ async function fixture(options: {
   let acceptingInbound = true;
   const configFile = path.join(root, "config.yaml");
   const config = { agents: { codex: { title: "Codex", command: "codex" } }, feishu: { appSecret: "never-return" } };
-  if (options.networkRestart) fs.writeFileSync(configFile, JSON.stringify(config));
+  fs.writeFileSync(configFile, YAML.stringify(config));
   const service = new WorkspaceSessions(viewer, { store, controller, pet: options.pet, inboundImageDirectory: images, owner: () => owner,
     updates: options.updates,
-    networkSettings: options.networkRestart && {
-      store: new SettingsStore(configFile, appConfigSchema.parse(config)), restart: options.networkRestart,
-    },
+    settings: new SettingsStore(configFile, appConfigSchema.parse(config)), restartForNetworkSettings: options.networkRestart,
     profilePath: root,
     deviceConnection: options.deviceConnection,
     appServers: options.appServers,
     searchIndexPath: options.index ? path.join(root, "search.sqlite") : undefined,
     isAcp: options.isAcp,
+    capabilities: options.capabilities,
     fileManager: options.fileManager,
     temporary: options.temporary && { store: options.temporary, controller: {
       ...controller, controlTemporaryTaskEnded: () => false,
@@ -1168,7 +1174,7 @@ test("validates context variants and passes the selected or standard context to 
   const implicit = await f.post("/tasks", { request: randomUUID(), agent: "test-agent", context: "extended__max" });
   expect(implicit.status).toBe(201);
   expect(f.store.getSession((await implicit.json()).id)).toMatchObject({ model: "extended", modelBackendVariant: "extended__max" });
-  f.controller.controlWorkspaceAgents.mockReturnValue({ agents: [{ name: "test-agent", title: "Test" }, { name: "other", title: "Other" }], defaultAgent: "test-agent" });
+  f.controller.controlWorkspaceAgents.mockReturnValue({ agents: [{ name: "test-agent", title: "Test", capabilities: appServerCapabilities }, { name: "other", title: "Other", capabilities: appServerCapabilities }], defaultAgent: "test-agent" });
   const cloned = await f.post("/task-clone", { task: "task-a", request: randomUUID(), agent: "other", model: "extended", context: "extended__max" });
   expect(cloned.status).toBe(201);
   expect(f.controller.controlCloneWorkspaceTask).toHaveBeenCalledWith("task-a", expect.any(String), "owner", "other",
@@ -1201,7 +1207,7 @@ test("reads draft Provider models and reserves the first Prompt's task once with
 test("switches a task's Provider in place and clones to a different Agent once with the requested settings", async () => {
   const f = await fixture();
   await f.login();
-  const agents = [{ name: "test-agent", title: "Test Agent" }, { name: "other-agent", title: "Other Agent" }];
+  const agents = [{ name: "test-agent", title: "Test Agent" }, { name: "other-agent", title: "Other Agent" }].map(agent => ({ ...agent, capabilities: appServerCapabilities }));
   f.controller.controlWorkspaceAgents.mockReturnValue({ agents, defaultAgent: "test-agent" });
   expect(await (await f.get("/task-settings?task=task-a")).json()).toMatchObject({
     agent: "test-agent", agents, providers: [{ id: "local" }, { id: "cloud" }],
@@ -1674,6 +1680,34 @@ test("pages the prompt directory on the active branch without sending tool detai
   expect((await (await f.get(route)).json()).turns[0].answer).toBe("changed");
   expect((await (await f.get(route+"&before=latest")).json()).turns).toEqual([expect.objectContaining({id:"first"})]);
   expect((await f.get(route+"&before=private")).status).toBe(409);
+});
+
+test("finds full answers and follow-ups within the selected branch without returning conversation text", async () => {
+  const f = await fixture();
+  const root = f.turn("task-a","root");
+  f.store.saveTurnSnapshot(root.turnId,"task-a",{...root,prompt:"Needle",finalResponse:"[link](https://example.org/needle)"});
+  const sibling = f.turn("task-a","sibling","root");
+  f.store.saveTurnSnapshot(sibling.turnId,"task-a",{...sibling,prompt:"needle"});
+  const latest = f.turn("task-a","latest","root");
+  f.store.saveTurnSnapshot(latest.turnId,"task-a",{...latest,
+    activities:[{kind:"user",id:"steer:workspace:extra",text:"Needles"},{kind:"assistant",id:"note",text:"needle"}],
+    finalResponse:"Long introduction. ".repeat(60)+"**Need**le and `needle`.",
+  });
+  const route = "/task-prompts?task=task-a&find=needle";
+  expect((await f.get(route)).status).toBe(401);
+  await f.login();
+  const search = async (suffix = "") => (await f.get(route+suffix)).json();
+  const matches = [
+    {turn:"latest",row:"answer",count:2},{turn:"latest",row:"steer:extra",count:1},{turn:"root",row:"prompt",count:1},
+  ];
+  expect(await search()).toEqual({matches});
+  await f.store.visitWorkspaceMessages([f.store.getSession("task-a")!], () => {}, () => false);
+  expect(await search()).toEqual({matches});
+  expect(await search("&matchCase=1")).toEqual({matches:[{turn:"latest",row:"answer",count:1}]});
+  expect(await search("&wholeWord=1")).toEqual({matches:[matches[0],matches[2]]});
+  expect(await search("&before=latest")).toEqual({matches:[matches[2]]});
+  f.store.saveTurnSnapshot(latest.turnId,"task-a",{...latest,status:"running",assistantText:"needle",finalResponse:undefined});
+  expect(await search()).toEqual({matches:[matches[2]]});
 });
 
 test("pages the current branch without including reset siblings and protects turn details", async () => {
@@ -2862,39 +2896,66 @@ test("a late device profile notifies the local Workspace without streaming accou
   } finally { await reader.cancel(); }
 });
 
-test("mode switching checks live connectivity, policy and a credential-free same-instance probe", async () => {
+test("mode switching reports the serving device and uses the local page instance without a CORS probe", async () => {
   const origin = "https://workspace.example", workspaceUrl = origin + "/workspace?device=test&profile=owner";
-  const deviceConnection = { online: false, workspaceUrl, loginState: { signedIn: true, pending: false },
+  const deviceName = "Office laptop";
+  const deviceConnection = { deviceName, online: false, workspaceUrl, loginState: { signedIn: true, pending: false },
     beginLogin: vi.fn(async () => origin), logout: vi.fn(async () => {}) };
-  const f = await fixture({ deviceConnection });
+  const f = await fixture({ deviceConnection, directAccess: { allowFrom: ["127.0.0.1"] } });
   expect((await f.get("/connection-mode")).status).toBe(401);
   await f.login();
-  expect(await (await f.get("/connection-mode")).json()).toEqual({ reason: expect.stringContaining("尚未连接") });
+  expect(await (await f.get("/connection-mode")).json()).toEqual({ deviceName, reason: expect.stringContaining("尚未连接") });
   deviceConnection.online = true;
-  expect(await (await f.get("/connection-mode")).json()).toEqual({ online: workspaceUrl });
+  expect(await (await f.get("/connection-mode")).json()).toEqual({ deviceName, online: workspaceUrl });
   const remote = { accountId: "test", profileId: "owner", sessionId: "test", origin,
     signal: new AbortController().signal, expiresAt: Date.now() + 60_000 };
   const relay = (viewer: LocalFileViewerServer) => ({ Origin: origin, "x-agentbot-relay-authorization": viewer.remoteRequests.issue(remote) });
   const mode = await (await f.get("/connection-mode", false, relay(f.viewer))).json();
-  expect(mode.local).toBe(f.base);
+  expect(mode).toEqual({ deviceName, local: f.base, instance: expect.stringMatching(/^[0-9a-f]{32}$/u) });
+  const local = await fetch(mode.local, { headers: { "Sec-Fetch-Site": "cross-site" } });
+  expect(local.headers.has("set-cookie")).toBe(false);
+  const { document } = parseHTML(await local.text());
+  expect(JSON.parse(document.getElementById("workspace-bootstrap")!.textContent!).instance).toBe(mode.instance);
   const probe = new URL("/.well-known/agentbot-workspace", f.base);
-  const check = await fetch(probe, { headers: { Origin: origin, "Sec-Fetch-Site": "cross-site" } });
-  expect(check.headers.get("access-control-allow-origin")).toBe(origin);
-  expect(check.headers.has("access-control-allow-credentials")).toBe(false);
-  expect(check.headers.has("set-cookie")).toBe(false);
-  expect(await check.text()).toBe(mode.instance);
-  const invalidHeaders: Record<string, string>[] = [{ Origin: "https://elsewhere.example" }, { Origin: origin, Cookie: "session=test" },
-    { Origin: origin, "X-Forwarded-For": "127.0.0.1" }, relay(f.viewer)];
-  for (const headers of invalidHeaders) {
-    const blocked = await fetch(probe, { headers });
-    expect(blocked.status).toBe(403);
+  for (const method of ["GET", "OPTIONS"]) {
+    const blocked = await fetch(probe, { method, headers: { Origin: origin, "Sec-Fetch-Site": "cross-site" } });
+    expect(blocked.ok).toBe(false);
     expect(blocked.headers.has("access-control-allow-origin")).toBe(false);
+    expect(blocked.headers.has("access-control-allow-private-network")).toBe(false);
   }
   const closed = await fixture({ deviceConnection, directAccess: { allowFrom: [] } });
   expect(await (await closed.get("/connection-mode", false, relay(closed.viewer))).json()).toEqual({
-    reason: expect.stringContaining("不允许本机访问"),
+    deviceName, reason: expect.stringContaining("不允许本机访问"),
   });
-  expect((await fetch(new URL(probe.pathname, closed.base), { headers: { Origin: origin } })).status).toBe(403);
+  const unbound = await fixture();
+  await unbound.login();
+  expect(await (await unbound.get("/connection-mode")).json()).toMatchObject({ deviceName: os.hostname() });
+});
+
+test.each(["direct", "online"])("a %s Workspace rename updates the Profile YAML and rejects stale or invalid changes", async mode => {
+  const f = await fixture();
+  const remote = { accountId: "authorized", profileId: "owner", sessionId: "test", origin: "https://example.com",
+    signal: new AbortController().signal, expiresAt: Date.now() + 60_000 };
+  const headers = (): Record<string, string> => mode === "online"
+    ? { Origin: remote.origin, "x-agentbot-relay-authorization": f.viewer.remoteRequests.issue(remote) } : {};
+  const session = mode === "direct" ? (await f.login()).session : await (await f.get("/session", false, headers())).json();
+  const rename = (name: string, previous = os.hostname(), csrf = session.csrf) =>
+    f.post("/device-name", { name, previous }, { ...headers(), "x-workspace-csrf": csrf });
+  expect((await rename("Office", os.hostname(), "wrong")).status).toBe(403);
+  for (const name of [" ", "a".repeat(101), "bad\nname", "${HOME}"]) {
+    expect((await rename(name)).status).toBe(400);
+  }
+  expect(readWorkspaceYaml(f.root)).toBeUndefined();
+  expect(await (await rename("  书房: PC #1  ")).json()).toEqual({ name: "书房: PC #1" });
+  expect(readWorkspaceYaml(f.root)).toEqual({ deviceName: "书房: PC #1" });
+  expect((await rename("Stale")).status).toBe(409);
+  expect(await (await f.get("/connection-mode", true, headers())).json()).toMatchObject({ deviceName: "书房: PC #1" });
+  const file = path.join(f.root, "config.yaml");
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("书房: PC #1", "Manual"));
+  expect((await rename("Lost update", "书房: PC #1")).status).toBe(409);
+  expect(readWorkspaceYaml(f.root)).toEqual({ deviceName: "Manual" });
+  await f.login();
+  expect(await (await f.get("/connection-mode")).json()).toMatchObject({ deviceName: "Manual" });
 });
 
 test.each(["direct", "online"])("a valid %s Workspace session can manage updates and receive progress", async mode => {
@@ -2995,7 +3056,10 @@ test("Workspace pet access requires a valid origin, login and CSRF token", async
   expect(pet.request).toHaveBeenLastCalledWith(tick, {});
 });
 
-test("task subtitles are stored on the AgentBot device per profile and signed-in account", async () => {
+const readWorkspaceYaml = (root: string) =>
+  appConfigSchema.parse(YAML.parse(fs.readFileSync(path.join(root, "config.yaml"), "utf8"))).workspace;
+
+test("task subtitles and display settings follow the profile across account changes and manual edits", async () => {
   const device = {accountId:"account-a" as string | undefined,loginState:{signedIn:true,pending:false},
     beginLogin:vi.fn(async () => ""),logout:vi.fn(async () => {})};
   const f = await fixture({deviceConnection:device});
@@ -3009,16 +3073,47 @@ test("task subtitles are stored on the AgentBot device per profile and signed-in
   expect(await (await f.post(pathName,hidden)).json()).toEqual(hidden);
   expect(await settings()).toEqual(hidden);
   device.accountId = "account-b";
-  expect(await settings()).toEqual({showSubtitles:true});
+  expect(await settings()).toEqual(hidden);
   device.accountId = undefined;
-  expect(await settings()).toEqual({showSubtitles:true});
+  expect(await settings()).toEqual(hidden);
   device.accountId = "account-a";
   expect((await (await f.post("/login",{},{Cookie:""})).json()).taskListSettings).toEqual(hidden);
-  const reopened = new StateStore(path.join(f.root,"store.sqlite"));
+  expect((await f.post("/display-settings",{preferences:{previewFontSize:29}})).status).toBe(400);
+  expect((await f.post("/display-settings",{preferences:{theme:"dark",previewFontSize:16}})).status).toBe(200);
+  expect((await f.post("/display-settings",{initialize:true,preferences:{theme:"light",previewWrap:true}})).status).toBe(200);
+  expect(readWorkspaceYaml(f.root)).toEqual({...hidden,theme:"dark",previewFontSize:16,previewWrap:true});
+  const file = path.join(f.root,"config.yaml");
+  fs.writeFileSync(file,fs.readFileSync(file,"utf8").replace("showSubtitles: false","showSubtitles: true").replace("previewWrap: true",""));
+  expect(await settings()).toEqual({showSubtitles:true});
+  expect((await f.post("/display-settings",{initialize:true,preferences:{previewWrap:true}})).status).toBe(200);
+  expect(readWorkspaceYaml(f.root)).not.toHaveProperty("previewWrap");
+});
+
+test("upgrade imports old profile settings once, only after a successful YAML write", async () => {
+  const f = await fixture(), owner = f.store.identity.profile.id;
+  const file = path.join(f.root,"config.yaml"), original = fs.readFileSync(file,"utf8");
+  const settings = new SettingsStore(file,appConfigSchema.parse(YAML.parse(original)));
+  const db = new Database(path.join(f.root,"store.sqlite"));
   try {
-    expect(reopened.workspaceTaskListSettings("owner","account-a")).toEqual(hidden);
-    expect(reopened.workspaceTaskListSettings("other","account-a")).toEqual({showSubtitles:true});
-  } finally { reopened.close(); }
+    db.exec(`CREATE TABLE workspace_task_list_settings (owner_id TEXT, account_id TEXT, show_subtitles INTEGER);
+      CREATE TABLE workspace_suggestion_settings (owner_id TEXT, value_json TEXT)`);
+    db.prepare("INSERT INTO workspace_task_list_settings VALUES (?, 'a', 0), (?, '', 1), (?, 'b', 1)").run(owner,owner,owner);
+    db.prepare("INSERT INTO workspace_suggestion_settings VALUES (?, ?)").run(owner,JSON.stringify({
+      enabled:true, prediction:{enabled:false,model:"old-model"}
+    }));
+    fs.writeFileSync(file,"not: [valid");
+    expect(() => migrateWorkspaceSettings(f.store,settings,"a")).toThrow();
+    fs.writeFileSync(file,original+"# Keep me\nworkspace:\n  suggestion:\n    enabled: false\n");
+    migrateWorkspaceSettings(f.store,settings,"a");
+    expect(readWorkspaceYaml(f.root)).toEqual({showSubtitles:false,suggestion:{enabled:false},prediction:{enabled:false,model:"old-model"}});
+    expect(fs.readFileSync(file,"utf8")).toContain("# Keep me");
+    expect(db.prepare("SELECT count(*) FROM workspace_task_list_settings").pluck().get()).toBe(0);
+    expect(db.prepare("SELECT count(*) FROM workspace_suggestion_settings").pluck().get()).toBe(0);
+    fs.writeFileSync(file,original);
+    db.prepare("INSERT INTO workspace_task_list_settings VALUES (?, 'a', 0)").run(owner);
+    migrateWorkspaceSettings(f.store,settings,"a");
+    expect(readWorkspaceYaml(f.root)).toBeUndefined();
+  } finally { db.close(); }
 });
 
 test("model tests use a fixed prompt, distinguish transient failures and clear unavailable models on recovery", async () => {
@@ -3116,7 +3211,7 @@ test("direct Responses APIs use private profile YAML, separate models, bounded h
     expect((await f.post("/input-prediction-settings",{...native,model:"inline"})).status).toBe(200);
     expect((await f.post(route,{...config,id:api,models:[]})).status).toBe(409);
     expect((await f.post(route,{...config,id:api,models:["suggest","extra"]})).status).toBe(200);
-    expect(JSON.stringify(f.store.workspaceSuggestionSettings("owner"))).not.toContain("test-secret");
+    expect(JSON.stringify(readWorkspaceYaml(f.root))).not.toContain("test-secret");
     expect(await (await f.post("/draft-suggestion",{task:"task-a",turn:"one"})).json()).toMatchObject({suggestion:"验证边界条件"});
     const page = randomUUID(), reader = (await f.get("/events?page="+page)).body!.getReader();
     try {
@@ -3265,13 +3360,14 @@ test("draft helpers default on independently and keep saved opt-outs", async () 
   expect(await preferences()).toBeUndefined();
   await f.login();
   expect(await preferences()).toEqual({enabled:true,prediction:{enabled:true}});
-  expect(f.store.workspaceSuggestionSettings("owner")).toBeUndefined();
+  expect(readWorkspaceYaml(f.root)).toBeUndefined();
   await f.post("/input-prediction-settings",{enabled:false});
   expect(await preferences()).toEqual({enabled:true,prediction:{enabled:false}});
   await f.post("/draft-suggestion-settings",{enabled:false});
   expect(await preferences()).toEqual({enabled:false,prediction:{enabled:false}});
   const previous = {enabled:false,agent:"test-agent",model:"model-a"};
-  f.store.saveWorkspaceSuggestionSettings("owner",previous);
+  const file = path.join(f.root,"config.yaml");
+  fs.writeFileSync(file,YAML.stringify({...YAML.parse(fs.readFileSync(file,"utf8")),workspace:{suggestion:previous}}));
   expect(await preferences()).toEqual({...previous,prediction:{enabled:true}});
 });
 
@@ -3317,7 +3413,7 @@ test("input prediction reuses the page thread during active turns, edits, remova
     expect(await (await ask(1,"为什么")).json()).toEqual({text:null});
     await f.post("/input-prediction-settings",settings);
     await f.post("/draft-suggestion-settings",{enabled:false});
-    expect(f.store.workspaceSuggestionSettings("owner")).toEqual({enabled:false,prediction:settings});
+    expect(readWorkspaceYaml(f.root)).toEqual({suggestion:{enabled:false},prediction:settings});
     const file = {kind:"file",id:"attachment",name:"report.txt",size:42,type:"text/plain"};
     expect((await ask(2,"",[{...file,data:"must not reach the model"}])).status).toBe(400);
     const first = ask(3,"为什么",[file,{kind:"reference",id:"ref",title:"测试",quote:"message"}]);
@@ -3480,7 +3576,7 @@ test("draft suggestions use only recent public branch messages in one temporary 
     expect(reopened.workspaceDraftStats("owner")).toEqual({suggestion:{
       executions:1,completed:1,generated:1,accepted:1,tokens:25,reported:1,elapsedMs:expect.any(Number),
     }});
-    expect(reopened.workspaceSuggestionSettings("owner")).toEqual({...settings,prediction:{enabled:true}});
+    expect(readWorkspaceYaml(f.root)?.suggestion).toEqual(settings);
     expect(reopened.getTaskMetadata("task-a","workspace-draft-suggestion","owner")).toContain("检查一下改动");
     expect(reopened.getTaskMetadata("task-a","workspace-draft-suggestion","other")).toBeUndefined();
   } finally { reopened.close(); }
@@ -4747,6 +4843,32 @@ test("task search defaults to names only and filters by calendar days of activit
   }
   for (const q of ["internal-","task-a-remote","test-agent"]) expect((await query(q,"")).groups).toEqual([]);
   expect(search).not.toHaveBeenCalled();
+});
+
+test("ACP clone uses the Agent default only when the draft catalog explicitly allows it", async () => {
+  const f = await fixture();
+  await f.login();
+  const clone = (agent: string, model?: string) => f.post("/task-clone", { task: "task-a", request: randomUUID(), agent, model });
+  expect((await clone("other-agent")).status).toBe(400);
+  expect((await clone("antigravity", "fake-model")).status).toBe(400);
+  expect((await clone("antigravity")).status).toBe(201);
+  expect(f.controller.controlCloneWorkspaceTask).toHaveBeenCalledExactlyOnceWith(
+    "task-a", expect.any(String), "owner", "antigravity", expect.objectContaining({ model: undefined }));
+});
+
+test("a registered ACP runtime exposes normal Workspace history, chat and drafts", async () => {
+  const f = await fixture({ isAcp: name => name === "test-agent",
+    capabilities: task => task.runtimeKind === "acp" ? basicCapabilities : appServerCapabilities });
+  await f.login();
+  f.turn("hidden-acp","recorded");
+  const page = await (await f.get("/task?task=hidden-acp")).json();
+  expect(page.task).toMatchObject({ id: "hidden-acp", capabilities: { steer: false, fork: false, reset: false } });
+  expect(page.task.external).toBeUndefined();
+  expect(page.turns[0].prompt).toBe("prompt-recorded");
+  expect((await f.get("/stashes?task=hidden-acp")).status).toBe(200);
+  const response = await f.post("/operation", { task: "hidden-acp", request: randomUUID(), text: "hello", action: "send" });
+  expect(response.ok).toBe(true);
+  expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledWith("hidden-acp", "hello", expect.anything());
 });
 
 test("task search opens configured ACP snapshots read-only without enabling task actions", async () => {

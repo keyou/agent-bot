@@ -121,7 +121,7 @@ button,select,.file-navigation summary,.file-tab,.explorer-directory-tab,.worksp
 .workspace-file-find button{display:grid;place-items:center;width:22px;height:22px;min-width:0;min-height:0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted)}
 .workspace-file-find .workspace-file-find-mode{width:20px;height:20px;font-size:10.5px;font-weight:600;line-height:1}
 .workspace-file-find-mode:nth-child(2){text-decoration:underline;text-underline-offset:2px}
-.workspace-file-find-mode:last-child{font-size:14px}
+.workspace-file-find-mode:nth-child(3){font-size:14px}
 .workspace-file-find .workspace-icon{width:15px;height:15px}
 @media(hover:hover){.workspace-file-find button:enabled:hover{background:var(--tab-close-hover);color:var(--text)}}
 .workspace-file-find button.workspace-file-find-mode[aria-pressed=true]{color:var(--accent);background:var(--find-secondary);box-shadow:inset 0 0 0 1px var(--find-secondary-edge)}
@@ -134,7 +134,11 @@ button,select,.file-navigation summary,.file-tab,.explorer-directory-tab,.worksp
 .workspace-file-find-excerpt{grid-column:1/-1;padding:6px;min-width:0;max-height:34vh;overflow:auto}
 .workspace-file-find-excerpt small{display:block;color:var(--muted);margin-bottom:3px}
 .workspace-file-find-excerpt code{color:var(--text);font:12px/1.55 var(--preview-code-font);white-space:pre-wrap;overflow-wrap:anywhere}
-::highlight(workspace-file-find){background-color:var(--find-match);color:var(--find-text)}
+::highlight(workspace-file-find),::highlight(workspace-chat-find){background-color:var(--find-match);color:var(--find-text)}
+::highlight(workspace-chat-others){background-color:var(--find-secondary)}
+.session-chat-find{width:min(352px,calc(100% - 16px))}
+.session-chat-find[data-error] .workspace-file-find-count{color:var(--session-error)}
+.session-chat-find-target{outline:2px solid var(--find-secondary-edge);outline-offset:2px}
 span.workspace-file-find-pulse{position:absolute;z-index:2;pointer-events:none;user-select:none}
 .workspace-file-find-pulse{border-radius:3px;outline:2px solid transparent;animation:workspace-find-focus 180ms ease-out}
 @keyframes workspace-find-focus{

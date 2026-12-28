@@ -723,12 +723,13 @@ import { measureSwitch } from "./workspace-performance.js";
         return;
       }
     }
-    unlock({csrf,fileManager,serverStashes,suggestionSettings,openingSuggestion,taskListSettings,canManageNetwork,softwareUpdate}) {
+    unlock({csrf,fileManager,serverStashes,suggestionSettings,openingSuggestion,taskListSettings,displaySettings,canManageNetwork,softwareUpdate}) {
       this.app.accountMenu?.updates?.receive(softwareUpdate);
       this.canManageNetwork = canManageNetwork === true;
       this.connectionFailure = undefined;
       this.sessionFailures = 0;
       this.csrf = csrf;
+      this.app.connectDisplay(displaySettings);
       const {prediction,...recommendation} = suggestionSettings ?? {enabled:false};
       this.suggestions.settings = recommendation;
       this.suggestions.prediction.configure(prediction);
@@ -884,6 +885,17 @@ import { measureSwitch } from "./workspace-performance.js";
         if (this.stream === stream) void this.app.accountMenu?.localLogin?.refresh();
       };
       stream.addEventListener('device-login',refreshLogin);
+      stream.addEventListener('display-settings',event => {
+        if (this.stream !== stream) return;
+        try { this.app.receiveDisplay(JSON.parse(event.data)); } catch { /* Reconcile on reconnect. */ }
+      });
+      stream.addEventListener('draft-suggestion-settings',event => {
+        if (this.stream !== stream || this.suggestions.editing) return;
+        try {
+          this.suggestions.settings = JSON.parse(event.data);
+          this.suggestions.clear();
+        } catch { /* Reconcile on reconnect. */ }
+      });
       stream.addEventListener('input-prediction-settings',event => {
         if (this.stream !== stream || this.suggestions.prediction.editing) return;
         try {
@@ -906,6 +918,11 @@ import { measureSwitch } from "./workspace-performance.js";
           this.app.accountMenu?.updates?.receive(version?.softwareUpdate);
           if (this.app.reloadWorkspaceIfUpdated(version?.revision,version?.instance)) return;
           this.applyTaskListSettings(version?.taskListSettings);
+          this.app.receiveDisplay(version?.displaySettings);
+          if (version?.suggestionSettings && !this.suggestions.editing) {
+            const {prediction,...recommendation} = version.suggestionSettings;
+            this.suggestions.settings = recommendation;
+          }
           if (version?.predictionSettings && !this.suggestions.prediction.editing) this.suggestions.prediction.configure(version.predictionSettings);
           this.setSafeRestartStatus(version?.safeRestart);
         } catch { /* A later sync will refresh restart metadata. */ }
@@ -1694,6 +1711,9 @@ import { measureSwitch } from "./workspace-performance.js";
       const available = !narrowWorkspaceLayout() && !this.composer.hidden && !this.input.disabled && this.input.checkVisibility?.() !== false;
       (available ? this.input : fallback)?.focus({preventScroll:true});
     }
+    dismissComposerKeyboard() {
+      if (narrowWorkspaceLayout() && document.activeElement === this.input) this.input.blur();
+    }
     openNewTask(restored,{showChat = true} = {}) {
       if (!this.csrf) return;
       this.agentClone = undefined;
@@ -1720,11 +1740,12 @@ import { measureSwitch } from "./workspace-performance.js";
       const grant = this.csrf;
       void this.fetch('/task-agents').then(data => {
         if (this.csrf !== grant || (this.newDraft !== draft && this.parkedDrafts.get(draft.sourceTask) !== draft)) return;
-        draft.agents = data.agents;
-        if (!data.agents.some(agent=>agent.name === draft.agent)) {
-          Object.assign(draft,{agent:data.defaultAgent ?? data.agents[0]?.name,provider:undefined,model:undefined,context:undefined,thinking:undefined,permissions:undefined,request:uuid()});
+        draft.agents = data.agents.filter(agent => !draft.ephemeral || agent.capabilities?.temporary !== false);
+        if (!draft.agents.some(agent=>agent.name === draft.agent)) {
+          const agent = draft.agents.find(item=>item.name === data.defaultAgent) ?? draft.agents[0];
+          Object.assign(draft,{agent:agent?.name,provider:undefined,model:undefined,context:undefined,thinking:undefined,permissions:undefined,request:uuid()});
         }
-        if (this.newDraft === draft) { this.updateDraftView(); if (!draft.agent) this.setChatError('未配置支持 Workspace 的 App Server Agent。'); }
+        if (this.newDraft === draft) { this.updateDraftView(); if (!draft.agent) this.setChatError(draft.ephemeral ? '未配置支持临时任务的 Agent。' : '未配置支持 Workspace 的 Agent。'); }
       }).catch(error => { if (this.newDraft === draft && this.csrf === grant) this.setChatError(error.message); });
     }
     leaveDraft(discard = false) {
@@ -2451,7 +2472,8 @@ import { measureSwitch } from "./workspace-performance.js";
       if (this.newDraft && this.newDraft !== nav.sentDraft) this.leaveDraft();
       if (!this.csrf || !taskId) return;
       if (this.task?.id === taskId && !nav.history && !nav.position?.chat?.turn && !this.selecting) {
-        this.app.navigate(() => this.app.selectPane('chat'),true);
+        const fromList = narrowWorkspaceLayout() && this.app.dataset.pane === 'tasks';
+        this.app.navigate(() => this.app.selectPane('chat'),!fromList);
         this.focusComposer();
         this.suggestions.restore();
         return;
@@ -2686,7 +2708,7 @@ import { measureSwitch } from "./workspace-performance.js";
         }
       }
     }
-    async refreshConversation(refocus, {anchor = this.turns.at(-1)?.id, position: requestedPosition, navigation = this.navigationWindow} = {}) {
+    async refreshConversation(refocus, {anchor = this.turns.at(-1)?.id, position: requestedPosition, navigation = this.navigationWindow, signal} = {}) {
       const task = this.task?.id;
       if (!task || this.selecting || this.refreshing && !refocus) return;
       this.resetNewer(true);
@@ -2696,8 +2718,9 @@ import { measureSwitch } from "./workspace-performance.js";
       const startPosition = requestedPosition || this.position();
       try {
         const compact = navigation || refocus && this.app.conserveData() && anchor === this.turns.at(-1)?.id;
-        const data = snapshot = await this.loadTask(task,generation,anchor ?? undefined,undefined,compact || undefined);
-        if (generation !== this.generation || refresh !== this.refreshing || this.selecting) return;
+        const data = await this.loadTask(task,generation,anchor ?? undefined,signal,compact || undefined);
+        if (signal?.aborted || generation !== this.generation || refresh !== this.refreshing || this.selecting) return;
+        snapshot = data;
         const position = requestedPosition || this.position() || startPosition;
         const first = data.turns[0]?.id, overlap = this.turns.findIndex(turn => turn.id === first);
         const keepEarlier = overlap > 0 && !(navigation && requestedPosition);
@@ -2710,7 +2733,7 @@ import { measureSwitch } from "./workspace-performance.js";
         this.app.filesPanel.setTaskDirectories(this.task.directories);
         this.pendingPosition = position; this.setChatError(''); this.renderConversation(); updated = true;
       } catch (error) {
-        if (refresh === this.refreshing && generation === this.generation && this.csrf) {
+        if (!signal?.aborted && refresh === this.refreshing && generation === this.generation && this.csrf) {
           this.setChatError('对话更新失败：'+error.message,false,() => this.refreshConversation(true,{anchor,position:requestedPosition,navigation}));
         }
       }
@@ -3104,20 +3127,30 @@ import { measureSwitch } from "./workspace-performance.js";
       this.updateComposer();
     }
     bindSendLongPress(send,narrow) {
+      const holdMs = 1000;
       let press;
+      const dismissAfterRelease = () => {
+        if (!press?.queued) return;
+        press.queued = false;
+        if (press.generation === this.generation && !this.newDraft && !this.input.value) this.dismissComposerKeyboard();
+      };
       send.onpointerdown = event => {
         if (!event.isPrimary || event.button !== 0) return;
         clearTimeout(press?.timer); press = undefined;
-        if (!narrow?.matches || send.disabled || !this.task || this.newDraft) return;
-        const {pointerId,clientX,clientY} = event, generation = this.generation;
-        const current = press = {pointerId,clientX,clientY,down:true};
+        if (!narrow?.matches || send.disabled) return;
+        // Moving focus to Send dismisses the soft keyboard and moves the button under the finger.
+        if (document.activeElement === this.input) event.preventDefault();
+        if (!this.task || this.newDraft) return;
+        const {pointerId,clientX,clientY} = event;
+        const current = press = {pointerId,clientX,clientY,down:true,generation:this.generation};
         current.timer = setTimeout(() => {
+          if (press !== current || !current.down || current.suppressClick) return;
           current.suppressClick = true;
-          if (press === current && !this.disposed && generation === this.generation && !this.newDraft
+          if (!this.disposed && current.generation === this.generation && !this.newDraft
             && this.send === send && !send.disabled && send.getClientRects().length && !document.hidden && narrow.matches) {
-            this.submit('queue',true);
+            current.queued = this.submit('queue',true);
           }
-        },1000);
+        },holdMs);
         send.setPointerCapture?.(pointerId);
       };
       send.onpointermove = event => {
@@ -3128,12 +3161,18 @@ import { measureSwitch } from "./workspace-performance.js";
       send.onpointerup = send.onlostpointercapture = event => {
         if (!press || press.pointerId !== event.pointerId) return;
         clearTimeout(press.timer); press.down = false;
+        if (event.type === 'pointerup') dismissAfterRelease();
       };
       send.onpointercancel = event => {
         if (!press || press.pointerId !== event.pointerId) return;
         clearTimeout(press.timer); press = undefined;
       };
       send.oncontextmenu = event => { if (press?.down) event.preventDefault(); };
+      // Dismissing the keyboard can put a queue control under the synthetic click.
+      send.addEventListener('touchend',event => {
+        if (press?.suppressClick && event.cancelable) event.preventDefault();
+        dismissAfterRelease();
+      },{passive:false});
       send.onclick = event => {
         if (event.detail > 0 && press?.suppressClick) return event.preventDefault();
         if (send === this.send && this.input.hasAttribute('data-suggestion')) {
@@ -3507,7 +3546,8 @@ import { measureSwitch } from "./workspace-performance.js";
         }
         navigation.hidden = !navigation.firstElementChild;
         showNote(error || (data.loading ? '正在读取…' : data.warning || (data.pending ? '当前轮次完成后生效。'
-          : items.length ? '' : models ? '没有可选模型。' : '当前模型不支持切换思考强度。')),Boolean(error));
+          : items.length ? '' : data.useAgentDefault ? '创建会话后可查看模型选项。'
+          : models ? '没有可选模型。' : '当前模型不支持切换思考强度。')),Boolean(error));
         if (entry.changes.some(change => change.setting === 'provider')) for (const choice of menu.querySelectorAll('button')) choice.disabled = true;
         focused ??= selectedOption;
         (focused || navigation.firstElementChild || menu).focus({preventScroll:true});
@@ -3542,13 +3582,15 @@ import { measureSwitch } from "./workspace-performance.js";
         const controller = targetRequest = new AbortController();
         const previous = {provider:selection.provider,model:selection.model,models:selection.models,context:selection.context};
         const active = () => !controller.signal.aborted && (current() && target === selection || this.agentClone === selection);
-        Object.assign(selection,{loading:true,provider,model:undefined,context:undefined,models:[],warning:undefined});
+        Object.assign(selection,{loading:true,provider,model:undefined,context:undefined,models:[],warning:undefined,useAgentDefault:false});
         back();
         try {
           const data = await this.fetch('/draft-settings',{params:{agent:selection.agent,provider},signal:controller.signal,timeout:60_000});
           if (!active()) return;
           const model = data.models.find(item=>item.id === data.model) ?? data.models.find(item=>item.isDefault) ?? data.models[0];
-          Object.assign(selection,{provider:data.provider,providers:data.providers,models:data.models,model:model?.id,context:contextOption(model)?.modelBackendVariant,thinking:data.thinking,warning:data.warning,loading:false});
+          Object.assign(selection,{provider:data.provider,providers:data.providers,models:data.models,model:model?.id,
+            context:contextOption(model)?.modelBackendVariant,thinking:data.thinking,warning:data.warning,loading:false,
+            useAgentDefault:data.useAgentDefault});
         } catch (error) {
           if (!active()) return;
           Object.assign(selection,previous,{loading:false,warning:error.message});
@@ -3631,9 +3673,10 @@ import { measureSwitch } from "./workspace-performance.js";
         make('span','session-agent-clone-model',[provider?.displayName || clone.provider,model.displayName || model.id].filter(Boolean).join(' · ')),
         make('span','session-agent-clone-thinking','思考强度 · '+(effortLabel(clone.thinking) ?? '默认')),
       );
-      confirm.disabled = !model || clone.loading;
-      note.textContent = clone.loading ? '正在读取模型…' : clone.warning || (model ? '' : '没有可选模型。');
-      note.classList.toggle('session-error',!clone.loading && !model);
+      confirm.disabled = clone.loading || !model && !clone.useAgentDefault;
+      note.textContent = clone.loading ? '正在读取模型…' : clone.warning || (model ? ''
+        : clone.useAgentDefault ? '将使用 Agent 默认模型，创建后可查看模型选项。' : '没有可选模型。');
+      note.classList.toggle('session-error',!clone.loading && confirm.disabled);
       note.hidden = !note.textContent;
       this.keepComposerPosition(position);
     }
@@ -3837,7 +3880,9 @@ import { measureSwitch } from "./workspace-performance.js";
           const empty = thinkingOnly ? !selected?.supportedReasoningEfforts.length : !data.models.length;
           catalog = data;
           showNote(unavailable ? '之前选择的 Provider 已不可用。' : data.warning
-            || (empty ? thinkingOnly ? '当前模型不支持切换思考强度。' : '没有可选模型。' : ''));
+            || (empty ? thinkingOnly ? '当前模型不支持切换思考强度。'
+              : data.useAgentDefault
+                ? '首条消息使用 Agent 默认模型，创建会话后可查看可用选项。' : '没有可选模型。' : ''));
           if (submenu !== 'agent') render();
         } catch (error) {
           if (current() && loading === pending) showNote(error.message,true);
@@ -4093,7 +4138,7 @@ import { measureSwitch } from "./workspace-performance.js";
         }
       }
       const error = op?.error, closed = this.task.status === 'closed';
-      const editable = !child && !this.task.external && !this.task.ephemeral && !closed && !turn.removed && Boolean(this.head);
+      const editable = !child && this.task.capabilities?.reset !== false && !this.task.external && !this.task.ephemeral && !closed && !turn.removed && Boolean(this.head);
       const active = !child && !closed && turn.id === this.head && !turn.final && (turn.status === 'starting' || turn.status === 'running' || turn.status === 'tool_running');
       const steerState = steers && JSON.stringify(steers.map(([id,message]) => [id,message.error,message.stale,message.accepted,message.restored]));
       const forkSource = !child && this.task.forkSource?.turn === turn.id ? this.task.forkSource : undefined;
@@ -4261,7 +4306,7 @@ import { measureSwitch } from "./workspace-performance.js";
       ] : [];
       const task = this.task.id;
       for (const [action,label,path] of actions) {
-        if ((turn.removed || this.task.ephemeral || this.task.external) && (action === 'reset' || action === 'fork')) continue;
+        if ((action === 'reset' || action === 'fork') && (turn.removed || this.task.ephemeral || this.task.external || this.task.capabilities?.[action] === false)) continue;
         const control = iconButton(label,path,'session-answer-action',() => void this.runAnswerAction(task,turn,action,control,feedback));
         control.dataset.answerAction = action;
         control.dataset.tooltip = label;
@@ -4852,7 +4897,7 @@ import { measureSwitch } from "./workspace-performance.js";
     }
     openImage(image) {
       // A native dialog also restores the control that was focused before it opened.
-      if (narrowWorkspaceLayout() && document.activeElement === this.input) this.input.blur();
+      this.dismissComposerKeyboard();
       this.applyChatImagePixels(image,[image.naturalWidth,image.naturalHeight]);
       this.imageViewer.show(image);
     }
@@ -6552,7 +6597,11 @@ import { measureSwitch } from "./workspace-performance.js";
       if (settings && (blocked || settings.draft !== draft || settings.task !== task?.id)) this.closeSettingsMenu();
       const selection = savingSettings ? this.taskSettingsCache.get(task?.id)?.data : task;
       this.modelButton.disabled = this.thinkingButton.disabled = blocked || Boolean(selection?.loading) || Boolean(draft && !draft.agents?.length);
-      this.modelButton.firstElementChild.textContent = selection?.model || draft?.defaultModel || '模型';
+      const agentOption = draft?.agents?.find(item => item.name === draft.agent);
+      const capabilities = draft ? agentOption?.capabilities : task?.capabilities;
+      this.modelButton.firstElementChild.textContent = selection?.model || draft?.defaultModel ||
+        (capabilities?.modelSelection === false ? agentOption?.title || task?.agent || '模型' : '模型');
+      this.thinkingButton.hidden = capabilities?.reasoningEffort === false;
       let thinking = selection?.thinking;
       if (!thinking && !this.thinkingButton.disabled && task?.agent && this.csrf) {
         const catalog = this.readComposerModelCatalog(task.agent,task.provider).data;
@@ -6738,7 +6787,7 @@ import { measureSwitch } from "./workspace-performance.js";
       }
       this.trackSendMotion(animations);
     }
-    submit(action,forceQueue = false) {
+    submit(action,longPress = false) {
       if (!this.csrf || this.selecting || this.disposed) return;
       const task = this.task?.id;
       if (action === 'stop') { if (task && !this.stop.disabled && !this.stop.hidden) void this.submitStop(task); return; }
@@ -6759,7 +6808,8 @@ import { measureSwitch } from "./workspace-performance.js";
       const suggestionReceipt = action === 'suggestion' ? this.suggestions.pending.receipt : undefined;
       if (action === 'suggestion') { this.suggestions.clear(); action = 'send'; }
       else if (queuedText !== undefined) action = 'queue';
-      else if (action === 'queue' && !forceQueue && !this.shouldQueuePrompt()) action = 'send';
+      else if (action === 'queue' && !longPress && !this.shouldQueuePrompt()) action = 'send';
+      if (action === 'send' && this.task.capabilities?.steer === false && activeTurn(this.headStatus)) action = 'queue';
       const origin = this.sendOrigin(action === 'queue');
       const request = uuid();
       const position = action === 'queue' ? this.position() : {bottom:true};
@@ -6773,7 +6823,9 @@ import { measureSwitch } from "./workspace-performance.js";
       void this.sendMessage(message);
       if (action === 'queue') this.animateEnqueue(origin,request);
       else this.followSend(origin,this.outgoingPrompt(message.payload));
+      if (!longPress) this.dismissComposerKeyboard();
       this.app.queuePersist();
+      return true;
     }
     restoreUnsentMessage(message) {
       const {task,request,text} = message.payload, messages = this.outboxes.get(task);
@@ -6791,6 +6843,7 @@ import { measureSwitch } from "./workspace-performance.js";
       const message = {payload:{request:draft.request,action:'send',text},images,agent:draft.agent,startedAt:Date.now()};
       if (images.some(isFileAttachment)) message.upload = new FileUpload();
       const submission = draft.sending = {message,label:'正在创建任务'};
+      this.dismissComposerKeyboard();
       this.setChatError(''); this.updateDraftView(); this.setChatScrollTop(this.body.scrollHeight);
       if (origin) this.animateSend(origin,this.draftPreview.firstElementChild);
       try {

@@ -31,6 +31,21 @@ updates:
   enabled: true
   alpha: false
 
+# Workspace preferences belong to this profile, independent of sign-in.
+# workspace:
+#   deviceName: "Work laptop"    # Display name for this Profile, shared across accounts
+#   theme: system                # system, light or dark
+#   previewFontSize: 12          # 8 to 28
+#   previewWrap: false
+#   showSubtitles: true
+#   suggestion:
+#     enabled: true
+#     # Optional: agent, provider, model, thinking
+#   prediction:
+#     enabled: true
+#     images: false
+#     # Optional: agent, provider, model, thinking
+
 terminal:
   enabled: true
   # Direct access follows fileViewer.directAccess; cloud connections require account/device authorization.
@@ -56,6 +71,15 @@ fileViewer:
   # publicBaseUrl: "https://agentbot.example.com/files"
 
 agents:
+  # Optional. Install Antigravity CLI and sign in with agy first.
+  # antigravity:
+  #   kind: "acp"
+  #   title: "Antigravity"
+  #   command: "agy"
+  #   args: ["acp"]
+  #   env: {}
+  #   defaults: { permissionMode: "confirm" }
+
   codex:
     kind: "app-server"
     title: "Codex"

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isMap, parseDocument } from "yaml";
 import { z } from "zod";
-import { allowFromSchema, appConfigSchema, type AppConfig } from "./schema.js";
+import { allowFromSchema, appConfigSchema, workspaceSettings, type AppConfig, type WorkspaceSettings } from "./schema.js";
 import { ALL_NETWORKS, defaultAllowFrom } from "../utils/IpAllowList.js";
 import type { ModelListResult, ModelProviderOption } from "../runtime/types.js";
 
@@ -342,6 +342,30 @@ export class SettingsStore {
     if (expanded.errors.length || !result.success)
       throw new Error("配置文件校验失败，请先在本机修复。");
     return { original, document, config: result.data };
+  }
+
+  get workspace(): WorkspaceSettings {
+    return this.activeConfig.workspace ?? {};
+  }
+
+  reloadWorkspace(): void {
+    this.activeConfig.workspace = this.readDocument().config.workspace;
+  }
+
+  saveWorkspace(changes: WorkspaceSettings, onlyMissing = false): void {
+    const patch = workspaceSettings.parse(changes);
+    const { original, document, config } = this.readDocument();
+    const next = { ...config.workspace };
+    let changed = false;
+    for (const key of Object.keys(patch) as (keyof WorkspaceSettings)[]) {
+      if (patch[key] === undefined || (onlyMissing && next[key] !== undefined)) continue;
+      if (JSON.stringify(next[key]) === JSON.stringify(patch[key])) continue;
+      document.setIn(["workspace", key], patch[key]);
+      Object.assign(next, { [key]: patch[key] });
+      changed = true;
+    }
+    if (changed) this.write(original, document.toString());
+    this.activeConfig.workspace = next;
   }
 
   read(

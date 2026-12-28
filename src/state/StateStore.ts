@@ -184,6 +184,10 @@ type WorkspacePromptRow = {
   images: number | null; answer: string | null; followups: string | null;
 };
 type SearchMessages = { rid: number; revision: string; messages: { row: string; text: string }[]; preview?: WorkspacePromptRow };
+const workspaceSearchAnswer = `CASE WHEN json_extract(snapshot_json, '$.status') = 'completed'
+  AND json_extract(snapshot_json, '$.continuedToTurnId') IS NULL
+  THEN coalesce(nullif(json_extract(snapshot_json, '$.finalResponse'), ''), json_extract(snapshot_json, '$.assistantText'))
+  END`;
 const workspacePromptColumns = `local_session_id AS owner,
   json_extract(snapshot_json, '$.startedAt') AS startedAt,
   json_extract(snapshot_json, '$.status') AS status,
@@ -1514,15 +1518,32 @@ export class StateStore {
     return readTaskMessageActivity(this.db, since, through);
   }
 
-  workspaceTaskListSettings(owner: string, account: string) {
-    const value = this.db.prepare("SELECT show_subtitles FROM workspace_task_list_settings WHERE owner_id = ? AND account_id = ?")
-      .pluck().get(owner, account);
-    return { showSubtitles: value !== 0 };
+  runProfileMigration(migration: string, migrate: (owner: string) => void): void {
+    const owner = this.identity.profile.id;
+    this.db.transaction(() => {
+      if (this.db.prepare("SELECT 1 FROM profile_migrations WHERE profile_id = ? AND migration = ?").get(owner, migration)) return;
+      migrate(owner);
+      this.db.prepare("INSERT INTO profile_migrations (profile_id, migration) VALUES (?, ?)").run(owner, migration);
+    }).immediate();
   }
 
-  saveWorkspaceTaskListSettings(owner: string, account: string, showSubtitles: boolean) {
-    this.db.prepare(`INSERT INTO workspace_task_list_settings(owner_id, account_id, show_subtitles) VALUES (?, ?, ?)
-      ON CONFLICT(owner_id, account_id) DO UPDATE SET show_subtitles = excluded.show_subtitles`).run(owner, account, Number(showSubtitles));
+  migrateWorkspaceSettings(account: string, save: (legacy: { showSubtitles?: boolean; assistant?: unknown }) => void): void {
+    this.runProfileMigration("workspace-yaml-v1", owner => {
+      const tables = this.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'
+        AND name IN ('workspace_suggestion_settings', 'workspace_task_list_settings')`).pluck().all();
+      const subtitles = tables.includes("workspace_task_list_settings") && this.db.prepare(`SELECT show_subtitles
+        FROM workspace_task_list_settings WHERE owner_id = ?
+        ORDER BY (account_id = ?) DESC, (account_id = '') DESC, rowid DESC LIMIT 1`).pluck().get(owner, account);
+      const assistant = tables.includes("workspace_suggestion_settings") && this.db.prepare(
+        "SELECT value_json FROM workspace_suggestion_settings WHERE owner_id = ?").pluck().get(owner);
+      // If the YAML write fails the transaction must leave all legacy preferences intact.
+      if (typeof subtitles === "number" || typeof assistant === "string") {
+        save({ showSubtitles: typeof subtitles === "number" ? subtitles !== 0 : undefined,
+          assistant: typeof assistant === "string" ? JSON.parse(assistant) : undefined });
+      }
+      if (typeof subtitles === "number") this.db.prepare("DELETE FROM workspace_task_list_settings WHERE owner_id = ?").run(owner);
+      if (typeof assistant === "string") this.db.prepare("DELETE FROM workspace_suggestion_settings WHERE owner_id = ?").run(owner);
+    });
   }
 
   private pendingUsage?: Promise<{ days: ReturnType<typeof dailyUsage> }>;
@@ -1594,17 +1615,6 @@ export class StateStore {
       if (receipt) this.db.prepare(`UPDATE workspace_draft_stats SET accepted = accepted + 1
         WHERE owner_id = ? AND feature = ?`).run(owner, receipt.feature);
     })();
-  }
-
-  workspaceSuggestionSettings(owner: string): unknown {
-    const row = this.db.prepare("SELECT value_json FROM workspace_suggestion_settings WHERE owner_id = ?")
-      .get(owner) as { value_json: string } | undefined;
-    return row && JSON.parse(row.value_json);
-  }
-
-  saveWorkspaceSuggestionSettings(owner: string, settings: object): void {
-    this.db.prepare(`INSERT INTO workspace_suggestion_settings(owner_id, value_json) VALUES (?, ?)
-      ON CONFLICT(owner_id) DO UPDATE SET value_json = excluded.value_json`).run(owner, JSON.stringify(settings));
   }
 
   listWorkspaceStashes(scope: string): {id: string; summary: string}[] {
@@ -1752,13 +1762,13 @@ export class StateStore {
     return { ids: ids.slice(0, limit), more: ids.length > limit, beforeMissing: !found };
   }
 
-  async workspacePromptPage(session: string, head: string | undefined, before: string | undefined, cancelled: () => boolean) {
+  async workspacePromptPage(session: string, head: string | undefined, before: string | undefined, cancelled: () => boolean, fullAnswers = false) {
     this.validateWorkspaceSearchCache();
     const page = this.workspaceTurnPage(session, head, before, 100);
     // Project only public messages. Never hydrate a turn journal or send tool output to the navigator.
-    const read = this.db.prepare(`SELECT ${workspacePromptColumns},
-      substr(coalesce(nullif(json_extract(snapshot_json, '$.finalResponse'), ''),
-        json_extract(snapshot_json, '$.assistantText')), 1, 240) AS answer FROM turn_snapshots WHERE turn_id = ?`);
+    const answer = fullAnswers ? workspaceSearchAnswer : `substr(coalesce(nullif(json_extract(snapshot_json, '$.finalResponse'), ''),
+      json_extract(snapshot_json, '$.assistantText')), 1, 240)`;
+    const read = this.db.prepare(`SELECT ${workspacePromptColumns}, ${answer} AS answer FROM turn_snapshots WHERE turn_id = ?`);
     const turns = [];
     let size = 0, deadline = performance.now() + 8;
     for (const id of page.ids) {
@@ -1767,10 +1777,13 @@ export class StateStore {
         if (cancelled()) return;
         deadline = performance.now() + 8;
       }
-      const row = this.searchMessages.get(id)?.preview ?? read.get(id) as WorkspacePromptRow | undefined;
+      const cached = this.searchMessages.get(id);
+      const row = !cached?.preview ? read.get(id) as WorkspacePromptRow | undefined
+        : fullAnswers ? { ...cached.preview, answer: cached.messages.find(item => item.row === "answer")?.text ?? null }
+        : cached.preview;
       if (!row) return { turns, beforeMissing: true, more: false };
       turns.push({ ...row, id });
-      size += (row.prompt?.length ?? 0) + (row.followups?.length ?? 0);
+      size += (row.prompt?.length ?? 0) + (row.followups?.length ?? 0) + (fullAnswers ? row.answer?.length ?? 0 : 0);
       if (size >= 256_000) break;
     }
     return { turns, beforeMissing: page.beforeMissing, more: page.more || turns.length < page.ids.length };
@@ -1804,11 +1817,7 @@ export class StateStore {
     receive: (id: string, turn: string, messages: SearchMessages["messages"]) => void | false,
     cancelled: () => boolean, maxTurnsPerTask = Infinity): Promise<void> {
     this.validateWorkspaceSearchCache();
-    const read = this.db.prepare(`SELECT rowid AS rid, updated_at AS revision, ${workspacePromptColumns},
-      CASE WHEN json_extract(snapshot_json, '$.status') = 'completed'
-        AND json_extract(snapshot_json, '$.continuedToTurnId') IS NULL
-        THEN coalesce(nullif(json_extract(snapshot_json, '$.finalResponse'), ''), json_extract(snapshot_json, '$.assistantText'))
-        END AS answer
+    const read = this.db.prepare(`SELECT rowid AS rid, updated_at AS revision, ${workspacePromptColumns}, ${workspaceSearchAnswer} AS answer
       FROM turn_snapshots WHERE turn_id = ? AND coalesce(json_array_length(snapshot_json, '$.taskNotificationCard'), 0) = 0`);
     const links = new Map<string, WorkspaceTurnNode>();
     let deadline = performance.now() + 8;

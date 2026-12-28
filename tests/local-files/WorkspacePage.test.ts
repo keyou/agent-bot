@@ -1086,10 +1086,12 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   Object.defineProperty(window, "history", { value: history, configurable: true });
   Object.defineProperty(window, "location", { value: location, configurable: true });
   for (const [key, data] of [["localStorage", storage], ["sessionStorage", sessionStorage]] as const) {
-    Object.defineProperty(window, key, { value: { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => { data.set(key, value); } }, configurable: true });
+    Object.defineProperty(window, key, { value: { getItem: (key: string) => data.get(key) ?? null, removeItem: (key: string) => data.delete(key), setItem: (key: string, value: string) => { data.set(key, value); } }, configurable: true });
   }
   Object.defineProperty(window, "innerWidth", { value: width, configurable: true });
-  Object.defineProperty(window, "matchMedia", { value: (query: string) => ({ matches: mobile && query === "(pointer: coarse)" }), configurable: true });
+  Object.defineProperty(window, "matchMedia", { value: (query: string) => ({
+    matches: mobile && query === "(pointer: coarse)" || width <= 650 && query === "(max-width:650px),(max-width:950px) and (max-height:500px)",
+  }), configurable: true });
   const observers: TestIntersectionObserver[] = [];
   class TestIntersectionObserver {
     target?: Element;
@@ -3393,6 +3395,38 @@ test("reloads when Workspace reconnects to a restarted service with the same ass
   } finally { f.document.body.replaceChildren(); }
 });
 
+test.each(["chat","tasks","files"])("restores the narrow task pane %s with a new tab after session expiry and reload", async pane => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const storage = new Map<string,string>();
+  const open = (href: string) => client(null,"",href,async url => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"grant"};
+    if (url.pathname === base+"/task") return {task:{id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace},turns:[]};
+    return {groups:[],entries:[],total:0,totalPages:1,page:0};
+  }}),"",storage,base,undefined,false,undefined,390);
+  const first = open(`http://localhost${base}?task=task-a`);
+  try {
+    const app = first.document.querySelector<HTMLElement & {
+      sessions:{expire():void}; reloadWorkspaceIfUpdated(revision:string,instance:string):void;
+    }>("agentbot-workspace")!;
+    await vi.waitFor(() => expect(app.dataset.hasTask).toBe("true"));
+    first.document.querySelector<HTMLButtonElement>(".workspace-nav [data-pane=files]")!.click();
+    if (pane !== "files") first.document.querySelector<HTMLButtonElement>(`.workspace-nav [data-pane=${pane}]`)!.click();
+    expect(first.history.state?.route).toMatchObject({pane,tab:{kind:"new"}});
+    app.sessions.expire();
+    app.reloadWorkspaceIfUpdated("",WORKSPACE_INSTANCE.replace(/^./u,WORKSPACE_INSTANCE.startsWith("a") ? "b" : "a"));
+    expect(first.location.reload).toHaveBeenCalledOnce();
+  } finally { first.document.body.replaceChildren(); }
+
+  const reloaded = open(first.location.href);
+  try {
+    const app = reloaded.document.querySelector<HTMLElement>("agentbot-workspace")!;
+    expect(app.dataset.pane).toBe(pane);
+    await vi.waitFor(() => expect(app.dataset.hasTask).toBe("true"));
+    expect(app.dataset.pane).toBe(pane);
+    expect(reloaded.history.state?.route).toMatchObject({task:"task-a",pane,tab:{kind:"new"}});
+  } finally { reloaded.document.body.replaceChildren(); }
+});
+
 test("restores cached directory pages immediately and patches live changes without replacing unaffected rows", async () => {
   const storage = new Map<string,string>(), session = new Map<string,string>();
   const list = "http://localhost/workspace/token?path=/project&view=list";
@@ -4500,6 +4534,68 @@ test("searches only prompts in the timeline popover and navigates the matching f
   } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
 });
 
+test("chat find pages task matches, loads an older answer and preserves the composer", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = {id:"task-a",title:"Task",status:"ready",project:{id:"p",name:"project",root:"/project"},workspace};
+  const reads: string[] = [];
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async url => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"grant"});
+    if (url.pathname === base+"/task-prompts") {
+      reads.push(url.searchParams.toString());
+      return json(url.searchParams.has("before") ? {matches:[{turn:"old",row:"answer",count:2}]}
+        : {matches:[{turn:"latest",row:"prompt",count:1}],before:"latest"});
+    }
+    if (url.pathname === base+"/task") {
+      const old = url.searchParams.get("anchor") === "old";
+      return json({task,head:"latest",headStatus:"completed",turns:old
+        ? [{id:"old",status:"completed",timeline:[],answer:{kind:"markdown",text:"hit hit"}}]
+        : [{id:"latest",status:"completed",prompt:"hit",timeline:[]}]});
+    }
+    return json({groups:[]});
+  },"/project",undefined,base);
+  try {
+    const {document} = f, {Event} = document.defaultView!;
+    const press = (target: Element,key:string,options = {}) =>
+      target.dispatchEvent(Object.assign(new Event("keydown",{bubbles:true,cancelable:true}),{key,...options}));
+    await vi.waitFor(() => expect(document.querySelector("[data-turn=latest]")).toBeTruthy());
+    const draft = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    draft.value = "draft";
+    const highlights = new Map<string,Set<Range>>();
+    Object.defineProperty(document.defaultView!,"CSS",{value:{highlights}});
+    vi.spyOn(document,"createRange").mockImplementation(() => {
+      const range = {
+        startContainer:document as Node,startOffset:0,
+        setStart(node:Node,offset:number) { this.startContainer = node; this.startOffset = offset; },
+        setEnd() {},getBoundingClientRect:() => ({top:40}),
+      };
+      return range as unknown as Range;
+    });
+    const active = () => highlights.get("workspace-chat-find")?.values().next().value?.startOffset;
+    const form = document.querySelector<HTMLElement>(".session-chat-find")!;
+    expect(form.hidden).toBe(true);
+    expect(press(draft,"f",{ctrlKey:true})).toBe(false);
+    expect(form.hidden).toBe(false);
+    const input = form.querySelector("input")!, counter = form.querySelector("output")!;
+    input.value = "hit"; input.dispatchEvent(new Event("input"));
+    await vi.waitFor(() => expect(counter.textContent).toBe("3 / 3"));
+    expect(reads).toEqual(["task=task-a&find=hit","task=task-a&find=hit&before=latest"]);
+    press(input,"Enter",{shiftKey:true});
+    await vi.waitFor(() => expect(document.querySelector("[data-turn=old]")).toBeTruthy());
+    expect(counter.textContent).toBe("2 / 3");
+    await vi.waitFor(() => expect(active()).toBe(4));
+    press(input,"Enter",{shiftKey:true});
+    expect(counter.textContent).toBe("1 / 3");
+    await vi.waitFor(() => expect(active()).toBe(0));
+    press(input,"Enter");
+    expect(counter.textContent).toBe("2 / 3");
+    press(input,"Escape");
+    expect(form.hidden).toBe(true);
+    expect(active()).toBeUndefined();
+    expect(draft.value).toBe("draft");
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("limits a prompt directory jump to nearby turns until scrolling or returning to the latest", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = {id:"task-a",title:"Task",status:"ready",metrics:{turnCount:100},
@@ -4936,6 +5032,35 @@ test("searches task titles and project names when Chinese input is committed", a
   } finally { document.body.replaceChildren(); }
 });
 
+test("profile display imports browser defaults once and follows saved and streamed changes", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const storage = new Map([["agentbot-workspace-theme",'"light"'],["agentbot-workspace-preview-font-size","18"]]);
+  const changes: unknown[] = [];
+  const f = client(null,"",workspace,async (url,init) => {
+    if (url.pathname === base+"/session") return Response.json({csrf:"grant",displaySettings:{theme:"dark"}});
+    if (url.pathname === base+"/display-settings") {
+      changes.push(JSON.parse(String(init!.body)));
+      return Response.json({theme:changes.length === 1 ? "dark" : "light",previewFontSize:18});
+    }
+    if (url.pathname === base+"/tasks") return Response.json({items:[],recent:[],groups:[]});
+    return Response.json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",storage,base);
+  const app = f.document.querySelector<HTMLElement>("agentbot-workspace")!;
+  try {
+    await vi.waitFor(() => expect(storage.has("agentbot-workspace-theme")).toBe(false));
+    expect(changes).toEqual([{initialize:true,preferences:{theme:"light",previewFontSize:18}}]);
+    expect(f.document.documentElement.dataset.workspaceTheme).toBe("dark");
+    expect(app.style.getPropertyValue("--workspace-preview-font-size")).toBe("18px");
+    f.document.querySelector<HTMLButtonElement>(".toggle-theme")!.click();
+    await vi.waitFor(() => expect(changes[1]).toEqual({initialize:false,preferences:{theme:"light"}}));
+    expect(storage.has("agentbot-workspace-theme")).toBe(false);
+    await f.eventSources[0]!.emit("display-settings",{theme:"dark",previewFontSize:14});
+    expect(app.style.getPropertyValue("--workspace-preview-font-size")).toBe("14px");
+    expect(f.document.documentElement.dataset.workspaceTheme).toBe("dark");
+    expect(changes).toHaveLength(2);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("task subtitles toggle independently from recently used, preserve rows and roll back failed saves", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const project = {id:"project",name:"project",root:"/project",count:1};
@@ -5228,6 +5353,54 @@ test("reveals more recently used tasks inside the collapsible list", async () =>
     await f.eventSources[0]!.emit("tasks",{});
     await vi.waitFor(() => expect(f.fetcher.mock.calls.filter(([url]) => url.searchParams.get("recent") === "all")).toHaveLength(2));
     expect(ids()).toHaveLength(7);
+  } finally { document.body.replaceChildren(); }
+});
+
+test.each([undefined, "first"])("phone Back keeps the task just opened from the list (previously %s)", async previous => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const project = { id: "project", name: "project", root: "/project", count: 2 };
+  const items = ["first", "second"].map(id => ({ id, title: id, project, workspace }));
+  const href = "http://localhost"+base+"?pane=tasks"+(previous ? "&task="+previous : "");
+  const f = client(null, "", href, async (url, init) => ({ ok: true, json: async () => {
+    if (url.pathname === base+"/session") return { csrf: "test-grant" };
+    if (url.pathname === base+"/tasks") return url.searchParams.has("project") ? { items } : { groups: [project] };
+    if (url.pathname === base+"/task" || url.pathname === base+"/focus") {
+      const id = url.searchParams.get("task") ?? JSON.parse(String(init?.body)).task;
+      return { task: items.find(item => item.id === id), turns: [], version: 1 };
+    }
+    return { entries: [], total: 0, page: 0, totalPages: 1 };
+  } }), "", undefined, base, undefined, true, undefined, 390);
+  const { document, history, location } = f;
+  const app = document.querySelector<HTMLElement & { taskId?: string; filesPanel: { taskId?: string } }>("agentbot-workspace")!;
+  const row = () => document.querySelector<HTMLButtonElement>("[data-session-task=second]")!;
+  try {
+    await vi.waitFor(() => {
+      expect(row()).toBeTruthy();
+      expect(app.taskId).toBe(previous);
+      expect(app.dataset.pane).toBe("tasks");
+    });
+    row().click();
+    await vi.waitFor(() => expect(history.state?.route).toMatchObject({ task: "second", pane: "chat" }));
+    const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    input.value = "第二个任务的草稿";
+    input.dispatchEvent(new document.defaultView!.Event("input"));
+    const backToList = () => {
+      history.back();
+      expect(app.dataset.pane).toBe("tasks");
+      expect(history.state?.route).toMatchObject({ task: "second", pane: "tasks" });
+      expect(location.searchParams.get("task")).toBe("second");
+      expect(row().getAttribute("aria-current")).toBe("true");
+      expect(document.querySelector("[data-session-task=first][aria-current=true]")).toBeNull();
+      expect(app.filesPanel.taskId).toBe("second");
+      expect(input.value).toBe("第二个任务的草稿");
+    };
+    backToList();
+    history.forward();
+    expect(app.dataset.pane).toBe("chat");
+    backToList();
+    row().click();
+    expect(app.dataset.pane).toBe("chat");
+    backToList();
   } finally { document.body.replaceChildren(); }
 });
 
@@ -7231,6 +7404,77 @@ test("external Codex chat offers retry and fork without replaying a blocked draf
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("mobile Send queues after one second but waits for release to dismiss the keyboard", async () => {
+  vi.useFakeTimers();
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const posts: {action:string;text:string}[] = [];
+  const f = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => {
+    const json = (data:unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") return json({groups:[]});
+    if (url.pathname === base+"/task") return json({task:{id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace},
+      head:"running-turn",headStatus:"running",turns:[]});
+    if (url.pathname === base+"/operation") {
+      posts.push(JSON.parse(String(init?.body)));
+      return json({status:"accepted",queued:true});
+    }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base,undefined,true,undefined,390);
+  try {
+    const {document} = f, {Event} = document.defaultView!;
+    await vi.waitFor(() => expect(document.querySelector(".session-composer .session-primary")?.getAttribute("aria-label")).toBe("追加到当前轮次"));
+    const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const send = document.querySelector<HTMLButtonElement>(".session-composer .session-primary")!;
+    Object.defineProperty(send,"getClientRects",{value:() => [{}]});
+    Object.defineProperty(document,"activeElement",{value:input,configurable:true});
+    const blur = input.blur = vi.fn();
+    const pointer = (type:string,x=10) => Object.assign(new Event(type,{bubbles:true,cancelable:true}),
+      {isPrimary:true,button:0,pointerType:"touch",pointerId:1,clientX:x,clientY:10}) as PointerEvent;
+    input.value = "Next turn"; input.dispatchEvent(new Event("input"));
+    const down = pointer("pointerdown");
+    send.onpointerdown!(down);
+    expect(down.defaultPrevented).toBe(true);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(posts).toHaveLength(0);
+    expect(blur).not.toHaveBeenCalled();
+    expect(input.value).toBe("Next turn");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(document.querySelector(".session-queued-prompt")?.textContent).toBe("Next turn");
+    expect(input.value).toBe("");
+    expect(blur).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(posts).toMatchObject([{action:"queue",text:"Next turn"}]);
+    expect(blur).not.toHaveBeenCalled();
+    send.onpointerup!(pointer("pointerup"));
+    expect(blur).toHaveBeenCalledOnce();
+    const release = new Event("touchend",{cancelable:true});
+    send.dispatchEvent(release);
+    expect(release.defaultPrevented).toBe(true);
+    const click = Object.assign(new Event("click",{cancelable:true}),{detail:1});
+    send.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    input.value = "Keep this"; input.dispatchEvent(new Event("input"));
+    send.onpointerdown!(pointer("pointerdown"));
+    send.onpointermove!(pointer("pointermove",35));
+    await vi.advanceTimersByTimeAsync(1100);
+    send.onpointerup!(pointer("pointerup",35));
+    send.onpointerdown!(pointer("pointerdown"));
+    send.onpointercancel!(pointer("pointercancel"));
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(posts).toHaveLength(1);
+    expect(input.value).toBe("Keep this");
+    expect(blur).toHaveBeenCalledOnce();
+    send.onpointerdown!(pointer("pointerdown"));
+    send.onpointerup!(pointer("pointerup"));
+    expect(send.dispatchEvent(new Event("touchend",{cancelable:true}))).toBe(true);
+    input.closest("form")!.dispatchEvent(new Event("submit",{cancelable:true}));
+    expect(input.value).toBe("");
+    expect(blur).toHaveBeenCalledTimes(2);
+    input.dispatchEvent(Object.assign(new Event("keydown",{cancelable:true}),{key:"Enter"}));
+    expect(blur).toHaveBeenCalledTimes(2);
+  } finally { f.document.body.replaceChildren(); vi.useRealTimers(); }
+});
+
 test("sends and steers through the same composer while keeping the queue and stale drafts explicit", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const posts: Array<{action:string;turn?:string;text:string}> = [];
@@ -7254,10 +7498,13 @@ test("sends and steers through the same composer while keeping the queue and sta
     const send = document.querySelector<HTMLButtonElement & {tooltipDetail():string}>(".session-composer .session-primary")!;
     expect(send.getAttribute("data-tooltip-detail-shortcut")).toBe("Control+Enter Meta+Enter Alt+Enter");
     expect(send.tooltipDetail()).toBe("发送排队消息");
+    Object.defineProperty(document,"activeElement",{value:input(),configurable:true});
+    const blur = input().blur = vi.fn();
     type("Steer via Send");
     input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
     const pressEnter = (modifiers: object = {}) => input().dispatchEvent(Object.assign(new window.Event("keydown",{cancelable:true}),{key:"Enter",...modifiers}));
     type("Steer via shortcut"); pressEnter();
+    expect(blur).not.toHaveBeenCalled();
     type("Next turn Ctrl"); pressEnter({ctrlKey:true});
     type("Next turn Cmd"); pressEnter({metaKey:true});
     type("Next turn Alt"); pressEnter({altKey:true});

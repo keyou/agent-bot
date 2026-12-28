@@ -174,7 +174,7 @@ export class DraftSuggestions {
     const commit = next => {
       if (feature.issue) return;
       const settings = inline ? {...next,images:images.checked} : next;
-      if (inline) feature.editing = true;
+      feature.editing = true;
       feature.clear();
       if (!inline) for (const page of this.session.taskPages.values()) delete page.data.draftSuggestion;
       changed = true;
@@ -305,7 +305,7 @@ export class DraftSuggestions {
       closePicker?.(false,true);
       if (changed) {
         await feature.saving;
-        if (inline) feature.editing = false;
+        feature.editing = false;
         if (this.session.csrf === grant) feature.restore();
       }
     },{once:true});

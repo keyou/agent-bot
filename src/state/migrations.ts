@@ -345,9 +345,10 @@ export const migrations = [
   `CREATE INDEX IF NOT EXISTS idx_reset_by_session
     ON audit_events(json_extract(payload_json, '$.localSessionId'), id DESC)
     WHERE event_type = 'session_reset_to_turn';`,
-  `CREATE TABLE IF NOT EXISTS workspace_suggestion_settings (
-    owner_id TEXT PRIMARY KEY,
-    value_json TEXT NOT NULL
+  `CREATE TABLE IF NOT EXISTS profile_migrations (
+    profile_id TEXT NOT NULL,
+    migration TEXT NOT NULL,
+    PRIMARY KEY (profile_id, migration)
   );`,
   `CREATE TABLE IF NOT EXISTS workspace_draft_stats (
     owner_id TEXT NOT NULL,
@@ -367,12 +368,6 @@ export const migrations = [
     feature TEXT NOT NULL,
     slot TEXT,
     UNIQUE(owner_id, feature, slot)
-  );`,
-  `CREATE TABLE IF NOT EXISTS workspace_task_list_settings (
-    owner_id TEXT NOT NULL,
-    account_id TEXT NOT NULL,
-    show_subtitles INTEGER NOT NULL,
-    PRIMARY KEY (owner_id, account_id)
   );`,
   `CREATE INDEX IF NOT EXISTS idx_workspace_notification_turn ON turn_snapshots(turn_id)
     WHERE json_array_length(snapshot_json, '$.taskNotificationCard') > 0;

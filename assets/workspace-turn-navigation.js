@@ -43,6 +43,7 @@ export class TurnNavigation {
     this.save = save;
     this.activeTurn = activeTurn;
     this.numbers = headerNumbers;
+    this.find = session.app.createChatFind(this,reading);
     const trigger = this.trigger = iconButton('对话导航',listPath,'session-turn-trigger',() => this.menu.inert ? this.open() : this.close());
     trigger.setAttribute('aria-expanded','false');
     trigger.setAttribute('aria-haspopup','dialog');
@@ -173,6 +174,7 @@ export class TurnNavigation {
   }
 
   dispose() {
+    this.find.dispose();
     this.close();
     this.resize.disconnect();
     this.controller?.abort();
@@ -185,6 +187,7 @@ export class TurnNavigation {
     const s = this.session, task = s.newDraft ? undefined : s.task;
     const changed = task?.id !== this.task;
     if (changed || !task) {
+      this.find.close();
       this.close();
       this.forgetOrigin();
       this.task = task?.id;
@@ -213,6 +216,7 @@ export class TurnNavigation {
         } else this.hidePreview();
       }
       this.key = key;
+      if (!this.find.form.hidden) this.find.query();
       this.controller?.abort();
       this.total = this.loading = this.items = this.error = this.byTurn = undefined;
       this.running = running;
@@ -741,6 +745,7 @@ export class TurnNavigation {
   }
 
   open() {
+    this.find.close();
     if (!this.task || this.trigger.disabled) return;
     this.hidePreview();
     this.exit = undefined;
@@ -904,16 +909,16 @@ export class TurnNavigation {
   async returnToOrigin() {
     if (this.origin && !this.jumping && await this.go(this.origin)) this.forgetOrigin();
   }
-  async go(position) {
+  async go(position,signal) {
     const s = this.session, task = this.task;
     this.jumping = true;
     try {
       if (position.bottom ? s.hasNewer() || s.task.external : position.turn && !s.turnNodes.has(position.turn)) {
-        await s.refreshConversation(true,{anchor:position.turn ?? null,position,navigation:true});
+        await s.refreshConversation(true,{anchor:position.turn ?? null,position,navigation:true,signal});
       }
-      if (this.disposed || this.task !== task || s.selecting || s.newDraft) return false;
+      if (signal?.aborted || this.disposed || this.task !== task || s.selecting || s.newDraft) return false;
       if (position.turn && !s.turnNodes.has(position.turn)) {
-        if (s.chatError.hidden) s.setChatError('未找到这条提问，请重新打开对话导航。');
+        if (!signal && s.chatError.hidden) s.setChatError('未找到这条提问，请重新打开对话导航。');
         return false;
       }
       s.pendingPosition = position;

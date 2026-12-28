@@ -2744,19 +2744,19 @@ import { measureResize } from "./workspace-performance.js";
     const saved = stored(fileFindHistoryKey);
     return Array.isArray(saved) ? saved.slice(0,fileFindHistoryLimit).filter(validFileFindQuery) : [];
   };
-  class WorkspaceFileFind {
-    constructor(files) {
-      this.files = files;
+  class WorkspaceFindBar {
+    constructor(subject,regex) {
       const form = this.form = element('form',undefined,'workspace-file-find');
-      form.hidden = true; form.setAttribute('role','search'); form.setAttribute('aria-label','查找文件内容');
+      form.hidden = true; form.setAttribute('role','search'); form.setAttribute('aria-label','查找'+subject+'内容');
       const field = element('div',undefined,'workspace-file-find-field');
       const input = this.input = element('input'); input.type = 'text'; input.maxLength = fileFindQueryLimit;
-      input.placeholder = '在文件中查找'; input.setAttribute('aria-label',input.placeholder);
+      input.placeholder = '在'+subject+'中查找'; input.setAttribute('aria-label',input.placeholder);
       input.setAttribute('aria-keyshortcuts',applePlatform?'Meta+F':'Control+F');
       this.options = {};
       const modes = element('div',undefined,'workspace-file-find-modes');
       modes.setAttribute('role','group'); modes.setAttribute('aria-label','查找选项');
       for (const [option,label,tooltip] of [['matchCase','Aa','区分大小写'],['wholeWord','ab','全词匹配'],['regex','.*','使用正则表达式']]) {
+        if (option === 'regex' && !regex) continue;
         const button = element('button',label,'workspace-file-find-mode');
         button.type = 'button'; button.setAttribute('aria-label',tooltip); button.dataset.tooltip = tooltip;
         button.setAttribute('aria-pressed','false');
@@ -2773,14 +2773,181 @@ import { measureResize } from "./workspace-performance.js";
       counter.setAttribute('role','status'); counter.setAttribute('aria-atomic','true');
       this.previous = iconControl('button','chevronUp','上一项匹配');
       this.next = iconControl('button','chevronDown','下一项匹配');
-      const close = iconControl('button','close','关闭文件查找');
+      const close = iconControl('button','close','关闭'+subject+'查找');
       this.previous.onclick = () => this.step(-1);
       this.next.onclick = () => this.step(1);
       close.onclick = () => this.close(true);
-      const excerpt = this.excerpt = element('div',undefined,'workspace-file-find-excerpt'); excerpt.hidden = true;
-      form.append(field,counter,this.previous,this.next,close,excerpt); files.content.after(form);
-      input.oninput = () => { this.historyNavigation = undefined; this.query(); };
+      form.append(field,counter,this.previous,this.next,close);
       form.onsubmit = event => event.preventDefault();
+    }
+  }
+  class WorkspaceChatFind extends WorkspaceFindBar {
+    constructor(navigation,reading) {
+      super('当前任务',false);
+      this.navigation = navigation;
+      this.session = navigation.session;
+      this.form.classList.add('session-chat-find');
+      this.input.maxLength = 256;
+      this.input.oncompositionstart = () => this.cancel();
+      this.input.oninput = event => { if (!event.isComposing) this.query(); };
+      this.input.oncompositionend = () => this.query();
+      reading.append(this.form);
+      window.addEventListener('keydown',this.handleKey);
+    }
+    dispose() {
+      this.close();
+      window.removeEventListener('keydown',this.handleKey);
+    }
+    handleKey = event => {
+      const s = this.session, target = event.target;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || !target?.nodeType) return;
+      // Clicking the scrollable transcript releases focus to body after text selection.
+      const selection = window.getSelection?.();
+      const unfocused = target === document.body || target === document.documentElement;
+      if (!s.chat.contains(target) && !(unfocused && (s.chat.matches(':hover') ||
+        s.body.contains(selection?.anchorNode) || window.innerWidth <= 950 && s.app.dataset.pane === 'chat'))) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key?.toLowerCase() === 'f') {
+        if (!s.task || s.newDraft || s.selecting || s.app.querySelector('dialog[open]')) return;
+        event.preventDefault();
+        if (event.repeat) return;
+        if (this.form.hidden) this.returnFocus = target;
+        this.navigation.close();
+        this.form.hidden = false;
+        const selected = selection && !selection.isCollapsed && s.body.contains(selection.anchorNode)
+          && s.body.contains(selection.focusNode) ? selection.toString().trim() : '';
+        if (selected && selected.length <= this.input.maxLength && !/[\r\n]/u.test(selected)) this.input.value = selected;
+        this.input.focus({preventScroll:true}); this.input.select?.();
+        this.query();
+      } else if (!this.form.hidden && event.key === 'Escape') {
+        event.preventDefault(); this.close(true);
+      } else if (target === this.input && event.key === 'Enter') {
+        event.preventDefault();
+        if (this.failed) this.query(); else this.step(event.shiftKey ? -1 : 1);
+      }
+    };
+    clearHighlight() {
+      window.CSS?.highlights?.delete('workspace-chat-find');
+      window.CSS?.highlights?.delete('workspace-chat-others');
+      this.fallback?.classList.remove('session-chat-find-target');
+      this.fallback = undefined;
+    }
+    cancel() {
+      clearTimeout(this.timer);
+      this.request?.abort(); this.jump?.abort();
+      this.clearHighlight();
+      this.matches = []; this.total = this.cursor = 0;
+      this.failed = this.loading = false;
+    }
+    close(focus = false) {
+      if (this.form.hidden) return;
+      this.cancel();
+      this.form.hidden = true; this.input.value = '';
+      this.form.removeAttribute('data-bottom');
+      if (focus && this.returnFocus?.isConnected) this.returnFocus.focus?.({preventScroll:true});
+      this.returnFocus = undefined;
+    }
+    update() {
+      this.previous.disabled = this.next.disabled = this.total < 2;
+      this.counter.textContent = this.failed ? '查找失败' : this.total
+        ? (this.total-this.cursor)+' / '+this.total+(this.loading ? '+' : '')
+        : this.loading ? '查找中…' : this.input.value ? '无匹配' : '0 / 0';
+      this.counter.dataset.tooltip = this.failed || this.counter.textContent;
+      this.form.toggleAttribute('data-error',Boolean(this.failed));
+    }
+    query() {
+      this.cancel();
+      const find = this.input.value;
+      this.loading = Boolean(find);
+      this.update();
+      if (!find) return;
+      const params = {task:this.session.task.id,find,matchCase:this.options.matchCase ? 1 : undefined,
+        wholeWord:this.options.wholeWord ? 1 : undefined};
+      this.pattern = workspaceFindPattern(find,this.options);
+      this.request = new AbortController();
+      this.timer = setTimeout(() => this.search(params,this.request.signal),160);
+    }
+    async search(params,signal) {
+      const seen = new Set();
+      try {
+        do {
+          const {matches,before} = await this.session.fetch('/task-prompts',{params,signal});
+          if (signal.aborted) return;
+          if (before && seen.has(before)) throw new Error('对话已更新，请重试');
+          seen.add(before); params.before = before;
+          const first = !this.total && matches.length;
+          // Pages arrive newest first. Keep the selected occurrence fixed as older pages arrive.
+          for (const match of matches) {
+            this.total += match.count;
+            this.matches.push({...match,end:this.total});
+          }
+          this.loading = Boolean(before);
+          if (first) { this.cursor = matches[0].count-1; void this.reveal(); }
+          this.update();
+        } while (params.before && !signal.aborted);
+      } catch (error) {
+        if (signal.aborted) return;
+        this.failed = error.message; this.loading = false; this.update();
+      }
+    }
+    step(delta) {
+      if (!this.total) return;
+      this.cursor = (this.cursor-delta+this.total)%this.total;
+      this.update(); void this.reveal();
+    }
+    async reveal() {
+      this.jump?.abort(); this.clearHighlight();
+      const {signal} = this.jump = new AbortController();
+      const s = this.session, nav = this.navigation;
+      const {turn,row,end} = this.matches.find(item => this.cursor < item.end);
+      const origin = nav.origin || s.position(true) || {bottom:true};
+      const offset = -Math.round(s.body.clientHeight*.3);
+      const position = {turn,offset,target:{row,offset}};
+      const arrived = await nav.go(position,signal);
+      if (signal.aborted) return;
+      nav.origin = origin; nav.back.hidden = false;
+      const node = s.turnNodes.get(turn)?.rows.get(row)?.node;
+      const root = node?.querySelector(row === 'answer' ? '.markdown-body' : '.session-message-text');
+      if (!arrived || !root) {
+        this.failed = '无法定位消息，按回车重新查找'; this.update(); return;
+      }
+      let active, index = 0;
+      const others = [];
+      for (const match of root.textContent.matchAll(this.pattern)) {
+        const current = index++ === end-this.cursor-1;
+        if (!current && others.length >= 100) { if (active) break; continue; }
+        const range = textRange(root,match.index,match.index+match[0].length);
+        if (current) active = range;
+        else if (range) others.push(range);
+      }
+      if (active && window.CSS?.highlights && typeof Highlight === 'function') {
+        CSS.highlights.set('workspace-chat-find',new Highlight(active));
+        CSS.highlights.set('workspace-chat-others',new Highlight(...others));
+      } else {
+        this.fallback = root; root.classList.add('session-chat-find-target');
+      }
+      if (!active) return;
+      const rect = active.getBoundingClientRect(), bounds = node.getBoundingClientRect();
+      position.target.offset += Math.round(rect.top-bounds.top);
+      s.pendingPosition = position; s.restorePosition();
+      // Scroll can be clamped at either end of a short conversation.
+      const hit = active.getBoundingClientRect(), bar = this.form.getBoundingClientRect();
+      if (hit.bottom > bar.top && hit.top < bar.bottom && hit.right > bar.left && hit.left < bar.right)
+        this.form.toggleAttribute('data-bottom');
+      const scroller = selectionElement(active.startContainer)?.closest('pre,.table-scroll');
+      if (scroller && scroller.scrollWidth > scroller.clientWidth) {
+        const view = scroller.getBoundingClientRect();
+        if (rect.left < view.left || rect.right > view.right) scroller.scrollLeft += rect.left-view.left-24;
+      }
+      s.app.queuePersist();
+    }
+  }
+  class WorkspaceFileFind extends WorkspaceFindBar {
+    constructor(files) {
+      super('文件',true);
+      this.files = files;
+      const excerpt = this.excerpt = element('div',undefined,'workspace-file-find-excerpt'); excerpt.hidden = true;
+      this.form.append(excerpt); files.content.after(this.form);
+      this.input.oninput = () => { this.historyNavigation = undefined; this.query(); };
       files.content.parentElement.addEventListener('keydown',event => this.handleKey(event));
     }
     get activeTab() { return this.files.tabs.get(this.files.activeKey); }
@@ -3894,7 +4061,7 @@ import { measureResize } from "./workspace-performance.js";
       this.tabBar.addEventListener('scroll',() => this.rememberTabsScroll());
       this.tabResize = new ResizeObserver(() => this.resizeTabs()); this.tabResize.observe(this.tabBar);
       this.toolbar = this.querySelector('.content-toolbar'); this.content = this.querySelector('.content-body');
-      this.content.toggleAttribute('data-wrap',stored(previewWrapKey) === true);
+      this.content.toggleAttribute('data-wrap',this.closest('agentbot-workspace')?.profileDisplay?.previewWrap ?? (stored(previewWrapKey) === true));
       this.previewNotice = element('p',undefined,'workspace-preview-notice');
       window.addEventListener('message',this.bindHtmlLinks);
       this.previewNotice.hidden = true; this.previewNotice.setAttribute('role','status'); this.content.before(this.previewNotice);
@@ -6715,7 +6882,9 @@ import { measureResize } from "./workspace-performance.js";
     toggleWrap() {
       if (!this.hasCodePreview()) return;
       this.setWrap(!this.wrap);
-      put(previewWrapKey,this.wrap);
+      const app = this.closest('agentbot-workspace');
+      if (app.profileDisplay) app.saveDisplay({previewWrap:this.wrap});
+      else put(previewWrapKey,this.wrap);
     }
     setWrap(enabled) {
       if (this.wrap === enabled) return;
@@ -7815,6 +7984,7 @@ import { measureResize } from "./workspace-performance.js";
       else if (!this.fileStream && this.filesPanel) this.watchFiles(this.filesPanel);
     }
     createIcon(name) { return icon(name); }
+    createChatFind(navigation,reading) { return new WorkspaceChatFind(navigation,reading); }
     toolIcon(kind) {
       const glyph = icon(Object.hasOwn(toolIcons,kind) ? toolIcons[kind] : 'tool');
       glyph.classList.add('session-tool-icon');
@@ -7885,11 +8055,7 @@ import { measureResize } from "./workspace-performance.js";
       window.navigator?.virtualKeyboard?.addEventListener('geometrychange',this.syncVisibleViewport);
       this.systemTheme = window.matchMedia?.('(prefers-color-scheme: dark)');
       this.themePreference = stored(themeKey);
-      this.themeToggle.onclick = () => {
-        this.themePreference = document.documentElement.dataset.workspaceTheme === 'dark' ? 'light' : 'dark';
-        put(themeKey,this.themePreference);
-        this.applyTheme();
-      };
+      this.themeToggle.onclick = () => this.setThemePreference(document.documentElement.dataset.workspaceTheme === 'dark' ? 'light' : 'dark');
       this.systemTheme?.addEventListener?.('change',this.applyTheme);
       window.addEventListener('storage',this.syncPreferences);
       window.addEventListener('keydown',this.previewTextShortcut);
@@ -8070,11 +8236,53 @@ import { measureResize } from "./workspace-performance.js";
       button.replaceChildren(icon(active ? 'exitFullscreen' : 'fullscreen'));
       button.dataset.tooltip = label; button.setAttribute('aria-label',label); button.setAttribute('aria-pressed',String(active));
     };
+    connectDisplay(settings) {
+      if (!settings) return;
+      // Import legacy browser preferences once, without overwriting a profile edited elsewhere.
+      const theme = stored(themeKey), font = stored(previewFontKey), wrap = stored(previewWrapKey);
+      const legacy = {};
+      if (['light','dark'].includes(theme)) legacy.theme = theme;
+      if (Number.isInteger(font) && font >= minPreviewFontSize && font <= maxPreviewFontSize) legacy.previewFontSize = font;
+      if (typeof wrap === 'boolean') legacy.previewWrap = wrap;
+      this.receiveDisplay(settings);
+      if (Object.keys(legacy).length) this.saveDisplay(legacy,true);
+    }
+    receiveDisplay(settings) {
+      if (!settings || this.displayWrite) return;
+      this.profileDisplay = settings;
+      this.themePreference = settings.theme === 'system' ? null : settings.theme ?? null;
+      this.applyTheme();
+      this.applyPreviewFontSize(settings.previewFontSize);
+      this.filesPanel?.setWrap(settings.previewWrap === true);
+    }
+    saveDisplay(preferences,initialize = false) {
+      const grant = this.sessions.csrf;
+      const write = this.displayWrite = Promise.resolve(this.displayWrite).then(async () => {
+        if (grant !== this.sessions.csrf) return;
+        try {
+          const saved = await this.sessions.fetch('/display-settings',{body:{preferences,initialize}});
+          if (grant !== this.sessions.csrf) return;
+          this.profileDisplay = saved;
+          if (initialize) {
+            try { for (const key of [themeKey,previewFontKey,previewWrapKey]) window.localStorage.removeItem(key); } catch {}
+          }
+        } catch {
+          if (grant === this.sessions.csrf) this.sessions.setChatError('工作台显示设置未保存，请重试。');
+        }
+      }).finally(() => {
+        if (this.displayWrite !== write) return;
+        this.displayWrite = undefined;
+        if (grant === this.sessions.csrf) this.receiveDisplay(this.profileDisplay);
+      });
+    }
     setThemePreference(value) {
       this.themePreference = ['light','dark'].includes(value) ? value : null;
-      put(themeKey,this.themePreference); this.applyTheme();
+      if (this.profileDisplay) this.saveDisplay({theme:this.themePreference ?? 'system'});
+      else put(themeKey,this.themePreference);
+      this.applyTheme();
     }
     syncPreferences = event => {
+      if (this.profileDisplay) return;
       if (event.key === themeKey || event.key === null) {
         this.themePreference = stored(themeKey);
         this.applyTheme();
@@ -8099,7 +8307,8 @@ import { measureResize } from "./workspace-performance.js";
     }
     setPreviewFontSize(size) {
       this.applyPreviewFontSize(size);
-      put(previewFontKey,size);
+      if (this.profileDisplay) this.saveDisplay({previewFontSize:this.previewFontSize});
+      else put(previewFontKey,size);
     }
     previewTextShortcut = event => {
       if (event.defaultPrevented || event.isComposing) return;
@@ -8995,7 +9204,9 @@ import { measureResize } from "./workspace-performance.js";
         const chat = this.taskId ? this.sessions?.position() : this.chatPositionFromUrl(href);
         if (chat && !chat.bottom) url.searchParams.set('chat',JSON.stringify(chat));
       }
-      if (!this.taskId && route.pane !== (landing ? 'chat' : 'files')) url.searchParams.set('pane',route.pane);
+      // A background tab still sets entry, even if session renewal clears the task's history state.
+      const savePane = route.task ? window.innerWidth <= 950 : route.pane !== (landing ? 'chat' : 'files');
+      if (savePane) url.searchParams.set('pane',route.pane);
       if (route.listMode !== 'files') url.searchParams.set('list',route.listMode);
       if (route.tab) {
         url.searchParams.set('entry',route.tab.path);
@@ -9065,7 +9276,7 @@ import { measureResize } from "./workspace-performance.js";
       // Save the local trail for reload without copying the whole trail into every history entry.
       if (event?.type === 'pagehide' || event?.type === 'beforeunload') state.visits = this.filesPanel.visits;
       if (state.visits || current?.workspace !== historyScope || current.url !== url || current.index !== this.historyIndex
-        || current.visitIndex !== state.visitIndex || current.route?.pane !== state.route.pane) {
+        || current.visitIndex !== state.visitIndex || current.route?.task !== state.route.task || current.route?.pane !== state.route.pane) {
         window.history.replaceState(state,'',url);
       }
       this.syncedUrl = url; this.filesPanel.updateNavigation();
@@ -9185,9 +9396,17 @@ import { measureResize } from "./workspace-performance.js";
       const sameIndex = event.state.index === this.historyIndex; this.rememberPosition();
       clearTimeout(this.persistTimer); this.taskHistoryPending = false;
       const targetTask = appBase ? this.taskFromUrl(window.location.href) : undefined;
+      const panelTask = this.filesPanel.taskId, pane = panelTask ? event.state.route?.pane : undefined;
+      // A phone's list entry predates the selection. Reveal it without reopening its old task or file tabs.
+      if (appBase && this.sessions?.csrf && !this.sessions.newDraft && direction < 0 && narrowFileLayout()
+        && this.dataset.pane === 'chat' && pane === 'tasks' && targetTask !== panelTask) {
+        if (this.sessions.selecting && this.sessions.target !== panelTask) this.sessions.cancelSelection();
+        this.selectPane('tasks');
+        this.historyIndex = event.state.index; this.finishHistoryTraversal(); this.persistHistory();
+        return;
+      }
       if (appBase && this.sessions?.selecting && this.sessions.target !== targetTask) this.sessions.cancelSelection();
       const position = sameIndex ? undefined : this.positions.get(event.state.index) || event.state.position;
-      const panelTask = this.filesPanel.taskId, pane = panelTask ? event.state.route?.pane : undefined;
       if (appBase && targetTask !== panelTask && this.sessions?.csrf) {
         const href = window.location.href, index = event.state.index;
         if (targetTask) { this.taskHistoryPending = true; void this.sessions.choose(targetTask,{history:true,href,index,position,pane:event.state.route?.pane}); }
