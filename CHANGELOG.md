@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.13] - 2026-12-28
+
 ### 中文
 
 - 在工作台选择 Antigravity 等 ACP Agent 新建任务，重启后可继续支持恢复的会话。
