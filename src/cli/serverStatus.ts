@@ -35,6 +35,7 @@ export function formatServerStatus(data: unknown, language: CliLanguage = cliLan
     : {};
   const state = value.running === false
     ? cliText("not running", "未运行", language)
+    : value.startupError ? cliText("startup failed", "启动失败", language)
     : value.ready === false
       ? cliText("starting", "正在启动", language)
       : cliText("running", "运行中", language);
@@ -50,6 +51,7 @@ export function formatServerStatus(data: unknown, language: CliLanguage = cliLan
     `${cliText("Agent Bot server: ", "Agent Bot 服务：", language)}${state}`,
     `${cliText("Lark App ID: ", "飞书 App ID：", language)}${value.feishuAppId ?? cliText("not configured", "未配置", language)}`,
     ...(value.ready !== false && feishuConnectionFailed(value) ? [feishuConnectionWarning(language)] : []),
+    ...(typeof value.startupError === "string" ? [value.startupError] : []),
     ...(typeof value.workspaceUrl === "string" ? [`Workspace: ${value.workspaceUrl}`] : []),
     `${cliText("PID: ", "PID：", language)}${value.pid ?? "-"}`,
     `${cliText("Started at: ", "启动时间：", language)}${value.startedAt ?? "-"}`,

@@ -6,7 +6,7 @@ export interface InitCommandOptions {
 }
 
 export function parseInitCommandOptions(input: string[]): InitCommandOptions {
-  const supported = new Set(["--json", "--skip-feishu", "--reconfigure-feishu", "--reset"]);
+  const supported = new Set(["--json", "--feishu", "--skip-feishu", "--reconfigure-feishu", "--reset"]);
   const unsupported = input.filter((value) => !supported.has(value));
   if (unsupported.length > 0) {
     throw new Error(cliText(
@@ -16,14 +16,14 @@ export function parseInitCommandOptions(input: string[]): InitCommandOptions {
   }
   const options = {
     json: input.includes("--json"),
-    skipFeishu: input.includes("--skip-feishu"),
+    skipFeishu: !input.includes("--feishu") && !input.includes("--reconfigure-feishu"),
     reconfigureFeishu: input.includes("--reconfigure-feishu"),
     reset: input.includes("--reset"),
   };
-  if (options.skipFeishu && options.reconfigureFeishu) {
+  if (input.includes("--skip-feishu") && !options.skipFeishu) {
     throw new Error(cliText(
-      "--skip-feishu and --reconfigure-feishu cannot be used together.",
-      "--skip-feishu 和 --reconfigure-feishu 不能同时使用。",
+      "--skip-feishu conflicts with --feishu and --reconfigure-feishu.",
+      "--skip-feishu 不能与 --feishu 或 --reconfigure-feishu 同时使用。",
     ));
   }
   if (options.reset && options.reconfigureFeishu) {

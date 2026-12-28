@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { loadConfig } from "../config/loadConfig.js";
+import { loadConfigWithoutEnvironmentMutation } from "../config/loadConfig.js";
 import type { AppConfig } from "../config/schema.js";
 import { requireServerFeishuTransport } from "../feishu/transport.js";
 import {
@@ -33,12 +34,33 @@ export interface ServerStarterDependencies {
   spawnSupervisor(config: AppConfig): void;
 }
 
-const SERVER_START_TIMEOUT_MS = 45_000;
+const SERVER_START_TIMEOUT_MS = 90_000;
 
 interface InitializationServerDependencies {
   loadConfig(configPath?: string): AppConfig;
   startServer(config: AppConfig): Promise<ServerStartResult>;
   restartServer(config: AppConfig): Promise<void>;
+  readHealth: typeof readHealth;
+}
+
+async function readHealth(endpoint: string) {
+  const result = await sendControlRequest(endpoint, { action: "health" }, 1_000).catch(() => undefined);
+  return result?.ok ? result.data as { pid?: number; ready?: boolean; startupError?: string; feishuAppId?: string; feishu?: { state?: string } } : undefined;
+}
+
+export async function waitForFeishu(endpoint: string, appId: string | undefined, previousPid?: number, health = readHealth) {
+  const deadline = Date.now() + 90_000;
+  while (Date.now() < deadline) {
+    const current = await health(endpoint);
+    if (current?.startupError && current.pid !== previousPid) throw new Error(current.startupError);
+    if (current?.pid && current.pid !== previousPid && current.ready && appId && current.feishuAppId === appId) {
+      if (current.feishu?.state === "connected") return;
+      if (current.feishu?.state === "failed") break;
+    }
+    await delay(500);
+  }
+  throw new Error(cliText("Lark did not connect. Check credentials, network and logs.",
+    "飞书未能连接，请检查凭据、网络和日志。"));
 }
 
 export async function startInitializedServer(
@@ -47,9 +69,21 @@ export async function startInitializedServer(
 ): Promise<InitializationServerResult> {
   const config = dependencies.loadConfig(options.configPath);
   const result = await dependencies.startServer(config);
-  if (result.status !== "already-running") return result;
-  await dependencies.restartServer(config);
-  return { status: "restart-scheduled" };
+  const endpoint = controlEndpoint(config.storage.sqlitePath);
+  const restarting = result.status === "already-running";
+  let previousPid: number | undefined;
+  if (restarting) {
+    if (!options.skipFeishu) {
+      previousPid = (await dependencies.readHealth(endpoint))?.pid;
+      if (!previousPid) throw new Error(cliText("Cannot verify the running server.", "无法确认当前服务进程。"));
+    }
+    await dependencies.restartServer(config);
+  }
+  if (!options.skipFeishu) {
+    await waitForFeishu(endpoint, config.feishu.appId, previousPid, dependencies.readHealth);
+    return { status: "started" };
+  }
+  return restarting ? { status: "restart-scheduled" } : result;
 }
 
 export async function startServer(
@@ -76,8 +110,8 @@ export async function startServer(
   const running = await dependencies.waitUntilRunning(endpoint, SERVER_START_TIMEOUT_MS);
   if (!running) {
     throw new Error(cliText(
-      "The Supervisor started, but the server did not become ready within 45 seconds. Check the logs.",
-      "Supervisor 已启动，但服务未能在 45 秒内就绪。请检查日志。",
+      "The Supervisor started, but the server did not become ready within 90 seconds. Check the logs.",
+      "Supervisor 已启动，但服务未能在 90 秒内就绪。请检查日志。",
     ));
   }
   return { status: "started", ...running };
@@ -110,7 +144,8 @@ const defaultDependencies: ServerStarterDependencies = {
 };
 
 const defaultInitializationDependencies: InitializationServerDependencies = {
-  loadConfig,
+  readHealth,
+  loadConfig: loadConfigWithoutEnvironmentMutation,
   startServer: (config) => startServer(config),
   restartServer: async (config) => {
     const response = await sendControlRequest(controlEndpoint(config.storage.sqlitePath), {

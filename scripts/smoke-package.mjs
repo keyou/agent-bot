@@ -1,9 +1,12 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { importJWK } from "jose";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { parse as parseYaml } from "yaml";
 
 const { values: { "pack-destination": destination } } = parseArgs({
   options: { "pack-destination": { type: "string" } },
@@ -166,11 +169,14 @@ try {
   };
   const initResult = run(
     process.execPath,
-    [cliEntry, "init", "--skip-feishu", "--json"],
+    [cliEntry, "init", "--json"],
     installRoot,
     initializationEnvironment,
   );
   const initialized = JSON.parse(initResult.stdout);
+  if (initialized.feishu?.status !== "skipped" || initialized.welcome?.reason !== "feishu-skipped") {
+    throw new Error("Default initialization must not provision Feishu or send an initialization card.");
+  }
   const device = JSON.parse(run(process.execPath, [cliEntry, "device", "status"], installRoot, initializationEnvironment).stdout);
   if (device.status !== "signed_out") throw new Error("Unexpected device registration on a fresh client.");
 
@@ -179,16 +185,31 @@ try {
       throw new Error(`Packaged CLI did not initialize ${key}.`);
     }
   }
-  if (initialized.server?.status !== "started") {
-    throw new Error(`Local Workspace initialization did not start the server: ${JSON.stringify(initialized.server)}`);
+  const readLocalStatus = () => JSON.parse(run(process.execPath, [cliEntry, "server", "status", "--json"], installRoot, initializationEnvironment).stdout);
+  const fresh = readLocalStatus();
+  if (initialized.server?.status !== "started" || !fresh.ready || fresh.signedIn !== false
+      || fresh.feishu?.state !== "disabled" || !fresh.workspaceUrl || !fresh.profileId) {
+    throw new Error("A fresh Profile should start Workspace without login or Feishu.");
   }
-  const localStatus = JSON.parse(run(process.execPath, [cliEntry, "server", "status", "--json"], installRoot, initializationEnvironment).stdout);
-  if (!localStatus.ready || !localStatus.workspaceUrl || !localStatus.profileId?.startsWith("profile:")) {
-    throw new Error(`Installed local service is not ready: ${JSON.stringify(localStatus)}`);
-  }
-  const workspaceResponse = await fetch(localStatus.workspaceUrl, { signal: AbortSignal.timeout(10_000) });
+  const workspaceResponse = await fetch(fresh.workspaceUrl, { signal: AbortSignal.timeout(10_000) });
   if (!workspaceResponse.ok || !(await workspaceResponse.text()).includes("workspace-bootstrap")) {
     throw new Error("Installed local Workspace did not serve its browser entry.");
+  }
+  // Use the real credential store and a deliberately offline loopback relay.
+  const { generateDeviceKey, DeviceCredentialStore } = await import("../dist/connection/DeviceCredentialStore.js");
+  const profileId = fresh.profileId;
+  const credentials = new DeviceCredentialStore(path.join(homeRoot, "data", "device.json"));
+  const { publicKey, privateKey } = generateDeviceKey();
+  const origin = "https://127.0.0.1:1";
+  await credentials.save({
+    origin, server: { key: "a".repeat(59), origins: [origin] }, profileId,
+    deviceId: randomUUID(), accountId: randomUUID(), name: "Isolated host", publicKey,
+  }, await importJWK(privateKey, "ES256", { extractable: true }));
+  const reload = await sendControlRequest(isolatedEndpoint, { action: "device_reload" }, 30_000);
+  const localStatus = readLocalStatus();
+  if (!reload.ok || !localStatus.ready || !localStatus.signedIn || !localStatus.workspaceUrl
+      || localStatus.profileId !== profileId || localStatus.pid !== fresh.pid) {
+    throw new Error(`Installed local service is not ready: ${JSON.stringify(localStatus)}`);
   }
   const installedSkillPath = initialized.skill?.status?.targetPath;
   if (
@@ -212,14 +233,11 @@ try {
       })}`,
     );
   }
-  if (
-    initialized.groupMessages?.mode !== "mention-only"
-    || initialized.groupMessages?.status !== "selected"
-    || !fs.readFileSync(initialized.config.path, "utf8").includes("respondToAllGroupMessages: false")
-  ) {
-    throw new Error(
-      `Packaged non-interactive initialization did not select mention-only group messages: ${JSON.stringify(initialized.groupMessages)}`,
-    );
+  const template = parseYaml(fs.readFileSync(path.join(installedPackageRoot, "config.example.yaml"), "utf8"));
+  const localConfig = parseYaml(fs.readFileSync(initialized.config.path, "utf8"));
+  if (initialized.groupMessages?.status !== "existing"
+    || localConfig.feishu.respondToAllGroupMessages !== template.feishu.respondToAllGroupMessages) {
+    throw new Error("Local initialization must leave the Feishu group response setting untouched.");
   }
 
   const installedResources = [

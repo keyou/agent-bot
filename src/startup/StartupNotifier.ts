@@ -1,5 +1,5 @@
 import type { Logger } from "pino";
-import { commandVersion, runAgentCommand, type AgentCommandRunner, type AgentCommandSpec } from "../cli/AgentPrerequisites.js";
+import { agentVersionCommand, commandVersion, runAgentCommand, type AgentCommandRunner, type AgentCommandSpec } from "../cli/AgentPrerequisites.js";
 import { detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
 import type { AppConfig } from "../config/schema.js";
 import { CardRenderer } from "../feishu/CardRenderer.js";
@@ -38,7 +38,7 @@ export function startupAgents(
       const runningVersion = () => runtime.getProcessInfo?.().version;
       const current = runningVersion();
       if (current) return current;
-      const spec = agentVersionCommand(agent);
+      const spec = agentVersionCommand(agent, VERSION_PROBE_TIMEOUT_MS);
       if (!spec) {
         logger.warn({ agentName: name, reason: "unsupported_command" }, "Unable to read startup agent version.");
         return undefined;
@@ -56,19 +56,6 @@ export function startupAgents(
     };
     return [name, { title: agent.title, readVersion }];
   }));
-}
-
-function agentVersionCommand(
-  { title, command, args, env }: AppConfig["agents"][string],
-): AgentCommandSpec | undefined {
-  // A configured alias alone does not make an arbitrary wrapper safe to invoke with --version.
-  const executable = command.replaceAll("\\", "/").split("/").at(-1)!;
-  const nodeScript = /^node(?:\.exe)?$/iu.test(executable) && /(?:^|[\\/])(?:codex|traex|traecli)\.m?js$/iu.test(args[0] ?? "");
-  if (!nodeScript && !/^(?:codex|traex|traecli)(?:\.(?:exe|cmd|bat|m?js))?$/iu.test(executable)) return undefined;
-  return {
-    command, args: nodeScript ? [args[0]!, "--version"] : ["--version"],
-    display: `${title} --version`, env: { ...process.env, ...env }, timeoutMs: VERSION_PROBE_TIMEOUT_MS,
-  };
 }
 
 type VersionProbeResult = { version: string } | {

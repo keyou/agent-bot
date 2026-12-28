@@ -39,6 +39,7 @@ function fixture() {
       { channel: "alpha", version: "0.1.25-alpha.2", notes: "- Alpha features" },
     ]),
     checkSupport: vi.fn(async () => undefined),
+    checkRelease: vi.fn(async (_version: string) => undefined),
     hasPendingUpdate: vi.fn(() => false),
     applyUpdate: vi.fn(async (_version: string, _contextKey: string, _replyTarget?: { messageId: string; replyInThread?: boolean }, _progress?: { messageId: string; update(message: string): Promise<void> }): Promise<void> => undefined),
     now: vi.fn(() => 1000),
@@ -85,6 +86,16 @@ describe("manual updates", () => {
     expect(actions(card())).toHaveLength(2);
     expect(store.getCardActionBinding("update-card", String(actions(card())[1]!.token))).toMatchObject({ version: "0.1.25-alpha.2", owner: "owner" });
     expect(options.applyUpdate).not.toHaveBeenCalled();
+  });
+
+  test("only offers releases that pass their dependency check", async () => {
+    const { controller, options, card } = fixture();
+    options.checkRelease.mockRejectedValueOnce(new Error("Unsupported Agent version"));
+    await controller.show("chat_id:c1", "owner");
+    expect(options.checkRelease.mock.calls).toEqual([["0.1.24"], ["0.1.25-alpha.2"]]);
+    expect(JSON.stringify(card())).toContain("Unsupported Agent version");
+    expect(actions(card())).toHaveLength(1);
+    expect(JSON.stringify(card())).toContain("Update 0.1.25-alpha.2");
   });
 
   test("shows Chinese introductions before card truncation for stable and Alpha releases", async () => {

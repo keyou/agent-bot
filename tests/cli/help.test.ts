@@ -13,7 +13,7 @@ describe("CLI help", () => {
     expect(help).toContain("notify the source task or private chat");
     expect(help).toContain("agentbot [options] <command>");
     expect(help).toContain("Codex, TraeX, and compatible ACP agents");
-    expect(help).toContain("Check and configure Agents; initialize the Lark app and service");
+    expect(help).toContain("Check and configure Agents and start the local service (Lark optional)");
     expect(help).toContain("update                            Safely update an npm-installed Agent Bot");
     expect(help).toContain("--allow-downgrade");
     expect(help).toContain("init --reset");
@@ -59,7 +59,7 @@ describe("CLI help", () => {
     expect(help).toContain("Agent 内通知来源任务，终端内通知私聊");
     expect(help).toContain("agentbot [选项] <命令>");
     expect(help).toContain("Codex、TraeX 和兼容 ACP 的 Agent");
-    expect(help).toContain("检查并配置 Agent，初始化飞书应用和服务");
+    expect(help).toContain("检查并配置 Agent，启动本地服务（飞书可选）");
     expect(help).toContain("update                            安全更新 npm 安装的 Agent Bot");
     expect(help).toContain("--allow-downgrade");
     expect(help).toContain("显示服务、飞书 App ID、Agent 进程和安全重启状态");

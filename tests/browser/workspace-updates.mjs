@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import pino from 'pino';
+import YAML from 'yaml';
 import { chromium } from 'playwright-core';
+import { SettingsStore } from '../../src/config/SettingsStore.ts';
+import { appConfigSchema } from '../../src/config/schema.ts';
 import { DailyUpdateMonitor } from '../../src/updates/DailyUpdateMonitor.ts';
 import { LocalFileViewerServer } from '../../src/local-files/LocalFileViewerServer.ts';
 import { WorkspaceSessions } from '../../src/local-files/WorkspaceSessions.ts';
@@ -13,6 +16,10 @@ const root = fs.mkdtempSync(path.resolve('.tmp/workspace-updates-'));
 const store = new StateStore(path.join(root,'test.sqlite'));
 const viewer = new LocalFileViewerServer({host:'127.0.0.1',port:0,stateDirectory:root});
 const logger = pino({level:'silent'});
+const configFile = path.join(root,'config.yaml');
+const config = {agents:{test:{title:'Test',command:'test'}}};
+fs.writeFileSync(configFile,YAML.stringify(config));
+const settings = new SettingsStore(configFile,appConfigSchema.parse(config));
 const prefs = {enabled:false,alpha:false};
 const installed = [], errors = [];
 let browser, service;
@@ -26,7 +33,7 @@ const updates = new DailyUpdateMonitor({
 });
 try {
   const local = await viewer.start();
-  service = new WorkspaceSessions(viewer,{store,updates,logger,owner:()=>store.identity.profile.id,canSubmit:()=>true,
+  service = new WorkspaceSessions(viewer,{store,updates,logger,settings,profilePath:root,owner:()=>store.identity.profile.id,canSubmit:()=>true,
     controller:{controlWorkspaceAgents:()=>({agents:[{name:'test',title:'Test'}],defaultAgent:'test'}),
       controlWorkspaceDraftSettings:async()=>({model:'test',models:[],providers:[]}),controlWorkspaceQuota:async()=>({buckets:[]})},
     pet:{request:async()=>({}),chatStarted(){},close(){}},inboundImageDirectory:root});
@@ -43,6 +50,26 @@ try {
   const row = menu.locator('.workspace-update-menu');
   const detail = dialog.locator('#pref-page-updates');
   const button = name => dialog.getByRole('button',{name,exact:true});
+  await avatar.click();
+  await menu.getByText('工作台设置').click();
+  await dialog.getByLabel('外观',{exact:true}).selectOption('dark');
+  const font = dialog.getByLabel('文件预览字号');
+  await font.fill('17');
+  await font.press('Tab');
+  await page.waitForFunction(()=>!document.querySelector('agentbot-workspace').displayWrite);
+  assert.deepEqual(YAML.parse(fs.readFileSync(configFile,'utf8')).workspace,{theme:'dark',previewFontSize:17});
+  await button('关闭').click();
+  const other = await browser.newPage();
+  await other.goto(page.url());
+  await other.waitForFunction(()=>document.documentElement.dataset.workspaceTheme==='dark' &&
+    document.querySelector('agentbot-workspace').previewFontSize===17);
+  await other.locator('.toggle-theme:visible').first().click();
+  await page.waitForFunction(()=>document.documentElement.dataset.workspaceTheme==='light');
+  await other.close();
+  fs.writeFileSync(configFile,YAML.stringify({...config,workspace:{theme:'dark',previewFontSize:14}}));
+  await page.reload();
+  await page.waitForFunction(()=>document.documentElement.dataset.workspaceTheme==='dark' &&
+    document.querySelector('agentbot-workspace').previewFontSize===14);
   for (const width of [1280,760,390,320]) {
     await cdp.send('Emulation.setDeviceMetricsOverride',{width,height:740,deviceScaleFactor:1,mobile:false});
     await avatar.click();

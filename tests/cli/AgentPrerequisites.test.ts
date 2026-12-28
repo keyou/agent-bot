@@ -10,6 +10,16 @@ import {
 } from "../../src/cli/AgentPrerequisites.js";
 
 describe("inspectSupportedAgents", () => {
+  test("does not offer installation for a timed-out or broken executable", async () => {
+    const run = vi.fn(async ({ display }: { display: string }) => display.startsWith("codex")
+      ? { status: null, error: "Timed out after 60000ms.", stdout: "", stderr: "" }
+      : { status: 1, stdout: "", stderr: "Bad configuration" });
+    const result = await inspectSupportedAgents({ run });
+    expect(result.map(agent => agent.state)).toEqual(["timeout", "failed", "failed"]);
+    expect(selectAgentMaintenanceActions(result)).toEqual([]);
+    expect(run).toHaveBeenCalledTimes(3);
+  });
+
   test("checks the Codex minimum locally even when the registry is unavailable", async () => {
     const run = vi.fn(async (command: { display: string }) => command.display === "codex --version"
       ? successfulCommand("codex-cli 0.153.3") : failedCommand());

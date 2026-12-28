@@ -4,7 +4,7 @@ import { z } from "zod";
 import { loadConfig } from "../config/loadConfig.js";
 import { controlEndpoint } from "../cli/controlProtocol.js";
 import { sanitizeUpdateDiagnostic } from "../cli/SelfUpdateRunner.js";
-import { finalizeSelfUpdatePlan, prepareSelfUpdate, releaseSelfUpdatePlan, requireNpmSelfUpdateInstallation, SelfUpdatePreparationError } from "../cli/SelfUpdater.js";
+import { checkPublishedRequirements, finalizeSelfUpdatePlan, prepareSelfUpdate, recheckSelfUpdate, releaseSelfUpdatePlan, requireNpmSelfUpdateInstallation, SelfUpdatePreparationError } from "../cli/SelfUpdater.js";
 import { publishedVersionSchema, stableVersionSchema } from "./PublishedRelease.js";
 
 const resultSchema = z.discriminatedUnion("status", [
@@ -41,10 +41,14 @@ const runFile: RunPreparation = (file, args, options, onProgress) => new Promise
     }
   });
 });
-interface UpdateProfile { home: string; configPath: string }
+interface UpdateProfile { home: string; configPath: string; environment?: NodeJS.ProcessEnv }
 
-export async function checkAutomaticUpdateSupport(profile: UpdateProfile, run: RunPreparation = runFile): Promise<void> {
-  z.object({ status: z.literal("supported") }).parse(await runPreparer("--check", profile, run));
+export async function checkAutomaticUpdateSupport(profile: UpdateProfile, run: RunPreparation = runFile, version?: string): Promise<void> {
+  z.object({ status: z.literal("supported") }).parse(await runPreparer("--check", profile, run, version));
+}
+
+export async function recheckPreparedUpdate(profile: UpdateProfile, planPath: string): Promise<void> {
+  z.object({ status: z.literal("supported") }).parse(await runPreparer("--recheck", profile, runFile, planPath));
 }
 
 export async function prepareAutomaticUpdate(
@@ -76,7 +80,7 @@ export async function prepareSelectedUpdate(
 }
 
 async function runPreparer(argument: string, profile: UpdateProfile, run: RunPreparation, version?: string, onProgress?: (message: string) => Promise<void>): Promise<unknown> {
-  const environment: NodeJS.ProcessEnv = { ...process.env, AGENT_BOT_HOME: profile.home, AGENT_BOT_CONFIG: profile.configPath };
+  const environment: NodeJS.ProcessEnv = { ...(profile.environment ?? process.env), AGENT_BOT_HOME: profile.home, AGENT_BOT_CONFIG: profile.configPath };
   delete environment.AGENT_BOT;
   // npm preparation is synchronous and can take minutes; keep it off the live worker's event loop.
   let progress = Promise.resolve();
@@ -96,6 +100,12 @@ async function runPreparer(argument: string, profile: UpdateProfile, run: RunPre
 async function main(): Promise<void> {
   if (process.argv[2] === "--check") {
     requireNpmSelfUpdateInstallation();
+    if (process.argv[3]) await checkPublishedRequirements(publishedVersionSchema.parse(process.argv[3]));
+    process.stdout.write(JSON.stringify({ status: "supported" }));
+    return;
+  }
+  if (process.argv[2] === "--recheck") {
+    await recheckSelfUpdate(z.string().min(1).parse(process.argv[3]));
     process.stdout.write(JSON.stringify({ status: "supported" }));
     return;
   }

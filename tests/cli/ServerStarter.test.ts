@@ -38,7 +38,7 @@ describe("startServer", () => {
       status: "started",
     });
     expect(dependencies.spawnSupervisor).toHaveBeenCalledWith(config);
-    expect(dependencies.waitUntilRunning).toHaveBeenCalledWith(expect.any(String), 45_000);
+    expect(dependencies.waitUntilRunning).toHaveBeenCalledWith(expect.any(String), 90_000);
   });
 
   test("waits for an existing startup without spawning another supervisor", async () => {
@@ -62,8 +62,18 @@ describe("startServer", () => {
     });
 
     await expect(startServer(config, dependencies)).rejects.toThrow(
-      "server did not become ready within 45 seconds",
+      "server did not become ready within 90 seconds",
     );
+  });
+
+  test("starts a fresh local Profile without login or Feishu during initialization", async () => {
+    const local = { ...config, feishu: { ...config.feishu, appId: undefined, appSecret: undefined } };
+    const deps = createDependencies({ readyAfterWait: true });
+    await expect(startInitializedServer({ skipFeishu: true }, {
+      loadConfig: () => local, startServer: current => startServer(current, deps),
+      restartServer: vi.fn(), readHealth: vi.fn(),
+    })).resolves.toEqual({ status: "started" });
+    expect(deps.spawnSupervisor).toHaveBeenCalledWith(local);
   });
 
   test("starts without Feishu credentials", async () => {
@@ -99,11 +109,26 @@ describe("startInitializedServer", () => {
         loadConfig: loadInitializedConfig,
         startServer: startInitializedConfig,
         restartServer: restartInitializedConfig,
+        readHealth: async () => ({ pid: 1, ready: true, feishuAppId: "cli_app", feishu: { state: "connected" } }),
       },
     )).resolves.toEqual({ status: "started" });
     expect(loadInitializedConfig).toHaveBeenCalledWith("D:/profile/config.yaml");
     expect(startInitializedConfig).toHaveBeenCalledWith(config);
     expect(restartInitializedConfig).not.toHaveBeenCalled();
+  });
+
+  test("explicit setup waits for the new worker and the requested bot, not the previous connection", async () => {
+    const online = { pid: 1, ready: true, feishuAppId: "cli_app", feishu: { state: "connected" } };
+    const readHealth = vi.fn().mockResolvedValueOnce(online).mockResolvedValueOnce(online)
+      .mockResolvedValueOnce({ ...online, pid: 2, feishuAppId: "other" })
+      .mockResolvedValueOnce({ ...online, pid: 2, feishu: { state: "failed" } });
+    const restartServer = vi.fn();
+    await expect(startInitializedServer({ skipFeishu: false }, {
+      loadConfig: () => config, startServer: async () => ({ status: "already-running" }),
+      restartServer, readHealth,
+    })).rejects.toThrow(/飞书|Lark/);
+    expect(restartServer).toHaveBeenCalledTimes(1);
+    expect(readHealth).toHaveBeenCalledTimes(4);
   });
 
   test("schedules a safe restart when the initialized server is already running", async () => {
@@ -112,11 +137,12 @@ describe("startInitializedServer", () => {
     const restartInitializedConfig = vi.fn(async () => undefined);
 
     await expect(startInitializedServer(
-      { skipFeishu: false, configPath: "D:/profile/config.yaml" },
+      { skipFeishu: true, configPath: "D:/profile/config.yaml" },
       {
         loadConfig: loadInitializedConfig,
         startServer: startInitializedConfig,
         restartServer: restartInitializedConfig,
+        readHealth: vi.fn(),
       },
     )).resolves.toEqual({ status: "restart-scheduled" });
     expect(restartInitializedConfig).toHaveBeenCalledWith(config);
@@ -130,6 +156,7 @@ describe("startInitializedServer", () => {
     await expect(startInitializedServer(
       { skipFeishu: true },
       {
+        readHealth: vi.fn(),
         loadConfig: loadInitializedConfig,
         startServer: startInitializedConfig,
         restartServer: restartInitializedConfig,

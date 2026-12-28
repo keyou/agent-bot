@@ -13,6 +13,7 @@ const scheduledSchema = z.discriminatedUnion("status", [
 const resultSchema = z.object({
   status: z.enum(["updated", "rolled-back", "failed"]), fromVersion: z.string(), toVersion: z.string(),
   activeVersion: z.string().optional(), initialized: z.boolean().optional(), serviceReady: z.boolean().optional(),
+  pendingConnections: z.array(z.string()).optional(),
   fallback: z.enum(["npm", "backup"]).optional(), error: z.string().optional(), rollbackError: z.string().optional(), completedAt: z.string(),
 });
 

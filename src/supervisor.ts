@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isServerReachable } from "./cli/LocalControlClient.js";
 import { controlEndpoint } from "./cli/controlProtocol.js";
-import { loadConfig } from "./config/loadConfig.js";
+import { loadConfigWithoutEnvironmentMutation } from "./config/loadConfig.js";
 import { requireServerFeishuTransport } from "./feishu/transport.js";
 import {
   crashRestartDelayMs,
@@ -24,7 +24,7 @@ import {
 import type { RestartNotificationTarget } from "./supervision/SafeRestartScheduler.js";
 
 const childEntry = fileURLToPath(new URL("./index.js", import.meta.url));
-const config = loadConfig();
+const config = loadConfigWithoutEnvironmentMutation();
 requireServerFeishuTransport(config.feishu);
 const sqlitePath = config.storage.sqlitePath;
 const serverEndpoint = controlEndpoint(sqlitePath);
@@ -150,6 +150,7 @@ async function handleChildExit(
   }
 
   const intentional = code === RESTART_EXIT_CODE;
+  if (intentional) delete process.env.AGENT_BOT_ROLLBACK_VERSION;
   nextStartReason = describeRestartReason(code, signal, intentional);
   if (intentional || uptimeMs >= STABLE_UPTIME_MS) consecutiveFailures = 0;
   else consecutiveFailures += 1;

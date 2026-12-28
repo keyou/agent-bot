@@ -17,6 +17,7 @@ interface ManualUpdateOptions {
   ownerOpenId(): string | undefined;
   readReleases(): Promise<PublishedRelease[]>;
   checkSupport(): Promise<void>;
+  checkRelease(version: string): Promise<void>;
   hasPendingUpdate(): boolean;
   applyUpdate(version: string, contextKey: string, replyTarget?: MessageReplyTarget, progress?: { messageId: string; update(message: string): Promise<void> }): Promise<void>;
   now?(): number;
@@ -46,6 +47,15 @@ export class ManualUpdateController {
     const bindings: Array<{ token: string; value: Record<string, string> }> = [];
     const actions: TaskListCardAction[] = [];
     const sections: CardSection[] = [{ title: "当前版本", lines: [this.options.currentVersion] }];
+    const problems = new Map<string, string>();
+    if (!notice) {
+      await Promise.all(releases.map(async release => {
+        if (!release.version || compareSemver(release.version, this.options.currentVersion) <= 0) return;
+        const version = publishedVersionSchema.parse(release.version);
+        try { await this.options.checkRelease(version); }
+        catch (error) { problems.set(version, truncateText(error instanceof Error ? error.message : String(error), 500)); }
+      }));
+    }
     for (const release of releases) {
       const label = release.channel === "latest" ? "正式版" : "Alpha";
       if (!release.version) {
@@ -57,15 +67,15 @@ export class ManualUpdateController {
       sections.push({ title: `${label} ${version}`,
         englishContent: [
           `**${release.channel === "latest" ? "Stable" : "Alpha"} ${version}**`,
-          comparison > 0 ? "Update available" : comparison === 0 ? "Installed" : "Older than your current version",
+          problems.get(version) ?? (comparison > 0 ? "Update available" : comparison === 0 ? "Installed" : "Older than your current version"),
           release.englishNotes || "No English highlights available.",
           `[Full release notes](https://github.com/keyou/agent-bot/releases/tag/v${version})`,
         ].join("\n"), lines: [
-        comparison > 0 ? "有新版本" : comparison === 0 ? "当前已安装" : "早于当前版本，不提供降级",
+        problems.get(version) ?? (comparison > 0 ? "有新版本" : comparison === 0 ? "当前已安装" : "早于当前版本，不提供降级"),
         truncateText(release.notes ?? "暂无更新简介。", 2000),
         `[完整更新日志](https://github.com/keyou/agent-bot/releases/tag/v${version})`,
       ] });
-      if (comparison > 0 && !notice) {
+      if (comparison > 0 && !notice && !problems.has(version)) {
         const token = randomUUID();
         bindings.push({ token, value: { action: "agentbot_update_select", token, version, contextKey, owner: owner!, createdAt: String(now) } });
         actions.push({ text: `Update ${version}`, value: { action: "agentbot_update_select", token, contextKey } });
@@ -73,6 +83,7 @@ export class ManualUpdateController {
     }
     const summary = notice ?? (actions.length > 0
       ? "选择一个版本开始更新；等待任务与结果投递完成后重启，失败时尝试回滚。"
+      : problems.size ? "请先解决上面的依赖问题，再重新检查更新。"
       : releases.some((release) => !release.version)
         ? "部分版本查询失败，请稍后重新发送 /update。"
         : "暂无高于当前版本的可用更新。");

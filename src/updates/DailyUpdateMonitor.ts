@@ -27,7 +27,7 @@ interface DailyUpdateOptions {
   configure?(field: "enabled" | "alpha", value: boolean): void;
   readLatest(alpha: boolean): Promise<string>;
   readNotes(version: string): Promise<string | { notes: string; englishNotes: string }>;
-  checkSupport(): Promise<void>;
+  checkSupport(version: string): Promise<void>;
   applyUpdate(version: string): Promise<void>;
   hasPendingUpdate(): boolean;
   pendingVersion(): string | undefined;
@@ -255,7 +255,7 @@ export class DailyUpdateMonitor {
         this.logError(reason);
         return "更新简介暂时无法读取。";
       }),
-      this.options.checkSupport().then(() => undefined, diagnostic),
+      this.options.checkSupport(version).then(() => undefined, diagnostic),
     ]);
     if (stale()) return;
     const auto = this.preferences().enabled && previous?.status !== "cancelled" && !error;
@@ -372,12 +372,14 @@ export class DailyUpdateMonitor {
         this.save({ ...notice, status: "completed" });
         this.refreshCard(notice.version);
       } else {
-        const detail = [result.error, result.rollbackError].filter(Boolean).join("；") || "运行版本与安装目标不一致。";
+        const pending = Array.isArray(result.pendingConnections) && result.pendingConnections.length
+          ? "回滚时仍在重连：" + result.pendingConnections.join("、") : undefined;
+        const detail = [result.error, result.rollbackError, pending].filter(Boolean).join("；") || "运行版本与安装目标不一致。";
         this.installFailed(new Error((result.status === "rolled-back" ? "已回滚至 " + this.options.currentVersion + "：" : "") + detail));
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.installFailed(error);
-      else if (this.now() - this.waitingSince! > 90_000) this.installFailed(new Error("安装器未返回结果，请检查更新日志。"));
+      else if (this.now() - this.waitingSince! > 120_000) this.installFailed(new Error("安装器未返回结果，请检查更新日志。"));
     }
   }
 

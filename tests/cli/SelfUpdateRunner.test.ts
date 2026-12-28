@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   applySelfUpdatePlan,
+  waitForServer,
   runNpmCommand,
   resolveNpmCli,
   notifySelfUpdateProgress,
@@ -27,6 +28,150 @@ afterEach(() => {
 });
 
 describe("self-update runner", () => {
+  const workspace = { binding: "same-profile-and-policy", port: 1423, device: "registered-device", online: true };
+  const identity = { version: "1.2.3", supervisorPid: 101 };
+  const oldService = { ...identity, localReady: true, ready: true, workspace };
+
+  test("checks readiness for the requested phase only", async () => {
+    vi.useFakeTimers();
+    for (const restoring of [false, true]) {
+      const request = vi.fn().mockResolvedValue({ ok: true, data: {
+        ...identity, localReady: restoring, ready: !restoring,
+      } });
+      const result = waitForServer("endpoint", 500, { ...identity, restoring }, request);
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(result).resolves.toBe(false);
+    }
+  });
+
+  test("refuses an incomplete update before changing the installation", async () => {
+    const plan = createPlan();
+    const dependencies = createDependencies();
+    await expect(applySelfUpdatePlan({ ...plan, configPath: "" }, [], dependencies)).rejects.toThrow(/incomplete/);
+    expect(dependencies.runNpm).not.toHaveBeenCalled();
+  });
+
+  test("checks the original Workspace binding even if no account or bot is configured", async () => {
+    const direct = { binding: workspace.binding, port: 1423, online: false };
+    const verify = { ...identity, workspace: direct, restoring: true };
+    const request = vi.fn().mockResolvedValue({ ok: true, data: { ...oldService, workspace: direct } });
+    await expect(waitForServer("endpoint", 1000, verify, request)).resolves.toBe(true);
+    for (const entry of [undefined, { ...direct, port: 1515 }, { ...direct, binding: "changed-policy" }]) {
+      request.mockResolvedValue({ ok: true, data: { ...oldService, workspace: entry } });
+      await expect(waitForServer("endpoint", 1000, verify, request)).rejects.toThrow(/Workspace/);
+    }
+  });
+
+  test("requires the same cloud device, not just a signed-in Profile", async () => {
+    const verify = { ...identity, workspace, restoring: true };
+    for (const device of [undefined, "other-device"]) {
+      const request = vi.fn().mockResolvedValue({ ok: true, data: {
+        ...oldService, signedIn: true, workspace: { ...workspace, device },
+      } });
+      await expect(waitForServer("endpoint", 1000, verify, request)).rejects.toThrow(/设备/);
+    }
+  });
+
+  test("an online Workspace alone blocks a bad upgrade; rollback waits for its relay", async () => {
+    vi.useFakeTimers();
+    const plan = { ...createPlan(), workspace };
+    const deps = createDependencies();
+    const request = vi.fn(async () => ({ ok: true, data: {
+      ...oldService, version: plan.toVersion, supervisorPid: 123, localReady: true, ready: false,
+      workspace: { ...workspace, online: false },
+    } }));
+    const restored = vi.fn().mockResolvedValueOnce({ ok: true, data: { ...oldService, workspace: { ...workspace, online: false } } })
+      .mockResolvedValue({ ok: true, data: oldService });
+    vi.mocked(deps.startSupervisor).mockResolvedValueOnce(123).mockResolvedValueOnce(oldService.supervisorPid);
+    deps.waitForServer = (endpoint, timeout, check) =>
+      waitForServer(endpoint, timeout, check, check?.restoring ? restored : request);
+    const pending = applySelfUpdatePlan(plan, [], deps);
+    await vi.advanceTimersByTimeAsync(91_000);
+    const result = await pending;
+    expect(result).toMatchObject({ status: "rolled-back", error: expect.stringContaining("Workspace"), serviceReady: true });
+    expect(result.pendingConnections).toBeUndefined();
+    expect(restored).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([false, true])("either original remote entry is sufficient (restoring: %s)", async restoring => {
+    const verify = { ...identity, workspace, appId: "bot", restoring };
+    const data = { ...oldService, localReady: true, ready: restoring, feishuAppId: "bot" };
+    for (const snapshot of [
+      { ...data, feishu: { state: "failed" } },
+      { ...data, feishu: { state: "connecting" }, workspace: { ...workspace, port: 1515 } },
+      { ...data, feishu: { state: "connected" }, workspace: { ...workspace, online: false } },
+      { ...data, feishu: { state: "connected" }, workspace: undefined, workspaceStarting: true },
+    ]) {
+      const request = vi.fn().mockResolvedValue({ ok: true, data: snapshot });
+      await expect(waitForServer("endpoint", 1000, verify, request)).resolves.toBe(true);
+      expect(request).toHaveBeenCalledOnce();
+    }
+  });
+
+  test("a failed bot cannot abort an online Workspace reconnect and a different bot cannot satisfy it", async () => {
+    vi.useFakeTimers();
+    const verify = { ...identity, workspace, appId: "bot" };
+    const connecting = { ...oldService, workspace: { ...workspace, online: false } };
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { ...oldService, workspace: undefined, workspaceStarting: true,
+        feishuAppId: "bot", feishu: { state: "failed" } } })
+      .mockResolvedValueOnce({ ok: true, data: { ...connecting, feishuAppId: "other", feishu: { state: "connected" } } })
+      .mockResolvedValueOnce({ ok: true, data: { ...connecting, feishuAppId: "bot", feishu: { state: "failed" } } })
+      .mockResolvedValue({ ok: true, data: oldService });
+    const ready = waitForServer("endpoint", 1000, verify, request);
+    await vi.advanceTimersByTimeAsync(1500);
+    await expect(ready).resolves.toBe(true);
+    expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  test("a different online device does not count; the original bot can still connect", async () => {
+    vi.useFakeTimers();
+    const verify = { ...identity, workspace, appId: "bot" };
+    const data = { ...oldService, workspace: { ...workspace, device: "other" }, feishuAppId: "bot" };
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { ...data, feishu: { state: "connecting" } } })
+      .mockResolvedValue({ ok: true, data: { ...data, feishu: { state: "connected" } } });
+    const ready = waitForServer("endpoint", 1000, verify, request);
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(ready).resolves.toBe(true);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  test("local readiness alone cannot commit an upgrade when both remote links are down", async () => {
+    vi.useFakeTimers();
+    const verify = { ...identity, workspace, appId: "bot" };
+    const request = vi.fn().mockResolvedValue({ ok: true, data: {
+      ...oldService, workspace: { ...workspace, online: false }, feishuAppId: "bot", feishu: { state: "failed" },
+    } });
+    const failure = expect(waitForServer("endpoint", 1000, verify, request)).rejects.toThrow(/Workspace.*Feishu.*90/);
+    await vi.advanceTimersByTimeAsync(90_000);
+    await failure;
+  });
+
+  test("keeps a serving recovery alive if both remote links are still reconnecting", async () => {
+    vi.useFakeTimers();
+    const verify = { ...identity, workspace, appId: "bot", restoring: true };
+    const request = vi.fn().mockResolvedValue({ ok: true, data: {
+      ...oldService, workspace: { ...workspace, online: false }, feishuAppId: "bot", feishu: { state: "failed" },
+    } });
+    const ready = waitForServer("endpoint", 90_000, verify, request);
+    await vi.advanceTimersByTimeAsync(90_000);
+    await expect(ready).resolves.toEqual(["Workspace", "Feishu"]);
+  });
+
+  test("uses the npm archive only after both local backup launch paths fail", async () => {
+    const plan = createPlan();
+    const deps = createDependencies();
+    vi.mocked(deps.runNpm).mockReturnValueOnce({ status: 1, stdout: "", stderr: "bad update" });
+    vi.mocked(deps.startSupervisor).mockRejectedValueOnce(new Error("invalid snapshot"))
+      .mockRejectedValueOnce(new Error("cannot start backup")).mockResolvedValueOnce(111);
+    await expect(applySelfUpdatePlan(plan, [], deps)).resolves.toMatchObject({
+      status: "rolled-back", fallback: "npm", activeVersion: plan.fromVersion, serviceReady: true,
+    });
+    expect(deps.runNpm).toHaveBeenLastCalledWith(expect.arrayContaining([plan.backupTarball]), plan.workingDirectory);
+    expect(vi.mocked(deps.startSupervisor).mock.invocationCallOrder[1]).toBeLessThan(vi.mocked(deps.runNpm).mock.invocationCallOrder[1]!);
+  });
+
   test("preserves both the handoff failure and backup startup failure", async () => {
     const plan = createPlan();
     const dependencies = createDependencies();
@@ -48,7 +193,7 @@ describe("self-update runner", () => {
     const plan = createPlan();
     fs.writeFileSync(plan.databasePath, "old database");
     const dependencies = createDependencies();
-    vi.mocked(dependencies.startSupervisor).mockImplementation(() => { fs.writeFileSync(plan.databasePath, "live migrated database"); return 123; });
+    vi.mocked(dependencies.startSupervisor).mockImplementation(async () => { fs.writeFileSync(plan.databasePath, "live migrated database"); return 123; });
     vi.mocked(dependencies.waitForServer).mockResolvedValue(false);
     vi.mocked(dependencies.stopServer).mockRejectedValue(new Error("termination denied"));
     await expect(applySelfUpdatePlan(plan, [], dependencies)).resolves.toMatchObject({ status: "failed", rollbackError: expect.stringContaining("termination denied") });
@@ -78,13 +223,13 @@ describe("self-update runner", () => {
     const plan = createPlan();
     const dependencies = createDependencies();
     vi.mocked(dependencies.runNpm).mockReturnValueOnce({ status: 1, stdout: "", stderr: "candidate install failed" });
-    vi.mocked(dependencies.startSupervisor).mockReturnValueOnce(111).mockReturnValueOnce(222);
+    vi.mocked(dependencies.startSupervisor).mockResolvedValueOnce(111).mockResolvedValueOnce(222);
     vi.mocked(dependencies.waitForServer).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     const result = await applySelfUpdatePlan(plan, [], dependencies);
     expect(result).toMatchObject({ status: "rolled-back", fallback: "backup", serviceReady: true });
     expect(dependencies.stopServer).toHaveBeenLastCalledWith(plan.controlEndpoint, 111);
     expect(vi.mocked(dependencies.stopServer).mock.invocationCallOrder.at(-1)).toBeLessThan(vi.mocked(dependencies.startSupervisor).mock.invocationCallOrder[1]!);
-    expect(dependencies.startSupervisor).toHaveBeenLastCalledWith(plan.backupPackageRoot, plan.workingDirectory);
+    expect(dependencies.startSupervisor).toHaveBeenLastCalledWith(plan.backupPackageRoot, plan.workingDirectory, plan.fromVersion);
   });
   test("a slow progress notification does not delay ten-second forced termination", async () => {
     vi.useFakeTimers();
@@ -120,7 +265,7 @@ describe("self-update runner", () => {
     plan.recoveryAttemptIds = ["running-attempt"];
     const dependencies = createDependencies();
     if (!success) vi.mocked(dependencies.runNpm).mockReturnValueOnce({ status: 1, stdout: "", stderr: "install failed" });
-    vi.mocked(dependencies.startSupervisor).mockImplementation(() => {
+    vi.mocked(dependencies.startSupervisor).mockImplementation(async () => {
       expect(readSelfUpdateRecoveryAttemptIds(process.env[SELF_UPDATE_RECOVERY_ATTEMPTS_ENV])).toEqual(["running-attempt"]);
       return 123;
     });
@@ -233,6 +378,68 @@ describe("self-update runner", () => {
     expect(message).toContain("npm EACCES");
     expect(message).not.toMatch(/user:pass|abcdef|private-app-secret/);
   });
+  test("local readiness suffices only without a configured bot; otherwise verify the replacement connection", async () => {
+    const local = { version: "2.0.0", localReady: true, ready: false, supervisorPid: 10, signedIn: true };
+    const verify = { version: "2.0.0", supervisorPid: 10 };
+    const request = vi.fn().mockResolvedValue({ ok: true, data: local });
+    await expect(waitForServer("endpoint", 90_000, verify, request)).resolves.toBe(true);
+    const expected = { ...verify, appId: "bot" };
+    await expect(waitForServer("endpoint", 90_000, expected, request)).rejects.toThrow(/配置/);
+    const data = { ...local, feishuAppId: "bot" };
+    request.mockResolvedValueOnce({ ok: true, data: { ...data, feishu: { state: "connecting" } } })
+      .mockResolvedValueOnce({ ok: true, data: { ...data, feishu: { state: "connected" } } });
+    await expect(waitForServer("endpoint", 100, expected, request)).resolves.toBe(true);
+    expect(request).toHaveBeenCalledTimes(4);
+    await expect(waitForServer("endpoint", 90_000, { ...verify, supervisorPid: 11 }, request)).rejects.toThrow(/identity/);
+    request.mockResolvedValue({ ok: true, data: { ...local, signedIn: false } });
+    await expect(waitForServer("endpoint", 90_000, verify, request)).resolves.toBe(true);
+    await expect(waitForServer("endpoint", 90_000, expected, request)).rejects.toThrow(/配置/);
+  });
+
+  test("a signed-out Profile keeps the restored Worker reconnecting instead of cycling through installations", async () => {
+    vi.useFakeTimers();
+    const plan = { ...createPlan(), feishuAppId: "bot" };
+    const deps = createDependencies();
+    deps.waitForServer = (endpoint, timeout, verify) => waitForServer(endpoint, timeout, verify, async () => ({
+      ok: true, data: { version: verify?.version, supervisorPid: 123,
+        signedIn: false, localReady: true, ready: !!verify?.restoring, feishuAppId: "bot", feishu: { state: "failed" },
+        startupError: verify?.restoring ? undefined : "飞书连接失败" },
+    }));
+    const pending = applySelfUpdatePlan(plan, [], deps);
+    await vi.advanceTimersByTimeAsync(90_000);
+    const result = await pending;
+    expect(result).toMatchObject({
+      status: "rolled-back", serviceReady: true, activeVersion: plan.fromVersion, fallback: "backup",
+      error: "飞书连接失败", pendingConnections: ["Feishu"],
+    });
+    expect(deps.startSupervisor).toHaveBeenCalledTimes(2);
+    expect(deps.runNpm).toHaveBeenCalledOnce();
+    expect(deps.stopServer).toHaveBeenCalledOnce();
+  });
+
+  test("checks the original bot after restoring the Profile", async () => {
+    const plan = createPlan();
+    const deps = createDependencies();
+    const config = plan.configPath;
+    plan.feishuAppId = "bot";
+    fs.writeFileSync(config, "original");
+    deps.initializeProfile = () => {
+      fs.writeFileSync(config, "changed");
+      return { status: 0, stdout: "{}", stderr: "" };
+    };
+    deps.waitForServer = vi.fn(async (endpoint, timeout, verify) => {
+      if (verify?.restoring) return fs.readFileSync(config, "utf8") === "original";
+      return waitForServer(endpoint, timeout, verify, async () => ({
+        ok: true, data: { version: plan.toVersion, supervisorPid: 123, localReady: true, feishuAppId: "bot", feishu: { state: "failed" } },
+      }));
+    });
+    const result = await applySelfUpdatePlan(plan, [], deps);
+    expect(deps.stopServer).toHaveBeenCalledWith(plan.controlEndpoint, 123);
+    expect(deps.waitForServer).toHaveBeenLastCalledWith(plan.controlEndpoint, 90_000,
+      { restoring: true, version: plan.fromVersion, appId: "bot", supervisorPid: 123 });
+    expect(result).toMatchObject({ status: "rolled-back", error: expect.stringContaining("飞书连接失败") });
+  });
+
   test("installs the verified candidate and restores the running service", async () => {
     const plan = createPlan();
     const dependencies = createDependencies();
@@ -267,7 +474,7 @@ describe("self-update runner", () => {
     expect(fs.existsSync(plan.pendingMarkerPath)).toBe(false);
   });
 
-  test("reinstalls the old npm package when candidate validation fails", async () => {
+  test("restores the snapshot in place without npm when candidate validation fails", async () => {
     const plan = createPlan();
     const dependencies = createDependencies();
     vi.mocked(dependencies.validatePackage)
@@ -281,11 +488,14 @@ describe("self-update runner", () => {
     expect(result).toMatchObject({
       status: "rolled-back",
       activeVersion: "1.2.3",
-      fallback: "npm",
+      fallback: "backup",
       serviceReady: true,
       error: "candidate invalid",
     });
-    expect(dependencies.runNpm).toHaveBeenCalledTimes(2);
+    expect(dependencies.runNpm).toHaveBeenCalledOnce();
+    for (const root of [plan.packageRoot, plan.backupPackageRoot]) {
+      expect(JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version).toBe(plan.fromVersion);
+    }
     expect(dependencies.initializeProfile).not.toHaveBeenCalled();
   });
 
@@ -303,31 +513,28 @@ describe("self-update runner", () => {
     expect(result).toMatchObject({
       status: "rolled-back",
       activeVersion: "1.2.3",
-      fallback: "npm",
+      fallback: "backup",
       serviceReady: true,
       error: "automatic init failed",
     });
-    expect(dependencies.runNpm).toHaveBeenCalledTimes(2);
+    expect(dependencies.runNpm).toHaveBeenCalledOnce();
     expect(dependencies.startSupervisor).toHaveBeenCalledTimes(1);
     expect(dependencies.startSupervisor).toHaveBeenCalledWith(
       plan.packageRoot,
       plan.workingDirectory,
+      plan.fromVersion,
     );
   });
 
-  test("starts the complete package backup when npm rollback also fails", async () => {
+  test("boots from the independent backup if the global installation cannot be replaced", async () => {
     const plan = createPlan();
+    fs.writeFileSync(path.join(plan.packageRoot, "package.json"), "{}");
     const dependencies = createDependencies();
     vi.mocked(dependencies.runNpm)
       .mockReturnValueOnce({
         status: 1,
         stdout: "",
         stderr: "candidate install failed",
-      })
-      .mockReturnValueOnce({
-        status: 1,
-        stdout: "",
-        stderr: "rollback install failed",
       });
 
     const result = await applySelfUpdatePlan(plan, [], dependencies);
@@ -338,11 +545,13 @@ describe("self-update runner", () => {
       fallback: "backup",
       serviceReady: true,
       error: "candidate install failed",
-      rollbackError: "rollback install failed",
     });
+    expect(dependencies.runNpm).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(path.join(plan.packageRoot, "package.json"), "utf8")).toBe("{}");
     expect(dependencies.startSupervisor).toHaveBeenCalledWith(
       plan.backupPackageRoot,
       plan.workingDirectory,
+      plan.fromVersion,
     );
   });
 
@@ -370,6 +579,7 @@ describe("self-update runner", () => {
     expect(dependencies.startSupervisor).toHaveBeenCalledWith(
       plan.backupPackageRoot,
       plan.workingDirectory,
+      plan.fromVersion,
     );
   });
 
@@ -378,11 +588,11 @@ describe("self-update runner", () => {
     fs.writeFileSync(plan.databasePath, "old database");
     const dependencies = createDependencies();
     vi.mocked(dependencies.startSupervisor)
-      .mockImplementationOnce(() => {
+      .mockImplementationOnce(async () => {
         fs.writeFileSync(plan.databasePath, "migrated database");
         return 123;
       })
-      .mockReturnValueOnce(456);
+      .mockResolvedValueOnce(456);
     vi.mocked(dependencies.waitForServer)
       .mockResolvedValueOnce(false)
       .mockResolvedValueOnce(true);
@@ -391,7 +601,7 @@ describe("self-update runner", () => {
 
     expect(result).toMatchObject({
       status: "rolled-back",
-      fallback: "npm",
+      fallback: "backup",
       serviceReady: true,
     });
     expect(fs.readFileSync(plan.databasePath, "utf8")).toBe("old database");
@@ -413,19 +623,21 @@ function createPlan(): SelfUpdatePlan {
     path.join(os.tmpdir(), "agent-bot-update-runner-"),
   );
   temporaryDirectories.push(root);
+  fs.mkdirSync(path.join(root, "updates"));
   const resultPath = path.join(root, "result.json");
   const plan: SelfUpdatePlan = {
     schemaVersion: SELF_UPDATE_PLAN_VERSION,
     packageName: "@keyou007/agent-bot",
     fromVersion: "1.2.3",
     toVersion: "1.2.4",
-    packageRoot: path.join(root, "global-package"),
+    packageRoot: path.join(root, "@keyou007", "agent-bot"),
+    configPath: path.join(root, "config.yaml"),
     candidateTarball: path.join(root, "candidate.tgz"),
     backupTarball: path.join(root, "backup.tgz"),
     backupPackageRoot: path.join(root, "backup-package"),
     lockPath: path.join(root, "update.lock"),
     lockToken: "test-token",
-    pendingMarkerPath: path.join(root, "pending-update.json"),
+    pendingMarkerPath: path.join(root, "updates", "pending-update.json"),
     databasePath: path.join(root, "agent-bot.sqlite"),
     controlEndpoint: "test-endpoint",
     workingDirectory: root,
@@ -438,12 +650,18 @@ function createPlan(): SelfUpdatePlan {
     JSON.stringify({ token: "test-token" }),
   );
   fs.writeFileSync(
-    path.join(root, "pending-update.json"),
+    plan.pendingMarkerPath,
     JSON.stringify({
       token: "test-token",
       phase: "prepared",
     }),
   );
+  for (const dir of [plan.packageRoot, plan.backupPackageRoot]) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({
+      name: plan.packageName, version: dir === plan.packageRoot ? plan.toVersion : plan.fromVersion,
+    }));
+  }
   return plan;
 }
 
@@ -452,7 +670,7 @@ function createDependencies(): SelfUpdateRunnerDependencies {
     runNpm: vi.fn(() => ({ status: 0, stdout: "ok", stderr: "" })),
     validatePackage: vi.fn(),
     initializeProfile: vi.fn(() => ({ status: 0, stdout: "{}", stderr: "" })),
-    startSupervisor: vi.fn(() => 123),
+    startSupervisor: vi.fn(async () => 123),
     waitForServer: vi.fn(async () => true),
     stopServer: vi.fn(async () => undefined),
     waitForProcesses: vi.fn(async () => undefined),

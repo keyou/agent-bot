@@ -68,6 +68,7 @@ import type { listTaskDirectories, TaskMetadataCommand } from "./proxy/TaskMetad
 import {
   inspectSupportedAgent,
   inspectSupportedAgents,
+  antigravityAgent,
   runSupportedAgentMaintenance,
   selectAgentMaintenanceActions,
   type SupportedAgentInspection,
@@ -132,7 +133,8 @@ import {
   parseSelfUpdateOptions,
   prepareSelfUpdate,
   releaseSelfUpdatePlan,
-  SelfUpdatePreparationError,
+  recheckSelfUpdate,
+  runningSelfUpdate,
   requireNpmSelfUpdateInstallation,
 } from "./cli/SelfUpdater.js";
 import { createCurrentAutostartManager } from "./cli/AutostartManager.js";
@@ -222,12 +224,16 @@ async function updateCommand(input: string[]): Promise<void> {
       process.stderr.write(result.status === "rolled-back"
         ? cliText(`Update failed; restored Agent Bot ${result.activeVersion}.\n`, `更新失败，已恢复 Agent Bot ${result.activeVersion}。\n`)
         : cliText("Update failed; automatic recovery did not succeed.\n", "更新失败，自动恢复未成功。\n"));
+      if (result.pendingConnections?.length) process.stderr.write(cliText(
+        "Local service running. Still reconnecting: ", "本机服务已启动，仍在重连：",
+      ) + result.pendingConnections.join(", ") + "\n");
       process.stderr.write([result.error, result.rollbackError].filter(Boolean).join("\n") + "\n");
     }
     if (result.status === "failed" || result.status === "rolled-back") process.exitCode = 1;
     return;
   }
   requireNpmSelfUpdateInstallation();
+  const launchEnvironment = { ...process.env };
   const config = loadConfig();
   const endpoint = controlEndpoint(config.storage.sqlitePath);
   const serverRunning = await isServerReachable(endpoint);
@@ -240,21 +246,6 @@ async function updateCommand(input: string[]): Promise<void> {
     version: options.version,
     allowDowngrade: options.allowDowngrade,
     onProgress: (message) => process.stderr.write(message + "\n"),
-  }).catch(async (error: unknown) => {
-    if (!(error instanceof SelfUpdatePreparationError)) throw error;
-    try {
-      if (serverRunning) {
-        const notificationSessionId = resolveRestartNotificationSessionId(config.storage.sqlitePath, options.taskReference ? ["--task", options.taskReference] : []);
-        ensureOk(await sendControlRequest(endpoint, { action: "server_restart", mode: "safe", reason: "更新准备失败，重启当前版本", notificationSessionId }));
-        process.stderr.write(cliText("Preparation failed; a safe restart of the current version is scheduled.\n", "更新准备失败，已安排当前版本安全重启。\n"));
-      } else {
-        await startServer(config);
-        process.stderr.write(cliText("Preparation failed; the current Agent Bot service has been started.\n", "更新准备失败，已启动当前 Agent Bot 服务。\n"));
-      }
-    } catch (restartError) {
-      throw new Error(`${error.message}\nCould not restart the current service: ${restartError instanceof Error ? restartError.message : String(restartError)}`, { cause: error });
-    }
-    throw error;
   });
   if (prepared.status === "current") {
     if (options.json) printJson(prepared);
@@ -292,7 +283,8 @@ async function updateCommand(input: string[]): Promise<void> {
         notificationSessionId,
       }, 15_000));
     } else {
-      await launchSelfUpdateRunner(prepared.planPath, { waitPids: [process.pid] });
+      await recheckSelfUpdate(prepared.planPath);
+      await launchSelfUpdateRunner(prepared.planPath, { waitPids: [process.pid], environment: launchEnvironment });
     }
   } catch (error) {
     releaseSelfUpdatePlan(prepared.planPath);
@@ -368,6 +360,17 @@ async function initCommand(
 ): Promise<void> {
   const options = parseInitCommandOptions(input);
   const version = readPackageVersion();
+  if (options.json && input.includes("--skip-feishu") && !options.reset && runningSelfUpdate(version, process.ppid)) {
+    const paths = initializeAgentBot({ configPath });
+    const lock = acquireInitializationLock(paths.home.path);
+    try {
+      loadConfig(paths.config.path);
+      bundledSkillRegistry().install();
+      writeInitializationReceipt(paths.home.path, version);
+    } finally { lock.release(); }
+    printJson({ status: "initialized", version });
+    return;
+  }
   const ui = new InitUi({
     interactive: shouldUseInteractiveInitialization(options.json),
   });
@@ -400,18 +403,20 @@ async function initCommand(
       configured: configuredAgentNames.has(agent.id),
     }));
     initializationLock ??= acquireInitializationLock(paths.home.path);
-    cleanupFeishuCredentialTemporaryFiles(paths.env.path);
+    if (!options.skipFeishu) cleanupFeishuCredentialTemporaryFiles(paths.env.path);
     const feishuContext = await initializeFeishu(
       paths,
       options,
       ui,
     );
-    const groupMessages = await configureGroupMessageResponse(
-      paths.config.path,
-      options.json,
-      shouldConfigureGroupMessagesDuringInitialization(paths.config.status),
-      ui,
-    );
+    const groupMessages: InitCommandResult["groupMessages"] = options.skipFeishu
+      ? { mode: readGroupMessageResponseMode(paths.config.path), status: "existing" }
+      : await configureGroupMessageResponse(
+        paths.config.path,
+        options.json,
+        feishuContext.result.status === "created" || shouldConfigureGroupMessagesDuringInitialization(paths.config.status),
+        ui,
+      );
     const feishu = await completeFeishuGroupMessageSetup(
       feishuContext,
       groupMessages.mode,
@@ -425,7 +430,7 @@ async function initCommand(
   }
 
   if (!options.json) printInitializationResult(initialized, ui);
-  if (!options.json && !options.skipFeishu) {
+  if (!options.json) {
     if (ui.interactive) ui.step(cliText("Starting AgentBot", "正在启动 AgentBot"));
     else process.stdout.write(cliText("\nStarting Agent Bot server...\n", "\n正在启动 Agent Bot 服务...\n"));
   }
@@ -467,7 +472,7 @@ async function initCommand(
   if (options.json) printJson(result);
   else {
     printInitializationServerResult(server, ui);
-    printInitializationWelcomeResult(welcome, ui);
+    if (!options.skipFeishu) printInitializationWelcomeResult(welcome, ui);
     ui.finish(cliText("AgentBot initialization completed", "AgentBot 初始化完成"));
   }
 }
@@ -477,8 +482,8 @@ async function initializeSupportedAgents(json: boolean, ui: InitUi): Promise<Ini
   if (ui.interactive) ui.step(cliText("Checking installed Agents", "正在检查已安装的 Agent"));
   else {
     output.write(cliText(
-      "\nAgent setup\nChecking Codex and TraeX...\n",
-      "\nAgent 设置\n正在检查 Codex 和 TraeX...\n",
+      "\nAgent setup\nChecking Codex, TraeX and Antigravity...\n",
+      "\nAgent 设置\n正在检查 Codex、TraeX 和 Antigravity...\n",
     ));
   }
   const inspections = await inspectSupportedAgents();
@@ -609,13 +614,18 @@ async function configureAgentsAndDefault(
     return { name: configured.defaultAgent!, status: "existing" };
   }
 
+  if (inspections.some(agent => agent.id === "antigravity" && agent.state === "ready")
+    && !configured.agents.some(agent => agent.name === "antigravity")) {
+    configured.agents.push({ name: "antigravity", title: antigravityAgent.title });
+  }
   const choices = selectableDefaultAgents(configured.agents, inspections);
   if (choices.length === 0) {
-    const issue = inspections.find((inspection) => inspection.compatibilityIssue)?.compatibilityIssue;
+    const issue = inspections.find((inspection) => inspection.compatibilityIssue)?.compatibilityIssue
+      ?? inspections.map(inspectionFailure).find(Boolean);
     if (issue) throw new Error(issue);
     throw new Error(cliText(
-      "No installed supported Agent was detected. Install Codex or TraeX, then run agentbot init again.",
-      "没有检测到已安装且受支持的 Agent。请安装 Codex 或 TraeX，然后重新运行 agentbot init。",
+      "No installed supported Agent was detected. Install Codex, TraeX or Antigravity CLI, then run agentbot init again.",
+      "没有检测到已安装且受支持的 Agent。请安装 Codex、TraeX 或 Antigravity CLI，然后重新运行 agentbot init。",
     ));
   }
 
@@ -662,7 +672,7 @@ async function configureAgentsAndDefault(
     }
   }
 
-  const updated = writeConfiguredAgentSelection(configPath, selectedNames, selectedDefault.name);
+  const updated = writeConfiguredAgentSelection(configPath, selectedNames, selectedDefault.name, { antigravity: antigravityAgent });
   const defaultMessage = cliText(
     `Default Agent: ${selectedDefault.name}${ui.interactive ? "" : " (selected automatically)"}`,
     `默认 Agent：${selectedDefault.name}${ui.interactive ? "" : "（已自动选择）"}`,
@@ -734,12 +744,18 @@ async function configureGroupMessageResponse(
   return { mode, status: "selected" };
 }
 
+function inspectionFailure(inspection: SupportedAgentInspection): string | undefined {
+  if (inspection.state === "timeout") return cliText(`${inspection.name}: version check timed out after 60 seconds.`, `${inspection.name} 版本检测超时（60 秒），请稍后重试。`);
+  if (inspection.state === "failed") return cliText(`${inspection.name}: version check failed.`, `${inspection.name} 版本检测失败，请检查命令是否能正常运行。`);
+}
+
 function printInteractiveAgentInspection(
   inspection: SupportedAgentInspection,
   ui: InitUi,
 ): void {
-  if (inspection.compatibilityIssue) {
-    ui.warn(inspection.compatibilityIssue);
+  const issue = inspection.compatibilityIssue ?? inspectionFailure(inspection);
+  if (issue) {
+    ui.warn(issue);
     return;
   }
   if (inspection.state === "missing") {
@@ -773,8 +789,9 @@ function printAgentInspection(
   inspection: SupportedAgentInspection,
   output: NodeJS.WriteStream,
 ): void {
-  if (inspection.compatibilityIssue) {
-    output.write(`  ${inspection.compatibilityIssue}\n`);
+  const issue = inspection.compatibilityIssue ?? inspectionFailure(inspection);
+  if (issue) {
+    output.write(`  ${issue}\n`);
     return;
   }
   if (inspection.state === "missing") {
@@ -1141,7 +1158,7 @@ async function consoleCommand(input: string[]): Promise<void> {
 
 async function serverCommand(input: string[]): Promise<void> {
   const [action = "status", ...rest] = input;
-  const config = loadConfig();
+  const config = action === "start" ? loadConfigWithoutEnvironmentMutation() : loadConfig();
   const endpoint = controlEndpoint(config.storage.sqlitePath);
   if (action === "status") {
     try {
@@ -2173,11 +2190,13 @@ function printInitializationResult(
     ui.note(cliText("Initialization summary", "初始化摘要"), [
       `${cliText("Configured Agents", "已配置 Agent")}: ${result.configuredAgents.join(", ")}`,
       `${cliText("Default Agent", "默认 Agent")}: ${result.defaultAgent.name}`,
-      `${cliText("Group messages", "群消息")}: ${result.groupMessages.mode === "all"
-        ? cliText("receive all", "接收所有消息")
-        : cliText("require @ mention", "需要 @ 机器人")}`,
-      `${cliText("Lark bot", "飞书机器人")}: ${feishuStatus}`,
-      `${cliText("Lark configuration", "飞书配置")}: ${configurationStatus}`,
+      ...(result.feishu.status === "skipped" ? [] : [
+        `${cliText("Group messages", "群消息")}: ${result.groupMessages.mode === "all"
+          ? cliText("receive all", "接收所有消息")
+          : cliText("require @ mention", "需要 @ 机器人")}`,
+        `${cliText("Lark bot", "飞书机器人")}: ${feishuStatus}`,
+        `${cliText("Lark configuration", "飞书配置")}: ${configurationStatus}`,
+      ]),
       `${cliText("AgentBot Skill", "AgentBot Skill")}: ${result.skill.status.targetPath}`,
       `${cliText("Config file", "配置文件")}: ${result.config.path}`,
     ].join("\n"));
@@ -2192,13 +2211,10 @@ function printInitializationResult(
     }
     return;
   }
-  process.stdout.write(cliText(
-    "\nAgent Bot initialization completed.\n",
-    "\nAgent Bot 初始化完成。\n",
-  ));
+  process.stdout.write(cliText("\nInitialization summary\n", "\n初始化摘要\n"));
   process.stdout.write(`${cliText("Configured Agents: ", "已配置 Agent：")}${result.configuredAgents.join(", ")}\n`);
   process.stdout.write(`${cliText("Default Agent: ", "默认 Agent：")}${result.defaultAgent.name}\n`);
-  process.stdout.write(cliText(
+  if (result.feishu.status !== "skipped") process.stdout.write(cliText(
     `Group message response: ${result.groupMessages.mode === "all" ? "receive all group messages" : "require an explicit @ mention"}\n`,
     `群消息响应方式：${result.groupMessages.mode === "all" ? "接收所有群消息" : "必须明确 @ 机器人"}\n`,
   ));
@@ -2217,11 +2233,11 @@ function printInitializationResult(
     ));
   } else {
     process.stdout.write(cliText(
-      "Lark app: skipped; local Workspace and Console remain available.\n",
-      "飞书应用：已跳过；可使用本机 Workspace 和 Console。\n",
+      "Lark setup: skipped.\n",
+      "飞书配置：已跳过。\n",
     ));
   }
-  if (result.feishu.userOpenIdStatus === "pending") {
+  if (result.feishu.status !== "skipped" && result.feishu.userOpenIdStatus === "pending") {
     process.stdout.write(cliText(
       "Lark user: pending; send the bot a direct message to save FEISHU_USER_OPEN_ID\n",
       "飞书用户：等待补全；请私聊机器人以保存 FEISHU_USER_OPEN_ID\n",
@@ -2299,8 +2315,8 @@ function printInitializationWelcomeResult(result: InitializationWelcomeResult, u
   }
   if (result.reason === "missing-user-open-id") {
     const message = cliText(
-      "The private welcome card was skipped because FEISHU_USER_OPEN_ID is not available. Send the bot a private message, then run agentbot init again.",
-      "尚未获得 FEISHU_USER_OPEN_ID，无法发送私聊欢迎卡片。请先私聊机器人，再次运行 agentbot init。",
+      "The private welcome card was skipped because FEISHU_USER_OPEN_ID is not available. Send the bot a private message, then run agentbot init --feishu again.",
+      "尚未获得 FEISHU_USER_OPEN_ID，无法发送私聊欢迎卡片。请先私聊机器人，再次运行 agentbot init --feishu。",
     );
     if (ui.interactive) ui.warn(message);
     else process.stderr.write(`${cliText("Warning: ", "警告：")}${message}\n`);
@@ -2452,8 +2468,8 @@ function ensureOk(response: ControlResponse): void {
 function requireCliGroupUser(userOpenId: string | undefined): asserts userOpenId is string {
   if (userOpenId?.startsWith("ou_")) return;
   throw new Error(cliText(
-    "The profile has no authorizing Lark user to invite. Run agentbot init again or configure FEISHU_USER_OPEN_ID.",
-    "当前 Profile 没有可邀请的飞书授权用户。请重新运行 agentbot init，或配置 FEISHU_USER_OPEN_ID。",
+    "The profile has no authorizing Lark user to invite. Run agentbot init --feishu again or configure FEISHU_USER_OPEN_ID.",
+    "当前 Profile 没有可邀请的飞书授权用户。请重新运行 agentbot init --feishu，或配置 FEISHU_USER_OPEN_ID。",
   ));
 }
 

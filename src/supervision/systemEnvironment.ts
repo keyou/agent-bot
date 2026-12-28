@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import path from "node:path";
 
 export interface WindowsEnvironmentSnapshot {
@@ -71,7 +72,20 @@ export function mergeWindowsEnvironment(
   return environment;
 }
 
-function readWindowsEnvironment(): WindowsEnvironmentSnapshot {
+// The live worker must keep serving requests while PowerShell reads a slow registry.
+export async function refreshUpdateEnvironment(inherited = process.env): Promise<EnvironmentRefreshResult> {
+  if (process.platform !== "win32") return refreshedSystemEnvironment(inherited);
+  try {
+    const { executable, args, options } = environmentCommand();
+    const { stdout } = await promisify(execFile)(executable, args, options);
+    return refreshedSystemEnvironment(inherited, "win32", () => parseSnapshot(stdout));
+  } catch (error) {
+    return { environment: { ...inherited }, refreshed: false, pathChanged: false,
+      error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function environmentCommand() {
   const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
   const executable = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = [
@@ -82,7 +96,7 @@ function readWindowsEnvironment(): WindowsEnvironmentSnapshot {
     "foreach ($entry in [Environment]::GetEnvironmentVariables([EnvironmentVariableTarget]::User).GetEnumerator()) { $user[[string]$entry.Key] = [string]$entry.Value }",
     "[pscustomobject]@{ machine = $machine; user = $user } | ConvertTo-Json -Compress -Depth 3",
   ].join("; ");
-  const result = spawnSync(executable, [
+  const args = [
     "-NoLogo",
     "-NoProfile",
     "-NonInteractive",
@@ -90,17 +104,28 @@ function readWindowsEnvironment(): WindowsEnvironmentSnapshot {
     "Bypass",
     "-Command",
     script,
-  ], {
-    encoding: "utf8",
+  ];
+  const options = {
+    encoding: "utf8" as const,
     windowsHide: true,
-    timeout: 5_000,
+    timeout: 30_000,
     maxBuffer: 8 * 1024 * 1024,
-  });
+  };
+  return { executable, args, options };
+}
+
+function readWindowsEnvironment(): WindowsEnvironmentSnapshot {
+  const { executable, args, options } = environmentCommand();
+  const result = spawnSync(executable, args, options);
   if (result.error) throw result.error;
   if (result.status !== 0) {
     throw new Error(result.stderr.trim() || `PowerShell exited with code ${result.status ?? "unknown"}.`);
   }
-  const parsed = JSON.parse(result.stdout) as Partial<WindowsEnvironmentSnapshot>;
+  return parseSnapshot(result.stdout);
+}
+
+function parseSnapshot(stdout: string): WindowsEnvironmentSnapshot {
+  const parsed = JSON.parse(stdout) as Partial<WindowsEnvironmentSnapshot>;
   return {
     machine: environmentRecord(parsed.machine),
     user: environmentRecord(parsed.user),

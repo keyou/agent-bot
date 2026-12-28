@@ -1,6 +1,22 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { ConnectorLifecycle } from "../../src/application/ConnectorLifecycle.js";
 
+test("background startup retries after a failed batch and stops retrying once connected", async () => {
+  vi.useFakeTimers();
+  const start = vi.fn().mockRejectedValueOnce(new Error()).mockRejectedValueOnce(new Error())
+    .mockRejectedValueOnce(new Error()).mockResolvedValue(undefined);
+  const connected = vi.fn();
+  const lifecycle = new ConnectorLifecycle({ start, stop: vi.fn() }, { connected, onError: vi.fn() });
+  const background = lifecycle.runInBackground();
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(lifecycle.status).toBe("failed");
+  await vi.advanceTimersByTimeAsync(60_000);
+  await background;
+  expect(connected).toHaveBeenCalledTimes(1);
+  expect(lifecycle.status).toBe("online");
+  lifecycle.stop();
+});
+
 afterEach(() => { vi.useRealTimers(); });
 
 test("a transient failure retries once and notifies only after connection", async () => {

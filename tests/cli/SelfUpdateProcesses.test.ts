@@ -56,6 +56,7 @@ describe("hidden self-update commands", () => {
     });
     expect(spawnSync).toHaveBeenCalledExactlyOnceWith(process.execPath, [npmCli, ...args], {
       cwd, env: process.env, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, windowsHide: true,
+      timeout: 300_000, killSignal: "SIGKILL",
     });
   });
 
@@ -75,7 +76,7 @@ describe("hidden self-update commands", () => {
 
     expect(spawnSync).toHaveBeenCalledExactlyOnceWith("npm", args, {
       cwd, env: process.env, encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
-      windowsHide: true,
+      windowsHide: true, timeout: 300_000, killSignal: "SIGKILL",
     });
   });
 
@@ -92,6 +93,7 @@ describe("hidden self-update commands", () => {
     for (const [index, flag] of ["--version", "--help"].entries()) {
       expect(spawnSync).toHaveBeenNthCalledWith(index + 1, process.execPath, [path.join(cwd, "dist", "cli.js"), flag], {
         cwd, env: process.env, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, windowsHide: true,
+        timeout: 90_000, killSignal: "SIGKILL",
       });
     }
   });

@@ -1,10 +1,16 @@
 import { spawn } from "node:child_process";
+import type { AgentConfig } from "../config/schema.js";
+import { configuredAgentFamily } from "../codex/AgentFamily.js";
 import { codexVersionIssue, MINIMUM_CODEX_VERSION } from "../codex/CodexVersion.js";
 import { compareSemanticVersions } from "../utils/semanticVersion.js";
 export { compareSemanticVersions } from "../utils/semanticVersion.js";
 
-export type SupportedAgentId = "codex" | "traex";
-export type SupportedAgentState = "missing" | "outdated" | "ready";
+export type SupportedAgentId = "codex" | "traex" | "antigravity";
+export const antigravityAgent = {
+  kind: "acp", title: "Antigravity", command: "agy", args: ["acp"], env: {}, defaults: { permissionMode: "confirm" },
+} satisfies AgentConfig;
+export type SupportedAgentState = "missing" | "outdated" | "ready" | "timeout" | "failed";
+export const AGENT_VERSION_TIMEOUT_MS = 60_000;
 export type AgentMaintenanceKind = "install" | "upgrade";
 
 export interface AgentCommandResult {
@@ -24,6 +30,19 @@ export interface AgentCommandSpec {
 }
 
 export type AgentCommandRunner = (command: AgentCommandSpec) => Promise<AgentCommandResult>;
+
+export function agentVersionCommand(
+  { title, command, args, env }: AgentConfig, timeoutMs = AGENT_VERSION_TIMEOUT_MS,
+): AgentCommandSpec | undefined {
+  // A configured alias alone does not make an arbitrary wrapper safe to invoke with --version.
+  const executable = command.replaceAll("\\", "/").split("/").at(-1)!;
+  const nodeScript = /^node(?:\.exe)?$/iu.test(executable) && /\.m?js$/iu.test(args[0] ?? "") && configuredAgentFamily(args[0]);
+  if (!nodeScript && !configuredAgentFamily(command) && !/^agy(?:\.exe)?$/iu.test(executable)) return undefined;
+  return {
+    command, args: nodeScript ? [args[0]!, "--version"] : ["--version"],
+    display: title + " --version", env: { ...process.env, ...env }, timeoutMs,
+  };
+}
 
 export interface SupportedAgentInspection {
   id: SupportedAgentId;
@@ -53,10 +72,13 @@ const TRAEX_INSTALL_BASE_URL = "https://code.byted.org/api/tos-proxy/download";
 export async function inspectSupportedAgents(
   options: InspectSupportedAgentsOptions = {},
 ): Promise<SupportedAgentInspection[]> {
-  return Promise.all([
+  const inspections = await Promise.all([
     inspectSupportedAgent("codex", options),
     inspectSupportedAgent("traex", options),
+    inspectSupportedAgent("antigravity", options),
   ]);
+  // Antigravity has no managed installer. Only offer it when the CLI is present.
+  return inspections.filter(agent => agent.id !== "antigravity" || agent.state !== "missing");
 }
 
 export function selectAgentMaintenanceActions(
@@ -76,6 +98,15 @@ export async function inspectSupportedAgent(
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const run = options.run ?? runAgentCommand;
+  if (id === "antigravity") {
+    const result = await run(capturedCommand(antigravityAgent.command, ["--version"], platform, env, AGENT_VERSION_TIMEOUT_MS));
+    const installedVersion = commandVersion(result);
+    const base = { id, name: antigravityAgent.title, installedVersion } as const;
+    if (!installedVersion) return { ...base, state: versionFailure(result) };
+    const help = await run(capturedCommand(antigravityAgent.command, ["acp", "--help"], platform, env, AGENT_VERSION_TIMEOUT_MS));
+    return commandSucceeded(help) && /\bacp\b/i.test(commandOutput(help)) ? { ...base, state: "ready" }
+      : { ...base, state: "outdated", compatibilityIssue: "Antigravity CLI requires agy acp support. Run agy update." };
+  }
   return id === "codex"
     ? inspectCodex(platform, env, run)
     : inspectTraex(platform, env, run);
@@ -101,9 +132,9 @@ async function inspectCodex(
   env: NodeJS.ProcessEnv,
   run: AgentCommandRunner,
 ): Promise<SupportedAgentInspection> {
-  const installed = await run(capturedCommand("codex", ["--version"], platform, env, 5_000));
+  const installed = await run(capturedCommand("codex", ["--version"], platform, env, AGENT_VERSION_TIMEOUT_MS));
   const installedVersion = commandVersion(installed);
-  if (!installedVersion) return missingInspection("codex", "Codex", platform, env);
+  if (!installedVersion) return failedInspection("codex", "Codex", installed, platform, env);
 
   const compatibilityIssue = codexVersionIssue(installedVersion);
   if (compatibilityIssue) {
@@ -143,9 +174,9 @@ async function inspectTraex(
   env: NodeJS.ProcessEnv,
   run: AgentCommandRunner,
 ): Promise<SupportedAgentInspection> {
-  const installed = await run(capturedCommand("traex", ["--version"], platform, env, 5_000));
+  const installed = await run(capturedCommand("traex", ["--version"], platform, env, AGENT_VERSION_TIMEOUT_MS));
   const installedVersion = commandVersion(installed);
-  if (!installedVersion) return missingInspection("traex", "TraeX", platform, env);
+  if (!installedVersion) return failedInspection("traex", "TraeX", installed, platform, env);
 
   const latest = await run(capturedCommand(
     "traex",
@@ -171,12 +202,21 @@ async function inspectTraex(
   return { id: "traex", name: "TraeX", state: "ready", installedVersion, latestVersion };
 }
 
-function missingInspection(
+export function versionFailure(result: AgentCommandResult): "timeout" | "missing" | "failed" {
+  if (/timed out|ETIMEDOUT/iu.test(result.error ?? "")) return "timeout";
+  if (result.status === 127 || result.status === 9009 || /ENOENT|not found|not recognized|不是内部或外部命令/iu.test(result.error ?? result.stderr)) return "missing";
+  return "failed";
+}
+
+function failedInspection(
   id: SupportedAgentId,
   name: string,
+  result: AgentCommandResult,
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
 ): SupportedAgentInspection {
+  const state = versionFailure(result);
+  if (state !== "missing") return { id, name, state };
   return {
     id,
     name,
@@ -201,6 +241,7 @@ function maintenanceCommand(
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
 ): AgentCommandSpec {
+  if (id === "antigravity") throw new Error("Use the Antigravity CLI installer or agy update.");
   if (id === "codex") {
     return kind === "install"
       ? codexNpmInstallCommand(platform, env)
@@ -327,6 +368,11 @@ export function runAgentCommand(command: AgentCommandSpec): Promise<AgentCommand
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill();
+      if (command.inheritStdio) return;
+      // A Windows command shim's children may keep both pipes open after it exits.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      resolve({ status: null, stdout: "", stderr: "", error: `Timed out after ${command.timeoutMs}ms.` });
     }, command.timeoutMs);
     child.once("error", (spawnError) => {
       error = spawnError.message;

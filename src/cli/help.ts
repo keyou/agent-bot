@@ -9,7 +9,7 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
   agentbot [选项] <命令>
 
 常用命令：
-  init                              检查并配置 Agent，初始化飞书应用和服务
+  init                              检查并配置 Agent，启动本地服务（飞书可选）
   init --reset                      重置并重新配置默认或指定的 Profile
   update                            安全更新 npm 安装的 Agent Bot
   console                           打开本地控制台
@@ -78,7 +78,8 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
 
 初始化选项：
   --reset                           备份并重置默认或指定的 Profile
-  --skip-feishu                     初始化本机 Workspace / Console 环境
+  --feishu                          配置飞书并等待连接成功（默认仅初始化本地环境）
+  --skip-feishu                     兼容旧命令，等同于默认行为
   --reconfigure-feishu              仅替换现有飞书凭据
 
 更新选项：
@@ -102,6 +103,7 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
 
 示例：
   agentbot init
+  agentbot init --feishu
   agentbot update
   agentbot init --reset
   agentbot --profile ~/.agent-bot-rescue init
@@ -120,7 +122,7 @@ Usage:
   agentbot [options] <command>
 
 Common commands:
-  init                              Check and configure Agents; initialize the Lark app and service
+  init                              Check and configure Agents and start the local service (Lark optional)
   init --reset                      Reset and reconfigure the default or selected Profile
   update                            Safely update an npm-installed Agent Bot
   console                           Open the local console
@@ -189,7 +191,8 @@ Options:
 
 Init options:
   --reset                           Back up and reset the default or selected Profile
-  --skip-feishu                     Initialize for Console only
+  --feishu                          Configure Lark and wait for a connection (default: local setup)
+  --skip-feishu                     Legacy alias for the default local setup
   --reconfigure-feishu              Replace only the existing Lark credentials
 
 Update options:
@@ -213,6 +216,7 @@ Autostart actions:
 
 Examples:
   agentbot init
+  agentbot init --feishu
   agentbot update
   agentbot init --reset
   agentbot --profile ~/.agent-bot-rescue init

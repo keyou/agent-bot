@@ -47,7 +47,7 @@ export async function sendControlRequest(
 }
 
 export async function isServerRunning(endpoint: string): Promise<boolean> {
-  return !!await readServerReadiness(endpoint);
+  return !!await readServerReadiness(endpoint).catch(() => undefined);
 }
 
 export interface ServerReadiness {
@@ -55,15 +55,14 @@ export interface ServerReadiness {
 }
 
 export async function readServerReadiness(endpoint: string): Promise<ServerReadiness | undefined> {
-  try {
-    const response = await sendControlRequest(endpoint, { action: "health" }, 1_000);
-    if (!response.ok) return;
-    const data = response.data;
-    if (data && typeof data === "object" && "ready" in data && data.ready === false) return;
-    return feishuConnectionFailed(data) ? { feishuFailed: true } : {};
-  } catch {
-    return undefined;
+  const response = await sendControlRequest(endpoint, { action: "health" }, 1_000).catch(() => undefined);
+  if (!response?.ok) return;
+  const data = response.data;
+  if (data && typeof data === "object" && "ready" in data && data.ready === false) {
+    if ("startupError" in data && typeof data.startupError === "string") throw new Error(data.startupError);
+    return;
   }
+  return feishuConnectionFailed(data) ? { feishuFailed: true } : {};
 }
 
 export async function isServerReachable(endpoint: string): Promise<boolean> {

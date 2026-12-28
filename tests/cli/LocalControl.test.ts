@@ -18,6 +18,16 @@ afterEach(async () => {
 });
 
 describe("local CLI control", () => {
+  test("propagates a blocked startup instead of waiting for the whole readiness timeout", async () => {
+    const endpoint = controlEndpoint(path.join(os.tmpdir(), `agent-bot-control-${process.pid}-blocked.sqlite`));
+    const server = new LocalControlServer(endpoint, async () => ({
+      ok: true, data: { ready: false, signedIn: false, startupError: "Feishu connection failed" },
+    }));
+    servers.push(server);
+    await server.start();
+    await expect(readServerReadiness(endpoint)).rejects.toThrow("Feishu connection failed");
+  });
+
   test("separates a failed Feishu connection from local readiness", async () => {
     const endpoint = controlEndpoint(path.join(os.tmpdir(), `agent-bot-control-${process.pid}-feishu.sqlite`));
     let ready = false;

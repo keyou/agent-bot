@@ -6,6 +6,14 @@ import { fileURLToPath } from "node:url";
 
 export const SELF_UPDATE_PLAN_VERSION = 1;
 export const SELF_UPDATE_RECOVERY_ATTEMPTS_ENV = "AGENT_BOT_UPDATE_RECOVERY_ATTEMPTS";
+export const ROLLBACK_VERSION_ENV = "AGENT_BOT_ROLLBACK_VERSION";
+
+export interface UpdateWorkspace {
+  port: number;
+  binding: string;
+  device?: string;
+  online: boolean;
+}
 
 export interface SelfUpdatePlan {
   schemaVersion: typeof SELF_UPDATE_PLAN_VERSION;
@@ -13,6 +21,9 @@ export interface SelfUpdatePlan {
   fromVersion: string;
   toVersion: string;
   packageRoot: string;
+  configPath: string;
+  feishuAppId?: string;
+  workspace?: UpdateWorkspace;
   candidateTarball: string;
   backupTarball: string;
   backupPackageRoot: string;
@@ -40,6 +51,7 @@ export interface SelfUpdateResult {
   activeVersion?: string;
   initialized?: boolean;
   serviceReady?: boolean;
+  pendingConnections?: string[];
   fallback?: "npm" | "backup";
   error?: string;
   rollbackError?: string;
@@ -58,6 +70,14 @@ interface DatabaseBackup {
   entries: Array<{ sourcePath: string; backupPath: string; existed: boolean }>;
 }
 
+interface ServiceVerification {
+  version: string;
+  appId?: string;
+  workspace?: UpdateWorkspace;
+  supervisorPid: number;
+  restoring?: boolean;
+}
+
 class ProcessExitTimeoutError extends Error {
   constructor(readonly pids: number[]) {
     super(`Timed out waiting for Agent Bot processes to exit: ${pids.join(", ")}.`);
@@ -72,8 +92,8 @@ export interface SelfUpdateRunnerDependencies {
     version: string,
   ): void;
   initializeProfile(packageRoot: string, cwd: string): CommandResult;
-  startSupervisor(packageRoot: string, cwd: string): number | undefined | Promise<number>;
-  waitForServer(endpoint: string, timeoutMs: number): Promise<boolean>;
+  startSupervisor(packageRoot: string, cwd: string, restoreVersion?: string): Promise<number>;
+  waitForServer(endpoint: string, timeoutMs: number, verify?: ServiceVerification): Promise<boolean | string[]>;
   stopServer(endpoint: string, supervisorPid?: number): Promise<void>;
   waitForProcesses(pids: number[], timeoutMs: number): Promise<void>;
   forceTerminateProcesses(pids: number[]): Promise<void>;
@@ -89,6 +109,7 @@ export async function applySelfUpdatePlan(
   waitPids = [...new Set([...waitPids, ...(plan.preparationPid ? [plan.preparationPid] : [])])];
   const result = await runSelfUpdatePlan(plan, waitPids, dependencies);
   const message = result.status === "updated" ? `更新完成，当前版本 ${result.activeVersion}。`
+    : result.status === "rolled-back" && result.pendingConnections?.length ? `已回滚至 ${result.activeVersion}，本机服务已启动，仍在重连：${result.pendingConnections.join("、")}。`
     : result.status === "rolled-back" ? `更新失败，已恢复 ${result.activeVersion}。`
       : result.serviceReady ? "更新失败，旧服务仍在线，未能完成重启。" : "更新失败，服务未能自动恢复。";
   await reportUpdateProgress(plan, dependencies, message, result);
@@ -105,16 +126,8 @@ async function runSelfUpdatePlan(
   process.env[SELF_UPDATE_RECOVERY_ATTEMPTS_ENV] = JSON.stringify(plan.recoveryAttemptIds ?? []);
   markUpdateRunning(plan);
   fs.mkdirSync(path.dirname(plan.logPath), { recursive: true });
-  const log = (event: string, data: Record<string, unknown> = {}): void => {
-    fs.appendFileSync(
-      plan.logPath,
-      `${JSON.stringify({
-        timestamp: dependencies.now().toISOString(),
-        event,
-        ...data,
-      })}\n`,
-    );
-  };
+  const log = (event: string, data: Record<string, unknown> = {}): void =>
+    appendLog(plan, { timestamp: dependencies.now().toISOString(), event, ...data });
 
   try {
     log("update_started", {
@@ -186,10 +199,10 @@ async function runSelfUpdatePlan(
           plan.packageRoot,
           plan.workingDirectory,
         );
-        if (!(await dependencies.waitForServer(plan.controlEndpoint, 60_000))) {
-          throw new Error(
-            "The updated Agent Bot service did not become ready within 60 seconds.",
-          );
+        if (!(await dependencies.waitForServer(plan.controlEndpoint, 90_000, {
+          version: plan.toVersion, appId: plan.feishuAppId, workspace: plan.workspace, supervisorPid: startedSupervisorPid,
+        }))) {
+          throw new Error("The updated Agent Bot service did not become ready within 90 seconds.");
         }
       }
       const result: SelfUpdateResult = {
@@ -255,13 +268,12 @@ async function recoverBeforeInstallation(
         plan.packageName,
         plan.fromVersion,
       );
-      await dependencies.startSupervisor(
+      const pid = await dependencies.startSupervisor(
         plan.backupPackageRoot,
         plan.workingDirectory,
+        plan.fromVersion,
       );
-      if (!(await dependencies.waitForServer(plan.controlEndpoint, 60_000))) {
-        throw new Error("The backup Agent Bot service did not become ready within 60 seconds.");
-      }
+      const readiness = await waitForRestoredServer(plan, pid, dependencies);
       const result: SelfUpdateResult = {
         status: "rolled-back",
         fromVersion: plan.fromVersion,
@@ -269,6 +281,7 @@ async function recoverBeforeInstallation(
         activeVersion: plan.fromVersion,
         serviceReady: true,
         fallback: "backup",
+        ...(Array.isArray(readiness) && { pendingConnections: readiness }),
         error: waitError,
         completedAt: dependencies.now().toISOString(),
       };
@@ -299,110 +312,126 @@ async function rollback(
   dependencies: SelfUpdateRunnerDependencies,
   log: (event: string, data?: Record<string, unknown>) => void,
 ): Promise<SelfUpdateResult> {
-  let rollbackError: string | undefined;
-  let rollbackSupervisorPid: number | undefined;
-  try {
-    installTarball(
-      plan.backupTarball,
-      plan.workingDirectory,
-      dependencies,
-      log,
-    );
-    dependencies.validatePackage(
-      plan.packageRoot,
-      plan.packageName,
-      plan.fromVersion,
-    );
-    restoreDatabase(databaseBackup);
-    if (plan.restartService) {
-      process.env.AGENT_BOT_RESTART_REASON = `Agent Bot update failed; restored ${plan.fromVersion}`;
-      rollbackSupervisorPid = await dependencies.startSupervisor(plan.packageRoot, plan.workingDirectory);
-      if (!(await dependencies.waitForServer(plan.controlEndpoint, 60_000))) {
-        throw new Error(
-          "The restored Agent Bot service did not become ready within 60 seconds.",
-        );
-      }
-    }
-    const result: SelfUpdateResult = {
-      status: "rolled-back",
-      fromVersion: plan.fromVersion,
-      toVersion: plan.toVersion,
-      activeVersion: plan.fromVersion,
-      ...(plan.restartService ? { serviceReady: true } : {}),
-      fallback: "npm",
-      error: updateError,
-      completedAt: dependencies.now().toISOString(),
-    };
-    writeResult(plan.resultPath, result);
-    log("rollback_completed", { ...result });
-    return result;
-  } catch (error) {
-    rollbackError = errorMessage(error);
-    log("npm_rollback_failed", { error: rollbackError });
-    if (plan.restartService) {
-      try {
-        await dependencies.stopServer(plan.controlEndpoint, rollbackSupervisorPid);
-      } catch (stopError) {
-        const result: SelfUpdateResult = {
-          status: "failed", fromVersion: plan.fromVersion, toVersion: plan.toVersion,
-          error: updateError, rollbackError: `${rollbackError}; could not stop the restored service: ${errorMessage(stopError)}`,
-          completedAt: dependencies.now().toISOString(),
-        };
-        writeResult(plan.resultPath, result);
-        log("rollback_service_stop_failed", { ...result });
-        return result;
-      }
-    }
-  }
-
-  if (plan.restartService) {
+  const failures: string[] = [];
+  // Restore state once, never overwrite work an old Worker might already have
+  // accepted when a subsequent health check is slow.
+  let restored = false;
+  for (const method of ["snapshot", "backup", "npm"] as const) {
+    if (method === "backup" && !plan.restartService) continue;
+    const root = method === "backup" ? plan.backupPackageRoot : plan.packageRoot;
+    let pid: number | undefined;
     try {
-      dependencies.validatePackage(
-        plan.backupPackageRoot,
-        plan.packageName,
-        plan.fromVersion,
-      );
-      restoreDatabase(databaseBackup);
-      process.env.AGENT_BOT_RESTART_REASON = `Agent Bot update failed; running backup ${plan.fromVersion}`;
-      await dependencies.startSupervisor(
-        plan.backupPackageRoot,
-        plan.workingDirectory,
-      );
-      if (!(await dependencies.waitForServer(plan.controlEndpoint, 60_000))) {
-        throw new Error(
-          "The backup Agent Bot service did not become ready within 60 seconds.",
-        );
+      if (!restored) {
+        restoreDatabase(databaseBackup);
+        restored = true;
+      }
+      if (method === "snapshot") {
+        restorePackageSnapshot(plan, log);
+      } else if (method === "npm") {
+        installTarball(plan.backupTarball, plan.workingDirectory, dependencies, log);
+      }
+      dependencies.validatePackage(root, plan.packageName, plan.fromVersion);
+      let readiness: boolean | string[] = false;
+      if (plan.restartService) {
+        process.env.AGENT_BOT_RESTART_REASON = `Agent Bot update failed; restored ${plan.fromVersion}`;
+        pid = await dependencies.startSupervisor(root, plan.workingDirectory, plan.fromVersion);
+        readiness = await waitForRestoredServer(plan, pid, dependencies);
       }
       const result: SelfUpdateResult = {
-        status: "rolled-back",
-        fromVersion: plan.fromVersion,
-        toVersion: plan.toVersion,
-        activeVersion: plan.fromVersion,
-        serviceReady: true,
-        fallback: "backup",
-        error: updateError,
-        rollbackError,
-        completedAt: dependencies.now().toISOString(),
+        status: "rolled-back", fromVersion: plan.fromVersion, toVersion: plan.toVersion,
+        activeVersion: plan.fromVersion, fallback: method === "npm" ? "npm" : "backup",
+        ...(plan.restartService && { serviceReady: true }),
+        ...(Array.isArray(readiness) && { pendingConnections: readiness }),
+        error: updateError, completedAt: dependencies.now().toISOString(),
       };
-      writeResult(plan.resultPath, result);
-      log("backup_service_started", { ...result });
+      // A failed receipt must never take a working recovery offline again.
+      try { writeResult(plan.resultPath, result); }
+      catch (error) { log("rollback_receipt_failed", { error: errorMessage(error) }); }
+      log("rollback_completed", { method, ...result });
       return result;
     } catch (error) {
-      rollbackError = `${rollbackError ?? "npm rollback failed"}; backup start failed: ${errorMessage(error)}`;
+      const reason = errorMessage(error);
+      failures.push(`${method}: ${reason}`);
+      log("rollback_attempt_failed", { method, error: reason });
+      if (pid && method !== "npm") {
+        try {
+          await dependencies.stopServer(plan.controlEndpoint, pid);
+        } catch (stopError) {
+          failures.push(`Could not stop the restored service: ${errorMessage(stopError)}`);
+          break;
+        }
+      }
     }
   }
-
   const result: SelfUpdateResult = {
-    status: "failed",
-    fromVersion: plan.fromVersion,
-    toVersion: plan.toVersion,
-    error: updateError,
-    rollbackError,
-    completedAt: dependencies.now().toISOString(),
+    status: "failed", fromVersion: plan.fromVersion, toVersion: plan.toVersion,
+    error: updateError, rollbackError: failures.join("; "), completedAt: dependencies.now().toISOString(),
   };
   writeResult(plan.resultPath, result);
   log("rollback_failed", { ...result });
   return result;
+}
+
+async function waitForRestoredServer(
+  plan: SelfUpdatePlan,
+  supervisorPid: number,
+  dependencies: SelfUpdateRunnerDependencies,
+) {
+  const ready = await dependencies.waitForServer(plan.controlEndpoint, 90_000, {
+    version: plan.fromVersion, appId: plan.feishuAppId, workspace: plan.workspace, supervisorPid, restoring: true,
+  });
+  if (!ready) throw new Error("The restored service did not become ready within 90 seconds.");
+  return ready;
+}
+
+function restorePackageSnapshot(
+  plan: SelfUpdatePlan,
+  log: (event: string, data?: Record<string, unknown>) => void,
+): void {
+  const root = path.resolve(plan.packageRoot);
+  const expected = path.resolve(path.dirname(plan.lockPath), "@keyou007", "agent-bot");
+  if (root !== expected || plan.packageName !== "@keyou007/agent-bot") {
+    throw new Error("Unexpected global Agent Bot installation path.");
+  }
+  const installed = fs.existsSync(root);
+  if (installed) {
+    const metadata = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    if (!fs.lstatSync(root).isDirectory() || metadata.name !== plan.packageName ||
+        ![plan.fromVersion, plan.toVersion].includes(metadata.version)) {
+      throw new Error("Refusing to replace an unexpected package.");
+    }
+  }
+
+  // Copy across volumes first. The two renames must be on the installation
+  // filesystem, and the independent Profile backup must remain bootable.
+  const staging = fs.mkdtempSync(path.join(path.dirname(root), ".agent-bot-restore-"));
+  const replacement = path.join(staging, "replacement");
+  const displaced = path.join(staging, "displaced");
+  let preserve = false;
+  try {
+    if (!fs.lstatSync(plan.backupPackageRoot).isDirectory()) throw new Error("Missing package snapshot.");
+    fs.cpSync(plan.backupPackageRoot, replacement, { recursive: true, verbatimSymlinks: true });
+    const snapshot = JSON.parse(fs.readFileSync(path.join(replacement, "package.json"), "utf8"));
+    if (snapshot.name !== plan.packageName || snapshot.version !== plan.fromVersion) {
+      throw new Error("Incorrect package snapshot.");
+    }
+    if (installed) fs.renameSync(root, displaced);
+    try {
+      fs.renameSync(replacement, root);
+    } catch (error) {
+      if (installed) {
+        preserve = true;
+        fs.renameSync(displaced, root);
+        preserve = false;
+      }
+      throw error;
+    }
+  } finally {
+    if (!preserve) {
+      try { fs.rmSync(staging, { recursive: true, force: true }); }
+      catch (error) { log("rollback_cleanup_failed", { staging, error: errorMessage(error) }); }
+    }
+  }
 }
 
 function installTarball(
@@ -486,16 +515,18 @@ export function validateInstalledPackage(
   }
 }
 
-function startSupervisor(packageRoot: string, cwd: string): Promise<number> {
+function startSupervisor(packageRoot: string, cwd: string, restoreVersion?: string): Promise<number> {
+  const env = runtimeEnvironment();
+  if (restoreVersion) env[ROLLBACK_VERSION_ENV] = restoreVersion;
   const child = spawn(
     process.execPath,
     [path.join(packageRoot, "dist", "supervisor.js")],
     {
-      cwd,
+      cwd: restoreVersion && !fs.existsSync(cwd) ? packageRoot : cwd,
       detached: true,
       windowsHide: true,
       stdio: "ignore",
-      env: runtimeEnvironment(),
+      env,
     },
   );
   return new Promise((resolve, reject) => {
@@ -513,25 +544,71 @@ function initializeProfile(packageRoot: string, cwd: string): CommandResult {
   ], cwd);
 }
 
-async function waitForServer(
+function pendingConnections(verify: ServiceVerification, data: Record<string, unknown>): string[] {
+  const { workspace, appId } = verify;
+  const current = isRecord(data.workspace) ? data.workspace : undefined;
+  const sameDevice = !!workspace?.device && current?.device === workspace.device;
+  if (!workspace?.online && !appId) {
+    if (workspace && (!current || current.port !== workspace.port || current.binding !== workspace.binding)) {
+      throw new Error("原 Workspace 监听地址或访问策略未恢复。");
+    }
+    if (workspace?.device && !sameDevice) throw new Error("原 Workspace 设备注册未恢复。");
+    return [];
+  }
+
+  // Either original remote entry is sufficient. A failed peer must not veto
+  // one that is already connected or still has a chance to reconnect.
+  const state = isRecord(data.feishu) ? data.feishu.state : undefined;
+  const sameBot = !!appId && data.feishuAppId === appId && state !== "disabled";
+  if ((sameDevice && current?.online === true) || (sameBot && state === "connected")) return [];
+
+  const waitingForDevice = workspace?.online && (sameDevice || data.workspaceStarting === true);
+  const waitingForBot = sameBot && (verify.restoring || state !== "failed");
+  if (!waitingForDevice && !waitingForBot) {
+    if (workspace?.online && !sameDevice) throw new Error("原 Workspace 设备注册未恢复。");
+    if (!sameBot) throw new Error("飞书机器人配置缺失或已变化。");
+    throw new Error("新版飞书连接失败，请检查网络及机器人凭据。");
+  }
+  const pending: string[] = [];
+  if (workspace?.online) pending.push("Workspace");
+  if (appId) pending.push("Feishu");
+  return pending;
+}
+
+export async function waitForServer(
   endpoint: string,
   timeoutMs: number,
-): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
+  verify?: ServiceVerification,
+  request = sendControlRequest,
+): Promise<boolean | string[]> {
+  let deadline = Date.now() + timeoutMs;
+  let connecting = false;
+  let pending: string[] = [];
   while (Date.now() < deadline) {
-    const response = await sendControlRequest(
-      endpoint,
-      { action: "health" },
-      1_000,
-    ).catch(() => undefined);
-    if (
-      response?.ok &&
-      isRecord(response.data) &&
-      response.data.ready !== false
-    )
-      return true;
+    const response = await request(endpoint, { action: "health" }, 1_000).catch(() => undefined);
+    pending = [];
+    if (response?.ok && isRecord(response.data)) {
+      const data = response.data;
+      if (typeof data.startupError === "string" && data.startupError) throw new Error(data.startupError);
+      if (!verify && data.ready === true) return true;
+      if (verify && (verify.restoring ? data.ready : data.localReady) === true) {
+        if (data.version !== verify.version || data.supervisorPid !== verify.supervisorPid) {
+          throw new Error("Unexpected service identity during update verification.");
+        }
+        pending = pendingConnections(verify, data);
+        if (!pending.length) return true;
+        if (!connecting) {
+          connecting = true;
+          deadline = Date.now() + 90_000;
+        }
+      }
+    }
     await delay(500);
   }
+  // Keep the known-good Worker and its retry loops alive through an outage.
+  // A local health response is not proof that the remote channels recovered.
+  if (pending.length && verify?.restoring) return pending;
+  if (pending.length) throw new Error(`新版 ${pending.join("、")} 连接超时（90 秒）。`);
   return false;
 }
 
@@ -541,6 +618,9 @@ async function stopServer(
 ): Promise<void> {
   const health = await sendControlRequest(endpoint, { action: "health" }, 1_000).catch(() => undefined);
   const data = isRecord(health?.data) ? health.data : undefined;
+  if (data && (!supervisorPid || data.supervisorPid !== supervisorPid)) {
+    throw new Error("The running service does not belong to this update; refusing to stop it.");
+  }
   const oldPids = [supervisorPid, data?.supervisorPid, data?.pid,
     ...(Array.isArray(data?.agents) ? data.agents.flatMap((agent: unknown) => isRecord(agent) ? [agent.pid] : []) : []),
   ].filter((pid): pid is number => typeof pid === "number" && Number.isInteger(pid) && pid > 0 && pid !== process.pid);
@@ -658,7 +738,8 @@ function sendControlRequest(
 
 export function runNpmCommand(args: string[], cwd: string): CommandResult {
   const npmCli = resolveNpmCli();
-  if (npmCli) return runNode([npmCli, ...args], cwd);
+  const timeout = 300_000;
+  if (npmCli) return runNode([npmCli, ...args], cwd, timeout);
   if (process.platform === "win32") {
     return { status: 1, stdout: "", stderr: "Cannot locate npm-cli.js. Check the Node.js/npm installation and PATH; Windows updates require npm's JavaScript entry point." };
   }
@@ -667,6 +748,8 @@ export function runNpmCommand(args: string[], cwd: string): CommandResult {
     args,
     {
       cwd,
+      timeout,
+      killSignal: "SIGKILL",
       env: runtimeEnvironment(),
       windowsHide: true,
       encoding: "utf8",
@@ -708,10 +791,12 @@ export function resolveNpmCli(
   );
 }
 
-function runNode(args: string[], cwd: string): CommandResult {
+function runNode(args: string[], cwd: string, timeout = 90_000): CommandResult {
   return commandResult(
     spawnSync(process.execPath, args, {
       cwd,
+      timeout,
+      killSignal: "SIGKILL",
       env: runtimeEnvironment(),
       windowsHide: true,
       encoding: "utf8",
@@ -743,6 +828,7 @@ function validatePlan(plan: SelfUpdatePlan): void {
     plan.fromVersion,
     plan.toVersion,
     plan.packageRoot,
+    plan.configPath,
     plan.candidateTarball,
     plan.backupTarball,
     plan.backupPackageRoot,
@@ -761,11 +847,15 @@ function validatePlan(plan: SelfUpdatePlan): void {
 
 function createDatabaseBackup(plan: SelfUpdatePlan): DatabaseBackup {
   const directory = path.join(path.dirname(plan.resultPath), "database-backup");
-  fs.mkdirSync(directory, { recursive: true });
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const home = path.resolve(path.dirname(plan.pendingMarkerPath), "..");
   const sourcePaths = [
     plan.databasePath,
     `${plan.databasePath}-wal`,
     `${plan.databasePath}-shm`,
+    plan.configPath, path.join(home, ".env"), path.join(home, "data", "initialization.json"),
+    path.join(home, "kaka.yaml"), path.join(home, "responses-apis.yaml"),
+    ...(plan.workspace ? [path.join(path.dirname(plan.databasePath), "file-viewer", "port")] : []),
   ];
   const entries = sourcePaths.map((sourcePath, index) => {
     const existed = fs.existsSync(sourcePath);
@@ -785,10 +875,15 @@ function createDatabaseBackup(plan: SelfUpdatePlan): DatabaseBackup {
 
 function restoreDatabase(backup: DatabaseBackup): void {
   for (const entry of backup.entries) {
-    fs.rmSync(entry.sourcePath, { force: true });
-    if (!entry.existed) continue;
+    if (!entry.existed) {
+      fs.rmSync(entry.sourcePath, { force: true });
+      continue;
+    }
     fs.mkdirSync(path.dirname(entry.sourcePath), { recursive: true });
-    fs.copyFileSync(entry.backupPath, entry.sourcePath);
+    const temporary = entry.sourcePath + ".restore-" + process.pid;
+    fs.copyFileSync(entry.backupPath, temporary, fs.constants.COPYFILE_EXCL);
+    try { fs.renameSync(temporary, entry.sourcePath); }
+    finally { fs.rmSync(temporary, { force: true }); }
   }
 }
 
@@ -839,6 +934,11 @@ export function writeSelfUpdateJson(resultPath: string, value: unknown): void {
   fs.renameSync(temporaryPath, resultPath);
 }
 
+function appendLog(plan: SelfUpdatePlan, record: Record<string, unknown>): void {
+  try { fs.appendFileSync(plan.logPath, JSON.stringify(record) + "\n"); }
+  catch { /* Diagnostics must not block recovery, including on a full disk. */ }
+}
+
 async function reportUpdateProgress(
   plan: SelfUpdatePlan,
   dependencies: SelfUpdateRunnerDependencies,
@@ -847,7 +947,7 @@ async function reportUpdateProgress(
 ): Promise<void> {
   fs.mkdirSync(path.dirname(plan.logPath), { recursive: true });
   message = sanitizeUpdateDiagnostic(message);
-  fs.appendFileSync(plan.logPath, JSON.stringify({ timestamp: dependencies.now().toISOString(), event: "update_progress", message }) + "\n");
+  appendLog(plan, { timestamp: dependencies.now().toISOString(), event: "update_progress", message });
   try {
     const attempts = result ? 3 : 1;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -857,7 +957,7 @@ async function reportUpdateProgress(
       }
     }
   } catch (error) {
-    fs.appendFileSync(plan.logPath, JSON.stringify({ event: "update_notification_failed", error: errorMessage(error) }) + "\n");
+    appendLog(plan, { event: "update_notification_failed", error: errorMessage(error) });
   }
 }
 
@@ -943,6 +1043,7 @@ function errorMessage(error: unknown): string {
 
 function runtimeEnvironment(): NodeJS.ProcessEnv {
   const environment = { ...process.env };
+  delete environment[ROLLBACK_VERSION_ENV];
   delete environment.AGENT_BOT_UPDATE_APP_ID;
   delete environment.AGENT_BOT_UPDATE_APP_SECRET;
   return environment;

@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { agentBotHome } from "../config/paths.js";
+import { agentBotHome, defaultConfigPath, resolveUserPath } from "../config/paths.js";
+import { loadConfig } from "../config/loadConfig.js";
+import { checkUpdateRequirements, releaseRequirements } from "../updates/UpdateRequirements.js";
 import { cliText } from "./i18n.js";
 import { readPackageVersion } from "./packageVersion.js";
 import {
@@ -59,6 +61,7 @@ interface CommandResult {
 }
 
 export interface SelfUpdaterDependencies {
+  preflight(target: string): Promise<{ feishuAppId?: string; verify(packageRoot: string): void }>;
   packageRoot: string;
   home: string;
   runnerEntry: string;
@@ -164,6 +167,7 @@ export async function prepareSelfUpdate(
       ),
     );
 
+  const checked = await dependencies.preflight(targetVersion);
   const lockToken = dependencies.randomId();
   const lockPath = acquireUpdateLock(
     installation.packageRoot,
@@ -220,10 +224,12 @@ export async function prepareSelfUpdate(
       targetVersion,
     );
 
+    checked.verify(candidatePackageRoot);
     options.onProgress?.(cliText("Backing up the installed package...", "正在备份已安装的版本……"));
     fs.cpSync(dependencies.packageRoot, backupPackageRoot, {
       recursive: true,
       dereference: false,
+      verbatimSymlinks: true,
       errorOnExist: true,
     });
     dependencies.validatePackage(
@@ -251,6 +257,8 @@ export async function prepareSelfUpdate(
       fromVersion: currentVersion,
       toVersion: targetVersion,
       packageRoot: installation.packageRoot,
+      configPath: resolveUserPath(process.env.AGENT_BOT_CONFIG || defaultConfigPath()),
+      feishuAppId: checked.feishuAppId,
       candidateTarball,
       backupTarball,
       backupPackageRoot,
@@ -337,6 +345,7 @@ export function finalizeSelfUpdatePlan(
     notificationTarget?: SelfUpdatePlan["notificationTarget"];
     notificationMessageId?: string;
     recoveryAttemptIds?: string[];
+    workspace?: SelfUpdatePlan["workspace"];
   },
 ): void {
   const plan = readSelfUpdatePlan(planPath);
@@ -348,6 +357,7 @@ export function finalizeSelfUpdatePlan(
   if (values.notificationTarget) plan.notificationTarget = values.notificationTarget;
   if (values.notificationMessageId) plan.notificationMessageId = values.notificationMessageId;
   if (values.recoveryAttemptIds) plan.recoveryAttemptIds = values.recoveryAttemptIds;
+  if (values.workspace) plan.workspace = values.workspace;
   if (values.notificationSessionId)
     plan.notificationSessionId = values.notificationSessionId;
   writeSelfUpdateJson(planPath, plan);
@@ -357,9 +367,17 @@ export function readSelfUpdatePlan(planPath: string): SelfUpdatePlan {
   return JSON.parse(fs.readFileSync(planPath, "utf8")) as SelfUpdatePlan;
 }
 
-export function releaseSelfUpdatePlan(planPath: string): void {
+export function releaseSelfUpdatePlan(planPath: string, failure?: unknown): void {
   try {
     const plan = readSelfUpdatePlan(planPath);
+    if (failure && !fs.existsSync(plan.resultPath)) {
+      try {
+        writeSelfUpdateJson(plan.resultPath, {
+          status: "failed", fromVersion: plan.fromVersion, toVersion: plan.toVersion, activeVersion: plan.fromVersion,
+          completedAt: new Date().toISOString(), error: sanitizeUpdateDiagnostic(failure instanceof Error ? failure.message : String(failure)),
+        });
+      } catch { /* Always release the reservation, including on a full disk. */ }
+    }
     releaseSelfUpdateLock(plan.lockPath, plan.lockToken);
     releasePendingMarker(plan.pendingMarkerPath, plan.lockToken);
   } catch {
@@ -397,6 +415,39 @@ export function readPendingSelfUpdate(
     return { planPath: marker.planPath, plan };
   } catch {
     return undefined;
+  }
+}
+
+// Older installers also invoke "init --skip-feishu --json" from the detached runner.
+// Only an active, lock-owning update may use the migration-only initialization path.
+export function runningSelfUpdate(version: string, parent?: number, home = agentBotHome(), restoring = false): SelfUpdatePlan | undefined {
+  const markerPath = path.join(home, "updates", "pending-update.json");
+  let marker;
+  try { marker = JSON.parse(fs.readFileSync(markerPath, "utf8")); } catch { return; }
+  if (!marker || typeof marker !== "object") return;
+  if (marker.phase !== "running" || (parent !== undefined && parent !== marker.runnerPid)) return;
+  if (!Number.isSafeInteger(marker.runnerPid) || marker.runnerPid <= 0) return;
+  try { process.kill(marker.runnerPid, 0); } catch { return; }
+  assertSelfUpdatePlanPath(marker.planPath, home);
+  const plan = readSelfUpdatePlan(marker.planPath);
+  if ((restoring ? plan.fromVersion : plan.toVersion) !== version || fs.existsSync(plan.resultPath)) return;
+  if (plan.pendingMarkerPath !== markerPath || plan.lockToken !== marker.token ||
+      JSON.parse(fs.readFileSync(plan.lockPath, "utf8")).token !== marker.token) throw new Error("Invalid update reservation.");
+  return plan;
+}
+
+export async function waitForUpdateCommit(plan: SelfUpdatePlan, stopping: () => boolean): Promise<void> {
+  // The new worker may expose health but must not execute any work before the
+  // detached installer commits. A failed verification restores the old database.
+  const deadline = Date.now() + 200_000;
+  while (!stopping()) {
+    if (fs.existsSync(plan.resultPath)) {
+      const result = JSON.parse(fs.readFileSync(plan.resultPath, "utf8"));
+      if (result.status === "updated" && result.activeVersion === plan.toVersion) return;
+      throw new Error("Update did not commit.");
+    }
+    if (Date.now() >= deadline) throw new Error("Update runner did not commit the installation.");
+    await new Promise(resolve => setTimeout(resolve, 200));
   }
 }
 
@@ -445,7 +496,7 @@ export function launchSelfUpdateRunner(
     },
   );
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => finish(new Error("Update runner did not acknowledge startup within 5 seconds.")), 5_000);
+    const timeout = setTimeout(() => finish(new Error("Update runner did not acknowledge startup within 30 seconds.")), 30_000);
     const finish = (error?: Error): void => {
       clearTimeout(timeout);
       child.removeAllListeners("exit");
@@ -712,8 +763,43 @@ function conflictingChannelError(): Error {
   );
 }
 
+function installedRequirements(root: string, version: string) {
+  return releaseRequirements(JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")), version);
+}
+
+export async function checkPublishedRequirements(target: string) {
+  const result = runRequiredNpm(
+    ["view", `${AGENT_BOT_PACKAGE_NAME}@${target}`, "version", "engines", "agentbot", "--json"],
+    fileURLToPath(new URL("../../", import.meta.url)), runNpmCommand,
+  );
+  const requirements = releaseRequirements(JSON.parse(result.stdout), target);
+  const config = loadConfig();
+  const feishuAppId = await checkUpdateRequirements(requirements, config);
+  return {
+    feishuAppId,
+    verify(root: string) {
+      if (JSON.stringify(installedRequirements(root, target)) !== JSON.stringify(requirements)) {
+        throw new Error(cliText("The downloaded requirements differ from the registry.", "下载包与发布信息中的依赖要求不一致。"));
+      }
+    },
+  };
+}
+
+export async function recheckSelfUpdate(planPath: string) {
+  assertSelfUpdatePlanPath(planPath, agentBotHome());
+  const plan = readSelfUpdatePlan(planPath);
+  const root = path.join(path.dirname(planPath), "candidate", "node_modules", ...AGENT_BOT_PACKAGE_NAME.split("/"));
+  const config = loadConfig();
+  const appId = await checkUpdateRequirements(installedRequirements(root, plan.toVersion), config);
+  const currentConfig = resolveUserPath(process.env.AGENT_BOT_CONFIG || defaultConfigPath());
+  if (!samePath(currentConfig, plan.configPath) || appId !== plan.feishuAppId || config.storage.sqlitePath !== plan.databasePath) {
+    throw new Error(cliText("The profile changed; check for updates again.", "飞书或数据库配置已变化，请重新检查更新。"));
+  }
+}
+
 function defaultDependencies(): SelfUpdaterDependencies {
   return {
+    preflight: checkPublishedRequirements,
     packageRoot: fileURLToPath(new URL("../../", import.meta.url)),
     home: agentBotHome(),
     runnerEntry: fileURLToPath(

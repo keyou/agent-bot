@@ -136,6 +136,11 @@
   "engines": {
     "node": ">=22"
   },
+  "agentbot": {
+    "requirements": {
+      "codex": ">=0.162.1"
+    }
+  },
   "packageManager": "npm@11.12.1",
   "optionalDependencies": {
     "node-pty": "1.1.0"

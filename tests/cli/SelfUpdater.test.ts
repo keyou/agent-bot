@@ -10,6 +10,8 @@ import {
   parseSelfUpdateOptions,
   prepareSelfUpdate,
   readPendingSelfUpdate,
+  runningSelfUpdate,
+  waitForUpdateCommit,
   SelfUpdatePreparationError,
   type SelfUpdaterDependencies,
 } from "../../src/cli/SelfUpdater.js";
@@ -119,6 +121,7 @@ describe("self-update preparation", () => {
       throw new Error(`Unexpected npm command: ${args.join(" ")}`);
     });
     const result = prepareSelfUpdate({}, {
+      preflight: async () => ({ verify: vi.fn() }),
       packageRoot, home, runNpm, validatePackage, runnerEntry: path.join(root, "runner.js"),
       now: () => new Date(), randomId: () => "operation",
     });
@@ -163,6 +166,7 @@ describe("self-update preparation", () => {
       throw new Error(`Unexpected npm command: ${args.join(" ")}`);
     });
     const dependencies: SelfUpdaterDependencies = {
+      preflight: async () => ({ verify: vi.fn() }),
       packageRoot,
       home,
       runnerEntry,
@@ -172,6 +176,12 @@ describe("self-update preparation", () => {
       randomId: () => "operation",
     };
 
+    await expect(prepareSelfUpdate({}, {
+      ...dependencies, preflight: async () => { throw new Error("incompatible Codex"); },
+    })).rejects.toThrow("incompatible Codex");
+    expect(runNpm.mock.calls.map(([args]) => args[0])).toEqual(["root", "view"]);
+    expect(fs.existsSync(path.join(home, "updates"))).toBe(false);
+    runNpm.mockClear();
     const onProgress = vi.fn();
     const result = await prepareSelfUpdate({ onProgress }, dependencies);
     expect(onProgress).toHaveBeenCalledTimes(7);
@@ -191,6 +201,17 @@ describe("self-update preparation", () => {
       planPath: result.planPath,
       plan: { fromVersion: "1.2.3-alpha.1", toVersion: "1.2.3-alpha.2" },
     });
+    const { plan } = readPendingSelfUpdate(home)!;
+    expect(runningSelfUpdate(plan.toVersion, process.pid, home)).toBeUndefined();
+    fs.writeFileSync(plan.pendingMarkerPath, JSON.stringify({
+      token: plan.lockToken, phase: "running", runnerPid: process.pid, planPath: result.planPath,
+    }));
+    expect(runningSelfUpdate(plan.toVersion, process.pid + 1, home)).toBeUndefined();
+    expect(runningSelfUpdate(plan.fromVersion, undefined, home)).toBeUndefined();
+    expect(runningSelfUpdate(plan.toVersion, process.pid, home)).toEqual(plan);
+    fs.writeFileSync(plan.resultPath, JSON.stringify({ status: "updated", activeVersion: plan.toVersion }));
+    await expect(waitForUpdateCommit(plan, () => false)).resolves.toBeUndefined();
+    expect(runningSelfUpdate(plan.toVersion, undefined, home)).toBeUndefined();
     expect(validatePackage).toHaveBeenCalledTimes(2);
     expect(
       runNpm.mock.calls.find(([args]) => args[0] === "install"),
@@ -219,6 +240,7 @@ describe("self-update preparation", () => {
       {},
       {
         packageRoot: sourceRoot,
+        preflight: async () => ({ verify: vi.fn() }),
         home: path.join(root, "home"),
         runnerEntry: path.join(root, "runner.js"),
         runNpm,
@@ -255,6 +277,7 @@ describe("self-update preparation", () => {
       {
         packageRoot,
         home: path.join(root, "home"),
+        preflight: async () => ({ verify: vi.fn() }),
         runnerEntry: path.join(root, "runner.js"),
         runNpm,
         validatePackage: vi.fn(),

@@ -1,6 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { configuredAgentFamily } from "./AgentFamily.js";
 import readline from "node:readline";
 import { config as loadDotEnv } from "dotenv";
 import type { Logger } from "pino";
@@ -116,13 +117,7 @@ export class CodexProcessManager implements AppServerClientProvider {
 
   getAgentFamily(): "codex" | "traex" | undefined {
     if (this.agentFamily) return this.agentFamily;
-    const candidates = [this.command, this.args[0], this.environmentContext().agentName];
-    for (const value of candidates) {
-      const executable = value?.replaceAll("\\", "/").split("/").at(-1) ?? "";
-      if (/^codex(?:\.(?:exe|cmd|bat|m?js))?$/iu.test(executable)) return "codex";
-      if (/^(?:traex|traecli)(?:\.(?:exe|cmd|bat|m?js))?$/iu.test(executable)) return "traex";
-    }
-    return undefined;
+    return configuredAgentFamily(this.command, this.args[0], this.environmentContext().agentName);
   }
 
   getCodexHome(): string {

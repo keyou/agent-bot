@@ -5,7 +5,6 @@ export interface OptionalConnector {
   stop(): void;
 }
 
-// Leave headroom for the rest of startup within the CLI's 45-second deadline.
 const attemptTimeoutMs = 8_000;
 const retryDelays = [1_000, 2_000];
 
@@ -21,6 +20,15 @@ export class ConnectorLifecycle {
 
   start(): Promise<void> {
     return this.startup ??= this.connect();
+  }
+
+  async runInBackground(): Promise<void> {
+    while (!this.abort.signal.aborted) {
+      await this.start();
+      if (this.status !== "failed") return;
+      await this.waitForRetry(60_000);
+      this.startup = undefined;
+    }
   }
 
   private async connect(): Promise<void> {

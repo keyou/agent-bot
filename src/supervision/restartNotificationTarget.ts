@@ -5,7 +5,7 @@ export function privateRestartNotificationTarget(userOpenId: string | undefined)
   if (!normalizedUserOpenId) {
     throw new Error(
       "Cannot send CLI restart notifications to private chat because feishu.userOpenId is not configured. "
-      + "Run agentbot init or pass --task <task>.",
+      + "Run agentbot init --feishu or pass --task <task>.",
     );
   }
   return { contextKey: `open_id:${normalizedUserOpenId}` };
