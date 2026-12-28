@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { assignPublicId } from "./PublicIds.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { opaqueToken, tokenHash } from "./CloudTokens.js";
@@ -10,9 +11,9 @@ export const registrationPolicySchema = z.object({ registration: z.enum(["open",
 export type RegistrationPolicy = z.infer<typeof registrationPolicySchema>;
 export interface AccountEmail { email: string; verified: boolean; primary: boolean; loginEnabled: boolean; createdAt: number }
 export interface AccountIdentity { provider: string; issuer: string; subject: string; createdAt: number }
-export interface AccountProfile { id: string; name: string; email: string | null; emailVerified: boolean; emails: AccountEmail[]; identities: AccountIdentity[]; hasAvatar: boolean; disabledAt: number | null; createdAt: number }
+export interface AccountProfile { id: string; userNumber: string; name: string; email: string | null; emailVerified: boolean; emails: AccountEmail[]; identities: AccountIdentity[]; hasAvatar: boolean; disabledAt: number | null; createdAt: number }
 export interface ExternalIdentity { provider: string; issuer: string; subject: string; email?: string; emailVerified?: boolean; name?: string }
-export const profileColumns = "id, name, (avatar IS NOT NULL) AS hasAvatar, disabled_at AS disabledAt, created_at AS createdAt";
+export const profileColumns = "id, (SELECT public_id FROM cloud_public_ids WHERE kind='user' AND original_id=cloud_accounts.id) AS userNumber, name, (avatar IS NOT NULL) AS hasAvatar, disabled_at AS disabledAt, created_at AS createdAt";
 const identitySchema = z.object({ provider: z.string().min(1).max(100), issuer: z.string().min(1).max(2048), subject: z.string().min(1).max(2048) });
 
 export class AccountRegistry {
@@ -64,6 +65,7 @@ export class AccountRegistry {
       const name = displayNameSchema.parse(identity.name || email?.split("@")[0] || "用户");
       const id = randomUUID(), now = Date.now();
       this.db.prepare("INSERT INTO cloud_accounts (id, name, avatar, created_at) VALUES (?, ?, ?, ?)").run(id, name, credentials?.avatar ?? null, now);
+      assignPublicId(this.db, "user", id);
       this.db.prepare("INSERT INTO account_identities VALUES (?, ?, ?, ?, ?)").run(identity.provider, identity.issuer, identity.subject, id, now);
       if (email) this.attachEmail(id, email, !!identity.emailVerified, !!credentials);
       if (credentials) this.db.prepare("INSERT INTO password_credentials VALUES (?, ?, ?, ?)").run(id, credentials.passwordHash, credentials.recoveryHash, now);
@@ -194,11 +196,21 @@ export class AccountRegistry {
     }).immediate();
   }
   list(kind: "users" | "devices" | "invitations" | "audit", offset: number, search = ""): { items: unknown[]; total: number; offset: number; limit: number } {
-    const tables = { users: "cloud_accounts", devices: "cloud_devices", invitations: "account_invitations", audit: "cloud_audit" };
-    const columns = { users: profileColumns, devices: "id, account_id AS accountId, profile_id AS profileId, name, thumbprint, created_at AS createdAt, revoked_at AS revokedAt", invitations: "id, created_by AS createdBy, admin_actor AS adminActor, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt, max_uses AS maxUses, used_count AS usedCount", audit: "id, at, account_id AS accountId, action, resource_id AS resourceId, actor" };
-    const where = kind === "users" ? " WHERE (name LIKE ? ESCAPE '!' OR EXISTS (SELECT 1 FROM account_emails WHERE account_id = cloud_accounts.id AND email LIKE ? ESCAPE '!') OR id = ?)" : kind === "devices" ? " WHERE (name LIKE ? ESCAPE '!' OR account_id = ? OR id = ?)" : "";
+    const tables = { users: "cloud_accounts", devices: "cloud_device_directory", invitations: "account_invitations", audit: "cloud_audit" };
+    const columns = {
+      users: profileColumns,
+      devices: "id, device_number AS deviceNumber, account_id AS accountId, user_number AS userNumber, profile_id AS profileId, profile_number AS profileNumber, name, thumbprint, created_at AS createdAt, revoked_at AS revokedAt",
+      invitations: `id, created_by AS createdBy, admin_actor AS adminActor, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt, max_uses AS maxUses, used_count AS usedCount,
+        (SELECT public_id FROM cloud_public_ids WHERE kind='user' AND original_id=created_by) AS userNumber`,
+      audit: `id, at, account_id AS accountId, action, resource_id AS resourceId, actor,
+        (SELECT public_id FROM cloud_public_ids WHERE kind='user' AND original_id=account_id) AS userNumber,
+        (SELECT public_id FROM cloud_public_ids WHERE kind='device' AND original_id=resource_id) AS deviceNumber`,
+    };
+    const where = kind === "users"
+      ? " WHERE (name LIKE ? ESCAPE '!' OR EXISTS (SELECT 1 FROM account_emails WHERE account_id = cloud_accounts.id AND email LIKE ? ESCAPE '!') OR id = ? OR id IN (SELECT original_id FROM cloud_public_ids WHERE kind='user' AND public_id=?))"
+      : kind === "devices" ? " WHERE (name LIKE ? ESCAPE '!' OR ? IN (account_id, user_number, id, device_number, profile_number, profile_id))" : "";
     const pattern = "%" + search.replace(/[!%_]/gu, "!$&") + "%";
-    const params = kind === "users" ? [pattern, pattern, search] : kind === "devices" ? [pattern, search, search] : [];
+    const params = kind === "users" ? [pattern, pattern, search, search] : kind === "devices" ? [pattern, search] : [];
     const order = kind === "audit" ? "id DESC" : "created_at DESC, id";
     const items = this.db.prepare("SELECT " + columns[kind] + " FROM " + tables[kind] + where + " ORDER BY " + order + " LIMIT 50 OFFSET ?").all(...params, offset);
     const total = (this.db.prepare("SELECT COUNT(*) AS n FROM " + tables[kind] + where).get(...params) as { n: number }).n;

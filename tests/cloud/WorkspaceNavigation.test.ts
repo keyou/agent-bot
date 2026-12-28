@@ -43,7 +43,7 @@ test.each(["cross-site", "none", "same-origin"])("a %s document opens the canoni
   for (const cookie of [f.cookie, ""]) {
     const response = await request(source, { cookie, "sec-fetch-site": site, "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" });
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-cache");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(response.headers.get("set-cookie")).toBeNull();
     expect(response.headers.get("location")).toBeNull();
     expect(response.headers.get("content-type")).toContain("text/html");
@@ -51,6 +51,33 @@ test.each(["cross-site", "none", "same-origin"])("a %s document opens the canoni
   }
   expect(f.forward).not.toHaveBeenCalled();
   expect((await fetch(f.origin + f.prefix + "/workspace/task")).status).toBe(401);
+});
+
+test("legacy and compact links resolve only for the owner and the original active registration", async () => {
+  const f = await fixture(), store = f.cloud.store;
+  const account = store.session(f.session.token)!.accountId;
+  const other = store.createSession(store.account("test", "other", "Other").id);
+  const profileId = "profile:b1e7d554-8191-4309-add3-014b050b3af3";
+  const pairing = store.createPairing({ profileId, name: "Desktop </script>", publicKey: "{}", thumbprint: "key" });
+  store.approvePairing(pairing.userCode, account, "key");
+  const device = store.consumePairing(pairing.deviceCode)!;
+  const load = async (id: string, profile: string, cookie = f.cookie) => {
+    const html = await (await request(f.origin + "/workspace?" + new URLSearchParams({ device: id, profile }), { cookie })).text();
+    expect(html).not.toContain("Desktop </script>");
+    return JSON.parse(/id="workspace-bootstrap">([^<]+)<\/script>/u.exec(html)![1]!).device;
+  };
+  const short = device.profileNumber;
+  for (const id of [device.id, device.deviceNumber]) {
+    for (const profile of [profileId, short]) {
+      expect(await load(id, profile)).toEqual({ id: device.id, deviceNumber: device.deviceNumber, name: device.name, profileId, profileNumber: short });
+    }
+  }
+  expect(await load(device.deviceNumber, short, "")).toBeUndefined();
+  expect(await load(device.deviceNumber, short, "agentbot-dev-session=" + other.token)).toBeUndefined();
+  expect(await load(device.deviceNumber, short.replace(/^./u, c => c === "a" ? "A" : "a"))).toBeUndefined();
+  store.revokeDevice(device.id, account);
+  expect(await load(device.deviceNumber, short)).toBeUndefined();
+  expect(f.forward).not.toHaveBeenCalled();
 });
 
 test("HTML navigation without Fetch Metadata reaches the canonical page", async () => {

@@ -1,4 +1,5 @@
 import { workspaceClient } from './client/WorkspaceClient.js';
+import { acceptLocalHandoff } from './client/WorkspaceMode.js';
 import { accountClient } from './client/AccountClient.js';
 import { retryWorkspaceConnection } from './client/WorkspaceRecovery.js';
 import { connectionError } from './protocol/ProtocolError.js';
@@ -28,9 +29,15 @@ if (config.root === undefined || routePrefix) {
     icon.href = '/assets/' + new URL(icon.href).pathname.split('/').pop();
   });
   const query = new URL(window.location.href).searchParams;
-  const device = query.get('device'), profile = query.get('profile');
+  const device = config.device?.id ?? query.get('device'), profile = config.device?.profileId ?? query.get('profile');
   const prefix = routePrefix || (device && profile ? '/api/devices/' + encodeURIComponent(device) + '/profiles/' + encodeURIComponent(profile) : '');
-  workspaceClient.configure({mode:'cloud',prefix});
+  if (config.device) {
+    const url = new URL(location.href);
+    url.searchParams.set('device', config.device.deviceNumber);
+    url.searchParams.set('profile', config.device.profileNumber);
+    if (url.href !== location.href) history.replaceState(history.state, '', url);
+  }
+  workspaceClient.configure({mode:'cloud',prefix,device:config.device});
   if (routePrefix || device && profile) {
     document.body.dataset.workspaceApp = prefix + '/workspace';
     document.body.dataset.workspaceUrl = workspaceClient.url('/workspace').href;
@@ -67,4 +74,18 @@ if (config.root === undefined || routePrefix) {
   const stop = event => { if (!event.persisted) { controller.abort(); notice.dispose(); } };
   window.addEventListener('pagehide',stop);
   void start();
+} else if (!acceptLocalHandoff(config.instance)) {
+  // Remove the mount before the Workspace custom element can restore a local session.
+  document.querySelector('agentbot-workspace')?.remove();
+  const message = document.createElement('main');
+  message.className = 'workspace-startup workspace-handoff-error';
+  message.setAttribute('role', 'alert');
+  const heading = document.createElement('h2'), detail = document.createElement('p');
+  heading.textContent = '无法切换到本机';
+  detail.textContent = '本机工作台与在线设备不一致，或 AgentBot 刚刚重启。请回到原标签页，确认设备后重试。';
+  const back = document.createElement('button');
+  back.type = 'button'; back.textContent = '返回在线工作台';
+  back.onclick = () => window.close();
+  message.append(heading, detail, back);
+  document.body.append(message);
 }

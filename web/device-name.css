@@ -1,0 +1,28 @@
+button.device-name-edit {
+  display:inline-grid; place-items:center; flex:none; width:28px; height:28px; min-height:0;
+  border:0; padding:0; border-radius:5px; color:var(--muted); background:transparent; cursor:pointer;
+}
+button.device-name-edit:enabled:is(:hover,:focus-visible) { color:var(--accent); background:var(--surface-hover, color-mix(in srgb, currentColor 8%, transparent)) }
+button.device-name-edit:disabled { cursor:not-allowed; opacity:.5 }
+.device-name-dialog {
+  box-sizing:border-box; width:min(380px,calc(100vw - 32px)); margin:auto; padding:22px;
+  background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:8px;
+  box-shadow:0 12px 40px #0003; font:14px/1.5 system-ui,sans-serif;
+}
+.device-name-dialog::backdrop { background:rgb(12 18 25 / 42%) }
+.device-name-dialog h2 { margin:0; font-size:18px }
+.device-name-dialog label { display:block; margin:16px 0 0; font-size:13px; color:var(--muted) }
+.device-name-dialog input {
+  display:block; box-sizing:border-box; width:100%; min-height:40px; margin-top:6px; padding:8px 10px;
+  border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--text); font:400 16px/1.4 system-ui;
+}
+.device-name-dialog input:focus { outline:2px solid var(--accent); outline-offset:-1px }
+.device-name-dialog p { margin:6px 0 0; font-size:13px; color:light-dark(#b42332,#ff959c); overflow-wrap:anywhere }
+.device-name-dialog footer { display:flex; justify-content:flex-end; gap:10px; margin-top:20px }
+.device-name-dialog button {
+  border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--text);
+  min-height:36px; padding:6px 16px; cursor:pointer; font:inherit;
+}
+.device-name-dialog button[type=submit] { background:light-dark(#0969da,#196bcc); border-color:transparent; color:white }
+.device-name-dialog button:enabled:hover { filter:brightness(.93) }
+.device-name-dialog button:disabled { opacity:.55; cursor:default }

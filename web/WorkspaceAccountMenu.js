@@ -2,9 +2,11 @@ import { createElement, Monitor, Cloud, X, Shield, ChevronLeft, ChevronRight, Re
 import { mountWorkspaceUsage } from './WorkspaceUsage.js';
 import { WorkspaceUpdates } from './WorkspaceUpdates.js';
 import { accountClient } from './client/AccountClient.js';
+import { deviceDisplayName, rememberDeviceName } from './client/DeviceNameCache.js';
 import { workspaceClient } from './client/WorkspaceClient.js';
 import { LocalWorkspaceLogin } from './client/LocalWorkspaceLogin.js';
-import { workspaceModeTarget } from './client/WorkspaceMode.js';
+import { deviceNameButton, editDeviceName } from './DeviceNameDialog.js';
+import { localWorkspaceLink, workspaceModeTarget } from './client/WorkspaceMode.js';
 import './workspace-account.css';
 
 const node = (tag, text, className) => { const value = document.createElement(tag); if (text) value.textContent = text; if (className) value.className = className; return value; };
@@ -24,7 +26,26 @@ export class WorkspaceAccountMenu {
     this.button.setAttribute('aria-controls', this.menu.id);
     const header = node('div', '', 'workspace-account-identity');
     this.label = node('div', '', 'workspace-account-name');
-    header.append(this.label, this.createModeSwitch()); this.menu.append(header);
+    const device = node('div', '', 'workspace-account-device');
+    this.deviceName = node('span', '正在获取设备名称…');
+    this.deviceNumber = node('small');
+    const rename = this.rename = deviceNameButton();
+    rename.disabled = true;
+    rename.dataset.tooltip = rename.title;
+    rename.onclick = () => {
+      const previous = this.deviceName.textContent;
+      this.close();
+      editDeviceName(previous, async name => {
+        const saved = await this.app.sessions.fetch('/device-name', { body: { name, previous } });
+        rememberDeviceName(workspaceClient.account?.id, workspaceClient.device?.id, saved.name);
+        this.showDevice(saved.name, this.currentDeviceNumber);
+      }, this.button);
+    };
+    if (workspaceClient.device) {
+      this.showDevice(deviceDisplayName(workspaceClient.account?.id, workspaceClient.device), workspaceClient.device.deviceNumber);
+    }
+    device.append(createElement(Monitor), this.deviceName, rename, this.deviceNumber);
+    header.append(this.label, device, this.createModeSwitch()); this.menu.append(header);
     const action = (text, handler) => {
       const button = node('button', text); button.type = 'button'; button.setAttribute('role', 'menuitem');
       button.onclick = () => { this.close(); handler(); }; this.menu.append(button); return button;
@@ -90,11 +111,26 @@ export class WorkspaceAccountMenu {
       item.append(createElement(icon), label);
       if (!current) {
         this.modeSwitch = item;
-        item.onclick = () => { if (!item.disabled) void this.checkMode(true); };
+        item.onclick = () => {
+          if (item.disabled) return;
+          if (online) return void this.checkMode(true);
+          // Open synchronously during the click so the browser retains user activation.
+          const href = localWorkspaceLink(this.localTarget, this.app.taskFromUrl(location.href));
+          this.close();
+          window.open(href, '_blank', 'noopener,noreferrer');
+        };
       }
       group.append(item);
     }
     return group;
+  }
+  showDevice(name, number) {
+    this.currentDeviceNumber = number;
+    this.rename.disabled = !name;
+    this.deviceName.textContent = name || '设备名称不可用';
+    this.deviceName.title = name ? '当前设备：' + name : '';
+    this.deviceNumber.textContent = number ? 'ID ' + number : '';
+    this.deviceNumber.hidden = !number;
   }
   async checkMode(navigate = false) {
     this.modeCheck?.abort();
@@ -105,9 +141,21 @@ export class WorkspaceAccountMenu {
     };
     disable('正在检查连接状态…');
     try {
-      const { target, reason } = await workspaceModeTarget(this.app.sessions, workspaceClient.features.accountAccess, signal);
+      const online = workspaceClient.features.accountAccess;
+      const result = await workspaceModeTarget(this.app.sessions, online, signal);
       if (signal.aborted) return;
+      const { target, deviceName, deviceNumber, reason } = result;
+      const selected = workspaceClient.device;
+      if (!selected || (deviceName && deviceNumber === selected.deviceNumber)) {
+        rememberDeviceName(workspaceClient.account?.id, selected?.id, deviceName);
+        this.showDevice(deviceName, deviceNumber);
+      }
       if (!target) return disable(reason);
+      if (online) {
+        const issue = workspaceClient.capabilityIssue('local-handoff');
+        if (issue) return disable(issue);
+        this.localTarget = result;
+      }
       item.disabled = false; delete item.dataset.tooltip; item.removeAttribute('aria-description');
       if (navigate) {
         const task = this.app.taskFromUrl(location.href);
@@ -116,7 +164,9 @@ export class WorkspaceAccountMenu {
         location.assign(target.href);
       }
     } catch (error) {
-      if (!signal.aborted) disable(error.status === 404 ? '当前设备版本不支持切换模式，请更新 AgentBot。' : '无法确认设备连接状态，请重新连接后重试。');
+      if (signal.aborted) return;
+      if (!this.deviceName.title) this.deviceName.textContent = '设备名称不可用';
+      disable(error.status === 404 ? '当前设备版本不支持切换模式，请更新 AgentBot。' : '无法确认设备连接状态，请重新连接后重试。');
     }
   }
   renderAccount(account) {

@@ -13,8 +13,8 @@ import { BrowserSessions } from "./BrowserSessions.js";
 import { PasswordAccounts, accountsSettingsSchema, type AccountsSettings } from "./PasswordAccounts.js";
 import { DeviceRelayHub } from "./DeviceRelayHub.js";
 import { WORKSPACE_PROTOCOL_VERSION } from "../protocol/WorkspaceProtocol.js";
-import { WORKSPACE_OPTIONAL_CAPABILITIES, WORKSPACE_LOOPBACK_CHECK } from "../protocol/WorkspaceContract.js";
-import { DEVICE_PROFILE_HEADER } from "../protocol/DeviceStatusProtocol.js";
+import { WORKSPACE_OPTIONAL_CAPABILITIES } from "../protocol/WorkspaceContract.js";
+import { PUBLIC_IDS_HEADER, DEVICE_PROFILE_HEADER } from "../protocol/DeviceStatusProtocol.js";
 import { WISH_BODY_LIMIT, wishRequestSchema } from "../protocol/WorkspaceWishes.js";
 import { CLOUD_TIME_HEADER } from "../protocol/CloudIdentity.js";
 import { WORKSPACE_UPLOAD_TIMEOUT_MS } from "../protocol/WorkspaceAttachments.js";
@@ -236,6 +236,7 @@ export class CloudServer {
         const input = await readJson(request, deviceLogin[1] === "wishes" ? WISH_BODY_LIMIT : undefined);
         json(response, 200, await nativeLogin.client(deviceLogin[1]!, input, {
           includeProfile: request.headers[DEVICE_PROFILE_HEADER] === "1",
+          includePublicIds: request.headers[PUBLIC_IDS_HEADER] === "1",
           includeTime: request.headers[CLOUD_TIME_HEADER] === "1",
         }));
       }
@@ -271,7 +272,9 @@ export class CloudServer {
         json(response, 200, { status: "signed_out" }); return;
       }
       if (route === "/api/devices" && request.method === "GET") {
-        json(response, 200, { devices: this.store.devices(session.accountId).map(device => ({ ...device, online: this.relay.online(device.id) })) }); return;
+        json(response, 200, { accountId: session.accountId, devices: this.store.devices(session.accountId).map(device => ({
+          ...device, ...this.relay.liveNameFields(device.id), online: this.relay.online(device.id),
+        })) }); return;
       }
       if (route === "/api/account/link-oidc" && request.method === "POST") {
         if (!this.login) throw new HttpError(404, "未配置外部身份服务。");
@@ -360,10 +363,17 @@ export class CloudServer {
     if (!name || name.endsWith(".map")) throw new HttpError(404, "Not found.");
     let bytes: Buffer;
     try { bytes = fs.readFileSync(path.join(directory, name)); } catch { throw new HttpError(404, "Not found."); }
+    // Resolve display IDs only inside the current account. The relay still uses canonical IDs.
+    if (route === "/workspace" && session) {
+      const device = this.store.workspaceDevice(session.accountId, url.searchParams.get("device") ?? "", url.searchParams.get("profile") ?? "");
+      if (device) {
+        const config = JSON.stringify({ device: { ...device, ...this.relay.liveNameFields(device.id) } }).replaceAll("<", "\\u003c");
+        bytes = Buffer.from(bytes.toString().replace('id="workspace-bootstrap">{}</script>', () => 'id="workspace-bootstrap">' + config + '</script>'));
+      }
+    }
     const mime: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".webp": "image/webp", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".woff2": "font/woff2" };
-    const probe = route === "/workspace" ? ` http://127.0.0.1:*${WORKSPACE_LOOPBACK_CHECK} http://localhost:*${WORKSPACE_LOOPBACK_CHECK}` : "";
-    response.writeHead(200, { "Content-Type": mime[path.extname(name)] ?? "application/octet-stream", "Cache-Control": "no-cache",
-      "Content-Security-Policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'${probe}; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'` });
+    response.writeHead(200, { "Content-Type": mime[path.extname(name)] ?? "application/octet-stream", "Cache-Control": route === "/workspace" ? "private, no-store" : "no-cache",
+      "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'" });
     response.end(request.method === "HEAD" ? undefined : bytes);
   }
 }

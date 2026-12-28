@@ -21,7 +21,7 @@ const responseHeaders = new Set(["content-type", "content-length", "content-rang
 export class DeviceRelayHub {
   private readonly sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES, perMessageDeflate: false });
   private readonly browserSockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, perMessageDeflate: false });
-  private readonly devices = new Map<string, { peer: MultiplexPeer; socket: WebSocket; accountId: string }>();
+  private readonly devices = new Map<string, { peer: MultiplexPeer; socket: WebSocket; accountId: string; name?: string }>();
   private readonly streams = new Set<MultiplexStream>();
   private readonly heartbeat: NodeJS.Timeout;
   constructor(private readonly store: CloudStore, private readonly sign: ReturnType<CloudStore["serverSigner"]>) {
@@ -35,6 +35,11 @@ export class DeviceRelayHub {
     }, 10_000); this.heartbeat.unref();
   }
   online(id: string): boolean { return this.devices.has(id); }
+  liveNameFields(id: string) {
+    // A socket can be online before the Profile has sent its first name.
+    const name = this.devices.get(id)?.name;
+    return name ? { name, nameSynced: true } : {};
+  }
   metrics(): { onlineDevices: number; activeStreams: number; browserSockets: number } { return { onlineDevices: this.devices.size, activeStreams: this.streams.size, browserSockets: this.browserSockets.clients.size }; }
   disconnectAll(): void { for (const id of this.devices.keys()) this.revokeDevice(id); }
   upgrade(request: IncomingMessage, socket: Duplex, head: Buffer, origin: string, release = () => {}): void {
@@ -62,7 +67,10 @@ export class DeviceRelayHub {
           if (ws.readyState !== WebSocket.OPEN || this.store.device(device.id)?.revokedAt !== null || !this.store.accounts.active(device.accountId) || this.store.accounts.policy().maintenance) throw new Error("Device no longer authorized.");
           ws.removeListener("message", listener); clearTimeout(timer);
           this.devices.get(device.id)?.peer.close();
-          const peer = new MultiplexPeer(ws, async () => { throw new Error("Devices cannot initiate cloud operations."); });
+          const peer = new MultiplexPeer(ws, async () => { throw new Error("Devices cannot initiate cloud operations."); }, undefined, name => {
+            const current = this.devices.get(device.id);
+            if (current?.socket === ws) current.name = name;
+          });
           this.devices.set(device.id, { peer, socket: ws, accountId: device.accountId });
           ws.once("close", () => { if (this.devices.get(device.id)?.socket === ws) this.devices.delete(device.id); });
           ws.send(JSON.stringify({ type: "ready", protocol: WORKSPACE_PROTOCOL_VERSION, capabilities: WORKSPACE_CAPABILITIES }));

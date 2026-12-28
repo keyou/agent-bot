@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import { generateKeyPairSync } from "node:crypto";
+import { migratePublicIds } from "./PublicIds.js";
 
 /** Cloud databases are upgraded atomically and never opened by an older schema. */
 export function migrateCloudDatabase(db: Database.Database): void {
@@ -8,7 +9,7 @@ export function migrateCloudDatabase(db: Database.Database): void {
   try { db.transaction(() => {
     db.exec("CREATE TABLE IF NOT EXISTS cloud_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
     const current = (db.prepare("SELECT MAX(version) AS version FROM cloud_migrations").get() as { version: number | null }).version ?? 0;
-    if (current > 11) throw new Error("This cloud database requires a newer Agent Bot version.");
+    if (current > 12) throw new Error("This cloud database requires a newer Agent Bot version.");
     if (current < 1) { db.exec(`
       CREATE TABLE IF NOT EXISTS cloud_accounts (
         id TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(issuer, subject)
@@ -210,6 +211,10 @@ export function migrateCloudDatabase(db: Database.Database): void {
         );
       `);
       db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (11, ?)").run(Date.now());
+    }
+    if (current < 12) {
+      migratePublicIds(db);
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (12, ?)").run(Date.now());
     }
     if ((db.pragma("foreign_key_check") as unknown[]).length) throw new Error("Cloud database migration would break account references.");
   }).immediate(); } finally { db.pragma("foreign_keys = " + (foreignKeys ? "ON" : "OFF")); }

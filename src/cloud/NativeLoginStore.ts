@@ -1,4 +1,5 @@
-import { randomUUID, createHash } from "node:crypto";
+import { createHash } from "node:crypto";
+import { deviceColumns, registerDevice } from "./PublicIds.js";
 import type Database from "better-sqlite3";
 import type { DeviceRecord } from "./CloudStore.js";
 import { opaqueToken, tokenHash } from "./CloudTokens.js";
@@ -69,8 +70,7 @@ export class NativeLoginStore {
       }
       this.db.prepare("UPDATE device_authorizations SET last_poll_at = ? WHERE request_hash = ?").run(now, row.requestHash);
       if (row.deviceId) {
-        const device = this.db.prepare(`SELECT id, account_id AS accountId, profile_id AS profileId, name,
-          public_key AS publicKey, thumbprint, revoked_at AS revokedAt FROM cloud_devices WHERE id = ?`).get(row.deviceId) as DeviceRecord;
+        const device = this.db.prepare(`SELECT ${deviceColumns} FROM cloud_device_directory WHERE id = ?`).get(row.deviceId) as DeviceRecord;
         return device.revokedAt === null ? { status: "authorized", device } : { status: "access_denied" };
       }
       if (!row.accountId) return { status: "authorization_pending", interval: row.pollInterval / 1000 };
@@ -119,10 +119,8 @@ export class NativeLoginStore {
     return !!this.db.prepare("SELECT 1 FROM cloud_sessions JOIN cloud_accounts ON cloud_accounts.id = account_id WHERE token_hash = ? AND account_id = ? AND expires_at > ? AND disabled_at IS NULL").get(hash, account, now);
   }
   private register(row: DeviceAuthorizationRecord, now: number): DeviceRecord {
-    const device: DeviceRecord = { id: randomUUID(), accountId: row.accountId!, profileId: row.profileId, name: row.name,
-      publicKey: row.publicKey, thumbprint: row.thumbprint, revokedAt: null };
-    this.db.prepare("INSERT INTO cloud_devices VALUES (?, ?, ?, ?, ?, ?, ?, NULL)")
-      .run(device.id, device.accountId, device.profileId, device.name, device.publicKey, device.thumbprint, now);
+    const device = registerDevice(this.db, { accountId: row.accountId!, profileId: row.profileId, name: row.name,
+      publicKey: row.publicKey, thumbprint: row.thumbprint }, now);
     this.db.prepare("UPDATE device_authorizations SET device_id = ? WHERE request_hash = ?").run(device.id, row.requestHash);
     this.db.prepare("INSERT INTO cloud_audit (at, account_id, action, resource_id) VALUES (?, ?, 'device.enrolled', ?)")
       .run(now, device.accountId, device.id);

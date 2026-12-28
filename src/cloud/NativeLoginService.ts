@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { wishRequestSchema } from "../protocol/WorkspaceWishes.js";
-import { CloudStore, opaqueToken, tokenHash } from "./CloudStore.js";
+import { CloudStore, opaqueToken, tokenHash, type DeviceRecord } from "./CloudStore.js";
 import { HttpError, secureEqual } from "./HttpSecurity.js";
 import { DEVICE_PROOF_REPLAY_TTL_MS, devicePublicKeySchema, validateDeviceKey, verifyDeviceProof } from "./DeviceProof.js";
 import { isBrowserPortAllowed } from "../utils/browserPort.js";
 import { clientNonceSchema } from "../protocol/CloudIdentity.js";
-import { deviceStatusRequestSchema, type DeviceAuthorizationStatus } from "../protocol/DeviceStatusProtocol.js";
+import { deviceNameSchema, deviceStatusRequestSchema, type DeviceAuthorizationStatus } from "../protocol/DeviceStatusProtocol.js";
 
 export const opaqueSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
 export const loopbackRedirectSchema = z.string().url().refine(value => {
@@ -13,7 +13,7 @@ export const loopbackRedirectSchema = z.string().url().refine(value => {
   return url.protocol === "http:" && url.hostname === "127.0.0.1" && Number(url.port) >= 1024
     && isBrowserPortAllowed(Number(url.port)) && url.pathname === "/callback" && !url.username && !url.password && !url.search && !url.hash;
 }, "Expected an ephemeral loopback callback.");
-const startFields = { publicKey: devicePublicKeySchema, name: z.string().trim().min(1).max(100),
+const startFields = { publicKey: devicePublicKeySchema, name: deviceNameSchema,
   profileId: z.string().min(1).max(200), nonce: opaqueSchema, proof: z.string().max(4096) };
 const startSchema = z.object({ ...startFields,
   callback: z.object({ redirectUri: loopbackRedirectSchema, state: opaqueSchema, codeChallenge: opaqueSchema }).strict().optional(),
@@ -22,6 +22,10 @@ const exchangeSchema = z.object({ requestId: opaqueSchema, code: opaqueSchema, v
   redirectUri: loopbackRedirectSchema, proof: z.string().max(4096) }).strict();
 const completeSchema = z.object({ requestId: opaqueSchema, grant: opaqueSchema, proof: z.string().max(4096) }).strict();
 const pollSchema = z.object({ requestId: opaqueSchema, deviceCode: opaqueSchema, proof: z.string().max(4096) }).strict();
+
+function publicIds({ deviceNumber, userNumber, profileNumber }: DeviceRecord) {
+  return { deviceNumber, userNumber, profileNumber };
+}
 
 export class NativeLoginService {
   private readonly challenges = new Map<string, { thumbprint: string; expiresAt: number }>();
@@ -33,7 +37,7 @@ export class NativeLoginService {
     for (const [nonce, entry] of this.challenges) if (entry.expiresAt <= now) this.challenges.delete(nonce);
     for (const [hash, expiry] of this.proofs) if (expiry <= now) this.proofs.delete(hash);
   }
-  async client(route: string, input: unknown, options: { includeProfile?: boolean; includeTime?: boolean } = {}): Promise<unknown> {
+  async client(route: string, input: unknown, options: { includeProfile?: boolean; includeTime?: boolean; includePublicIds?: boolean } = {}): Promise<unknown> {
     if (route === "challenge") {
       const { publicKey, clientNonce } = z.object({ publicKey: devicePublicKeySchema, clientNonce: clientNonceSchema }).strict().parse(input);
       const { thumbprint } = await validateDeviceKey(publicKey); this.prune();
@@ -70,7 +74,8 @@ export class NativeLoginService {
           this.store.device(data.deviceId)?.revokedAt === null && this.store.accounts.active(data.accountId));
         return { result, nonce: data.nonce };
       }
-      const response = { status, deviceId: data.deviceId, accountId: data.accountId, profileId: data.profileId, nonce: data.nonce };
+      const response = { status, deviceId: data.deviceId, accountId: data.accountId, profileId: data.profileId, nonce: data.nonce,
+        ...(options.includePublicIds && device && status !== "credential_mismatch" && publicIds(device)) };
       // Older clients strictly validate the status envelope. Only disclose display fields on explicit opt-in.
       if (status !== "valid" || !options.includeProfile) return response;
       const account = this.store.accountById(data.accountId)!;
@@ -102,8 +107,9 @@ export class NativeLoginService {
       const result = this.store.nativeLogins.poll(data.requestId);
       if (result.status !== "authorized") return result;
       const { device } = result;
-      return { status: "authorized", device: { id: device.id, accountId: device.accountId, profileId: device.profileId },
-        account: this.accountSummary(device.accountId) };
+      return { status: "authorized", device: { id: device.id, accountId: device.accountId, profileId: device.profileId,
+        ...(options.includePublicIds && publicIds(device)) },
+        account: this.accountSummary(device.accountId, options.includePublicIds) };
     }
     if (route === "exchange") {
       const data = exchangeSchema.parse(input), row = this.store.nativeLogins.get(data.requestId);
@@ -111,7 +117,7 @@ export class NativeLoginService {
       await this.proof(data.proof, JSON.parse(row.publicKey), route, row.thumbprint, data.code);
       const result = this.store.nativeLogins.exchange(data.requestId, data.code, data.verifier, data.redirectUri);
       if (!result) throw new HttpError(401, "Invalid or consumed authorization code.");
-      return { ...result, account: this.accountSummary(result.accountId) };
+      return { ...result, account: this.accountSummary(result.accountId, options.includePublicIds) };
     }
     if (route === "complete") {
       const data = completeSchema.parse(input), row = this.store.nativeLogins.get(data.requestId);
@@ -119,7 +125,8 @@ export class NativeLoginService {
       await this.proof(data.proof, JSON.parse(row.publicKey), route, row.thumbprint, data.grant);
       const device = this.store.nativeLogins.complete(data.requestId, data.grant);
       if (!device) throw new HttpError(401, "Device authorization expired or was revoked.");
-      return { id: device.id, accountId: device.accountId, profileId: device.profileId };
+      return { id: device.id, accountId: device.accountId, profileId: device.profileId,
+        ...(options.includePublicIds && publicIds(device)) };
     }
     throw new HttpError(404, "Unknown device login operation.");
   }
@@ -144,9 +151,9 @@ export class NativeLoginService {
     try { await verifyDeviceProof(value, key, { audience: this.origin + "/auth/device/" + route, subject, nonce }); }
     catch { throw new HttpError(401, "Device proof rejected."); }
   }
-  private accountSummary(id: string) {
+  private accountSummary(id: string, includePublicIds?: boolean) {
     const account = this.store.accountById(id);
     if (!account) throw new HttpError(401, "Account is unavailable.");
-    return { id: account.id, name: account.name };
+    return { id: account.id, name: account.name, ...(includePublicIds && { userNumber: account.userNumber }) };
   }
 }

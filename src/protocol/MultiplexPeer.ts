@@ -104,7 +104,8 @@ export class MultiplexPeer {
   private readonly revocations = new Map<string, {resolve(): void; reject(error: Error): void; timer: NodeJS.Timeout}>();
   private closed = false;
   constructor(private readonly socket: FrameTransport, private readonly onOpen: (stream: MultiplexStream) => Promise<void>,
-    private readonly onRevoke?: (sessionId: string, expiresAt: number) => void) {
+    private readonly onRevoke?: (sessionId: string, expiresAt: number) => void,
+    private readonly onDeviceName?: (name: string) => void) {
     socket.on("message", data => this.receive(data));
     socket.on("close", () => this.close());
     socket.on("error", () => this.close());
@@ -146,6 +147,11 @@ export class MultiplexPeer {
     try {
       const bytes = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
       const frame = decodeFrame(bytes.toString('utf8'),true);
+      if (frame.type === "device-name") {
+        if (!this.onDeviceName) throw new Error("Peer cannot rename devices.");
+        this.onDeviceName(frame.name);
+        return;
+      }
       if (frame.type === 'revoke-session' || frame.type === 'revocation-ack') {
         if (frame.type === "revoke-session") {
           if (!this.onRevoke) throw new Error("Peer cannot revoke sessions.");

@@ -96,7 +96,8 @@ export class WishStore {
     const total = this.db.prepare("SELECT COUNT(*)"+from).pluck().get(params) as number;
     const limit = admin ? 50 : 20;
     const sort = done ? "completed DESC," : input.sort === "hot" ? "(up-down) DESC," : input.sort === "recent" ? "changed DESC," : "";
-    const fields = admin ? "w.owner AS accountId, a.name, w.hidden" : personal;
+    const fields = admin ? `w.owner AS accountId, a.name, w.hidden,
+      (SELECT public_id FROM cloud_public_ids WHERE kind='user' AND original_id=w.owner) AS userNumber` : personal;
     if (!admin) params.viewer=account ?? null;
     const rows = this.db.prepare(`SELECT ${columns},${fields},
       (SELECT text FROM wish_replies WHERE wish=w.id ORDER BY created DESC,rowid DESC LIMIT 1) AS latest

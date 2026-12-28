@@ -4,10 +4,11 @@ import { SessionActivity } from './SessionActivity.js';
 /** Same-origin account API; session cookies stay HttpOnly. */
 export class AccountClient {
   csrf = '';
-  async request(path, body, signal) {
+  async request(path, body, signal, workspaceCsrf) {
     const timeout = AbortSignal.timeout(15_000);
     const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      ...(body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AgentBot-CSRF': this.csrf }, body: JSON.stringify(body) }) });
+      ...(body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AgentBot-CSRF': this.csrf,
+        ...(workspaceCsrf && { 'X-Workspace-CSRF': workspaceCsrf }) }, body: JSON.stringify(body) }) });
     const value = await response.json().catch(error => { if (response.ok) throw error; return {}; });
     if (!response.ok) throw Object.assign(new Error(value.error || '请求失败，请重试。'), { status: response.status, retryAfterMs:retryAfterMs(response.headers.get('retry-after')) });
     return value;
@@ -23,6 +24,12 @@ export class AccountClient {
   }
   stopActivity() { this.activity?.dispose(); this.activity = undefined; }
   devices() { return this.request('/api/devices'); }
+  async renameDevice(device, name) {
+    const base = '/api/devices/' + encodeURIComponent(device.id) + '/profiles/' + encodeURIComponent(device.profileId) + '/workspace';
+    const { csrf } = await this.request(base + '/session');
+    if (!csrf) throw new Error('无法连接设备，请刷新后重试。');
+    return this.request(base + '/device-name', { name, previous: device.name }, undefined, csrf);
+  }
   browserLogins(view, offset, signal) {
     return this.request('/api/account/sessions?' + new URLSearchParams({ view, offset }), undefined, signal);
   }

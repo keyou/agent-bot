@@ -1,4 +1,4 @@
-import { DEVICE_PROFILE_HEADER, deviceChallengeSchema, deviceStatusWithProfileSchema,
+import { PUBLIC_IDS_HEADER, DEVICE_PROFILE_HEADER, deviceChallengeSchema, deviceStatusWithProfileSchema,
   type DeviceAuthorizationStatus, type DeviceDisplayProfile } from "../protocol/DeviceStatusProtocol.js";
 import { requireSecureUrl } from "../protocol/HttpSecurity.js";
 import { DeviceCredentialStore, LegacyDeviceCredentialError, signDeviceProof, type DeviceCredential } from "./DeviceCredentialStore.js";
@@ -46,7 +46,8 @@ export async function deviceChallenge(origin: string, publicKey: JWK, signal: Ab
   return { nonce, server: identity, serverNow: () => serverTime + (performance.now() - receivedAt) };
 }
 
-type Resolution = { origin: string; server?: CloudIdentity; serverNow?: () => number; verification: DeviceVerification; account?: DeviceDisplayProfile };
+type Resolution = { origin: string; server?: CloudIdentity; serverNow?: () => number; verification: DeviceVerification;
+  account?: DeviceDisplayProfile; deviceNumber?: string; userNumber?: string; profileNumber?: string };
 async function checkAddress(identity: StoredIdentity, origin: string, options: DeviceVerificationOptions): Promise<Resolution> {
   const { credential, key } = identity;
   const signal = AbortSignal.any([options.signal ?? new AbortController().signal, AbortSignal.timeout(options.timeoutMs ?? 10_000)]);
@@ -55,7 +56,7 @@ async function checkAddress(identity: StoredIdentity, origin: string, options: D
     const pinned = credential.version === 2 ? credential.server : undefined;
     const { nonce, server, serverNow } = await deviceChallenge(origin, credential.publicKey, signal, pinned, options.development);
     const audience = origin + "/auth/device/status";
-    const headers: Record<string, string> = { "content-type": "application/json" };
+    const headers: Record<string, string> = { "content-type": "application/json", [PUBLIC_IDS_HEADER]: "1" };
     if (options.includeProfile) headers[DEVICE_PROFILE_HEADER] = "1";
     const body = JSON.stringify({
       publicKey: credential.publicKey, deviceId: credential.deviceId, accountId: credential.accountId, profileId: credential.profileId, nonce,
@@ -67,7 +68,9 @@ async function checkAddress(identity: StoredIdentity, origin: string, options: D
       throw new Error("Device status response binding mismatch.");
     }
     const account = options.includeProfile && response.status === "valid" ? response.account : undefined;
-    return { origin, server, serverNow, account, verification: { status: response.status, valid: response.status === "valid" } };
+    const { deviceNumber, userNumber, profileNumber } = response;
+    return { origin, server, serverNow, account, deviceNumber, userNumber, profileNumber,
+      verification: { status: response.status, valid: response.status === "valid" } };
   } catch (error) {
     options.signal?.throwIfAborted();
     if (signal.aborted || error instanceof TypeError || (error instanceof VerificationHttpError && (error.status >= 500 || error.status === 429))) {
@@ -131,12 +134,12 @@ export async function inspectDeviceRegistration(credentials: DeviceCredentialSto
     return { paired: null, valid: null, status: "credential_error" as const, credentialPresent: true,
       message: "Cannot read or unlock the local device credential. No credentials were removed." };
   }
-  const { verification: result, server } = await resolveDeviceServer(identity, options), { credential } = identity;
+  const { verification: result, server, deviceNumber, userNumber, profileNumber } = await resolveDeviceServer(identity, options), { credential } = identity;
   const credentialPresent = await credentials.exists();
   if (!await credentials.isCurrent(credential)) {
     return { paired: null, valid: null, status: "credential_changed" as const, credentialPresent,
       message: "The local credential changed during verification. Run device status again to check the new registration." };
   }
-  return { paired: result.valid, ...result, credentialPresent,
+  return { paired: result.valid, ...result, credentialPresent, deviceNumber, userNumber, profileNumber,
     server: deviceServiceOrigin(credential, options, server), accountId: credential.accountId, deviceId: credential.deviceId, profileId: credential.profileId, name: credential.name };
 }

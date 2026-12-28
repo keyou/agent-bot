@@ -5,7 +5,7 @@ import { cookieValue, secureEqual, requireSameOrigin, HttpError } from "../proto
 import { isBrowserPortAllowed } from "../utils/browserPort.js";
 import type { DeviceLoginResult } from "./DeviceEnrollment.js";
 
-export interface LoginIdentity { id: string; name: string }
+export interface LoginIdentity { id: string; name: string; userNumber?: string }
 export interface LoginConfirmation { account: LoginIdentity; complete(): Promise<DeviceLoginResult> }
 const escape = (value: string): string => value.replace(/[&<>"']/gu, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
 
@@ -74,7 +74,7 @@ export class NativeLoginCallback {
     if (request.method === "GET" && url.pathname === "/confirm") {
       const account = this.confirmation.account;
       this.page(response, 200, "确认本机登录账号", "请确认这是你要关联的账号。确认后，该账号可以远程访问本机的工作空间。",
-        `<dl><dt>账号</dt><dd>${escape(account.name)}</dd><dt>账号标识</dt><dd>${escape(account.id)}</dd><dt>服务器</dt><dd>${escape(this.options.origin)}</dd><dt>设备</dt><dd>${escape(this.options.name)}</dd></dl>
+        `<dl><dt>账号</dt><dd>${escape(account.name)}</dd><dt>账号标识</dt><dd>${escape(account.userNumber ?? account.id)}</dd><dt>服务器</dt><dd>${escape(this.options.origin)}</dd><dt>设备</dt><dd>${escape(this.options.name)}</dd></dl>
         <form method="post" action="/confirm"><input type="hidden" name="csrf" value="${this.csrf}"><button name="decision" value="allow">确认并完成登录</button> <button class="secondary" name="decision" value="deny">取消</button></form>`); return;
     }
     if (request.method !== "POST" || url.pathname !== "/confirm") throw new HttpError(404, "Not found.");

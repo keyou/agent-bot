@@ -37,7 +37,8 @@ async function dpapi(input: Buffer, decrypt: boolean): Promise<Buffer> {
     + "($inputBytes, [Text.Encoding]::UTF8.GetBytes('AgentBot device key v1'), [Security.Cryptography.DataProtectionScope]::CurrentUser); "
     + "[Console]::Out.Write([Convert]::ToBase64String($outputBytes))";
   return new Promise((resolve, reject) => {
-    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const executable = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const child = spawn(executable, ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     const chunks: Buffer[] = []; let bytes = 0;
     const timer = setTimeout(() => { child.kill(); reject(new Error("OS key protection timed out.")); }, 15_000);
     child.stdout.on("data", (chunk: Buffer) => { bytes += chunk.length; if (bytes <= 16_384) chunks.push(chunk); else child.kill(); });

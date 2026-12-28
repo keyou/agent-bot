@@ -57,6 +57,35 @@ async function fixture(multiple = false) {
   return { root, origin, cloud, stop, account, session, device, credentials, identity, key, post, statusInput };
 }
 
+test("the device list uses the live Profile name without persisting a rename on the server", async () => {
+  const f = await fixture();
+  let name = "Profile name";
+  const connect = async () => {
+    const host = new DeviceConnection({ credentials: f.credentials, profileId: f.device.profileId, deviceName: () => name,
+      target: new URL("http://127.0.0.1:1"), basePath: "", registry: new RemoteRequestRegistry(), development: true });
+    cleanup.push(() => host.close());
+    await host.reload();
+    return host;
+  };
+  const headers = { cookie: "agentbot-dev-session=" + f.session.token };
+  const list = async () => {
+    const result = await (await fetch(f.origin + "/api/devices", { headers })).json();
+    expect(result.accountId).toBe(f.account.id);
+    return result.devices;
+  };
+  const host = await connect();
+  await vi.waitFor(async () => expect(await list()).toMatchObject([{ name, nameSynced: true, online: true }]));
+  name = "New <laptop>";
+  host.syncDeviceName();
+  await vi.waitFor(async () => expect(await list()).toMatchObject([{ name, online: true }]));
+  expect(f.cloud.store.device(f.device.id)?.name).toBe(f.device.name);
+  await host.close();
+  await vi.waitFor(async () => expect(await list()).toMatchObject([{ name: f.device.name, online: false }]));
+  expect((await list())[0]).not.toHaveProperty("nameSynced");
+  await connect();
+  await vi.waitFor(async () => expect(await list()).toMatchObject([{ name, online: true }]));
+});
+
 test("the wish wall signs device requests and rejects invalid images, revoked devices and foreign accounts", async () => {
   const f = await fixture();
   const host = new DeviceConnection({ credentials: f.credentials, profileId: f.device.profileId,
@@ -132,7 +161,7 @@ test("relay failover to an IP keeps the enrolled service URL across reconnects a
     await host.reload();
     expect(host.workspaceUrl).toBe(domain + entry);
     await expect.poll(() => host.online, { timeout: 5000 }).toBe(true);
-    expect(host.workspaceUrl).toBe(domain + entry);
+    expect(host.workspaceUrl).toBe(domain + entry.replace(f.device.id, f.device.deviceNumber).replace("profile%3Atest", f.device.profileNumber));
     expect(host.loginState.account?.origin).toBe(domain);
   }
   expect((await f.credentials.load()).credential).toMatchObject({ origin: f.origin, serviceOrigin: domain });
@@ -173,7 +202,7 @@ test("removing the IP keeps the same device online through a known domain, even 
     basePath: "", registry: new RemoteRequestRegistry(), development: true });
   cleanup.push(() => host.close()); await host.start();
   await expect.poll(() => next.relay.online(f.device.id), { timeout: 5000 }).toBe(true);
-  expect(host.workspaceUrl).toBe(alias + "/workspace?device=" + f.device.id + "&profile=profile%3Atest");
+  expect(host.workspaceUrl).toBe(alias + "/workspace?device=" + f.device.deviceNumber + "&profile=" + f.device.profileNumber);
   const saved = (await f.credentials.load()).credential;
   expect(saved).toEqual({ ...f.identity.credential, origin: alias, server: { ...f.identity.credential.server, origins: [alias] } });
   expect(next.store.devices(f.account.id)).toHaveLength(1);
@@ -323,7 +352,7 @@ test("the running host picks up login, server changes and logout without restart
   await f.credentials.save(f.identity.credential, f.key, true);
   await host.reload();
   await expect.poll(() => f.cloud.relay.online(f.device.id)).toBe(true);
-  const entry = "/workspace?device=" + f.device.id + "&profile=profile%3Atest";
+  const entry = "/workspace?device=" + f.device.deviceNumber + "&profile=" + f.device.profileNumber;
   expect(host.workspaceUrl).toBe(f.origin + entry);
   expect(host.loginState).toEqual({ signedIn: true, pending: false, account: { name: "Alice", origin: f.origin } });
 
@@ -331,8 +360,8 @@ test("the running host picks up login, server changes and logout without restart
   expect(requests).toEqual([]);
   const alias = f.origin.replace("127.0.0.1", "localhost");
   expect(await run("device", "set-server", "--server", alias)).toMatchObject({ code: 0 });
-  expect(host.workspaceUrl).toBe(alias + entry);
   await expect.poll(() => f.cloud.relay.online(f.device.id)).toBe(true);
+  expect(host.workspaceUrl).toBe(alias + entry);
   expect(host.loginState.account?.origin).toBe(alias);
   expect(await run("logout")).toMatchObject({ code: 0 });
   expect(requests).toEqual([{ action: "device_reload" }, { action: "device_reload" }]);
@@ -398,7 +427,8 @@ test("real CLI distinguishes valid, revoked, absent and unverified credentials",
     const { code, stdout } = await run("device", "status");
     return { code, output: JSON.parse(stdout) as Record<string, unknown> };
   };
-  expect(await cli()).toMatchObject({ code: 0, output: { paired: true, valid: true, status: "valid" } });
+  expect(await cli()).toMatchObject({ code: 0, output: { paired: true, valid: true, status: "valid",
+    deviceId: f.device.deviceNumber, accountId: f.device.userNumber, profileId: f.device.profileNumber } });
   f.cloud.store.revokeDevice(f.device.id, f.account.id);
   expect(await cli()).toMatchObject({ code: 0, output: { paired: false, valid: false, status: "revoked", credentialPresent: true } });
   expect(await f.credentials.exists()).toBe(true);

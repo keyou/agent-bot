@@ -7,13 +7,13 @@ import { revokeDeviceRegistration } from "./DeviceLogout.js";
 import { HttpError, requireSecureUrl } from "../protocol/HttpSecurity.js";
 import { NativeLoginCallback } from "./NativeLoginCallback.js";
 import { deviceChallenge, verifyDeviceCredential } from "./DeviceStatus.js";
-import { isDeviceCredentialInvalidated } from "../protocol/DeviceStatusProtocol.js";
+import { PUBLIC_IDS_HEADER, publicIdFields, isDeviceCredentialInvalidated } from "../protocol/DeviceStatusProtocol.js";
 
 const token = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
 const intervalSchema = z.number().int().min(5).max(60);
 const startedSchema = z.object({ requestId: token, deviceCode: token, expiresAt: z.number(), interval: intervalSchema, verificationUri: z.string().url() }).strict();
-const accountSchema = z.object({ id: z.uuid(), name: z.string() }).strict();
-const registrationSchema = z.object({ id: z.uuid(), accountId: z.uuid(), profileId: z.string() }).strict();
+const accountSchema = z.object({ id: z.uuid(), name: z.string(), userNumber: publicIdFields.userNumber }).strict();
+const registrationSchema = z.object({ id: z.uuid(), ...publicIdFields, accountId: z.uuid(), profileId: z.string() }).strict();
 const grantSchema = z.object({ grant: token, expiresAt: z.number(), accountId: z.uuid(), account: accountSchema }).strict();
 const pollSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("authorization_pending"), interval: intervalSchema }).strict(),
@@ -22,7 +22,10 @@ const pollSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("expired_token") }).strict(),
   z.object({ status: z.literal("authorized"), device: registrationSchema, account: accountSchema }).strict(),
 ]);
-export interface DeviceLoginResult { deviceId: string; accountId: string; accountName: string; warning?: string }
+export interface DeviceLoginResult {
+  deviceId: string; accountId: string; accountName: string; warning?: string;
+  deviceNumber?: string; userNumber?: string; profileNumber?: string;
+}
 export interface DeviceEnrollmentOptions {
   origin: string; profileId: string; name: string; credentials: DeviceCredentialStore; development?: boolean; signal?: AbortSignal;
   source?: "cli" | "workspace";
@@ -44,7 +47,7 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
   const lifetime = AbortSignal.any([options.signal ?? new AbortController().signal, AbortSignal.timeout(10 * 60_000)]);
   const stopPolling = new AbortController(), pollSignal = AbortSignal.any([lifetime, stopPolling.signal]);
   const request = async (route: string, body: unknown, signal = lifetime): Promise<unknown> => {
-    const response = await fetch(origin + "/auth/device/" + route, { method: "POST", headers: { "content-type": "application/json" },
+    const response = await fetch(origin + "/auth/device/" + route, { method: "POST", headers: { "content-type": "application/json", [PUBLIC_IDS_HEADER]: "1" },
       body: JSON.stringify(body), redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
     if (!response.ok) { await response.body?.cancel(); throw new HttpError(response.status, "Device login rejected (HTTP " + response.status + "). Restart login from the command line."); }
     const text = await response.text(); if (text.length > 16_384) throw new Error("Device login response too large.");
@@ -58,7 +61,8 @@ export async function enrollDevice(options: DeviceEnrollmentOptions): Promise<De
     if (device.profileId !== options.profileId || device.accountId !== account.id) throw new Error("Device registration identity mismatch.");
     return saving ??= options.credentials.save({ origin, server, deviceId: device.id, accountId: device.accountId, profileId: device.profileId, name: options.name,
       publicKey: keys.publicKey as { kty: "EC"; crv: "P-256"; x: string; y: string } }, key, options.development, previous?.credential)
-      .then(() => ({ deviceId: device.id, accountId: device.accountId, accountName: account.name }));
+      .then(() => ({ deviceId: device.id, accountId: device.accountId, accountName: account.name,
+        deviceNumber: device.deviceNumber, userNumber: device.userNumber, profileNumber: device.profileNumber }));
   };
   // A Workspace browser may be on another computer. Its loopback is not the AgentBot host.
   const callback = options.source === "workspace" ? undefined : new NativeLoginCallback({ origin, state, name: options.name, exchange: async code => {

@@ -126,7 +126,7 @@ try {
       const link = page.locator('[data-turn='+turnId+']').getByRole('link',{name:mode === 'cloud-https' ? 'HTTPS 工作台入口' : '工作台入口',exact:true});
       const entry = new URL(await link.getAttribute('href'));
       assert.equal(entry.origin,expectedOrigin); assert.equal(entry.pathname,'/workspace');
-      assert.equal(entry.searchParams.get('device'),enrolled.id); assert.equal(entry.searchParams.get('profile'),profile);
+      assert.equal(entry.searchParams.get('device'),enrolled.deviceNumber); assert.equal(entry.searchParams.get('profile'),enrolled.profileNumber);
     }
     const opened = context.waitForEvent('page'); await share.click();
     const preview = await opened; preview.on('pageerror',error=>errors.push(String(error)));

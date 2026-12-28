@@ -43,7 +43,7 @@ function renderWish(item, details, actions) {
   const path = 'wishes/' + item.id;
   const heading = element('div');
   heading.append(element('strong',item.title),element('span',item.hidden ? '已隐藏' : stages[item.stage],'badge'));
-  details.append(heading,element('small',`${item.name} · ${item.accountId} · ${date(item.time)}`),
+  details.append(heading,element('small',`${item.name} · ${(item.userNumber ?? item.accountId)} · ${date(item.time)}`),
     element('small',`赞 ${item.up} · 踩 ${item.down} · ${item.id}`));
   if (item.body) details.append(element('p',item.body,'wish-message'));
   const editor = element('details',undefined,'wish-editor');
@@ -85,12 +85,12 @@ function renderWish(item, details, actions) {
 function renderRow(item) {
   const row = element('article', undefined, 'row'), details = element('div', undefined, 'details'), actions = element('div', undefined, 'actions');
   if (tab === 'users') {
-    const heading = element('div'); heading.append(element('strong', item.name), element('span', item.disabledAt ? '已停用' : '正常', 'badge' + (item.disabledAt ? ' off' : ''))); details.append(heading, element('div', item.email || '旧账号 · 未设置邮箱'), element('small', 'ID ' + item.id + ' · ' + (item.emailVerified ? '邮箱已验证' : '邮箱未验证')));
+    const heading = element('div'); heading.append(element('strong', item.name), element('span', item.disabledAt ? '已停用' : '正常', 'badge' + (item.disabledAt ? ' off' : ''))); details.append(heading, element('div', item.email || '旧账号 · 未设置邮箱'), element('small', 'ID ' + (item.userNumber ?? item.id) + ' · ' + (item.emailVerified ? '邮箱已验证' : '邮箱未验证')));
     action(actions, item.disabledAt ? '启用' : '停用', () => mutate('users/' + item.id + '/status', { disabled: !item.disabledAt }, (item.disabledAt ? '启用' : '停用') + '账号「' + item.name + '」？'), !item.disabledAt);
     action(actions, '撤销会话', () => mutate('users/' + item.id + '/sessions', {}, '使该用户的所有登录会话立即失效？'), true);
     if (!item.email) action(actions, '补录邮箱', async () => { const email = window.prompt('为旧账号设置登录邮箱。请先核实账号持有者，已有设备关联将保留。'); if (email) await mutate('users/' + item.id + '/email', { email }); });
   } else if (tab === 'devices') {
-    const heading = element('div'); heading.append(element('strong', item.name), element('span', item.revokedAt ? '已撤销' : item.online ? '在线' : '离线', 'badge' + (item.revokedAt || !item.online ? ' off' : ''))); details.append(heading, element('small', '设备 ' + item.id), element('small', '账号 ' + item.accountId), element('small', '注册于 ' + date(item.createdAt)));
+    const heading = element('div'); heading.append(element('strong', item.name), element('span', item.revokedAt ? '已撤销' : item.online ? '在线' : '离线', 'badge' + (item.revokedAt || !item.online ? ' off' : ''))); details.append(heading, element('small', '设备 ' + item.deviceNumber), element('small', '账号 ' + (item.userNumber ?? item.accountId)), element('small', 'Profile ' + (item.profileNumber ?? item.profileId)), element('small', '注册于 ' + date(item.createdAt)));
     if (!item.revokedAt) action(actions, '撤销设备', () => mutate('devices/' + item.id + '/revoke', {}, '撤销「' + item.name + '」的设备授权？此操作会断开远程访问。'), true);
   } else if (tab === 'wishes') {
     renderWish(item,details,actions);
@@ -112,7 +112,7 @@ function renderRow(item) {
   } else if (tab === 'invitations') {
     const state = item.revokedAt ? '已撤销' : item.expiresAt <= Date.now() ? '已过期' : item.usedCount >= item.maxUses ? '名额已满' : '可使用';
     row.dataset.invitationId = item.id;
-    const heading = element('div'); heading.append(element('strong', state), element('span', item.createdBy ? '用户邀请' : '管理员邀请', 'badge')); details.append(heading, element('small', '记录 ID ' + item.id), element('small', '有效期至 ' + date(item.expiresAt)), element('small', '创建者 ' + (item.createdBy || item.adminActor || '—')));
+    const heading = element('div'); heading.append(element('strong', state), element('span', item.createdBy ? '用户邀请' : '管理员邀请', 'badge')); details.append(heading, element('small', '记录 ID ' + item.id), element('small', '有效期至 ' + date(item.expiresAt)), element('small', '创建者 ' + (item.userNumber || item.adminActor || '—')));
     details.append(element('small', '已注册 ' + item.usedCount + ' / ' + item.maxUses + ' 人'));
     const fields = element('div', undefined, 'invitation-fields'); fields.hidden = true;
     const codeLabel = element('label', '邀请码'), code = element('input'); code.readOnly = true; code.setAttribute('aria-label', '邀请码'); codeLabel.append(code);
@@ -137,7 +137,7 @@ function renderRow(item) {
       await copyInvitation(link);
     });
     if (state === '可使用') action(actions, '撤销', () => mutate('invitations/' + item.id + '/revoke', {}, '撤销此邀请码？'), true);
-  } else details.append(element('strong', item.action), element('small', date(item.at)), element('small', '账号 ' + (item.accountId || '—') + ' · 管理员 ' + (item.actor || '—')), element('small', item.resourceId || ''));
+  } else details.append(element('strong', item.action), element('small', date(item.at)), element('small', '账号 ' + (item.userNumber || '—') + ' · 管理员 ' + (item.actor || '—')), element('small', item.deviceNumber || item.resourceId || ''));
   row.append(details, actions); return row;
 }
 async function loadRows() {

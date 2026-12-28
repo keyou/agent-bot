@@ -17,6 +17,17 @@ export class DeviceConnection {
   get workspaceUrl(): string | undefined {
     return this.client?.workspaceUrl;
   }
+  get deviceName(): string | undefined {
+    return this.options.deviceName?.() ?? this.client?.deviceName;
+  }
+  syncDeviceName(): void { this.client?.syncDeviceName(); }
+  get deviceNumber(): string | undefined {
+    return this.client?.deviceNumber;
+  }
+
+  get registeredDeviceId(): string | undefined {
+    return this.client?.registeredDeviceId;
+  }
   get online(): boolean {
     return this.client?.online === true && !this.signingOut;
   }

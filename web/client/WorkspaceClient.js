@@ -13,6 +13,7 @@ export class WorkspaceClient {
   }
   get connection() { return this.transport.connection; }
   get features() { return this.transport.endpoint.features; }
+  get device() { return this.transport.endpoint.device; }
   get protocol() { return this.session.descriptor; }
   authorize(csrf, capabilities) {
     this.transport.endpoint.csrf = csrf;

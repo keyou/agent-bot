@@ -2,6 +2,9 @@ import path from "node:path";
 import os from "node:os";
 import { parseArgs } from "node:util";
 import { loadConfig } from "../config/loadConfig.js";
+import { defaultConfigPath, resolveUserPath } from "../config/paths.js";
+import { SettingsStore } from "../config/SettingsStore.js";
+import { deviceNameSchema } from "../protocol/DeviceStatusProtocol.js";
 import { cloudServerOrigin } from "../config/connection.js";
 import { DeviceCredentialStore } from "../connection/DeviceCredentialStore.js";
 import { enrollDevice } from "../connection/DeviceEnrollment.js";
@@ -19,25 +22,36 @@ export async function deviceCommand(entry: "login" | "logout" | "device", args: 
   }
   const command = entry === "device" ? args[0] : entry;
   const rest = entry === "device" ? args.slice(1) : args;
-  const { values } = parseArgs({ args: rest, strict: true, options: { server: { type: "string" }, name: { type: "string", default: os.hostname() }, development: { type: "boolean", default: false } } });
+  const { values } = parseArgs({ args: rest, strict: true, options: { server: { type: "string" }, name: { type: "string" }, development: { type: "boolean", default: false } } });
   const config = loadConfig(), credentials = new DeviceCredentialStore(deviceCredentialPath(config.storage.sqlitePath));
   if (command === "status") {
     const status = await inspectDeviceRegistration(credentials, { server: config.connection?.server, development: values.development || config.connection?.development });
-    process.stdout.write(JSON.stringify(status) + "\n");
+    if ("deviceId" in status) {
+      const { deviceNumber, userNumber, profileNumber, ...info } = status;
+      process.stdout.write(JSON.stringify({ ...info, name: config.workspace?.deviceName ?? info.name, deviceId: deviceNumber ?? null,
+        accountId: userNumber ?? info.accountId, profileId: profileNumber ?? info.profileId }) + "\n");
+    } else process.stdout.write(JSON.stringify(status) + "\n");
     if (status.valid === null) process.exitCode = 2;
     return;
   }
   if (command === "login") {
     const development = values.development || config.connection?.development;
     const origin = cloudServerOrigin(values.server?.trim() || config.connection?.server, development);
+    const name = deviceNameSchema.parse(values.name ?? os.hostname().slice(0, 100));
     const store = new StateStore(config.storage.sqlitePath);
     const profileId = store.identity.profile.id; store.close();
     const abort = new AbortController(), cancel = () => abort.abort(); process.once("SIGINT", cancel);
     try {
-      const result = await enrollDevice({ origin, name: values.name!, profileId, credentials, development,
-        signal: abort.signal, onVerification: value => { process.stdout.write("Open this authorization link in a browser on any computer or phone:\n" + value.url + "\nDevice: " + values.name + "\nKey fingerprint: " + value.thumbprint + "\nCheck the account and device. On this computer, use the local callback; on another device, choose remote authorization. Both work with this command. The link expires in 10 minutes.\n"); } });
-      process.stdout.write("Signed in as " + result.accountName + " (" + result.accountId + "). This device is linked to your account.\n");
-      process.stdout.write(JSON.stringify({ paired: true, ...result }) + "\n");
+      const result = await enrollDevice({ origin, name, profileId, credentials, development,
+        signal: abort.signal, onVerification: value => { process.stdout.write("Open this authorization link in a browser on any computer or phone:\n" + value.url + "\nDevice: " + name + "\nKey fingerprint: " + value.thumbprint + "\nCheck the account and device. On this computer, use the local callback; on another device, choose remote authorization. Both work with this command. The link expires in 10 minutes.\n"); } });
+      if (values.name !== undefined) {
+        const configPath = resolveUserPath(process.env.AGENT_BOT_CONFIG?.trim() || defaultConfigPath());
+        try { new SettingsStore(configPath, config).saveWorkspace({ deviceName: name }); }
+        catch { process.stderr.write("Signed in, but could not save workspace.deviceName. Check config.yaml and its write permissions.\n"); }
+      }
+      const { deviceNumber, userNumber, profileNumber, ...info } = result, accountId = userNumber ?? result.accountId;
+      process.stdout.write("Signed in as " + result.accountName + " (" + accountId + "). This device is linked to your account.\n");
+      process.stdout.write(JSON.stringify({ paired: true, ...info, deviceId: deviceNumber ?? null, accountId, profileId: profileNumber }) + "\n");
       if (result.warning) process.stderr.write(result.warning + "\n");
       if (values.development) process.stdout.write("Loopback development requires connection.development: true in the local Profile configuration.\n");
     } finally { process.removeListener("SIGINT", cancel); }

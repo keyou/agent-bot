@@ -2,9 +2,11 @@ import './asset-path.js';
 import { icon, setupAppearance } from './CloudAppearance.js';
 import './cloud.css';
 import { accountClient } from './client/AccountClient.js';
+import { deviceDisplayName, rememberDeviceName } from './client/DeviceNameCache.js';
 import { WorkspaceLoginReturn } from './client/WorkspaceLogin.js';
 import { setupDeviceRegistrationGuide } from './DeviceRegistrationGuide.js';
 import { setupBrowserLogins } from './BrowserLogins.js';
+import { deviceNameButton, editDeviceName } from './DeviceNameDialog.js';
 setupAppearance();
 setupDeviceRegistrationGuide();
 const workspaceReturn = new WorkspaceLoginReturn(window.location.href, sessionStorage);
@@ -54,6 +56,7 @@ let inviteOffset = 0, inviteTotal = 0, inviteRequest = 0, deviceRequest = 0;
 let editingName = false;
 byId('profile-name').oninput = () => { editingName = byId('profile-name').value !== currentSession.account.name; };
 function showSection(id) {
+  if (id !== 'workspace') document.querySelector('.device-name-dialog')?.close();
   const member = !['welcome', 'recovery-saved'].includes(id);
   document.body.dataset.section = id;
   if (id === 'welcome' && authOptions.password) byId('submit-account').before(byId('notice'));
@@ -93,10 +96,15 @@ const run = async (button, operation) => {
 async function refresh() {
   clearTimeout(timer);
   const request = ++deviceRequest;
-  const { devices } = await accountClient.devices();
-  if (request !== deviceRequest || byId('workspace').hidden) return;
+  const { devices, accountId } = await accountClient.devices();
+  if (request !== deviceRequest || byId('workspace').hidden || !currentSession) return;
+  if (accountId && accountId !== currentSession.accountId) return start();
   const list = byId('devices'); list.replaceChildren();
-  const visible = devices.filter(device => !device.revokedAt);
+  const visible = [];
+  for (const device of devices) {
+    const name = deviceDisplayName(accountId, device);
+    if (!device.revokedAt) visible.push({ ...device, displayName: name });
+  }
   if (waitingFor && (Date.now() >= waitUntil || visible.some(device => device.thumbprint === waitingFor && device.online))) {
     waitingFor = undefined;
   }
@@ -108,17 +116,32 @@ async function refresh() {
     const text = document.createElement('div'), name = document.createElement('strong'), status = document.createElement('small');
     row.classList.toggle('online', device.online);
     row.append(icon('Monitor'));
-    name.textContent = device.name;
+    name.textContent = device.displayName;
     status.textContent = device.online ? '在线' : waitingFor && device.thumbprint === waitingFor ? '等待设备连接' : '离线 · 启动后自动连接';
-    text.append(name, status);
+    if (device.deviceNumber) status.append(' · ID ' + device.deviceNumber);
+    const heading = document.createElement('div'); heading.className = 'device-heading';
+    const rename = deviceNameButton();
+    rename.disabled = !device.online;
+    if (rename.disabled) rename.title = '设备离线，连接后可重命名';
+    rename.onclick = () => editDeviceName(name.textContent, async value => {
+      const saved = await accountClient.renameDevice(device, value);
+      if (accountId !== currentSession?.accountId) return;
+      rememberDeviceName(accountId, device.id, saved.name);
+      device.name = name.textContent = saved.name;
+      notice('设备名称已更新。');
+      void refresh().catch(handleError);
+    });
+    heading.append(name, rename);
+    text.append(heading, status);
     const actions = document.createElement('div'); actions.className = 'device-actions';
     if (device.online) {
       const link = document.createElement('a'); link.className = 'open'; link.textContent = '打开 Workspace';
       link.append(icon('ArrowUpRight'));
-      link.href = '/workspace?device=' + encodeURIComponent(device.id) + '&profile=' + encodeURIComponent(device.profileId); actions.append(link);
+      link.href = '/workspace?' + new URLSearchParams({ device: device.deviceNumber ?? device.id,
+        profile: device.profileNumber ?? device.profileId }); actions.append(link);
     }
     const revoke = document.createElement('button'); revoke.className = 'revoke'; revoke.textContent = '撤销授权';
-    revoke.onclick = () => { if (window.confirm('撤销「' + device.name + '」的远程访问授权？已有远程连接会断开。')) void run(revoke, async () => { await accountClient.revoke(device.id); await refresh(); notice('设备授权已撤销。'); }); };
+    revoke.onclick = () => { if (window.confirm('撤销「' + name.textContent + '」的远程访问授权？已有远程连接会断开。')) void run(revoke, async () => { await accountClient.revoke(device.id); await refresh(); notice('设备授权已撤销。'); }); };
     actions.prepend(revoke); row.append(text, actions); list.append(row);
   }
   timer = setTimeout(() => { if (!document.hidden) void refresh().catch(handleError); }, waitingFor ? 1000 : 10_000);
@@ -163,6 +186,7 @@ async function start() {
   const session = currentSession = await accountClient.session();
   if (!session.authenticated) { showLogin(); return; }
   if (previous !== session.accountId) {
+    document.querySelector('.device-name-dialog')?.close();
     editingName = false;
     byId('profile-form').reset();
     byId('devices').replaceChildren(); byId('invited-users').replaceChildren();
@@ -184,7 +208,7 @@ async function start() {
 }
 function renderProfile(session) {
   if (!editingName) byId('profile-name').value = session.account.name;
-  byId('profile-id').textContent = session.account.id;
+  byId('profile-id').textContent = session.account.userNumber;
   const emailList = byId('profile-emails'); emailList.replaceChildren();
   for (const email of session.account.emails) {
     const row = document.createElement('div'); row.className = 'account-email';
@@ -224,7 +248,7 @@ async function navigate() {
         ? '在运行 AgentBot 的电脑上打开时，选择“授权并返回本机”；在另一台电脑或手机上打开时，选择“在其他设备上授权”。'
         : '授权后，AgentBot 会自动注册这台电脑。你可以用当前账号远程访问它的 Workspace。';
       const details = byId('pairing-details'); details.replaceChildren();
-      for (const [label, value] of [['登录账号', session.account.name], ['主邮箱', session.account.email || '未设置主邮箱'], ['账号标识', session.account.id], ['设备名称', currentLogin.name], ['密钥指纹', currentLogin.thumbprint]]) {
+      for (const [label, value] of [['登录账号', session.account.name], ['主邮箱', session.account.email || '未设置主邮箱'], ['账号标识', session.account.userNumber], ['设备名称', currentLogin.name], ['密钥指纹', currentLogin.thumbprint]]) {
         const key = document.createElement('dt'), text = document.createElement('dd'); key.textContent = label; text.textContent = value; details.append(key, text);
       }
       if (!currentLogin.callbackAvailable) { showSection('pairing'); return; }

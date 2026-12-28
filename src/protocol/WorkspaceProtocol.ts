@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { deviceNameSchema } from "./DeviceStatusProtocol.js";
 export const WORKSPACE_PROTOCOL_VERSION = 1;
 export const STREAM_CHUNK_BYTES = 32 * 1024;
 export const STREAM_WINDOW_BYTES = 256 * 1024;
@@ -29,8 +30,9 @@ export const transportFrameSchema = z.discriminatedUnion("type", [
 ]);
 export type TransportFrame = z.infer<typeof transportFrameSchema>;
 export const connectionControlSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("device-name"), name: deviceNameSchema }).strict(),
   z.object({type: z.literal("revoke-session"), id: streamId, sessionId: z.string().regex(/^[a-f0-9]{64}$/u), expiresAt: z.int().positive()}).strict(),
   z.object({type: z.literal("revocation-ack"), id: streamId}).strict(),
 ]);
 export type ConnectionControl = z.infer<typeof connectionControlSchema>;
-export const WORKSPACE_CAPABILITIES = ["tasks", "files", "terminal", "schedules", "events", "cancellation", "flow-control"] as const;
+export const WORKSPACE_CAPABILITIES = ["tasks", "files", "terminal", "schedules", "events", "cancellation", "flow-control", "device-name"] as const;

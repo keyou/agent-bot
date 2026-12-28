@@ -149,7 +149,11 @@ try {
   await a.locator('#approve-remote').click(); await a.locator('#notice').getByText('已授权。', { exact: false }).waitFor();
   assert.equal(new URL(a.url()).origin, origin);
   for (const width of [1280, 390]) await capture(a, 'authorized', width);
-  const firstDevice = await first.completion;
+  const firstDisplay = await first.completion;
+  const firstDevice = (await first.credentials.load()).credential;
+  assert.match(firstDisplay.deviceId, /^D\d{8}$/u);
+  assert.equal(firstDisplay.deviceId, cloud.store.device(firstDevice.deviceId).deviceNumber);
+  assert.equal(firstDisplay.accountId, cloud.store.device(firstDevice.deviceId).userNumber);
   await checkOnline(firstDevice.deviceId);
   assert.equal(firstDevice.accountId, aSession.accountId);
   assert.equal((await first.credentials.load()).credential.accountId, aSession.accountId);
@@ -223,7 +227,10 @@ try {
   for (const width of [1280, 390]) await capture(c, 'confirm', width);
   await c.getByRole('button', { name: '确认并完成登录' }).click();
   await c.getByRole('link', { name: '返回我的设备' }).click();
-  const callbackDevice = await callbackLogin.completion;
+  const callbackDisplay = await callbackLogin.completion;
+  const callbackDevice = (await callbackLogin.credentials.load()).credential;
+  assert.equal(callbackDisplay.deviceId, cloud.store.device(callbackDevice.deviceId).deviceNumber);
+  assert.equal(callbackDisplay.accountId, cloud.store.device(callbackDevice.deviceId).userNumber);
   await checkOnline(callbackDevice.deviceId);
   await c.locator('#devices .device.online').getByText('Callback laptop', { exact: true }).waitFor({ timeout: 4000 });
   assert.equal(callbackDevice.accountId, secondDevice.accountId); assert.equal(cloud.store.devices(secondDevice.accountId).length, 2);

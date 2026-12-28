@@ -302,7 +302,7 @@ try {
   device=new DeviceClient({credentials,profileId:profile,target:new URL('http://127.0.0.1:'+local.port),basePath:base.slice(0,-'/workspace'.length),registry:viewer.remoteRequests,development:!externalOrigin,
     onStatus:status=>{if(status==='online')online();},onError:error=>issues.push({device:String(error)})});
   await device.start();await connected;await account.locator('#refresh').click();
-  await account.locator('a[href*="device='+registered.deviceId+'"]').waitFor();await capture(account,'devices',1280,800);
+  await account.locator('a[href*="device='+(registered.deviceNumber ?? registered.deviceId)+'"]').waitFor();await capture(account,'devices',1280,800);
   await page.goto(origin+'/workspace?device='+registered.deviceId+'&profile='+encodeURIComponent(profile)+'&task='+task+'&pane=chat');
   const cloudBase='/api/devices/'+registered.deviceId+'/profiles/'+encodeURIComponent(profile)+'/workspace';
   await inspect(page,'cloud',cloudBase);

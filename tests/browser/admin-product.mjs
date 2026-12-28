@@ -106,11 +106,12 @@ try {
   await page.locator('#submit-account').click(); await page.locator('#continue-account').click();
   await page.locator('nav a[href="#account-tools"]').click(); await page.locator('#account-tools').waitFor();
   const session = await (await context.request.get(origin + '/auth/session')).json(); temporaryUsers.push(session.accountId); assert.equal(session.account.name, '受邀用户'); assert.equal(session.account.hasAvatar, true);
-  assert.equal(await page.locator('#profile-id').textContent(), session.accountId);
+  const publicAccountId = session.account.userNumber;
+  assert.equal(await page.locator('#profile-id').textContent(), publicAccountId);
   if (!external) {
     await page.locator('#link-identity').click();
     await page.locator('#profile-emails').getByText('test-user@gmail.com', { exact: false }).waitFor();
-    assert.equal(await page.locator('#profile-id').textContent(), session.accountId);
+    assert.equal(await page.locator('#profile-id').textContent(), publicAccountId);
     assert.equal((await other.request.post(origin + '/auth/accounts/login', { headers: { Origin: origin }, data: { email: 'test-user@gmail.com', password } })).status(), 401);
     for (const width of [1280, 390]) { await page.setViewportSize({ width, height: 900 }); await page.locator('#account-tools').scrollIntoViewIfNeeded(); await capture(page, 'linked-account', width); }
     await page.locator('#profile-emails').getByRole('button', { name: '设为主邮箱' }).click();
@@ -121,7 +122,7 @@ try {
     await loginPage.locator('#notice').getByText('邮箱或密码不正确。', { exact: true }).waitFor();
     await loginPage.locator('#email').fill('test-user@gmail.com'); await loginPage.locator('#password').fill(password); await loginPage.locator('#submit-account').click();
     await loginPage.locator('nav a[href="#account-tools"]').click();
-    await loginPage.locator('#account-tools').waitFor(); assert.equal(await loginPage.locator('#profile-id').textContent(), session.accountId);
+    await loginPage.locator('#account-tools').waitFor(); assert.equal(await loginPage.locator('#profile-id').textContent(), publicAccountId);
     await loginPage.locator('#logout').click(); await loginContext.close();
   }
   for (const width of [1280, 390]) { await page.setViewportSize({ width, height: 900 }); await page.locator('#account-tools').scrollIntoViewIfNeeded(); await capture(page, 'account', width); }
@@ -170,8 +171,8 @@ try {
     await a.locator('.wish-editor').getByRole('button',{name:'保存',exact:true}).click();
     await a.locator('#rows .badge').getByText('安排上了',{exact:true}).waitFor();
   }
-  const registeredUserRow = a.locator('#rows .row').filter({ hasText: session.accountId });
-  await a.locator('[data-tab=users]').click(); await a.locator('#search').fill(session.accountId); await a.locator('#search-form button').click(); await registeredUserRow.getByText('更新后的用户名', { exact: true }).waitFor();
+  const registeredUserRow = a.locator('#rows .row').filter({ hasText: publicAccountId });
+  await a.locator('[data-tab=users]').click(); await a.locator('#search').fill(publicAccountId); await a.locator('#search-form button').click(); await registeredUserRow.getByText('更新后的用户名', { exact: true }).waitFor();
   for (const width of [1280, 390]) await capture(a, 'users', width);
   await registeredUserRow.getByRole('button', { name: '停用', exact: true }).click(); await registeredUserRow.locator('.badge').getByText('已停用', { exact: true }).waitFor();
   assert.equal((await (await context.request.get(origin + '/auth/session')).json()).authenticated, false);

@@ -169,10 +169,14 @@ dd { overflow-wrap:anywhere }
 .device > svg { width:46px; height:46px; border-radius:8px; padding:10px; background:var(--panel); color:var(--muted) }
 .device.online > svg { color:var(--accent); background:var(--selected) }
 .device strong,#empty strong { font-size:16px; overflow-wrap:anywhere }
+.device > div:first-of-type { min-width:0 }
+.device-heading { display:flex; align-items:center; gap:5px }
+.device-heading strong { min-width:0 }
+.device-heading button:disabled { pointer-events:auto }
 .device small { display:block; font-size:13px; color:var(--muted) }
 .device.online small { color:var(--connected-color) }
 .device small::before { content:""; display:inline-block; width:7px; height:7px; margin-right:6px; vertical-align:2px; background:currentColor; border-radius:50% }
-.device-actions { margin-left:auto }
+.device-actions { margin-left:auto; flex:none }
 #empty { padding-block:32px }
 .device-registration { padding-top:16px; scroll-margin-top:20px }
 .device-registration h2 svg { color:var(--accent); width:20px; height:20px }

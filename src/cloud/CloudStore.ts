@@ -1,4 +1,5 @@
 import { migrateCloudDatabase } from "./migrations.js";
+import { assignPublicId, deviceColumns, registerDevice } from "./PublicIds.js";
 import { WishStore } from "./WishStore.js";
 import Database from "better-sqlite3";
 import fs from "node:fs";
@@ -25,10 +26,9 @@ interface LoginRecord {
 }
 export interface CloudSession { accountId: string; expiresAt: number }
 export interface LoginTransaction { state: string; binding: string; verifier: string; nonce: string; expiresAt: number; invitationHash?: string; linkAccountId?: string; linkSessionHash?: string }
-export interface DeviceRecord { id: string; accountId: string; profileId: string; name: string; publicKey: string; thumbprint: string; revokedAt: number | null }
+export interface DeviceRecord { id: string; deviceNumber: string; accountId: string; userNumber: string; profileId: string; profileNumber: string; name: string; publicKey: string; thumbprint: string; revokedAt: number | null }
 export interface PairingRecord { codeHash: string; userCode: string; publicKey: string; thumbprint: string; profileId: string; name: string; expiresAt: number; approvedBy: string | null; consumedAt: number | null }
 const pairingColumns = "code_hash AS codeHash, user_code AS userCode, public_key AS publicKey, thumbprint, profile_id AS profileId, name, expires_at AS expiresAt, approved_by AS approvedBy, consumed_at AS consumedAt";
-const deviceColumns = "id, account_id AS accountId, profile_id AS profileId, name, public_key AS publicKey, thumbprint, revoked_at AS revokedAt";
 
 export class CloudStore {
   private readonly db: Database.Database;
@@ -83,6 +83,7 @@ export class CloudStore {
       if (existing) this.db.prepare("UPDATE cloud_accounts SET name = ? WHERE id = ?").run(name.slice(0, 200), id);
       else {
         this.db.prepare("INSERT INTO cloud_accounts (id, name, created_at) VALUES (?, ?, ?)").run(id, name.slice(0, 200), Date.now());
+        assignPublicId(this.db, "user", id);
         this.db.prepare("INSERT INTO account_identities VALUES (?, ?, ?, ?, ?)").run(provider, issuer, subject, id, Date.now());
       }
       return this.accounts.byId(id)!;
@@ -190,20 +191,24 @@ export class CloudStore {
     return this.db.transaction(() => {
       const pairing = this.pairing(code, now);
       if (!pairing?.approvedBy) return;
-      const record: DeviceRecord = { id: randomUUID(), accountId: pairing.approvedBy, profileId: pairing.profileId,
-        name: pairing.name, publicKey: pairing.publicKey, thumbprint: pairing.thumbprint, revokedAt: null };
-      this.db.prepare("INSERT INTO cloud_devices VALUES (?, ?, ?, ?, ?, ?, ?, NULL)")
-        .run(record.id, record.accountId, record.profileId, record.name, record.publicKey, record.thumbprint, now);
+      const record = registerDevice(this.db, { accountId: pairing.approvedBy, profileId: pairing.profileId,
+        name: pairing.name, publicKey: pairing.publicKey, thumbprint: pairing.thumbprint }, now);
       this.db.prepare("UPDATE device_pairings SET consumed_at = ? WHERE code_hash = ?").run(now, pairing.codeHash);
       this.audit("device.enrolled", record.accountId, record.id);
       return record;
     })();
   }
   device(id: string): DeviceRecord | undefined {
-    return this.db.prepare("SELECT " + deviceColumns + " FROM cloud_devices WHERE id = ?").get(id) as DeviceRecord | undefined;
+    return this.db.prepare("SELECT " + deviceColumns + " FROM cloud_device_directory WHERE id = ?").get(id) as DeviceRecord | undefined;
   }
-  devices(accountId: string): Array<Omit<DeviceRecord, "publicKey" | "accountId">> {
-    return this.db.prepare("SELECT id, profile_id AS profileId, name, thumbprint, revoked_at AS revokedAt FROM cloud_devices WHERE account_id = ? ORDER BY created_at").all(accountId) as DeviceRecord[];
+  devices(accountId: string): Array<Omit<DeviceRecord, "publicKey" | "accountId" | "userNumber">> {
+    return this.db.prepare("SELECT id, device_number AS deviceNumber, profile_id AS profileId, profile_number AS profileNumber, name, thumbprint, revoked_at AS revokedAt FROM cloud_device_directory WHERE account_id = ? ORDER BY created_at").all(accountId) as DeviceRecord[];
+  }
+  workspaceDevice(accountId: string, device: string, profile: string) {
+    const column = /^D\d{8}$/u.test(device) ? "device_number" : "id";
+    const row = this.db.prepare(`SELECT id, device_number AS deviceNumber, profile_id AS profileId, profile_number AS profileNumber, name FROM cloud_device_directory
+      WHERE account_id = ? AND ${column} = ? AND revoked_at IS NULL`).get(accountId, device) as Pick<DeviceRecord, "id" | "deviceNumber" | "profileId" | "profileNumber" | "name"> | undefined;
+    if (row && (profile === row.profileNumber || profile === row.profileId)) return row;
   }
   revokeDevice(id: string, accountId: string, now = Date.now()): boolean {
     return this.db.transaction(() => {

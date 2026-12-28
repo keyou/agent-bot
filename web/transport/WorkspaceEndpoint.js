@@ -1,6 +1,8 @@
+
 /** Address and credential scope belong to an endpoint, independently of the wire protocol. */
 export class WorkspaceEndpoint {
-  constructor({prefix = '', csrf = '', remote = false} = {}) {
+  constructor({prefix = '', csrf = '', remote = false, device} = {}) {
+    this.device = device;
     this.prefix = prefix; this.csrf = csrf; this.remote = remote;
     this.resourceOrigins = new Set(); this.hostBasePath = '';
     this.features = Object.freeze({accountAccess:remote, hostAssets:!remote});
@@ -29,7 +31,8 @@ export class WorkspaceEndpoint {
     if (this.remote && remote && target.origin === window.location.origin
       && [this.prefix+'/workspace','/workspace'].includes(target.pathname) && !target.searchParams.has('api')) {
       if (target.pathname !== '/workspace' || !target.searchParams.has('device') && !target.searchParams.has('profile')) {
-        target.searchParams.set('device',remote[1]); target.searchParams.set('profile',decodeURIComponent(remote[2]));
+        target.searchParams.set('device',this.device?.deviceNumber ?? remote[1]);
+        target.searchParams.set('profile',this.device?.profileNumber ?? decodeURIComponent(remote[2]));
       }
       target.pathname = '/workspace';
     }
