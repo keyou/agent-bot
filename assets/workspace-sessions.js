@@ -4803,7 +4803,7 @@ import { measureSwitch } from "./workspace-performance.js";
     }
     markdown(data) {
       const rich = make('div','markdown-body'); rich.innerHTML = richHtml(data);
-      for (const code of rich.querySelectorAll('pre>code')) numberChatCode(code,code.classList.contains('language-diff'));
+      for (const code of rich.querySelectorAll('pre:not(.text-diagram)>code')) numberChatCode(code,code.classList.contains('language-diff'));
       for (const image of rich.querySelectorAll('img[src]')) this.prepareChatImage(image);
       return rich;
     }

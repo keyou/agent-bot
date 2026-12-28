@@ -1,5 +1,5 @@
 import MarkdownIt from "markdown-it";
-import { enableDiagramFences } from "./Diagram.js";
+import { enableDiagramFences, isTextDiagram } from "./Diagram.js";
 import { enableMath } from "./Math.js";
 import { enableVisualizations, visualizationHtml, type Visualization } from "./Visualization.js";
 import { highlightPreviewCode, highlightLines, MAX_SYNTAX_HIGHLIGHT_BYTES } from "./Syntax.js";
@@ -23,11 +23,14 @@ markdown.renderer.rules.table_open = (tokens, index, options, _env, renderer) =>
 markdown.renderer.rules.table_close = () => '</table></div>\n';
 const validate = markdown.validateLink.bind(markdown);
 markdown.validateLink = value => /^file:/iu.test(value) || /^\/?[a-z]:[\\/]/iu.test(value) || validate(value);
-if (file) for (const kind of ["fence", "code_block"] as const) {
+for (const kind of ["fence", "code_block"] as const) {
   const render = markdown.renderer.rules[kind]!;
   markdown.renderer.rules[kind] = (tokens, index, options, env, renderer) => {
-    const html = render(tokens, index, options, env, renderer), token = tokens[index]!;
-    return token.map ? `<div data-source-start="${token.map[0] + 1}" data-source-end="${token.map[1]}">${html}</div>\n` : html;
+    const token = tokens[index]!;
+    const html = isTextDiagram(token.info, token.content)
+      ? '<pre class="markdown-code-block text-diagram"><code>' + markdown.utils.escapeHtml(token.content) + '</code></pre>\n'
+      : render(tokens, index, options, env, renderer);
+    return file && token.map ? `<div data-source-start="${token.map[0] + 1}" data-source-end="${token.map[1]}">${html}</div>\n` : html;
   };
 }
 return markdown;

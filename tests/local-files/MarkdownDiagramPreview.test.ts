@@ -9,6 +9,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { LocalFileViewerServer } from "../../src/local-files/LocalFileViewerServer.js";
 import { renderBrowserPage } from "./BrowserDocument.js";
 import { renderFileDocument } from "../../src/rendering/FileDocument.js";
+import { renderMarkdownDocument } from "../../src/rendering/Markdown.js";
 import type { ViewerDocument } from "../../src/protocol/WorkspaceContent.js";
 
 const directories: string[] = [];
@@ -77,6 +78,30 @@ function client(pages: string[], script: string, options: { invalid?: boolean; l
   };
   return { document, render, initialize, loads, blocks, click, update, flush: () => vi.advanceTimersByTimeAsync(200) };
 }
+
+describe("Markdown text diagrams", () => {
+  test.each(["text", "plaintext", "", "indented"])("keeps the same text grid in chat and files (%s)", language => {
+    const text = "  ┌───────┼───────┐\n  ▼       ▼       ▼\n  中文    A       <b>\n";
+    const source = language === "indented" ? text.trimEnd().replace(/^/gmu, "    ") : fence(text, language);
+    for (const context of [undefined, "file"] as const) {
+      const html = renderMarkdownDocument({ kind: "markdown", context, text: source });
+      const { document } = parseHTML(html);
+      const code = document.querySelector("pre.text-diagram > code");
+      expect(code?.textContent).toBe(text);
+      expect(code?.children.length).toBe(0);
+      if (context) expect(code?.closest("[data-source-start]")?.getAttribute("data-source-start")).toBe("1");
+    }
+  });
+
+  test("recognizes ASCII diagrams without reclassifying source, inline code or Mermaid", () => {
+    const source = [fence("+---+    +---+\n| A | -> | B |", "text"), fence('const line = "├─";', "ts"),
+      fence("a log\nanother line", "text"), fence(), "Inline `├──`"].join("\n\n");
+    const { document } = parseHTML(renderMarkdownDocument({ kind: "markdown", text: source }));
+    expect(document.querySelectorAll(".text-diagram")).toHaveLength(1);
+    expect(document.querySelector("code.language-ts .hljs-keyword")?.textContent).toBe("const");
+    expect(document.querySelector("[data-diagram]")).not.toBeNull();
+  });
+});
 
 describe("Markdown file diagrams", () => {
   test.each([".md", ".MD", ".markdown", ".mdown", ".mkd", ".mkdn"])("renders diagram controls in %s while preserving full source and downloads", async (extension) => {

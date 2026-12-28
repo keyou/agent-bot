@@ -1,5 +1,12 @@
 import type MarkdownIt from "markdown-it";
 
+export function isTextDiagram(info: string, text: string): boolean {
+  const language = info.trim().split(/\s+/u, 1)[0];
+  if (language && !/^(?:text|txt|plain|plain_?text|ascii|ascii-?art|tree)$/iu.test(language)) return false;
+  return /[\u2500-\u259f▲▼◀▶]/u.test(text)
+    || (/\n[^\n]/u.test(text) && /[←↑→↓↔↕]|[-=]>|<[-=]|\+[-=]{2}|^[ \t]*\|/mu.test(text));
+}
+
 function zoomButton(direction: "in" | "out", label: string): string {
   return `<button type="button" data-diagram-zoom="${direction}" aria-label="${label}" title="${label}" hidden>
     <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">

@@ -6,3 +6,28 @@
 }
 @media (max-width: 800px) { :root { --preview-code-size: 13px; } }
 @media (max-width: 600px) { :root { --preview-code-size: 12px; } }
+
+/* Maple Mono CN Regular v7.0-beta36: symbols/Latin and GB2312 level-1 Han.
+   Maple's cells are 0.6em/1.2em. Keep its original size while giving fallback
+   CJK fonts a full 1.2em cell for characters outside the bundled subset. */
+@font-face {
+  font-family: "Maple Mono CN";
+  src: url("../assets/maple-mono-grid.woff2") format("woff2");
+  unicode-range: U+0020-33FF, U+FE10-FFEF, U+1F800-1F8FF;
+  size-adjust: 83.333333%;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Maple Mono CN";
+  src: url("../assets/maple-mono-han.woff2") format("woff2");
+  unicode-range: U+4E00-9FFF;
+  size-adjust: 83.333333%;
+  font-display: swap;
+}
+:is(.markdown-body, .markdown) pre.text-diagram > code {
+  font-family: "Maple Mono CN", var(--preview-code-font);
+  font-size: calc(var(--workspace-code-size, var(--preview-code-size)) * var(--workspace-preview-zoom, 1) * 1.2);
+  line-height: calc(var(--preview-code-row) * var(--workspace-preview-zoom, 1));
+  font-variant-ligatures: none;
+  white-space: pre;
+}

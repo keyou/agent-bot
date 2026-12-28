@@ -8974,14 +8974,16 @@ test("renders chat diagrams inline, preserves source mode through live updates a
   } finally { document.body.replaceChildren(); }
 });
 
-test("numbers chat code blocks while preserving blank lines, highlighted tokens and source text", async () => {
+test("numbers chat code blocks but leaves text diagrams on their original grid", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const text = "const text = `one\ntwo`;\n\nuse(text);\n";
+  const diagram = "  ┌──┐\n  ▼  ▼\n";
   const code = '<pre><code class="language-js"><span class="hljs-keyword">const</span> text = <span class="hljs-string">`one\ntwo`</span>;\n\nuse(text);\n</code></pre>';
   const task = {id:"task-a",title:"Task",status:"ready",project:{name:"project",root:"/project"},workspace};
   const {document} = client(null,"",workspace+"&task=task-a&pane=chat",async url => ({ok:true,json:async () => {
     if (url.pathname === base+"/session") return {csrf:"test-grant"};
-    if (url.pathname === base+"/task") return {task,turns:[{id:"turn",status:"completed",timeline:[],prompt:"Code",answer:{html:code}}]};
+    if (url.pathname === base+"/task") return {task,turns:[{id:"turn",status:"completed",timeline:[],prompt:"Code",
+      answer:{html:code+'<pre class="text-diagram"><code>'+diagram+'</code></pre>'}}]};
     return {groups:[]};
   }}),"/project",undefined,base);
   try {
@@ -8993,6 +8995,9 @@ test("numbers chat code blocks while preserving blank lines, highlighted tokens 
     expect(lines[1]?.querySelector(".hljs-string")?.textContent).toBe("two`");
     expect(lines[2]?.textContent).toBe("");
     expect(block()?.textContent).toBe(text);
+    const chart = document.querySelector(".markdown-body pre.text-diagram code");
+    expect(chart?.textContent).toBe(diagram);
+    expect(chart?.querySelector(".session-code-line")).toBeNull();
   } finally { document.body.replaceChildren(); }
 });
 
