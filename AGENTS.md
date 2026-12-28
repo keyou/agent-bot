@@ -126,6 +126,8 @@ agentbot server restart --reason "brief reason"
 
 ## Configuration
 
+- One Profile directory is one user configuration. Signing in, switching online accounts or signing out must not change the preferences of that Profile. Use separate Profile directories for separate users.
+- Keep Profile preferences in editable YAML, not SQLite. For upgrades, use a versioned, one-time import that preserves explicit YAML values, keeps old data on failure and never falls back to it after success. SQLite is for operational data and migration markers.
 - `~/.agent-bot/config.yaml` is the default user config. `loadConfig()` creates it from the built-in default when no explicit config path is supplied and the file is missing.
 - The first fresh interactive `agentbot init` and every explicit `--reset` ask which detected installed Agents to configure, remove unselected template Agents, and ask for `defaults.agent` only when multiple Agents were selected; normal reruns preserve both settings without prompting.
 - `config.example.yaml` is the checked-in example config. Keep it aligned with the built-in default config in `src/config/loadConfig.ts`.

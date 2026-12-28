@@ -6,7 +6,7 @@
 
 ## 运行架构
 
-**架构约束：AgentBot 的核心能力必须能够脱离飞书独立运行，飞书只是其中一个交互渠道。** 业务状态和生命周期由应用层管理，工作台可独立使用、检查更新、安装和安全重启。未配置飞书、未绑定私聊用户、飞书离线或通知投递失败，都不能阻断这些操作。渠道专属的授权和投递保证仅作用于该渠道。核心流程须覆盖未启用飞书和通知失败的测试场景。
+**架构约束：AgentBot 的核心能力必须能够脱离飞书独立运行，飞书只是其中一个交互渠道。** 业务状态和生命周期由应用层管理，未配置飞书时，无论是否登录，都可直接启动和更新本机工作台。仅已配置飞书且未登录时，普通启动必须先连上飞书。更新和回滚时，原有在线工作台和飞书机器人有一个恢复连接即可。私聊用户和通知投递不是启动或更新条件。渠道专属的授权和投递保证仅作用于该渠道。核心流程须覆盖未启用飞书和通知失败的测试场景。
 
 **工作台只在入口做设备访问授权。** 直连校验真实来源地址和允许列表，在线连接校验账号、设备与 Profile。进入同一设备后，所有有效会话都可操作该设备提供的功能，包括直连设置、软件更新和进度订阅。功能内部不再按回环地址、连接方式或账号做第二次授权。仍需校验会话有效期、请求来源、CSRF、输入和配置版本。
 
@@ -70,7 +70,7 @@ Codex `.env` 优先级最低：Agent 显式 `env` 优先于 Worker 环境（含 
 
 初始化开始阶段，`agentbot init` 会并行检查目前支持的 Codex 和 TraeX CLI，并显示各自已安装的版本。Codex 与最新稳定版 `@openai/codex` 比较，TraeX 与 Alpha 通道比较。未安装或版本较旧的 Agent 会汇总到一个编号列表，并显示准确的安装或升级命令。交互式用户可以输入用逗号或空格分隔的操作编号、输入 `all`，或直接回车跳过维护；所选命令按顺序执行并继承终端输入输出，跳过或失败的操作都会记录结果，初始化继续。非交互式终端只显示供手动执行的命令。使用 `--json` 时，进度与询问写入 stderr，最终 `agents` 数组记录检测和辅助执行结果。Codex 升级会先执行 `codex update`，旧版 updater 失败时回退到当前 npm 包安装命令。
 
-第一次全新交互式 `init` 和每次显式 `--reset` 还会询问群消息响应方式。选择接收所有群消息会写入 `feishu.respondToAllGroupMessages: true`，并把 `im:message.group_msg` 纳入配置审计；选择明确 @ 机器人会写入 `false`，该权限不会出现在授权链接、轮询或缺失功能警告中。第一次非交互式初始化或 reset 默认选择仅 @ 响应。后续初始化保留已有配置，不再询问。
+默认初始化不改变群消息模式。显式接入飞书（`agentbot init --feishu`）时，首次配置或新建机器人会询问群消息响应方式。选择接收所有群消息会写入 `feishu.respondToAllGroupMessages: true`，并把 `im:message.group_msg` 纳入配置审计；选择明确 @ 机器人会写入 `false`，该权限不会出现在授权链接、轮询或缺失功能警告中。非交互式创建机器人时默认选择仅 @ 响应。后续初始化保留已有配置，不再询问。
 
 版本与维护检查完成后，第一次全新交互式 `init` 和每次显式 `--reset` 都会根据实际检测到安装版本的受支持 Agent 生成 Profile 的 Agent 配置；仍未安装的 Codex 或 TraeX 不会进入候选列表。检测到多个 Agent 时，用户可以通过编号或标准名选择一个或多个，输入 `all` 或直接回车选择全部。未选择的 Agent 定义会通过保留注释的 YAML 原子更新从新配置中移除。只选择一个 Agent 时自动将其设为默认值；选择多个时再显示一次默认 Agent 选择，可输入编号或标准名写入 `defaults.agent`。后续升级和同版本刷新直接保留已配置 Agent 列表与默认值，不再显示这两类选择器，已有自定义 Agent 也会保留。第一次非交互式初始化或 reset 会配置所有检测到且已安装的 Agent；模板默认值在所选列表中时继续使用，否则选择第一个检测结果。已有 Profile 没有有效默认值时会失败，并提示在 `config.yaml` 中设置 `defaults.agent`。JSON 输出通过 `configuredAgents` 报告最终列表，在每个受支持 Agent 的检测结果中增加 `configured`，并通过 `defaultAgent.name` 和 `defaultAgent.status`（`selected` 或 `existing`）报告默认值。
 
@@ -80,7 +80,7 @@ Codex `.env` 优先级最低：Agent 显式 `env` 优先于 Worker 环境（含 
 
 `.env` 已存在时，`init` 会追加随包 `.env.example` 中存在、但当前文件缺少的有效赋值。已有值、注释、顺序和换行风格保持不变，注释状态的可选变量不会被自动启用。更新同样通过原子替换写入，并保持幂等。
 
-凭据处理规则：
+仅在 `--feishu` 或 `--reconfigure-feishu` 时进入以下飞书配置流程。凭据处理规则：
 
 - 进程环境变量优先于 `~/.agent-bot/.env`
 - `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 必须同时存在
@@ -112,11 +112,11 @@ https://open.feishu.cn/app/<appId>/auth?q=im%3Amessage.group_msg&op_from=openapi
 
 生成的授权链接不包含 App Secret。
 
-`agentbot --profile <目录> init --reset` 会完整重置显式指定的 Profile。执行前必须先停止该 Profile 的 Server。命令会把当前 `config.yaml`、`.env`、`data/` 和 `logs/` 移入 `<profile>/.reset-backups/` 下唯一的时间戳目录，从随包模板创建干净的新文件和目录，再继续正常初始化。已有重置备份及其他无关文件会保留。备份中可能含有旧 App Secret 和会话数据，应妥善保护 Profile 目录。远端旧飞书应用不会被删除。`--reset --skip-feishu` 可创建干净的 Console-only Profile，`--reset` 不能与 `--reconfigure-feishu` 同时使用。
+`agentbot --profile <目录> init --reset` 会完整重置显式指定的 Profile。执行前必须先停止该 Profile 的 Server。命令会把当前 `config.yaml`、`.env`、`data/` 和 `logs/` 移入 `<profile>/.reset-backups/` 下唯一的时间戳目录，从随包模板创建干净的新文件和目录，再继续正常初始化。已有重置备份及其他无关文件会保留。备份中可能含有旧 App Secret 和会话数据，应妥善保护 Profile 目录。远端旧飞书应用不会被删除。`--reset` 默认只初始化本地工作台，接入飞书需加 `--feishu`，`--reset` 不能与 `--reconfigure-feishu` 同时使用。
 
-初始化成功后，CLI 会先释放初始化锁，再通过与 `agentbot server start` 相同的就绪检查流程启动后台 Supervisor，并等待最多 45 秒，直到 Worker 报告就绪。如果当前 Profile 的服务已经运行，不会创建第二个 Supervisor，而是安排安全重启，在活动任务和最终结果投递完成后加载当前安装的代码及更新后的配置；JSON 结果将其表示为 `server.status: "restart-scheduled"`。`--skip-feishu` 跳过飞书配置，仍会启动本机服务；`--json` 会把结果写入 `server.status`，不会混入非 JSON 文本。
+配置完成后，CLI 先释放初始化锁，再启动 Supervisor，最多等待 90 秒确认本地服务就绪。如果已有服务，则只安排安全重启。已登录时，普通启动和重启在后台连接飞书。未配置飞书时直接启动，无需登录。`--skip-feishu` 兼容默认行为。显式传入 `--feishu` 或 `--reconfigure-feishu` 时，CLI 还必须确认新的 Worker 已连接到指定机器人；未连接时返回失败，只有已登录的 Profile 可以继续使用工作台。
 
-Server 成功启动或安全重启成功安排后，`init` 会直接向 `feishu.userOpenId` 发送 Card 2.0 私聊欢迎卡。无论 CLI 使用什么系统语言，欢迎卡都固定显示中文；卡片会上传随包提供的 `assets/agent-bot-logo.png`，并显示当前安装版本、默认 Agent 和已配置 Agent。如果安全重启仍在等待，卡片会明确说明刷新后的版本将在重启完成后生效，而不会声称新版已经接管。`<profile>/data/initialization.json` 会记录上次成功初始化的包版本，用于区分首次初始化、版本升级和同版本配置刷新。JSON 输出通过 `welcome` 对象报告发送结果。缺少用户 Open ID 或卡片发送失败时会明确警告，但不会撤销已完成的配置，也不会停止已经就绪的 Server；`--skip-feishu` 会记录欢迎卡已跳过。
+只有显式初始化飞书且已连接时才尝试向 `feishu.userOpenId` 发送欢迎卡片。`<profile>/data/initialization.json` 记录已完成初始化的包版本；`--json` 通过 `welcome` 报告投递结果。通知发送失败不影响服务就绪。
 
 `agentbot server autostart enable|status|disable` 管理每个 Profile 独立的操作系统启动项。Windows 会先创建 `ONLOGON` 任务计划；如果系统拒绝创建任务，则自动回退到隐藏窗口启动的当前用户启动文件夹脚本。macOS 写入 `RunAtLoad` LaunchAgent，Linux 启用 systemd 用户单元。启动项通过 `<profile>/autostart/supervisor-bootstrap.mjs` 直接启动 Supervisor；bootstrap 只保存 Node 可执行文件、已安装 Supervisor、Profile、配置文件路径和安全的可执行文件搜索路径，会清除继承的飞书凭据变量，再由目标 Profile 自己的 `.env` 加载密钥。LaunchAgent 的 `KeepAlive` 和 systemd 的 `Restart` 均保持关闭，因为 Worker 恢复已经由 Supervisor 负责，同时必须保证 `server stop` 后直到下次登录或开机前不会被立刻拉起。Linux 的 `--linger` 会执行 `loginctl enable-linger`，让用户单元可在登录前启动；禁用 Agent Bot 自启动时不会关闭这个用户级全局设置。禁用自启动也不会停止当前 Server。状态命令会同时显示操作系统注册/加载状态和 Agent Bot 实际就绪状态。不支持的平台可以查看状态，但不能启用启动项。
 
@@ -147,7 +147,7 @@ macOS LaunchAgent 明确使用 `ProcessType=Standard` 而非 `Background`，避�
 | 图片和群权限                      | 生成并设置群头像            |
 | `card.action.trigger`             | 交互卡片操作                |
 
-可选授权失败时，最终初始化结果会列出受影响功能。重新运行 `agentbot init` 会再次审计。
+可选授权失败时，最终初始化结果会列出受影响功能。重新运行 `agentbot init --feishu` 会再次审计。
 
 ## 配置模型
 
@@ -225,7 +225,7 @@ HTML 文本文件（`.html`、`.htm`，不区分大小写）支持预览与代�
 
 `feishu.respondToOwnerOnly` 默认为 `true`。每条消息的发送者及卡片操作人的 Open ID 都会与 `feishu.userOpenId` 比较；非拥有者输入会在持久化事件、添加 reaction、下载图片、执行命令或启动 Agent 前被忽略。设为 `false` 可允许其他用户。开启后若未配置拥有者 Open ID，所有飞书消息和卡片操作都会被忽略；需先配置 `FEISHU_USER_OPEN_ID`，或临时关闭限制后通过私聊完成补全。
 
-`feishu.respondToAllGroupMessages` 在模板中默认为 `true`，第一次初始化和 `init --reset` 会按用户选择写入实际值。设为 `false` 后，拥有者未 @ 当前机器人的群消息也会被忽略；Worker 启动时会解析机器人的 Open ID，因此 @ 其他成员不会误触发。拥有者私聊不受影响。初始化只在该值为 `true` 时申请接收全部群消息的权限；仅 @ 响应的 Profile 后续改为 `true` 时，需要重新运行 `agentbot init` 补充权限。
+`feishu.respondToAllGroupMessages` 在模板中默认为 `true`，显式创建飞书机器人时 会按用户选择写入实际值。设为 `false` 后，拥有者未 @ 当前机器人的群消息也会被忽略；Worker 启动时会解析机器人的 Open ID，因此 @ 其他成员不会误触发。拥有者私聊不受影响。初始化只在该值为 `true` 时申请接收全部群消息的权限；仅 @ 响应的 Profile 后续改为 `true` 时，需要重新运行 `agentbot init --feishu` 补充权限。
 
 `/mute` 或 `/mute on` 会为当前基础群聊持久化仅 @ 响应模式，`/mute off` 会关闭。群正文及其所有话题共享该状态；静音期间未 @ 当前机器人的消息会在事件去重、reaction、活跃时间、图片下载、命令解析和 Agent 调用之前被忽略。关闭静音的命令本身也必须 @ 机器人。私聊不支持 `/mute`。
 
@@ -248,7 +248,7 @@ HTML 文本文件（`.html`、`.htm`，不区分大小写）支持预览与代�
 
 以 `!` 开头的飞书本地命令会写入 SQLite 文件同级的 `command-jobs/` 目录，并由脱离 Worker 的独立 Runner 进程执行。命令没有运行超时，提交成功后立即释放当前会话消息队列；不同命令可以并发运行。Runner 将状态持久化到任务目录，并把 stdout 和 stderr 数据块按照观察到的到达顺序写入同一个 `output.log`；日志达到 8 MiB 后保留头尾并压缩中间内容。Worker 只轮询这些文件并更新原卡片，重启后通过未完成状态重新接管监控。运行卡片的 `Cancel` 操作写入持久化取消请求，由 Runner 终止命令进程树。该后台模式仅用于飞书 `!` 命令；CLI 的同步 `agentbot task shell` 行为保持不变。
 
-`agentbot server start` 在飞书凭据均未设置时直接启动本地服务，只配置其中一项时会提示配置不完整。两项都已配置时，Worker 最多尝试 3 次连接，每次限时 8 秒，重试间隔依次为 1 秒和 2 秒。首次连接全部失败后，本地服务仍会报告就绪，`agentbot server status --json` 中的 `feishu.state` 为 `failed`。检查网络和日志后，可用 `agentbot server restart` 再次连接。已建立的连接断开后仍由 SDK 自动重连。
+启动时读取当前 Profile 的本地登录凭据，不依赖云端中继的在线状态。未配置飞书时直接启动。已配置飞书且未登录时，必须等飞书连接成功才开放工作台并恢复任务。飞书最多尝试 3 次连接，每次限时 8 秒，重试间隔为 1 秒、2 秒。普通启动全部失败后，未登录的服务停止，已登录的服务在后台继续重试。更新时并行连接工作台与飞书，原有远程入口任一连通即可。回滚时旧版服务不因远程连接失败而退出，会在后台持续重连。
 
 连接成功后，Worker 异步发送启动卡片。每张启动卡片都会显示从已安装包元数据读取的 Agent Bot 版本。每次启动都会向所有已知私聊发送卡片，不受最近活跃时间影响；同时向本次 Worker 启动前 1 分钟内活跃的非话题群聊发送卡片。安全重启后，还会向所有已加入本次重启通知范围的会话发送，不受活跃时间限制；话题路由及其原始消息锚点会完整经过替换 Supervisor，启动卡以回复形式返回原话题，不会在父群创建新的根话题。安全重启进度卡的范围更窄：只有明确触发本次安全重启的会话会收到并持续更新，最近活跃会话不会被自动加入。数据库里尚无符合条件的会话时，启动卡改用 `feishu.userOpenId`，按 `open_id` 私聊发送。不同目标的通知互不影响，发送失败不会延迟服务就绪。如果既没有已知会话，也没有 `feishu.userOpenId`，启动会跳过出站检查并继续；仅当 `respondToOwnerOnly: false` 时，之后收到的第一条私聊消息可以补全用户 Open ID，供后续启动通知和 CLI 建群使用。默认的仅拥有者模式要求先配置拥有者 Open ID。`agentbot console` 是明确的纯本地入口，不需要飞书凭据。
 
@@ -536,7 +536,11 @@ npm Trusted Publisher 配置为：
 
 `agentbot update` 只接受包目录与 `npm root --global` 一致的真实 npm 全局安装。源码 checkout、npm link、使用符号链接的全局包以及其他包管理器布局都会被拒绝。预发布版本默认跟随 npm 的 `alpha` 标签，稳定版默认跟随 `latest`；可用 `--alpha`、`--stable` 或 `--version` 显式选择，降级还必须传入 `--allow-downgrade`。
 
-修改当前安装前，CLI 会下载精确版本的 npm tarball，在当前 Profile 的 `updates` 目录中独立安装候选包，验证包身份以及 CLI 的版本和帮助输出，并同时保存当前包的完整副本与 npm 回滚 tarball。服务运行时会复用安全重启调度，等待活动任务、最终结果投递和静默窗口。随后，复制到安装目录外的独立执行器等待 Worker 和 Supervisor 退出，备份 SQLite 主文件及 WAL/SHM 文件，再安装已经验证的 tarball、复验全局安装，并在启动服务前调用新版本 CLI 的非交互式 `init --skip-feishu --json`。这个步骤会补齐 Profile 文件并刷新受管 Skill，但不会重复启动 Server，也不会在后台等待飞书授权。安装、初始化或启动失败时会恢复数据库并重新安装旧 tarball；如果 npm 回滚仍不能恢复可用服务，则直接从完整包备份启动旧版。`update.log`、`result.json`、包备份和数据库备份都会保留在 Profile 中用于排查。
+下载前先读取目标版本的 `engines.node` 与 `agentbot.requirements`。只对当前 Profile 已配置且新版有最低要求的 Codex、TraeX 并行检测版本（各 60 秒）。版本过旧、命令缺失或检测失败时保留当前服务。安全交接前复核依赖、飞书应用和数据库路径。
+
+通过预检后，CLI 会下载精确版本的 npm tarball，在当前 Profile 的 `updates` 目录中独立安装候选包，验证包身份以及 CLI 的版本和帮助输出，并同时保存当前包的完整副本与 npm 回滚 tarball。服务运行时会复用安全重启调度，等待活动任务、最终结果投递和静默窗口。随后，复制到安装目录外的独立执行器等待 Worker 和 Supervisor 退出，备份 Profile 配置、SQLite 主文件及 WAL/SHM 文件，再安装已经验证的 tarball、复验全局安装，并在启动服务前调用新版本 CLI 的非交互式 `init --skip-feishu --json`。这个步骤会补齐 Profile 文件并刷新受管 Skill，但不会重复启动 Server，也不会在后台等待飞书授权。更新交接时记录工作台端口、监听和访问配置指纹、设备标识指纹和在线状态。服务启动和远程连接各最多等待 90 秒。此前工作台在线或已配置飞书时，原设备在线或原机器人连接成功即可通过，本地监听不能代替远程连接。仅使用本地工作台时检查原地址和访问策略。新版通过验收前不恢复任务。
+
+失败时先恢复配置、数据库和端口记录。优先将完整备份恢复到原安装位置，失败时直接启动独立备份，最后才尝试 npm 回滚包。恢复时核对旧版本和 Supervisor，按相同规则验收入口。存在远程入口时，工作台页面在后台检查；仅有本地入口时，同步检查页面。若超时后仍无远程连接，旧版继续运行，`pendingConnections` 列出未连通的入口。`serviceReady` 不代表所有入口都在线。`update.log`、`result.json`、包备份和数据库备份都会保留在 Profile 中用于排查。
 
 ## 开发与源码安装
 

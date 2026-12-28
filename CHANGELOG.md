@@ -6,6 +6,22 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 中文
+
+- 在工作台选择 Antigravity 等 ACP Agent 新建任务，重启后可继续支持恢复的会话。
+- 更新失败时优先从本机备份恢复旧版，自动重连原来的飞书和工作台。
+- 运行 `agentbot init` 即可使用本机工作台，无需登录或配置飞书。
+- 在头像菜单给设备改名，离线时也能在同一浏览器里认出它。
+- 从在线工作台切回本机时，在新标签页核对设备并恢复任务，原页面保留。
+
+### English
+
+- Chat with Antigravity and other ACP agents in Workspace and continue supported sessions after a restart.
+- Failed updates restore the local backup first and reconnect your existing Lark and Workspace access.
+- Run `agentbot init` to use local Workspace without signing in or setting up Lark.
+- Rename a device from the avatar menu and recognize it in the same browser even when it’s offline.
+- Switch to local access in a new tab that verifies the device before restoring your task, leaving the online tab open.
+
 ## [0.1.29-alpha.12] - 2026-12-27
 
 ### 中文
