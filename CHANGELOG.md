@@ -6,6 +6,16 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 中文
+
+- 使用 OpenCode 等支持分支的 ACP Agent 时，可从最后一轮已完成的回答创建分支，保留原对话。
+- 聊天和预览里的中英文文字图不再错位，手机上也能看清箭头和连线。
+
+### English
+
+- With OpenCode and other ACP agents that support branching, fork the last completed reply without changing the original conversation.
+- Arrows and lines in mixed Chinese and English text diagrams stay aligned in chat and previews, including on phones.
+
 ## [0.1.29-alpha.13] - 2026-12-28
 
 ### 中文
