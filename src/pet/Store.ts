@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
+import { parseDocument, type Document } from "yaml";
 import { z } from "zod";
 import { createYard } from "./Backyard.js";
 import { newWorld } from "./World.js";
@@ -12,11 +14,17 @@ import { recoverActivities } from "./ActivityHistory.js";
 import { preserve } from "./Decor.js";
 import { illustration, illustrationKey, redraw } from "./Illustrations.js";
 import { displayDecorations, workshopTask } from "./Christmas.js";
+import { location } from "./Climate.js";
 
 const strength = z.number().int().min(0).max(150);
 const defaultBackground = 20;
 export const catalogId = z.string().trim().min(1).max(256).regex(/^[^\x00-\x1f\x7f]+$/);
-const fields = z.object({
+const browserPreferences = z.object({
+  mode: z.enum(["quiet", "natural", "lively", "super"]).optional(),
+  alerts: z.boolean().optional(),
+  seasons: z.boolean().optional(),
+}).strict();
+const fields = browserPreferences.extend({
   creations: z.boolean().optional(),
   creation: z.object({ agent: catalogId, model: catalogId.optional() }).strict().nullable().optional(),
   awareness: z.boolean(),
@@ -26,7 +34,7 @@ const fields = z.object({
   showDecorations: z.boolean().optional(),
   weatherStrength: strength,
   backgroundStrength: strength,
-});
+}).strip();
 export const settingsPatch = fields.partial().strict().refine((patch) =>
   Object.values(patch).some((value) => value !== undefined),
 );
@@ -40,6 +48,38 @@ const settings = fields.extend({
   revision: z.number().int().nonnegative().default(0),
 });
 export type Settings = z.infer<typeof settings>;
+const fileSettings = settings.extend({ awareness: z.boolean().default(true), location: location.nullable().optional() }).strict();
+type FileSettings = z.infer<typeof fileSettings>;
+
+function weatherCacheKey(city: FileSettings["location"]) {
+  return city ? createHash("sha256").update(JSON.stringify(city)).digest("hex") : undefined;
+}
+
+function readPreferences(file: string) {
+  const source = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  const document: Document = parseDocument(source);
+  if (document.errors.length) throw new Error("无法解析 kaka.yaml，请检查设置。");
+  const data = document.toJS();
+  if (data == null) document.contents = document.createNode({});
+  const prefs = fileSettings.parse(data ?? {});
+  return { source, document, prefs };
+}
+
+function writePreferences(file: string, current: ReturnType<typeof readPreferences>, patch: Partial<FileSettings>) {
+  const { document, source } = current;
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) document.set(key, value);
+  }
+  fileSettings.parse(document.toJS());
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, document.toString(), { flag: "wx", mode: 0o600, flush: true });
+    if ((fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "") !== source) throw new Error("kaka.yaml 已变化，请重试。");
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
 interface Profile {
   running: ActivityTimer;
   browserZone?: string;
@@ -50,20 +90,24 @@ export class PetStore {
   private readonly db: Database.Database;
   readonly profile: Profile;
   private saved = "";
+  private weatherKey?: string;
+  private importedBrowserPrefs = false;
   private activityCount = 0;
   private readonly drawings = new Map<string, Blueprint>();
-  constructor(directory: string, now: number, private readonly clock: () => number = () => now) {
+  constructor(directory: string, now: number, private readonly clock: () => number = () => now,
+    private readonly preferencesFile = path.join(directory, "kaka.yaml")) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const db = (this.db = new Database(path.join(directory, "pet.sqlite")));
     try {
       const version = db.pragma("user_version", { simple: true });
-      if (typeof version !== "number" || version < 0 || version > 5) throw new Error("不支持的宠物存档版本");
+      if (typeof version !== "number" || version < 0 || version > 6) throw new Error("不支持的宠物存档版本");
       if (version === 0)
         db.exec("CREATE TABLE IF NOT EXISTS profile (id INTEGER PRIMARY KEY, data TEXT NOT NULL)");
       this.saved = (db.prepare("SELECT data FROM profile WHERE id=1").pluck().get() as string) || "";
       if (this.saved) {
         // Retire the old controller without touching historical tables or ordinary Workspace tasks.
-        const { life, prefs, browserZone, running } = JSON.parse(this.saved);
+        const { life, prefs, browserZone, running, weatherKey, importedBrowserPrefs } = JSON.parse(this.saved);
+        this.importedBrowserPrefs = importedBrowserPrefs === true;
         life.yard ??= createYard(now);
         life.world ??= newWorld();
         delete life.world.plan;
@@ -83,22 +127,17 @@ export class PetStore {
         }
         // Old "work" was an interruptible 25-minute shift, not a stocktake.
         if (version < 5 && life.action === "work") life.action = "duty";
-        this.profile = { life, prefs: settings.parse(prefs), browserZone, running: returning ? timer(life, life.at) : running ?? timer(life, now) };
-        // Earlier profiles persisted defaults before the first settings change.
-        const saved = this.profile.prefs;
-        if (saved.revision === 0) {
-          saved.showDecorations = false;
-          if (saved.backgroundStrength === 40 && saved.previousBackgroundStrength === 40) {
-            saved.backgroundStrength = saved.previousBackgroundStrength = defaultBackground;
-          }
-        }
+        if (version < 6 && prefs) this.importPreferences(prefs, life.climate?.location);
+        this.profile = { life, prefs: this.loadPreferences(life, now, weatherKey), browserZone,
+          running: returning ? timer(life, life.at) : running ?? timer(life, now) };
       } else {
         const life = createLife(now, Math.floor(Math.random() * 2 ** 32));
         this.profile = {
           life, running: timer(life, now),
-          prefs: settings.parse({ awareness: true }),
+          prefs: this.loadPreferences(life, now),
         };
       }
+      if (!this.profile.prefs.awareness) this.clearAwareness();
       if (!this.profile.prefs.showDecorations) displayDecorations(this.profile.life, false, now);
       db.transaction(() => {
         db.exec("CREATE TABLE IF NOT EXISTS artwork (id TEXT PRIMARY KEY, data TEXT NOT NULL)");
@@ -118,12 +157,48 @@ export class PetStore {
             UPDATE daily_activities SET untimed = count;
             PRAGMA user_version = 5`);
         }
+        if (version < 6) db.pragma("user_version = 6");
         this.save([], []);
       })();
     } catch (error) {
       db.close();
       throw error;
     }
+  }
+  private importPreferences(legacy: unknown, city?: FileSettings["location"]) {
+    const saved = settings.parse(legacy);
+    // Earlier profiles persisted defaults before the first settings change.
+    if (saved.revision === 0) {
+      saved.showDecorations = false;
+      if (saved.backgroundStrength === 40 && saved.previousBackgroundStrength === 40) {
+        saved.backgroundStrength = saved.previousBackgroundStrength = defaultBackground;
+      }
+    }
+    const current = readPreferences(this.preferencesFile);
+    const patch = Object.fromEntries(Object.entries({ ...saved, location: city })
+      .filter(([key, value]) => value !== undefined && !current.document.has(key)));
+    if (Object.keys(patch).length) writePreferences(this.preferencesFile, current, patch);
+  }
+  private loadPreferences(life: Life, now: number, cachedKey?: string) {
+    const { location: city, ...prefs } = readPreferences(this.preferencesFile).prefs;
+    this.weatherKey = weatherCacheKey(city);
+    const sameCity = this.weatherKey === (cachedKey ?? weatherCacheKey(life.climate?.location));
+    if (city && life.climate && sameCity) life.climate.location = city;
+    else life.climate = city ? { location: city, next: now } : undefined;
+    return prefs;
+  }
+  private clearAwareness() {
+    const { life } = this.profile;
+    life.world.lastSeen = 0;
+    life.world.days = 0;
+    life.world.reunions = 0;
+    delete life.world.lastDay;
+    life.week = [];
+    Object.assign(life.daily, { minutes: 0, chats: 0, late: false, lastMinute: -1 });
+  }
+  saveLocation(city: FileSettings["location"]) {
+    writePreferences(this.preferencesFile, readPreferences(this.preferencesFile), { location: city });
+    this.weatherKey = weatherCacheKey(city);
   }
   private recoverHistory() {
     const { life } = this.profile;
@@ -186,25 +261,24 @@ export class PetStore {
       throw error;
     }
   }
-  updateSettings(patch: z.infer<typeof settingsPatch>) {
-    const current = this.profile.prefs;
-    const next = { ...current, ...patch, revision: current.revision + 1 };
+  updateSettings(patch: z.infer<typeof settingsPatch>, initialize = false) {
+    if (initialize && this.importedBrowserPrefs) return;
+    const file = readPreferences(this.preferencesFile);
+    const { location: _, ...current } = file.prefs;
+    if (initialize) {
+      const legacy = browserPreferences.parse(patch);
+      patch = Object.fromEntries(Object.entries(legacy).filter(([key]) => !file.document.has(key)));
+    }
+    const next = { ...current, ...patch, revision: Math.max(current.revision, this.profile.prefs.revision) + 1 };
     if (next.weatherStrength) next.previousWeatherStrength = next.weatherStrength;
     if (next.backgroundStrength) next.previousBackgroundStrength = next.backgroundStrength;
+    writePreferences(this.preferencesFile, file, { ...patch, revision: next.revision,
+      previousWeatherStrength: next.previousWeatherStrength, previousBackgroundStrength: next.previousBackgroundStrength });
+    if (initialize) this.importedBrowserPrefs = true;
     this.profile.prefs = next;
-    const life = this.profile.life;
-    const before = patch.showDecorations === undefined ? undefined : {
-      decorations: life.decorations && { ...life.decorations }, christmas: life.christmas && { ...life.christmas },
-      action: life.action, until: life.until,
-    };
-    try {
-      if (patch.showDecorations !== undefined) displayDecorations(life, patch.showDecorations, this.clock());
-      this.save();
-    } catch (error) {
-      if (before) Object.assign(life, before);
-      this.profile.prefs = current;
-      throw error;
-    }
+    if (!next.awareness) this.clearAwareness();
+    if (patch.showDecorations !== undefined) displayDecorations(this.profile.life, patch.showDecorations, this.clock());
+    this.save();
   }
   get activityRevision() {
     return this.activityCount;
@@ -217,7 +291,10 @@ export class PetStore {
   }
   save(events: readonly Receipt[] = [], changes: Change[] = [timer(this.profile.life, this.clock())]) {
     const { clock, rows } = measureActivities(this.profile.running, changes, events);
-    const data = JSON.stringify({ ...this.profile, running: clock });
+    const { life, browserZone } = this.profile;
+    const climate = life.climate && { ...life.climate, location: undefined };
+    const data = JSON.stringify({ life: { ...life, climate }, weatherKey: this.weatherKey,
+      importedBrowserPrefs: this.importedBrowserPrefs, browserZone, running: clock });
     if (this.saved === data && !rows.length) return;
     const write = () => this.db.prepare("INSERT OR REPLACE INTO profile VALUES (1,?)").run(data);
     if (rows.length) {

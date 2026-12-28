@@ -58,7 +58,7 @@ function fixture(reduce = false, companion = false) {
     ResizeObserver: class { observe() {} disconnect() {} },
   }) as {
     life:{receive(data:unknown):void;locationChanged():void;next:number;habitat:{backgroundEnabled:boolean;key():void;climb():{steps:{read():Position}[]}|undefined}};
-    prefs:{mode:string};explore():void;play(name:string,duration:number):void;
+    prefs:{mode:string};syncEffects(prefs:object):void;explore():void;play(name:string,duration:number):void;
     tick(t:number):void; dispose():void; setHome(el:Element|null,sending?:boolean):void;
     activity(data:{type:string;id:string;title:string}):void; settings():void; closeMenu():void;
     route?:{sending:boolean}; action?:{name:string};
@@ -754,6 +754,27 @@ test("装修沿用圣诞奇遇的三灯短弧和错峰光晕，续装不挪灯�
     sky.aurora(3);
     expect(dot.mock.calls).toEqual(original);
   }finally{pet.dispose();}
+});
+
+test("活跃程度和任务提醒按顺序保存到 Profile，接收其他窗口修改",async()=>{
+  const {pet,session,click,store}=fixture(false,true);
+  try {
+    await Promise.resolve();
+    let prefs={revision:1,mode:"natural",alerts:true};
+    pet.syncEffects(prefs);
+    session.fetch!.mockImplementation(async(...args:unknown[])=>{
+      const {body}=args[1] as {body:{op:string;prefs:object}};
+      if(body.op!=="save") return {};
+      prefs={...prefs,...body.prefs,revision:prefs.revision+1};
+      return {prefs};
+    });
+    pet.settings();click("超级活跃");
+    pet.settings();click("任务提醒");
+    await vi.waitFor(()=>expect(prefs).toMatchObject({mode:"super",alerts:false}));
+    expect(store.has("agentbot-workspace-pet")).toBe(false);
+    pet.syncEffects({...prefs,revision:4,mode:"quiet",alerts:true});
+    expect(pet.prefs).toMatchObject({mode:"quiet",alerts:true});
+  } finally {pet.dispose()}
 });
 
 test("显示设置独立控制各层显示，跨页面同步且恢复原作品和效果强度",async()=>{

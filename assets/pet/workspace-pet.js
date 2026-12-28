@@ -21,6 +21,7 @@
     approval_requested:['需要您确认','ask','#ffbc3d'],
   };
   const settingsKey = 'agentbot-workspace-pet';
+  const activityDefaults = {mode:'natural',alerts:true,seasons:true};
   const effects = {
     pieces: {name:'咔咔的作品',key:'hidePieces',initial:false,inverted:true},
     pet: {name:'咔咔',key:'hidePet',initial:false,inverted:true},
@@ -41,7 +42,8 @@
       this.app=session.app;
       this.save=save;
       this.read=read;
-      this.prefs={mode:'natural',alerts:true,...read(settingsKey,{})};
+      const previous=read(settingsKey,{}) ?? {};
+      this.prefs={...activityDefaults,...previous};
       this.effectValues={};
       this.effectWrites=new Map();
       this.effectInputs=new Map();
@@ -195,7 +197,14 @@
         this.invalidate();
       });
       this.observe();
-      if (window.AgentBotPetLife && session.fetch) this.life=new window.AgentBotPetLife(this);
+      if (window.AgentBotPetLife && session.fetch) {
+        this.life=new window.AgentBotPetLife(this);
+        const legacy={};
+        if (['quiet','natural','lively','super'].includes(previous.mode)) legacy.mode=previous.mode;
+        if (typeof previous.alerts==='boolean') legacy.alerts=previous.alerts;
+        if (typeof previous.seasons==='boolean') legacy.seasons=previous.seasons;
+        if (Object.keys(legacy).length) this.saveActivity(legacy,true);
+      }
       this.resume();
     }
     get hidden() { return this.effectValues.hidePet; }
@@ -975,12 +984,36 @@
     }
     syncEffects(prefs) {
       if (prefs?.revision>this.savedEffects.revision) this.savedEffects={...this.savedEffects,...prefs};
+      if (!this.activityWrite && this.savedEffects.revision>=0) {
+        const before=this.prefs.mode;
+        for (const [key,value] of Object.entries(activityDefaults)) this.prefs[key]=this.savedEffects[key] ?? value;
+        if (before!==this.prefs.mode) this.resume();
+      }
       for (const [kind,{key,last}] of Object.entries(effects)) {
         if (this.effectWrites.has(kind) || this.effectInputs.get(kind)?.isConnected) continue;
         if (last) this.effectValues[last]=this.savedEffects[last];
         const value=this.savedEffects[key];
         if (value!==this.effectValues[key]) this.applyEffect(kind,value);
       }
+    }
+    saveActivity(prefs,initialize=false) {
+      const write=this.activityWrite=Promise.resolve(this.activityWrite).then(async()=>{
+        if (this.abort.signal.aborted) return;
+        try {
+          const data=await this.life.request({op:'save',prefs,initialize});
+          if (!data?.prefs || this.abort.signal.aborted) return;
+          if (initialize) this.save(settingsKey,{until:this.prefs.until});
+          this.syncEffects(data.prefs);
+        } catch {
+          if (this.abort.signal.aborted) return;
+          this.notices.set(null,{title:'咔咔设置保存失败，请重试',label:'',lamp:'#f5bb64'});
+          this.showNotices();
+        }
+      }).finally(()=>{
+        if (this.activityWrite!==write || this.abort.signal.aborted) return;
+        this.activityWrite=undefined;
+        this.syncEffects();
+      });
     }
     saveEffect(kind) {
       this.effectInputs.delete(kind);
@@ -1115,7 +1148,13 @@
         };
         return details;
       };
-      const change=values=>{Object.assign(this.prefs,values);this.save(settingsKey,this.prefs);this.resume();};
+      const change=values=>{
+        Object.assign(this.prefs,values);
+        if (!this.life) this.save(settingsKey,this.prefs);
+        else if ('until' in values) this.save(settingsKey,{until:values.until});
+        else this.saveActivity(values);
+        this.resume();
+      };
       const available=!this.paused && !this.hidden && !this.reduced.matches;
       const header=make('header','pet-status');
       if (this.headerButton) {

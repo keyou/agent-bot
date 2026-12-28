@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { parse } from "yaml";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { advance, collect, describe, createLife, minute, interact } from "../../src/pet/Life.js";
@@ -68,9 +69,10 @@ test("升级旧存档仅保留本地设置，保留材料和作物，停用旧�
     }
     const fresh = new Database(file);
     try {
-      expect(fresh.pragma("user_version", { simple: true })).toBe(5);
+      expect(fresh.pragma("user_version", { simple: true })).toBe(6);
       const record = JSON.parse(fresh.prepare("SELECT data FROM profile").pluck().get() as string);
-      expect(record.prefs).toEqual({
+      expect(record).not.toHaveProperty("prefs");
+      expect(parse(readFileSync(join(dir, "kaka.yaml"), "utf8"))).toEqual({
         awareness: false, showRoutes: false, showDecorations: false, weatherStrength: 40, backgroundStrength: 20,
         previousWeatherStrength: 40, previousBackgroundStrength: 20, revision: 0,
       });
@@ -81,6 +83,41 @@ test("升级旧存档仅保留本地设置，保留材料和作物，停用旧�
       fresh.close();
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+test("kaka 偏好迁移失败保留旧存档，迁移只补齐一次，不覆盖 YAML", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kaka-yaml-"));
+  const file = join(dir, "kaka.yaml");
+  const db = new Database(join(dir, "pet.sqlite"));
+  try {
+    db.exec("CREATE TABLE profile (id INTEGER PRIMARY KEY, data TEXT NOT NULL); PRAGMA user_version=2;");
+    const prefs = { awareness: true, hidePet: true, showRoutes: true };
+    db.prepare("INSERT INTO profile VALUES (1,?)").run(JSON.stringify({ life:createLife(now, 1), prefs }));
+    const saved = () => JSON.parse(db.prepare("SELECT data FROM profile").pluck().get() as string);
+    writeFileSync(file, "hidePet: [");
+    expect(() => new PetStore(dir, now)).toThrow();
+    expect(saved().prefs).toEqual(prefs);
+    expect(db.pragma("user_version", { simple: true })).toBe(2);
+    writeFileSync(file, "# Preserve this\nhidePet: false\nmode: quiet\n");
+    const store = new PetStore(dir, now);
+    try {
+      expect(store.profile.prefs).toMatchObject({ hidePet:false, showRoutes:true });
+      store.updateSettings({ mode:"super", alerts:false, seasons:false }, true);
+      expect(store.profile.prefs).toMatchObject({ mode:"quiet", alerts:false, seasons:false });
+      store.updateSettings({ weatherStrength: 70 });
+      expect(readFileSync(file, "utf8")).toContain("# Preserve this");
+      expect(saved()).not.toHaveProperty("prefs");
+    } finally { store.close(); }
+    writeFileSync(file, "weatherStrength: 15\n");
+    const reopened = new PetStore(dir, now);
+    try {
+      reopened.updateSettings({ alerts:false }, true);
+      expect(reopened.profile.prefs).toMatchObject({ weatherStrength:15, showRoutes:false });
+      expect(readFileSync(file, "utf8")).toBe("weatherStrength: 15\n");
+    } finally { reopened.close(); }
+  } finally {
+    db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -76,7 +76,7 @@ const command = z.discriminatedUnion("op", [
   z.object({ op: z.literal("models"), agent: catalogId }),
   z.object({ op: z.literal("collect"), action: z.enum(["digits", "icons"]), until: z.number().int() }),
   z.object({ op: z.literal("care"), action: z.enum(["feed", "walk", "pat", "rest", "water"]) }),
-  z.object({ op: z.literal("save"), prefs: settingsPatch }),
+  z.object({ op: z.literal("save"), prefs: settingsPatch, initialize: z.boolean().optional() }),
 ]);
 export class PetError extends Error {}
 export class Companion {
@@ -92,8 +92,9 @@ export class Companion {
     private clock = Date.now,
     weatherSource: WeatherSource = openMeteo,
     artists?: readonly Artist[],
+    preferencesFile?: string,
   ) {
-    this.store = new PetStore(directory, clock(), clock);
+    this.store = new PetStore(directory, clock(), clock, preferencesFile);
     this.feed = new WeatherFeed(weatherSource, clock);
     this.atelier = new Atelier(this.store, clock, artists);
   }
@@ -270,6 +271,7 @@ export class Companion {
       this.residentPage = page;
     }
     if (cmd.op === "climate") {
+      this.store.saveLocation(cmd.location);
       this.feed.cancel();
       life.climate = cmd.location ? { location: cmd.location, next: now } : undefined;
       this.setZone();
@@ -421,15 +423,7 @@ export class Companion {
         break;
       }
       case "save": {
-        if (cmd.prefs.awareness === false) {
-          life.world.lastSeen = 0;
-          life.world.days = 0;
-          life.world.reunions = 0;
-          delete life.world.lastDay;
-          life.week = [];
-          Object.assign(life.daily, { minutes: 0, chats: 0, late: false, lastMinute: -1 });
-        }
-        this.store.updateSettings(cmd.prefs);
+        this.store.updateSettings(cmd.prefs, cmd.initialize);
         if (cmd.prefs.creations === false) this.atelier.cancel();
         break;
       }
