@@ -7,7 +7,7 @@ import path from "node:path";
 import { ApprovalService } from "../application/ApprovalService.js";
 import type { Logger } from "pino";
 import { createProjectlessWorkspace, detectProjectlessWorkspace } from "../codex/ProjectlessWorkspace.js";
-import { inheritTaskProjects, taskWorkspaceRoots } from "./TaskMetadata.js";
+import { inheritTaskProjects, saveAdditionalProjects, taskWorkspaceRoots } from "./TaskMetadata.js";
 import { CodexVersionError } from "../codex/CodexVersion.js";
 import { assertProviderSettingsApplied, ProviderSwitchError } from "../codex/ProviderSwitch.js";
 import {
@@ -2042,6 +2042,20 @@ export class ProxySessionController {
       ));
   }
 
+  controlWorkspaceCapabilities(task: SessionRecord) {
+    if (!Object.hasOwn(this.config.agents, task.agentName)) return;
+    const runtime = this.runtimes.forAgent(task.agentName);
+    if (task.runtimeKind && task.runtimeKind !== runtime.kind) return;
+    const capabilities = agentCapabilities(runtime, task.localSessionId);
+    // Keep the affordance after a restart without launching an agent to render history.
+    // Actual requests always re-negotiate before creating a branch.
+    if (capabilities.forkLatestOnly && !capabilities.fork && task.remoteSessionId && !runtime.getProcessInfo?.().pid
+      && this.store.getTaskMetadata(task.localSessionId, "capabilities", "fork") === task.remoteSessionId) {
+      return { ...capabilities, fork: true };
+    }
+    return capabilities;
+  }
+
   controlWorkspaceAgents() {
     const agents = Object.entries(this.config.agents).flatMap(([name, agent]) => {
       const capabilities = agentCapabilities(this.runtimes.forAgent(name));
@@ -2194,8 +2208,8 @@ export class ProxySessionController {
 
   async controlForkWorkspaceTask(localSessionId: string, turnId: string): Promise<SessionRecord> {
     const source = this.requireControlSession(localSessionId);
-    const plan = this.prepareForkSessionFromTurn(source, turnId, undefined, "当前任务");
-    const origin = this.store.getTurnRuntimeOrigin(turnId);
+    const plan = await this.prepareForkSessionFromTurn(source, turnId, undefined, "当前任务");
+    const origin = agentCapabilities(plan.runtime, localSessionId).forkLatestOnly ? undefined : this.store.getTurnRuntimeOrigin(turnId);
     if (origin?.agentName === source.agentName) plan.remoteSessionId = origin.remoteSessionId;
     return (await this.forkSessionIntoContext(undefined, plan)).record;
   }
@@ -2241,6 +2255,12 @@ export class ProxySessionController {
 
   async controlForkWorkspaceChat(task: SessionRecord): Promise<SessionRecord> {
     const runtime = this.runtimes.forAgent(task.agentName);
+    if (agentCapabilities(runtime, task.localSessionId).forkLatestOnly) {
+      const source = this.requireControlSession(task.localSessionId);
+      const head = this.store.workspaceTurnHead(source);
+      if (!head) throw new Error("请先完成至少一轮对话。");
+      return this.controlForkWorkspaceTask(source.localSessionId, head);
+    }
     if (!task.remoteSessionId || task.status === "closed" || !supportsWorkspaceChat(runtime)
       || !runtime.forkSession || !runtime.readRemoteForkSource) throw new Error("当前会话不支持创建分支。");
     // The other client may have completed more turns than our local history knows about.
@@ -4506,82 +4526,13 @@ export class ProxySessionController {
   }
 
   private async forkThreadSession(message: IncomingMessage): Promise<void> {
-    const { anchor, source, snapshot } = this.resolveThreadForkAnchor(message);
-    const agent = this.ensureAgent(source.agentName);
-    const runtime = this.runtimes.forAgent(source.agentName);
-    if (runtime.kind !== "codex" || !runtime.forkSession) {
-      throw new Error("当前 App Server Agent 不支持 fork 任务。");
-    }
-
+    const { anchor, source } = this.resolveThreadForkAnchor(message);
+    this.ensureAgent(source.agentName);
+    const plan = await this.prepareForkSessionFromTurn(source, anchor.turnId, undefined, "话题来源任务");
     const context = this.store.getOrCreateUserContext(message.contextKey, source.agentName);
     if (context.currentSessionId && this.store.getSession(context.currentSessionId)) return;
-
-    const forkTitle = this.store.nextForkTitle(source.title);
-    const localSessionId = createId("sess");
-    const record = this.store.createSession({
-      localSessionId,
-      contextKey: message.contextKey,
-      agentName: source.agentName,
-      cwd: source.cwd,
-      status: "starting",
-    });
-    this.store.updateRuntimeSession(localSessionId, {
-      runtimeKind: "codex",
-      title: forkTitle,
-      modelProvider: source.modelProvider,
-      model: source.model,
-      modelBackendVariant: source.modelBackendVariant,
-      reasoningEffort: source.reasoningEffort,
-      permissionMode: source.permissionMode ?? "auto",
-    });
-    this.store.setCurrentSession(message.contextKey, localSessionId);
-    this.outbound.registerSession(
-      localSessionId,
-      message.contextKey,
-      forkTitle,
-      source.cwd,
-      this.agentLabel(source.agentName),
-      source.model,
-      source.modelProvider,
-      source.reasoningEffort,
-    );
-
-    try {
-      const forked = await runtime.forkSession({
-        localSessionId,
-        remoteSessionId: source.remoteSessionId!,
-        lastTurnId: anchor.turnId,
-        agentName: source.agentName,
-        cwd: source.cwd,
-        ...inheritTaskProjects(this.store, source, record),
-        title: forkTitle,
-        modelProvider: source.modelProvider,
-        model: source.model,
-        modelBackendVariant: source.modelBackendVariant,
-        reasoningEffort: source.reasoningEffort,
-        permissionMode: source.permissionMode ?? "auto",
-      });
-      this.persistRuntimeSession(record, forked, "ready");
-      this.store.updateRuntimeSession(localSessionId, {
-        lastTurnId: anchor.turnId,
-        lastTurnStatus: forkedTurnStatus(snapshot?.status),
-      });
-      this.bindInitialInboundSession(message.messageId, localSessionId, this.store.executionGeneration(localSessionId));
-      this.store.audit(message.contextKey, "thread_forked", {
-        threadId: message.threadId,
-        sourceMessageId: message.rootMessageId ?? message.parentMessageId,
-        sourceLocalSessionId: source.localSessionId,
-        sourceRemoteSessionId: source.remoteSessionId,
-        sourceTurnId: anchor.turnId,
-        forkedLocalSessionId: localSessionId,
-        forkedRemoteSessionId: forked.remoteSessionId,
-      });
-    } catch (error) {
-      this.store.updateSession(localSessionId, { status: "failed" });
-      this.store.setCurrentSession(message.contextKey, undefined);
-      this.outbound.unregisterSession(localSessionId);
-      throw error;
-    }
+    const { record } = await this.forkSessionIntoContext(message.contextKey, plan, message);
+    this.bindInitialInboundSession(message.messageId, record.localSessionId, this.store.executionGeneration(record.localSessionId));
   }
 
   private resolveThreadForkAnchor(message: IncomingMessage, includeSnapshot = true): ResolvedThreadForkAnchor {
@@ -4592,14 +4543,14 @@ export class ProxySessionController {
       .map((messageId) => this.store.findTurnAnchorByMessageId(messageId))
       .find((candidate) => candidate !== undefined);
     if (!anchor) {
-      throw new Error("无法确定这个话题对应的 App Server 轮次，因此没有创建分支任务。请从该轮的用户消息、思考卡片或最终回答创建话题。");
+      throw new Error("无法确定这个话题对应的轮次，因此没有创建分支任务。请从该轮的用户消息、思考卡片或最终回答创建话题。");
     }
 
     const source = anchor.contextKey
       ? this.store.getSessionForContext(anchor.localSessionId, anchor.contextKey)
       : this.store.getSession(anchor.localSessionId);
-    if (!source || !source.remoteSessionId || !this.isCodexSession(source)) {
-      throw new Error("这个话题的来源不是可 fork 的 App Server 任务。");
+    if (!source?.remoteSessionId) {
+      throw new Error("这个话题的来源没有可供创建分支的会话。");
     }
     if (baseChatContextKey(anchor.contextKey ?? source.contextKey) !== `chat_id:${message.chatId}`) {
       throw new Error("话题来源任务不属于当前会话，已拒绝创建分支。");
@@ -4609,7 +4560,7 @@ export class ProxySessionController {
     const status = includeSnapshot ? snapshot?.status : this.store.getTurnPromptSummary(anchor.turnId)?.status;
     if (isTurnStillRunning(status)
       || (source.lastTurnId === anchor.turnId && source.lastTurnStatus === "running")) {
-      throw new Error("话题对应的轮次仍在执行，App Server 暂时不能从这一轮 fork。请等待该轮完成后再在话题中发送消息。");
+      throw new Error("话题对应的轮次仍在执行，暂时不能从这一轮 fork。请等待该轮完成后再在话题中发送消息。");
     }
 
     return { anchor, source, snapshot };
@@ -4651,8 +4602,8 @@ export class ProxySessionController {
       source = global ? { ...global, contextKey } : undefined;
     }
 
-    if (source && (!source.remoteSessionId || !this.isCodexSession(source))) {
-      throw new Error(`${sourceLabel}不是可 fork 的 App Server 任务。`);
+    if (source && !source.remoteSessionId) {
+      throw new Error(`${sourceLabel}还没有可供创建分支的会话。`);
     }
 
     let runtime: AgentRuntime;
@@ -4661,6 +4612,11 @@ export class ProxySessionController {
     if (source) {
       agentName = source.agentName;
       runtime = this.runtimes.forAgent(agentName);
+      if (agentCapabilities(runtime, source.localSessionId).forkLatestOnly) {
+        const head = this.store.workspaceTurnHead(source);
+        if (!head) throw new Error("请先完成至少一轮对话。");
+        return this.prepareForkSessionFromTurn(source, head, requestedTitle, sourceLabel);
+      }
     } else {
       if (!taskId) throw new Error("缺少要 fork 的 App Server 任务 ID。");
       const resolved = await this.resolveRemoteCodexSession(taskId, { forFork: true });
@@ -4668,8 +4624,9 @@ export class ProxySessionController {
       runtime = resolved.runtime;
       remote = resolved.remote;
     }
-    if (runtime.kind !== "codex" || !runtime.forkSession) {
-      throw new Error("当前 App Server Agent 不支持 fork 任务。");
+    if (!agentCapabilities(runtime, source?.localSessionId).fork || !runtime.forkSession
+      || (source?.runtimeKind && source.runtimeKind !== runtime.kind)) {
+      throw new Error("当前 Agent 不支持创建分支。");
     }
 
     const remoteSessionId = source?.remoteSessionId ?? remote?.id ?? taskId;
@@ -4794,7 +4751,7 @@ export class ProxySessionController {
       : undefined;
     if (topicSession && topicTurnId) {
       return {
-        plan: this.prepareForkSessionFromTurn(
+        plan: await this.prepareForkSessionFromTurn(
           topicSession,
           topicTurnId,
           requestedTitle,
@@ -4805,7 +4762,7 @@ export class ProxySessionController {
     }
 
     return {
-      plan: this.prepareForkSessionFromTurn(
+      plan: await this.prepareForkSessionFromTurn(
         resolved.source,
         resolved.anchor.turnId,
         requestedTitle,
@@ -4815,19 +4772,41 @@ export class ProxySessionController {
     };
   }
 
-  private prepareForkSessionFromTurn(
+  private async requireForkRuntime(source: SessionRecord, turnId: string): Promise<AgentRuntime> {
+    const runtime = this.runtimes.forAgent(source.agentName);
+    if (!runtime.forkSession || (source.runtimeKind && source.runtimeKind !== runtime.kind)) {
+      throw new Error("当前 Agent 不支持创建分支。");
+    }
+    if (runtime.prepareFork && source.remoteSessionId) {
+      if (agentCapabilities(runtime, source.localSessionId).forkLatestOnly) this.checkLatestForkPoint(runtime, source, turnId);
+      await runtime.prepareFork(source.remoteSessionId);
+    }
+    const capabilities = agentCapabilities(runtime, source.localSessionId);
+    if (!capabilities.fork) throw new Error("当前 Agent 不支持创建分支。");
+    return runtime;
+  }
+
+  private checkLatestForkPoint(runtime: AgentRuntime, source: SessionRecord, turnId: string): void {
+    const current = this.store.getSession(source.localSessionId);
+    if (!current || current.status === "closed" || current.remoteSessionId !== source.remoteSessionId) {
+      throw new Error("来源会话已变化，请刷新后重试。");
+    }
+    if (current.status === "running" || current.status === "starting" || runtime.getSession(source.localSessionId)?.activeTurnId) {
+      throw new Error("请等待当前轮次完成后再创建分支。");
+    }
+    if (this.store.workspaceTurnHead(current) !== turnId || this.store.getTurnPromptSummary(turnId)?.status !== "completed") {
+      throw new Error("当前 Agent 只能在最后一轮成功完成后，从该轮创建分支。");
+    }
+  }
+
+  private async prepareForkSessionFromTurn(
     source: SessionRecord,
     lastTurnId: string,
     requestedTitle: string | undefined,
     sourceLabel: string,
-  ): ForkSessionPlan {
-    if (!source.remoteSessionId || !this.isCodexSession(source)) {
-      throw new Error(`${sourceLabel}不是可 fork 的 App Server 任务。`);
-    }
-    const runtime = this.runtimes.forAgent(source.agentName);
-    if (runtime.kind !== "codex" || !runtime.forkSession) {
-      throw new Error("当前 App Server Agent 不支持 fork 任务。");
-    }
+  ): Promise<ForkSessionPlan> {
+    if (!source.remoteSessionId) throw new Error(`${sourceLabel}还没有可供创建分支的会话。`);
+    const runtime = await this.requireForkRuntime(source, lastTurnId);
 
     const snapshot = turnViewSnapshot(this.store.getTurnSnapshot(lastTurnId));
     if (isTurnStillRunning(snapshot?.status)) {
@@ -4874,18 +4853,22 @@ export class ProxySessionController {
   private async forkSessionIntoContext(
     destinationContextKey: string | undefined,
     plan: ForkSessionPlan,
+    thread?: IncomingMessage,
   ): Promise<ForkSessionResult> {
+    if (plan.source && agentCapabilities(plan.runtime, plan.source.localSessionId).forkLatestOnly) {
+      this.checkLatestForkPoint(plan.runtime, plan.source, plan.lastTurnId);
+    }
     const localSessionId = createId("sess");
     const contextKey = destinationContextKey ?? workspaceContextKey(localSessionId);
-    const record = this.store.createSession({
+    // Do not publish a local task until the agent confirms a distinct branch.
+    const roots = plan.source?.cwd === plan.cwd ? taskWorkspaceRoots(this.store, plan.source) : {};
+    const forked = await plan.runtime.forkSession!({
       localSessionId,
-      contextKey,
+      remoteSessionId: plan.remoteSessionId,
+      lastTurnId: plan.lastTurnId,
       agentName: plan.agentName,
       cwd: plan.cwd,
-      status: "starting",
-    });
-    this.store.updateRuntimeSession(localSessionId, {
-      runtimeKind: "codex",
+      ...roots,
       title: plan.forkTitle,
       modelProvider: plan.modelProvider,
       model: plan.model,
@@ -4893,22 +4876,16 @@ export class ProxySessionController {
       reasoningEffort: plan.reasoningEffort,
       permissionMode: plan.permissionMode,
     });
+    const record = this.store.createSession({
+      localSessionId,
+      contextKey,
+      agentName: plan.agentName,
+      cwd: plan.cwd,
+      status: "starting",
+    });
 
     try {
-      const forked = await plan.runtime.forkSession!({
-        localSessionId,
-        remoteSessionId: plan.remoteSessionId,
-        lastTurnId: plan.lastTurnId,
-        agentName: plan.agentName,
-        cwd: plan.cwd,
-        ...inheritTaskProjects(this.store, plan.source, record),
-        title: plan.forkTitle,
-        modelProvider: plan.modelProvider,
-        model: plan.model,
-        modelBackendVariant: plan.modelBackendVariant,
-        reasoningEffort: plan.reasoningEffort,
-        permissionMode: plan.permissionMode,
-      });
+      if (roots.runtimeWorkspaceRoots) saveAdditionalProjects(this.store, localSessionId, roots.runtimeWorkspaceRoots.slice(1));
       this.persistRuntimeSession(record, forked, "ready");
       this.store.updateRuntimeSession(localSessionId, {
         lastTurnId: plan.lastTurnId,
@@ -4924,7 +4901,9 @@ export class ProxySessionController {
         forked.modelProvider ?? plan.modelProvider,
         forked.reasoningEffort ?? plan.reasoningEffort,
       );
-      this.store.audit(contextKey, "session_forked", {
+      this.store.audit(contextKey, thread ? "thread_forked" : "session_forked", {
+        threadId: thread?.threadId,
+        sourceMessageId: thread?.rootMessageId ?? thread?.parentMessageId,
         sourceLocalSessionId: plan.source?.localSessionId,
         sourceRemoteSessionId: plan.remoteSessionId,
         sourceTurnId: plan.lastTurnId,
@@ -6229,6 +6208,12 @@ export class ProxySessionController {
       acpSessionId: session.runtimeKind === "acp" ? session.remoteSessionId : undefined,
       status,
     });
+    if (session.runtimeKind === "acp") {
+      const capabilities = agentCapabilities(this.runtimes.forAgent(session.agentName), record.localSessionId);
+      if (capabilities.fork && session.remoteSessionId) {
+        this.store.setTaskMetadata(record.localSessionId, "capabilities", "fork", session.remoteSessionId);
+      } else this.store.removeTaskMetadata(record.localSessionId, "capabilities", "fork");
+    }
   }
 
   private resumeTurnDelivery(sessionId: string, contextKey: string, turnId: string): Promise<void> {

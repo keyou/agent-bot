@@ -10,6 +10,7 @@ import type {
   AgentProcessInfo,
   ApprovalDecision,
   CreateRuntimeSessionInput,
+  ForkRuntimeSessionInput,
   ModelOption,
   PermissionMode,
   ResumeRuntimeSessionInput,
@@ -44,6 +45,8 @@ export class AcpRuntimeAdapter implements AgentRuntime {
     const options = localSessionId && this.sessions.has(localSessionId) ? this.settings(localSessionId) : undefined;
     return {
       ...basicCapabilities,
+      fork: Boolean(features?.fork),
+      forkLatestOnly: true,
       resumeSession: Boolean(features?.resume || features?.load),
       imageInput: Boolean(features?.image),
       modelSelection: Boolean(options?.model),
@@ -68,13 +71,21 @@ export class AcpRuntimeAdapter implements AgentRuntime {
   }
 
   async resumeSession(input: ResumeRuntimeSessionInput): Promise<RuntimeSession> {
-    return this.openSession(input, input.remoteSessionId);
+    return this.openSession(input, { remoteSessionId: input.remoteSessionId });
   }
 
-  private async openSession(input: CreateRuntimeSessionInput, remoteSessionId?: string): Promise<RuntimeSession> {
+  prepareFork(remoteSessionId: string): Promise<void> {
+    return this.acp.prepareFork(remoteSessionId);
+  }
+
+  async forkSession(input: ForkRuntimeSessionInput): Promise<RuntimeSession> {
+    return this.openSession(input, { forkFrom: input.remoteSessionId });
+  }
+
+  private async openSession(input: CreateRuntimeSessionInput, source?: { remoteSessionId: string } | { forkFrom: string }): Promise<RuntimeSession> {
     const created = await this.acp.create({
       localSessionId: input.localSessionId,
-      remoteSessionId,
+      ...source,
       additionalDirectories: input.runtimeWorkspaceRoots?.slice(1),
       onDisconnect: () => {
         this.sessions.delete(input.localSessionId);

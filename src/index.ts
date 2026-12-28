@@ -1,4 +1,3 @@
-import { agentCapabilities } from "./runtime/AgentCapabilities.js";
 import { TurnStateService } from "./application/TurnStateService.js";
 import type { ConnectorLifecycle } from "./application/ConnectorLifecycle.js";
 import { DeviceConnection } from "./connection/DeviceConnection.js";
@@ -451,12 +450,7 @@ async function startWorkspace(): Promise<void> {
     store, controller, logger, temporary: temporaryWorkspace,
     searchIndexPath: store.inMemory ? ":memory:" : config.storage.sqlitePath + ".search.sqlite",
     isAcp: name => config.agents[name]?.kind === "acp",
-    capabilities: task => {
-      if (!Object.hasOwn(config.agents, task.agentName)) return;
-      const runtime = runtimes.forAgent(task.agentName);
-      if (task.runtimeKind && task.runtimeKind !== runtime.kind) return;
-      return agentCapabilities(runtime, task.localSessionId);
-    },
+    capabilities: task => controller.controlWorkspaceCapabilities(task),
     appServers: new Map(runtimes.entries("codex")),
     pet: workspacePet(config, logger, runtimes),
     getFeishuGroupName: feishuOutbound ? (chatId) => feishuOutbound.getGroupName(chatId) : undefined,

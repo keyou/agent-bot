@@ -368,6 +368,8 @@ export interface AgentRuntime {
   // Hydrate the saved same-thread snapshot without contacting the old Provider.
   // The runtime must verify a resume before any subsequent turn or remote operation.
   prepareSessionForSettings?(input: ResumeRuntimeSessionInput): Promise<RuntimeSession>;
+  /** Negotiate missing capabilities only for an explicit fork request. */
+  prepareFork?(remoteSessionId: string): Promise<void>;
   forkSession?(input: ForkRuntimeSessionInput): Promise<RuntimeSession>;
   /** Keep the prefix through lastTurnId (null for an empty thread). Only unsupported runtimes return undefined. */
   revertSession?(input: RevertRuntimeSessionInput): Promise<RuntimeSession | undefined>;

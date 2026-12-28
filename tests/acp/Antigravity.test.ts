@@ -26,7 +26,12 @@ function fixture(agentCapabilities: object = features) {
       protocolVersion: 1, agentCapabilities, authMethods: [{ id: "google" }, { id: "gemini" }],
     }),
   });
-  const processManager = { get: vi.fn(), start: () => ({ connection }) } as unknown as AcpProcessManager;
+  let running = false;
+  const managed = { connection };
+  const processManager = {
+    get: () => running ? managed : undefined,
+    start: () => { running = true; return managed; },
+  } as unknown as AcpProcessManager;
   const manager = new AcpSessionManager("antigravity", antigravityAgent, processManager, { debug: vi.fn() } as unknown as Logger);
   const runtime = new AcpRuntimeAdapter(manager);
   const events: RuntimeEvent[] = [];
@@ -82,6 +87,51 @@ describe("Antigravity ACP", () => {
     const mismatched = fixture();
     mismatched.request.mockResolvedValueOnce({ sessionId: "different" });
     await expect(mismatched.runtime.resumeSession(input)).rejects.toThrow("ID 无效");
+  });
+
+  test("negotiates native fork independently of resume and registers the returned session", async () => {
+    const { runtime, request, connection, events } = fixture({ sessionCapabilities: { fork: {}, additionalDirectories: {} } });
+    expect(runtime.capabilities().fork).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+    await runtime.prepareFork("parent");
+    expect(runtime.capabilities()).toMatchObject({ fork: true, forkLatestOnly: true, resumeSession: false });
+    const options = (currentValue: string) => ({ configOptions: [
+      { type: "select", category: "model", id: "model", currentValue, options: [{ value: "one" }, { value: "two" }] },
+    ] });
+    request.mockResolvedValueOnce({ sessionId: "branch", ...options("one") }).mockResolvedValueOnce(options("two"));
+    const session = await runtime.forkSession({ ...base, remoteSessionId: "parent", lastTurnId: "local-anchor",
+      runtimeWorkspaceRoots: [base.cwd, tmpdir()], model: "two" });
+    expect(session).toMatchObject({ remoteSessionId: "branch", model: "two", runtimeKind: "acp" });
+    expect(request.mock.calls.slice(1).map(call => call.slice(0, 2))).toEqual([
+      ["session/fork", { sessionId: "parent", cwd: base.cwd, mcpServers: [], additionalDirectories: [tmpdir()] }],
+      ["session/set_config_option", { sessionId: "branch", configId: "model", value: "two" }],
+    ]);
+    let finish!: () => void;
+    request.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ stopReason: "end_turn" }); }));
+    await runtime.startTurn(base.localSessionId, "continue");
+    expect(request).toHaveBeenLastCalledWith("session/prompt", { sessionId: "branch", prompt: [{ type: "text", text: "continue" }] });
+    connection.emit("notification", "session/update", { sessionId: "branch", update: {
+      sessionUpdate: "agent_message_chunk", content: { text: "response" },
+    } });
+    finish();
+    await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: "turn_completed", sessionId: "local", finalResponse: "response" }));
+  });
+
+  test("never substitutes a fresh session, reuses the source or aliases another task on fork failure", async () => {
+    const input = { ...base, remoteSessionId: "parent", lastTurnId: "anchor" };
+    const unsupported = fixture();
+    await expect(unsupported.runtime.forkSession(input)).rejects.toThrow("不支持创建分支");
+    expect(unsupported.request).toHaveBeenCalledTimes(1);
+    const { runtime, request } = fixture({ sessionCapabilities: { fork: {} } });
+    request.mockResolvedValueOnce({ sessionId: "other" });
+    await runtime.createSession({ ...base, localSessionId: "existing" });
+    for (const sessionId of [undefined, "", " ", "parent", "other"]) {
+      request.mockResolvedValueOnce({ sessionId });
+      await expect(runtime.forkSession(input)).rejects.toThrow(/ID 无效|已由其他任务使用/);
+      expect(runtime.getSession(base.localSessionId)).toBeUndefined();
+    }
+    expect(runtime.getSession("existing")?.remoteSessionId).toBe("other");
+    expect(request.mock.calls.slice(2).every(call => call[0] === "session/fork")).toBe(true);
   });
 
   test("does not choose an account or launch an interactive sign-in", async () => {

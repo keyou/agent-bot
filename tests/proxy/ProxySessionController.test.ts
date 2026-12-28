@@ -27,6 +27,7 @@ import { createTurnViewState, reduceTurnEvent } from "../../src/presentation/Tur
 import { TurnNotSubmittedError } from "../../src/runtime/submissionErrors.js";
 import { ProxySessionController } from "../../src/proxy/ProxySessionController.js";
 import { AgentRuntimeRegistry } from "../../src/runtime/AgentRuntimeRegistry.js";
+import { basicCapabilities } from "../../src/runtime/AgentCapabilities.js";
 import type { AgentRuntime, RemoteSessionSummary, RemoteTurnPage, RuntimeEvent, RuntimeGoal, RuntimeSession } from "../../src/runtime/types.js";
 import type {
   ShellCommandJobManagerLike,
@@ -422,15 +423,17 @@ function fixture(
     synchronizeSession: vi.fn(async (id) => sessions.get(id)!),
     startTurn: vi.fn(async (sessionId) => {
       const session = sessions.get(sessionId)!;
-      session.activeTurnId = "turn_1";
       const remote = remoteSessions.find((candidate) => candidate.id === session.remoteSessionId);
+      // A new turn in a branch must not reuse the ID of the completed source turn.
+      const turnId = remote?.id.endsWith("_fork") && remote.lastTurnId === "turn_1" ? "turn_branch" : "turn_1";
+      session.activeTurnId = turnId;
       if (remote) {
         remote.status = "active";
-        remote.lastTurnId = "turn_1";
+        remote.lastTurnId = turnId;
         remote.lastTurnStatus = "inProgress";
       }
-      for (const listener of listeners) listener({ type: "turn_started", sessionId, turnId: "turn_1", startedAt: 1 });
-      return "turn_1";
+      for (const listener of listeners) listener({ type: "turn_started", sessionId, turnId, startedAt: 1 });
+      return turnId;
     }),
     steerTurn: vi.fn(async () => undefined),
     cancelTurn: vi.fn(async () => undefined),
@@ -6717,7 +6720,7 @@ describe("ProxySessionController", () => {
       },
     });
 
-    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1_fork", "turn_1");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1_fork", "turn_branch");
     expect(outbound.replyText).toHaveBeenCalledWith(
       topicContextKey,
       { messageId: "om_topic_status_card", replyInThread: true },
@@ -13646,6 +13649,53 @@ describe("ProxySessionController", () => {
     expect(acp.closeSession).toHaveBeenCalledWith("sess_ag");
     expect(runtime.archiveRemoteSession).not.toHaveBeenCalled();
     expect(outbound.sendText).not.toHaveBeenCalled();
+  });
+
+  test("forks only an idle ACP head and rechecks support after restart without touching the source", async () => {
+    const { runtime } = fixture();
+    let advertised = true;
+    const acp: AgentRuntime = {
+      ...runtime, kind: "acp", getProcessInfo: () => ({}),
+      capabilities: () => ({ ...basicCapabilities, fork: advertised, forkLatestOnly: true }),
+      prepareFork: vi.fn(async () => undefined),
+      forkSession: vi.fn(async input => ({ ...input, runtimeKind: "acp" as const, remoteSessionId: "child-" + input.localSessionId })),
+    };
+    const { store, controller, outbound } = fixture({ opencode: acp });
+    const id = "sess_acp_project";
+    controller.controlCreateWorkspaceTask(id, "owner", "Main", "opencode", process.cwd());
+    store.updateRuntimeSession(id, { remoteSessionId: "source", lastTurnId: "latest", lastTurnStatus: "completed",
+      permissionMode: "confirm", model: "bridge/model", reasoningEffort: "high" });
+    for (const [i, turnId] of ["old", "latest"].entries()) {
+      store.saveTurnSnapshot(turnId, id, { sessionId: id, turnId, status: "completed", prompt: turnId, startedAt: i + 1, completedAt: i + 2 });
+    }
+    const source = store.getSession(id)!;
+    await expect(controller.controlForkWorkspaceTask(id, "old")).rejects.toThrow("最后一轮");
+    store.updateSession(id, { status: "running" });
+    await expect(controller.controlForkWorkspaceChat(source)).rejects.toThrow("等待当前轮次");
+    store.updateSession(id, { status: "ready" });
+    expect(acp.forkSession).not.toHaveBeenCalled();
+    expect(acp.cancelTurn).not.toHaveBeenCalled();
+    vi.mocked(acp.forkSession!).mockRejectedValueOnce(new Error("fork failed"));
+    await expect(controller.controlForkWorkspaceTask(id, "latest")).rejects.toThrow("fork failed");
+    expect(store.listAllSessions().map(session => session.localSessionId)).toEqual([id]);
+    vi.mocked(acp.forkSession!).mockClear();
+    const branch = await controller.controlForkWorkspaceTask(id, "latest");
+    expect(branch).toMatchObject({ runtimeKind: "acp", remoteSessionId: "child-" + branch.localSessionId,
+      lastTurnId: "latest", model: "bridge/model", reasoningEffort: "high", permissionMode: "confirm", cwd: source.cwd });
+    expect(store.getForkHistorySource(branch.localSessionId)).toMatchObject({ sourceLocalSessionId: id, sourceTurnId: "latest" });
+    expect(store.getSession(id)?.remoteSessionId).toBe("source");
+    expect(outbound.sendText).not.toHaveBeenCalled();
+    advertised = false;
+    expect(controller.controlWorkspaceCapabilities(branch)?.fork).toBe(true);
+    await expect(controller.controlForkWorkspaceChat(branch)).rejects.toThrow("不支持创建分支");
+    expect(acp.forkSession).toHaveBeenCalledTimes(1);
+    advertised = true;
+    store.saveTurnRuntimeOrigin("latest", id, "opencode", "source");
+    await controller.controlForkWorkspaceTask(branch.localSessionId, "latest");
+    expect(acp.forkSession).toHaveBeenLastCalledWith(expect.objectContaining({ remoteSessionId: branch.remoteSessionId }));
+    await controller.controlForkTask(id);
+    expect(acp.forkSession).toHaveBeenLastCalledWith(expect.objectContaining({ remoteSessionId: "source", lastTurnId: "latest" }));
+    expect(acp.readRemoteForkSource).not.toHaveBeenCalled();
   });
 
   test("reserves a Workspace task without starting the runtime until its first Prompt", async () => {

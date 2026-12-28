@@ -5,6 +5,8 @@ export interface AgentCapabilities {
   workspace: boolean;
   steer: boolean;
   fork: boolean;
+  /** The agent copies the whole session and cannot address individual turns. */
+  forkLatestOnly?: boolean;
   reset: boolean;
   skills: boolean;
   temporary: boolean;

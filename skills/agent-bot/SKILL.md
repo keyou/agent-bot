@@ -107,7 +107,7 @@ agentbot task forkgroup [title]
 
 Feishu `/new [title] [--agent <name>] [--dir <cwd> | --nodir]` and `/newgroup` also accept an explicit configured Agent name. Omitting `--agent` uses the conversation's default Agent; specifying it does not change that default. The same Agent inherits the current task's execution settings; a different Agent uses its saved Provider, model, reasoning, and permission defaults. Project inheritance is unchanged, and `--nodir` requires the selected Agent to be App Server.
 
-Choose `new` or `newgroup` for fresh context. Choose `fork` or `forkgroup` when the new task must retain conversation history through the latest completed Turn. Forking must not interrupt an active source turn.
+Choose `new` or `newgroup` for fresh context. Choose `fork` or `forkgroup` when the new task must retain conversation history through the latest completed Turn. Forking must not interrupt an active source turn. For ACP agents that advertise `sessionCapabilities.fork`, create a native branch only when the final turn completed successfully and the source is idle. Never substitute an earlier turn, a blank session or a clone. If the agent cannot fork, explain the limitation.
 
 For lightweight context transfer, including between different Agents:
 

@@ -199,6 +199,9 @@ export class ComposerCommands {
     if (!this.popup || !this.mode) return;
     const s = this.session, skills = this.mode === 'skills', query = (this.manual ? this.search.value : this.trigger?.query || '').toLowerCase();
     const selected = promptSkills(s.images((s.newDraft ?? s.task)?.id));
+    const latestOnly = s.task?.capabilities?.forkLatestOnly;
+    const forkDisabled = s.newDraft || !s.task?.id || s.task.ephemeral || s.task.capabilities?.fork === false
+      || (latestOnly && (s.task.status === 'closed' || !s.head || s.headStatus !== 'completed'));
     const issue = workspaceClient.capabilityIssue(skills ? 'skills' : 'composer-commands');
     const entries = skills ? [...(this.catalog?.data?.skills || [])].sort((a,b) => {
       const recent = item => this.recent.indexOf(JSON.stringify([this.context()?.task.agent,item.path]));
@@ -206,8 +209,9 @@ export class ComposerCommands {
       return (ar < 0 ? Infinity : ar)-(br < 0 ? Infinity : br) || (scopeOrder[a.scope] ?? 4)-(scopeOrder[b.scope] ?? 4) || a.name.localeCompare(b.name);
     }).map(skill => ({label:(this.trigger?.sigil || '$')+skill.name,description:[!skill.enabled ? '已禁用' : selected.some(item => item.path === skill.path) ? '已添加' : '',skill.description].filter(Boolean).join(' · '),source:scopeNames[skill.scope] || skill.scope,
       disabled:!skill.enabled || selected.some(item => item.path === skill.path),skill}))
-      : composerCommands.map(([command,label,description]) => ({label:'/'+command,description:label+' · '+description,command,
-        disabled:(command === 'fork' && Boolean(s.newDraft || s.task?.ephemeral || !s.task?.id)) || (command === 'queue' && Boolean(s.newDraft))}));
+      : composerCommands.map(([command,label,description]) => ({label:'/'+command,
+        description:label+' · '+(command === 'fork' && latestOnly ? '仅可从已成功完成的最后一轮创建分支' : description),command,
+        disabled:(command === 'fork' && Boolean(forkDisabled)) || (command === 'queue' && Boolean(s.newDraft))}));
     this.choices = issue ? [] : entries.filter(item => (item.label+' '+item.description+' '+(item.source || '')).toLowerCase().includes(query));
     this.index = Math.max(0,Math.min(this.index || 0,this.choices.length-1));
     const fingerprint = JSON.stringify([this.mode,this.manual,query,this.choices,issue,this.catalog?.loading,this.catalog?.error]);

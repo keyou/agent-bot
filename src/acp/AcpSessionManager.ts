@@ -10,7 +10,7 @@ import type {
   JsonValue,
 } from "./acpTypes.js";
 import { AcpProcessManager, type ManagedAcpProcess } from "./AcpProcessManager.js";
-import { AcpRequestError } from "./AcpJsonRpcConnection.js";
+import { AcpRequestError, AcpRequestTimeoutError } from "./AcpJsonRpcConnection.js";
 
 export interface RuntimeSession {
   localSessionId: string;
@@ -29,6 +29,7 @@ export interface RuntimeSession {
 export interface CreateRuntimeSessionInput {
   localSessionId: string;
   remoteSessionId?: string;
+  forkFrom?: string;
   additionalDirectories?: string[];
   onDisconnect?: () => void;
   agentName: string;
@@ -52,6 +53,7 @@ export class AcpSessionManager {
     const session = capabilities?.sessionCapabilities;
     const prompt = capabilities?.promptCapabilities;
     return {
+      fork: isObject(session) && isObject(session.fork),
       resume: isObject(session) && isObject(session.resume),
       load: capabilities?.loadSession === true,
       directories: isObject(session) && isObject(session.additionalDirectories),
@@ -79,6 +81,27 @@ export class AcpSessionManager {
     };
   }
 
+  async prepareFork(remoteSessionId: string): Promise<void> {
+    const managed = await this.process();
+    const source = this.sessionsByAcpId.get(remoteSessionId);
+    const capabilities = this.handshake?.agentCapabilities?.sessionCapabilities;
+    if (!source || !this.features.fork || (!this.features.resume && !this.features.load)
+      || !isObject(capabilities) || !isObject(capabilities.list)) return;
+    // Some idle agents stop reading stdin. Probe before the non-idempotent fork, never retry it.
+    const idle = () => this.sessions.size === 1 && this.sessionsByAcpId.get(remoteSessionId) === source
+      && source.managed === managed && !source.running && managed.connection.idleMs >= 10_000;
+    if (!idle()) return;
+    try {
+      await managed.connection.request("session/list", { cwd: source.cwd }, 2_500);
+    } catch (error) {
+      if (error instanceof AcpRequestError) return; // Any response confirms the connection is live.
+      if (!(error instanceof AcpRequestTimeoutError) || !idle()) throw error;
+      this.logger.warn({ agent: this.agentName }, "Reconnecting idle ACP agent before fork.");
+      this.processManager.stop(this.agentName, true);
+      await this.process();
+    }
+  }
+
   async create(input: CreateRuntimeSessionInput): Promise<RuntimeSession> {
     if (input.agentName !== this.agentName) throw new Error(`Unexpected agent: ${input.agentName}`);
 
@@ -86,12 +109,17 @@ export class AcpSessionManager {
     const managed = await this.process();
     const connection = managed.connection;
 
-    const id = input.remoteSessionId;
+    const id = input.forkFrom ?? input.remoteSessionId;
     const features = this.features;
-    if (id && !features.resume && !features.load) {
+    if (input.forkFrom !== undefined) {
+      if (!features.fork) throw new Error("当前 ACP Agent 不支持创建分支。");
+      if (!id || input.remoteSessionId) throw new Error("ACP 分支来源无效。");
+      if (this.sessionsByAcpId.get(id)?.running) throw new Error("请等待当前轮次完成后再创建分支。");
+    } else if (id && !features.resume && !features.load) {
       throw new Error("此 Agent 不支持恢复原会话。历史记录已保留，请新建任务。");
     }
-    const method = id ? (features.resume ? "session/resume" : "session/load") : "session/new";
+    const method = input.forkFrom ? "session/fork"
+      : id ? (features.resume ? "session/resume" : "session/load") : "session/new";
     const params = {
       cwd, mcpServers: [], ...(id ? { sessionId: id } : {}),
       ...(features.directories && input.additionalDirectories?.length ? { additionalDirectories: input.additionalDirectories } : {}),
@@ -110,8 +138,9 @@ export class AcpSessionManager {
       await connection.request("authenticate", { methodId: methods[0]!.id }, 60_000);
       result = await open();
     }
-    const sessionId = result?.sessionId ?? id;
-    if (typeof sessionId !== "string" || !sessionId || (id && sessionId !== id)) throw new Error("ACP 返回的会话 ID 无效。");
+    const sessionId = result?.sessionId ?? input.remoteSessionId;
+    if (typeof sessionId !== "string" || !sessionId.trim() || sessionId === input.forkFrom
+      || (input.remoteSessionId && sessionId !== input.remoteSessionId)) throw new Error("ACP 返回的会话 ID 无效。");
     if (this.sessionsByAcpId.has(sessionId)) throw new Error("此 ACP 会话已由其他任务使用。");
 
     const runtime: RuntimeSession = {

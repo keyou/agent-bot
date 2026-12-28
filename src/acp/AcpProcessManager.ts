@@ -1,4 +1,4 @@
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import type { Logger } from "pino";
 import type { AgentConfig } from "../config/schema.js";
@@ -58,7 +58,7 @@ export class AcpProcessManager {
     return this.processes.get(processKey);
   }
 
-  stop(processKey: string): void {
+  stop(processKey: string, unresponsive = false): void {
     const managed = this.processes.get(processKey);
     if (!managed) {
       return;
@@ -67,8 +67,18 @@ export class AcpProcessManager {
     this.processes.delete(processKey);
     managed.connection.close();
 
-    if (!managed.child.killed) {
-      managed.child.kill();
+    const child = managed.child;
+    if (child.killed || child.exitCode !== null || child.signalCode !== null) return;
+    if (unresponsive && process.platform === "win32" && child.pid) {
+      // The stdio launcher is cmd.exe on Windows. A wedged agent may never observe EOF.
+      execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, error => {
+        if (error && child.exitCode === null && child.signalCode === null) {
+          this.logger.warn({ error, processKey }, "Could not close unresponsive ACP process tree.");
+          child.kill();
+        }
+      });
+    } else {
+      child.kill();
     }
   }
 

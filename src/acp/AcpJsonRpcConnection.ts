@@ -20,6 +20,8 @@ export class AcpRequestError extends Error {
   }
 }
 
+export class AcpRequestTimeoutError extends Error {}
+
 interface PendingRequest {
   resolve: (value: JsonValue) => void;
   reject: (error: Error) => void;
@@ -38,6 +40,11 @@ export class AcpJsonRpcConnection extends EventEmitter {
   private readonly pending = new Map<string | number, PendingRequest>();
   private readonly handlers = new Map<string, ClientMethodHandler>();
   private closed = false;
+  private lastActivity = Date.now();
+
+  get idleMs(): number {
+    return this.closed || this.pending.size ? 0 : Date.now() - this.lastActivity;
+  }
 
   constructor(
     private readonly process: ChildProcessWithoutNullStreams,
@@ -90,7 +97,7 @@ export class AcpJsonRpcConnection extends EventEmitter {
         new Promise<JsonValue>((_resolve, reject) => {
           timer = setTimeout(() => {
             this.pending.delete(id);
-            reject(new Error(`ACP request timed out: ${method}`));
+            reject(new AcpRequestTimeoutError(`ACP request timed out: ${method}`));
           }, timeoutMs);
         }),
       ])) as T;
@@ -137,6 +144,7 @@ export class AcpJsonRpcConnection extends EventEmitter {
   }
 
   private handleLine(line: string): void {
+    this.lastActivity = Date.now();
     let message: JsonRpcMessage;
     try {
       message = JSON.parse(line) as JsonRpcMessage;

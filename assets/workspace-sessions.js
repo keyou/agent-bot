@@ -4142,9 +4142,12 @@ import { measureSwitch } from "./workspace-performance.js";
       const active = !child && !closed && turn.id === this.head && !turn.final && (turn.status === 'starting' || turn.status === 'running' || turn.status === 'tool_running');
       const steerState = steers && JSON.stringify(steers.map(([id,message]) => [id,message.error,message.stale,message.accepted,message.restored]));
       const forkSource = !child && this.task.forkSource?.turn === turn.id ? this.task.forkSource : undefined;
-      if (entry.turn === turn && entry.error === error && entry.closed === closed && entry.active === active && entry.steerState === steerState && entry.editable === editable && entry.forkSource === forkSource) return entry.node;
-      const signature = JSON.stringify([turn,error,closed,active,steerState,editable,forkSource]);
-      Object.assign(entry,{turn,error,closed,active,steerState,editable,forkSource});
+      const capabilities = this.task.capabilities;
+      const forkable = capabilities?.fork !== false && (!capabilities?.forkLatestOnly
+        || (!closed && turn.id === this.head && turn.status === 'completed'));
+      if (entry.turn === turn && entry.error === error && entry.closed === closed && entry.active === active && entry.steerState === steerState && entry.editable === editable && entry.forkSource === forkSource && entry.forkable === forkable) return entry.node;
+      const signature = JSON.stringify([turn,error,closed,active,steerState,editable,forkSource,forkable]);
+      Object.assign(entry,{turn,error,closed,active,steerState,editable,forkSource,forkable});
       if (entry.signature === signature) return entry.node;
       entry.signature = signature;
       entry.node.classList.toggle('session-fork-point',Boolean(forkSource));
@@ -4261,8 +4264,8 @@ import { measureSwitch } from "./workspace-performance.js";
         place('approval',turn.approval,() => this.approvalNode(turn));
       const answerActions = Boolean(turn.final && turn.answerExport);
       if (!child && (answerActions || turn.completedAt != null || turn.durationMs != null || turn.usage?.length)) {
-        place('answer-actions',[turn.status,turn.previewUrl,closed,answerActions,turn.removed],
-          () => this.answerActions(turn,closed,answerActions));
+        place('answer-actions',[turn.status,turn.previewUrl,closed,answerActions,turn.removed,forkable],
+          () => this.answerActions(turn,closed,answerActions,forkable));
         const actions = rows.get('answer-actions');
         const metadata = JSON.stringify([turn.completedAt,turn.durationMs,turn.usage]);
         if (actions.metadata !== metadata) {
@@ -4294,7 +4297,7 @@ import { measureSwitch } from "./workspace-performance.js";
       row.append(this.app.createIcon('branch'),make('span',null,'分支来自'),title);
       return row;
     }
-    answerActions(turn,closed,showActions) {
+    answerActions(turn,closed,showActions,forkable) {
       const row = make('div','session-answer-actions'), feedback = make('span','session-muted');
       row.setAttribute('role','group'); row.setAttribute('aria-label',showActions ? '最终回答操作' : '轮次信息');
       feedback.setAttribute('role','status');
@@ -4306,6 +4309,7 @@ import { measureSwitch } from "./workspace-performance.js";
       ] : [];
       const task = this.task.id;
       for (const [action,label,path] of actions) {
+        if (action === 'fork' && !forkable) continue;
         if ((action === 'reset' || action === 'fork') && (turn.removed || this.task.ephemeral || this.task.external || this.task.capabilities?.[action] === false)) continue;
         const control = iconButton(label,path,'session-answer-action',() => void this.runAnswerAction(task,turn,action,control,feedback));
         control.dataset.answerAction = action;

@@ -183,7 +183,23 @@ agents:
     defaults: { permissionMode: "confirm" }
 ```
 
-In Workspace, choose Antigravity from the new task's model menu. The first message opens a session and the Agent supplies its available models and reasoning levels. Image support depends on the handshake. Further messages queue during execution. Confirming a switch from another Agent creates a task with the default model and imports the conversation. Archiving closes the local task and leaves the Agent's history intact. ACP tasks currently omit fork, reset and temporary sessions. After a restart, Agent Bot asks the Agent to resume or load the original session. If it cannot, local history stays available and continuing requires a new task.
+In Workspace, choose Antigravity from the new task's model menu. The first message opens a session and the Agent supplies its available models and reasoning levels. Image support depends on the handshake. Further messages queue during execution. Confirming a switch from another Agent creates a task with the default model and imports the conversation. Archiving closes the local task and leaves the Agent's history intact. ACP tasks do not support reset or temporary sessions. After a restart, Agent Bot asks the Agent to resume or load the original session. If it cannot, local history stays available and continuing requires a new task.
+
+### Native ACP branches
+
+For an ACP agent that advertises `sessionCapabilities.fork`, such as OpenCode 1.17.0, use the branch button on the last answer, `/fork` or `agentbot task fork`. The last turn must have completed successfully and the task must be idle. The new task uses the agent's own copy of the conversation and inherits the working directories, model and permissions. A branch in Workspace links back to its source. Earlier turns are unavailable because this integration does not send a history cursor. The same rule applies to `/forkgroup` and Feishu topic branches.
+
+To use an installed, configured OpenCode CLI, add this entry under `agents` in your Profile and restart Agent Bot safely.
+
+```yaml
+  opencode:
+    kind: "acp"
+    title: "OpenCode"
+    command: "opencode"
+    args: ["acp"]
+    env: {}
+    defaults: { permissionMode: "confirm" }
+```
 
 ### Start And Stop
 

@@ -9151,6 +9151,30 @@ test("switches between Git scopes and the recorded tool patch in the same Diff t
   } finally { migrated.document.body.replaceChildren(); }
 });
 
+test("ACP shows fork only at the completed head and removes the old action on a new turn", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = { id:"acp", title:"ACP", project:{name:"project",root:"/project"}, workspace,
+    capabilities:{ fork:true, forkLatestOnly:true, reset:false } };
+  const turn = (id: string) => ({ id, timeline:[], status:"completed", final:true, answerExport:true, answer:{html:"<p>Done</p>"} });
+  const f = client(null,"",workspace+"&task=acp&pane=chat",async url => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") return json({groups:[]});
+    if (url.pathname === base+"/task") return json({task,head:"b",headStatus:"completed",turns:[turn("a"),turn("b")]});
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base);
+  try {
+    const actions = () => [...f.document.querySelectorAll("[data-answer-action=fork]")].map(el => el.closest("[data-turn]")?.getAttribute("data-turn"));
+    await vi.waitFor(() => expect(actions()).toEqual(["b"]));
+    const app = f.document.querySelector("agentbot-workspace") as HTMLElement & {sessions:{applyTail(value:unknown):void}};
+    app.sessions.applyTail({task,parent:"b",turn:{id:"c",timeline:[],status:"running"}});
+    expect(actions()).toEqual([]);
+    app.sessions.applyTail({task,parent:"b",turn:turn("c")});
+    expect(actions()).toEqual(["c"]);
+    expect(f.document.querySelector("[data-answer-action=reset]")).toBeNull();
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("shows files and plan separately and acts on the final answer's exact turn", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = {id:"task-a",title:"Task",project:{name:"project",root:"/project"},workspace};

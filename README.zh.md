@@ -183,7 +183,23 @@ agents:
     defaults: { permissionMode: "confirm" }
 ```
 
-在 Workspace 新建任务时从模型菜单选择 Antigravity。首条消息建立会话后，模型和思考强度选项由 Agent 返回。能否发送图片取决于握手结果。执行中追加的消息自动排队。从其他 Agent 切换到 Antigravity 时，确认后会用默认模型创建新任务并导入历史上下文。归档只关闭 Agent Bot 中的任务，保留 Agent 端的会话历史。ACP 任务暂不支持分支、重置和临时会话。重启后优先恢复或加载原会话，如果 Agent 无法恢复，本地历史仍可查看，继续聊天需新建任务。
+在 Workspace 新建任务时从模型菜单选择 Antigravity。首条消息建立会话后，模型和思考强度选项由 Agent 返回。能否发送图片取决于握手结果。执行中追加的消息自动排队。从其他 Agent 切换到 Antigravity 时，确认后会用默认模型创建新任务并导入历史上下文。归档只关闭 Agent Bot 中的任务，保留 Agent 端的会话历史。ACP 任务暂不支持重置和临时会话。重启后优先恢复或加载原会话，如果 Agent 无法恢复，本地历史仍可查看，继续聊天需新建任务。
+
+### ACP 原生分支
+
+对于声明了 `sessionCapabilities.fork` 的 ACP Agent（如 OpenCode 1.17.0），可以点击最后一条回答下方的分支按钮，或使用 `/fork`、`agentbot task fork`。任务必须空闲且最后一轮已成功完成。Agent 会复制会话上下文，新任务继承项目目录、模型和权限，Workspace 中可点击分支来源返回原任务。当前没有向 Agent 传递定位历史轮次的游标，因此不支持从更早的轮次创建分支。`/forkgroup` 和飞书话题分支也遵循这一限制。
+
+已安装并配置好 OpenCode CLI 的用户，可在当前配置文件的 `agents` 下添加以下条目，再安全重启 Agent Bot。
+
+```yaml
+  opencode:
+    kind: "acp"
+    title: "OpenCode"
+    command: "opencode"
+    args: ["acp"]
+    env: {}
+    defaults: { permissionMode: "confirm" }
+```
 
 ### 启动与停止
 
