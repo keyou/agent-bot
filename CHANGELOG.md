@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.14] - 2026-12-28
+
 ### 中文
 
 - 使用 OpenCode 等支持分支的 ACP Agent 时，可从最后一轮已完成的回答创建分支，保留原对话。
