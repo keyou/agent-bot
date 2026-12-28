@@ -13618,6 +13618,36 @@ describe("ProxySessionController", () => {
     } finally { afterRestart.close(); }
   });
 
+  test("Workspace routes ACP settings, stop and local archive without touching App Server or Feishu", async () => {
+    const { runtime } = fixture();
+    const acp: AgentRuntime = {
+      ...runtime, kind: "acp", interruptRemoteTurn: undefined, listModelProviders: undefined, listModels: async () => [],
+    };
+    const { controller, store, outbound } = fixture({ antigravity: acp });
+    expect(controller.controlWorkspaceAgents().agents).toContainEqual(expect.objectContaining({
+      name: "antigravity", capabilities: expect.objectContaining({ workspace: true, steer: false, fork: false }),
+    }));
+    expect(await controller.controlWorkspaceDraftSettings("antigravity")).toMatchObject({ models: [], useAgentDefault: true });
+    const task = controller.controlCreateWorkspaceTask("sess_ag", "owner", "Test", "antigravity", process.cwd());
+    expect(task.runtimeKind).toBe("acp");
+    const session: RuntimeSession = {
+      localSessionId: "sess_ag", remoteSessionId: "original", runtimeKind: "acp", agentName: task.agentName,
+      cwd: task.cwd, permissionMode: "confirm", activeTurnId: "active",
+    };
+    store.updateRuntimeSession("sess_ag", { remoteSessionId: "original" });
+    vi.mocked(acp.getSession).mockReturnValue(session);
+    expect(await controller.controlStopTask("sess_ag", "old")).toBe("stale");
+    expect(acp.cancelTurn).not.toHaveBeenCalled();
+    expect(await controller.controlStopTask("sess_ag", "active")).toBe("accepted");
+    expect(acp.cancelTurn).toHaveBeenCalledWith("sess_ag", "active");
+    session.activeTurnId = undefined;
+    await controller.controlArchiveTask("sess_ag", "workspace");
+    expect(store.getSession("sess_ag")?.status).toBe("closed");
+    expect(acp.closeSession).toHaveBeenCalledWith("sess_ag");
+    expect(runtime.archiveRemoteSession).not.toHaveBeenCalled();
+    expect(outbound.sendText).not.toHaveBeenCalled();
+  });
+
   test("reserves a Workspace task without starting the runtime until its first Prompt", async () => {
     const { config, controller, runtime, outbound, store } = fixture();
     config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");

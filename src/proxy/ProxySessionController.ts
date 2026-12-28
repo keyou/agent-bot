@@ -1,3 +1,4 @@
+import { agentCapabilities } from "../runtime/AgentCapabilities.js";
 import { modelContextOption, modelWithContext } from "../runtime/ModelContext.js";
 import { createHash } from "node:crypto";
 import { promises as fs, type Dirent } from "node:fs";
@@ -1553,8 +1554,13 @@ export class ProxySessionController {
     if (!record || record.status === "closed") throw new Error(`Task not found: ${localSessionId}`);
     if (expectedTurnId) {
       const runtime = this.runtimes.forAgent(record.agentName);
-      if (!record.remoteSessionId || !runtime.interruptRemoteTurn
-        || runtime.getSession(localSessionId)?.activeTurnId !== expectedTurnId) return "stale";
+      if (runtime.getSession(localSessionId)?.activeTurnId !== expectedTurnId) return "stale";
+      if (!runtime.interruptRemoteTurn) {
+        this.store.requestSessionExecutionStop(localSessionId);
+        await runtime.cancelTurn(localSessionId, expectedTurnId);
+        return "accepted";
+      }
+      if (!record.remoteSessionId) return "stale";
       // The App Server interrupt targets this exact turn, not whichever turn is current later.
       this.store.requestSessionExecutionStop(localSessionId);
       this.responseContinuations.get(localSessionId)?.abort.abort();
@@ -2037,15 +2043,17 @@ export class ProxySessionController {
   }
 
   controlWorkspaceAgents() {
-    const agents = Object.entries(this.config.agents).filter(([, agent]) => agent.kind === "app-server")
-      .map(([name, agent]) => ({ name, title: agent.title }));
+    const agents = Object.entries(this.config.agents).flatMap(([name, agent]) => {
+      const capabilities = agentCapabilities(this.runtimes.forAgent(name));
+      return capabilities.workspace ? [{ name, title: agent.title, capabilities }] : [];
+    });
     return { agents, defaultAgent: agents.find(({ name }) => name === this.config.defaults.agent)?.name ?? agents[0]?.name };
   }
 
   async controlWorkspaceSkills(agentName: string, cwd?: string, forceReload = false) {
-    const agent = this.ensureAgent(agentName);
+    this.ensureAgent(agentName);
     const runtime = this.runtimes.forAgent(agentName);
-    if (agent.kind !== "app-server" || !runtime.listSkills) throw new Error("当前 Agent 不支持技能选择。");
+    if (!agentCapabilities(runtime).skills || !runtime.listSkills) throw new Error("当前 Agent 不支持技能选择。");
     const result = await runtime.listSkills(cwd ?? os.homedir(), forceReload);
     return cwd ? result : { ...result, skills: result.skills.filter(skill => skill.scope !== "repo") };
   }
@@ -2075,9 +2083,10 @@ export class ProxySessionController {
 
   async controlWorkspaceDraftSettings(agentName: string, requestedProvider?: string) {
     const agent = this.ensureAgent(agentName);
-    if (agent.kind !== "app-server") throw new Error("请选择支持 Workspace 的 App Server Agent。");
     const { model, modelProvider, reasoningEffort } = agent.defaults ?? {};
     const runtime = this.runtimes.forAgent(agentName);
+    const capabilities = agentCapabilities(runtime);
+    if (!capabilities.workspace) throw new Error("当前 Agent 不支持 Workspace。");
     const providers = [...(await runtime.listModelProviders?.() ?? [])];
     if (modelProvider && !providers.some((item) => item.id === modelProvider)) providers.unshift({ id: modelProvider });
     const defaultProvider = modelProvider ?? providers.find((item) => item.isDefault)?.id
@@ -2089,6 +2098,7 @@ export class ProxySessionController {
       return { models: [], warning: "暂时无法读取这个 Provider 的模型。" };
     });
     return { ...result, providers, provider,
+      ...(capabilities.modelSelection || result.models.length ? {} : { useAgentDefault: true }),
       model: useDefaults ? model ?? result.models.find((item) => item.isDefault)?.id : selectProviderModel(result.models)?.id,
       thinking: useDefaults ? reasoningEffort : undefined, permissions: agent.defaults?.permissionMode ?? "auto" };
   }
@@ -2097,7 +2107,9 @@ export class ProxySessionController {
     model?: string, reasoningEffort?: string, provider?: string, permissionMode?: PermissionMode, directoryPrompt?: string, modelBackendVariant?: string): SessionRecord {
     if (isTemporaryWorkspaceTask(localSessionId) !== Boolean(this.store.inMemory)) throw new Error("任务存储类型不匹配。");
     const agent = this.ensureAgent(agentName);
-    if (agent.kind !== "app-server") throw new Error("请选择支持 Workspace 的 App Server Agent。");
+    const capabilities = agentCapabilities(this.runtimes.forAgent(agentName));
+    if (!capabilities.workspace) throw new Error("当前 Agent 不支持 Workspace。");
+    if (this.store.inMemory && !capabilities.temporary) throw new Error("当前 Agent 不支持临时任务。");
     const defaults = { ...agent.defaults, permissionMode: permissionMode ?? agent.defaults?.permissionMode };
     const settings = model
       ? { ...defaults, modelProvider: provider ?? defaults.modelProvider, model, reasoningEffort }
@@ -2123,7 +2135,7 @@ export class ProxySessionController {
     owner = this.config.feishu.userOpenId;
     const task = this.requireControlSession(localSessionId);
     if (this.controlWorkspaceFeishuContext(task)) return;
-    if (!this.isCodexSession(task)) throw new Error("请选择支持 Workspace 的 App Server 任务。");
+    if (!agentCapabilities(this.runtimes.forAgent(task.agentName)).workspace) throw new Error("当前 Agent 不支持 Workspace。");
     const contextKey = workspaceContextKey(localSessionId);
     const operationKey = agentRemoteKey(task.agentName, task.remoteSessionId ?? localSessionId);
     if (this.switchGroupOperations.has(operationKey) || this.switchGroupOperations.has(contextKey)) throw new Error("正在为此任务创建群聊，请稍候。");
@@ -2588,7 +2600,7 @@ export class ProxySessionController {
       const session = this.store.getSession(record.localSessionId) ?? record;
       const pending = this.store.getPendingProviderSettings(record.localSessionId);
       const selected = pending?.settings ?? session;
-      const models = await loaded.runtime.listModels(selected.modelProvider, selected.model);
+      const models = await this.sessionModels(loaded, selected.modelProvider, selected.model);
       const currentModel = models.find((candidate) => candidate.id === selected.model)
         ?? models.find((candidate) => candidate.isDefault);
       const providers = loaded.runtime.listModelProviders
@@ -2611,7 +2623,7 @@ export class ProxySessionController {
       const loaded = await this.loadSession(record, true);
       const pending = this.store.getPendingProviderSettings(localSessionId);
       const selected = pending?.settings ?? loaded.session;
-      const models = await loaded.runtime.listModels(selected.modelProvider, selected.model);
+      const models = await this.sessionModels(loaded, selected.modelProvider, selected.model);
       const model = models.find(item => item.id === selected.model) ?? models.find(item => item.isDefault);
       if (!model || !modelContextOption(model, variant)) throw new Error("当前模型不支持选中的上下文大小，请重新选择模型。");
       const contextual = modelWithContext(model, variant);
@@ -4107,7 +4119,8 @@ export class ProxySessionController {
     if (activeTurnId) {
       const activeContextKey = this.store.getTurnContextKey(activeTurnId);
       const notificationTurn = Boolean(turnViewSnapshot(this.store.getTurnSnapshot(activeTurnId))?.taskNotificationCard);
-      if ((activeContextKey && activeContextKey !== contextKey) || notificationTurn) {
+      if ((activeContextKey && activeContextKey !== contextKey) || notificationTurn
+        || !agentCapabilities(loaded.runtime, record.localSessionId).steer) {
         if (workspace?.queuedPrompt) throw new TurnNotSubmittedError("当前轮次无法接收这条消息，可在会话空闲后再发送。");
         const queued = this.persistQueuedPrompt(record.localSessionId, contextKey, text, {
           localImagePaths,
@@ -7288,7 +7301,7 @@ export class ProxySessionController {
       const providerSupported = loaded.runtime.kind === "codex" && Boolean(loaded.runtime.listModelProviders);
       const providers = providerSupported ? await this.modelProviderOptions(loaded) : [];
       const currentProvider = selected.modelProvider ?? providers.find((provider) => provider.isDefault)?.id;
-      const { models, warning } = await this.modelOptions(loaded.runtime, currentProvider, selected.model);
+      const { models, warning } = await this.modelOptions(loaded.runtime, currentProvider, selected.model, loaded.record.localSessionId);
       const currentModel = models.find((model) => model.id === selected.model)
         ?? models.find((model) => model.isDefault)
         ?? models[0];
@@ -7356,7 +7369,7 @@ export class ProxySessionController {
     const loaded = await this.loadSession(record, true);
     const selected = this.store.getPendingProviderSettings(record.localSessionId)?.settings ?? loaded.session;
     await this.assertModelProvider(loaded, modelProvider);
-    const models = await loaded.runtime.listModels(modelProvider, selected.model);
+    const models = await this.sessionModels(loaded, modelProvider, selected.model);
     const choice = options.selection;
     const model = choice ? models.find(item => item.id === choice.model) : selectProviderModel(models, selected.model);
     if (!model) throw new Error("当前运行时没有可用于 Provider 切换的模型。");
@@ -7386,7 +7399,7 @@ export class ProxySessionController {
   ): Promise<void> {
     const loaded = await this.loadSession(this.requireSession(contextKey, sessionId), true);
     await this.assertModelProvider(loaded, modelProvider);
-    const { models, warning } = await this.modelOptions(loaded.runtime, modelProvider, loaded.session.model);
+    const { models, warning } = await this.modelOptions(loaded.runtime, modelProvider, loaded.session.model, loaded.record.localSessionId);
     const card = this.cardRenderer.renderModelSelector({
       sessionId,
       contextKey,
@@ -7412,7 +7425,7 @@ export class ProxySessionController {
   ): Promise<void> {
     const loaded = await this.loadSession(this.requireSession(contextKey, sessionId), true);
     await this.assertModelProvider(loaded, modelProvider);
-    const { models, warning } = await this.modelOptions(loaded.runtime, modelProvider, model);
+    const { models, warning } = await this.modelOptions(loaded.runtime, modelProvider, model, loaded.record.localSessionId);
     const selected = models.find((candidate) => candidate.id === model);
     if (!selected) throw new Error(`未知模型：${model}`);
     const options = selected.supportedReasoningEfforts.length > 0
@@ -7704,7 +7717,7 @@ export class ProxySessionController {
     variant?: string,
   ): Promise<string | undefined> {
     await this.assertModelProvider(loaded, modelProvider);
-    const { models, warning } = await this.modelOptions(loaded.runtime, modelProvider, model);
+    const { models, warning } = await this.modelOptions(loaded.runtime, modelProvider, model, loaded.record.localSessionId);
     const found = models.find((candidate) => candidate.id === model);
     if (!found) throw new Error(`未知模型：${model}`);
     if (variant && !modelContextOption(found, variant)) throw new Error("当前模型不支持选中的上下文大小。");
@@ -7717,7 +7730,12 @@ export class ProxySessionController {
     return warning;
   }
 
-  private async modelOptions(runtime: AgentRuntime, provider?: string, fallbackModel?: string): Promise<ModelListResult> {
+  private async sessionModels(loaded: LoadedSession, provider?: string, model?: string) {
+    return loaded.runtime.listSessionModels?.(loaded.record.localSessionId) ?? loaded.runtime.listModels(provider, model);
+  }
+
+  private async modelOptions(runtime: AgentRuntime, provider?: string, fallbackModel?: string, localSessionId?: string): Promise<ModelListResult> {
+    if (localSessionId && runtime.listSessionModels) return { models: runtime.listSessionModels(localSessionId) };
     return runtime.listModelsWithStatus
       ? runtime.listModelsWithStatus(provider, fallbackModel)
       : { models: await runtime.listModels(provider, fallbackModel) };
@@ -7761,7 +7779,7 @@ export class ProxySessionController {
     if (options.expectedProvider && options.expectedProvider !== selectedSettings.modelProvider) {
       throw new Error("Provider 已发生变化，请重新打开运行设置后选择。");
     }
-    const models = await loaded.runtime.listModels(selectedSettings.modelProvider, selectedSettings.model);
+    const models = await this.sessionModels(loaded, selectedSettings.modelProvider, selectedSettings.model);
     const catalogModel = models.find((item) => item.id === model);
     if (!catalogModel) throw new Error(`未知模型：${model}`);
     const variant = modelContextOption(catalogModel, options.selection?.context)?.modelBackendVariant;
@@ -7787,8 +7805,9 @@ export class ProxySessionController {
       if (nextEffort && nextEffort !== currentEffort) {
         await loaded.runtime.setReasoningEffort(loaded.record.localSessionId, nextEffort);
       }
-      this.store.updateRuntimeSession(loaded.record.localSessionId, { model, modelBackendVariant: variant ?? null, reasoningEffort: nextEffort });
-      this.outbound.updateSessionModel(loaded.record.localSessionId, model, loaded.session.modelProvider, nextEffort);
+      const reasoningEffort = loaded.runtime.listSessionModels ? loaded.session.reasoningEffort : nextEffort;
+      this.store.updateRuntimeSession(loaded.record.localSessionId, { model, modelBackendVariant: variant ?? null, reasoningEffort });
+      this.outbound.updateSessionModel(loaded.record.localSessionId, model, loaded.session.modelProvider, reasoningEffort);
     });
     const effortMessage = nextEffort && nextEffort !== currentEffort
       ? `，思考强度已自动调整为 ${nextEffort}`
@@ -8266,7 +8285,7 @@ export class ProxySessionController {
     if (options.expectedProvider && options.expectedProvider !== selectedSettings.modelProvider) {
       throw new Error("Provider 已发生变化，请重新打开运行设置后选择。");
     }
-    const models = await loaded.runtime.listModels(selectedSettings.modelProvider, selectedSettings.model);
+    const models = await this.sessionModels(loaded, selectedSettings.modelProvider, selectedSettings.model);
     const currentModel = models.find((item) => item.id === selectedSettings.model)
       ?? models.find((item) => item.isDefault);
     if (!currentModel) throw new Error("当前运行时没有可配置思考强度的模型。");
@@ -9370,7 +9389,9 @@ export class ProxySessionController {
     const local = direct ?? this.findStoredSessionByReference(taskId);
     const workspace = options.source === "workspace";
     if (local && !workspace && this.isWorkspaceTaskArchiving(local.localSessionId)) throw new Error("任务正在归档，请稍后重试。");
-    if (local && (!this.isCodexSession(local) || !local.remoteSessionId && !workspace)) {
+    const localArchive = workspace && local && !this.isCodexSession(local)
+      && agentCapabilities(this.runtimes.forAgent(local.agentName)).workspace;
+    if (local && !localArchive && (!this.isCodexSession(local) || !local.remoteSessionId && !workspace)) {
       throw new Error("当前 Agent 不支持归档任务。");
     }
     if (local && (
@@ -9390,10 +9411,10 @@ export class ProxySessionController {
 
     const wasCurrent = Boolean(local && this.store.getUserContext(contextKey)?.currentSessionId === local.localSessionId);
     let title = local?.title, agentName: string, remoteSessionId: string;
-    if (workspace && local && (!local.remoteSessionId || this.store.inMemory)) {
+    if (workspace && local && (!local.remoteSessionId || this.store.inMemory || localArchive)) {
       agentName = local.agentName; remoteSessionId = local.remoteSessionId ?? "";
       const runtime = this.runtimes.forAgent(agentName);
-      if (this.store.inMemory && runtime.getSession(local.localSessionId)) await runtime.closeSession(local.localSessionId);
+      if ((this.store.inMemory || localArchive) && runtime.getSession(local.localSessionId)) await runtime.closeSession(local.localSessionId);
     } else {
       const remoteReference = local ? remoteSessionReference(local.agentName, local.remoteSessionId!) : taskId;
       const { runtime, remote, agentName: remoteAgentName } = await this.resolveRemoteCodexSession(remoteReference, { view: "metadata" });

@@ -88,12 +88,18 @@ export class AcpProcessManager {
       logger.debug({ stderr: line }, "ACP agent stderr.");
     });
 
+    managed.child.stdin.on("error", error => {
+      if (this.processes.get(managed.processKey) !== managed) return;
+      logger.warn({ error }, "ACP input stream closed.");
+      this.stop(managed.processKey);
+    });
+
     managed.child.once("error", (error) => {
       logger.error({ error }, "ACP agent process error.");
     });
 
-    managed.child.once("exit", (code, signal) => {
-      this.processes.delete(managed.processKey);
+    managed.child.once("close", (code, signal) => {
+      if (this.processes.get(managed.processKey) === managed) this.processes.delete(managed.processKey);
       logger.info({ code, signal }, "ACP agent process exited.");
     });
   }

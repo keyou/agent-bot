@@ -2,9 +2,59 @@ import { describe, expect, test, vi } from "vitest";
 import type { AcpSessionManager } from "../../src/acp/AcpSessionManager.js";
 import type { JsonValue } from "../../src/acp/acpTypes.js";
 import { AcpRuntimeAdapter } from "../../src/runtime/AcpRuntimeAdapter.js";
+import { agentCapabilities } from "../../src/runtime/AgentCapabilities.js";
 import type { RuntimeEvent } from "../../src/runtime/types.js";
 
 describe("AcpRuntimeAdapter tool updates", () => {
+  test("OpenCode mode is separate from reasoning and an aborted read can end with end_turn", async () => {
+    const configOptions = [
+      { id: "model", type: "select", category: "model", currentValue: "local/code", options: [{ value: "local/code", name: "Code" }] },
+      { id: "mode", type: "select", category: "mode", currentValue: "build", options: [{ value: "build" }, { value: "plan" }] },
+    ];
+    let callbacks!: Parameters<AcpSessionManager["create"]>[0];
+    let finish!: (result: { stopReason: string }) => void;
+    const acp = {
+      features: { resume: true, image: true },
+      create: async (input: typeof callbacks) => {
+        callbacks = input;
+        return { acpSessionId: "remote", configOptions };
+      },
+      get: () => ({ configOptions }),
+      prompt: () => new Promise<{ stopReason: string }>(resolve => { finish = resolve; }),
+      cancel: vi.fn(),
+    };
+    const runtime = new AcpRuntimeAdapter(acp as unknown as AcpSessionManager);
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent(event => events.push(event));
+    await runtime.createSession({ localSessionId: "s", agentName: "opencode", cwd: process.cwd(), permissionMode: "confirm" });
+    expect(agentCapabilities(runtime, "s")).toMatchObject({
+      workspace: true, modelSelection: true, reasoningEffort: false, resumeSession: true, imageInput: true, steer: false,
+    });
+    expect(runtime.listSessionModels("s")).toMatchObject([{ id: "local/code", supportedReasoningEfforts: [] }]);
+
+    const first = await runtime.startTurn("s", "read");
+    const ask = () => callbacks.onPermissionRequest({} as never, {
+      sessionId: "remote", toolCall: { title: "read" },
+      options: [{ kind: "allow_once", name: "Allow once", optionId: "once" }],
+    });
+    const pending = ask();
+    await runtime.cancelTurn("s", first);
+    await runtime.cancelTurn("s", first);
+    expect(acp.cancel).toHaveBeenCalledExactlyOnceWith("s");
+    await expect(pending).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+    await expect(ask()).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+    expect(events.map(event => event.type)).toEqual(["turn_started", "approval_requested"]);
+    expect(runtime.getSession("s")?.activeTurnId).toBe(first);
+    finish({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: "turn_cancelled", turnId: first }));
+
+    const second = await runtime.startTurn("s", "next");
+    await runtime.cancelTurn("s", first);
+    expect(acp.cancel).toHaveBeenCalledOnce();
+    finish({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: "turn_completed", turnId: second }));
+  });
+
   test.each(["accept", "decline"] as const)("reports the %s approval decision before continuing the turn", async (decision) => {
     let onPermissionRequest: Parameters<AcpSessionManager["create"]>[0]["onPermissionRequest"] | undefined;
     const acp = {
@@ -89,6 +139,7 @@ describe("AcpRuntimeAdapter tool updates", () => {
         onUpdate = input.onUpdate;
         return { acpSessionId: "acp_remote_1" };
       }),
+      get: vi.fn(() => ({ configOptions: [] })),
       prompt: vi.fn(() => promptFinished),
       cancel: vi.fn(),
       close: vi.fn(async () => undefined),
@@ -105,7 +156,7 @@ describe("AcpRuntimeAdapter tool updates", () => {
       permissionMode: "auto",
     });
     await expect(runtime.setReasoningEffort("s1", "high")).rejects.toThrow(
-      "ACP runtime does not expose reasoning effort through Agent Bot.",
+      "当前 Agent 不支持所选配置。",
     );
     await runtime.startTurn("s1", "inspect the directory");
 

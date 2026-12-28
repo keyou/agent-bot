@@ -14,6 +14,12 @@ import {
 
 type ClientMethodHandler = (params: JsonValue | undefined) => Promise<JsonValue>;
 
+export class AcpRequestError extends Error {
+  constructor(readonly code: number, method: string, message: string) {
+    super(`${method} failed: ${message}`);
+  }
+}
+
 interface PendingRequest {
   resolve: (value: JsonValue) => void;
   reject: (error: Error) => void;
@@ -77,15 +83,18 @@ export class AcpJsonRpcConnection extends EventEmitter {
       return (await responsePromise) as T;
     }
 
-    return (await Promise.race([
-      responsePromise,
-      new Promise<JsonValue>((_resolve, reject) => {
-        setTimeout(() => {
-          this.pending.delete(id);
-          reject(new Error(`ACP request timed out: ${method}`));
-        }, timeoutMs);
-      }),
-    ])) as T;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return (await Promise.race([
+        responsePromise,
+        new Promise<JsonValue>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            this.pending.delete(id);
+            reject(new Error(`ACP request timed out: ${method}`));
+          }, timeoutMs);
+        }),
+      ])) as T;
+    } finally { clearTimeout(timer); }
   }
 
   notify(method: string, params?: JsonValue): void {
@@ -101,6 +110,7 @@ export class AcpJsonRpcConnection extends EventEmitter {
   }
 
   close(): void {
+    if (this.closed) return;
     this.closed = true;
     for (const pending of this.pending.values()) {
       pending.reject(new Error("ACP connection closed."));
@@ -135,6 +145,11 @@ export class AcpJsonRpcConnection extends EventEmitter {
       return;
     }
 
+    if (!message || typeof message !== "object") {
+      this.invalidLineWarning.warn(this.logger, line, "Ignoring invalid ACP message.");
+      return;
+    }
+
     if (isJsonRpcResponse(message)) {
       this.handleResponse(message);
       return;
@@ -162,7 +177,7 @@ export class AcpJsonRpcConnection extends EventEmitter {
 
     this.pending.delete(message.id);
     if ("error" in message) {
-      pending.reject(new Error(`${pending.method} failed: ${message.error.message}`));
+      pending.reject(new AcpRequestError(message.error.code, pending.method, message.error.message));
       return;
     }
 
@@ -208,6 +223,7 @@ export class AcpJsonRpcConnection extends EventEmitter {
   }
 
   private write(message: JsonRpcMessage): void {
+    if (this.closed) return;
     const serialized = JSON.stringify(message);
     this.process.stdin.write(`${serialized}\n`, "utf8");
   }

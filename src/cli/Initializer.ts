@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { cliText } from "./i18n.js";
+import type { AgentConfig } from "../config/schema.js";
 import { fileURLToPath } from "node:url";
 import { parse as parseDotEnv } from "dotenv";
 import { isMap, isScalar, parseDocument, type YAMLMap } from "yaml";
@@ -185,6 +186,7 @@ export function writeConfiguredAgentSelection(
   configPath: string,
   agentNames: string[],
   defaultAgent: string,
+  detected: Record<string, AgentConfig> = {},
 ): boolean {
   const selected = new Set(agentNames.map((name) => name.trim()).filter(Boolean));
   if (selected.size === 0) {
@@ -216,6 +218,9 @@ export function writeConfiguredAgentSelection(
     ));
   }
   for (const agentName of selected) {
+    if (!configuredAgents.has(agentName) && Object.hasOwn(detected, agentName)) {
+      configuredAgents.set(agentName, document.createNode(detected[agentName]));
+    }
     if (!configuredAgents.has(agentName)) {
       throw new Error(cliText(
         `Cannot configure an Agent that is not defined: ${agentName}`,

@@ -10,6 +10,7 @@ import type {
   JsonValue,
 } from "./acpTypes.js";
 import { AcpProcessManager, type ManagedAcpProcess } from "./AcpProcessManager.js";
+import { AcpRequestError } from "./AcpJsonRpcConnection.js";
 
 export interface RuntimeSession {
   localSessionId: string;
@@ -18,6 +19,7 @@ export interface RuntimeSession {
   acpSessionId: string;
   managed: ManagedAcpProcess;
   running: boolean;
+  onDisconnect?: () => void;
   configOptions?: JsonValue;
   availableCommands?: JsonValue;
   onUpdate: (session: RuntimeSession, update: Record<string, JsonValue>) => void;
@@ -26,6 +28,9 @@ export interface RuntimeSession {
 
 export interface CreateRuntimeSessionInput {
   localSessionId: string;
+  remoteSessionId?: string;
+  additionalDirectories?: string[];
+  onDisconnect?: () => void;
   agentName: string;
   cwd: string;
   onUpdate: (session: RuntimeSession, update: Record<string, JsonValue>) => void;
@@ -40,6 +45,19 @@ export class AcpSessionManager {
   private readonly sessionsByAcpId = new Map<string, RuntimeSession>();
   private processStart?: Promise<ManagedAcpProcess>;
   private processVersion?: string;
+  private handshake?: AcpInitializeResult;
+
+  get features() {
+    const capabilities = this.handshake?.agentCapabilities;
+    const session = capabilities?.sessionCapabilities;
+    const prompt = capabilities?.promptCapabilities;
+    return {
+      resume: isObject(session) && isObject(session.resume),
+      load: capabilities?.loadSession === true,
+      directories: isObject(session) && isObject(session.additionalDirectories),
+      image: isObject(prompt) && prompt.image === true,
+    };
+  }
 
   constructor(
     private readonly agentName: string,
@@ -68,19 +86,43 @@ export class AcpSessionManager {
     const managed = await this.process();
     const connection = managed.connection;
 
-    const newSessionResult = await connection.request<AcpSessionNewResult>("session/new", {
-      cwd,
-      mcpServers: [],
-    });
+    const id = input.remoteSessionId;
+    const features = this.features;
+    if (id && !features.resume && !features.load) {
+      throw new Error("此 Agent 不支持恢复原会话。历史记录已保留，请新建任务。");
+    }
+    const method = id ? (features.resume ? "session/resume" : "session/load") : "session/new";
+    const params = {
+      cwd, mcpServers: [], ...(id ? { sessionId: id } : {}),
+      ...(features.directories && input.additionalDirectories?.length ? { additionalDirectories: input.additionalDirectories } : {}),
+    };
+    const open = () => connection.request<Partial<AcpSessionNewResult>>(method, params, 60_000);
+    let result;
+    try {
+      result = await open();
+    } catch (error) {
+      if (!(error instanceof AcpRequestError) || error.code !== -32000) throw error;
+      // An advertised auth method does not imply that login is required. Never start an unsolicited OAuth flow.
+      const methods = this.handshake?.authMethods ?? [];
+      if (methods.length !== 1 || methods[0]?.type === "terminal") {
+        throw new Error(`${this.agent.title} 尚未登录，请先在终端运行 ${this.agent.command} 完成登录，再重试。`, { cause: error });
+      }
+      await connection.request("authenticate", { methodId: methods[0]!.id }, 60_000);
+      result = await open();
+    }
+    const sessionId = result?.sessionId ?? id;
+    if (typeof sessionId !== "string" || !sessionId || (id && sessionId !== id)) throw new Error("ACP 返回的会话 ID 无效。");
+    if (this.sessionsByAcpId.has(sessionId)) throw new Error("此 ACP 会话已由其他任务使用。");
 
     const runtime: RuntimeSession = {
       localSessionId: input.localSessionId,
       agentName: input.agentName,
       cwd,
-      acpSessionId: newSessionResult.sessionId,
+      acpSessionId: sessionId,
       managed,
       running: false,
-      configOptions: newSessionResult.configOptions,
+      configOptions: result?.configOptions,
+      onDisconnect: input.onDisconnect,
       onUpdate: input.onUpdate,
       onPermissionRequest: input.onPermissionRequest,
     };
@@ -90,7 +132,7 @@ export class AcpSessionManager {
     return runtime;
   }
 
-  async prompt(localSessionId: string, text: string): Promise<AcpPromptResult> {
+  async prompt(localSessionId: string, text: string, images: JsonValue[] = []): Promise<AcpPromptResult> {
     const session = this.requireSession(localSessionId);
     if (session.running) {
       throw new Error(`Session is already running: ${localSessionId}`);
@@ -100,12 +142,7 @@ export class AcpSessionManager {
     try {
       return await session.managed.connection.request<AcpPromptResult>("session/prompt", {
         sessionId: session.acpSessionId,
-        prompt: [
-          {
-            type: "text",
-            text,
-          },
-        ],
+        prompt: [...(text ? [{ type: "text", text }] : []), ...images],
       });
     } finally {
       session.running = false;
@@ -122,13 +159,10 @@ export class AcpSessionManager {
   async close(localSessionId: string): Promise<void> {
     const session = this.requireSession(localSessionId);
     try {
-      await session.managed.connection.request(
-        "session/close",
-        {
-          sessionId: session.acpSessionId,
-        },
-        1500,
-      );
+      const capabilities = this.handshake?.agentCapabilities?.sessionCapabilities;
+      if (isObject(capabilities) && isObject(capabilities.close)) {
+        await session.managed.connection.request("session/close", { sessionId: session.acpSessionId }, 1500);
+      }
     } catch (error) {
       this.logger.debug({ error, localSessionId }, "Ignoring session/close failure.");
     }
@@ -142,6 +176,7 @@ export class AcpSessionManager {
     this.sessionsByAcpId.clear();
     this.processStart = undefined;
     this.processVersion = undefined;
+    this.handshake = undefined;
     this.processManager.stopAll();
   }
 
@@ -151,7 +186,7 @@ export class AcpSessionManager {
       sessionId: session.acpSessionId,
       configId,
       value,
-    });
+    }, 30_000);
 
     if (isObject(result) && "configOptions" in result) {
       session.configOptions = result.configOptions;
@@ -169,9 +204,9 @@ export class AcpSessionManager {
   }
 
   private async process(): Promise<ManagedAcpProcess> {
+    if (this.processStart) return this.processStart;
     const existing = this.processManager.get(this.agentName);
     if (existing) return existing;
-    if (this.processStart) return this.processStart;
     const start = this.startProcess();
     this.processStart = start;
     try {
@@ -186,6 +221,15 @@ export class AcpSessionManager {
     const managed = this.processManager.start(this.agentName, this.agentName, this.agent);
     try {
       const connection = managed.connection;
+      connection.on("close", () => {
+        for (const [key, session] of this.sessions) {
+          if (session.managed !== managed) continue;
+          this.sessions.delete(key);
+          this.sessionsByAcpId.delete(session.acpSessionId);
+          session.onDisconnect?.();
+        }
+        this.handshake = undefined;
+      });
       connection.registerHandler("session/request_permission", async (params) => {
         const permission = params as unknown as AcpPermissionRequestParams;
         const target = this.sessionsByAcpId.get(permission.sessionId);
@@ -195,9 +239,10 @@ export class AcpSessionManager {
       connection.on("notification", (method, params) => {
         if (method !== "session/update") return;
         const updateParams = params as unknown as AcpSessionUpdateParams;
+        if (!updateParams || !isObject(updateParams.update)) return;
         const target = this.sessionsByAcpId.get(updateParams.sessionId);
         if (!target) {
-          this.logger.debug({ updateParams }, "Ignoring update for unknown ACP session.");
+          this.logger.debug({ sessionId: updateParams.sessionId }, "Ignoring update for unknown ACP session.");
           return;
         }
         this.applySessionUpdate(target, updateParams.update);
@@ -211,14 +256,13 @@ export class AcpSessionManager {
           title: "Agent Bot",
           version: "0.1.0",
         },
-      });
+      }, 30_000);
+      if (initializeResult.protocolVersion !== undefined && initializeResult.protocolVersion !== 1) {
+        throw new Error(`不支持的 ACP 协议版本：${initializeResult.protocolVersion}`);
+      }
+      this.handshake = initializeResult;
       const version = initializeResult.agentInfo?.version?.trim();
       if (version) this.processVersion = version;
-      if (initializeResult.authMethods?.length) {
-        const method = initializeResult.authMethods[0];
-        this.logger.info({ methodId: method.id }, "Authenticating ACP agent with first advertised method.");
-        await connection.request("authenticate", { methodId: method.id });
-      }
       return managed;
     } catch (error) {
       this.processManager.stop(this.agentName);
@@ -238,6 +282,6 @@ export class AcpSessionManager {
   }
 }
 
-function isObject(value: JsonValue): value is Record<string, JsonValue> {
+function isObject(value: JsonValue | undefined): value is Record<string, JsonValue> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

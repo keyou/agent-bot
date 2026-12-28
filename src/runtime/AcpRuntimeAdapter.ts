@@ -1,4 +1,8 @@
+import { readFile } from "node:fs/promises";
+import { extname } from "node:path";
 import type { JsonValue } from "../acp/acpTypes.js";
+import { acpSettings } from "../acp/AcpSettings.js";
+import { basicCapabilities, type AgentCapabilities } from "./AgentCapabilities.js";
 import { AcpSessionManager } from "../acp/AcpSessionManager.js";
 import { createId } from "../utils/id.js";
 import type {
@@ -19,6 +23,7 @@ import type {
 interface ActiveAcpTurn {
   turnId: string;
   finalText: string;
+  cancelRequested?: boolean;
 }
 
 export class AcpRuntimeAdapter implements AgentRuntime {
@@ -34,6 +39,22 @@ export class AcpRuntimeAdapter implements AgentRuntime {
 
   constructor(private readonly acp: AcpSessionManager) {}
 
+  capabilities(localSessionId?: string): AgentCapabilities {
+    const features = this.acp.features;
+    const options = localSessionId && this.sessions.has(localSessionId) ? this.settings(localSessionId) : undefined;
+    return {
+      ...basicCapabilities,
+      resumeSession: Boolean(features?.resume || features?.load),
+      imageInput: Boolean(features?.image),
+      modelSelection: Boolean(options?.model),
+      reasoningEffort: Boolean(options?.effort),
+    };
+  }
+
+  private settings(id: string) { return acpSettings(this.acp.get(id)?.configOptions); }
+
+  listSessionModels(id: string): ModelOption[] { return this.settings(id).models; }
+
   getSession(localSessionId: string): RuntimeSession | undefined {
     return this.sessions.get(localSessionId);
   }
@@ -43,8 +64,22 @@ export class AcpRuntimeAdapter implements AgentRuntime {
   }
 
   async createSession(input: CreateRuntimeSessionInput): Promise<RuntimeSession> {
+    return this.openSession(input);
+  }
+
+  async resumeSession(input: ResumeRuntimeSessionInput): Promise<RuntimeSession> {
+    return this.openSession(input, input.remoteSessionId);
+  }
+
+  private async openSession(input: CreateRuntimeSessionInput, remoteSessionId?: string): Promise<RuntimeSession> {
     const created = await this.acp.create({
       localSessionId: input.localSessionId,
+      remoteSessionId,
+      additionalDirectories: input.runtimeWorkspaceRoots?.slice(1),
+      onDisconnect: () => {
+        this.sessions.delete(input.localSessionId);
+        this.cancelApprovals(input.localSessionId);
+      },
       agentName: input.agentName,
       cwd: input.cwd,
       onUpdate: (_session, update) => this.handleUpdate(input.localSessionId, update),
@@ -52,14 +87,13 @@ export class AcpRuntimeAdapter implements AgentRuntime {
         new Promise<JsonValue>((resolve) => {
           const requestId = createId("approval");
           const active = this.activeTurns.get(input.localSessionId);
+          if (!active || active.cancelRequested) return resolve({ outcome: { outcome: "cancelled" } });
           const optionIds = new Map<ApprovalDecision, string>();
           for (const option of params.options) {
-            if (option.kind.startsWith("allow")) optionIds.set("accept", option.optionId);
-            if (option.kind.startsWith("reject") || option.kind.startsWith("deny")) {
-              optionIds.set("decline", option.optionId);
-            }
+            if (option.kind === "allow_once") optionIds.set("accept", option.optionId);
+            if (option.kind === "reject_once" || option.kind === "deny_once") optionIds.set("decline", option.optionId);
           }
-          const turnId = active?.turnId ?? "unknown";
+          const turnId = active.turnId;
           this.approvals.set(requestId, { sessionId: input.localSessionId, turnId, resolve, optionIds });
           this.emit({
             type: "approval_requested",
@@ -76,6 +110,7 @@ export class AcpRuntimeAdapter implements AgentRuntime {
           });
         }),
     });
+    const settings = acpSettings(created.configOptions);
     const session: RuntimeSession = {
       localSessionId: input.localSessionId,
       remoteSessionId: created.acpSessionId,
@@ -83,16 +118,21 @@ export class AcpRuntimeAdapter implements AgentRuntime {
       agentName: input.agentName,
       cwd: input.cwd,
       title: input.title,
-      model: input.model,
-      reasoningEffort: input.reasoningEffort,
+      model: settings.model?.currentValue ?? input.model,
+      reasoningEffort: settings.effort?.currentValue ?? input.reasoningEffort,
       permissionMode: input.permissionMode,
     };
     this.sessions.set(input.localSessionId, session);
+    try {
+      if (input.model && settings.model && session.model !== input.model) await this.setModel(input.localSessionId, input.model);
+      if (input.reasoningEffort && settings.effort && session.reasoningEffort !== input.reasoningEffort) {
+        await this.setReasoningEffort(input.localSessionId, input.reasoningEffort);
+      }
+    } catch (error) {
+      await this.closeSession(input.localSessionId);
+      throw error;
+    }
     return session;
-  }
-
-  async resumeSession(input: ResumeRuntimeSessionInput): Promise<RuntimeSession> {
-    return this.createSession(input);
   }
 
   async readSessionMetadata(_remoteSessionId: string): Promise<RuntimeSessionMetadata> {
@@ -105,25 +145,39 @@ export class AcpRuntimeAdapter implements AgentRuntime {
 
   async startTurn(sessionId: string, prompt: RuntimePrompt): Promise<string> {
     const { text, localImagePaths } = normalizeRuntimePrompt(prompt);
-    if (localImagePaths.length > 0) {
-      throw new Error("当前 ACP Agent 不支持图片输入，请切换到支持图片输入的 App Server Agent 后重试。");
+    if (localImagePaths.length && !this.acp.features?.image) {
+      throw new Error("当前 ACP Agent 不支持图片输入。");
     }
+    const images = await Promise.all(localImagePaths.map(async file => {
+      const mimeType = imageTypes.get(extname(file).toLowerCase());
+      if (!mimeType) throw new Error("不支持的图片格式。");
+      return { type: "image", mimeType, data: await readFile(file, "base64") };
+    }));
     const session = this.requireSession(sessionId);
+    if (session.activeTurnId) throw new Error("当前任务正在执行，请稍后重试。");
     const turnId = createId("turn");
     session.activeTurnId = turnId;
     this.activeTurns.set(sessionId, { turnId, finalText: "" });
     this.toolsBySession.set(sessionId, new Map());
     this.emit({ type: "turn_started", sessionId, turnId, startedAt: Date.now() });
-    void this.acp.prompt(sessionId, text).then(
-      () => {
+    void this.acp.prompt(sessionId, text, images).then(
+      (result) => {
         const active = this.activeTurns.get(sessionId);
         if (!active || active.turnId !== turnId) return;
         session.activeTurnId = undefined;
         this.activeTurns.delete(sessionId);
         this.toolsBySession.delete(sessionId);
-        this.emit({ type: "turn_completed", sessionId, turnId, finalResponse: active.finalText });
+        this.cancelApprovals(sessionId);
+        // OpenCode may return end_turn after aborting a pending tool on session/cancel.
+        if (result?.stopReason === "cancelled" || (active.cancelRequested && result?.stopReason === "end_turn")) {
+          this.emit({ type: "turn_cancelled", sessionId, turnId });
+        } else {
+          this.emit({ type: "turn_completed", sessionId, turnId, finalResponse: active.finalText });
+        }
       },
       (error: unknown) => {
+        if (this.activeTurns.get(sessionId)?.turnId !== turnId) return;
+        this.cancelApprovals(sessionId);
         session.activeTurnId = undefined;
         this.activeTurns.delete(sessionId);
         this.toolsBySession.delete(sessionId);
@@ -143,15 +197,23 @@ export class AcpRuntimeAdapter implements AgentRuntime {
   }
 
   async cancelTurn(sessionId: string, turnId: string): Promise<void> {
+    const active = this.activeTurns.get(sessionId);
+    if (!active || active.turnId !== turnId || active.cancelRequested) return;
     this.acp.cancel(sessionId);
-    const session = this.requireSession(sessionId);
-    session.activeTurnId = undefined;
-    this.activeTurns.delete(sessionId);
-    this.toolsBySession.delete(sessionId);
-    this.emit({ type: "turn_cancelled", sessionId, turnId });
+    active.cancelRequested = true;
+    this.cancelApprovals(sessionId);
+  }
+
+  private cancelApprovals(sessionId: string) {
+    for (const [key, pending] of this.approvals) {
+      if (pending.sessionId !== sessionId) continue;
+      this.approvals.delete(key);
+      pending.resolve({ outcome: { outcome: "cancelled" } });
+    }
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    this.cancelApprovals(sessionId);
     await this.acp.close(sessionId);
     this.sessions.delete(sessionId);
     this.activeTurns.delete(sessionId);
@@ -162,12 +224,26 @@ export class AcpRuntimeAdapter implements AgentRuntime {
     this.requireSession(sessionId).title = title;
   }
 
-  async setModel(): Promise<void> {
-    throw new Error("ACP runtime does not expose model selection through Agent Bot.");
+  async setModel(id: string, model: string): Promise<void> {
+    await this.setOption(id, "model", model);
   }
 
-  async setReasoningEffort(_sessionId: string, _effort: string): Promise<void> {
-    throw new Error("ACP runtime does not expose reasoning effort through Agent Bot.");
+  async setReasoningEffort(id: string, effort: string): Promise<void> {
+    await this.setOption(id, "effort", effort);
+  }
+
+  private async setOption(id: string, key: "model" | "effort", value: string) {
+    const session = this.requireSession(id);
+    const field = this.settings(id)[key];
+    if (!field?.choices.some(option => option.value === value)) throw new Error("当前 Agent 不支持所选配置。");
+    await this.acp.setConfigOption(id, field.id, value);
+    this.syncOptions(session);
+  }
+
+  private syncOptions(session: RuntimeSession): void {
+    const settings = this.settings(session.localSessionId);
+    session.model = settings.model?.currentValue;
+    session.reasoningEffort = settings.effort?.currentValue;
   }
 
   async setPermissionMode(sessionId: string, mode: PermissionMode): Promise<void> {
@@ -184,8 +260,8 @@ export class AcpRuntimeAdapter implements AgentRuntime {
       throw new Error("Approval request is no longer pending.");
     }
     this.approvals.delete(requestId);
-    const optionId = pending.optionIds.get(decision) ?? pending.optionIds.get(decision === "cancel" ? "decline" : "accept");
-    pending.resolve({ outcome: { outcome: "selected", optionId: optionId ?? decision } });
+    const optionId = pending.optionIds.get(decision);
+    pending.resolve({ outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } });
     this.emit({ type: "approval_resolved", sessionId, turnId: pending.turnId, requestId, decision });
   }
 
@@ -199,6 +275,7 @@ export class AcpRuntimeAdapter implements AgentRuntime {
   }
 
   close(): void {
+    for (const id of this.sessions.keys()) this.cancelApprovals(id);
     this.acp.shutdown();
     this.sessions.clear();
     this.activeTurns.clear();
@@ -207,9 +284,25 @@ export class AcpRuntimeAdapter implements AgentRuntime {
   }
 
   private handleUpdate(sessionId: string, update: Record<string, JsonValue>): void {
+    const updateType = update.sessionUpdate;
+    if (updateType === "config_option_update") {
+      const session = this.sessions.get(sessionId);
+      if (session) this.syncOptions(session);
+      return;
+    }
     const active = this.activeTurns.get(sessionId);
     if (!active) return;
-    const updateType = update.sessionUpdate;
+    if (updateType === "agent_thought_chunk" && isRecord(update.content) && typeof update.content.text === "string") {
+      this.emit({ type: "reasoning_delta", sessionId, turnId: active.turnId, text: update.content.text,
+        itemId: stringField(update, "messageId") ?? active.turnId, contentIndex: 0 });
+      return;
+    }
+    if (updateType === "plan" && Array.isArray(update.entries)) {
+      this.emit({ type: "plan_updated", sessionId, turnId: active.turnId, steps: update.entries.flatMap(entry =>
+        isRecord(entry) && typeof entry.content === "string" ? [{ text: entry.content,
+          status: entry.status === "completed" || entry.status === "in_progress" ? entry.status : "pending" }] : []) });
+      return;
+    }
     if (updateType === "agent_message_chunk" && isRecord(update.content) && typeof update.content.text === "string") {
       active.finalText += update.content.text;
       this.emit({ type: "agent_text_delta", sessionId, turnId: active.turnId, text: update.content.text });
@@ -326,6 +419,11 @@ function extractExitCode(update: Record<string, JsonValue>): number | undefined 
   const output = recordField(recordField(update, "rawOutput"), "output") ?? recordField(update, "rawOutput");
   return numberField(output, "exitCode") ?? numberField(output, "code");
 }
+
+const imageTypes = new Map([
+  [".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"],
+  [".gif", "image/gif"], [".webp", "image/webp"],
+]);
 
 function normalizeRuntimePrompt(prompt: RuntimePrompt): { text: string; localImagePaths: string[] } {
   return typeof prompt === "string"

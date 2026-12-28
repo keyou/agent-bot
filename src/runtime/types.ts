@@ -356,6 +356,8 @@ export interface SubscriptionQuota {
 
 export interface AgentRuntime {
   readonly kind: RuntimeKind;
+  capabilities?(localSessionId?: string): Readonly<import("./AgentCapabilities.js").AgentCapabilities>;
+  listSessionModels?(localSessionId: string): ModelOption[];
   readSubscriptionQuota?(localSessionId?: string, provider?: string): Promise<SubscriptionQuota | undefined>;
   getProcessInfo?(): AgentProcessInfo;
   getThreadWriterLockPath?(remoteSessionId: string): string | undefined;

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { parse as parseYaml } from "yaml";
+import { antigravityAgent } from "../../src/cli/AgentPrerequisites.js";
 import {
   acquireInitializationLock,
   cleanupFeishuCredentialTemporaryFiles,
@@ -303,6 +304,20 @@ describe("initializeAgentBot", () => {
       agents: [{ name: "custom", title: "Custom Agent" }],
       defaultAgent: "custom",
     });
+  });
+
+  test("adds detected Antigravity only when selected and preserves custom definitions", () => {
+    const { home } = createFixture();
+    fs.mkdirSync(home, { recursive: true });
+    const configPath = path.join(home, "config.yaml");
+    fs.writeFileSync(configPath, "agents:\n  codex: { command: codex }\ndefaults: { agent: codex }\n");
+    const detected = { antigravity: antigravityAgent };
+    writeConfiguredAgentSelection(configPath, ["codex"], "codex", detected);
+    expect(parseYaml(fs.readFileSync(configPath, "utf8")).agents.antigravity).toBeUndefined();
+    writeConfiguredAgentSelection(configPath, ["antigravity"], "antigravity", detected);
+    expect(parseYaml(fs.readFileSync(configPath, "utf8"))).toEqual({ agents: detected, defaults: { agent: "antigravity" } });
+    expect(writeConfiguredAgentSelection(configPath, ["antigravity"], "antigravity",
+      { antigravity: { ...antigravityAgent, command: "different" } })).toBe(false);
   });
 
   test("keeps only selected Agents and sets the selected default atomically", () => {
