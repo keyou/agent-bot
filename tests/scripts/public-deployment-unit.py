@@ -39,6 +39,80 @@ class DeploymentTests(unittest.TestCase):
 
     def test_complete_bundle(self): self.assertEqual(deployment.verify_bundle(self.root), self.manifest)
 
+    def make_releases(self):
+        root = self.root / 'service'
+        root.mkdir()
+        bundles = []
+        for i in range(6):
+            stamp = f'2026122{i}T120000Z'
+            name = f'agentbot-public-0.1.29-alpha.{i}-{stamp}-amd64'
+            bundle = self.root / 'releases' / stamp / name
+            bundle.mkdir(parents=True)
+            self.manifest['release'] = name
+            self.manifest['configIds']['app'] = 'sha256:' + str(i + 10).zfill(64)
+            for filename in deployment.BUNDLE_FILES - {'manifest.json'}:
+                (bundle / filename).write_text('fixture')
+            (bundle / 'manifest.json').write_text(json.dumps(self.manifest))
+            (bundle / 'SHA256SUMS').write_text(''.join(
+                hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n' for p in bundle.iterdir()))
+            bundles.append(bundle)
+        return root, bundles
+
+    def test_retention_is_opt_in_and_tracks_success_order_including_rollback(self):
+        root, (a, b, c, d, e, untracked) = self.make_releases()
+        upload = b.parent / 'upload'
+        upload.mkdir()
+        archive = upload / (b.name + '.tar.gz')
+        archive.touch()
+        def accept(path, enable=False):
+            deployment.retain_releases(root, path, deployment.verify_bundle(path), 'test', enable)
+        accept(a)
+        self.assertFalse((root / 'release-retention.json').exists())
+        accept(a, True)
+        accept(b)
+        accept(b)
+        accept(a)
+        accept(c)
+        accept(d)
+        accept(d)
+        self.assertTrue(archive.exists())
+        self.assertTrue(b.exists())
+        old_id = deployment.verify_bundle(b)['configIds']['app']
+        shared = deployment.verify_bundle(c)['images']['app']
+        with patch.object(deployment, 'run', side_effect=[old_id + '\n' + shared, '', None]) as run:
+            accept(e)
+            run.assert_called_with(['docker', 'image', 'rm', '--no-prune', old_id])
+        self.assertFalse(b.parent.exists())
+        for path in [e, d, c, a, untracked]: self.assertTrue(path.exists())
+        self.assertEqual(json.loads((root / 'release-retention.json').read_text())['releases'], [e.name, d.name, c.name, a.name])
+
+    def test_retention_blocks_unexpected_files_symlinks_and_invalid_rollback(self):
+        root, (a, b, c, d, e, _) = self.make_releases()
+        def rotate():
+            deployment.write_json(root / 'release-retention.json', {
+                'project': 'test', 'base': str(a.parent.parent), 'releases': [d.name, c.name, b.name, a.name]})
+            deployment.retain_releases(root, e, deployment.verify_bundle(e), 'test')
+        extra = a / 'unknown.sqlite'
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, 'Unexpected bundle'): rotate()
+        extra.unlink()
+        (a.parent / 'upload').symlink_to(root)
+        with self.assertRaisesRegex(ValueError, 'symlink'): rotate()
+        (a.parent / 'upload').unlink()
+        (c / 'images.tar').write_text('damaged')
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'): rotate()
+        self.assertTrue(a.exists())
+        self.assertEqual(len(json.loads((root / 'release-retention.json').read_text())['releases']), 5)
+
+    def test_retired_images_excludes_tagged_used_and_unrelated_images(self):
+        manifest = self.manifest
+        used = manifest['configIds']['app']
+        with patch.object(deployment, 'run', side_effect=[used + '\nunrelated', 'stopped-container', used]):
+            self.assertEqual(deployment.retired_images([manifest], []), [])
+        with patch.object(deployment, 'run') as run:
+            self.assertEqual(deployment.retired_images([manifest], [manifest]), [])
+            run.assert_not_called()
+
     def test_backup_includes_invitation_key_with_database(self):
         backups = self.root / 'backups'
         backups.mkdir()

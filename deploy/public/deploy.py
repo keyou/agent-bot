@@ -23,6 +23,10 @@ from admin_access import prepare_access, verify_access, ssh_users, tunnel_argume
 
 
 CONFIG_LABEL = 'io.agentbot.configuration'
+# Current bundle, two rollback points, and one more successful release before disposal.
+RETAINED_RELEASES = 1 + 2 + 1
+BUNDLE_FILES = {'manifest.json', 'images.tar', 'configuration.mjs', 'compose.mjs', 'configure.mjs',
+                'admin_access.py', 'deploy.py', 'deploy.sh', 'settings.example.json', 'README.md'}
 
 
 def service_fingerprints(root, configuration):
@@ -72,7 +76,7 @@ def write_json(filename, value):
 
 
 def verify_bundle(bundle):
-    required = {'manifest.json', 'images.tar', 'configuration.mjs', 'compose.mjs', 'configure.mjs', 'admin_access.py', 'deploy.py', 'deploy.sh', 'settings.example.json', 'README.md'}
+    required = BUNDLE_FILES
     seen = set()
     for line in (bundle / 'SHA256SUMS').read_text().splitlines():
         match = re.fullmatch(r'([a-f0-9]{64})  ([a-zA-Z0-9._-]+)', line)
@@ -101,6 +105,107 @@ def verify_bundle(bundle):
         if not re.fullmatch(r'sha256:[a-f0-9]{64}', image):
             raise ValueError('Invalid image identity in manifest.')
     return manifest
+
+
+def release_path(base, name):
+    match = re.fullmatch(r'agentbot-public-[0-9]+\.[0-9]+\.[0-9]+(?:-[\w.-]+)?-([0-9]{8}T[0-9]{6}Z)-(amd64|arm64)', name)
+    if not match:
+        raise ValueError('Invalid managed release name.')
+    bundle = base / match[1] / name
+    if bundle.resolve() != bundle or not bundle.is_dir():
+        raise ValueError('Missing release or symlink in release path: ' + name)
+    return bundle
+
+
+def release_files(bundle):
+    # Never recursively delete a release tree. Only remove known, regular artifacts.
+    stamp = bundle.parent
+    archives = {bundle.name + suffix for suffix in ('.tar.gz', '.tar.gz.sha256')}
+    paths = []
+    for directory in (stamp, stamp / 'upload'):
+        if directory.is_symlink():
+            raise ValueError('Unexpected symlink in release: ' + str(directory))
+        if not directory.exists(): continue
+        for path in directory.iterdir():
+            if path == bundle or path == stamp / 'upload': continue
+            if path.name not in archives | {'check_preservation.py', 'source-summary.json'}:
+                raise ValueError('Unexpected release contents: ' + str(path))
+            paths.append(path)
+    if {path.name for path in bundle.iterdir()} != BUNDLE_FILES | {'SHA256SUMS'}:
+        raise ValueError('Unexpected bundle contents: ' + str(bundle))
+    paths.extend(bundle.iterdir())
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('Not a regular release artifact: ' + str(path))
+    return paths
+
+
+def retired_images(retired, kept):
+    protected = {value for item in kept for key in ('images', 'configIds') for value in item[key].values()}
+    candidates = {item[key]['app'] for item in retired for key in ('images', 'configIds')} - protected
+    if not candidates: return []
+    dangling = set(run(['docker', 'image', 'ls', '--filter', 'dangling=true', '--quiet', '--no-trunc'], True).splitlines())
+    candidates &= dangling
+    if not candidates: return []
+    containers = run(['docker', 'ps', '--all', '--quiet', '--no-trunc'], True).splitlines()
+    if containers:
+        used = run(['docker', 'container', 'inspect', '--format', '{{.Image}}', *containers], True)
+        candidates.difference_update(used.splitlines())
+    return sorted(candidates)
+
+
+def retain_releases(root, bundle, manifest, project, enable=False):
+    ledger = root / 'release-retention.json'
+    if not enable and not ledger.exists(): return
+    base = bundle.parent.parent
+    previous = []
+    if ledger.exists():
+        state = json.loads(ledger.read_text())
+        if state['project'] != project or state['base'] != str(base):
+            raise ValueError('Retention belongs to another project or release root.')
+        previous = state['releases']
+    if previous and previous[0] == manifest['release']:
+        print('Retention: same release; skipped cleanup.')
+        return
+    if (root.is_relative_to(base) or base.is_relative_to(root) or base == Path('/') or
+            release_path(base, manifest['release']) != bundle):
+        raise ValueError('Use a separate release root with <UTC timestamp>/<bundle> directories.')
+    # Only successful deployments enter this ledger. Never infer rollback order from mtimes or release.json.
+    names = list(dict.fromkeys([manifest['release'], *previous]))
+    bundles = [release_path(base, name) for name in names]
+    if len({path.parent for path in bundles}) != len(bundles):
+        raise ValueError('Expected one release per timestamp.')
+    state = {'project': project, 'base': str(base), 'releases': names}
+    # Record the successful up even if inspection or garbage collection later fails.
+    write_json(ledger, state)
+    expired = bundles[RETAINED_RELEASES:]
+    if not expired:
+        print('Retention: recorded', len(names), 'releases; none expired.')
+        return
+    manifests = [manifest]
+    for path in bundles[1:]:
+        item = verify_bundle(path)
+        if item['release'] != path.name:
+            raise ValueError('Recorded release does not match its manifest.')
+        manifests.append(item)
+    files = [file for path in expired for file in release_files(path)]
+    entry = Path('/usr/local/bin/agentbot-public')
+    if entry.exists():
+        target = str(entry.resolve()) if entry.is_symlink() else entry.read_text()
+        if any(str(path.parent) in target for path in expired):
+            raise ValueError('The management command still references an expired release.')
+    images = retired_images(manifests[RETAINED_RELEASES:], manifests[:RETAINED_RELEASES])
+    print('Retention: keep', ', '.join(names[:RETAINED_RELEASES]), '| retire', len(expired), 'releases,',
+          len(images), 'unused app images and', len(files), 'files.')
+    for image in images:
+        run(['docker', 'image', 'rm', '--no-prune', image])
+    write_json(ledger, {**state, 'releases': names[:RETAINED_RELEASES]})
+    for file in files: file.unlink()
+    for path in expired:
+        path.rmdir()
+        upload = path.parent / 'upload'
+        if upload.exists(): upload.rmdir()
+        path.parent.rmdir()
 
 
 class Deployment:
@@ -254,7 +359,10 @@ def main():
     parser.add_argument('--service', choices=['gateway', 'cloud', 'admin', 'turn'])
     parser.add_argument('--tail', type=int, default=100)
     parser.add_argument('--allow-origin-change', action='store_true', help='Allow retiring public addresses after planning device connectivity')
+    parser.add_argument('--retain-releases', action='store_true', help='Keep two rollback releases and defer cleanup for one more successful deployment')
     args = parser.parse_args()
+    if args.retain_releases and args.command != 'up':
+        parser.error('--retain-releases requires up')
     if args.additional_origin and (args.command != 'init' or args.config):
         parser.error('Use --additional-origin with init --origin, or edit additionalOrigins in the JSON configuration.')
     if sys.platform != 'linux' or os.geteuid() != 0:
@@ -360,6 +468,10 @@ def main():
                     raise RuntimeError('Containers started, but HTTPS verification failed. Inspect gateway logs; check ACME validation, certificate trust and inbound 443. ' + str(error)) from error
                 time.sleep(3)
         print('Deployment healthy. Bootstrap credentials remain in exports/admin-bootstrap.json; never publish this file.')
+        try:
+            retain_releases(root, bundle, manifest, settings['project'], args.retain_releases)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+            print('Deployment healthy; retention incomplete: ' + str(error), file=sys.stderr)
         print('Use tunnel --ssh-target user@host for the private administrator URL.')
 
 
