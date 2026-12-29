@@ -421,6 +421,33 @@ test("rendered Markdown compares the requested versions without losing markup or
   expect(deleted.html).toContain("正在预览删除前的版本");
 }, 20_000);
 
+test("pages large Markdown logs and keeps deep links and source line numbers in sync", async () => {
+  const { root, url } = await viewer();
+  const block = '## Receipt\n\n~~~json\n{"result":true}\n~~~\n\n';
+  const text = block.repeat(2000) + "# Finish";
+  fs.writeFileSync(path.join(root, "agent.md"), text);
+  const read = (line: number, extra = {}) => fetch(api(url, "file", "agent.md", { line: String(line), ...extra }));
+  const first = await read(1), { document, html } = await first.json();
+  expect(document.page).toMatchObject({ start: 1, total: 12001, next: document.page.end + 1 });
+  expect(document.page.end).toBeLessThanOrEqual(400);
+  expect(html).not.toContain('class="markdown-pages"');
+  expect(html).toContain('class="language-json"');
+  expect(html).not.toContain("hljs-attr");
+  const last = await (await read(12001)).json();
+  expect(last.document.page.end).toBe(12001);
+  expect(last.html).toContain('data-source-start="12001"');
+  expect(last.html).toContain("Finish");
+  const previous = await (await read(last.document.page.previous)).json();
+  expect(previous.document.page.next).toBe(last.document.page.start);
+  const source = await (await read(12001, { source: "1" })).json();
+  expect(source.html).toContain('id="L12001"');
+  expect(source.html).not.toContain('id="L1"');
+  fs.writeFileSync(path.join(root, "agent.md"), "# Short");
+  const short = await (await read(12001)).json();
+  expect(short.html).toContain("Short");
+  expect(short.document.page).toBeUndefined();
+});
+
 test("renders Markdown and highlighted fences while local links and images remain inside the project", async () => {
   const { root, url } = await viewer(), outside = directory(); fs.writeFileSync(path.join(outside, "secret.md"), "secret");
   fs.writeFileSync(path.join(root, "code.ts"), "const value = 1;\n"); fs.writeFileSync(path.join(root, "image.png"), Buffer.from([137, 80, 78, 71, 0]));
@@ -1109,6 +1136,7 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
     disconnected = false;
     constructor(private callback: () => void) { resizeObservers.push(this); }
     observe(target: Element) { this.target = target; }
+    unobserve(target: Element) { if (this.target === target) this.target = undefined; }
     disconnect() { this.disconnected = true; }
     fire() { if (!this.disconnected) this.callback(); }
   }
@@ -1172,6 +1200,45 @@ function client(initialState: WorkspaceHistoryState | null = null, initialEntry 
   Object.defineProperty(navigation, "clientHeight", { configurable: true, get: () => app.dataset.pane === "files" && files.dataset.view === "list" ? 600 : 0 });
   return { document, files, fetcher, history, location, observers, resizeObservers, storage, get eventSources() { return eventSources.filter(source => !source.url.searchParams.has('api')); }, fileEvents: eventSources };
 }
+
+test("streams Markdown both ways, retaining measured space and retrying a failed chunk in place", async () => {
+  let fail = true;
+  const reads: number[] = [];
+  const f = client(null,"agent.md",undefined, async url => ({ok:true,json:async () => {
+    if (url.searchParams.get("api") !== "file") return {entries:[],total:0,page:0,totalPages:1};
+    const start = Number(url.searchParams.get("line")) || 1;
+    reads.push(start);
+    if (start === 101 && fail) { fail = false; throw new Error("offline"); }
+    const page = { start, end:start+99, total:200, previous:start === 101 ? 1 : undefined, next:start === 1 ? 101 : undefined };
+    return {document:{kind:"markdown",context:"file",text:"# Block "+start,page},canTogglePreview:true};
+  }}));
+  try {
+    await vi.waitFor(() => expect(f.document.querySelector("markdown-stream")).not.toBeNull());
+    const stream = f.document.querySelector<HTMLElement>("markdown-stream")!;
+    const [first,next] = [...stream.children] as [HTMLElement,HTMLElement];
+    Object.defineProperty(stream,"getClientRects",{ value: () => [{}] });
+    const scroller = stream.closest<HTMLElement>(".content-body")!;
+    scroller.scrollTop = 5100;
+    let height = 5000;
+    Object.defineProperty(first,"getBoundingClientRect",{ value: () => ({height:first.style.height ? 5000 : height,top:-5100}) });
+    const near = f.observers.find(observer => observer.targets.has(next))!;
+    const far = f.observers.find(observer => observer !== near && observer.targets.has(first))!;
+    near.fire([{target:next,isIntersecting:true}]);
+    await vi.waitFor(() => expect(next.querySelector("button")).not.toBeNull());
+    next.querySelector("button")!.click();
+    await vi.waitFor(() => expect(next.querySelector("h1")?.textContent).toBe("Block 101"));
+    far.fire([{target:first,isIntersecting:false}]);
+    expect(first.textContent).toBe("");
+    expect(first.style.height).toBe("5000px");
+    expect(scroller.scrollTop).toBe(5100);
+    height = 5060;
+    near.fire([{target:first,isIntersecting:true}]);
+    await vi.waitFor(() => expect(first.querySelector("h1")?.textContent).toBe("Block 1"));
+    expect(scroller.scrollTop).toBe(5160);
+    expect(next.querySelector("h1")?.textContent).toBe("Block 101");
+    expect(reads).toEqual([1,101,101,1]);
+  } finally { f.document.body.replaceChildren(); }
+});
 
 function submitMenuAnnotation(document: Document, note: string) {
   const menu = document.querySelector<HTMLElement>(".workspace-reference-menu")!;
@@ -3395,6 +3462,35 @@ test("reloads when Workspace reconnects to a restarted service with the same ass
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("a reload paints the restored task instead of the intermediate empty chat", async () => {
+  const base = "/workspace";
+  const navigation = vi.spyOn(performance,"getEntriesByType").mockReturnValue([Object.assign(new PerformanceMark("navigation"),{type:"reload"})]);
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const task = {id:"task-a",title:"Task",project:{id:"project",name:"project",root:"/project"}};
+  const f = client(null,"","http://localhost/workspace?task=task-a&pane=chat",async url => {
+    if (url.pathname === base+"/session") return Response.json({csrf:"grant"});
+    if (url.pathname === base+"/task") {
+      await pending;
+      return Response.json({task,turns:[{id:"turn",status:"completed",prompt:"Restored prompt",timeline:[]}]});
+    }
+    return Response.json({groups:[],recent:[task]});
+  },"",undefined,base);
+  try {
+    const app = f.document.querySelector<HTMLElement>("agentbot-workspace")!;
+    expect(app.style.visibility).toBe("hidden");
+    await vi.waitFor(() => expect(app.querySelector(".session-recent-tasks .session-task")).not.toBeNull());
+    expect(app.style.visibility).toBe("hidden");
+    finish();
+    await vi.waitFor(() => expect(app.style.visibility).not.toBe("hidden"));
+    expect(app.querySelector(".session-turn")?.textContent).toContain("Restored prompt");
+  } finally {
+    navigation.mockRestore();
+    finish();
+    f.document.body.replaceChildren();
+  }
+});
+
 test.each(["chat","tasks","files"])("restores the narrow task pane %s with a new tab after session expiry and reload", async pane => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const storage = new Map<string,string>();
@@ -4920,6 +5016,52 @@ test("references and renames project or recent tasks without offering task pinni
       ],
     }));
     expect(document.querySelector(".session-quote-title")?.getAttribute("data-tooltip-detail")).toBe("会话 ID related");
+  } finally { document.body.replaceChildren(); }
+});
+
+test("shows why a held thread cannot be released and hides the action after release", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const project = {id:"project",name:"project",root:"/project",count:2};
+  const current = {id:"current",title:"Current",project,workspace,status:"completed"};
+  let held = true;
+  const release = vi.fn();
+  const f = client(null,"",workspace+"&task=current",async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/chat-access") {
+      release(JSON.parse(String(init?.body)));
+      held = false;
+      return json({released:true});
+    }
+    if (url.pathname === base+"/tasks") {
+      const items = [current,
+        {...current,id:"busy",status:"running",releaseBlocked:"busy"},
+        {...current,id:"queued",hasQueuedPrompts:true,releaseThread:"queued-thread"},
+        {...current,id:"other",title:"Other",releaseThread:held ? "original" : undefined}];
+      return json(url.searchParams.has("project") ? {items} : {groups:[project],recent:items});
+    }
+    if (url.pathname === base+"/task" || url.pathname === base+"/focus") return json({task:current,turns:[]});
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base);
+  const {document} = f;
+  const menu = document.querySelector<HTMLElement>(".workspace-reference-menu")!;
+  const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
+  Object.defineProperty(menu,"getBoundingClientRect",{value:bounds});
+  const open = (id: string) => {
+    const row = document.querySelector<HTMLElement>('.session-recent-tasks [data-session-task="'+id+'"]')!;
+    Object.defineProperty(row,"getBoundingClientRect",{value:bounds,configurable:true});
+    row.dispatchEvent(new document.defaultView!.Event("contextmenu",{bubbles:true,cancelable:true}));
+    return [...menu.querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === "释放会话");
+  };
+  try {
+    await vi.waitFor(() => expect(document.querySelector('[data-session-task="current"][aria-current]')).not.toBeNull());
+    expect(open("current")).toBeUndefined();
+    expect(open("busy")).toMatchObject({disabled:true,textContent:"释放会话正在执行"});
+    expect(open("queued")).toMatchObject({disabled:true,textContent:"释放会话消息排队中"});
+    open("other")!.click();
+    await vi.waitFor(() => expect(release).toHaveBeenCalledExactlyOnceWith({task:"other",action:"release",thread:"original"}));
+    await vi.waitFor(() => expect(open("other")).toBeUndefined());
+    expect(document.querySelector('[data-session-task="current"][aria-current]')).not.toBeNull();
   } finally { document.body.replaceChildren(); }
 });
 
@@ -7034,6 +7176,49 @@ test("omits redundant running turn labels while retaining warnings and other sta
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("the first draft keeps its moving bubble when the new task opens before landing", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const f = client(null,"",workspace+"&task=source&pane=chat",async (url,init) => ({ok:true,json:async () => {
+    if (url.pathname === base+"/session") return {csrf:"test-grant"};
+    if (url.pathname === base+"/task-agents") return {agents:[{name:"codex",title:"Codex"}],defaultAgent:"codex"};
+    if (url.pathname === base+"/tasks" && init?.method === "POST") return {id:"created"};
+    if (url.pathname === base+"/operation") return {status:"accepted"};
+    if (url.pathname === base+"/task") return {
+      task:{id:url.searchParams.get("task"),agent:"codex",project:{root:"/project"},workspace},turns:[],
+    };
+    return {groups:[]};
+  }}),"/project",undefined,base);
+  const {document} = f, window = document.defaultView!, prototype = window.HTMLElement.prototype;
+  const originalAnimate = prototype.animate;
+  try {
+    await vi.waitFor(() => expect(document.querySelector("[data-has-task=true]")).not.toBeNull());
+    document.querySelector<HTMLButtonElement>(".session-new-task")!.click();
+    const input = document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    const form = input.closest("form")!, body = document.querySelector<HTMLElement>(".session-chat-body")!;
+    input.value = "First prompt";
+    input.dispatchEvent(new window.Event("input"));
+    await vi.waitFor(() => expect(form.querySelector<HTMLButtonElement>(".session-primary")?.disabled).toBe(false));
+    Object.defineProperty(body,"clientHeight",{value:400});
+    input.getBoundingClientRect = () => ({top:421,left:1,height:49} as DOMRect);
+    const flights: {node:HTMLElement;cancel:ReturnType<typeof vi.fn>;onfinish?:()=>void}[] = [];
+    prototype.animate = function(this:HTMLElement) {
+      const flight = {node:this,cancel:vi.fn()};
+      if (this.matches(".session-message.user")) flights.push(flight);
+      return flight as unknown as Animation;
+    };
+    form.dispatchEvent(new window.Event("submit",{cancelable:true}));
+    const bubble = document.querySelector(".session-draft-preview .session-message.user");
+    expect(flights[0]?.node).toBe(bubble);
+    await vi.waitFor(() => expect(f.location.searchParams.get("task")).toBe("created"));
+    expect(document.querySelector(".session-outbox .session-message.user")).toBe(bubble);
+    expect(flights).toHaveLength(1);
+    expect(flights[0]!.cancel).not.toHaveBeenCalled();
+    expect(body.hasAttribute("data-sending")).toBe(true);
+    flights[0]!.onfinish!();
+    expect(body.hasAttribute("data-sending")).toBe(false);
+  } finally { f.document.body.replaceChildren(); prototype.animate = originalAnimate; }
+});
+
 test.each(["send","steer"])("moves a bottom-pinned draft and its history together on %s", async action => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const status = action === "steer" ? "running" : "completed";
@@ -7071,8 +7256,10 @@ test.each(["send","steer"])("moves a bottom-pinned draft and its history togethe
     });
     prototype.getBoundingClientRect = function(this:HTMLElement) {
       if (this === timeline) return {top:-body.scrollTop} as DOMRect;
-      if (this === composer) return {top:editor.value.endsWith("\n") ? 300 : editor.value ? 500 : 535,left:10} as DOMRect;
-      if (this.matches(".session-message.user")) return {top:350,left:180,height:80} as DOMRect;
+      if (this === editor) return {top:editor.value.endsWith("\n") ? 301 : editor.value ? 501 : 536,left:11,height:49} as DOMRect;
+      const tall = this.textContent === "Scrolled draft";
+      if (this.matches(".session-message.user")) return {top:tall ? -150 : 350,left:180,height:tall ? 516 : 80} as DOMRect;
+      if (this.matches(".session-message-text")) return {top:tall ? -142 : 358,left:190,height:tall ? 500 : 22} as DOMRect;
       return bounds.call(this);
     };
     document.querySelector<HTMLButtonElement>(".session-jump")!.click();
@@ -7088,7 +7275,7 @@ test.each(["send","steer"])("moves a bottom-pinned draft and its history togethe
     expect(slide.frames[0]?.transform).toBe(`translateY(${120+growth}px)`);
     expect(outgoing.frames[0]?.transform).toBe(`translate(-167px,-${120+growth}px)`);
     expect(rise.frames[0]?.transform).toBe("translateY(152px)");
-    expect(rise.timing.duration).toBe(320);
+    expect(rise.timing).toEqual(outgoing.timing);
     expect(outgoing.timing.duration).toBe(320);
     expect(slide.timing).toEqual(outgoing.timing);
     expect(body.scrollTop).toBe(720+growth);
@@ -7111,7 +7298,9 @@ test.each(["send","steer"])("moves a bottom-pinned draft and its history togethe
     animations.length = 0;
     if (action === "send") {
       submit("Trimmed draft\n");
-      expect(animations[0]?.node.textContent).toBe("Trimmed draft");
+      const trimmed = animations.find(item => item.node.matches(".session-message.user"))!;
+      expect(trimmed.node.textContent).toBe("Trimmed draft");
+      expect(animations.find(item => item.node === trimmed.node.parentElement)?.frames[0]?.transform).toBe("translateY(-48px)");
       animations[0]!.onfinish!();
       animations.length = 0;
     }
@@ -7144,6 +7333,15 @@ test.each(["send","steer"])("moves a bottom-pinned draft and its history togethe
     expect(body.hasAttribute("data-sending")).toBe(true);
     animations.find(item => item.node === timeline)!.onfinish!();
     expect(body.hasAttribute("data-sending")).toBe(false);
+    animations.length = 0;
+    // A draft taller than the viewport starts with its visible tail, even after rewrapping.
+    Object.defineProperties(editor,{clientHeight:{value:49},scrollHeight:{value:449},scrollTop:{value:400,writable:true}});
+    submit("Scrolled draft");
+    const tall = animations.find(item => item.node.matches(".session-message.user"))!;
+    expect(tall.frames[0]?.clipPath).toBe("inset(463px 0 0px)");
+    expect(tall.frames[1]?.clipPath).toBe("inset(0)");
+    expect(animations.find(item => item.node === tall.node.parentElement)?.frames[0]?.transform).toBe("translateY(189px)");
+    animations[0]!.onfinish!();
     animations.length = 0;
     Object.defineProperty(window,"matchMedia",{value:() => ({matches:true})});
     submit("Without motion");
@@ -7364,6 +7562,58 @@ test("a single completed external chat turn supports both draft helpers while ke
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("Workspace takes over the displayed writer in one click and restores the unsent draft", async () => {
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const task = "app_writer", revision = "b".repeat(64);
+  const ends: unknown[] = [], sends: unknown[] = [];
+  let blocked = false, release!: () => void;
+  const f = client(null,"",workspace+"&task="+task,async (url,init) => {
+    const json = (data: unknown) => ({ok:true,json:async () => data});
+    if (url.pathname === base+"/session") return json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") return json({groups:[]});
+    if (url.pathname === base+"/task") return json({task:{id:task,title:"Task",codexChat:true,project:{name:"project",root:"/project"},workspace},turns:[]});
+    if (url.pathname === base+"/chat-access") {
+      if (init?.method === "POST") {
+        ends.push(JSON.parse(String(init.body)));
+        await new Promise<void>(resolve => { release = resolve; });
+        blocked = false;
+      }
+      return json(blocked ? {occupied:true,writers:[{name:"codex.exe",pid:53704}],writerRevision:revision} : {occupied:false});
+    }
+    if (url.pathname === base+"/operation") {
+      sends.push(JSON.parse(String(init?.body))); blocked = true;
+      return json({status:"failed",occupied:true});
+    }
+    return json({entries:[],total:0,page:0,totalPages:1});
+  },"/project",undefined,base);
+  try {
+    const {document} = f, window = document.defaultView!;
+    const confirm = vi.fn(() => false);
+    window.confirm = confirm;
+    const input = () => document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
+    await vi.waitFor(() => expect(input()?.disabled).toBe(false));
+    input().value = "Keep this draft"; input().dispatchEvent(new window.Event("input"));
+    input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
+    const end = () => document.querySelector<HTMLButtonElement>(".session-end-writer")!;
+    await vi.waitFor(() => expect(document.querySelector(".session-chat-writers")?.textContent).toBe("codex.exe · PID 53704"));
+    expect(end().hidden).toBe(false);
+    expect(end().textContent).toBe("结束进程并接手");
+    expect(end().dataset.tooltip).toBe("结束外部进程并接手当前会话");
+    expect(end().parentElement).toBe(document.querySelector(".session-chat-writers")?.parentElement);
+    expect(end().closest(".session-chat-lock-actions")).toBeNull();
+    end().click();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(end().disabled).toBe(true);
+    end().click();
+    await vi.waitFor(() => expect(ends).toEqual([{task,action:"end-writer",revision}]));
+    expect(end().textContent).toBe("正在接手…");
+    release();
+    await vi.waitFor(() => expect(input().disabled).toBe(false));
+    expect(input().value).toBe("Keep this draft");
+    expect(sends).toHaveLength(1);
+  } finally { f.document.body.replaceChildren(); }
+});
+
 test("external Codex chat offers retry and fork without replaying a blocked draft", async () => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const sends: unknown[] = [];
@@ -7386,18 +7636,20 @@ test("external Codex chat offers retry and fork without replaying a blocked draf
   try {
     const {document} = f, window = document.defaultView!;
     const lock = () => document.querySelector<HTMLElement>(".session-chat-lock");
+    const actions = () => lock()!.querySelectorAll<HTMLButtonElement>(".session-chat-lock-actions button");
     const input = () => document.querySelector<HTMLTextAreaElement>(".session-composer textarea")!;
     await vi.waitFor(() => expect(lock()?.hidden).toBe(false));
+    expect(lock()!.querySelector<HTMLButtonElement>(".session-end-writer")!.hidden).toBe(true);
     expect(input().disabled).toBe(true);
     occupied = false;
-    lock()!.querySelector("button")!.click();
+    actions()[0]!.click();
     await vi.waitFor(() => expect(input().disabled).toBe(false));
     input().value = "Draft"; input().dispatchEvent(new window.Event("input"));
     input().closest("form")!.dispatchEvent(new window.Event("submit",{cancelable:true}));
     await vi.waitFor(() => expect(lock()?.hidden).toBe(false));
     expect(sends).toMatchObject([{action:"send",task:"app_a",text:"Draft"}]);
     expect(input().value).toBe("Draft");
-    lock()!.querySelectorAll("button")[1]!.click();
+    actions()[1]!.click();
     await vi.waitFor(() => expect(branch && !input().disabled).toBe(true));
     expect(input().value).toBe("Draft");
     expect(sends).toHaveLength(1);
@@ -8759,6 +9011,15 @@ test("running-task predictions accept Tab, Space or a long press; double Space t
     input.selectionStart = input.selectionEnd = 1;
     input.dispatchEvent(new window.Event("selectionchange"));
     expect(input.selectionStart).toBe(1);
+    // Arrow key repeat must not invalidate the workspace when both overlays are already hidden.
+    const observer = new window.MutationObserver(() => {});
+    for (const selector of [".session-input-prediction",".workspace-selection-actions"]) {
+      observer.observe(document.querySelector(selector)!,{attributes:true,attributeFilter:["hidden"]});
+    }
+    input.selectionStart = input.selectionEnd = 0;
+    input.dispatchEvent(new window.Event("selectionchange",{bubbles:true}));
+    expect(observer.takeRecords()).toHaveLength(0);
+    observer.disconnect();
     expect(calls).toEqual(["请先"]);
     expect(f.fetcher.mock.calls.some(([url]) => url.pathname === base+"/operation")).toBe(false);
   } finally { vi.useRealTimers(); document.body.replaceChildren(); }
@@ -9259,11 +9520,11 @@ test("shows files and plan separately and acts on the final answer's exact turn"
   } finally { f.document.body.replaceChildren(); }
 });
 
-test("edits a prompt and follow-up immediately after a live interruption without reloading the task", async () => {
+test.each([true,false])("edits a prompt and follow-up without reloading the task (running=%s)", async running => {
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const task = {id:"task-a",title:"Task",status:"running",project:{name:"project",root:"/project"},workspace};
-  const followUp = {id:"steer:one",kind:"user",text:"Follow-up"};
-  const turn = {id:"interrupted",status:"running",prompt:"First request",startedAt:1_700_000_000_000,
+  const followUp = {id:"steer:one",kind:"user",text:"Follow-up",editText:"Follow-up"};
+  const turn = {id:"interrupted",status:"running",prompt:"First request",editText:"First request",startedAt:1_700_000_000_000,
     promptFiles:[{name:"notes.txt",url:"/attachment"}],timeline:[followUp]};
   const requests: unknown[] = [];
   const f = client(null,"",workspace+"&task=task-a&pane=chat",async (url,init) => ({ok:true,json:async () => {
@@ -9280,11 +9541,9 @@ test("edits a prompt and follow-up immediately after a live interruption without
     const rows = () => [...document.querySelectorAll<HTMLElement>("[data-turn=interrupted] .session-user-row")];
     await vi.waitFor(() => expect(rows()).toHaveLength(2));
     const [original,follow] = rows();
-    expect(document.querySelector(".session-edit-sent-message")).toBeNull();
     const app = document.querySelector("agentbot-workspace") as HTMLElement & {sessions:{applyTail(value:unknown):void}};
-    const stopped = {task:{...task,status:"ready"},turn:{...turn,status:"cancelled",editText:turn.prompt,
-      timeline:[{...followUp,editText:followUp.text}]}};
-    app.sessions.applyTail(stopped);
+    const state = running ? {task,turn} : {task:{...task,status:"ready"},turn:{...turn,status:"cancelled"}};
+    app.sessions.applyTail(state);
     expect(rows()[0]).toBe(original);
     const edit = (row:HTMLElement) => {
       row.querySelector<HTMLButtonElement>(".session-edit-sent-message")!.click();
@@ -9294,16 +9553,17 @@ test("edits a prompt and follow-up immediately after a live interruption without
     };
     expect(edit(follow!).value).toBe(followUp.text);
     follow!.querySelector<HTMLButtonElement>(".session-queue-edit-close")!.click();
+    expect(requests).toHaveLength(0);
     const input = edit(original!);
     expect(input.value).toBe(turn.prompt);
     expect(input.closest("form")!.querySelector("p")).toBeNull();
-    expect(original!.querySelector(".session-queue-save")?.textContent).toBe("发送");
-    input.value = "Edited after stop";
-    app.sessions.applyTail({...stopped,turn:{...stopped.turn,completedAt:turn.startedAt+1000}});
+    expect(original!.querySelector(".session-queue-save")?.textContent).toBe(running ? "停止并重发" : "发送");
+    input.value = "Edited request";
+    app.sessions.applyTail({...state,turn:{...state.turn,durationMs:1000}});
     expect(input.isConnected).toBe(true);
     input.closest("form")!.dispatchEvent(new document.defaultView!.Event("submit",{cancelable:true}));
     await vi.waitFor(() => expect(requests).toEqual([expect.objectContaining({
-      task:task.id,turn:turn.id,head:turn.id,text:"Edited after stop",
+      task:task.id,turn:turn.id,head:turn.id,text:"Edited request",
     })]));
   } finally { document.body.replaceChildren(); }
 });
@@ -12686,6 +12946,65 @@ test("keeps the current workspace pane visible across wide and medium layouts", 
   } finally { f.document.body.replaceChildren(); }
 });
 
+test("mobile task menus preserve scrolling, clear only row selections and allow the first outside swipe", async () => {
+  vi.useFakeTimers();
+  const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
+  const project = {id:"p",name:"project",root:"/project",count:1};
+  const task = {id:"a",title:"Task",status:"completed",project,workspace};
+  const {document} = client(null,"",workspace+"&task=a&pane=tasks",async url => {
+    if (url.pathname === base+"/session") return Response.json({csrf:"test-grant"});
+    if (url.pathname === base+"/tasks") return Response.json({groups:[project],recent:[task],items:[task]});
+    if (url.pathname === base+"/task" || url.pathname === base+"/focus") return Response.json({task,turns:[]});
+    return Response.json({});
+  },"/project",undefined,base,undefined,true,undefined,390);
+  const window = document.defaultView!;
+  try {
+    const app = document.querySelector<HTMLElement>("agentbot-workspace")!;
+    const menu = app.querySelector<HTMLElement>(".workspace-reference-menu")!;
+    const row = await vi.waitFor(() => {
+      const node = app.querySelector<HTMLElement>(".session-recent-tasks button.session-task");
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    const title = row.querySelector(".session-task-title")!;
+    const bounds = () => ({left:5,top:5,right:110,bottom:30,width:105,height:25});
+    for (const node of [row,menu]) Object.defineProperty(node,"getBoundingClientRect",{value:bounds});
+    const touch = (type:string,x=220,y=150) => {
+      const point = {identifier:1,clientX:x,clientY:y};
+      const event = Object.assign(new window.Event(type,{bubbles:true,cancelable:true}),{
+        touches:type === "touchend" ? [] : [point],changedTouches:[point],
+      });
+      title.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    touch("touchstart");
+    expect(touch("touchmove",220,200)).toBe(false);
+    vi.advanceTimersByTime(600);
+    expect(touch("touchend",220,210)).toBe(false);
+    expect(menu.hidden).toBe(true);
+
+    let selected: Node | null = null;
+    window.getSelection = () => ({rangeCount:selected ? 1 : 0,isCollapsed:!selected,
+      getRangeAt:()=>({commonAncestorContainer:selected}),removeAllRanges:()=>{selected=null;}} as unknown as Selection);
+    touch("touchstart");
+    selected = title.firstChild;
+    title.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
+    expect(menu.hidden).toBe(false);
+    expect(selected).toBeNull();
+    expect(touch("touchend")).toBe(true);
+    selected = title.firstChild;
+    touch("touchstart");
+    expect(menu.hidden).toBe(true);
+    expect(touch("touchmove",160)).toBe(true);
+    expect(touch("touchend",90)).toBe(true);
+    expect(app.dataset.pane).toBe("chat");
+    const chat = app.querySelector("workspace-chat")!;
+    selected = chat;
+    title.dispatchEvent(new window.Event("contextmenu",{bubbles:true,cancelable:true}));
+    expect(selected).toBe(chat);
+  } finally { document.body.replaceChildren(); vi.useRealTimers(); }
+});
+
 test.each([[390,800],[850,430]])("swipes between adjacent panes while keeping the file preview at %i×%i", async (width,height) => {
   const f = client(null,"file.ts","http://localhost/workspace/token?path=/project&pane=files",undefined,"/project",undefined,undefined,undefined,true,undefined,width);
   try {
@@ -13138,6 +13457,7 @@ test("medium layout previews, resizes, and pins tasks while retaining chat and f
   try {
     const {document} = f;
     await vi.waitFor(() => expect(f.files.controllers.size).toBe(0));
+    const wideSidebarIcon = document.querySelector(".toggle-sidebar")!.innerHTML;
     width(document);
     const app = document.querySelector<HTMLElement>("agentbot-workspace")!;
     const tasks = document.querySelector<HTMLElement>("workspace-task-list")!;
@@ -13146,6 +13466,7 @@ test("medium layout previews, resizes, and pins tasks while retaining chat and f
     const files = document.querySelector<HTMLButtonElement>('.workspace-nav [data-pane=files]')!;
     const chat = document.querySelector<HTMLButtonElement>('.workspace-nav [data-pane=chat]')!;
     expect(document.querySelector(".workspace-header")?.firstElementChild).toBe(left);
+    expect(left.innerHTML).toBe(wideSidebarIcon);
     expect(left.getAttribute("aria-controls")).toBe(tasks.id);
     expect(chat.nextElementSibling).toBe(files);
     chat.click();

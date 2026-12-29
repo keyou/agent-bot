@@ -54,7 +54,7 @@ let viewer=createViewer();
 const models=[{id:'test-model',isDefault:true,supportedReasoningEfforts:[{value:'high'}]}];
 const submissions=[],terminalInput=[];
 const controller={
-  controlWorkspaceFeishuContext:()=>undefined,controlWorkspaceChatOccupied:async()=>false,
+  controlWorkspaceFeishuContext:()=>undefined,controlWorkspaceChatAccess:async()=>({occupied:false}),
   controlWorkspaceAgents:()=>({agents:[{name:'test-agent',title:'Test Agent'}],defaultAgent:'test-agent'}),
   controlWorkspaceDraftSettings:async()=>({model:'test-model',models,providers:[]}),
   controlTaskSettings:async id=>({session:store.getSession(id),models,reasoningOptions:[{value:'high'}],providers:[],permissionModes:[]}),

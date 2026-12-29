@@ -120,7 +120,8 @@ export class InputPrediction {
   render(text = '',receipt) {
     this.cancelPress();
     this.receipt = receipt;
-    if (!this.layer) return;
+    // Moving the caret through a draft repeatedly pauses an already hidden prediction.
+    if (!this.layer || (!text && this.layer.hidden)) return;
     this.layer.hidden = !text;
     this.layer.parentElement?.toggleAttribute('data-input-prediction',!!text);
     this.prefix.textContent = text ? this.session.input.value : '';

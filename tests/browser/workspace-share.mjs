@@ -50,7 +50,7 @@ const localPort = await port();
 const viewer = new LocalFileViewerServer({host:'127.0.0.1',port:localPort,stateDirectory:path.join(root,'viewer'),
   publicBaseUrl:'http://127.0.0.1:'+localPort+'/host',getTurnSnapshot:id=>store.getTurnSnapshot(id)});
 const service = new WorkspaceSessions(viewer,{store,owner:()=>profile,canSubmit:()=>true,logger:pino({level:'silent'}),
-  controller:{controlWorkspaceFeishuContext:()=>undefined,controlWorkspaceChatOccupied:async()=>false,
+  controller:{controlWorkspaceFeishuContext:()=>undefined,controlWorkspaceChatAccess:async()=>({occupied:false}),
     controlWorkspaceAgents:()=>({agents:[{name:'test',title:'Test'}],defaultAgent:'test'}),controlWorkspaceQuota:async()=>({buckets:[]}),
     controlTaskSettings:async()=>({session:store.getSession(task),models:[],providers:[],reasoningOptions:[],permissionModes:[]})},
   pet:{request:async()=>({}),chatStarted(){},close(){}}});

@@ -34,7 +34,7 @@ store.updateRuntimeSession(task,{runtimeKind:'codex',remoteSessionId:'history-th
 const viewer=new LocalFileViewerServer({host:'127.0.0.1',port:0,stateDirectory:root,getTurnSnapshot:id=>store.getTurnSnapshot(id)});
 const models=[{id:'test-model',isDefault:true,supportedReasoningEfforts:[{value:'high'}]}];
 const controller={
-  controlWorkspaceFeishuContext:()=>undefined,controlWorkspaceChatOccupied:async()=>false,
+  controlWorkspaceFeishuContext:()=>undefined,controlWorkspaceChatAccess:async()=>({occupied:false}),
   controlWorkspaceAgents:()=>({agents:[{name:'test-agent',title:'Test Agent'}],defaultAgent:'test-agent'}),
   controlWorkspaceDraftSettings:async()=>({model:'test-model',models,providers:[],permissions:'auto'}),
   controlWorkspaceQuota:async()=>({plan:'test',buckets:[]}),
@@ -57,6 +57,23 @@ try {
       const trigger=page.locator('.session-turn-trigger');
       await page.waitForFunction(()=>document.querySelector('.session-turn-trigger')?.textContent==='32 轮');
       assert(!/UNWANTED|后台任务已完成/.test(await page.locator('.session-chat-body').innerText()));
+      if(!mobile) {
+        const rail=page.locator('.session-turn-rail'),panel=page.locator('.session-turn-nearby');
+        await rail.waitFor();
+        for(const [side,prompt] of [[-1,'第01轮'],[1,'第32轮']]) {
+          const {x,y,width,height}=await rail.boundingBox(),edge=side<0?y:y+height;
+          await page.mouse.move(x+width/2,edge+side*5);
+          const selected=panel.locator('[aria-current=true]').filter({hasText:prompt});
+          await selected.waitFor({timeout:3000});
+          const position=await panel.boundingBox();
+          await page.mouse.move(position.x-2,edge+side*17);
+          await page.waitForTimeout(250);
+          assert(await selected.isVisible());
+          assert.equal((await panel.boundingBox()).y,position.y);
+          await page.mouse.move(x+width/2,edge+side*30);
+          await panel.waitFor({state:'hidden',timeout:1500});
+        }
+      }
       const activate=element=>mobile?element.tap():element.click();
       await activate(trigger);
       const search=page.getByRole('searchbox',{name:'搜索提问或轮次'});

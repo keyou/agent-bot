@@ -344,6 +344,10 @@ export class TurnNavigation {
     this.panelGeometry = undefined;
     if (this.rail.hidden || !this.rail.clientHeight) {
       if (this.hoverY != null || this.pendingHover) this.hidePreview();
+      if (this.ticks) {
+        this.rail.replaceChildren();
+        this.ticks = this.active = undefined;
+      }
       return;
     }
     const count = Math.min(Math.max(2,this.length),Math.max(2,Math.floor(this.rail.clientHeight/7)));
@@ -360,7 +364,7 @@ export class TurnNavigation {
   }
 
   onScroll() {
-    if (this.disposed || this.frame || this.rail.hidden || narrowWorkspaceLayout() && this.menu.inert) return;
+    if (this.disposed || this.frame || this.rail.hidden || !this.ticks && this.menu.inert) return;
     this.frame = window.requestAnimationFrame(() => {
       this.frame = undefined;
       const {body,turns,turnNodes} = this.session;
@@ -384,7 +388,7 @@ export class TurnNavigation {
         this.list.querySelector('[data-stop="'+index+'"]')?.setAttribute('aria-current','true');
       }
       this.current = index;
-      if (!this.ticks?.length || narrowWorkspaceLayout()) return;
+      if (!this.ticks?.length) return;
       const tick = this.tickAt(index/Math.max(1,this.length-1));
       if (tick !== this.active) {
         this.active?.classList.remove('current');
@@ -401,6 +405,7 @@ export class TurnNavigation {
   tickAt(fraction) { return this.ticks[Math.round(fraction*(this.ticks.length-1))]; }
   nearest(fraction) {
     const position = fraction*(this.length-1);
+    if (fraction === 0 || fraction === 1) return this.items?.[position];
     // A single tick may represent several prompts. Entering a bookmark targets the marked turn.
     const marked = this.markedTicks?.size && this.markedTicks.get(this.tickAt(fraction));
     if (marked) return marked.reduce((a,b) => Math.abs(a.index-position) <= Math.abs(b.index-position) ? a : b);
@@ -512,6 +517,8 @@ export class TurnNavigation {
       this.showMatch(bounds.height);
       return;
     }
+    // Both the peak and the popover stay anchored to the end tick during overshoot.
+    this.hoverY = clamp(this.hoverY,bounds.top,bounds.top+bounds.height);
     this.railFocus(this.hoverY-bounds.top,bounds.height);
     const item = this.items?.[this.lens.index];
     if (item && (item !== this.shown || this.detailRow?.dataset.index !== String(item.index))) this.showNearby(item);

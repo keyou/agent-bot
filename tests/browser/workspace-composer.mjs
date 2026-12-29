@@ -34,7 +34,7 @@ const models=[{id:'test-model',isDefault:true,supportedReasoningEfforts:[{value:
 const submissions=[],errors=[],menuLayouts=[],skillPreviews=[]; let browser, releaseFork;
 let catalog=skills;
 const controller={
-  controlWorkspaceFeishuContext:()=>undefined,controlWorkspaceChatOccupied:async()=>false,
+  controlWorkspaceFeishuContext:()=>undefined,controlWorkspaceChatAccess:async()=>({occupied:false}),
   controlWorkspaceAgents:()=>({agents:[{name:'test-agent',title:'Test Agent'}],defaultAgent:'test-agent'}),
   controlWorkspaceDraftSettings:async()=>({model:'test-model',models,providers:[],permissions:'auto'}),
   controlWorkspaceQuota:async()=>({plan:'test',buckets:[]}),

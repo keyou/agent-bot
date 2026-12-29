@@ -8,8 +8,9 @@
 .session-chat-reading{--turn-panel-left:40px}
 .session-turn-rail{--turn-rail-left:4px;position:absolute;left:var(--turn-rail-left);top:50%;transform:translateY(-50%);width:8px;height:min(66%,520px,var(--rail-height));cursor:pointer;z-index:1;user-select:none}
 agentbot-workspace[data-task-overlay] .session-turn-rail{--turn-rail-left:3px}
-/* Extend the hit area only while open, without resizing the observed rail or its ticks. */
-.session-turn-rail.magnified::before{content:"";position:absolute;inset:0 auto 0 0;width:calc(var(--turn-panel-left) - var(--turn-rail-left))}
+/* Give the end ticks room for overshoot without changing the measured scale. */
+.session-turn-rail::before{content:"";position:absolute;inset:-8px 0}
+.session-turn-rail.magnified::before{inset:-20px auto -20px 0;width:calc(var(--turn-panel-left) - var(--turn-rail-left))}
 .session-turn-rail i{pointer-events:none;position:absolute;left:0;translate:0 -50%;height:2px;width:100%;border-radius:2px;background:var(--muted);opacity:.43;transform-origin:left center;transition:transform .15s ease-out,opacity .12s,background-color .12s,width .12s}
 .session-turn-rail.magnified i{opacity:.7;transition:opacity .1s}
 .session-turn-rail:not(.magnified) i.current,.session-turn-rail i.running{background:var(--accent);opacity:1}
@@ -89,8 +90,10 @@ agentbot-workspace[data-task-overlay] .session-turn-rail{--turn-rail-left:3px}
 .session-turn-return:hover{color:var(--accent);background:var(--panel)}
 .session-jump:not([hidden])~.session-turn-return,.session-plan-trigger:not([hidden])~.session-turn-return{inset-inline-end:calc(var(--chat-control-end) + var(--chat-control-size) + 10px)}
 .session-jump:not([hidden])+.session-plan-trigger:not([hidden])~.session-turn-return{inset-inline-end:calc(var(--chat-control-end) + 2 * var(--chat-control-size) + 20px)}
-@media(max-width:650px),(max-width:950px) and (max-height:500px){
+@media(max-width:950px){
   .session-turn-rail,.session-turn-nearby{display:none}
+}
+@media(max-width:650px),(max-width:950px) and (max-height:500px){
   .session-turn-count{order:-1}
   .session-turn-trigger{height:32px;gap:4px}
   .session-turn-directory{top:auto;bottom:0;left:0;width:100%;max-height:60%;border-radius:16px 16px 0 0;padding:12px 10px max(10px,env(safe-area-inset-bottom))}

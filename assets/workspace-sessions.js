@@ -1,4 +1,4 @@
-import { Bot, createElement, ListChevronsDownUp, ListChevronsUpDown } from "lucide";
+import { Bot, createElement, ListChevronsDownUp, ListChevronsUpDown, LockOpen } from "lucide";
 import { richHtml } from "../web/rendering/rich-content.js";
 import { highlightRecordedPatch } from "../src/rendering/Diff.js";
 import { workspaceClient } from "../web/client/WorkspaceClient.js";
@@ -551,6 +551,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.taskSearchKey = 'agentbot-workspace-task-search:'+this.storageBase;
       this.creatingChatGroups = new Set();
       this.archivingTasks = new Set();
+      this.releasingTasks = new Set();
       this.drafts = new Map(); this.imageDrafts = new Map(); this.operations = new Map(); this.pendingSettings = new Set(); this.taskSettingsCache = new Map(); this.heading = make('h2','pane-heading','任务');
       this.draftFiles = new window.AgentBotWorkspaceDraftFiles(this.storageBase,uuid);
       this.stashes = new Map(); this.stashRecords = new Map();
@@ -582,6 +583,17 @@ import { measureSwitch } from "./workspace-performance.js";
       this.outboxes = new Map((Array.isArray(outbox) ? outbox : []).map(([task,items]) => [task,
         new Map(items.map(([id,payload,error,startedAt]) => [id,{payload,error,startedAt,images:noImages,restored:true}]))]));
       this.left.classList.add('session-task-pane'); this.chat.classList.add('session-chat-pane');
+      // Keep layout measurable for scroll restoration without painting an empty
+      // shell between the old document and the freshly authorized task.
+      if (window.performance?.getEntriesByType?.('navigation')[0]?.type === 'reload' && app.taskFromUrl(window.location.href)) {
+        app.style.visibility = 'hidden';
+        this.reloadPaintTimer = setTimeout(() => {
+          if (this.task) return this.revealReload();
+          this.reloadNotice = make('div','workspace-reloading','正在恢复工作台…');
+          this.reloadNotice.setAttribute('role','status');
+          app.after(this.reloadNotice);
+        },700);
+      }
       this.locked('正在检查工作台会话…','checking'); void this.session();
       this.offline = () => { if (this.csrf) this.disconnected('网络已断开',undefined,'浏览器已离线，请检查当前设备的网络连接。'); };
       this.online = () => { if (this.csrf && !this.stream) this.connect(); };
@@ -675,7 +687,18 @@ import { measureSwitch } from "./workspace-performance.js";
       this.app.connectionNotice.show({error});
       return recovery;
     }
+    revealReload() {
+      if (this.reloadPaintTimer === undefined) return;
+      clearTimeout(this.reloadPaintTimer);
+      this.reloadPaintTimer = undefined;
+      this.reloadNotice?.remove();
+      this.reloadNotice = undefined;
+      this.app.style.removeProperty('visibility');
+      if (this.focusAfterReload && document.activeElement === document.body) this.focusComposer();
+      this.focusAfterReload = false;
+    }
     locked(message, mode, hint, recovery) {
+      if (mode !== 'checking') this.revealReload();
       this.suggestions.clear();
       this.suggestions.prediction.clear();
       if (mode === 'checking') this.app.updateSessionStatus('pending','正在连接工作台');
@@ -742,10 +765,14 @@ import { measureSwitch } from "./workspace-performance.js";
       this.pet = new window.AgentBotWorkspacePet(this,read,save);
       this.app.statusBar.refresh();
       const afterLogin = this.afterLogin; this.afterLogin = undefined; afterLogin?.();
-      void this.loadGroups();
+      const groups = this.loadGroups();
       const href = window.location.href, task = this.app.taskFromUrl(href);
       if (task && !this.task && openingSuggestion?.task === task) this.suggestions.opening = openingSuggestion;
       const selection = task ? this.choose(task,{initial:true,href}) : undefined;
+      if (this.reloadPaintTimer !== undefined) {
+        const ready = this.left.offsetWidth ? [selection,groups] : [selection];
+        void Promise.allSettled(ready).then(() => this.revealReload());
+      }
       const resume = this.resumeNewDraft;
       this.resumeNewDraft = undefined;
       const homePane = this.homePaneOnLogin;
@@ -803,6 +830,8 @@ import { measureSwitch } from "./workspace-performance.js";
       if (this.connected) void this.fetch('/focus',{body:{page:this.page,generation:this.generation}}).catch(() => {});
     }
     dispose() {
+      this.focusAfterReload = false;
+      this.revealReload();
       this.turnNavigation?.dispose();
       clearTimeout(this.sessionRetry);
       this.quota?.dispose(); this.quota = undefined;
@@ -1806,9 +1835,10 @@ import { measureSwitch } from "./workspace-performance.js";
       this.composer.hidden = Boolean(submission);
       this.draftPreview.hidden = !submission;
       if (!submission) this.draftPreview.replaceChildren();
-      else if (!this.draftPreview.firstElementChild)
-        this.draftPreview.append(this.outgoingNode(submission.message),this.pendingOutput(submission.label));
-      else setText(this.draftPreview.lastElementChild,submission.label);
+      else if (!this.draftPreview.firstElementChild) {
+        submission.prompt = this.outgoingRow(submission.message,undefined,false);
+        this.draftPreview.append(submission.prompt.node,this.pendingOutput(submission.label));
+      } else setText(this.draftPreview.lastElementChild,submission.label);
       this.updatePlan(this.headPlan);
       this.draftTools.hidden = !draft;
       this.draftTools.replaceChildren();
@@ -2313,6 +2343,16 @@ import { measureSwitch } from "./workspace-performance.js";
         const task = this.annotationTask(), annotations = this.app.annotations;
         const actions = annotations.referenceActions({sessionId:item.remoteId ?? item.id,title:label},task);
         if (!item.external) actions.push(['pencil','重命名',() => this.beginTaskRename(item,view,node)]);
+        const current = this.task?.id === item.id ? this.task : undefined;
+        const {id,releaseThread,releaseBlocked} = item;
+        if ((releaseThread || releaseBlocked === 'busy') && (current?.status ?? item.status) !== 'closed') {
+          const queued = this.taskHasQueuedPrompts(id,current) ?? item.hasQueuedPrompts;
+          const progress = taskProgress[current?.status ?? item.status];
+          const reason = this.releasingTasks.has(id) ? '正在释放…'
+            : progress || (releaseBlocked === 'busy' ? '正在执行' : queued ? '消息排队中' : undefined);
+          actions.push([createElement(LockOpen,{class:'workspace-icon','aria-hidden':'true'}),'释放会话',
+            reason ? undefined : () => void this.releaseTask(id,releaseThread),reason]);
+        }
         if (!item.external && item.status !== 'closed') actions.push(['archive','归档',() => void this.archiveTask(item.id)]);
         annotations.showReferenceMenu(event,node,actions);
       };
@@ -2376,6 +2416,22 @@ import { measureSwitch } from "./workspace-performance.js";
       const previous = this.draftAttachmentPreviews.get(id), preview = attachmentDraftPreview(items);
       this.draftAttachmentPreviews.set(id,preview);
       if ((typeof previous === 'string' ? previous : '') !== preview) this.updateTaskSubtitle(id);
+    }
+    async releaseTask(task,thread) {
+      const grant = this.csrf;
+      if (!grant || this.releasingTasks.has(task)) return;
+      this.releasingTasks.add(task);
+      try {
+        await this.fetch('/chat-access',{body:{task,action:'release',thread},timeout:30_000});
+        if (this.disposed || this.csrf !== grant) return;
+        this.app.annotations.showReferenceStatus(undefined,'会话已释放，可在 Codex 中接手');
+        if (this.task?.id === task) void this.checkChatAccess();
+      } catch (error) {
+        if (!this.disposed && this.csrf === grant) this.app.annotations.showReferenceStatus(error.status ? error.message : '无法确认释放结果，请重试。');
+      } finally {
+        this.releasingTasks.delete(task);
+        if (!this.disposed && this.csrf === grant) void this.loadGroups(true);
+      }
     }
     async archiveTask(task) {
       const grant = this.csrf;
@@ -2504,8 +2560,12 @@ import { measureSwitch } from "./workspace-performance.js";
         const active = document.activeElement;
         const focus = !active || active === document.body || active === origin || active.dataset?.sessionTask === taskId;
         this.app.activateTaskPanel(data.task,nav,() => {
-          this.clearChatMotion();
-          if (nav.sentDraft && this.newDraft === nav.sentDraft) this.leaveDraft(true);
+          // The first send is already in flight. Move the same row into the new
+          // task so its animation survives both the switch and acknowledgement.
+          const sent = nav.sentDraft && this.newDraft === nav.sentDraft;
+          const prompt = sent && nav.sentDraft.sending?.prompt;
+          if (!prompt) this.clearChatMotion();
+          if (sent) this.leaveDraft(true);
           if (this.task?.id !== data.task.id) this.app.scrollbars.resetChatScroll(this.body);
           this.imageViewer?.close({restoreFocus:false});
           this.fileDialog?.close();
@@ -2522,12 +2582,19 @@ import { measureSwitch } from "./workspace-performance.js";
           this.restoredPosition = undefined; this.pendingPosition = position || {bottom:true};
           this.input.value = this.draft(taskId); this.checkOperation(taskId,false);
           this.outboxRows = new Map(); this.outbox.replaceChildren();
+          if (prompt) {
+            const entry = this.createTurnEntry(true);
+            entry.rows.set('prompt',prompt);
+            this.outboxRows.set(nav.sentDraft.request,entry);
+          }
           this.setChatError('');
           this.renderConversation(); this.updateSelected(); this.checkRestoredMessages(taskId);
           const project = this.projects.get(this.task.project.id);
           if (project && !project.node.open) project.node.open = true;
         });
-        if (focus) this.focusComposer();
+        if (this.reloadNotice) this.revealReload();
+        if (focus && this.reloadPaintTimer !== undefined) this.focusAfterReload = true;
+        else if (focus) this.focusComposer();
         opened = true;
       };
       void draftFiles.then(() => {
@@ -2560,6 +2627,7 @@ import { measureSwitch } from "./workspace-performance.js";
         rendered = true;
       } catch (error) {
         if (!controller.signal.aborted && this.csrf) {
+          if (nav.initial) this.revealReload();
           if (nav.sentDraft && this.newDraft === nav.sentDraft) this.leaveDraft(true);
           if (error.status === 404 && (nav.initial || nav.history)) {
             const home = workspaceClient.pageUrl(this.base).href;
@@ -2717,7 +2785,9 @@ import { measureSwitch } from "./workspace-performance.js";
       let snapshot, updated = false;
       const startPosition = requestedPosition || this.position();
       try {
-        const compact = navigation || refocus && this.app.conserveData() && anchor === this.turns.at(-1)?.id;
+        // Don't lay out another page of older turns in the middle of a send.
+        const sendingLatest = refocus && anchor === null && startPosition?.bottom && this.sendMotions?.size;
+        const compact = navigation || Boolean(sendingLatest) || refocus && this.app.conserveData() && anchor === this.turns.at(-1)?.id;
         const data = await this.loadTask(task,generation,anchor ?? undefined,signal,compact || undefined);
         if (signal?.aborted || generation !== this.generation || refresh !== this.refreshing || this.selecting) return;
         snapshot = data;
@@ -3112,10 +3182,15 @@ import { measureSwitch } from "./workspace-performance.js";
       icon.innerHTML = '<svg class="workspace-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="5" y="10" width="14" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>';
       const description = make('div','session-chat-lock-description');
       description.setAttribute('role','status');
+      const writerInfo = make('div','session-chat-writer-info');
+      this.chatWriters = make('span','session-chat-writers');
+      this.chatEndWriter = button('结束进程并接手',() => void this.checkChatAccess('end-writer'),'session-end-writer');
+      this.chatEndWriter.dataset.tooltip = '结束外部进程并接手当前会话';
+      writerInfo.append(this.chatWriters,this.chatEndWriter);
       this.chatLockNote = make('span');
-      description.append(make('strong',null,'此会话已在其他应用中打开'),this.chatLockNote);
+      description.append(make('strong',null,'此会话已在其他应用中打开'),writerInfo,this.chatLockNote);
       const lockActions = make('div','session-chat-lock-actions');
-      this.chatRetry = button('重试',() => void this.checkChatAccess(true),'session-quiet');
+      this.chatRetry = button('重试',() => void this.checkChatAccess('retry'),'session-quiet');
       this.chatFork = button('创建分支',() => void this.forkChat(),'session-quiet');
       this.chatFork.dataset.tooltip = '从最近已完成的轮次创建新会话';
       lockActions.append(this.chatRetry,this.chatFork);
@@ -4570,7 +4645,9 @@ import { measureSwitch } from "./workspace-performance.js";
       input.rows = 3; input.maxLength = 24_000; input.value = prompt.text; input.setAttribute('aria-label','编辑已发送的消息');
       const actions = make('div','session-queue-edit-actions'), note = make('small','session-queue-edit-note'); note.setAttribute('role','status');
       const cancel = button('取消',() => this.closeSentPromptEdit(true),'session-queue-edit-close');
-      const send = make('button','session-queue-save','发送'); send.type = 'submit';
+      const interrupt = activeTurn(this.headStatus) || this.task.status === 'running';
+      const send = make('button','session-queue-save',interrupt ? '停止并重发' : '发送'); send.type = 'submit';
+      if (interrupt) send.title = '停止当前轮次，回到这条消息之前并重新执行。不会撤销本地文件改动。';
       const items = [
         ...(prompt.images || []).map((src,imageIndex) => ({id:uuid(),imageIndex,src,name:src ? '图片 '+(imageIndex+1) : '图片不可用'})),
         ...(prompt.files || []).map(({name,url},fileIndex) => ({id:uuid(),fileIndex,name,url})),
@@ -4578,7 +4655,7 @@ import { measureSwitch } from "./workspace-performance.js";
         ...(prompt.skills || []).map(skill => ({id:uuid(),skill})),
       ];
       input.value = inlineSkillText(input.value,items);
-      const edit = this.sentPromptEdit = {row,bubble,control,form,input,note,cancel,send,prompt,items,task:this.task.id};
+      const edit = this.sentPromptEdit = {row,bubble,control,form,input,note,cancel,send,prompt,items,interrupt,task:this.task.id};
       actions.append(note,cancel,send); form.append(input,actions); bubble.hidden = control.hidden = true;
       row.prepend(form);
       this.setupSentPromptAttachments(edit,actions);
@@ -4699,15 +4776,16 @@ import { measureSwitch } from "./workspace-performance.js";
     }
     async saveSentPromptEdit(edit) {
       if (edit.saving || edit.send.disabled || this.selecting || this.task?.id !== edit.task || this.pendingTurnActions.has(edit.task)) return;
-      if (!edit.retryUncertain && (activeTurn(this.headStatus) || ['running','starting'].includes(this.task.status))) {
-        setText(edit.note,'任务仍在执行，请等本轮结束后重发。'); return;
+      if (!edit.retryUncertain && (edit.prompt.head !== this.head || this.task.status === 'starting'
+        || (!edit.interrupt && (activeTurn(this.headStatus) || this.task.status === 'running')))) {
+        setText(edit.note,'任务的对话已变化，请刷新后重新编辑。'); return;
       }
       const {task,prompt,input,note,cancel,send} = edit, generation = this.generation;
       const current = () => !this.disposed && this.csrf && generation === this.generation && this.task?.id === task;
       this.pendingTurnActions.add(task);
       edit.saving = input.readOnly = cancel.disabled = true;
       edit.update();
-      setText(note,'正在发送…'); this.setChatError('');
+      setText(note,edit.interrupt ? '正在停止并重发…' : '正在发送…'); this.setChatError('');
       try {
         if (!edit.payload || edit.payload.text !== input.value.trim()) {
           let attachments;
@@ -4778,11 +4856,11 @@ import { measureSwitch } from "./workspace-performance.js";
         undefined,undefined,message,message.images.filter(isFileAttachment)
           .map(image=>({name:image.file.name,id:image.id})),message.startedAt,promptQuotes(message.images),undefined,promptSkills(message.images));
     }
-    outgoingRow(message,previous) {
-      const signature = JSON.stringify([message.error,message.error && message.stale,this.task.status === 'closed']);
+    outgoingRow(message,previous,closed = this.task.status === 'closed') {
+      const signature = JSON.stringify([message.error,message.error && message.stale,closed]);
       return previous?.signature === signature ? previous : {signature,node:this.outgoingNode(message),startedAt:message.startedAt};
     }
-    renderOutbox(messages,matched) {
+    renderOutbox(messages,matched = new Set()) {
       const entries = new Map();
       for (const [id,message] of messages) {
         if (matched.has(id) || this.task.status !== 'closed' && queuedMessage(message)) continue;
@@ -6502,23 +6580,29 @@ import { measureSwitch } from "./workspace-performance.js";
       return queueableTurn(this.headStatus ?? this.task.status) || Boolean(this.task.queuedPrompts?.length)
         || [...this.messages(this.task.id).values()].some(message => queuedMessage(message) && !message.error);
     }
-    async checkChatAccess(retry = false) {
+    async checkChatAccess(action = 'check') {
       const task = this.task?.id, generation = this.generation;
       if (!this.task?.codexChat || this.selecting || this.newDraft) return;
+      const lock = this.chatLock?.task === task ? this.chatLock : undefined;
+      const ending = action === 'end-writer', manual = ending || action === 'retry';
+      if (lock?.busy || manual && !lock) return;
+      if (ending && (!lock.writerRevision || lock.writers?.length !== 1)) return;
       const check = this.chatAccessCheck = {};
       const current = () => !this.disposed && this.chatAccessCheck === check && generation === this.generation && this.task?.id === task;
-      if (retry) { this.chatLock = {task,busy:'retry'}; this.updateComposer(); }
+      if (manual) { this.chatLock = {...lock,busy:action}; this.updateComposer(); }
       try {
-        const {occupied} = await this.fetch('/chat-access',{params:{task},signal:this.selection?.signal,timeout:30_000});
-        if (!current()) return;
-        this.chatLock = occupied ? {task,note:retry ? '仍被占用，请在其他应用中关闭此会话后重试。' : undefined} : undefined;
+        const request = ending ? {body:{task,action,revision:lock.writerRevision}} : {params:{task}};
+        const {occupied,writers,writerRevision} = await this.fetch('/chat-access',{...request,signal:this.selection?.signal,timeout:ending ? 120_000 : 30_000});
+        if (!current() || (action === 'blocked' && !occupied)) return;
+        const note = ending ? '未能接手，原会话仍被其他应用占用。' : manual ? '会话仍被占用，请稍后重试。' : undefined;
+        this.chatLock = occupied ? {task,writers,writerRevision,note} : undefined;
         this.updateComposer(); this.renderChatHeader();
-        if (retry && !occupied) {
+        if (manual && !occupied) {
           await this.refreshConversation(true,{anchor:null});
-          if (current() && !this.newDraft && !this.input.disabled) this.input.focus({preventScroll:true});
+          if (current() && !this.newDraft) this.focusComposer();
         }
       } catch (error) {
-        if (!current() || !retry) return;
+        if (!current() || !manual || !this.chatLock) return;
         this.chatLock = {task,note:error.message || '检查失败，请重试。'}; this.updateComposer();
       }
     }
@@ -6526,7 +6610,7 @@ import { measureSwitch } from "./workspace-performance.js";
       const task = this.task?.id, generation = this.generation;
       if (!task || task !== this.chatLock?.task || this.chatLock.busy || this.selecting || this.newDraft) return;
       this.chatAccessCheck = undefined;
-      const lock = this.chatLock = {task,busy:'fork'};
+      const lock = this.chatLock = {...this.chatLock,busy:'fork'};
       const current = () => !this.disposed && this.chatLock === lock && generation === this.generation && this.task?.id === task;
       this.updateComposer();
       try {
@@ -6575,10 +6659,14 @@ import { measureSwitch } from "./workspace-performance.js";
       const cloning = Boolean(!lock && !draft && !archived && this.agentClone && this.agentClone.task === task?.id);
       this.chatLockPanel.hidden = !lock;
       if (lock) {
-        setText(this.chatLockNote,lock.note || '请先在其他应用中关闭此会话。');
-        this.chatRetry.disabled = this.chatFork.disabled = this.selecting || Boolean(lock.busy);
+        const writers = lock.writers?.map(({name,pid}) => name+' · PID '+pid).join('、');
+        setText(this.chatWriters,writers || '');
+        setText(this.chatLockNote,lock.note || (writers ? '' : '请先在其他应用中关闭此会话。'));
+        this.chatEndWriter.hidden = !lock.writerRevision || lock.writers?.length !== 1;
+        this.chatRetry.disabled = this.chatFork.disabled = this.chatEndWriter.disabled = this.selecting || Boolean(lock.busy);
         setText(this.chatRetry,lock.busy === 'retry' ? '检查中…' : '重试');
         setText(this.chatFork,lock.busy === 'fork' ? '创建中…' : '创建分支');
+        setText(this.chatEndWriter,lock.busy === 'end-writer' ? '正在接手…' : '结束进程并接手');
       }
       this.composer.hidden = Boolean(readOnly || lock || cloning || draft?.sending);
       this.agentClonePanel.hidden = !cloning;
@@ -6711,21 +6799,28 @@ import { measureSwitch } from "./workspace-performance.js";
     }
     sendOrigin(queued,source = this.composer) {
       if (!this.canMoveMessages()) return;
-      if (queued) {
-        const input = this.input.getBoundingClientRect();
-        return {x:input.left+12,y:input.top+9,queue:!this.queueList.hidden && this.queueList.getBoundingClientRect()};
-      }
-      // Only slide the previous content when it was already pinned. A jump
-      // through history must never become part of the bubble's travel.
-      const pinned = !this.newDraft && (this.atBottom() || this.lastPosition?.bottom && this.readingScrollTop === this.body.scrollTop);
-      const bounds = source.getBoundingClientRect();
-      const origin = {x:bounds.left,y:bounds.top,top:pinned ? this.timeline.getBoundingClientRect().top : undefined,idle:this.executionBar.hidden};
-      if (source === this.composer) {
-        origin.x += 13; origin.y += 10;
+      const fromEditor = source === this.composer;
+      const bounds = (fromEditor ? this.input : source).getBoundingClientRect();
+      const origin = {x:bounds.left,y:bounds.top};
+      if (fromEditor) {
+        origin.x += 12; origin.y += 9;
+        if (queued) return {...origin,queue:!this.queueList.hidden && this.queueList.getBoundingClientRect()};
+        // Text can rewrap in the narrower bubble. Keep the same part of a scrolled draft in view.
+        const range = this.input.scrollHeight-this.input.clientHeight;
+        origin.editor = {height:bounds.height-12,scroll:range > 0 ? Math.max(0,Math.min(1,this.input.scrollTop/range)) : 0};
+        if (!this.input.value && !this.attachments.hidden) {
+          const strip = this.attachments.getBoundingClientRect();
+          origin.x = strip.left; origin.y = strip.top;
+        }
       } else if (this.queueList.contains(source)) {
         const list = this.queueList.getBoundingClientRect();
         origin.y = Math.max(list.top,Math.min(bounds.top,list.bottom-bounds.height));
       }
+      // Only slide the previous content when it was already pinned. A jump
+      // through history must never become part of the bubble's travel.
+      const pinned = !this.newDraft && (this.atBottom() || this.lastPosition?.bottom && this.readingScrollTop === this.body.scrollTop);
+      if (pinned) origin.top = this.timeline.getBoundingClientRect().top;
+      origin.idle = this.executionBar.hidden;
       return origin;
     }
     outgoingPrompt({turn,request}) {
@@ -6755,14 +6850,18 @@ import { measureSwitch } from "./workspace-performance.js";
     animateSend(origin,row) {
       if (!row?.isConnected) return;
       // Keep the real scroll position pinned while the previous layout slides into place.
-      const shift = origin.top === undefined ? 0 : Math.max(0,origin.top-this.timeline.getBoundingClientRect().top);
+      const delta = origin.top === undefined ? 0 : Math.max(0,origin.top-this.timeline.getBoundingClientRect().top);
+      const shift = delta <= this.body.clientHeight ? delta : 0;
       const bubble = row.querySelector('.session-message.user');
       if (!bubble) return;
       const target = bubble.getBoundingClientRect();
-      // Match the original text position to the bubble's 10px horizontal and 8px vertical inset.
-      const x = origin.x-target.left-10, rise = origin.y-target.top-8;
-      const timing = {duration:320,easing:'cubic-bezier(.24,.38,.24,1)'};
-      if (rise <= 0 || shift > this.body.clientHeight || target.height > this.body.clientHeight) {
+      const text = origin.editor && bubble.querySelector('.session-message-text')?.getBoundingClientRect();
+      const overflow = text ? Math.max(0,text.height-origin.editor.height) : 0;
+      const hiddenTop = overflow ? overflow*origin.editor.scroll : 0;
+      const x = origin.x-(text?.left ?? target.left+10);
+      const rise = origin.y-(text?.top ?? target.top+8)-hiddenTop;
+      const timing = {duration:320,easing:'cubic-bezier(.3,.08,.25,1)'};
+      if (!origin.editor && (rise <= 0 || delta > this.body.clientHeight || target.height > this.body.clientHeight)) {
         this.trackSendMotion([bubble.animate([{opacity:.35,transform:'translateY(16px)'},{opacity:1,transform:'none'}],timing)]);
         return;
       }
@@ -6778,14 +6877,15 @@ import { measureSwitch } from "./workspace-performance.js";
           {transform:'translateY('+shift+'px)',composite:'add'},{transform:'none',composite:'add'},
         ],timing));
       }
-      // Let the vertical motion lead the horizontal one, as in the prototype.
-      // Counteract the history slide on the same easing curve.
+      // Use the same progress for both axes and the history offset so the text travels in a straight line.
       animations.push(bubble.animate([
-        {transform:'translate('+x+'px,'+(-shift)+'px)',backgroundColor:'transparent'},
-        {transform:'none',backgroundColor:'var(--surface-message)'},
+        {transform:'translate('+x+'px,'+(-shift)+'px)',backgroundColor:'transparent',
+          ...(overflow ? {clipPath:'inset('+hiddenTop+'px 0 '+(overflow-hiddenTop)+'px)'} : {})},
+        {transform:'none',backgroundColor:'var(--surface-message)',...(overflow ? {clipPath:'inset(0)'} : {})},
       ],timing));
-      animations.push(row.animate([{transform:'translateY('+rise+'px)'},{transform:'none'}],
-        {...timing,easing:'cubic-bezier(.17,.85,.23,1)'}));
+      animations.push(row.animate([
+        {transform:'translateY('+rise+'px)',pointerEvents:'none'},{transform:'none',pointerEvents:'none'},
+      ],timing));
       for (const node of [row.querySelector('.session-prompt-meta'),origin.idle && this.executionBar]) {
         if (node) animations.push(node.animate([{opacity:0},{opacity:0,offset:.45},{opacity:1}],{...timing,easing:'linear'}));
       }
@@ -6902,7 +7002,7 @@ import { measureSwitch } from "./workspace-performance.js";
       const origin = resending && this.sendOrigin(false,this.outgoingPrompt(payload));
       message.error = undefined; message.restored = false;
       if (images.some(isFileAttachment)) message.upload ??= new FileUpload();
-      const saved = this.updateOutbox(task);
+      const saved = this.updateOutbox(task,retry ? undefined : message);
       if (resending) this.followSend(origin,this.outgoingPrompt(payload));
       if (saved) await saved;
       let encoded;
@@ -6920,9 +7020,20 @@ import { measureSwitch } from "./workspace-performance.js";
         if (!rejected && this.csrf === grant) void this.checkMessage(message,attempt);
       }
     }
-    updateOutbox(task) {
+    updateOutbox(task,localSend) {
       this.saveOutboxes();
-      if (this.task?.id === task) { this.redraw(); this.renderPromptQueue(); }
+      if (this.task?.id === task) {
+        const messages = this.messages(task);
+        // One new standalone prompt (or its receipt) only changes the outbox.
+        // followSend pins the initial scroll; a receipt doesn't move the reader.
+        if (localSend?.payload.action === 'send' && !queuedMessage(localSend) && messages.size === 1
+          && this.task.status !== 'closed' && (!localSend.accepted || this.outboxRows.get(localSend.payload.request)?.rows.has('pending-output'))) {
+          if (!this.turns.length) this.timeline.querySelector('.session-empty')?.remove();
+          this.renderOutbox(messages);
+        } else {
+          this.redraw(); this.renderPromptQueue();
+        }
+      }
       this.updateTaskSubtitle(task);
       return this.persistDraftFiles(task);
     }
@@ -6936,6 +7047,7 @@ import { measureSwitch } from "./workspace-performance.js";
       if (result.occupied && result.status === 'failed' && this.task?.id === task && this.task.codexChat && !this.newDraft) {
         this.chatAccessCheck = undefined;
         this.chatLock = {task}; this.renderChatHeader();
+        void this.checkChatAccess('blocked');
         if (!this.input.value && !this.images(task).length) {
           this.removeMessage(task,message.payload.request);
           this.input.value = message.payload.text; this.setDraft(task,this.input.value);
@@ -6949,7 +7061,7 @@ import { measureSwitch } from "./workspace-performance.js";
         if (!message.accepted) this.completions.sent(message.images,message.agent ?? (this.task?.id === task ? this.task.agent : undefined));
         message.accepted = true; message.queued = Boolean(result.queued); message.error = undefined;
         if (message.suggestionReceipt) this.suggestions.reportAcceptance(message.suggestionReceipt);
-        this.updateOutbox(task);
+        this.updateOutbox(task,message);
         if (this.task?.id === task && (this.task.external || !this.connected)) void this.refreshConversation(true,{anchor:null});
       } else this.failMessage(message,result.status === 'pending' ? '暂未确认送达，点击重试。'
         : result.status === 'unknown' ? `${result.posted?'已发到飞书，Agent 提交结果待核实':'发送结果待核实'}，不会重复发送。${result.message ? ' '+result.message : ''}`
