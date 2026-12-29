@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.15] - 2026-12-29
+
 ### 中文
 
 - 任务执行中也能修改提问，点击「停止并重发」即可从该轮之前重新开始。
