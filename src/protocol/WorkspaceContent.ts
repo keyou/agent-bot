@@ -1,15 +1,20 @@
+export interface MarkdownPage {
+  start: number; end: number; total: number; previous?: number; next?: number;
+}
 export interface MarkdownDocument {
   kind: "markdown";
   text: string;
   plain?: boolean;
   short?: boolean;
   context?: "file";
+  page?: MarkdownPage;
   notices?: string[];
   visualizations?: Record<string, string>;
   references?: { link: Record<string, Record<string, string> | null>; image: Record<string, Record<string, string> | null> };
 }
 export interface SourceDocument {
   kind: "source"; text: string; path: string; firstLine?: number; total?: number; notices?: string[];
+  page?: MarkdownPage;
 }
 export interface MediaDocument {
   kind: "media"; media: "archive" | "audio" | "video" | "image" | "html" | "pdf" | "download";

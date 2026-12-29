@@ -118,8 +118,10 @@ export class WorkspaceDiffPreview {
     return new WorkspaceDiffPreview(revision,before,after,edits);
   }
 
-  markdownChanges(visibleLines: number, previousBytes: number) {
-    return this.edits.filter(([, , line, added]) => line <= visibleLines + Number(!added)).map(([old, removed, line, added]) => {
+  markdownChanges(visibleLines: number, previousBytes: number, firstLine = 1) {
+    return this.edits.filter(([, , line, added]) => line <= visibleLines + Number(!added && visibleLines >= this.after.length)
+      && line + Math.max(added,1) > firstLine).map(([old, removed, line, added]) => {
+      if (line < firstLine) return { old, removed: 0, line: firstLine, added: line + added - firstLine };
       const text = removed && previousBytes > 0 ? this.before.slice(old, old + removed) : "";
       if (removed && previousBytes <= 0) return { old, removed, line, added };
       previousBytes -= Buffer.byteLength(text);

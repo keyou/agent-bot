@@ -11,8 +11,9 @@ import { workspaceClient } from './client/WorkspaceClient.js';
 import { prepareConnection } from './client/prepare-connection.js';
 import { renderViewerBody, renderViewerMetadata } from '../src/rendering/ViewerPage.js';
 import { renderFileDocument } from '../src/rendering/FileDocument.js';
+import { mountMarkdownStream } from '../assets/markdown-stream.js';
 import "./preview.js";
-function mountViewer() {
+function mountViewer(initial) {
   const eventsUrl = document.body.dataset.eventsUrl;
   const content = document.getElementById("viewer-content");
   const metadata = document.getElementById("viewer-metadata");
@@ -24,6 +25,27 @@ function mountViewer() {
   const viewButtons = Array.from(document.querySelectorAll("[data-view-mode-button]"));
   if (!content || !metadata || !header || !title) return;
   let archive = FilePreview.mount(content);
+  const mountStreams = snapshot => {
+    if (!eventsUrl || snapshot?.kind !== 'panels') return;
+    for (const panel of snapshot.panels) {
+      const {page} = panel.document;
+      if (!page) continue;
+      const root = content.querySelector(panel.view === 'code' ? 'pre.code > code' : '.markdown-body');
+      mountMarkdownStream(root,page,{
+        render:chunk => renderFileDocument(chunk,url => workspaceClient.resource(url)),
+        load:async (line,controller) => {
+          const url = new URL(eventsUrl,location.href);
+          url.searchParams.delete('events');
+          url.searchParams.set('segment',panel.view);
+          url.searchParams.set('line',String(line));
+          const response = await workspaceClient.fetch(url,{signal:controller.signal,cache:'no-store'});
+          if (!response.ok) throw new Error('HTTP '+response.status);
+          return response.json();
+        }
+      });
+    }
+  };
+  mountStreams(initial);
   const filePath = title.dataset.filePath || title.textContent || "";
 
   const syncViewMode = () => {
@@ -176,7 +198,7 @@ function mountViewer() {
       });
     });
   };
-  const replaceContent = (nextContent, nextMetadata) => {
+  const replaceContent = (nextContent, nextMetadata, snapshot) => {
     const top = window.scrollY;
     const left = window.scrollX;
     const maxTop = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
@@ -212,6 +234,7 @@ function mountViewer() {
     archive?.cancel();
     content.replaceChildren(template.content);
     archive = FilePreview.mount(content);
+    mountStreams(snapshot);
     metadata.innerHTML = nextMetadata;
     syncViewMode();
     window.agentBotDiagrams.scan();
@@ -230,7 +253,7 @@ function mountViewer() {
       }
       if (typeof update.content === "string" && typeof update.metadata === "string") {
         if (viewSwitch) viewSwitch.hidden = !update.viewMode;
-        replaceContent(update.content, update.metadata);
+        replaceContent(update.content, update.metadata, update.document);
       }
     } catch {
       // A later valid event will repair the view.
@@ -263,6 +286,6 @@ if (bootstrap) {
     if (input.eventsUrl) document.body.dataset.eventsUrl = workspaceClient.resource(input.eventsUrl);
     if (input.diagramScriptPath) document.body.dataset.diagramScript = workspaceClient.resource(input.diagramScriptPath);
     document.body.innerHTML = renderViewerBody(input, url => workspaceClient.resource(url));
-    mountViewer(); window.agentBotDiagrams?.scan();
+    mountViewer(input.document); window.agentBotDiagrams?.scan();
   }).catch(error => { document.body.textContent = error.message; });
 } else mountViewer();

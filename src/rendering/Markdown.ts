@@ -5,9 +5,9 @@ import { enableVisualizations, visualizationHtml, type Visualization } from "./V
 import { highlightPreviewCode, highlightLines, MAX_SYNTAX_HIGHLIGHT_BYTES } from "./Syntax.js";
 import type { MarkdownDocument } from "../protocol/WorkspaceContent.js";
 
-function createMarkdown(file: boolean) {
+function createMarkdown(file: boolean, lightweight = false) {
 const markdown: InstanceType<typeof MarkdownIt> = new MarkdownIt({ html: false, breaks: !file, linkify: true, highlight: file ? (text, language): string => {
-  const content = new TextEncoder().encode(text).byteLength <= MAX_SYNTAX_HIGHLIGHT_BYTES
+  const content = !lightweight && new TextEncoder().encode(text).byteLength <= MAX_SYNTAX_HIGHLIGHT_BYTES
     ? highlightLines(text, language).join('\n') : markdown.utils.escapeHtml(text);
   return '<pre class="markdown-code-block hljs"><code' + (language ? ' class="language-' + markdown.utils.escapeHtml(language) + '"' : '')
     + '>' + content + '</code></pre>';
@@ -35,14 +35,19 @@ for (const kind of ["fence", "code_block"] as const) {
 }
 return markdown;
 }
-const chatMarkdown = createMarkdown(false), fileMarkdown = createMarkdown(true);
+const chatMarkdown = createMarkdown(false), fileMarkdown = createMarkdown(true), pagedMarkdown = createMarkdown(true, true);
 const allowedAttributes = new Set(["href", "src", "rel", "target", "data-chat-file", "data-tooltip", "data-workspace-entry", "data-workspace-commit", "loading", "decoding", "alt", "title"]);
 export function renderMarkdownDocument(document: MarkdownDocument, resource: (url: string) => string = value => value, language: "zh" | "en" = "zh"): string {
-  const file = document.context === "file", markdown = file ? fileMarkdown : chatMarkdown;
+  const file = document.context === "file", markdown = !file ? chatMarkdown : document.page ? pagedMarkdown : fileMarkdown;
+  if (document.plain && document.page) {
+    return `<pre class="markdown-code-block" data-source-start="${Number(document.page.start)}" data-source-end="${Number(document.page.end)}"><code>${markdown.utils.escapeHtml(document.text)}</code></pre>`;
+  }
   const plain = () => '<p>' + markdown.utils.escapeHtml(document.text).replace(/\r?\n/gu, '<br>\n') + '</p>';
   if (document.plain || document.text.length > (file ? 2 * 1024 * 1024 : 48_000)) return plain();
   const environment = {language}, tokens = markdown.parse(document.text, environment);
+  const offset = (document.page?.start ?? 1) - 1;
   if (file) for (const token of tokens) {
+    if (offset && token.map) token.map = [token.map[0] + offset, token.map[1] + offset];
     if (token.map && !token.hidden && token.tag && token.nesting >= 0) {
       token.attrSet("data-source-start", String(token.map[0] + 1));
       token.attrSet("data-source-end", String(token.map[1]));

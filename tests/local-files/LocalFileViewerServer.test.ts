@@ -42,6 +42,52 @@ afterEach(async () => {
 });
 
 describe("LocalFileViewerServer", () => {
+  test.each(["", "/bot"])("waits for Workspace to mount before advertising a restart under '%s'", async prefix => {
+    const viewer = new LocalFileViewerServer({
+      host: "127.0.0.1", port: 0, stateDirectory: createTemporaryDirectory(), workspaceAppExpected: true,
+      publicBaseUrl: "https://preview.example" + prefix,
+    });
+    servers.push(viewer);
+    const { port } = await viewer.start();
+    const base = `http://127.0.0.1:${port}${prefix}`;
+    const entry = base + "/workspace?task=task-a&entry=abc&tab=abc&kind=new";
+    const probe = () => fetch(base + "/assets/workspace.js", { method: "HEAD" });
+    const pending = await probe();
+    expect(pending.status).toBe(503);
+    expect(pending.headers.get("cache-control")).toBe("no-store");
+    expect(pending.headers.has("X-AgentBot-Workspace-Instance")).toBe(false);
+    expect(pending.headers.has("X-AgentBot-Workspace-Revision")).toBe(false);
+    const page = await fetch(entry);
+    expect(page.status).toBe(503);
+    expect(page.headers.get("retry-after")).toBe("2");
+    const html = await page.text();
+    expect(html).toContain("工作台正在启动");
+    expect(html).toContain(`src="${prefix}/assets/workspace-starting.js"`);
+    const session = await fetch(base + "/workspace/session");
+    expect(session.status).toBe(503);
+    expect(session.headers.get("retry-after")).toBe("2");
+    expect(await session.json()).toHaveProperty("error");
+    expect((await fetch(base + "/workspace?scope=invalid&path=test")).status).toBe(403);
+
+    const mount = viewer.mountService("workspace", {
+      handleRequest: (_, response) => viewer.serveWorkspaceAppPage(response, new URL(entry), false),
+      handleUpgrade: vi.fn(), close: async () => {},
+    });
+    viewer.enableWorkspaceApp(mount.basePath);
+    const ready = await probe();
+    expect(ready.status).toBe(200);
+    expect(ready.headers.get("X-AgentBot-Workspace-Instance")).toBeTruthy();
+    // A browser can request the waiting page's script after the service mounts.
+    const retry = await fetch(base + "/assets/workspace-starting.js");
+    expect(retry.status).toBe(200);
+    expect(await retry.text()).toContain("location.reload()");
+    const loaded = await fetch(entry);
+    expect(loaded.status).toBe(200);
+    const app = await loaded.text();
+    expect(app).not.toContain("workspace-starting.js");
+    expect(app).toContain("workspace-bootstrap");
+  });
+
   test("refreshes wildcard links together after a network change without changing the listener or signatures", async () => {
     const directory = createTemporaryDirectory();
     const file = path.join(directory, "report.md");
@@ -437,6 +483,24 @@ describe("LocalFileViewerServer", () => {
     expect(page).toMatch(/id="L1"[^]*<span class="hljs-comment">\/\* first line<\/span><\/span>/u);
     expect(page).toMatch(/id="L2"[^]*<span class="hljs-comment">second line \*\/<\/span><\/span>/u);
     expect(page.includes('<code class="language-typescript">')).toBe(true);
+  });
+
+  test("loads adjacent Markdown preview and source segments through the signed viewer URL", async () => {
+    const directory = createTemporaryDirectory(), file = path.join(directory, "agent.md");
+    fs.writeFileSync(file, "# Log\n\n".repeat(800) + "# End");
+    const server = await startServer(directory);
+    const url = new URL(server.createFileUrl(file)!);
+    url.searchParams.set("line","1601");
+    for (const view of ["rendered","code"]) {
+      url.searchParams.set("segment",view);
+      const panel = await (await fetch(url)).json();
+      expect(panel.view).toBe(view);
+      expect(panel.document.page.end).toBe(1601);
+      expect(panel.document.text).toContain("# End");
+      expect(panel.document.page.start).toBeGreaterThan(1);
+    }
+    url.searchParams.set("path",path.join(directory,"other.md"));
+    expect((await fetch(url)).status).toBe(403);
   });
 
   test("renders Markdown by default and keeps a code view with line anchors", async () => {

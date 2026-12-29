@@ -45,6 +45,23 @@ customElements.define('workspace-markdown-rail',class extends HTMLElement {
 
 // Markdown source lines can share one rendered block, or have no visible text at all.
 class WorkspaceMarkdownDiff {
+  static stream(article) {
+    article.classList.add('markdown-diff');
+    return {
+      layout:article, blocks:[], folds:[],
+      sync(stream) {
+        const active = [...stream.live].sort((a,b) => a.page.start-b.page.start);
+        this.blocks = active.flatMap(slot => slot.diff?.blocks ?? []);
+        this.folds = active.flatMap(slot => slot.diff?.folds ?? []);
+      },
+      get anyOpen() { return this.folds.some(fold => fold.open); },
+      toggle() {
+        const open = !this.anyOpen;
+        for (const fold of this.folds) fold.open = open;
+      }
+    };
+  }
+
   constructor(article,changes,deleted,refresh) {
     this.blocks = [];
     this.folds = [];
@@ -72,7 +89,8 @@ class WorkspaceMarkdownDiff {
       for (let i = Number(block.dataset.sourceStart); i <= Number(block.dataset.sourceEnd); i++) rows[i] = row;
     }
     const following = [];
-    for (let i = rows.length-1; i > 0; i--) following[i] = rows[i] ?? following[i+1];
+    const firstChange = changes[0]?.line ?? rows.length;
+    for (let i = rows.length-1; i >= firstChange; i--) following[i] = rows[i] ?? following[i+1];
     for (const {line,added,old,removed,previous} of changes) {
       let first, last;
       for (let i = line; i < line+added && i < rows.length; i++) {

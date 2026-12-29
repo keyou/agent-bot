@@ -22,11 +22,13 @@ export function renderFileDocument(document: WorkspaceDocument, resource: (url: 
     case "markdown": return notices(document.notices) + (document.context === "file" ? '<article class="markdown-body">' : "")
       + renderMarkdownDocument(document, resource) + (document.context === "file" ? '</article>' : "");
     case "source": {
-      const language = syntaxLanguageFor(document.path), lines = highlightTextLines(document.text, document.path);
+      const language = syntaxLanguageFor(document.path);
+      const lightweight = document.page || (language === "markdown" && (document.total || document.text.length > 32 * 1024));
+      const lines = lightweight ? document.text.split("\n").map(escape) : highlightTextLines(document.text, document.path);
       const width = Math.max(2, String(document.total ?? lines.length).length);
       return notices(document.notices) + `<pre class="code hljs" style="--line-number-width:${width}ch"><code${language ? ' class="language-' + escape(language) + '"' : ''}>`
         + lines.map((line, index) => {
-          const number = (document.firstLine ?? 1) + index;
+          const number = Number(document.firstLine ?? 1) + index;
           return `<span class="line" id="L${number}"><a class="line-number" href="#L${number}">${number}</a><span class="line-text">${line}</span></span>`;
         }).join("") + '</code></pre>';
     }

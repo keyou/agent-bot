@@ -36,6 +36,7 @@ import { WORKSPACE_COMMIT_ID, WORKSPACE_INDEX_BASELINE, workspaceCommitRange, Wo
   readWorkspaceFileVersions, readWorkspaceGitGraph, readWorkspaceGitRange, readWorkspaceCommitFile, readWorkspaceCommitFiles, readWorkspaceCommitVersions,
   createWorkspaceDiff, resolveWorkspacePath, within, type WorkspaceChange } from "./WorkspaceFiles.js";
 import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
+import { isMarkdownFile, MarkdownPreview, type MarkdownSlice } from "./MarkdownPreview.js";
 import {
   selectPreferredNetworkAddress,
   type NetworkConnectionKind,
@@ -81,7 +82,6 @@ const WORKSPACE_QUERY = z.object({
   refresh: z.enum(["1"]).optional(),
   instance: z.string().regex(/^[a-f0-9]{16}$/u).optional(),
 });
-const MARKDOWN_EXTENSIONS = new Set([".markdown", ".md", ".mdown", ".mkd", ".mkdn"]);
 const HTML_EXTENSIONS = new Set([".html", ".htm"]);
 const MARKDOWN_RENDERER = new MarkdownIt({ breaks: false, html: false, linkify: true });
 const validateMarkdownLink = MARKDOWN_RENDERER.validateLink.bind(MARKDOWN_RENDERER);
@@ -112,6 +112,7 @@ interface RenderedFileSnapshot {
 
 export interface LocalFileViewerServerOptions {
   cloudServer?: string;
+  workspaceAppExpected?: boolean;
   host: string;
   port: number;
   directAccess?: { allowFrom: readonly string[] };
@@ -454,10 +455,11 @@ export class LocalFileViewerServer {
     const route = routeWithinBasePath(requestUrl.pathname, this.basePath);
     const params = requestUrl.searchParams;
     const legacyScope = params.has("path") && legacyWorkspaceRoute.exec(route)?.[1];
+    const hasApp = this.options.workspaceAppExpected || !!this.workspaceAppBase;
     // Open tabs also use the old session endpoint to detect a restart and save their drafts.
-    const legacyApp = this.workspaceAppBase && (route === "/workspace-app" || route.startsWith("/workspace-app/"));
-    if (legacyScope || legacyApp || (this.workspaceAppBase && route === "/workspace/")) {
-      if (legacyScope && this.workspaceAppBase && params.has("task") && !params.has("api")) params.delete("path");
+    const legacyApp = hasApp && (route === "/workspace-app" || route.startsWith("/workspace-app/"));
+    if (legacyScope || legacyApp || (hasApp && route === "/workspace/")) {
+      if (legacyScope && hasApp && params.has("task") && !params.has("api")) params.delete("path");
       else if (legacyScope) params.set("scope", legacyScope);
       const suffix = legacyApp ? route.slice("/workspace-app".length) : "";
       const location = this.basePath + "/workspace" + suffix + requestUrl.search;
@@ -468,6 +470,20 @@ export class LocalFileViewerServer {
     const scoped = route === "/workspace" && (params.has("scope") || params.has("api"));
     const service = scoped ? undefined : this.serviceFor(requestUrl);
     if (service) { service.handleRequest(request, response); return; }
+    // Open tabs probe the script before reloading. The shared listener can be up
+    // before WorkspaceSessions mounts the page and its session endpoints.
+    const versionProbe = route === "/assets/workspace.js" && request.method === "HEAD";
+    if (this.options.workspaceAppExpected && !this.workspaceAppBase && !scoped && (versionProbe || route === "/workspace" || route.startsWith("/workspace/"))) {
+      response.setHeader("Retry-After", "2");
+      const head = request.method === "HEAD";
+      if (route === "/workspace" && (head || request.method === "GET")) {
+        const retry = this.basePath + "/assets/workspace-starting.js";
+        this.sendHtml(response, 503, errorPage("工作台正在启动", "就绪后将自动重新加载。", retry), head);
+      } else {
+        this.sendWorkspaceJson(response, 503, { error: "工作台正在启动，请稍后重试。" }, head);
+      }
+      return;
+    }
     if (request.method !== "GET" && request.method !== "HEAD") {
       response.setHeader("Allow", "GET, HEAD");
       this.sendHtml(response, 405, errorPage("不支持的请求", "该服务只接受只读请求。"), request.method === "HEAD");
@@ -490,6 +506,17 @@ export class LocalFileViewerServer {
       response.setHeader("Cache-Control", "public, max-age=86400");
       response.setHeader("Content-Length", asset.length);
       response.end(request.method === "HEAD" ? undefined : asset);
+      return;
+    }
+    if (route === "/assets/workspace-starting.js" && hasApp) {
+      // HTTP Refresh can become a same-document navigation for #workspace=... URLs.
+      this.sendJavascript(response, request.method === "HEAD", `
+        setTimeout(async function retry() {
+          const result = await fetch(location.href, { method: "HEAD", cache: "no-store" }).catch(() => null);
+          if (result && result.status !== 503) location.reload();
+          else setTimeout(retry, 2000);
+        }, 2000);
+      `);
       return;
     }
     if (route === "/assets/workspace.js") {
@@ -682,12 +709,20 @@ export class LocalFileViewerServer {
       return;
     }
 
+    const line = parseDirectoryPage(requestUrl.searchParams.get("line")) || 1;
+    const segment = requestUrl.searchParams.get("segment");
+    if ((segment === "rendered" || segment === "code") && stat.isFile() && isMarkdownFile(filePath)) {
+      const { document } = await this.renderFileSnapshot(filePath, stat, line);
+      const panel = document.kind === "panels" && document.panels.find(panel => panel.view === segment);
+      this.sendWorkspaceJson(response, panel ? 200 : 404, panel || {}, request.method === "HEAD", request);
+      return;
+    }
     if (requestUrl.searchParams.get("events") === "1") {
       if (!stat.isFile()) {
         this.sendHtml(response, 400, errorPage("无法监听目录", "实时更新目前只适用于文件。"), request.method === "HEAD");
         return;
       }
-      this.serveFileEvents(request, response, filePath);
+      this.serveFileEvents(request, response, filePath, line);
       return;
     }
 
@@ -704,7 +739,7 @@ export class LocalFileViewerServer {
 
     const html = stat.isDirectory()
       ? this.renderDirectoryViewer(filePath, stat, parseDirectoryPage(requestUrl.searchParams.get("page")))
-      : this.renderViewer(filePath, stat);
+      : await this.renderViewer(filePath, stat, line);
     this.sendHtml(response, 200, html, request.method === "HEAD");
   }
 
@@ -777,7 +812,7 @@ export class LocalFileViewerServer {
       .toString("base64url");
   }
 
-  private renderViewer(filePath: string, stat: fs.Stats): string {
+  private async renderViewer(filePath: string, stat: fs.Stats, line: number): Promise<string> {
     const fileName = path.basename(filePath);
     const rawUrl = new URL(this.createFileUrl(filePath)!);
     rawUrl.hash = "";
@@ -787,7 +822,8 @@ export class LocalFileViewerServer {
     const eventsUrl = new URL(this.createFileUrl(filePath)!);
     eventsUrl.hash = "";
     appendUrlQueryParameter(eventsUrl, "events", "1");
-    const snapshot = this.renderFileSnapshot(filePath, stat);
+    if (line > 1) eventsUrl.searchParams.set("line", String(line));
+    const snapshot = await this.renderFileSnapshot(filePath, stat, line);
 
     return renderViewerPage({
       title: fileName,
@@ -805,7 +841,7 @@ export class LocalFileViewerServer {
     });
   }
 
-  private renderFileSnapshot(filePath: string, stat: fs.Stats): RenderedFileSnapshot {
+  private async renderFileSnapshot(filePath: string, stat: fs.Stats, line: number): Promise<RenderedFileSnapshot> {
     const fileName = path.basename(filePath);
     const extension = path.extname(filePath).toLowerCase();
     const classification = classifyFileContent(filePath, stat.size);
@@ -816,7 +852,17 @@ export class LocalFileViewerServer {
 
     let document: WorkspaceDocument;
     let viewMode: RenderedFileSnapshot["viewMode"];
-    if (classification.kind === "text") {
+    if (classification.kind === "text" && isMarkdownFile(filePath)) {
+      viewMode = "markdown";
+      const slice = await this.workspaceSourcePreview.readMarkdown(filePath, stat, classification.encoding, line);
+      const { text, notices, page } = slice;
+      const markdown: MarkdownDocument = slice.plain ? { kind: "markdown", context: "file", text, plain: true }
+        : this.standaloneMarkdown(filePath, text);
+      document = { kind: "panels", panels: [
+        { view: "rendered", document: { ...markdown, page, notices } },
+        { view: "code", document: { kind: "source", text, path: filePath, notices, page, firstLine: page?.start, total: page?.total } },
+      ] };
+    } else if (classification.kind === "text") {
       const preview = readTextPreview(filePath, stat.size, classification.encoding);
       const notices = preview.truncated ? ["文件较大，源码仅显示开头 2 MiB。可打开原始文件或下载完整文件。"] : [];
       const source = { kind: "source", text: preview.text, path: filePath, notices } as const;
@@ -836,11 +882,6 @@ export class LocalFileViewerServer {
         if (code.truncated) notices.push("代码仅显示前 2000 个物理行，可打开原始文件或下载完整文件。");
         document = { kind: "panels", panels: [{ document: { kind: "csv", text: preview.text, truncated: preview.truncated } },
           { view: "code", document: { ...source, text: code.text } }] };
-      } else if (isMarkdownFile(filePath)) {
-        viewMode = "markdown";
-        const markdown = this.standaloneMarkdown(filePath, preview.text);
-        markdown.notices = notices;
-        document = { kind: "panels", panels: [{ view: "rendered", document: markdown }, { view: "code", document: source }] };
       } else document = source;
     } else {
       const media = classification.archive ? "archive" : contentType.startsWith("image/") ? "image" : contentType === "application/pdf" ? "pdf"
@@ -873,7 +914,7 @@ export class LocalFileViewerServer {
     return { kind: "markdown", context: "file", text, references: { link: references("link"), image: references("image") } };
   }
 
-  private serveFileEvents(request: IncomingMessage, response: ServerResponse, filePath: string): void {
+  private serveFileEvents(request: IncomingMessage, response: ServerResponse, filePath: string, line: number): void {
     setSecurityHeaders(response);
     response.statusCode = 200;
     response.setHeader("Cache-Control", "no-cache, no-store");
@@ -890,13 +931,14 @@ export class LocalFileViewerServer {
     let closed = false;
     let pendingUpdate: NodeJS.Timeout | undefined;
     let previousStat: fs.Stats | undefined;
-    const sendSnapshot = () => {
+    const sendSnapshot = async () => {
       if (closed || response.destroyed) return;
       try {
         const stat = fs.statSync(filePath);
         previousStat = stat;
         if (!stat.isFile()) throw new Error("Path is no longer a file");
-        const snapshot = this.renderFileSnapshot(filePath, stat);
+        const snapshot = await this.renderFileSnapshot(filePath, stat, line);
+        if (closed || response.destroyed || previousStat !== stat) return;
         writeServerSentEvent(response, "update", JSON.stringify({
           document: snapshot.document,
           metadata: snapshot.metadata,
@@ -913,7 +955,7 @@ export class LocalFileViewerServer {
       pendingUpdate = setTimeout(sendSnapshot, 100);
       pendingUpdate.unref();
     };
-    sendSnapshot();
+    void sendSnapshot();
     // Compare against the sent snapshot so edits during watcher startup cannot be missed.
     let checking = false;
     const poller = setInterval(() => {
@@ -1280,9 +1322,8 @@ export class LocalFileViewerServer {
             this.sendWorkspaceJson(response, 200, { document: snapshotDownload(), canViewFile: false }, headOnly, request);
             return;
           }
-          const truncated = snapshot.bytes.length > MAX_TEXT_PREVIEW_BYTES;
-          const text = decodeText(snapshot.bytes.subarray(0, MAX_TEXT_PREVIEW_BYTES), classification.encoding, !truncated);
-          const document = this.workspaceMarkdownDocument(root, path.resolve(root, snapshot.entry), { text, truncated }, workspaceUrl,
+          const slice = MarkdownPreview.fromSnapshot(decodeText(snapshot.bytes, classification.encoding, true), line);
+          const document = this.workspaceMarkdownDocument(root, path.resolve(root, snapshot.entry), slice, workspaceUrl,
             undefined, snapshot.commit);
           if (snapshot.commit !== revision) document.notices?.unshift("此提交已删除该文件，正在预览删除前的版本。");
           this.sendWorkspaceJson(response, 200, { document, canTogglePreview: true, canViewFile: false, original: previousPath }, headOnly, request);
@@ -1312,19 +1353,17 @@ export class LocalFileViewerServer {
             const previous = decodeText(versions.before, before.encoding, true), current = decodeText(versions.after, after.encoding, true);
             if (renderedMarkdown) {
               const deleted = !versions.afterExists && versions.beforeExists;
-              const bytes = deleted ? versions.before : versions.after;
-              const truncated = bytes.length > MAX_TEXT_PREVIEW_BYTES;
-              const text = truncated ? decodeText(bytes.subarray(0, MAX_TEXT_PREVIEW_BYTES), deleted ? before.encoding : after.encoding, false)
-                : deleted ? previous : current;
+              const slice = MarkdownPreview.fromSnapshot(deleted ? previous : current, line);
               const comparison = markdownDiff && !deleted ? await WorkspaceDiffPreview.create(root, previous, current) : undefined;
-              const changes = comparison?.markdownChanges(text.split(/\r\n?|\n/u, 10_000).length, MAX_TEXT_PREVIEW_BYTES) ?? [];
+              const changes = comparison?.markdownChanges(slice.page?.end ?? slice.text.split("\n").length,
+                slice.page ? 32 * 1024 : MAX_TEXT_PREVIEW_BYTES, slice.page?.start) ?? [];
               const signImage = !revision && this.workspaceAppBase && origin
                 ? this.services.get(this.workspaceAppBase)?.workspaceImageSigner?.(request, origin) : undefined;
               const pathInTree = deleted ? previousPath ?? entry : entry;
-              const document = this.workspaceMarkdownDocument(root, path.resolve(root,pathInTree), { text, truncated }, workspaceUrl,
+              const document = this.workspaceMarkdownDocument(root, path.resolve(root,pathInTree), slice, workspaceUrl,
                 signImage, deleted ? versions.beforeCommit : revision);
               if (deleted && !markdownDiff) document.notices?.unshift("文件已删除，正在预览删除前的版本。");
-              else if (comparison && !changes.length) document.notices?.unshift(emptyNotice ?? "预览范围内没有内容差异。");
+              else if (comparison && !changes.length && !slice.page) document.notices?.unshift(emptyNotice ?? "预览范围内没有内容差异。");
               this.sendWorkspaceJson(response, 200, { document, change,
                 ...(markdownDiff ? { markdownChanges: changes, markdownDeleted: deleted } : {}),
                 canTogglePreview: true, canViewFile, original: previousPath }, headOnly, request);
@@ -1427,7 +1466,7 @@ export class LocalFileViewerServer {
       // A shared project URL alone does not grant access to other directories.
       const signImage = this.workspaceAppBase && origin
         ? this.services.get(this.workspaceAppBase)?.workspaceImageSigner?.(request, origin) : undefined;
-      const preview = readTextPreview(file, stat.size, classification.encoding);
+      const preview = await this.workspaceSourcePreview.readMarkdown(file, stat, classification.encoding, line);
       document = this.workspaceMarkdownDocument(root, file, preview, workspaceUrl, signImage);
     } else if (classification.kind === "text") {
       const preview = await this.workspaceSourcePreview.read(file, stat, classification.encoding, line);
@@ -1446,11 +1485,10 @@ export class LocalFileViewerServer {
     this.sendWorkspaceJson(response, 200, { document, rawUrl: raw.toString(), canTogglePreview, sourceRange, change, gitError, fileRevision }, headOnly, request);
   }
 
-  private workspaceMarkdownDocument(root: string, file: string, preview: { text: string; truncated: boolean }, workspaceUrl: string,
+  private workspaceMarkdownDocument(root: string, file: string, preview: MarkdownSlice, workspaceUrl: string,
     signImage?: (file: string) => URL | undefined, commit?: string): MarkdownDocument {
-    const lines = preview.text.split(/\r\n?|\n/u);
-    const value = lines.slice(0, 10_000).join("\n");
-    const notices = preview.truncated || lines.length > 10_000 ? ["渲染预览最多处理前 2 MiB 或 10,000 行，可切换到源码继续查看。"] : [];
+    const { text: value, notices, page } = preview;
+    if (preview.plain) return { kind: "markdown", context: "file", text: value, plain: true, page, notices };
     const environment = {}, tokens = MARKDOWN_RENDERER.parse(value, environment), targets = new Map<string, string>();
     const tracked: Array<{ token: (typeof tokens)[number]; source: string; kind: "link" | "image" }> = [];
     const remember = (items: typeof tokens): void => {
@@ -1509,7 +1547,7 @@ export class LocalFileViewerServer {
       const allowed = typeof url === "string" && (kind === "link" || url.startsWith("/") && !url.startsWith("//") || /^data:image\/(?:gif|png|jpeg|webp);base64,/iu.test(url));
       return [source, allowed ? Object.fromEntries((token.attrs ?? []).map(([name,value]) => [name,String(value)])) : null];
     }));
-    return { kind: "markdown", context: "file", text: value, notices, references: { link: attributes("link"), image: attributes("image") } };
+    return { kind: "markdown", context: "file", text: value, page, notices, references: { link: attributes("link"), image: attributes("image") } };
   }
 
   private renderDirectoryViewer(directory: string, stat: fs.Stats, requestedPage: number): string {
@@ -1885,10 +1923,6 @@ function hasTextLikeCharacters(value: string): boolean {
   return controls <= 2 || controls / Math.max(1, characters) <= 0.02;
 }
 
-function isMarkdownFile(filePath: string): boolean {
-  return MARKDOWN_EXTENSIONS.has(path.extname(filePath).toLowerCase());
-}
-
 function contentTypeFor(extension: string): string {
   const known: Record<string, string> = {
     ...imageContentTypes,
@@ -2003,8 +2037,9 @@ function normalizeTurnId(value: string): string | undefined {
     : undefined;
 }
 
-function errorPage(title: string, message: string): string {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)} · Agent Bot</title><style>body{font-family:system-ui,sans-serif;max-width:720px;margin:12vh auto;padding:0 24px;color:#1f2329}h1{font-size:24px}p{color:#646a73}</style></head><body><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></body></html>`;
+function errorPage(title: string, message: string, retryScript?: string): string {
+  const retry = retryScript ? `<script src="${escapeAttribute(retryScript)}"></script>` : "";
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)} · Agent Bot</title><style>body{font-family:system-ui,sans-serif;max-width:720px;margin:12vh auto;padding:0 24px;color:#1f2329}h1{font-size:24px}p{color:#646a73}</style></head><body><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p>${retry}</body></html>`;
 }
 
 function listen(server: http.Server, host: string, port: number): Promise<void> {

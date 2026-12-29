@@ -6,6 +6,7 @@ import { narrowWorkspaceLayout as narrowFileLayout, workspaceFindPattern, worksp
 import { taskSearchFilters, WorkspaceProjectSearchUI } from "./workspace-search.js";
 import { createIcon, fileIcon } from "../web/shared/file-icons.js";
 import { FilePreview } from "./file-preview.js";
+import { mountMarkdownStream } from "./markdown-stream.js";
 import { WorkspacePagedComparison, WorkspaceComparison } from "./workspace-comparison.js";
 import { WorkspaceMarkdownDiff } from "./workspace-markdown-diff.js";
 import { WorkspaceAccountMenu } from "../web/WorkspaceAccountMenu.js";
@@ -126,11 +127,14 @@ import { measureResize } from "./workspace-performance.js";
   const diffScrollKey = tab => tab.mode === 'recorded' ? tab.patch : tab.mode;
   const sourceLine = tab => {
     if (tab.preview?.diffWindow) return tab.preview.comparison.lineOf(tab.hash?.slice(1)) ?? tab.preview.diffWindow.center;
-    if (tab.kind !== 'file') return;
+    if (tab.kind !== 'file' && !renderedMarkdown(tab)) return;
     const line = Number(/^#L([1-9]\d*)$/u.exec(tab.hash || '')?.[1]);
     return Number.isSafeInteger(line) ? line : undefined;
   };
   const sourceRangeContains = (range,line = 1) => !range || range.start <= Math.min(line,range.total) && Math.min(line,range.total) <= range.end;
+  const previewContains = (preview,line) => preview?.stream && line
+    ? [...preview.stream.live].some(slot => sourceRangeContains(slot.page,line))
+    : sourceRangeContains(preview?.sourceRange ?? preview?.markdownPage,line);
   const sourceTrackLimit = 16_000_000;
   const sourceTrackInset = 8;
   const sourceWindowBounds = range => [range.contextStart ?? range.start,range.contextEnd ?? range.end];
@@ -515,6 +519,13 @@ import { measureResize } from "./workspace-performance.js";
   };
   const codeScrollRegion = '.workspace-code-layout,.workspace-code-scroll';
   const workspacePanePanels = {tasks:'workspace-task-list',chat:'workspace-chat',files:'workspace-files'};
+  const taskRow = 'button.session-task[data-session-task]';
+  const clearTaskRowSelection = () => {
+    const selection = window.getSelection?.();
+    if (!selection?.rangeCount || selection.isCollapsed) return;
+    const range = selection.getRangeAt(0);
+    if (selectionElement(range.commonAncestorContainer)?.closest(taskRow)) selection.removeAllRanges();
+  };
   const paneSwipeControls = 'input,textarea,select,[contenteditable]:not([contenteditable=false]),[draggable=true],dialog,[role=menu],[role=listbox],'
     +'.session-composer,.session-prompt-queue,.workspace-separator,.workspace-terminal-divider,.git-graph-divider,.session-recent-divider,'+codeGutter;
   const paneSwipeMaxSlope = Math.tan(50 * Math.PI / 180);
@@ -615,7 +626,7 @@ import { measureResize } from "./workspace-performance.js";
       const node = children[index];
       if (node.localName === 'workspace-markdown-rail') continue;
       if (node.getBoundingClientRect().top >= bottom) break;
-      if (node.classList.contains('workspace-code-page')) yield* nearbyPreviewBlocks(node.children,top,bottom);
+      if (node.matches('.workspace-code-page,markdown-stream,[data-md-line]')) yield* nearbyPreviewBlocks(node.children,top,bottom);
       else yield node;
     }
   }
@@ -1139,6 +1150,7 @@ import { measureResize } from "./workspace-performance.js";
       }
     }
     hideOffer() {
+      if (!this.offer && this.selectionActions.hidden) return;
       clearTimeout(this.offerTimer); this.offerSize.disconnect(); this.offer = undefined;
       this.offerHovered = false; this.selectionActions.hidden = true;
     }
@@ -1489,12 +1501,13 @@ import { measureResize } from "./workspace-performance.js";
     };
     showReferenceMenu(event,trigger,actions) {
       event.preventDefault();
+      if (narrowFileLayout() && trigger.matches(taskRow)) clearTaskRowSelection();
       this.closeReferenceMenu(); this.hideOffer(); this.hideMarkActions();
       const menu = this.referenceMenu;
       const items = actions.map(([name,label,action,shortcut]) => {
         const button = element('button'); button.type = 'button'; button.setAttribute('role','menuitem');
         button.append(typeof name === 'string' ? icon(name) : name,element('span',label));
-        if (shortcut) button.append(element('kbd',shortcut));
+        if (shortcut) button.append(element(action ? 'kbd' : 'small',shortcut));
         if (action) button.onclick = () => { this.closeReferenceMenu(true); action(point); };
         else button.disabled = true;
         return button;
@@ -3120,7 +3133,7 @@ import { measureResize } from "./workspace-performance.js";
     previewPage(preview,query,options,page,origin,signal) {
       const code = preview?.code?.firstElementChild, markdown = preview?.commitMarkdown;
       // A rendered revision must search the visible document, never the working tree.
-      const targets = markdown ? [...markdown.children].filter(node => node.localName !== 'workspace-markdown-rail')
+      const targets = markdown ? [...markdown.querySelectorAll(':scope > :not(markdown-stream), :scope > markdown-stream > [data-md-line] > *')].filter(node => node.localName !== 'workspace-markdown-rail')
         : code?.parentElement.classList.contains('git-diff') ? [...code.querySelectorAll('.diff-text')] : code ? [code] : [];
       if (markdown && origin) origin = {...origin,id:'L'+origin.line};
       const rows = targets.map(target => ({
@@ -4099,7 +4112,8 @@ import { measureResize } from "./workspace-performance.js";
       };
       window.addEventListener('resize',this.diffResize);
       this.caretResize = new ResizeObserver(() => this.positionPreviewCaret());
-      this.previewSelectionChanged = () => {
+      this.previewSelectionChanged = event => {
+        if (!this.previewHasSelection && event.target?.matches?.('textarea,input')) return;
         const selected = this.hasPreviewSelection(), wasSelected = this.previewHasSelection;
         this.previewHasSelection = selected;
         const tab = this.tabs.get(this.activeKey);
@@ -5701,7 +5715,7 @@ import { measureResize } from "./workspace-performance.js";
       const hint = this.previewNotice;
       try {
         let etag;
-        const params = preview.diffWindow ? this.diffWindowParams(tab,preview.diffWindow.center) : this.previewParams(tab,preview.sourceRange?.start ?? sourceLine(tab));
+        const params = preview.diffWindow ? this.diffWindowParams(tab,preview.diffWindow.center) : this.previewParams(tab,preview.sourceRange?.start ?? preview.markdownPage?.start ?? sourceLine(tab));
         const data = await this.request(previewRequest(tab),{...params,diffRevision:undefined},undefined,
           {etag:preview.etag,data:preview}, value => { etag = value; },this.previewApi(tab.source));
         if (!current() || this.toolbar.contains(document.activeElement)) return;
@@ -7154,7 +7168,7 @@ import { measureResize } from "./workspace-performance.js";
         }
       }
       const line = sourceLine(tab);
-      if (tab.requestedHash && (!sourceRangeContains(tab.preview?.sourceRange,line)
+      if (tab.requestedHash && (!previewContains(tab.preview,line)
         || this.loadingTab?.key === tab.key && tab.preview?.sourceRange && !tab.preview.diffWindow && this.loadingTab.line !== line)) {
         this.paintPreviewLine();
         void this.loadTab(tab); return;
@@ -7556,6 +7570,7 @@ import { measureResize } from "./workspace-performance.js";
       const staging = element('div'); staging.innerHTML = html;
       const player = staging.querySelector(':scope > .workspace-video video');
       tab.archive?.cancel();
+      const markdownPage = data.document?.page;
       tab.archive = FilePreview.mount(staging);
       const code = staging.querySelector(':scope > pre.code'), sourceRange = data.sourceRange;
       // A line break gives the browser a caret position on an empty row without adding copied text.
@@ -7584,12 +7599,39 @@ import { measureResize } from "./workspace-performance.js";
       const baseline = this.previewBaseline(tab);
       const markdown = staging.querySelector(':scope > .markdown-body');
       const commitMarkdown = tab.commit || tab.rangePreview || data.markdownChanges ? markdown : undefined;
-      const markdownDiff = markdown && data.markdownChanges && new WorkspaceMarkdownDiff(markdown,data.markdownChanges,data.markdownDeleted,() => {
+      const refreshDiff = () => {
         if (this.tabs.get(this.activeKey) !== tab || tab.preview?.markdownDiff !== markdownDiff || !this.diffControls) return;
         this.syncComparisonControls(tab); this.updateDiffNavigation();
-      });
+      };
+      const streaming = markdown && (markdownPage?.next || markdownPage?.previous);
+      const markdownDiff = markdown && data.markdownChanges && (streaming ? WorkspaceMarkdownDiff.stream(markdown)
+        : new WorkspaceMarkdownDiff(markdown,data.markdownChanges,data.markdownDeleted,refreshDiff));
+      let stream;
+      if (streaming) {
+        const api = this.previewApi(tab.source), kind = previewRequest(tab), params = this.previewParams(tab);
+        const revision = data.fileRevision;
+        stream = mountMarkdownStream(markdown,markdownPage,{
+          scroller:this.content, render:richHtml,
+          load:async (line,controller) => {
+            const chunk = await this.request(kind,{...params,line},controller,undefined,undefined,api);
+            if (revision && revision !== chunk.fileRevision) throw new Error('文件已变化，请刷新预览');
+            return chunk;
+          },
+          decorate:markdownDiff && ((slot,chunk) => {
+            slot.diff = new WorkspaceMarkdownDiff(slot,chunk.markdownChanges ?? [],chunk.markdownDeleted,refreshDiff);
+          }),
+          changed:stream => {
+            if (markdownDiff) {
+              markdownDiff.sync(stream);
+              refreshDiff();
+            }
+            this.previewMatches.queue();
+          }
+        },data);
+        markdownDiff?.sync(stream);
+      }
       return {kind:tab.kind,comparison,commitMarkdown,diffWindow:data.diffWindow,mode:tab.mode,original:tab.original,baseline,patch:tab.mode === 'recorded'?tab.patch:undefined,sourceView:tab.sourceView,etag,html,
-        markdown,markdownDiff,markdownChanges:data.markdownChanges,markdownDeleted:data.markdownDeleted,
+        markdown,markdownPage,stream,markdownDiff,markdownChanges:data.markdownChanges,markdownDeleted:data.markdownDeleted,
         htmlFrame:staging.querySelector(':scope > iframe.html-preview'),
         nodes:[...staging.childNodes],code,player,binary:!!staging.querySelector(':scope > :is(.workspace-media,.file-archive,.file-unavailable,.workspace-pdf)'),diffBlocks:markdownDiff?.blocks ?? blocks,sourceRange,sourceNotice,canViewFile:data.canViewFile,canTogglePreview:data.canTogglePreview === true,
         change:data.change,gitError:data.gitError,fileRevision:data.fileRevision};
@@ -7890,7 +7932,7 @@ import { measureResize } from "./workspace-performance.js";
       const selectedBase = this.previewRange(tab);
       if (tab.rangePreview && !selectedBase) tab.rangePreview = false;
       const baseline = this.previewBaseline(tab);
-      const line = tab.requestedHash ? sourceLine(tab) : tab.preview?.diffWindow?.center ?? tab.preview?.sourceRange?.start ?? sourceLine(tab);
+      const line = tab.requestedHash ? sourceLine(tab) : tab.preview?.diffWindow?.center ?? tab.preview?.sourceRange?.start ?? tab.preview?.markdownPage?.start ?? sourceLine(tab);
       if (!forceRefresh && this.loadingTab?.key === tab.key && this.loadingTab.path === tab.path && this.loadingTab.kind === tab.kind && this.loadingTab.mode === tab.mode && this.loadingTab.baseline === baseline && this.loadingTab.original === tab.original && this.loadingTab.source === tab.source && this.loadingTab.patch === tab.patch && this.loadingTab.sourceView === tab.sourceView && this.loadingTab.line === line && !this.tabController.signal.aborted) return;
       this.cancelSourceWindow();
       const generation = ++this.generation, revision = tab.stale;
@@ -7903,7 +7945,7 @@ import { measureResize } from "./workspace-performance.js";
         && (!candidate.diffWindow || candidate.kind === tab.kind)
         && (candidate.comparison || candidate.markdownDiff || candidate.kind === tab.kind || tab.mode !== 'all' || tab.commit)
         && (candidate.sourceView === tab.sourceView || candidate.markdownDiff && renderedMarkdown(tab)) && (!recorded || candidate.patch === tab.patch)
-        && sourceRangeContains(candidate.sourceRange,line) ? candidate : undefined;
+        && (candidate.stream && !tab.requestedHash || previewContains(candidate,line)) ? candidate : undefined;
       const focusFirstDiff = tab.kind === 'diff' && !tab.preview && !tab.hash && tab.scrollTop === 0;
       this.loadingTab = cached ? undefined : {key:tab.key,path:tab.path,kind:tab.kind,mode:tab.mode,baseline,original:tab.original,source:tab.source,patch:tab.patch,sourceView:tab.sourceView,line};
       this.diffBlocks = [];
@@ -8032,6 +8074,7 @@ import { measureResize } from "./workspace-performance.js";
       this.showFilesPanel(files);
       const collapse = this.taskToggle = iconControl('button','sidebar','折叠任务侧栏','toggle-sidebar');
       this.taskSidebar = this.querySelector('workspace-task-list');
+      this.bindTaskLongPress(this.taskSidebar);
       this.taskSidebar.id = 'workspace-task-sidebar'; collapse.setAttribute('aria-controls',this.taskSidebar.id);
       collapse.onclick = () => this.toggleTaskSidebar();
       collapse.onpointerenter = event => {
@@ -8331,6 +8374,41 @@ import { measureResize } from "./workspace-performance.js";
       if (size < minPreviewFontSize || size > maxPreviewFontSize) return;
       this.setPreviewFontSize(size);
     };
+    bindTaskLongPress(list) {
+      let press;
+      const reset = () => { clearTimeout(press?.timer); press = undefined; };
+      list.addEventListener('touchstart',event => {
+        reset();
+        if (!narrowFileLayout() || event.touches.length !== 1 || event.defaultPrevented) return;
+        const row = event.target.closest(taskRow);
+        if (!row) return;
+        const {clientX,clientY} = event.touches[0];
+        press = {row,clientX,clientY};
+        // Some touch browsers don't dispatch contextmenu when text selection is disabled.
+        press.timer = setTimeout(() => {
+          if (!row.isConnected || document.hidden || !narrowFileLayout()) return;
+          row.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX,clientY}));
+        },500);
+      },{passive:true});
+      list.addEventListener('touchmove',event => {
+        if (!press || press.opened || press.moved) return;
+        const touch = event.touches[0];
+        if (touch && Math.max(Math.abs(touch.clientX-press.clientX),Math.abs(touch.clientY-press.clientY)) < 6) return;
+        clearTimeout(press.timer);
+        press.moved = true;
+      },{passive:true});
+      list.addEventListener('contextmenu',event => {
+        if (!press?.row.contains(event.target)) return;
+        clearTimeout(press.timer);
+        if (press.opened || press.moved) { event.preventDefault(); event.stopPropagation(); return; }
+        press.opened = true;
+      },{capture:true});
+      list.addEventListener('touchend',event => {
+        if (press?.opened && event.cancelable) event.preventDefault();
+        reset();
+      },{passive:false});
+      list.addEventListener('touchcancel',reset);
+    }
     cancelPaneSwipe = () => {
       const swipe = this.paneSwipe;
       this.paneSwipe = undefined;
@@ -8351,7 +8429,12 @@ import { measureResize } from "./workspace-performance.js";
       if (settle) settle();
       else this.cancelPaneSwipe();
       if (!narrowFileLayout() || event.touches.length !== 1 || event.defaultPrevented || window.visualViewport?.scale > 1
-        || this.querySelector('dialog[open],.workspace-reference-menu:not([hidden])') || window.getSelection?.()?.isCollapsed === false) return;
+        || this.querySelector('dialog[open]')) return;
+      if (this.taskSidebar.contains(event.target)) {
+        if (this.annotations?.referenceTrigger?.matches(taskRow)) this.annotations.closeReferenceMenu();
+        clearTaskRowSelection();
+      }
+      if (this.querySelector('.workspace-reference-menu:not([hidden])') || window.getSelection?.()?.isCollapsed === false) return;
       const {identifier,clientX:x,clientY:y} = event.touches[0];
       // Leave the screen edges to the browser and system navigation gestures.
       if (x < 24 || x > window.innerWidth-24) return;
@@ -8964,10 +9047,6 @@ import { measureResize } from "./workspace-performance.js";
       if (this.dataset.taskSidebar !== state) this.dataset.taskSidebar = state;
       const taskLabel = medium ? (pinned ? '收起任务侧栏' : '固定任务侧栏')
         : pinned ? '折叠任务侧栏' : preview ? '固定任务侧栏' : '展开任务侧栏';
-      const glyph = medium ? 'tasks' : 'sidebar';
-      if (this.taskToggle.dataset.glyph !== glyph) {
-        this.taskToggle.dataset.glyph = glyph; this.taskToggle.replaceChildren(icon(glyph));
-      }
       this.taskToggle.dataset.tooltip = taskLabel; this.taskToggle.setAttribute('aria-label',taskLabel);
       this.taskToggle.setAttribute('aria-expanded',String(pinned || preview));
       this.taskToggle.setAttribute('aria-pressed',String(pinned));
