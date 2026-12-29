@@ -332,7 +332,10 @@
         h = window.innerHeight;
       if (!w || !h) return;
       const now = pet.clock;
+      // Reuse the last scene while editing or sending. Leave dirty flags set for the next idle tick.
+      const defer = this.life.deferSurvey;
       if (
+        !defer &&
         this.backgroundEnabled &&
         this.life.terrain?.dirty &&
         !pet.resizing &&
@@ -340,7 +343,7 @@
       )
         this.life.terrain.measure();
       if (now - this.checked > 1.2 || this.width !== w || this.height !== h) this.dirty = true;
-      const scene = this.layout();
+      const scene = defer && this.scene && this.width === w && this.height === h ? this.scene : this.layout();
       if (
         building &&
         !pet.route &&

@@ -492,6 +492,8 @@
         if (this.frame || signal.aborted || this.pet.piecesHidden) return;
         this.frame = window.requestAnimationFrame(() => {
           this.frame = null;
+          // Measure the settled chat, not every intermediate position of a moving message.
+          if (this.pet.session.sendMotions?.size) return schedule();
           this.refresh();
         });
       };

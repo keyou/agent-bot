@@ -35,7 +35,8 @@
 .pet-programs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 4px;padding:4px;margin:2px 0}
 .pet-controls .pet-programs button{padding:6px 8px;font-size:12px}
 .pet-activities details>button{padding-inline-start:12px}
-.pet-controls:has(.pet-activities details[open])>:not(.pet-activities),.pet-activities:has(details[open])>details:not([open]){display:none}
+/* A universal child selector after :has() makes unrelated chat inserts invalidate styles. */
+.pet-controls:has(.pet-activities details[open])>:is(.pet-status,.pet-group:not(.pet-activities),small),.pet-activities:has(details[open])>details:not([open]){display:none}
 .pet-group.pet-activities:has(details[open]){border:0;padding:0}
 .pet-controls .pet-activities details[open] summary{position:sticky;top:-5px;z-index:1;background:var(--panel);font-weight:600;color:var(--accent);padding-inline-start:13px}
 .pet-activities details[open] summary .workspace-icon{display:none}

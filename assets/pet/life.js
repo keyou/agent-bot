@@ -124,6 +124,10 @@
     get city() {
       return this.pet.session.newDraft ? undefined : this.pet.session.task?.id;
     }
+    get deferSurvey() {
+      const { pet } = this;
+      return pet.typingUntil > Date.now() || pet.session.composing || !!pet.session.sendMotions?.size;
+    }
     get pace() {
       return this.pet.quiet || this.pet.hidden
         ? 0
@@ -237,7 +241,7 @@
             !this.panel.visible &&
             !pet.show &&
             !pet.menu &&
-            !(pet.typingUntil > Date.now())
+            !this.deferSurvey
               ? this.terrain.encode()
               : undefined,
           enter,

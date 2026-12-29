@@ -838,6 +838,36 @@ test("显示设置独立控制各层显示，跨页面同步且恢复原作品�
   } finally {pet.dispose()}
 });
 
+test("defer background surveys while editing and sending, then refresh the dirty scene",()=>{
+  const {pet,session}=fixture(false,true);
+  const {terrain,habitat}=pet.life as unknown as {
+    terrain:{measure():boolean;dirty:boolean};
+    habitat:{tick():void;key():void;layout():unknown};
+  };
+  try {
+    pet.life.receive({life:{action:"home",food:72,energy:81,sky:"sun",until:4000},prefs:{revision:1,backgroundStrength:60}});
+    habitat.tick();
+    const measure=vi.spyOn(terrain,"measure");
+    const layout=vi.spyOn(habitat,"layout");
+    habitat.key();
+    pet.typingUntil=Date.now()+2600;
+    pet.clock+=1;
+    habitat.tick();
+    pet.typingUntil=0;
+    const sendMotions=new Set([() => {}]);
+    Object.assign(session,{sendMotions});
+    pet.clock+=1;
+    habitat.tick();
+    expect(measure).not.toHaveBeenCalled();
+    expect(layout).not.toHaveBeenCalled();
+    expect(terrain.dirty).toBe(true);
+    sendMotions.clear();
+    habitat.tick();
+    expect(measure).toHaveBeenCalledTimes(1);
+    expect(layout).toHaveBeenCalledTimes(1);
+  } finally {pet.dispose()}
+});
+
 test("默认隐藏登山虚线、地块连线和行走路线，仍能规划路线，开关即时生效",()=>{
   const {pet,document}=fixture(false,true);
   const habitat=pet.life.habitat as typeof pet.life.habitat & {tick():void};
