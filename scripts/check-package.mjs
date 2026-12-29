@@ -43,7 +43,7 @@ const common = [
   "dist/web/workspace-terminal.html", "dist/web/assets/kaka-canvas.html",
   "dist/web/assets/agent-bot.ico", "dist/web/assets/kaka.svg",
   "dist/web/assets/mermaid.js", "dist/web/assets/zip-reader.js",
-  ...["mermaid", "katex", "zip.js", "addon-fit", "xterm", "maple-mono"].map(name => "dist/web/licenses/" + name + ".txt"),
+  ...["mermaid", "katex", "zip.js", "addon-fit", "xterm"].map(name => "dist/web/licenses/" + name + ".txt"),
   ...["32", "48", "64", "96", "128", "192", "256", "384", "512", "1024", "touch"].map(size => "dist/web/assets/app-icon-" + size + ".png"),
   ...["workspace", "preview", "viewer", "turn-preview", "terminal"].flatMap(name => [
     "dist/web/" + name + ".html", "dist/web/assets/" + name + ".js",
@@ -75,7 +75,6 @@ const required = new Set([...common, ...(server ? serverOnly : clientOnly)]);
 const webAssets = [...packagedFiles].filter(file => file.startsWith("dist/web/assets/"));
 const hashedAssets = [
   /^feishu-logo\.[a-f0-9]+\.png$/, /^roboto-mono-latin\.[a-f0-9]+\.woff2$/,
-  /^maple-mono-grid\.[a-f0-9]+\.woff2$/, /^maple-mono-han\.[a-f0-9]+\.woff2$/,
 ];
 if (server) hashedAssets.push(/^kaka\.[a-f0-9]+\.js$/, /^(?:earth|studio|orbit)\.[a-f0-9]+\.webp$/);
 for (const pattern of hashedAssets) {

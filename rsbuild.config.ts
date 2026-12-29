@@ -23,7 +23,6 @@ export default defineConfig({
     copy: [
       { from: 'web/workspace-terminal.html', to: 'workspace-terminal.html' },
       { from: 'assets/kaka.svg', to: 'assets/kaka.svg' },
-      { from: 'assets/maple-mono-OFL.txt', to: 'licenses/maple-mono.txt' },
       { from: 'node_modules/mermaid/dist/mermaid.min.js', to: 'assets/mermaid.js' },
       { from: 'node_modules/@zip.js/zip.js/dist/zip-native.min.js', to: 'assets/zip-reader.js' },
       { from: 'node_modules/@xterm/xterm/lib/xterm.js', to: 'assets/xterm.js' },
