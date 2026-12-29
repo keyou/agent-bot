@@ -6,6 +6,22 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 中文
+
+- 任务执行中也能修改提问，点击「停止并重发」即可从该轮之前重新开始。
+- 大型 Markdown 文件随滚动分段加载，往回翻时也能保持阅读位置。
+- 主动停止后，工作台会提醒 Agent 不要在下一轮继续已取消的工作。
+- 可以在工作台接手被占用的会话，也可以释放空闲的 Codex 会话给其他客户端。
+- 新任务会用第一条消息自动命名，手动设置的标题保持不变。
+
+### English
+
+- Edit a prompt while a task is running and choose **Stop and resend** to restart from before that turn.
+- Large Markdown previews load as you scroll and keep your place when you scroll back.
+- After you stop a turn, Agent Bot reminds the agent not to resume the cancelled work on its own.
+- Take over a busy session in Workspace or release an idle Codex session for another client.
+- New tasks take their title from the first message without replacing names you set yourself.
+
 ## [0.1.29-alpha.14] - 2026-12-28
 
 ### 中文
