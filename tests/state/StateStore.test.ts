@@ -8,6 +8,38 @@ import { StateStore } from "../../src/state/StateStore.js";
 const tempDirectories: string[] = [];
 const stores: StateStore[] = [];
 
+test("repairs only marked Workspace placeholders from the first visible prompt without reordering tasks", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-workspace-title-"));
+  tempDirectories.push(directory);
+  const file = path.join(directory, "state.sqlite"), initial = new StateStore(file);
+  const placeholder = "新任务 (12-28)";
+  let lastActive: string | undefined;
+  try {
+    for (const id of ["old", "empty", "renamed", "explicit"]) {
+      initial.createSession({ localSessionId: id, contextKey: "workspace:" + id, agentName: "codex", cwd: directory, status: "ready" });
+      initial.updateRuntimeSession(id, { title: id === "renamed" ? "Custom" : placeholder });
+      if (id !== "explicit") initial.setTaskMetadata(id, "workspace-create", "fallback-title", placeholder);
+      if (id === "empty") continue;
+      for (const [turn, prompt, startedAt] of [["first", "  GRU\n vs Transformer  ", 1], ["next", "Another question", 2]] as const) {
+        initial.saveTurnSnapshot(id + turn, id, { turnId: id + turn, startedAt, status: "completed", prompt });
+        initial.saveTurnParent(id + turn, id, turn === "first" ? null : id + "first");
+      }
+      initial.updateRuntimeSession(id, { lastTurnId: id + "next" });
+    }
+    lastActive = initial.getSession("old")?.updatedAt;
+  } finally { initial.close(); }
+  for (let reopen = 0; reopen < 2; reopen++) {
+    const store = new StateStore(file);
+    try {
+      expect(store.getSession("old")).toMatchObject({ title: "GRU vs Transformer", updatedAt: lastActive });
+      expect(store.getTaskMetadata("old", "workspace-create", "fallback-title")).toBeUndefined();
+      expect(store.getSession("empty")?.title).toBe(placeholder);
+      expect(store.getSession("explicit")?.title).toBe(placeholder);
+      expect(store.getSession("renamed")?.title).toBe("Custom");
+    } finally { store.close(); }
+  }
+});
+
 test("retains a context variant across reopen and unrelated updates, with explicit clearing", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-model-context-"));
   tempDirectories.push(directory);

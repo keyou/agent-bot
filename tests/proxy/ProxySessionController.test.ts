@@ -2814,7 +2814,7 @@ describe("ProxySessionController", () => {
     expect(f.runtime.interruptRemoteTurn).not.toHaveBeenCalled();
     expect(f.store.executionGeneration(id)).toBe(0);
     await expect(f.controller.controlStopTask(id, activeTurn)).resolves.toBe("accepted");
-    expect(f.runtime.interruptRemoteTurn).toHaveBeenCalledExactlyOnceWith(remote, activeTurn);
+    expect(f.runtime.interruptRemoteTurn).toHaveBeenCalledExactlyOnceWith(remote, activeTurn, { sessionId: id, userStop: true });
     expect(f.store.listQueuedPrompts(id)).toMatchObject([{ promptId: "workspace-queue" }]);
     expect(f.store.listCancellationRequestedTurnAttempts()).toMatchObject([{ turnId: activeTurn }]);
   });
@@ -2878,7 +2878,7 @@ describe("ProxySessionController", () => {
     release();
     await sending;
     expect(f.runtime.startTurn).toHaveBeenCalledTimes(1);
-    expect(f.runtime.cancelTurn).toHaveBeenCalledWith(id, "late_ack");
+    expect(f.runtime.cancelTurn).toHaveBeenCalledWith(id, "late_ack", "user");
     expect(f.store.listCancellationRequestedTurnAttempts()).toMatchObject([{ turnId: "late_ack" }]);
   });
 
@@ -3520,7 +3520,7 @@ describe("ProxySessionController", () => {
     await controller.onCardAction(action);
     await controller.onCardAction(action);
 
-    expect(runtime.interruptRemoteTurn).toHaveBeenCalledExactlyOnceWith(blocker.remoteSessionId, "turn_1");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledExactlyOnceWith(blocker.remoteSessionId, "turn_1", { sessionId: blockerId, userStop: true });
     expect(store.getUserContext("chat_id:c1")!.currentSessionId).toBe(currentId);
     expect(store.getUserContext("chat_id:other")!.currentSessionId).toBe(blockerId);
     expect(outbound.updateInteractiveCard).not.toHaveBeenCalled();
@@ -4424,7 +4424,7 @@ describe("ProxySessionController", () => {
     await controller.onMessage(message("/stop"));
 
     expect(runtime.setGoal).toHaveBeenLastCalledWith(currentId, { status: "paused" });
-    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1", "goal_turn_active");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1", "goal_turn_active", { sessionId: currentId, userStop: true });
   });
 
   test("rejects oversized goals before creating a task", async () => {
@@ -6646,7 +6646,7 @@ describe("ProxySessionController", () => {
 
     await controller.onMessage(groupMessage("group_1", "/stop"));
 
-    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_group_1", "turn_thr_group_1");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_group_1", "turn_thr_group_1", { sessionId: first, userStop: true });
     expect(outbound.sendText).toHaveBeenCalledWith(
       "chat_id:group_1",
       "已发送停止信号，任务会自动停止。",
@@ -6720,7 +6720,7 @@ describe("ProxySessionController", () => {
       },
     });
 
-    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1_fork", "turn_branch");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1_fork", "turn_branch", { sessionId: topicSessionId, userStop: true });
     expect(outbound.replyText).toHaveBeenCalledWith(
       topicContextKey,
       { messageId: "om_topic_status_card", replyInThread: true },
@@ -9133,7 +9133,7 @@ describe("ProxySessionController", () => {
       "also update docs",
       "m-also update docs",
     );
-    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1", "turn_1");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1", "turn_1", { sessionId, userStop: true });
     expect(outbound.sendText).toHaveBeenCalledWith(
       "chat_id:c1",
       "已发送停止信号，任务会自动停止。",
@@ -9771,6 +9771,139 @@ describe("ProxySessionController", () => {
     expect(store.getSession("saved")?.remoteSessionId).toBe("inherited");
   });
 
+  test("Workspace releases an idle Codex writer, preserves the task and reloads only on the next message", async () => {
+    const { controller, runtime, sessions, store, outbound } = fixture();
+    await controller.onMessage(message("/new"));
+    const id = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const saved = store.getSession(id)!;
+    const thread = saved.remoteSessionId!;
+    runtime.getAgentFamily = () => "codex";
+    runtime.ownsThreadWriter = (local, remote) => sessions.get(local)?.remoteSessionId === remote;
+    runtime.releaseThreadWriter = vi.fn(async local => { sessions.delete(local); });
+    vi.mocked(outbound.sendText).mockClear();
+    await expect(controller.controlReleaseWorkspaceChatWriter(id, "stale")).rejects.toThrow("已变化");
+    await controller.controlReleaseWorkspaceChatWriter(id, thread);
+    expect(runtime.releaseThreadWriter).toHaveBeenCalledExactlyOnceWith(id, thread);
+    expect(store.getSession(id)).toEqual(saved);
+    expect(store.getUserContext("chat_id:c1")!.currentSessionId).toBe(id);
+    expect(outbound.sendText).not.toHaveBeenCalled();
+    await controller.controlGetTaskStatus(id);
+    await controller.controlWorkspaceChatAccess(saved);
+    await controller.onMessage(message("/status"));
+    expect(runtime.resumeSession).not.toHaveBeenCalled();
+    await controller.onMessage(message("continue"));
+    expect(runtime.resumeSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ localSessionId: id, remoteSessionId: thread }));
+    expect(runtime.startTurn).toHaveBeenCalledOnce();
+  });
+
+  test("Workspace refuses to release a busy, queued or non-Codex writer", async () => {
+    const { controller, runtime, store } = fixture();
+    await controller.onMessage(message("/new"));
+    const id = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const release = () => controller.controlReleaseWorkspaceChatWriter(id, store.getSession(id)!.remoteSessionId!);
+    runtime.releaseThreadWriter = vi.fn();
+    runtime.ownsThreadWriter = () => true;
+    runtime.getAgentFamily = () => "traex";
+    await expect(release()).rejects.toThrow("已变化");
+    runtime.getAgentFamily = () => "codex";
+    store.updateSession(id, { status: "running" });
+    await expect(release()).rejects.toThrow("空闲");
+    store.updateSession(id, { status: "ready" });
+    store.enqueuePrompt({ promptId: "later", localSessionId: id, contextKey: "chat_id:c1", text: "later" });
+    await expect(release()).rejects.toThrow("排队");
+    expect(runtime.releaseThreadWriter).not.toHaveBeenCalled();
+  });
+
+  test.each(["codex", "traex"] as const)("Workspace closes only the verified %s writer and immediately claims the original thread", async family => {
+    const owner = threadWriterOwner();
+    const inspect = vi.fn(async () => [owner]);
+    const close = vi.fn(async () => { inspect.mockResolvedValue([]); });
+    const { controller, runtime, outbound, store } = fixture({}, { inspect, close });
+    runtime.getAgentFamily = () => family;
+    runtime.ownsThreadWriter = (local, remote) => runtime.getSession(local)?.remoteSessionId === remote;
+    runtime.invalidateWriterCheck = vi.fn();
+    const task = { localSessionId:"app_external", contextKey:"", agentName:"codex", remoteSessionId:"external",
+      cwd:process.cwd(), status:"ready" as const, createdAt:"", updatedAt:"" };
+    runtime.inspectRemoteSessionActivity = async () => ({
+      active: !close.mock.calls.length, ...(family === "traex" ? {writerLockPath:"rollout.jsonl.lock"} : {}),
+    });
+    const access = await controller.controlWorkspaceChatAccess(task);
+    expect(access).toEqual({ occupied:true, writers:[{ name:"codex.exe", pid:owner.writerPid }], writerRevision:expect.stringMatching(/^[a-f0-9]{64}$/u) });
+    if (family === "traex") expect(inspect).toHaveBeenCalledWith("rollout.jsonl.lock");
+    const revision = access.writerRevision!;
+    inspect.mockResolvedValueOnce([{ ...owner, writerStartedAt:"new-start" }]);
+    await expect(controller.controlEndWorkspaceChatWriter(task,revision)).rejects.toThrow("已变化");
+    inspect.mockResolvedValueOnce([owner, { ...owner, writerPid:999 }]);
+    await expect(controller.controlEndWorkspaceChatWriter(task,revision)).rejects.toThrow("已变化");
+    inspect.mockResolvedValueOnce([{ ...owner,canClose:false }]);
+    await expect(controller.controlEndWorkspaceChatWriter(task,revision)).rejects.toThrow("已变化");
+    inspect.mockResolvedValueOnce([{ ...owner,writerStartedAt:undefined }]);
+    expect(await controller.controlWorkspaceChatAccess(task)).toEqual({occupied:true,writers:access.writers});
+    inspect.mockRejectedValueOnce(new Error("access denied"));
+    expect(await controller.controlWorkspaceChatAccess(task)).toEqual({occupied:true});
+    await expect(controller.controlEndWorkspaceChatWriter({...task,localSessionId:"app_another"},revision)).rejects.toThrow("已变化");
+    runtime.getProcessInfo = () => ({ pid:owner.writerPid });
+    await expect(controller.controlEndWorkspaceChatWriter(task,revision)).rejects.toThrow("已变化");
+    runtime.getProcessInfo = () => ({});
+    expect(close).not.toHaveBeenCalled();
+    expect(runtime.resumeSession).not.toHaveBeenCalled();
+    inspect.mockClear();
+    expect(await controller.controlEndWorkspaceChatWriter(task,revision)).toEqual({occupied:false});
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledExactlyOnceWith(owner,false,"writer");
+    expect(runtime.resumeSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      localSessionId:task.localSessionId,remoteSessionId:task.remoteSessionId,cwd:task.cwd,
+    }));
+    expect(close).toHaveBeenCalledBefore(vi.mocked(runtime.resumeSession));
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+    expect(runtime.createSession).not.toHaveBeenCalled();
+    expect(store.getSession(task.localSessionId)?.remoteSessionId).toBe(task.remoteSessionId);
+    expect(runtime.invalidateWriterCheck).toHaveBeenCalledExactlyOnceWith(task.remoteSessionId);
+    expect(runtime.cancelTurn).not.toHaveBeenCalled();
+    expect(outbound.sendText).not.toHaveBeenCalled();
+  });
+
+  test("Workspace retries a slow writer release without closing twice or starting a turn", async () => {
+    const owner = threadWriterOwner(), close = vi.fn(async () => undefined);
+    const { controller, runtime, store } = fixture({}, { inspect:async () => [owner], close });
+    runtime.getAgentFamily = () => "codex";
+    const remoteSessionId = "01a05543-1cfd-75b1-9eba-1ce331ab4230";
+    const task = controller.controlAttachWorkspaceChat({localSessionId:"app_external",remoteSessionId,contextKey:"",agentName:"codex",
+      cwd:process.cwd(),status:"ready",createdAt:"",updatedAt:"",model:"gpt-test",modelProvider:"azure",reasoningEffort:"high"});
+    runtime.ownsThreadWriter = (local, remote) => runtime.getSession(local)?.remoteSessionId === remote;
+    runtime.inspectRemoteSessionActivity = async () => ({ active:true });
+    vi.mocked(runtime.resumeSession).mockRejectedValueOnce(new Error(`thread/resume failed: thread ${remoteSessionId} already has an active writer`));
+    const { writerRevision } = await controller.controlWorkspaceChatAccess(task);
+    expect(await controller.controlEndWorkspaceChatWriter(task,writerRevision!)).toEqual({occupied:false});
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(runtime.resumeSession).toHaveBeenCalledTimes(2);
+    expect(runtime.resumeSession).toHaveBeenLastCalledWith(expect.objectContaining({remoteSessionId,modelProvider:"azure",reasoningEffort:"high"}));
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+    expect(store.getSession(task.localSessionId)?.lastTurnId).toBeUndefined();
+  });
+
+  test("Workspace reports a new writer after Desktop restarts and never terminates the replacement", async () => {
+    const owner = threadWriterOwner(), replacement = {...owner, writerPid:owner.writerPid+1, writerStartedAt:"later"};
+    const inspect = vi.fn(async () => [owner]);
+    const close = vi.fn(async () => { inspect.mockResolvedValue([replacement]); });
+    const { controller, runtime, store } = fixture({}, { inspect, close });
+    runtime.getAgentFamily = () => "codex";
+    runtime.ownsThreadWriter = () => false;
+    runtime.inspectRemoteSessionActivity = async () => ({active:true});
+    const task = {localSessionId:"app_test",contextKey:"",agentName:"codex",remoteSessionId:"01a05543-1cfd-75b1-9eba-1ce331ab4230",
+      cwd:process.cwd(),status:"ready" as const,createdAt:"",updatedAt:""};
+    const {writerRevision} = await controller.controlWorkspaceChatAccess(task);
+    vi.mocked(runtime.resumeSession).mockRejectedValueOnce(new Error(`thread ${task.remoteSessionId} already has an active writer`));
+    const access = await controller.controlEndWorkspaceChatWriter(task,writerRevision!);
+    expect(access).toMatchObject({occupied:true,writers:[{pid:replacement.writerPid}]});
+    expect(access.writerRevision).not.toBe(writerRevision);
+    expect(close).toHaveBeenCalledExactlyOnceWith(owner,false,"writer");
+    expect(store.getSession(task.localSessionId)).toBeUndefined();
+    expect(runtime.startTurn).not.toHaveBeenCalled();
+    await expect(controller.controlEndWorkspaceChatWriter(task,access.writerRevision!)).rejects.toThrow("未能确认 Agent Bot 已接手");
+    expect(store.getSession(task.localSessionId)).toBeUndefined();
+  });
+
   test.each(["codex", "traex"] as const)("Workspace checks %s writer ownership and forks only through the latest completed turn", async family => {
     const owner = threadWriterOwner(), writers = { inspect:vi.fn(async () => [owner]), close:vi.fn() };
     const {controller, store, runtime, remoteSessions, outbound} = fixture({}, writers);
@@ -9781,17 +9914,17 @@ describe("ProxySessionController", () => {
       lastTurnId:"active", lastCompletedTurnId:"complete", lastTurnStatus:"completed"};
     remoteSessions.push(remote);
     if (family === "traex") runtime.inspectRemoteSessionActivity = async () => ({active:remote.status === "active",writerLockPath:"rollout-desktop.jsonl.lock"});
-    expect(await controller.controlWorkspaceChatOccupied(task)).toBe(true);
+    expect((await controller.controlWorkspaceChatAccess(task)).occupied).toBe(true);
     if (family === "traex") expect(writers.inspect).toHaveBeenCalledWith("rollout-desktop.jsonl.lock");
     runtime.getProcessInfo = () => ({pid:owner.writerPid});
-    expect(await controller.controlWorkspaceChatOccupied(task)).toBe(false);
+    expect((await controller.controlWorkspaceChatAccess(task)).occupied).toBe(false);
     owner.launcherPids = [9092, 74536];
     runtime.getProcessInfo = () => ({pid:74536});
-    expect(await controller.controlWorkspaceChatOccupied(task)).toBe(false);
+    expect((await controller.controlWorkspaceChatAccess(task)).occupied).toBe(false);
     writers.inspect.mockResolvedValueOnce([owner, { ...owner, writerPid: 77, launcherPids: [85] }]);
-    expect(await controller.controlWorkspaceChatOccupied(task)).toBe(true);
+    expect((await controller.controlWorkspaceChatAccess(task)).occupied).toBe(true);
     remote.status = "active"; remote.lastTurnStatus = "inProgress";
-    expect(await controller.controlWorkspaceChatOccupied(task)).toBe(true);
+    expect((await controller.controlWorkspaceChatAccess(task)).occupied).toBe(true);
     const branch = await controller.controlForkWorkspaceChat(task);
     expect(runtime.forkSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({remoteSessionId:"desktop",lastTurnId:"complete",reasoningEffort:"high"}));
     expect(branch.contextKey).toBe("workspace:"+branch.localSessionId);
@@ -10675,7 +10808,7 @@ describe("ProxySessionController", () => {
     await controller.onCardAction({
       actionId: "stop-owned-task", contextKey: "chat_id:c1", messageId: "card", value: { t: token! },
     });
-    expect(runtime.interruptRemoteTurn).toHaveBeenCalledExactlyOnceWith("thr_1", "turn_1");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledExactlyOnceWith("thr_1", "turn_1", { sessionId: activeId, userStop: true });
     expect(store.getOrCreateUserContext("chat_id:c1", "codex").currentSessionId).toBe(currentId);
     expect(store.getSession(activeId)?.status).toBe("running");
     expect(runtime.closeSession).not.toHaveBeenCalled();
@@ -10714,7 +10847,7 @@ describe("ProxySessionController", () => {
     await controller.onCardAction({
       actionId: "stop-other-conversation", contextKey: "chat_id:c1", messageId: "card", value: { t: token! },
     });
-    expect(runtime.interruptRemoteTurn).toHaveBeenCalledExactlyOnceWith(other.remoteSessionId, "turn_1");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledExactlyOnceWith(other.remoteSessionId, "turn_1", { sessionId: otherId, userStop: true });
     expect(store.getUserContext("chat_id:c1")!.currentSessionId).toBe(currentId);
     expect(store.getUserContext("chat_id:other")!.currentSessionId).toBe(otherId);
     expect(outbound.sendText).toHaveBeenCalledWith("chat_id:c1", "已发送停止信号，任务会自动停止。");
@@ -12867,7 +13000,7 @@ describe("ProxySessionController", () => {
       value: { action: "turn_cancel", sessionId, turnId: "turn_1" },
     });
 
-    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1", "turn_1");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1", "turn_1", { sessionId, userStop: true });
     expect(outbound.sendText).toHaveBeenCalledWith(
       "chat_id:c1",
       "已发送停止信号，任务会自动停止。",
@@ -12884,7 +13017,7 @@ describe("ProxySessionController", () => {
     expect(store.getSession(localSessionId)?.title).toBe("CLI title");
 
     await expect(controller.controlStopTask(localSessionId)).resolves.toContain("CLI title");
-    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1", "turn_1");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledWith("thr_1", "turn_1", { sessionId: localSessionId, userStop: true });
 
     store.archiveSession(localSessionId);
     await expect(controller.controlSetTaskTitle(localSessionId, "Archived title")).rejects.toThrow("Task not found");
@@ -13733,7 +13866,7 @@ describe("ProxySessionController", () => {
     }));
   });
 
-  test("uses the unprefixed Feishu group task title in Workspace until App Server supplies a name", async () => {
+  test("uses a date for empty Workspace tasks, then the first prompt until App Server supplies a name", async () => {
     const { config, controller, runtime, store, listeners, outbound } = fixture();
     config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     config.feishu.groupNameFormat.dateFormat = "yyyy/MM/dd";
@@ -13753,7 +13886,10 @@ describe("ProxySessionController", () => {
     expect(runtime.createSession).toHaveBeenLastCalledWith(expect.objectContaining({
       localSessionId: task.localSessionId, title: undefined, fallbackTitle: fromFeishu,
     }));
-    expect(store.getSession(task.localSessionId)?.title).toBe(fromFeishu);
+    expect(store.getSession(task.localSessionId)?.title).toBe("Review the startup flow");
+    expect(runtime.getSession(task.localSessionId)?.title).toBe("Review the startup flow");
+    expect(runtime.setTitle).not.toHaveBeenCalled();
+    expect(store.getTaskMetadata(task.localSessionId, "workspace-create", "fallback-title")).toBeUndefined();
 
     for (const listener of listeners) {
       listener({ type: "session_metadata_updated", sessionId: task.localSessionId, title: "Startup flow review" });
@@ -13786,7 +13922,21 @@ describe("ProxySessionController", () => {
     expect(runtime.listSkills).toHaveBeenCalledWith(cwd,true);
   });
 
-  test("keeps the default Workspace task name for an image-only first turn", async () => {
+  test("protects a manual Workspace title even when it matches the previous date placeholder", async () => {
+    const { controller, store, listeners, config, runtime } = fixture();
+    config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
+    const id = "sess_manual_title";
+    const task = controller.controlCreateWorkspaceTask(id, "owner", undefined, "codex", process.cwd());
+    await controller.controlSetTaskTitle(id, task.title!, "workspace");
+    await controller.controlSendTaskPrompt(id, "Not my title", {
+      requestId: "manual-title", onSubmitting() {}, onPosted() {},
+    });
+    for (const listener of listeners) listener({ type: "session_metadata_updated", sessionId: id, title: "Late name" });
+    expect(store.getSession(id)?.title).toBe(task.title);
+    expect(runtime.getSession(id)?.title).toBe(task.title);
+  });
+
+  test("uses the image instruction for an image-only first turn without injecting it into the prompt", async () => {
     const { config, controller, store, runtime } = fixture();
     config.feishu.userOpenId = "ou_owner"; store.identity.bindFeishuOwner("ou_owner");
     const task = controller.controlCreateWorkspaceTask("sess_image_title", "owner", undefined, "codex", process.cwd());
@@ -13794,7 +13944,7 @@ describe("ProxySessionController", () => {
       requestId: "image-title", localImagePaths: ["screenshot.png"], onSubmitting() {}, onPosted() {},
     });
     expect(task.title).toMatch(/^新任务 \(\d{2}-\d{2}\)$/u);
-    expect(store.getSession(task.localSessionId)?.title).toBe(task.title);
+    expect(store.getSession(task.localSessionId)?.title).toBe("请查看这张图片");
     expect(runtime.startTurn).toHaveBeenCalledWith(task.localSessionId, { text: "", localImagePaths: ["screenshot.png"] });
   });
 
@@ -14191,6 +14341,72 @@ describe("ProxySessionController", () => {
     expect(store.workspaceRemovedTurns(sessionId, "target")).toMatchObject([
       { anchor: "target", ids: ["cancelled", "latest"] },
     ]);
+  });
+
+  test.each(["active", "earlier"])("edits the %s Workspace prompt only after the running turn ends, ahead of queued work", async target => {
+    const { controller, runtime, store, sessions, listeners, remoteSessions } = fixture();
+    await controller.onMessage(message("Original"));
+    const sessionId = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const session = sessions.get(sessionId)!;
+    const head = session.activeTurnId!;
+    for (const [index, id] of ["earlier", head].entries()) {
+      store.saveTurnSnapshot(id, sessionId, { sessionId, turnId:id, status:id === head ? "running" : "completed",
+        prompt:id, startedAt:100 + index }, "chat_id:c1");
+    }
+    store.saveTurnParent(head, sessionId, "earlier", true);
+    const turn = target === "active" ? head : target;
+    const hooks = { requestId:"active-edit", edit:{turn,head}, onSubmitting:vi.fn(), onPosted:vi.fn() };
+    runtime.revertSession = vi.fn(async () => session);
+    await expect(controller.controlSendTaskPrompt(sessionId, "Stale", {...hooks,edit:{turn,head:"old"}}))
+      .rejects.toBeInstanceOf(TurnNotSubmittedError);
+    expect(runtime.interruptRemoteTurn).not.toHaveBeenCalled();
+    store.enqueuePrompt({promptId:"queued",localSessionId:sessionId,contextKey:"chat_id:c1",text:"Later"});
+    vi.mocked(runtime.startTurn).mockImplementationOnce(async () => {
+      session.activeTurnId = "replacement";
+      return "replacement";
+    });
+    const resending = controller.controlSendTaskPrompt(sessionId, "Edited", hooks);
+    await vi.waitFor(() => expect(runtime.interruptRemoteTurn).toHaveBeenCalledExactlyOnceWith(session.remoteSessionId, head, { sessionId, userStop: false }));
+    expect(runtime.revertSession).not.toHaveBeenCalled();
+    expect(runtime.startTurn).toHaveBeenCalledTimes(1);
+    session.activeTurnId = undefined;
+    const remote = remoteSessions.find(row => row.id === session.remoteSessionId)!;
+    remote.status = "idle";
+    remote.lastTurnStatus = "interrupted";
+    for (const listener of listeners) listener({type:"turn_cancelled",sessionId,turnId:head});
+    await resending;
+    const anchor = target === "active" ? "earlier" : null;
+    expect(runtime.revertSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      lastTurnId:anchor, expectedHeadTurnId:head, editingTurnId:turn,
+    }));
+    expect(runtime.startTurn).toHaveBeenCalledTimes(2);
+    expect(runtime.startTurn).toHaveBeenLastCalledWith(sessionId, "Edited");
+    expect(runtime.steerTurn).not.toHaveBeenCalled();
+    expect(store.getTurnParent("replacement", sessionId)).toBe(anchor ?? undefined);
+    expect(store.listQueuedPrompts(sessionId)).toMatchObject([{promptId:"queued"}]);
+  });
+
+  test.each(["interrupt fails", "remote stays active", "another stop arrives"])(
+    "does not reset or resend an edited Workspace prompt when %s", async scenario => {
+    const { controller, runtime, store, listeners } = fixture();
+    await controller.onMessage(message("Original"));
+    const id = store.getUserContext("chat_id:c1")!.currentSessionId!;
+    const head = runtime.getSession(id)!.activeTurnId!;
+    store.saveTurnSnapshot(head, id, { sessionId:id, turnId:head, status:"running", prompt:"Original", startedAt:100 }, "chat_id:c1");
+    vi.mocked(runtime.interruptRemoteTurn!).mockImplementation(async () => {
+      if (scenario === "interrupt fails") throw new Error("interrupt failed");
+      if (scenario === "another stop arrives") store.requestSessionExecutionStop(id);
+      runtime.getSession(id)!.activeTurnId = undefined;
+      for (const listener of listeners) listener({ type:"turn_cancelled", sessionId:id, turnId:head });
+    });
+    await expect(controller.controlSendTaskPrompt(id, "Edited", {
+      requestId: "active-edit", edit: { turn:head, head }, onSubmitting: vi.fn(), onPosted: vi.fn(),
+    })).rejects.toThrow(scenario === "interrupt fails" ? "interrupt failed"
+      : scenario === "another stop arrives" ? "任务状态已变化" : "外部 Agent");
+    expect(runtime.interruptRemoteTurn).toHaveBeenCalledTimes(1);
+    expect(runtime.createSession).toHaveBeenCalledTimes(1);
+    expect(runtime.forkSession).not.toHaveBeenCalled();
+    expect(runtime.startTurn).toHaveBeenCalledTimes(1);
   });
 
   test.each([[false, false], [true, false], [false, true], [true, true]])(

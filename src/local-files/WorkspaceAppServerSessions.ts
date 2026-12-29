@@ -9,7 +9,7 @@ import type { TurnViewState } from "../presentation/turnViewTypes.js";
 import type { WorkspaceActivity } from "./WorkspaceTimeline.js";
 
 export type WorkspaceAppServer = Pick<AgentRuntime, "listRemoteSessions" | "readRemoteHistoryPage" | "readRemoteTurn"
-  | "readRemoteSession" | "readSubagentProgress" | "readRemoteLatestUserPrompt" | "getAgentFamily">;
+  | "readRemoteSession" | "readSubagentProgress" | "readRemoteLatestUserPrompt" | "getAgentFamily" | "ownsThreadWriter">;
 export type ExternalSession = SessionRecord & { remoteSessionId: string; external: true; rolloutPath?: string; subagent?: RemoteSessionSummary["subagent"] };
 type LatestPrompt = { value?: string; expires: number; pending?: Promise<void> };
 type DraftPage = { turns: ReturnType<typeof draftTurn>[]; cursor?: string };

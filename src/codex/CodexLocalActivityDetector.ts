@@ -93,6 +93,10 @@ export class CodexLocalActivityDetector {
     return active;
   }
 
+  invalidateWriterCheck(threadId: string): void {
+    this.writerChecks.delete(threadId);
+  }
+
   private async hasLiveWriter(threadId: string): Promise<boolean> {
     const cached = this.writerChecks.get(threadId);
     if (cached && cached.expiresAt > Date.now()) return cached.result;

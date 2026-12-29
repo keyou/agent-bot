@@ -23,7 +23,7 @@ export interface ThreadWriterProcess {
 export interface ThreadWriterProcessController {
   inspect(lockPath: string): Promise<ThreadWriterProcess[]>;
   inspectApplicationThreadIds?(lockPath: string, owner: ThreadWriterProcess): Promise<string[]>;
-  close(process: ThreadWriterProcess, force: boolean): Promise<void>;
+  close(process: ThreadWriterProcess, force: boolean, target?: "application" | "writer"): Promise<void>;
 }
 
 export class SystemThreadWriterProcessController implements ThreadWriterProcessController {
@@ -68,24 +68,25 @@ export class SystemThreadWriterProcessController implements ThreadWriterProcessC
     return ownedThreadIds;
   }
 
-  async close(owner: ThreadWriterProcess, force: boolean): Promise<void> {
-    const targetPid = owner.applicationPid;
+  async close(owner: ThreadWriterProcess, force: boolean, target: "application" | "writer" = "application"): Promise<void> {
+    const targetPid = target === "writer" ? owner.writerPid : owner.applicationPid;
+    const startedAt = target === "writer" ? owner.writerStartedAt : owner.applicationStartedAt;
     if (!owner.canClose) throw new Error("The writer process is not recognized as a closable Agent application.");
-    if (!owner.applicationStartedAt) throw new Error("The writer process does not have a stable start-time fingerprint.");
+    if (!startedAt) throw new Error("The writer process does not have a stable start-time fingerprint.");
     if (!Number.isSafeInteger(targetPid) || targetPid <= 4 || targetPid === process.pid) {
       throw new Error(`Refusing to close unsafe process PID ${targetPid}.`);
     }
     if (process.platform === "win32") {
       await executeWindowsPowerShell(WINDOWS_CLOSE_PROCESS_SCRIPT, {
         AGENT_BOT_CLOSE_PID: String(targetPid),
-        AGENT_BOT_CLOSE_STARTED_AT: owner.applicationStartedAt,
+        AGENT_BOT_CLOSE_STARTED_AT: startedAt,
         AGENT_BOT_FORCE_CLOSE: force ? "true" : "false",
         AGENT_BOT_WRITER_PID: String(owner.writerPid),
       });
       return;
     }
     const current = await readPosixProcess(targetPid);
-    if (!current || current.startedAt !== owner.applicationStartedAt) {
+    if (!current || current.startedAt !== startedAt) {
       throw new Error(`Process PID ${targetPid} no longer matches the inspected writer application.`);
     }
     process.kill(targetPid, force ? "SIGKILL" : "SIGTERM");
@@ -156,9 +157,11 @@ async function inspectPosixProcess(writerPid: number): Promise<ThreadWriterProce
   if (!writer) return undefined;
   let application = writer;
   let cursor = writer;
+  const launcherPids: number[] = [];
   for (let depth = 0; depth < 8 && cursor.parentPid > 1; depth += 1) {
     const parent = await readPosixProcess(cursor.parentPid);
     if (!parent) break;
+    if (launcherPids.length === depth && /^(node|sh|bash|zsh)$/u.test(path.basename(parent.name))) launcherPids.push(parent.pid);
     if (/\/(?:Codex|ChatGPT)\.app\//iu.test(parent.commandLine)) {
       application = parent;
       break;
@@ -168,6 +171,7 @@ async function inspectPosixProcess(writerPid: number): Promise<ThreadWriterProce
   const canClose = isRecognizedWriter(writer.name, writer.commandLine);
   return {
     writerPid,
+    launcherPids,
     writerProcessName: writer.name,
     writerStartedAt: writer.startedAt,
     applicationPid: application.pid,
@@ -293,7 +297,7 @@ if ($forceClose) {
     throw "The application did not accept a close request."
   }
 } else {
-  Stop-Process -Id $targetPid -ErrorAction Stop
+  Stop-Process -InputObject $process -ErrorAction Stop
 }
 `;
 

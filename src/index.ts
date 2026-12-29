@@ -122,6 +122,7 @@ let loadTurnDetails: ((turnId: string) => Promise<unknown>) | undefined;
 async function startFileViewer(): Promise<void> {
   if (!config.fileViewer.enabled) return;
   const viewer = new LocalFileViewerServer({
+    workspaceAppExpected: true,
     cloudServer: cloudServerOrigin(config.connection?.server, config.connection?.development),
     host: config.fileViewer.host,
     port: config.fileViewer.port || previousWorkspace?.port || 0,

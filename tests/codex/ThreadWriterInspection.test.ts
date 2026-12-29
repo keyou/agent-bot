@@ -29,6 +29,23 @@ afterEach(() => {
   Object.defineProperty(process, "platform", platform);
 });
 
+test("ending the Windows writer targets only its own PID and fingerprint", async () => {
+  Object.defineProperty(process, "platform", { value: "win32" });
+  const owner = {
+    writerPid: process.pid+100, writerProcessName: "codex.exe", writerStartedAt: "writer-start",
+    applicationPid: process.pid+200, applicationProcessName: "ChatGPT.exe", applicationStartedAt: "app-start",
+    displayName: "Codex Desktop", canClose: true,
+  };
+  const processes = new SystemThreadWriterProcessController();
+  await expect(processes.close({ ...owner, writerStartedAt:undefined }, false, "writer")).rejects.toThrow("fingerprint");
+  expect(execFile).not.toHaveBeenCalled();
+  replies.push({});
+  await processes.close(owner, false, "writer");
+  expect(execFile).toHaveBeenCalledWith("powershell.exe", expect.anything(), expect.objectContaining({
+    env:expect.objectContaining({AGENT_BOT_CLOSE_PID:String(owner.writerPid),AGENT_BOT_CLOSE_STARTED_AT:"writer-start",AGENT_BOT_FORCE_CLOSE:"false"}),
+  }), expect.any(Function));
+});
+
 test("a leftover lock with no OS owner is not a live writer", async () => {
   replies.push({ code: 1 });
   expect(await new SystemThreadWriterProcessController().inspect("unused.lock")).toEqual([]);

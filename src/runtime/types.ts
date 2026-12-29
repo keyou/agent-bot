@@ -361,8 +361,10 @@ export interface AgentRuntime {
   readSubscriptionQuota?(localSessionId?: string, provider?: string): Promise<SubscriptionQuota | undefined>;
   getProcessInfo?(): AgentProcessInfo;
   getThreadWriterLockPath?(remoteSessionId: string): string | undefined;
+  invalidateWriterCheck?(remoteSessionId: string): void;
   getAgentFamily?(): "codex" | "traex" | undefined;
   ownsThreadWriter?(localSessionId: string, remoteSessionId: string): boolean;
+  releaseThreadWriter?(localSessionId: string, remoteSessionId: string): Promise<void>;
   createSession(input: CreateRuntimeSessionInput): Promise<RuntimeSession>;
   resumeSession(input: ResumeRuntimeSessionInput): Promise<RuntimeSession>;
   // Hydrate the saved same-thread snapshot without contacting the old Provider.
@@ -394,8 +396,8 @@ export interface AgentRuntime {
   // Continue a verified Responses replay failure without resubmitting user input.
   recoverResponseContinuation?(sessionId: string, failedTurnId: string, signal?: AbortSignal): Promise<string>;
   steerTurn(sessionId: string, turnId: string, prompt: RuntimePrompt): Promise<void>;
-  cancelTurn(sessionId: string, turnId: string): Promise<void>;
-  interruptRemoteTurn?(remoteSessionId: string, turnId: string): Promise<void>;
+  cancelTurn(sessionId: string, turnId: string, reason?: "user"): Promise<void>;
+  interruptRemoteTurn?(remoteSessionId: string, turnId: string, options?: { sessionId: string; userStop: boolean }): Promise<void>;
   archiveRemoteSession?(remoteSessionId: string, options?: { allowUnmaterialized?: boolean }): Promise<void>;
   closeSession(sessionId: string): Promise<void>;
   setTitle?(sessionId: string, title: string): Promise<void>;

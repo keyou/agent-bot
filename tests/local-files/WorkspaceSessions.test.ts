@@ -156,7 +156,9 @@ async function fixture(options: {
       return store.getSession(task)!;
     }),
     controlForkWorkspaceTask: vi.fn(async (task: string, _turn: string) => ({ ...store.getSession(task)!, localSessionId: "branch" })),
-    controlWorkspaceChatOccupied: vi.fn(async (_task: SessionRecord) => false),
+    controlWorkspaceChatAccess: vi.fn(async (_task: SessionRecord) => ({ occupied: false })),
+    controlEndWorkspaceChatWriter: vi.fn(async (_task: SessionRecord, _revision: string) => ({ occupied: false })),
+    controlReleaseWorkspaceChatWriter: vi.fn(async (_task: string, _thread: string) => {}),
     controlAttachWorkspaceChat: vi.fn((task: SessionRecord) => {
       store.createSession({ ...task, contextKey: "workspace:" + task.localSessionId, status: "ready" });
       store.updateRuntimeSession(task.localSessionId, task);
@@ -651,16 +653,29 @@ test.each(["codex", "traex"] as const)("Workspace continues an external %s threa
   expect(await (await f.get("/task?task="+task+"&before=latest")).json()).toMatchObject({more:true,turns:[{id:"older"}]});
   expect(await list()).toMatchObject([{promptPreview:"Latest request"}]);
   expect(readRemoteLatestUserPrompt).toHaveBeenCalledExactlyOnceWith("desktop");
-  f.controller.controlWorkspaceChatOccupied.mockResolvedValue(true);
-  expect(await (await f.get("/chat-access?task="+task)).json()).toEqual({occupied:true});
+  const revision = "a".repeat(64);
+  const locked = { occupied: true, writers: [{ name: "codex.exe", pid: 9876 }], writerRevision: revision };
+  f.controller.controlWorkspaceChatAccess.mockResolvedValue(locked);
+  expect(await (await f.get("/chat-access?task="+task)).json()).toEqual(locked);
+  const end = { task, action: "end-writer", revision };
+  expect((await f.post("/chat-access", { ...end, pid: 123 })).status).toBe(400);
+  expect((await f.post("/chat-access", { ...end, revision: "" })).status).toBe(400);
+  expect(f.controller.controlEndWorkspaceChatWriter).not.toHaveBeenCalled();
   const body = {task,request:randomUUID(),action:"send",text:"Continue"};
   expect(await (await f.post("/operation",body)).json()).toMatchObject({occupied:true,status:"failed"});
   expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
   expect(f.store.getSession(task)).toBeUndefined();
   expect((await f.post("/operation",{...body,task:(await list(1))[0].id})).status).toBe(409);
-  f.controller.controlWorkspaceChatOccupied.mockResolvedValue(false);
+  f.controller.controlEndWorkspaceChatWriter.mockImplementationOnce(async target => {
+    f.controller.controlAttachWorkspaceChat(target);
+    return { occupied:false };
+  });
+  expect(await (await f.post("/chat-access", end)).json()).toEqual({ occupied: false });
+  expect(f.controller.controlEndWorkspaceChatWriter).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({localSessionId:task}),revision);
+  f.controller.controlWorkspaceChatAccess.mockResolvedValue({ occupied: false });
   expect(await (await f.get("/chat-access?task="+task)).json()).toEqual({occupied:false});
-  expect(f.store.getSession(task)).toBeUndefined();
+  expect(f.store.getSession(task)).toMatchObject({remoteSessionId:"desktop",lastTurnId:"latest",model:"desktop-model"});
+  expect(f.controller.controlSendTaskPrompt).not.toHaveBeenCalled();
   const responses = await Promise.all([f.post("/operation",body),f.post("/operation",body)]);
   expect(await responses[0].json()).toMatchObject({status:"accepted"});
   expect(f.controller.controlAttachWorkspaceChat).toHaveBeenCalledTimes(1);
@@ -2510,15 +2525,14 @@ test("serves live plans, normalized file stats, full Markdown and actions for th
   expect((await action("fork", "task-a", "latest")).status).toBe(404);
 });
 
-test("edits a saved prompt only after the interrupted turn has stopped", async () => {
+test.each(["running", "cancelled"] as const)("edits a saved prompt while the turn is %s", async (status) => {
   const f = await fixture(); await f.login();
   const task = "task-a", turn = "interrupted";
-  const payload = {task,turn,head:turn,request:randomUUID(),text:"Edited after stop"};
-  f.turn(task,turn,undefined,"running");
-  expect((await f.post("/prompt-edit",payload)).status).toBe(409);
-  f.turn(task,turn,undefined,"cancelled");
+  const payload = {task,turn,head:turn,request:randomUUID(),text:"Edited"};
+  f.turn(task,turn,undefined,status);
+  expect((await f.post("/prompt-edit",{...payload,head:"stale"})).status).toBe(409);
   const history = await (await f.get("/task?task="+task)).json();
-  expect(history.turns[0]).toMatchObject({id:turn,status:"cancelled",editText:"prompt-interrupted"});
+  expect(history.turns[0]).toMatchObject({id:turn,status,editText:"prompt-interrupted"});
   expect(await (await f.post("/prompt-edit",payload)).json()).toMatchObject({status:"accepted"});
   expect(f.controller.controlSendTaskPrompt).toHaveBeenCalledExactlyOnceWith(task,payload.text,
     expect.objectContaining({edit:{turn,head:turn}}));
@@ -4070,6 +4084,34 @@ test("renames Workspace tasks through the authenticated session controller", asy
   expect(await (await f.post("/task-title", { task: "task-a", title: "Another" })).json())
     .toEqual({ title: "Another" });
   expect(lookup).not.toHaveBeenCalled();
+});
+
+test("Workspace releases only an authenticated, matching and currently held Codex thread", async () => {
+  let held = true;
+  const f = await fixture({ appServers: new Map([["test-agent", {
+    getAgentFamily: () => "codex", ownsThreadWriter: (id, thread) => held && id === "task-a" && thread === "task-a-remote",
+  }]]) });
+  const input = { task: "task-a", action: "release", thread: "task-a-remote" };
+  expect((await f.post("/chat-access", input)).status).toBe(401);
+  await f.login();
+  const task = async () => (await (await f.get("/task?task=task-a")).json()).task;
+  expect((await task()).releaseThread).toBe(input.thread);
+  f.store.updateSession(input.task, {status:"running"});
+  expect((await task()).releaseBlocked).toBe("busy");
+  expect((await f.post("/chat-access", input)).status).toBe(409);
+  f.store.updateSession(input.task, {status:"ready"});
+  expect((await f.post("/chat-access", input, { "x-workspace-csrf": "wrong" })).status).toBe(403);
+  expect((await f.post("/chat-access", { ...input, thread: "task-b-remote" })).status).toBe(409);
+  expect((await f.post("/chat-access", { ...input, task: "task-b", thread: "task-b-remote" })).status).toBe(409);
+  f.controller.controlReleaseWorkspaceChatWriter.mockImplementationOnce(async () => { held = false; });
+  expect(await (await f.post("/chat-access", input)).json()).toEqual({ released: true });
+  const after = await task();
+  expect(after.releaseThread).toBeUndefined();
+  expect(after.releaseBlocked).toBeUndefined();
+  f.store.updateSession(input.task, {status:"running"});
+  expect((await task()).releaseBlocked).toBeUndefined();
+  expect((await f.post("/chat-access", input)).status).toBe(409);
+  expect(f.controller.controlReleaseWorkspaceChatWriter).toHaveBeenCalledExactlyOnceWith(input.task, input.thread);
 });
 
 test("archives only the designated task through the authenticated Workspace action", async () => {

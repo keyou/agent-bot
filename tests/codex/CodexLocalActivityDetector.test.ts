@@ -148,6 +148,9 @@ describe("CodexLocalActivityDetector", () => {
     now += 5_001;
     hasWriter.mockResolvedValue(true);
     expect(await detector.activeThreads(["unchanged"])).toEqual(new Map([["unchanged", "turn-active"]]));
+    hasWriter.mockResolvedValue(false);
+    detector.invalidateWriterCheck("unchanged");
+    expect(await detector.activeThreads(["unchanged"])).toEqual(new Map());
   });
 
   test("does not turn a failed process inspection into evidence that a task is idle", async () => {

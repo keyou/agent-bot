@@ -17,6 +17,7 @@ import type { ConversationTurn, PlanStep, RuntimeExecutionSettings, RuntimeSessi
 import { previewToolHeading } from "../local-files/ToolCommandDisplay.js";
 import { workspaceToolImagePaths } from "../local-files/WorkspaceToolImages.js";
 import { dailyUsage, usageWindowStart, type UsageTurn } from "./WorkspaceUsage.js";
+import { firstPromptTitle } from "../utils/taskTitle.js";
 
 export interface PendingProviderSettings {
   localSessionId: string;
@@ -444,6 +445,7 @@ export class StateStore {
     this.db.exec("DROP INDEX IF EXISTS idx_sessions_remote_session_id_unique");
     this.reconcileDuplicateRemoteSessions();
     this.repairLegacyWorkspaceForkBindings();
+    this.repairWorkspacePlaceholderTitles();
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_agent_remote_session_unique
       ON sessions(agent_name, remote_session_id)
@@ -3290,6 +3292,32 @@ export class StateStore {
       )
       WHERE context_key IS NULL;
     `);
+  }
+
+  private repairWorkspacePlaceholderTitles(): void {
+    const candidates = this.db.prepare(`
+      SELECT m.local_session_id AS id, m.value AS placeholder FROM task_metadata m
+      JOIN sessions s ON s.local_session_id = m.local_session_id AND s.title = m.value
+      WHERE m.kind = 'workspace-create' AND m.key = 'fallback-title'
+    `).all() as { id: string; placeholder: string }[];
+    if (!candidates.length) return;
+    const read = this.db.prepare(`SELECT json_extract(snapshot_json, '$.prompt') AS prompt,
+      json_array_length(snapshot_json, '$.promptImagePaths') AS images FROM turn_snapshots WHERE turn_id = ?`);
+    // Walk only the visible branch; a reset may have discarded the earliest stored prompt.
+    // A title repair must not bump the task in Recents.
+    const update = this.db.prepare("UPDATE sessions SET title = ? WHERE local_session_id = ? AND title = ?");
+    for (const { id, placeholder } of candidates) {
+      const task = this.getSession(id);
+      if (!task) continue;
+      let first: string | undefined;
+      for (const turn of this.workspaceTurnChain(id, this.workspaceTurnHead(task))) first = turn;
+      if (!first) continue;
+      const row = read.get(first) as { prompt: string | null; images: number | null } | undefined;
+      const title = firstPromptTitle(row?.prompt, row?.images ?? 0);
+      if (title && update.run(title, id, placeholder).changes) {
+        this.removeTaskMetadata(id, "workspace-create", "fallback-title");
+      }
+    }
   }
 
   private repairLegacyWorkspaceForkBindings(): void {

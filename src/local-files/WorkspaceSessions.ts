@@ -166,6 +166,11 @@ const taskSetting = z.object({
   || (input.setting === "model" && input.selection.model === input.value));
 const taskClone = z.object({ task: id, request: key, agent: id, provider: id.optional(), model: id.optional(), thinking: id.optional(), context: id.optional() }).strict();
 const turnAction = z.object({ task: id, turn: id, action: z.enum(["reset", "fork"]) }).strict();
+const chatAction = z.discriminatedUnion("action", [
+  z.object({ task: id, action: z.literal("fork") }).strict(),
+  z.object({ task: id, action: z.literal("release"), thread: id }).strict(),
+  z.object({ task: id, action: z.literal("end-writer"), revision: z.string().regex(/^[a-f0-9]{64}$/u) }).strict(),
+]);
 const queueRevision = z.string().regex(/^[a-f0-9]{64}$/u);
 const queueCancel = z.object({ task: id, prompt: id, request: key, revision: queueRevision.optional() }).strict();
 const queueSend = z.object({ task: id, prompt: id, request: key, revision: queueRevision }).strict();
@@ -330,7 +335,7 @@ interface WorkspaceSessionOptions {
   inboundImageDirectory: string;
   owner(): string | undefined;
   controller: Pick<ProxySessionController, "controlSendTaskPrompt" | "controlQueueTaskPrompt" | "controlStopTask"
-    | "controlAttachWorkspaceChat" | "controlWorkspaceChatOccupied" | "controlForkWorkspaceChat"
+    | "controlAttachWorkspaceChat" | "controlWorkspaceChatAccess" | "controlEndWorkspaceChatWriter" | "controlReleaseWorkspaceChatWriter" | "controlForkWorkspaceChat"
     | "controlWorkspaceSkills" | "controlValidateWorkspaceSkills"
     | "controlWorkspaceAgents" | "controlWorkspaceDraftSettings" | "controlCreateWorkspaceTask" | "controlCloneWorkspaceTask" | "controlTaskSettings" | "controlSetTaskTitle"
     | "controlWorkspaceFeishuContext" | "controlCreateWorkspaceTaskGroup" | "controlWorkspaceQuota" | "controlArchiveTask"
@@ -1177,19 +1182,39 @@ export class WorkspaceSessions implements LocalFileViewerService {
       return;
     }
     if (route === "/chat-access" && (request.method === "GET" || request.method === "POST")) {
-      const fork = request.method === "POST";
-      const key = fork ? parse(z.object({ task: id, action: z.literal("fork") }).strict(), await this.body(request)).task
-        : parse(id, url.searchParams.get("task"));
+      const input = request.method === "POST" ? parse(chatAction, await this.body(request)) : undefined;
+      const key = input?.task ?? parse(id, url.searchParams.get("task"));
       const task = await this.viewTask(key);
       if (!this.canChat(task)) throw new RequestError(409, "当前会话不可用。");
       await this.controlAction(grant, async () => {
-        if (!fork) {
-          this.json(response, 200, { occupied: await this.options.controller.controlWorkspaceChatOccupied(task) });
+        if (!input) {
+          this.json(response, 200, await this.options.controller.controlWorkspaceChatAccess(task));
           return;
         }
-        if (this.turnActions.has(key)) throw new RequestError(409, "该任务正在重置或创建分支。");
+        if (this.turnActions.has(key) || this.attaching.has(key)) throw new RequestError(409, "该任务有操作正在进行，请稍后重试。");
         this.turnActions.add(key);
         try {
+          if (input.action === "release") {
+            if (isExternal(task) || !this.valid(grant) || input.thread !== this.describeRelease(task)?.releaseThread) {
+              throw new RequestError(409, "会话已变化或任务尚未空闲，请刷新后重试。");
+            }
+            await this.options.controller.controlReleaseWorkspaceChatWriter(key, input.thread);
+            this.catalogue++;
+            this.json(response, 200, { released: true });
+            return;
+          }
+          if (input.action === "end-writer") {
+            const target = isExternal(task) ? await this.chatMetadata(task, true) : task;
+            if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
+            const access = await this.options.controller.controlEndWorkspaceChatWriter(target, input.revision);
+            if (!access.occupied && isExternal(task)) {
+              const attached = this.task(key);
+              await this.external.importPage(this.options.store, attached);
+              this.chatAttached(key);
+            }
+            this.json(response, 200, access);
+            return;
+          }
           const branch = await this.options.controller.controlForkWorkspaceChat(task);
           try {
             await this.external.importPage(this.options.store, branch);
@@ -1894,8 +1919,16 @@ export class WorkspaceSessions implements LocalFileViewerService {
   private canChat(task: SessionRecord) {
     return !this.readOnlyHistory(task) && !isTemporaryWorkspaceTask(task.localSessionId) && this.external.supportsChat(task);
   }
+  private describeRelease(task: SessionRecord) {
+    if (isExternal(task) || !task.remoteSessionId || !this.canChat(task)) return;
+    const runtime = this.options.appServers?.get(task.agentName);
+    if (runtime?.getAgentFamily?.() !== "codex" || !runtime.ownsThreadWriter?.(task.localSessionId, task.remoteSessionId)) return;
+    if (isExecuting(task)) return { releaseBlocked: "busy" };
+    return { releaseThread: task.remoteSessionId };
+  }
   private async attachChat(task: ExternalSession, grant: Grant) {
     const key = task.localSessionId;
+    if (this.turnActions.has(key)) throw new RequestError(409, "该任务有操作正在进行，请稍后重试。");
     const pending = this.attaching.get(key);
     if (pending) return pending;
     const attach = this.registerChat(task, grant);
@@ -1903,21 +1936,27 @@ export class WorkspaceSessions implements LocalFileViewerService {
     try { return await attach; }
     finally { this.attaching.delete(key); }
   }
-  private async registerChat(task: ExternalSession, grant: Grant) {
-    const key = task.localSessionId;
+  private async chatMetadata(task: ExternalSession, takeover = false) {
     if (!this.options.canSubmit()) throw new RequestError(503, "服务正在切换，未提交此操作。");
     const remote = await this.options.appServers?.get(task.agentName)?.readRemoteSession?.(task.remoteSessionId, "metadata");
     if (!remote || remote.id !== task.remoteSessionId || !remote.cwd) throw new RequestError(409, "会话信息已变化，请刷新后重试。");
-    if (remote.status === "active" || await this.options.controller.controlWorkspaceChatOccupied(task)) throw new ThreadOccupiedError();
+    if (!takeover && (remote.status === "active" || (await this.options.controller.controlWorkspaceChatAccess(task)).occupied)) throw new ThreadOccupiedError();
+    return { ...task, cwd: remote.cwd, title: remote.title || task.title,
+      model: remote.model ?? task.model, modelBackendVariant: remote.modelBackendVariant ?? task.modelBackendVariant, modelProvider: remote.modelProvider ?? task.modelProvider,
+      reasoningEffort: remote.reasoningEffort ?? task.reasoningEffort, permissionMode: remote.permissionMode ?? task.permissionMode };
+  }
+  private async registerChat(task: ExternalSession, grant: Grant) {
+    const target = await this.chatMetadata(task);
     await this.external.importPage(this.options.store, task, undefined, () => {
       if (!this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
-      return this.options.controller.controlAttachWorkspaceChat({ ...task, cwd: remote.cwd, title: remote.title || task.title,
-        model: remote.model ?? task.model, modelBackendVariant: remote.modelBackendVariant ?? task.modelBackendVariant, modelProvider: remote.modelProvider ?? task.modelProvider,
-        reasoningEffort: remote.reasoningEffort ?? task.reasoningEffort, permissionMode: remote.permissionMode ?? task.permissionMode });
+      return this.options.controller.controlAttachWorkspaceChat(target);
     });
+    this.chatAttached(task.localSessionId);
+    return this.task(task.localSessionId);
+  }
+  private chatAttached(key: string) {
     for (const stream of this.streams.values()) if (stream.task === key) stream.external = false;
     this.catalogue++;
-    return this.task(key);
   }
   private task(key: string): SessionRecord {
     const task = this.backend(key).store.getSession(key);
@@ -2121,6 +2160,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       capabilities: this.options.capabilities?.(task),
       ...(isExternal(task) ? { external: true, remoteId: task.remoteSessionId } : this.readOnlyHistory(task) ? { external: true } : {}),
       ...(this.canChat(task) ? { codexChat: true } : {}),
+      ...this.describeRelease(task),
       ...(isTemporaryWorkspaceTask(task.localSessionId) ? { ephemeral: true, ephemeralEnded: this.temporaryEnded(task) } : {}),
       provider: task.modelProvider, model: task.model, context: task.modelBackendVariant, thinking: task.reasoningEffort, permissions: task.permissionMode ?? "auto", project, updatedAt: task.updatedAt,
       status: task.status === "closed" ? "closed" : task.status === "running" || task.status === "starting"
@@ -2596,6 +2636,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const changeCount = changes?.length ?? row.changeCount;
     const changeSummary = changes ? JSON.stringify(changes) : row.changeSummary;
     const { startedAt, terminal, completedAt, durationMs } = workspaceTurnTiming(row);
+    const editable = !row.taskNotification && (terminal || (current && activeTaskStatuses.has(row.status)));
     const usage = terminal ? turnUsageFields(row) : undefined;
     const workspaceOnly = isWorkspaceContextKey(this.backend(task).store.getTurnContextKey(turnId));
     const queueState = current && !terminal ? recorded ?? (activities.some(item => item.id.startsWith("model-queue:"))
@@ -2604,7 +2645,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       modelQueue: queueState && liveModelQueueActivity(queueState),
       approval: current && row.status === "waiting_for_approval"
         ? (this.backend(task).store.getTurnSnapshot(turnId) as TurnViewState | undefined)?.approval : undefined,
-      editText: !row.taskNotification && terminal && !scheduled
+      editText: editable && !scheduled
         ? editablePromptText(originalPrompt?.text ?? row.prompt, Boolean(row.promptImages)) : undefined,
       prompt: displaySubmittedPrompt(row.prompt, originalPrompt, imported)?.slice(0, 24_000),
       taskNotification: row.taskNotification ? true : undefined,
@@ -2619,7 +2660,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
       answerExport: Boolean(finalAnswer), previewUrl: finalAnswer && !isTemporaryWorkspaceTask(task.localSessionId) ? this.viewer.createTurnPreviewUrl(turnId) : undefined,
       timeline: this.renderTimeline(task, workspaceTimeline(activities, reasoning, answer, current && activeTaskStatuses.has(row.status),
         await this.external.childrenFor(task, activities, hydrate), startedAt, completedAt),
-        row.ownerTask, terminal && !row.taskNotification, imported),
+        row.ownerTask, editable, imported),
       hasDetails: changeCount > 0, fileChangeCount: changeCount || undefined,
       detailRevision: changeSummary && changeCount ? hash(changeSummary) : undefined,
       compact: recorded ? Boolean(recorded.activitiesTruncated) : Boolean(row.compact),
@@ -3100,8 +3141,8 @@ export class WorkspaceSessions implements LocalFileViewerService {
       if (previous.fingerprint !== fingerprint) throw new RequestError(409, "该请求标识已用于另一项操作。");
       if (previous.status !== "failed") return this.operation(input.request, previous);
     }
-    if (task.status === "closed" || activeTaskStatuses.has(this.describe(task).status))
-      throw new RequestError(409, "请在未归档的空闲任务中编辑重发。");
+    if (task.status === "closed" || task.status === "starting")
+      throw new RequestError(409, "任务已归档或正在启动，暂时无法编辑重发。");
     if (this.turnActions.has(input.task)) throw new RequestError(409, "该任务正在修改对话分支。");
     this.turnActions.add(input.task);
     try {
@@ -3110,8 +3151,9 @@ export class WorkspaceSessions implements LocalFileViewerService {
       if (!saved) {
         if (this.requireBranchTurn(task, input.turn) !== input.head) throw new RequestError(409, "任务的对话已变化，请刷新后重新编辑。");
         const row = store.workspaceTurnText(input.turn);
-        if (!row || row.taskNotification || !isTerminalTurnStatus(row.status))
-          throw new RequestError(409, "只能编辑已结束轮次中的用户消息。");
+        if (!row || row.taskNotification || !(isTerminalTurnStatus(row.status)
+          || (input.turn === input.head && activeTaskStatuses.has(row.status))))
+          throw new RequestError(409, "这条消息无法编辑重发。");
         const recorded = input.message ? await this.recordedTurn(task, input.turn, row.journalId, row.continuedToTurnId) : undefined;
         const activity = input.message ? (recorded ? recordedWorkspaceTimeline(recorded).activities
           : JSON.parse(row.activities) as WorkspaceActivity[]).find(item => item.kind === "user" && item.id === input.message) : undefined;

@@ -72,6 +72,12 @@ const WINDOWS_SCREENSHOT_DEVELOPER_INSTRUCTIONS = [
 
 const SESSION_REQUEST_TIMEOUT_MS = 60_000;
 const CONTROL_REQUEST_TIMEOUT_MS = 10_000;
+const USER_STOP_CONTEXT = [
+  "<turn_aborted>",
+  "用户已主动取消刚才这一轮的任务。除非用户明确要求继续，否则不要恢复或继续执行该轮未完成的工作。",
+  "请以用户接下来的消息为准。此前的操作可能已部分执行，不要假设本地改动已撤销。",
+  "</turn_aborted>",
+].join("\n");
 const MODEL_CATALOG_TTL_MS = 30_000;
 const SYNC_REQUEST_TIMEOUT_MS = 5_000;
 const FORK_SOURCE_TURN_PAGE_SIZE = 20;
@@ -118,6 +124,7 @@ interface CodexSession extends RuntimeSession {
   startingTurn?: boolean;
   modeChangeRequestIds: Set<string>;
   planContinuationTurnId?: string;
+  userStopTurnId?: string;
   traeTaskPlan?: TraeTaskPlan;
   responseFailureTurnId?: string;
   finalText: string;
@@ -203,6 +210,10 @@ export class CodexRuntime implements AgentRuntime {
     return this.codexHome ? threadWriterLockPath(this.codexHome, remoteSessionId) : undefined;
   }
 
+  invalidateWriterCheck(remoteSessionId: string): void {
+    this.localActivityDetector?.invalidateWriterCheck(remoteSessionId);
+  }
+
   getAgentFamily() {
     return this.provider.getAgentFamily?.();
   }
@@ -210,6 +221,28 @@ export class CodexRuntime implements AgentRuntime {
   ownsThreadWriter(localSessionId: string, remoteSessionId: string) {
     const session = this.sessions.get(localSessionId);
     return Boolean(session && session.remoteSessionId === remoteSessionId && !session.needsResume && this.attachedClient);
+  }
+
+  async releaseThreadWriter(localSessionId: string, remoteSessionId: string): Promise<void> {
+    await this.runSessionOperation(localSessionId, async () => {
+      const session = this.sessions.get(localSessionId);
+      const client = this.attachedClient;
+      if (this.getAgentFamily() !== "codex" || !client || !session || session.ephemeral
+        || !this.ownsThreadWriter(localSessionId, remoteSessionId)) {
+        throw new Error("Agent Bot 未持有此 Codex 会话，请刷新后重试。");
+      }
+      if (session.activeTurnId || this.subagents.get(localSessionId)?.waiting) throw new Error("请等待任务空闲后再释放会话。");
+      let requested = false;
+      try {
+        await this.detachThread(client, session, "release", () => { requested = true; });
+      } finally {
+        // Even a timed-out unsubscribe can complete later. Never reuse that writer for a new turn.
+        if (requested && this.sessions.get(localSessionId) === session) {
+          this.forgetSession(localSessionId);
+          this.invalidateWriterCheck(remoteSessionId);
+        }
+      }
+    });
   }
 
   async createSession(input: CreateRuntimeSessionInput): Promise<RuntimeSession> {
@@ -1079,26 +1112,33 @@ export class CodexRuntime implements AgentRuntime {
     const session = this.requireActiveTurn(sessionId, turnId);
     if (this.subagents.get(sessionId)?.waiting) throw new TurnNotSubmittedError("正在等待子代理结束。");
     await validateSkills(this, session.cwd, typeof prompt === "string" ? undefined : prompt.skills);
-    await (await this.client()).request("turn/steer", {
+    const client = await this.client();
+    if (session.userStopTurnId === turnId) throw new TurnNotSubmittedError("正在停止当前轮次，请在停止后发送新消息。");
+    await client.request("turn/steer", {
       threadId: session.remoteSessionId,
       expectedTurnId: turnId,
       input: codexUserInput(prompt),
     }, CONTROL_REQUEST_TIMEOUT_MS);
   }
 
-  async cancelTurn(sessionId: string, turnId: string): Promise<void> {
+  async cancelTurn(sessionId: string, turnId: string, reason?: "user"): Promise<void> {
     const session = this.requireActiveTurn(sessionId, turnId);
-    await this.interruptRemoteTurn(session.remoteSessionId, turnId, sessionId);
+    await this.interruptRemoteTurn(session.remoteSessionId, turnId, { sessionId, userStop: reason === "user" });
   }
 
-  async interruptRemoteTurn(remoteSessionId: string, turnId: string, sessionId?: string): Promise<void> {
+  async interruptRemoteTurn(remoteSessionId: string, turnId: string, options?: { sessionId: string; userStop: boolean }): Promise<void> {
+    const sessionId = options?.sessionId;
     for (const session of this.sessions.values()) {
       if (session.remoteSessionId === remoteSessionId && session.activeTurnId === turnId
         && this.subagents.get(session.localSessionId)?.waiting) {
         this.supersedeTurn(session, turnId);
         return;
       }
-      if (session.remoteSessionId === remoteSessionId) session.planContinuationTurnId = undefined;
+      if (session.remoteSessionId !== remoteSessionId) continue;
+      session.planContinuationTurnId = undefined;
+      if (options?.userStop && session.localSessionId === sessionId && session.activeTurnId === turnId) {
+        session.userStopTurnId = turnId;
+      }
     }
     for (const pending of this.modeChanges.values()) {
       if (pending.turnId === turnId) pending.decision = "cancel";
@@ -1319,7 +1359,7 @@ export class CodexRuntime implements AgentRuntime {
         cwd: session.cwd, modelProvider: settings.modelProvider, model: settings.model,
         ...threadLifecycleParams({ ...session, modelBackendVariant: settings.modelBackendVariant }), ...permissionParams(settings.permissionMode),
       };
-      await this.detachThreadForSettings(client, session, () => { detached = true; });
+      await this.detachThread(client, session, "settings", () => { detached = true; });
       resumeRequested = true;
       const response = await this.requestThread(client, "thread/resume", {
         ...params, threadId: session.remoteSessionId, excludeTurns: true,
@@ -1345,7 +1385,7 @@ export class CodexRuntime implements AgentRuntime {
         try {
           if (!restoreProvider) throw new Error("无法确认切换前的 Provider，不能验证原设置已恢复。");
           client = await this.client();
-          if (resumeRequested) await this.detachThreadForSettings(client, previous);
+          if (resumeRequested) await this.detachThread(client, previous, "settings");
           const restored = await this.openSessionThread(client, "thread/resume", { ...previous, modelProvider: restoreProvider }, {
             threadId: previous.remoteSessionId, excludeTurns: true, cwd: previous.cwd,
             modelProvider: restoreProvider, model: previous.model,
@@ -1444,11 +1484,15 @@ export class CodexRuntime implements AgentRuntime {
     }
   }
 
-  private async detachThreadForSettings(client: AppServerClient, session: CodexSession, onDetach?: () => void): Promise<void> {
+  private async detachThread(client: AppServerClient, session: CodexSession, purpose: "settings" | "release", onDetach?: () => void): Promise<void> {
+    const busy = purpose === "release" ? "请等待任务空闲后再释放会话。" : PROVIDER_SWITCH_BUSY;
     const current = await client.request<ThreadReadResponse>("thread/read", {
       threadId: session.remoteSessionId, includeTurns: false,
     }, SYNC_REQUEST_TIMEOUT_MS);
-    if (session.activeTurnId || current.thread.status?.type === "active") throw new Error(PROVIDER_SWITCH_BUSY);
+    if (purpose === "release" && (this.attachedClient !== client || current.thread.id !== session.remoteSessionId
+      || !this.ownsThreadWriter(session.localSessionId, session.remoteSessionId))) throw new Error("会话已变化，请刷新后重试。");
+    if (session.activeTurnId || current.thread.status?.type === "active"
+      || (purpose === "release" && current.thread.status?.type !== "idle" && current.thread.status?.type !== "notLoaded")) throw new Error(busy);
     // A timeout does not cancel the remote unsubscribe, so recovery is required once it is sent.
     onDetach?.();
     const result = await client.request<{ status: string }>("thread/unsubscribe", {
@@ -1460,16 +1504,16 @@ export class CodexRuntime implements AgentRuntime {
     if (this.provider.getAgentFamily?.() === "codex") {
       const deadline = Date.now() + CONTROL_REQUEST_TIMEOUT_MS;
       while (Date.now() < deadline) {
-        if (this.attachedClient !== client) throw new Error("App Server 连接已变化，请重试 Provider 切换。");
+        if (this.attachedClient !== client) throw new Error("App Server 连接已变化，请重试。");
         const { thread } = await client.request<ThreadReadResponse>("thread/read", {
           threadId: session.remoteSessionId, includeTurns: false,
         }, Math.min(SYNC_REQUEST_TIMEOUT_MS, Math.max(1, deadline - Date.now())));
-        if (thread.id !== session.remoteSessionId) throw new Error("App Server 返回了不同的任务 ID，未切换 Provider。");
+        if (thread.id !== session.remoteSessionId) throw new Error("App Server 返回了不同的任务 ID，无法确认卸载结果。");
         if (thread.status?.type === "notLoaded") return;
-        if (thread.status?.type === "active" || session.activeTurnId) throw new Error(PROVIDER_SWITCH_BUSY);
+        if (thread.status?.type === "active" || session.activeTurnId) throw new Error(busy);
         await delay(100);
       }
-      throw new Error("等待任务卸载超时；任务可能仍有订阅或正在关闭，请稍后重试 Provider 切换。");
+      throw new Error("等待任务卸载超时；任务可能仍有订阅或正在关闭，请稍后重试。");
     }
   }
 
@@ -2101,7 +2145,7 @@ export class CodexRuntime implements AgentRuntime {
       session.responseFailureTurnId = mapped.status === "failed" && mapped.error
         && this.provider.getAgentFamily?.() === "codex" && isResponseContinuationError(mapped.error)
         ? mapped.turnId : undefined;
-      if (mapped.status !== "completed") this.clearActiveTurn(session, mapped.turnId);
+      if (mapped.status !== "completed") this.clearActiveTurn(session, mapped.turnId, mapped.status === "cancelled");
       if (mapped.status === "cancelled") {
         this.emit({ type: "turn_cancelled", sessionId, turnId: mapped.turnId });
       } else if (mapped.status === "failed") {
@@ -2152,10 +2196,27 @@ export class CodexRuntime implements AgentRuntime {
     }
   }
 
-  private clearActiveTurn(session: CodexSession, turnId: string): void {
+  private clearActiveTurn(session: CodexSession, turnId: string, interrupted = false): void {
     session.activeTurnId = undefined;
     session.activeTurnStartedAt = undefined;
     session.terminalTurnIds.add(turnId);
+    if (session.userStopTurnId !== turnId) return;
+    session.userStopTurnId = undefined;
+    if (!interrupted) return;
+
+    // Reserve the thread before publishing cancellation: listeners may immediately start queued work.
+    const { localSessionId, remoteSessionId } = session;
+    const client = this.attachedClient;
+    void this.runSessionOperation(localSessionId, async () => {
+      if (!client || client !== this.attachedClient || this.sessions.get(localSessionId) !== session
+        || session.remoteSessionId !== remoteSessionId || session.activeTurnId || session.needsResume) return;
+      await client.request("thread/inject_items", {
+        threadId: remoteSessionId,
+        items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: USER_STOP_CONTEXT }] }],
+      }, SYNC_REQUEST_TIMEOUT_MS);
+    }).catch((error: unknown) => {
+      this.logger.warn({ error, localSessionId, remoteSessionId, turnId }, "Failed to record user cancellation in App Server history.");
+    });
   }
 
   private completeAfterSubagents(session: CodexSession, turnId: string, finalResponse: string, durationMs?: number): void {
@@ -2415,7 +2476,7 @@ export class CodexRuntime implements AgentRuntime {
     }
     session.unphasedMessages.clear();
     session.unphasedFinalMessageId = undefined;
-    if (turn.status !== "completed") this.clearActiveTurn(session, turn.id);
+    if (turn.status !== "completed") this.clearActiveTurn(session, turn.id, turn.status === "interrupted");
     session.messagePhases.clear();
     const failure = formatCodexError(turn.error);
     session.responseFailureTurnId = turn.status === "failed" && failure
@@ -2464,8 +2525,8 @@ export class CodexRuntime implements AgentRuntime {
       ...workspaceRootParams(input),
       title: normalizeTaskTitle(response.thread.name)
         ?? input.title
-        ?? input.fallbackTitle
-        ?? normalizeTaskTitle(response.thread.preview),
+        ?? normalizeTaskTitle(response.thread.preview)
+        ?? input.fallbackTitle,
       modelProvider: input.modelProvider ?? response.modelProvider,
       model: input.model ?? response.model,
       modelBackendVariant: Object.hasOwn(input, "modelBackendVariant")

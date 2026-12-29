@@ -14,6 +14,71 @@ import { PROVIDER_SWITCH_EMPTY, ProviderSwitchError } from "../../src/codex/Prov
 import { CardRenderer } from "../../src/feishu/CardRenderer.js";
 import { createTurnViewState, reduceTurnEvent } from "../../src/presentation/TurnStateReducer.js";
 
+describe("App Server user stop context", () => {
+  async function fixture(family: "codex" | "traex" = "codex") {
+    const client = new FakeAppServerClient(), log = logger();
+    const runtime = new CodexRuntime({ ...provider(client), getAgentFamily: () => family }, log);
+    await runtime.createSession({ localSessionId: "s", agentName: family, cwd: process.cwd(), permissionMode: "auto" });
+    const turnId = await runtime.startTurn("s", "old");
+    client.nextTurnId = "turn_2";
+    client.requests = [];
+    const finish = (status = "interrupted") => client.emit("turn/completed", { threadId: "thr_1", turn: { id: turnId, status } });
+    return { runtime, client, log, turnId, finish };
+  }
+
+  test.each(["codex", "traex"] as const)("serializes one developer note before %s can start queued work", async family => {
+    const { runtime, client, turnId, finish } = await fixture(family);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    client.injectResponse = () => gate;
+    let queued: Promise<string> | undefined;
+    runtime.onEvent(event => {
+      if (event.type === "turn_cancelled") queued = runtime.startTurn("s", "new");
+    });
+    try {
+      await runtime.interruptRemoteTurn("thr_1", turnId, { sessionId: "s", userStop: true });
+      await expect(runtime.steerTurn("s", turnId, "too early")).rejects.toThrow("正在停止");
+      expect(client.requests.map(r => r.method)).toEqual(["turn/interrupt"]);
+      finish();
+      finish();
+      await vi.waitFor(() => expect(client.requests.map(r => r.method)).toEqual(["turn/interrupt", "thread/inject_items"]));
+      expect(client.requests[1].params).toEqual({ threadId: "thr_1", items: [{
+        type: "message", role: "developer", content: [{ type: "input_text", text: expect.stringMatching(/^<turn_aborted>.*除非用户明确要求继续.*<\/turn_aborted>$/s) }],
+      }] });
+      release();
+      await expect(queued).resolves.toBe("turn_2");
+      expect(client.requests.filter(r => r.method === "turn/start")).toMatchObject([
+        { params: { threadId: "thr_1", input: [{ type: "text", text: "new" }] } },
+      ]);
+    } finally { release(); runtime.close(); }
+  });
+
+  test.each(["restart", "edit", "external", "failed", "completed"])("does not write a cancellation note for %s", async cause => {
+    const { runtime, client, turnId, finish } = await fixture();
+    try {
+      if (cause === "restart") await runtime.cancelTurn("s", turnId);
+      else if (cause === "external") await runtime.interruptRemoteTurn("thr_1", turnId);
+      else await runtime.interruptRemoteTurn("thr_1", turnId, { sessionId: "s", userStop: cause !== "edit" });
+      finish(cause === "failed" || cause === "completed" ? cause : "interrupted");
+      await runtime.startTurn("s", "next");
+      expect(client.requests.some(r => r.method === "thread/inject_items")).toBe(false);
+    } finally { runtime.close(); }
+  });
+
+  test("records a user stop confirmed by reconciliation and tolerates unsupported injection", async () => {
+    const { runtime, client, log, turnId } = await fixture();
+    try {
+      await runtime.cancelTurn("s", turnId, "user");
+      client.injectResponse = async () => { throw new Error("unsupported"); };
+      client.readResult = { thread: { id: "thr_1", status: { type: "idle" }, turns: [{ id: turnId, status: "interrupted" }] } };
+      await runtime.synchronizeSession("s");
+      await expect(runtime.startTurn("s", "next")).resolves.toBe("turn_2");
+      expect(client.requests.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+      expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ turnId }), expect.stringContaining("user cancellation"));
+    } finally { runtime.close(); }
+  });
+});
+
 describe("subagent completion", () => {
   const parent = { threadId: "thr_1", turnId: "turn_1" };
   const dispatch = { type: "collabAgentToolCall", tool: "sendInput", id: "retry", senderThreadId: "thr_1",
@@ -2961,21 +3026,24 @@ describe("CodexRuntime", () => {
     expect(resumed.title).toBe("Restored first prompt");
   });
 
-  test("keeps a Workspace fallback local and never uses the prompt preview over a saved title", async () => {
+  test("prefers a thread preview to a date placeholder without setting the remote name", async () => {
     const client = new FakeAppServerClient();
     const input = { localSessionId: "workspace", agentName: "codex", cwd: process.cwd(), permissionMode: "auto" as const };
     const fallbackTitle = "新任务 (12-15)";
     client.startResult = { thread: { id: "thr_ws", preview: "first prompt" }, model: "gpt-test", reasoningEffort: "medium" };
     const runtime = new CodexRuntime(provider(client), logger());
     const created = await runtime.createSession({ ...input, fallbackTitle });
-    expect(created.title).toBe(fallbackTitle);
+    expect(created.title).toBe("first prompt");
     expect(client.requests.some(request => request.method === "thread/name/set")).toBe(false);
 
     client.resumeResult = { thread: { id: "thr_ws", preview: "first prompt", turns: [] }, model: "gpt-test", reasoningEffort: "medium" };
     const restored = await new CodexRuntime(provider(client), logger()).resumeSession({
-      ...input, remoteSessionId: "thr_ws", title: created.title,
+      ...input, remoteSessionId: "thr_ws", fallbackTitle,
     });
-    expect(restored.title).toBe(fallbackTitle);
+    expect(restored.title).toBe("first prompt");
+    expect((await new CodexRuntime(provider(client), logger()).resumeSession({
+      ...input, remoteSessionId: "thr_ws", title: "Saved title",
+    })).title).toBe("Saved title");
     client.startResult = { thread: { id: "thr_named", name: "Generated task name", preview: "first prompt" },
       model: "gpt-test", reasoningEffort: "medium" };
     expect((await runtime.createSession({ ...input, localSessionId: "other", fallbackTitle })).title).toBe("Generated task name");
@@ -3792,6 +3860,34 @@ describe("Provider switching", () => {
       client.requests = [];
       return { client, runtime, session, release, close };
     }
+
+    test("releases only the idle Codex writer after confirming unload, without archiving or resuming", async () => {
+      const { client, runtime, release, close } = await setupCodex("idle");
+      client.startResult = { ...oldResponse, thread: { ...oldResponse.thread, id: "other" } };
+      const other = await runtime.createSession({ localSessionId: "second", agentName: "codex", cwd: process.cwd(), permissionMode: "auto" });
+      client.requests = [];
+      client.readResults.push(...Array(2).fill({ thread: { id: "thr_1", status: { type: "idle" } } }));
+      await runtime.releaseThreadWriter("s", "thr_1");
+      expect(client.requests.map(r => r.method)).toEqual(["thread/read", "thread/unsubscribe", "thread/read", "thread/read"]);
+      expect(client.requests[1]?.params).toEqual({ threadId: "thr_1" });
+      expect(runtime.getSession("s")).toBeUndefined();
+      expect(runtime.getSession("second")).toBe(other);
+      expect(runtime.ownsThreadWriter("second", "other")).toBe(true);
+      expect(release).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+    });
+
+    test("never unsubscribes an active or replaced Codex thread and discards an uncertain writer", async () => {
+      const { client, runtime } = await setupCodex("active");
+      await expect(runtime.releaseThreadWriter("s", "wrong")).rejects.toThrow("未持有");
+      await expect(runtime.releaseThreadWriter("s", "thr_1")).rejects.toThrow("空闲");
+      expect(client.requests.map(r => r.method)).toEqual(["thread/read"]);
+      expect(runtime.ownsThreadWriter("s", "thr_1")).toBe(true);
+      client.readResult = { thread: { id: "thr_1", status: { type: "idle" } } };
+      client.unsubscribeErrors.push(new Error("timeout"));
+      await expect(runtime.releaseThreadWriter("s", "thr_1")).rejects.toThrow("timeout");
+      expect(runtime.getSession("s")).toBeUndefined();
+    });
 
     test.each(["idle", "error", "systemError"])("waits for the selected %s thread to unload before resuming with new settings", async (status) => {
       const { client, runtime, session, release, close } = await setupCodex(status);
@@ -4902,6 +4998,7 @@ class FakeAppServerClient {
   listErrors: Error[] = [];
   turnStartErrors: Error[] = [];
   nextTurnId = "turn_1";
+  injectResponse?: () => Promise<void>;
   modeChangeResponse?: () => Promise<void>;
   configResult: unknown = { config: { model_provider: "openai", model_providers: {} } };
   modelListResult: unknown = { data: [{
@@ -4924,6 +5021,7 @@ class FakeAppServerClient {
   async request<T>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
     this.requests.push({ method, params });
     this.timeouts.push({ method, timeoutMs });
+    if (method === "thread/inject_items") await this.injectResponse?.();
     if (method === "turn/btw") return {turnId:this.requests.filter(r => r.method === method).length === 1 ? "first" : "second"} as T;
     if (method === "skills/list") return this.skillsResult as T;
     if (method === "account/rateLimits/read") {
