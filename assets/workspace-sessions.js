@@ -6808,9 +6808,10 @@ import { measureSwitch } from "./workspace-performance.js";
         // Text can rewrap in the narrower bubble. Keep the same part of a scrolled draft in view.
         const range = this.input.scrollHeight-this.input.clientHeight;
         origin.editor = {height:bounds.height-12,scroll:range > 0 ? Math.max(0,Math.min(1,this.input.scrollTop/range)) : 0};
-        if (!this.input.value && !this.attachments.hidden) {
+        if (!this.attachments.hidden) {
           const strip = this.attachments.getBoundingClientRect();
-          origin.x = strip.left; origin.y = strip.top;
+          origin.editor.stripHeight = strip.height;
+          if (!this.input.value) { origin.x = strip.left; origin.y = strip.top; }
         }
       } else if (this.queueList.contains(source)) {
         const list = this.queueList.getBoundingClientRect();
@@ -6850,8 +6851,7 @@ import { measureSwitch } from "./workspace-performance.js";
     animateSend(origin,row) {
       if (!row?.isConnected) return;
       // Keep the real scroll position pinned while the previous layout slides into place.
-      const delta = origin.top === undefined ? 0 : Math.max(0,origin.top-this.timeline.getBoundingClientRect().top);
-      const shift = delta <= this.body.clientHeight ? delta : 0;
+      const shift = origin.top === undefined ? 0 : Math.max(0,origin.top-this.timeline.getBoundingClientRect().top);
       const bubble = row.querySelector('.session-message.user');
       if (!bubble) return;
       const target = bubble.getBoundingClientRect();
@@ -6860,8 +6860,22 @@ import { measureSwitch } from "./workspace-performance.js";
       const hiddenTop = overflow ? overflow*origin.editor.scroll : 0;
       const x = origin.x-(text?.left ?? target.left+10);
       const rise = origin.y-(text?.top ?? target.top+8)-hiddenTop;
-      const timing = {duration:320,easing:'cubic-bezier(.3,.08,.25,1)'};
-      if (!origin.editor && (rise <= 0 || delta > this.body.clientHeight || target.height > this.body.clientHeight)) {
+      // Reveal the compact draft at its final layout size. Images precede the text;
+      // quotes and files follow it. Clipping keeps the text's flight independent of both.
+      const stripHeight = origin.editor?.stripHeight;
+      let clipTop = hiddenTop, clipBottom = overflow-hiddenTop;
+      if (stripHeight) {
+        const before = text ? Math.max(0,text.top-target.top-8) : 0;
+        const extra = Math.max(0,target.height-16-(text?.height ?? 0)-stripHeight);
+        const above = Math.min(extra,Math.max(0,before-stripHeight));
+        clipTop += above;
+        clipBottom += extra-above;
+      }
+      const clipped = clipTop > 0 || clipBottom > 0;
+      const distance = Math.max(shift,Math.abs(rise),clipTop+clipBottom);
+      const duration = Math.min(600,320+Math.round(Math.max(0,distance-280)*.4));
+      const timing = {duration,easing:duration === 320 ? 'cubic-bezier(.3,.08,.25,1)' : 'cubic-bezier(.32,.06,.45,1)'};
+      if (!origin.editor && !shift && rise <= 0) {
         this.trackSendMotion([bubble.animate([{opacity:.35,transform:'translateY(16px)'},{opacity:1,transform:'none'}],timing)]);
         return;
       }
@@ -6880,8 +6894,8 @@ import { measureSwitch } from "./workspace-performance.js";
       // Use the same progress for both axes and the history offset so the text travels in a straight line.
       animations.push(bubble.animate([
         {transform:'translate('+x+'px,'+(-shift)+'px)',backgroundColor:'transparent',
-          ...(overflow ? {clipPath:'inset('+hiddenTop+'px 0 '+(overflow-hiddenTop)+'px)'} : {})},
-        {transform:'none',backgroundColor:'var(--surface-message)',...(overflow ? {clipPath:'inset(0)'} : {})},
+          ...(clipped ? {clipPath:'inset('+clipTop+'px 0 '+clipBottom+'px)'} : {})},
+        {transform:'none',backgroundColor:'var(--surface-message)',...(clipped ? {clipPath:'inset(0)'} : {})},
       ],timing));
       animations.push(row.animate([
         {transform:'translateY('+rise+'px)',pointerEvents:'none'},{transform:'none',pointerEvents:'none'},

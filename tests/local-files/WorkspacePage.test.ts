@@ -7252,11 +7252,17 @@ test.each(["send","steer"])("moves a bottom-pinned draft and its history togethe
     let growth = 0;
     Object.defineProperties(body,{
       clientHeight:{value:400},scrollTop:{value:600,writable:true},
-      scrollHeight:{get:() => 1000+growth+120*(body.querySelectorAll(".session-user-row").length-1)},
+      scrollHeight:{get:() => 1000+growth+120*(body.querySelectorAll(".session-user-row").length-1)
+        +400*body.querySelectorAll(".session-prompt-quote").length},
     });
     prototype.getBoundingClientRect = function(this:HTMLElement) {
       if (this === timeline) return {top:-body.scrollTop} as DOMRect;
       if (this === editor) return {top:editor.value.endsWith("\n") ? 301 : editor.value ? 501 : 536,left:11,height:49} as DOMRect;
+      if (this.matches(".session-draft-images")) return {top:453,left:11,height:48} as DOMRect;
+      if (this.matches(".session-message.user") && this.querySelector(".session-prompt-quote"))
+        return {top:-450,left:180,height:838} as DOMRect;
+      if (this.matches(".session-message-text") && this.textContent === "Annotated draft")
+        return {top:-442,left:190,height:22} as DOMRect;
       const tall = this.textContent === "Scrolled draft";
       if (this.matches(".session-message.user")) return {top:tall ? -150 : 350,left:180,height:tall ? 516 : 80} as DOMRect;
       if (this.matches(".session-message-text")) return {top:tall ? -142 : 358,left:190,height:tall ? 500 : 22} as DOMRect;
@@ -7342,6 +7348,28 @@ test.each(["send","steer"])("moves a bottom-pinned draft and its history togethe
     expect(tall.frames[1]?.clipPath).toBe("inset(0)");
     expect(animations.find(item => item.node === tall.node.parentElement)?.frames[0]?.transform).toBe("translateY(189px)");
     animations[0]!.onfinish!();
+    animations.length = 0;
+    // A pinned send taller than the viewport still starts at the editor and pushes history away.
+    const {sessions} = document.querySelector("agentbot-workspace") as HTMLElement & {
+      sessions:{addAnnotation(source:object,task:string):string | undefined};
+    };
+    for (const line of ["1","2"]) {
+      expect(sessions.addAnnotation({path:"/project/file.ts",line,quote:"source",note:"check"},task.id)).toBeUndefined();
+    }
+    submit("Annotated draft");
+    const annotated = animations.find(item => item.node.matches(".session-message.user"))!;
+    const history = animations.find(item => item.node === timeline)!;
+    const row = animations.find(item => item.node === annotated.node.parentElement)!;
+    expect(history.frames[0]?.transform).toBe("translateY(920px)");
+    expect(row.frames[0]?.transform).toBe("translateY(952px)");
+    expect(annotated.frames[0]).toMatchObject({transform:"translate(-167px,-920px)",clipPath:"inset(0px 0 752px)"});
+    expect(annotated.frames[1]?.clipPath).toBe("inset(0)");
+    expect(annotated.timing.duration).toBeGreaterThan(450);
+    expect(annotated.timing.duration).toBeLessThanOrEqual(600);
+    expect(history.timing).toEqual(annotated.timing);
+    expect(row.timing).toEqual(annotated.timing);
+    history.onfinish!();
+    expect(body.hasAttribute("data-sending")).toBe(false);
     animations.length = 0;
     Object.defineProperty(window,"matchMedia",{value:() => ({matches:true})});
     submit("Without motion");
