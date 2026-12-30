@@ -1247,7 +1247,8 @@ workspace-files[data-directory-chooser=true] .explorer-directory-tabs{min-width:
 @media(max-width:650px),(max-width:950px) and (max-height:500px){
   workspace-files[data-no-primary=true][data-view=list] .file-layout{grid-template-columns:minmax(0,1fr)}
   workspace-files[data-view=list] .file-toolbar:has(> .add-explorer-directory:not([hidden])) > .mobile-new-tab{display:none}
-  workspace-task-list button.session-task,workspace-task-list button.session-task *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  workspace-task-list button.session-task,workspace-task-list button.session-task *,
+  .workspace-reference-menu,.workspace-reference-menu *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
   .session-composer-controls .session-primary{touch-action:manipulation;user-select:none;-webkit-touch-callout:none}
 }
 @media(hover:hover){.session-project>summary:hover{background:var(--surface-hover)}.session-task[aria-current=true]:hover{background:var(--surface-selection)}}

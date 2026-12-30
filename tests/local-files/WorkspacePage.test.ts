@@ -12946,7 +12946,7 @@ test("keeps the current workspace pane visible across wide and medium layouts", 
   } finally { f.document.body.replaceChildren(); }
 });
 
-test("mobile task menus preserve scrolling, clear only row selections and allow the first outside swipe", async () => {
+test.each(["row", "menu"])("mobile task menus preserve scrolling and allow the first outside swipe after selecting %s text", async source => {
   vi.useFakeTimers();
   const base = "/workspace-app", workspace = "http://localhost/workspace/token?path=/project";
   const project = {id:"p",name:"project",root:"/project",count:1};
@@ -12992,9 +12992,11 @@ test("mobile task menus preserve scrolling, clear only row selections and allow 
     expect(menu.hidden).toBe(false);
     expect(selected).toBeNull();
     expect(touch("touchend")).toBe(true);
-    selected = title.firstChild;
+    selected = source === "row" ? title.firstChild : menu.querySelector("button")!.lastChild;
+    expect(selected).not.toBeNull();
     touch("touchstart");
     expect(menu.hidden).toBe(true);
+    expect(selected).toBeNull();
     expect(touch("touchmove",160)).toBe(true);
     expect(touch("touchend",90)).toBe(true);
     expect(app.dataset.pane).toBe("chat");

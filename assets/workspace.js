@@ -520,11 +520,11 @@ import { measureResize } from "./workspace-performance.js";
   const codeScrollRegion = '.workspace-code-layout,.workspace-code-scroll';
   const workspacePanePanels = {tasks:'workspace-task-list',chat:'workspace-chat',files:'workspace-files'};
   const taskRow = 'button.session-task[data-session-task]';
-  const clearTaskRowSelection = () => {
+  const clearControlSelection = selector => {
     const selection = window.getSelection?.();
     if (!selection?.rangeCount || selection.isCollapsed) return;
     const range = selection.getRangeAt(0);
-    if (selectionElement(range.commonAncestorContainer)?.closest(taskRow)) selection.removeAllRanges();
+    if (selectionElement(range.commonAncestorContainer)?.closest(selector)) selection.removeAllRanges();
   };
   const paneSwipeControls = 'input,textarea,select,[contenteditable]:not([contenteditable=false]),[draggable=true],dialog,[role=menu],[role=listbox],'
     +'.session-composer,.session-prompt-queue,.workspace-separator,.workspace-terminal-divider,.git-graph-divider,.session-recent-divider,'+codeGutter;
@@ -1501,7 +1501,7 @@ import { measureResize } from "./workspace-performance.js";
     };
     showReferenceMenu(event,trigger,actions) {
       event.preventDefault();
-      if (narrowFileLayout() && trigger.matches(taskRow)) clearTaskRowSelection();
+      if (narrowFileLayout() && trigger.matches(taskRow)) clearControlSelection(taskRow);
       this.closeReferenceMenu(); this.hideOffer(); this.hideMarkActions();
       const menu = this.referenceMenu;
       const items = actions.map(([name,label,action,shortcut]) => {
@@ -1525,6 +1525,7 @@ import { measureResize } from "./workspace-performance.js";
     }
     closeReferenceMenu(restoreFocus = false) {
       if (this.referenceMenu.hidden) return;
+      if (narrowFileLayout()) clearControlSelection('.workspace-reference-menu');
       const trigger = this.referenceTrigger;
       this.referenceTrigger = undefined; this.referenceMenu.hidden = true;
       if (restoreFocus && trigger?.isConnected) trigger.focus({preventScroll:true});
@@ -8432,7 +8433,7 @@ import { measureResize } from "./workspace-performance.js";
         || this.querySelector('dialog[open]')) return;
       if (this.taskSidebar.contains(event.target)) {
         if (this.annotations?.referenceTrigger?.matches(taskRow)) this.annotations.closeReferenceMenu();
-        clearTaskRowSelection();
+        clearControlSelection(taskRow);
       }
       if (this.querySelector('.workspace-reference-menu:not([hidden])') || window.getSelection?.()?.isCollapsed === false) return;
       const {identifier,clientX:x,clientY:y} = event.touches[0];
