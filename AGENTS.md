@@ -46,6 +46,8 @@ npm run build
 npm run package:smoke
 ```
 
+For Electron Workspace development, use `npm --prefix desktop run dev` by default. Run `npm run build:web` first when shared web assets have changed or `dist/web` is missing. Only package the desktop application when the user explicitly requests packaging. Routine verification uses the development build and focused tests.
+
 Release preparation requires a clean worktree. `npm run release` prepares the next Alpha by default. `npm run release:stable` can promote the current Alpha directly even when `Unreleased` is empty; when starting from an existing stable version, it still requires non-empty `Unreleased` notes before preparing the next stable patch.
 
 Only publish the client package (`@keyou007/agent-bot`) to npm, for both Alpha and stable releases. Never publish the server package (`@keyou007/agent-bot-server`) to npm. Keep it as a separate build and deployment artifact.
@@ -67,6 +69,7 @@ When changing runtime behavior, run the focused Vitest file(s) first, then run `
 
 ## Coding Conventions
 
+- Use English filenames throughout the project, including scripts, prototypes, documentation, and generated artifacts.
 - This is an ESM TypeScript project with `module` and `moduleResolution` set to `NodeNext`.
 - Use explicit `.js` extensions for local TypeScript imports, matching the existing code.
 - Keep `strict` TypeScript clean. Avoid `any` unless a boundary genuinely cannot be typed more narrowly.
@@ -77,6 +80,11 @@ When changing runtime behavior, run the focused Vitest file(s) first, then run `
 - Keep comments sparse and useful. Add them only where the surrounding code is not enough to explain the intent.
 - Do not commit generated output from `dist/`, runtime SQLite files, logs, inbound image caches, `.tmp/`, `.worktrees/`, or `node_modules/`.
 - User-owned runtime content belongs under `~/.agent-bot` by default, not in the repository root.
+
+## Backward Compatibility
+
+- Preserve compatibility with released versions, including published Alphas and deployed services. Check release or deployment history when the status is unclear. A Git commit alone does not establish a release.
+- Change unreleased APIs, protocols, configuration and storage formats directly. Update callers, tests and documentation together. Remove aliases, fallback branches and migrations that exist only for superseded development versions.
 
 ## Tests
 
@@ -91,7 +99,7 @@ When changing runtime behavior, run the focused Vitest file(s) first, then run `
 
 - The default SQLite path is `~/.agent-bot/data/agent-bot.sqlite`.
 - Treat `src/state/StateStore.ts` and `src/state/migrations.ts` as compatibility-sensitive. Existing users may already have local databases.
-- Add migrations for schema changes instead of assuming a fresh database.
+- Preserve released migrations and provide an upgrade path from the last released schema. Consolidate unreleased schema changes into the pending migration.
 - Preserve final-message delivery ledgers and task routing semantics; they prevent duplicate Feishu replies after restart.
 - Be careful with task identifiers. Local session IDs, remote App Server task/thread IDs, Feishu chat IDs, and Feishu thread IDs are different concepts.
 

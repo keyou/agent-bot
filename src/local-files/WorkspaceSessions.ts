@@ -59,7 +59,7 @@ import { isFileUrl, rewriteMarkdownFileLinks } from "./MarkdownFileLinks.js";
 import { WORKSPACE_INSTANCE, WORKSPACE_INSTANCE_HEADER, WORKSPACE_REVISION, WORKSPACE_REVISION_HEADER } from "./WorkspacePage.js";
 import { listProjectDirectories, resolveWorkspaceDirectoryAddress, resolveWorkspacePath, WorkspaceError } from "./WorkspaceFiles.js";
 import { revealWorkspaceEntry, workspaceFileManager, type WorkspaceFileManager } from "./WorkspaceFileManager.js";
-import { directWorkspaceOrigin } from "./WorkspaceOrigin.js";
+import { directWorkspaceOrigin, isDirectWorkspaceRequest } from "./WorkspaceOrigin.js";
 import type { DailyUpdateMonitor } from "../updates/DailyUpdateMonitor.js";
 import { workspaceTailEdit } from "./WorkspaceTail.js";
 import { sendWorkspaceText } from "./WorkspaceTransfer.js";
@@ -320,7 +320,7 @@ interface WorkspaceSessionOptions {
   settings?: SettingsStore;
   restartForNetworkSettings?(): void;
   profilePath?: string;
-  deviceConnection?: Pick<DeviceConnection, "loginState" | "beginLogin" | "logout"> & Partial<Pick<DeviceConnection, "wishes" | "accountId" | "online" | "workspaceUrl" | "deviceName" | "deviceNumber" | "syncDeviceName">>;
+  deviceConnection?: Pick<DeviceConnection, "loginState" | "beginLogin" | "logout"> & Partial<Pick<DeviceConnection, "cancelLogin" | "wishes" | "accountId" | "online" | "workspaceUrl" | "deviceName" | "deviceNumber" | "syncDeviceName">>;
   appServers?: ReadonlyMap<string, WorkspaceAppServer & SuggestionRuntime>;
   searchIndexPath?: string;
   isAcp?(agentName: string): boolean;
@@ -499,7 +499,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
           const task = store.getSession(sessionId);
           if (!task || task.status === "closed" || !this.eligible(task)) return;
           if (type === "turn_started") this.options.pet?.chatStarted();
-          const activity = { type, id: sessionId, title: task.title?.trim().slice(0, 120) };
+          const activity = { eventId: token(), type, id: sessionId, title: task.title?.trim().slice(0, 120) };
           for (const stream of this.streams.values()) {
             if (stream.grant.signal.aborted || !this.valid(stream.grant)) continue;
             this.event(stream, "task-activity", type === "turn_completed" && stream.task === sessionId
@@ -637,7 +637,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
     }
     if (attachmentRequest) { this.serveAttachment(request, response, url.searchParams); return; }
     if (directoryRequest) {
-      const { directory, task, root } = await this.resolveDirectory(grant, url);
+      const { directory, task, root, project } = await this.resolveDirectory(grant, url);
       if (url.searchParams.get("info") === "1" && request.method === "GET") {
         this.json(response, 200, this.describeDirectory(directory, root));
         return;
@@ -658,7 +658,7 @@ export class WorkspaceSessions implements LocalFileViewerService {
         });
       }
       this.headers(response);
-      await this.viewer.serveTaskDirectory(request, response, url, root, base);
+      await this.viewer.serveTaskDirectory(request, response, url, root, base, project);
       return;
     }
     if (request.method === "POST" && request.headers["x-workspace-csrf"] !== grant.csrf) throw new RequestError(403, "工作台会话已变更，请刷新页面。");
@@ -752,12 +752,13 @@ export class WorkspaceSessions implements LocalFileViewerService {
       }
       const device = this.options.deviceConnection;
       if (request.method === "GET") {
-        this.json(response, 200, { enabled: !!device, ...device?.loginState }); return;
+        this.json(response, 200, { enabled: !!device, ...device?.loginState, accountId: device?.accountId }); return;
       }
       if (!device) throw new RequestError(403, "本机未启用云端连接。");
-      const { action } = parse(z.object({ action: z.enum(["login", "logout"]) }).strict(), await this.body(request, 1024));
+      const { action } = parse(z.object({ action: z.enum(["login", "logout", "cancel"]) }).strict(), await this.body(request, 1024));
       await this.controlAction(grant, async () => {
         const url = action === "login" ? await device.beginLogin(grant.signal) : undefined;
+        if (action === "cancel") await device.cancelLogin?.(grant.signal);
         if (action === "logout") await device.logout();
         this.json(response, 200, { enabled: true, ...device.loginState, url });
       });
@@ -1094,6 +1095,15 @@ export class WorkspaceSessions implements LocalFileViewerService {
         }
         this.json(response, 200, { ok: true });
       });
+      return;
+    }
+    if (route === "/task-creation" && request.method === "GET") {
+      const suffix = parse(key, url.searchParams.get("request")).replaceAll("-", "");
+      const localId = (url.searchParams.get("ephemeral") === "1" ? TEMPORARY_TASK_PREFIX : "sess_") + suffix;
+      const {store} = this.backend(localId);
+      const task = store.getSession(localId);
+      const found = task && this.eligible(task) && store.getTaskMetadata(localId, "workspace-create", "request");
+      this.json(response, 200, found ? { id:localId } : { id:null });
       return;
     }
     if (route === "/tasks" && request.method === "POST") {
@@ -1822,11 +1832,12 @@ export class WorkspaceSessions implements LocalFileViewerService {
     const local = url.searchParams.get("local");
     const task = local === null ? parse(id, url.searchParams.get("task")) : undefined;
     const directory = parse(taskDirectoryId, local ?? url.searchParams.get("directory"));
-    if (task) await this.viewTask(task);
+    const project = task ? this.project(await this.viewTask(task)).root : undefined;
     if (grant.signal.aborted || !this.valid(grant)) throw new RequestError(401, "工作台会话已过期。");
     const root = this.directoryRoot(grant, directory, task);
     if (!root) throw new RequestError(404, task ? "该目录未登记在当前任务中。" : "此目录链接已失效，请在地址栏重新输入路径。");
-    return { directory, task, root };
+    // A directory opened without a task is itself the authorized workspace.
+    return { directory, task, root, project: task ? project : root };
   }
   private directoryRoot(grant: Grant, directory: string, task?: string): string | undefined {
     return task ? this.readDirectoryPanel(task).roots[directory] ??
@@ -3410,10 +3421,27 @@ export class WorkspaceSessions implements LocalFileViewerService {
       this.event(stream, "expired", {}); stream.response.end();
     }
   }
+  issueDesktopGrant() {
+    const entry = this.viewer.loopbackWorkspace(), owner = this.options.owner();
+    if (!this.base || !entry || !owner) return;
+    this.pruneGrants();
+    if (this.grants.size >= 64) return;
+    const secret = token(), abort = new AbortController(), expires = Date.now() + TTL;
+    this.grants.set("desktop:" + secret, { owner, origin:entry.origin, csrf:token(), expires, abort,
+      signal:abort.signal, directories:new Map() });
+    return { profileId:owner, workspaceUrl:entry.href, instance:WORKSPACE_INSTANCE, secret, expires };
+  }
+
   private sessionId(request: IncomingMessage): string {
     const remote = remoteWorkspacePrincipal(request);
     if (remote) return "remote:" + remote.accountId + ":" + remote.sessionId;
-    return request.headers.cookie?.split(/;\s*/u).find((part) => part.startsWith(`${this.cookieName}=`))?.slice(this.cookieName.length + 1) ?? "";
+    if (request.headers.authorization !== undefined) {
+      const bearer = /^Bearer ([\w-]{43})$/u.exec(request.headers.authorization);
+      return bearer && request.headers.cookie === undefined && request.headers["sec-fetch-site"] === undefined
+        && isDirectWorkspaceRequest(request) ? "desktop:" + bearer[1] : "";
+    }
+    const cookie = request.headers.cookie?.split(/;\s*/u).find((part) => part.startsWith(`${this.cookieName}=`))?.slice(this.cookieName.length + 1);
+    return cookie && /^[\w-]{43}$/u.test(cookie) ? cookie : "";
   }
   private grant(request: IncomingMessage, origin: string): Grant | undefined {
     const remote = remoteWorkspacePrincipal(request);

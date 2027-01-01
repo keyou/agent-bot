@@ -1,5 +1,7 @@
 # Workspace 通信分层
 
+[跨端连接和认证架构](specs/workspace-connectivity-and-auth.md)与[客户端实现](specs/workspace-client-transport.md)分别描述连接决策与模块边界。Web 使用 HttpTransport。桌面端从 agentbot-app 协议加载内置资源，经 NativeTransport 与主进程交换数据。局域网 TLS 入口默认关闭，通过 CLI 配对管理。
+
 Workspace 的业务界面仅使用 Client SDK。启动入口负责选定访问端点，传输层负责连接路径，协议层负责同一套消息语义。本机直连保持 HTTP / WebSocket、免账号登录，不增加本地 TLS。
 
 ```mermaid
@@ -7,8 +9,15 @@ flowchart TB
   UI[工作台、文件预览、Turn Preview、终端] --> SDK[WorkspaceClient]
   SDK --> Protocol[WorkspaceProtocol · 版本、能力、请求、订阅]
   Protocol --> Transport[传输契约]
-  Transport --> HTTP[HttpTransport · 本机直连或云端中继]
+  Transport --> HTTP[HttpTransport · Web 和 PWA]
+  Transport --> Native[NativeTransport · MessagePort]
+  Native --> Main[主进程 · 目标授权与请求校验]
+  Main --> Host
+  Main --> LAN[局域网 HTTPS / WSS]
+  HTTP --> LAN
+  LAN --> Host
   Transport --> Router[RoutedTransport · 首选路径与安全回退]
+  Router --> Native
   Router --> HTTP
   Router --> RTC[RtcTransport · WebRTC 建连与恢复]
   RTC --> Mux[MultiplexConnection · 多路复用协议]
@@ -21,6 +30,9 @@ flowchart TB
 
 | 模块 | 职责 | 不应承担 |
 | --- | --- | --- |
+| web/platform/PlatformServices.js | 组合客户端能力、账号操作、设备目录、草稿和原生外壳 | 代替 Host 做授权决策 |
+| desktop/src/workspacePorts.ts、workspaceRoutes.ts | 绑定窗口、目标和操作，转发请求流与双向终端 | 解释任务内容或保存分支业务状态 |
+| src/lan/ | 管理 TLS 入口和配对身份，连接既有 Host | 复制工作台业务接口 |
 | web/client/WorkspaceClient.js | 面向业务的统一 facade、资源与能力入口 | 网络路径选择、帧解析 |
 | web/protocol/WorkspaceProtocol.js | API 版本和能力校验、请求语义、订阅生命周期 | 判断本地/公网、创建网络连接 |
 | web/protocol/EventSubscription.js | SSE 消息分发、游标恢复、重试与停止规则 | 判断 HTTP 或 WebRTC |

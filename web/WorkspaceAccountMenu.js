@@ -1,3 +1,4 @@
+import {platform} from './platform/PlatformServices.js';
 import { createElement, Monitor, Cloud, X, Shield, ChevronLeft, ChevronRight, RefreshCw, ChartNoAxesColumn } from 'lucide';
 import { mountWorkspaceUsage } from './WorkspaceUsage.js';
 import { WorkspaceUpdates } from './WorkspaceUpdates.js';
@@ -51,6 +52,9 @@ export class WorkspaceAccountMenu {
       button.onclick = () => { this.close(); handler(); }; this.menu.append(button); return button;
     };
     action('工作台设置', () => this.settings());
+    if (platform.profile) {
+      action('管理在线账号', () => void platform.profile.manage('account-tools'));
+    }
     const devices = node('a', '设备管理'); devices.setAttribute('role', 'menuitem');
     devices.target = '_blank'; devices.rel = 'noopener noreferrer';
     devices.onclick = event => { if (!this.account) event.preventDefault(); this.close(); };
@@ -63,8 +67,10 @@ export class WorkspaceAccountMenu {
     this.share = action('分享邀请链接', () => void this.invitation());
     this.updates = new WorkspaceUpdates(this, signal);
     this.signIn = action('登录', () => this.localLogin ? void this.localLogin.change('login') : window.location.assign('/'));
-    this.signOut = action('退出登录', () => this.localLogin ? this.confirmDeviceLogout() : void this.logout()); this.signOut.className = 'workspace-account-signout';
-    if (!workspaceClient.features.accountAccess && document.body.dataset.cloudServer && document.body.dataset.workspaceApp) {
+    this.signOut = action('退出登录', () => this.localLogin || platform.profile ? this.confirmDeviceLogout() : void this.logout());
+    this.signOut.className = 'workspace-account-signout';
+    // Desktop sign-in belongs to the client. A registered host may outlive any desktop session.
+    if (!platform.profile && !workspaceClient.features.accountAccess && document.body.dataset.cloudServer && document.body.dataset.workspaceApp) {
       this.signIn.hidden = this.signOut.hidden = true;
       this.localLogin = new LocalWorkspaceLogin(app, signal, ({ enabled, signedIn, pending, account }) => {
         this.deviceLoginState = { enabled, signedIn, pending };
@@ -75,7 +81,8 @@ export class WorkspaceAccountMenu {
         app.dispatchEvent(new Event('workspace-device-login'));
       }, (title, message) => this.dialog(title).append(node('p', message, 'workspace-account-hint')));
     }
-    app.append(this.menu); this.renderAccount(workspaceClient.account);
+    app.append(this.menu);
+    if (!platform.profile) this.renderAccount(workspaceClient.account);
     this.button.onclick = () => this.menu.hidden ? this.open() : this.close();
     this.button.oncontextmenu = this.menu.oncontextmenu = event => {
       event.preventDefault(); event.stopPropagation(); this.open(true);
@@ -85,7 +92,7 @@ export class WorkspaceAccountMenu {
     }, { signal });
     this.menu.addEventListener('keydown', event => this.menuKey(event), { signal });
     for (const event of ['resize', 'scroll']) window.addEventListener(event, () => this.close(), { signal });
-    window.addEventListener('focus', () => { if (workspaceClient.features.accountAccess) void this.refreshAccount(); }, { signal });
+    window.addEventListener('focus', () => { if (!platform.profile && workspaceClient.features.accountAccess) void this.refreshAccount(); }, { signal });
   }
   menuKey(event) {
     if (event.key === 'Escape') { this.close(); this.button.focus(); return; }
@@ -122,6 +129,7 @@ export class WorkspaceAccountMenu {
       }
       group.append(item);
     }
+    if (platform.profile) group.hidden = true;
     return group;
   }
   showDevice(name, number) {
@@ -173,7 +181,8 @@ export class WorkspaceAccountMenu {
     if (this.localLogin && this.account && account && this.account.name === account.name
         && this.account.avatar === account.avatar && this.account.origin === account.origin) return;
     this.account = account;
-    this.accountOrigin = this.localLogin ? account?.origin : location.origin;
+    this.accountOrigin = platform.profile?.context.cloudServer || (this.localLogin ? account?.origin : location.origin);
+    if (platform.profile) this.share.hidden = true;
     this.button.replaceChildren();
     const initial = node('span', [...(account?.name || '本机')][0], 'workspace-icon'); initial.setAttribute('aria-hidden', 'true'); this.button.append(initial);
     if (account?.hasAvatar || account?.avatar) {
@@ -185,7 +194,8 @@ export class WorkspaceAccountMenu {
     this.share.disabled = !account; this.devices.setAttribute('aria-disabled', String(!account));
     const hint = !account ? '请先登录' : '';
     this.share.title = hint; this.devices.title = hint;
-    this.security.hidden = this.switchDevice.hidden = !account;
+    this.security.hidden = !account;
+    this.switchDevice.hidden = !!platform.profile || !account;
     if (account) {
       this.devices.href = this.switchDevice.href = new URL('/#workspace', this.accountOrigin).href;
       this.security.href = new URL('/#security', this.accountOrigin).href;
@@ -193,15 +203,23 @@ export class WorkspaceAccountMenu {
       for (const link of [this.devices, this.switchDevice, this.security]) link.removeAttribute('href');
     }
     if (!this.localLogin) {
-      this.signIn.hidden = !workspaceClient.features.accountAccess || !!account;
+      this.signIn.hidden = !!platform.profile || !workspaceClient.features.accountAccess || !!account;
       this.signOut.hidden = !account;
     }
   }
   confirmDeviceLogout() {
-    const dialog = this.dialog('退出本机登录？'), confirm = node('button', '退出登录');
+    const desktop = platform.profile;
+    const dialog = this.dialog(desktop ? '退出登录？' : '退出本机登录？'), confirm = node('button', '退出登录');
     confirm.type = 'button';
-    confirm.onclick = () => { dialog.close(); void this.localLogin.change('logout'); };
-    dialog.append(node('p', '退出后，账号将无法再远程访问这台电脑。浏览器中的网站登录不受影响。'), confirm);
+    const note = node('p', desktop ? (this.account?.local ? '客户端和本机服务将一起退出登录，其他设备将无法再远程访问这台电脑。' : '客户端将断开远程设备。')
+      + '浏览器中的网站登录不受影响。' : '退出后，账号将无法再远程访问这台电脑。浏览器中的网站登录不受影响。');
+    confirm.onclick = async () => {
+      if (!desktop) { dialog.close(); void this.localLogin.change('logout'); return; }
+      confirm.disabled = true;
+      try { await desktop.logout(); dialog.close(); }
+      catch (error) { note.textContent = error.message; confirm.disabled = false; }
+    };
+    dialog.append(note, confirm);
   }
   async refreshAccount() {
     try {
@@ -418,6 +436,7 @@ export class WorkspaceAccountMenu {
   async logout() {
     if (this.signOut.disabled) return;
     this.signOut.disabled = true; this.signOut.textContent = '正在退出…';
+    if (platform.profile) return platform.profile.logout();
     try { await accountClient.logout(); window.location.replace('/'); }
     catch (error) {
       if (error.status === 401) { window.location.replace('/'); return; }

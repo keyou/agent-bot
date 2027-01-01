@@ -1,0 +1,39 @@
+appId: com.agentbot.workspace
+productName: AgentBot Workspace
+directories:
+  output: out
+artifactName: AgentBot-Workspace-${version}-${os}-${arch}.${ext}
+asar: true
+npmRebuild: false
+files:
+  - dist/**
+  - resources/**
+  - package.json
+protocols:
+  - name: AgentBot Workspace
+    schemes: [agentbot-workspace]
+afterPack: scripts/runtime.cjs
+publish:
+  provider: generic
+  url: https://github.com/keyou/agent-bot/releases/latest/download/
+win:
+  icon: resources/icon.png
+  target: nsis
+  verifyUpdateCodeSignature: true
+nsis:
+  include: installer/windows.nsh
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+mac:
+  icon: resources/icon.png
+  target: [dmg, zip]
+  category: public.app-category.developer-tools
+  hardenedRuntime: true
+  notarize: true
+linux:
+  icon: resources/icon.png
+  target: AppImage
+  category: Development
+  executableName: agentbot-workspace

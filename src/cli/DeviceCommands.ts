@@ -2,7 +2,9 @@ import path from "node:path";
 import os from "node:os";
 import { parseArgs } from "node:util";
 import { loadConfig } from "../config/loadConfig.js";
-import { defaultConfigPath, resolveUserPath } from "../config/paths.js";
+import { Cloud } from '../connection/ProfileCloud.js';
+import { profileVault } from '../connection/ProfileVault.js';
+import { agentBotHome, defaultConfigPath, resolveUserPath } from "../config/paths.js";
 import { SettingsStore } from "../config/SettingsStore.js";
 import { deviceNameSchema } from "../protocol/DeviceStatusProtocol.js";
 import { cloudServerOrigin } from "../config/connection.js";
@@ -37,13 +39,32 @@ export async function deviceCommand(entry: "login" | "logout" | "device", args: 
   if (command === "login") {
     const development = values.development || config.connection?.development;
     const origin = cloudServerOrigin(values.server?.trim() || config.connection?.server, development);
+    const account = new Cloud(origin, profileVault(agentBotHome(),origin),()=>{});
+    let authorization:Promise<void>|undefined;
     const name = deviceNameSchema.parse(values.name ?? os.hostname().slice(0, 100));
     const store = new StateStore(config.storage.sqlitePath);
     const profileId = store.identity.profile.id; store.close();
     const abort = new AbortController(), cancel = () => abort.abort(); process.once("SIGINT", cancel);
     try {
       const result = await enrollDevice({ origin, name, profileId, credentials, development,
-        signal: abort.signal, onVerification: value => { process.stdout.write("Open this authorization link in a browser on any computer or phone:\n" + value.url + "\nDevice: " + name + "\nKey fingerprint: " + value.thumbprint + "\nCheck the account and device. On this computer, use the local callback; on another device, choose remote authorization. Both work with this command. The link expires in 10 minutes.\n"); } });
+        signal: abort.signal, onVerification: async value => {
+          if (!account.signedIn) {
+            await new Promise<void>(ready=>{
+              authorization=account.login(async url=>{
+                process.stdout.write("Sign in to this Profile and register this device on this computer:\n"+url+"\n");
+                ready();
+              },value.requestId).catch(()=>ready());
+            });
+          }
+          process.stdout.write("For device registration only, open this alternative link on any computer or phone:\n" + value.url + "\nDevice: " + name + "\nKey fingerprint: " + value.thumbprint + "\nVerify the account and device before approving. Both links expire in 10 minutes.\n");
+        }
+      });
+      account.cancelWaitingLogin();
+      await authorization;
+      if(account.signedIn){
+        const identity=account.account??await account.status().catch(()=>undefined);
+        if(identity && identity.accountId!==result.accountId)await account.logout();
+      }
       if (values.name !== undefined) {
         const configPath = resolveUserPath(process.env.AGENT_BOT_CONFIG?.trim() || defaultConfigPath());
         try { new SettingsStore(configPath, config).saveWorkspace({ deviceName: name }); }
@@ -54,14 +75,19 @@ export async function deviceCommand(entry: "login" | "logout" | "device", args: 
       process.stdout.write(JSON.stringify({ paired: true, ...info, deviceId: deviceNumber ?? null, accountId, profileId: profileNumber }) + "\n");
       if (result.warning) process.stderr.write(result.warning + "\n");
       if (values.development) process.stdout.write("Loopback development requires connection.development: true in the local Profile configuration.\n");
-    } finally { process.removeListener("SIGINT", cancel); }
+    } finally { account.cancelLogin(); await authorization; process.removeListener("SIGINT", cancel); }
   } else if (command === "set-server") {
     if (!values.server) throw new Error("Usage: agentbot device set-server --server https://workspace.example.com");
     await changeDeviceServer(credentials, values.server, { development: values.development || config.connection?.development });
     process.stdout.write("Verified the current registration and updated the server address.\n");
   } else if (command === "logout") {
-    if (!await credentials.exists()) { process.stdout.write("This Profile is not signed in.\n"); return; }
-    await logoutDevice(credentials, values.development || config.connection?.development);
+    const existing=await credentials.exists();
+    const server=existing?(await credentials.loadForAccountCommand()).credential.origin:config.connection?.server;
+    const origin=cloudServerOrigin(server,values.development||config.connection?.development);
+    const account=new Cloud(origin,profileVault(agentBotHome(),origin),()=>{});
+    if (!existing && !account.signedIn) { process.stdout.write("This Profile is not signed in.\n"); return; }
+    if(existing)await logoutDevice(credentials, values.development || config.connection?.development);
+    if(account.signedIn) await account.logout();
     process.stdout.write("Signed out. This device is no longer linked to the account.\n");
   }
   // The host reads its own Profile's credential. Only notify it after the change is durable.

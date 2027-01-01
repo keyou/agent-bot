@@ -21,6 +21,7 @@ import { readWorkspaceAsset, renderWorkspacePage, WORKSPACE_CANVAS_FRAME, WORKSP
 import { PREVIEW_CODE_FONT, PREVIEW_CODE_FONT_NAME, previewCodeFontCss } from "./PreviewCodeFont.js";
 import { WorkspaceFileEvents } from "./WorkspaceFileEvents.js";
 import { serveWorkspaceHtml } from "./WorkspaceHtmlPreview.js";
+import { HtmlAssets } from "./HtmlAssets.js";
 import { WorkspaceSourcePreview, type WorkspaceSourceRange } from "./WorkspaceSourcePreview.js";
 import { VIDEO_CONTENT_TYPES, ZIP_EXTENSIONS, hasZipSignature } from "./FilePreview.js";
 import { imageContentTypes, isWorkspaceChatImagePath } from "./WorkspaceToolImages.js";
@@ -60,6 +61,8 @@ const MAX_CONTENT_SAMPLE_BYTES = 64 * 1024;
 const DIRECTORY_PAGE_SIZE = 100;
 const WORKSPACE_QUERY = z.object({
   api: z.string().optional(), entry: z.string().default(""),
+  htmlAsset: z.string().min(1).max(8192).optional(),
+  htmlKind: z.enum(["image", "media"]).optional(),
   page: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
   line: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER).default(1),
   mode: z.enum(["all", "staged", "unstaged"]).default("all"), original: z.string().optional(),
@@ -652,6 +655,11 @@ export class LocalFileViewerServer {
       eventsUrl.searchParams.set("events", "1");
       if (snapshot.previewCursor !== undefined) eventsUrl.searchParams.set("after", String(snapshot.previewCursor));
       const language = detectTurnPreviewLanguage(request.headers["accept-language"]);
+      if (requestUrl.searchParams.get("format") === "workspace-json") {
+        const data = turnPreviewDocument(snapshot, (filePath, options) => this.createFileUrl(filePath, undefined, options), language);
+        this.sendWorkspaceJson(response, 200, { ...data, eventsUrl:eventsUrl.href }, request.method === "HEAD", request);
+        return;
+      }
       const html = renderTurnPreviewPage({
         state: snapshot,
         eventsUrl: eventsUrl.toString(),
@@ -693,9 +701,11 @@ export class LocalFileViewerServer {
           const download = new URL(raw); download.searchParams.set("download", "1");
           actions.push({ href: original, label: "查看文件" }, { href: raw.toString(), label: "打开原始文件" }, { href: download.toString(), label: "下载" });
         }
-        this.sendHtml(response, 200, renderViewerPage({ title: path.basename(filePath), filePath,
+        const viewer: ViewerDocument = { title: path.basename(filePath), filePath,
           metadata: ["Git diff", "完整文件", "当前工作区"], actions, document: content, gitDiff: true,
-          scriptPath: `${this.basePath}/assets/viewer.js`.replace(/\/{2,}/gu, "/") }), request.method === "HEAD");
+          scriptPath: `${this.basePath}/assets/viewer.js`.replace(/\/{2,}/gu, "/") };
+        if (requestUrl.searchParams.get("format") === "workspace-json") this.sendWorkspaceJson(response, 200, viewer, request.method === "HEAD", request);
+        else this.sendHtml(response, 200, renderViewerPage(viewer), request.method === "HEAD");
         return;
       }
     }
@@ -737,10 +747,14 @@ export class LocalFileViewerServer {
       return;
     }
 
-    const html = stat.isDirectory()
+    const viewer = stat.isDirectory()
       ? this.renderDirectoryViewer(filePath, stat, parseDirectoryPage(requestUrl.searchParams.get("page")))
       : await this.renderViewer(filePath, stat, line);
-    this.sendHtml(response, 200, html, request.method === "HEAD");
+    if (requestUrl.searchParams.get("format") === "workspace-json") {
+      this.sendWorkspaceJson(response, 200, viewer, request.method === "HEAD", request);
+      return;
+    }
+    this.sendHtml(response, 200, renderViewerPage(viewer), request.method === "HEAD");
   }
 
   private verifyLegacyToken(token: string, signature: string): string | undefined {
@@ -812,7 +826,7 @@ export class LocalFileViewerServer {
       .toString("base64url");
   }
 
-  private async renderViewer(filePath: string, stat: fs.Stats, line: number): Promise<string> {
+  private async renderViewer(filePath: string, stat: fs.Stats, line: number): Promise<ViewerDocument> {
     const fileName = path.basename(filePath);
     const rawUrl = new URL(this.createFileUrl(filePath)!);
     rawUrl.hash = "";
@@ -825,7 +839,7 @@ export class LocalFileViewerServer {
     if (line > 1) eventsUrl.searchParams.set("line", String(line));
     const snapshot = await this.renderFileSnapshot(filePath, stat, line);
 
-    return renderViewerPage({
+    return ({
       title: fileName,
       filePath,
       metadata: snapshot.metadata,
@@ -1130,9 +1144,9 @@ export class LocalFileViewerServer {
     sendWorkspaceText(response, body, headOnly);
   }
 
-  async serveTaskDirectory(request: IncomingMessage, response: ServerResponse, url: URL, root: string, base: URL): Promise<void> {
+  async serveTaskDirectory(request: IncomingMessage, response: ServerResponse, url: URL, root: string, base: URL, project?: string): Promise<void> {
     try {
-      await this.handleWorkspace(request, response, url, root, base);
+      await this.handleWorkspace(request, response, url, root, base, project);
     } catch (error) {
       if (response.headersSent) throw error;
       const status = this.workspaceErrorStatus(error);
@@ -1147,7 +1161,7 @@ export class LocalFileViewerServer {
     return code === "ENOENT" || code === "ENOTDIR" ? 404 : code === "EACCES" || code === "EPERM" ? 403 : 500;
   }
 
-  private async handleWorkspace(request: IncomingMessage, response: ServerResponse, url: URL, root: string, scopedBase?: URL): Promise<void> {
+  private async handleWorkspace(request: IncomingMessage, response: ServerResponse, url: URL, root: string, scopedBase?: URL, project?: string): Promise<void> {
     if (!fs.statSync(resolveWorkspacePath(root)).isDirectory()) throw new WorkspaceError("目录已不可用。", 404);
     const headOnly = request.method === "HEAD";
     const published = new URL(this.address!.publicBaseUrl);
@@ -1409,8 +1423,18 @@ export class LocalFileViewerServer {
     const stat = fs.statSync(file);
     if (!stat.isFile()) throw new WorkspaceError("这不是普通文件，未读取内容。");
     if (api === "raw" || api === "render-html") {
+      const assetRoot = scopedBase ? project : root;
+      if (api === "render-html" && parsed.data.htmlAsset) {
+        if (!parsed.data.htmlKind || !HTML_EXTENSIONS.has(path.extname(file).toLowerCase()) ||
+            classifyFileContent(file, stat.size).kind !== "text") throw new WorkspaceError("HTML 资源参数无效。");
+        const assets = await HtmlAssets.forDocument(file, assetRoot);
+        const data = await assets.url(parsed.data.htmlAsset, file, parsed.data.htmlKind);
+        if (!data) throw new WorkspaceError("无法加载此 HTML 资源。", 404);
+        this.sendWorkspaceJson(response, 200, { data }, headOnly, request);
+        return;
+      }
       this.serveRawFile(request, response, file, stat, api === "raw" && url.searchParams.get("download") === "1",
-        api === "render-html" ? "workspace" : undefined);
+        api === "render-html" ? "workspace" : undefined, assetRoot);
       return;
     }
     const classification = classifyFileContent(file, stat.size);
@@ -1550,7 +1574,7 @@ export class LocalFileViewerServer {
     return { kind: "markdown", context: "file", text: value, page, notices, references: { link: attributes("link"), image: attributes("image") } };
   }
 
-  private renderDirectoryViewer(directory: string, stat: fs.Stats, requestedPage: number): string {
+  private renderDirectoryViewer(directory: string, stat: fs.Stats, requestedPage: number): ViewerDocument {
     const entries = fs.readdirSync(directory, { withFileTypes: true })
       .flatMap((entry): DirectoryViewerEntry[] => {
         const entryPath = path.join(directory, entry.name);
@@ -1578,7 +1602,7 @@ export class LocalFileViewerServer {
       entries: visibleEntries.map(entry => ({name: entry.name, kind: entry.kind, url: this.createFileUrl(entry.path)!,
         detail: (entry.kind === "directory" ? "" : formatFileSize(entry.stat.size) + " · ") + entry.stat.mtime.toLocaleString()})) };
     const title = path.basename(directory) || directory;
-    return renderViewerPage({
+    return ({
       title,
       filePath: directory,
       metadata: [`${entries.length} 项`, stat.mtime.toLocaleString()],
@@ -1595,6 +1619,7 @@ export class LocalFileViewerServer {
     stat: fs.Stats,
     download: boolean,
     renderHtml?: "standalone" | "workspace",
+    project?: string,
   ): void {
     const extension = path.extname(filePath).toLowerCase();
     const classification = classifyFileContent(filePath, stat.size);
@@ -1608,13 +1633,13 @@ export class LocalFileViewerServer {
     setSecurityHeaders(response);
     if (renderHtml) {
       // A response-level sandbox also isolates this document when opened outside the viewer iframe.
-      response.setHeader("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
+      response.setHeader("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
     } else {
       // Raw HTML/SVG/XML must not gain the shared origin's storage or execution privileges.
       response.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
     }
-    if (renderHtml === "workspace" && classification.kind === "text") {
-      serveWorkspaceHtml(request, response, filePath, classification.encoding);
+    if (renderHtml && classification.kind === "text") {
+      serveWorkspaceHtml(request, response, filePath, classification.encoding, renderHtml === "workspace", project);
       return;
     }
     this.streamFile(request, response, filePath, stat.size, contentType, path.basename(filePath), download);

@@ -1,8 +1,11 @@
+import {platform} from '../web/platform/PlatformServices.js';
+import { bindDesktop, displayTarget, desktopActivity, desktopRecent } from "../web/client/ExecutionTargets.js";
 import { Bot, createElement, ListChevronsDownUp, ListChevronsUpDown, LockOpen } from "lucide";
 import { richHtml } from "../web/rendering/rich-content.js";
 import { highlightRecordedPatch } from "../src/rendering/Diff.js";
 import { workspaceClient } from "../web/client/WorkspaceClient.js";
-import { readSearchEvents, taskSearchFilters } from "./workspace-search.js";
+import {TaskClient} from '../web/client/TaskClient.js';
+import { taskSearchFilters } from "./workspace-search.js";
 import { connectionError } from '../web/protocol/ProtocolError.js';
 import { workspaceLoginUrl } from '../web/client/WorkspaceLogin.js';
 import { reconnectDelay, retryAfterMs } from '../src/protocol/RetryPolicy.js';
@@ -536,7 +539,7 @@ import { measureSwitch } from "./workspace-performance.js";
   };
   class SessionWorkspace {
     constructor(app, base) {
-      this.app = app; this.base = base;
+      this.app = app; this.base = base; this.tasksApi = new TaskClient(workspaceClient,base);
       // Keep the pre-rename storage namespace, including IndexedDB attachments in open tabs.
       this.storageBase = base.replace(/\/workspace$/u,'/workspace-app');
       this.suggestions = new DraftSuggestions(this);
@@ -566,7 +569,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.outputReveal = new WorkspaceOutputReveal();
       this.syncChatImageDpr();
       window.addEventListener('resize',this.syncChatImageDpr);
-      this.newDraftKey = 'agentbot-workspace-new-draft:'+this.storageBase;
+      this.newDraftKey = 'agentbot-workspace-new-draft:'+(platform.drafts ? 'desktop' : this.storageBase);
       const savedDraft = read(this.newDraftKey,null,'sessionStorage');
       this.parkedDrafts = new Map();
       this.draftAttachmentPreviews = new Map();
@@ -609,27 +612,13 @@ import { measureSwitch } from "./workspace-performance.js";
       window.addEventListener('offline',this.offline); window.addEventListener('online',this.online);
     }
     async fetch(route, options = {}) {
-      const {params,body,signal,onResults} = options, url = new URL(this.base+route,window.location.href);
-      for (const [name,value] of Object.entries(params || {})) if (value !== undefined) url.searchParams.set(name,value);
+      const {body,signal} = options;
       const timeoutMs = options.timeout ?? (body?.images?.length || body?.files?.length ? WORKSPACE_UPLOAD_TIMEOUT_MS : 15_000);
       const controller = new AbortController(), timeout = timeoutMs === 0 ? undefined :
         setTimeout(() => controller.abort(new DOMException('工作台请求超时','TimeoutError')), timeoutMs);
       const abort = () => controller.abort(); if (signal?.aborted) abort(); else signal?.addEventListener('abort',abort,{once:true});
       try {
-        const init = {cache:'no-store',credentials:'same-origin',signal:controller.signal,
-          ...(body === undefined ? {} : {method:'POST',headers:{'content-type':'application/json','x-workspace-csrf':this.csrf || ''},body:JSON.stringify(body)})};
-        if (options.upload) init.onUploadProgress = options.upload.track(init.body,(body.attachments ?? body).files);
-        let response,data;
-        if (onResults) {
-          url.searchParams.set('stream','1');
-          response = await workspaceClient.fetch(url,init);
-          if (response.ok && response.headers?.get('content-type')?.includes('application/x-ndjson')) {
-            data = await readSearchEvents(response,controller.signal,event => {
-              if (event.type === 'results') onResults(event.data);
-            });
-            controller.signal.throwIfAborted();
-          } else data = await response.json();
-        } else ({response,data} = await workspaceClient.readJson(url,init,options.onHeaders));
+        const {response,data} = await this.tasksApi.request(route,options,controller.signal,this.csrf);
         const reloading = (route === '/session' || response.status === 401)
           && this.app.reloadWorkspaceIfUpdated(response.headers?.get('X-AgentBot-Workspace-Revision'),response.headers?.get('X-AgentBot-Workspace-Instance'));
         if (!response.ok) {
@@ -760,6 +749,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.serverStashes = serverStashes;
       this.fileManager = fileManager;
       this.quota ??= new window.AgentBotWorkspaceQuota(this);
+      bindDesktop(this);
       this.renderSidebar(); this.renderChat(Boolean(this.app.taskFromUrl(window.location.href))); this.connect();
       this.pet?.dispose();
       this.pet = new window.AgentBotWorkspacePet(this,read,save);
@@ -888,9 +878,7 @@ import { measureSwitch } from "./workspace-performance.js";
       this.stream = undefined;
       this.suspended = document.hidden && this.app.conserveData();
       if (this.suspended || this.disposed) return;
-      const url = new URL(this.base+'/events',window.location.href); url.searchParams.set('page',this.page);
-      url.searchParams.set('delta','1');
-      const stream = this.stream = workspaceClient.events(url,{status:true});
+      const stream = this.stream = this.tasksApi.subscribe(this.page);
       let baseline;
       const watch = () => {
         if (this.stream !== stream || !this.csrf) return;
@@ -911,7 +899,9 @@ import { measureSwitch } from "./workspace-performance.js";
       };
       watch(); stream.addEventListener('heartbeat',watch); stream.addEventListener('open',watch);
       const refreshLogin = () => {
-        if (this.stream === stream) void this.app.accountMenu?.localLogin?.refresh();
+        if (this.stream !== stream) return;
+        if (platform.refreshAccount) void platform.refreshAccount().catch(() => {});
+        else void this.app.accountMenu?.localLogin?.refresh();
       };
       stream.addEventListener('device-login',refreshLogin);
       stream.addEventListener('display-settings',event => {
@@ -969,6 +959,7 @@ import { measureSwitch } from "./workspace-performance.js";
         if (this.stream !== stream || !this.csrf) return;
         let activity;
         try { activity = JSON.parse(event.data); } catch { return; }
+        desktopActivity(this,activity);
         this.pet?.activity(activity);
         if (activity.type === 'turn_completed') this.suggestions.completed(activity.id,activity.turnId);
         if (activity.type === 'turn_started') {
@@ -1104,6 +1095,7 @@ import { measureSwitch } from "./workspace-performance.js";
       bar.append(heading,filter,create);
       inputBox.append(field,filters.scopes,resume);
       controls.append(bar,inputBox);
+      if (this.desktop) controls.append(this.desktop.targets);
       this.left.replaceChildren(controls,results,this.taskActionError,this.listNote,this.groupList);
     }
     applyTaskListSettings(settings) {
@@ -1794,12 +1786,13 @@ import { measureSwitch } from "./workspace-performance.js";
       if (this.newDraft && !this.newDraft.ephemeral) drafts.push(this.newDraft);
       if (drafts.length) {
         this.newDraftSaved = save(this.newDraftKey,{active:(this.newDraft ?? this.resumeNewDraft)?.id,
-          drafts:drafts.map(({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,context,thinking,permissions,creationTitle,directoryPrompt,filesCollapsed}) =>
-            ({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,context,thinking,permissions,creationTitle,directoryPrompt,filesCollapsed}))},'sessionStorage');
+          drafts:drafts.map(({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,context,thinking,permissions,creationTitle,directoryPrompt,filesCollapsed,transferred,createdId}) =>
+            ({id,request,text,sourceTask,directory,additionalDirectories,agent,provider,model,context,thinking,permissions,creationTitle,directoryPrompt,filesCollapsed,transferred,createdId}))},'sessionStorage');
       } else if (this.newDraftSaved) {
         this.newDraftSaved = false;
         save(this.newDraftKey,null,'sessionStorage');
       }
+      platform.drafts?.changed();
     }
     hideWelcome() {
       if (this.welcome) this.pet?.setHome(null,Boolean(this.newDraft?.sending));
@@ -1889,6 +1882,7 @@ import { measureSwitch } from "./workspace-performance.js";
         const cancel = button('取消草稿',() => this.leaveDraft(true),'session-quiet'); cancel.disabled = project.disabled;
         this.draftTools.append(group,temporary,cancel);
       }
+      displayTarget(this,draft);
       this.renderChatHeader(); this.updateComposer();
     }
     openDraftProject(draft) {
@@ -2083,6 +2077,7 @@ import { measureSwitch } from "./workspace-performance.js";
       return items;
     }
     renderRecentTaskRows(items,hasMore) {
+      desktopRecent(items);
       const view = this.recentView;
       if (this.taskRename?.view === view && this.taskRename.row.isConnected) return;
       const signature = JSON.stringify([items,hasMore]);
@@ -6228,7 +6223,10 @@ import { measureSwitch } from "./workspace-performance.js";
     draft(id) { return this.drafts.get(id) ?? read('agentbot-workspace-draft:'+id,'','sessionStorage'); }
     setDraft(id,text) {
       this.drafts.set(id,text);
-      if (!temporaryTask(id)) save('agentbot-workspace-draft:'+id,text,'sessionStorage');
+      if (!temporaryTask(id)) {
+        save('agentbot-workspace-draft:'+id,text,'sessionStorage');
+        platform.drafts?.changed();
+      }
       this.updateTaskSubtitle(id);
     }
     refreshStashes() {
@@ -6956,8 +6954,11 @@ import { measureSwitch } from "./workspace-performance.js";
       this.updateComposer(); this.updateOutbox(task); this.input.focus();
     }
     async submitDraft(draft,prompt) {
+      if (draft.sending || this.newDraft !== draft) return;
       const origin = this.sendOrigin(false);
       const grant = this.csrf, images = this.images(draft.id), text = prompt.trim();
+      const request = draft.request, snapshot = {...draft};
+      if (draft.transferred && !confirm('将这条消息发送到 '+platform.context.target.name+' · '+platform.context.target.detail+'？')) return;
       const message = {payload:{request:draft.request,action:'send',text},images,agent:draft.agent,startedAt:Date.now()};
       if (images.some(isFileAttachment)) message.upload = new FileUpload();
       const submission = draft.sending = {message,label:'正在创建任务'};
@@ -6971,18 +6972,30 @@ import { measureSwitch } from "./workspace-performance.js";
         // Reuse the original request when retrying a draft created by an older page.
         const directoryPrompt = draft.ephemeral || draft.directory || draft.creationTitle !== undefined
           ? undefined : (draft.directoryPrompt ??= attachmentPrompt(text,images).slice(0,200));
-        const result = await this.fetch('/tasks',{body:{request:draft.request,title:draft.creationTitle,directoryPrompt,
+        const creation = {request,title:snapshot.creationTitle,directoryPrompt,
           stashIds:this.serverStashes ? this.stashes.get(draft.id)?.filter(entry => entry.saved).map(entry => entry.id) : undefined,
-          ...(draft.ephemeral ? {ephemeral:true} : {}),
-          sourceTask:draft.sourceTask,agent:draft.agent,directory:draft.directory,additionalDirectories:draft.additionalDirectories,
-          provider:draft.provider,model:draft.model,context:draft.context,thinking:draft.thinking,permissions:draft.permissions},timeout:60_000});
+          ...(snapshot.ephemeral ? {ephemeral:true} : {}),
+          sourceTask:snapshot.sourceTask,agent:snapshot.agent,directory:snapshot.directory,additionalDirectories:snapshot.additionalDirectories,
+          provider:snapshot.provider,model:snapshot.model,context:snapshot.context,thinking:snapshot.thinking,permissions:snapshot.permissions};
+        let result;
+        try {
+          result = snapshot.createdId ? {id:snapshot.createdId} : await this.fetch('/tasks',{body:creation,timeout:60_000});
+        } catch (error) {
+          if (this.csrf !== grant || error.status >= 400 && error.status < 500 && error.status !== 408) throw error;
+          if (!workspaceClient.capabilityIssue('task-creation-query')) {
+            result = await this.fetch('/task-creation',{params:{request,ephemeral:snapshot.ephemeral?1:0}}).catch(()=>undefined);
+          }
+          if (!result?.id) throw new Error('暂未确认任务创建结果，请检查当前设备任务列表后再重试。');
+        }
+        draft.createdId = result.id;
+        this.saveNewTaskDraft();
         await this.restoreDraftFiles(result.id);
         if (this.csrf !== grant) return;
         message.payload.task = result.id; message.encoded = encoded;
         submission.label = '正在发送';
         if (this.newDraft === draft) this.updateDraftView();
         const messages = this.messages(result.id);
-        messages.set(draft.request,message); this.outboxes.set(result.id,messages);
+        messages.set(request,message); this.outboxes.set(result.id,messages);
         this.imageDrafts.delete(draft.id);
         const stashes = this.stashes.get(draft.id);
         if (stashes) {

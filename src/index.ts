@@ -1,5 +1,7 @@
 import { TurnStateService } from "./application/TurnStateService.js";
 import type { ConnectorLifecycle } from "./application/ConnectorLifecycle.js";
+import {profileVault} from "./connection/ProfileVault.js";
+import {Cloud as ProfileCloud} from "./connection/ProfileCloud.js";
 import { DeviceConnection } from "./connection/DeviceConnection.js";
 import { cloudServerOrigin } from "./config/connection.js";
 import { DeviceCredentialStore } from "./connection/DeviceCredentialStore.js";
@@ -11,6 +13,7 @@ import { TerminalServer } from "./terminal/TerminalServer.js";
 import { sendTerminalAuthorization } from "./terminal/TerminalCards.js";
 import { ShellCommandJobManager } from "./shell/ShellCommandJobManager.js";
 import { LocalControlServer } from "./cli/LocalControlServer.js";
+import { publishDesktopAccess } from "./cli/DesktopAccess.js";
 import { controlEndpoint, type ControlRequest, type ControlResponse } from "./cli/controlProtocol.js";
 import { readPackageVersion } from "./cli/packageVersion.js";
 import { loadConfig } from "./config/loadConfig.js";
@@ -181,6 +184,8 @@ let consoleConnector: ConsoleConnector | undefined;
 let startupNotifier: StartupNotifier | undefined;
 let safeRestartNotifier: SafeRestartNotifier | undefined;
 let taskScheduler: TaskScheduler | undefined;
+let desktopAccess: ReturnType<typeof publishDesktopAccess> | undefined;
+let lan: import("./lan/LanService.js").LanService | undefined;
 let controlServer: LocalControlServer | undefined;
 let serverReady = false;
 let localReady = false;
@@ -432,6 +437,10 @@ async function startWorkspace(): Promise<void> {
     deviceConnection = new DeviceConnection({ credentials, profileId: profileOwner(), ...localFileViewer.connectionEndpoint(),
       registry: localFileViewer.remoteRequests, development: config.connection?.development, server: config.connection?.server,
       deviceName: () => settings.workspace.deviceName,
+      onLogout: async origin => {
+        const client=new ProfileCloud(origin,profileVault(agentBotHome(),origin),()=>{});
+        if(client.signedIn)await client.logout().catch(error=>logger.warn({error},"Profile session revocation was not confirmed by Cloud."));
+      },
       onStatus: status => logger.info({ status }, "Cloud device connection changed."),
       onError: error => logger.warn({ error }, "Cloud device connection failed.") });
   }
@@ -482,6 +491,11 @@ async function startWorkspace(): Promise<void> {
 async function enableWorkspace(): Promise<void> {
   if (!localFileViewer || !workspaceSessions || shuttingDown) return;
   localFileViewer.enableWorkspaceApp(workspaceSessions.start());
+  const {LanService}=await import("./lan/LanService.js");
+  const {isLoopbackHost,allowsRemoteWorkspaceClients}=await import("./local-files/WorkspaceOrigin.js");
+  const unsafeDirect=!isLoopbackHost(config.fileViewer.host)&&allowsRemoteWorkspaceClients(config.fileViewer.directAccess?.allowFrom??["0.0.0.0/0"]);
+  lan=new LanService(agentBotHome(),{...localFileViewer.connectionEndpoint(),registry:localFileViewer.remoteRequests,profileId:profileOwner()},unsafeDirect,{onError:error=>logger.warn({error},"LAN certificate renewal failed.")});
+  try{await lan.restore();}catch(error){logger.warn({error},"LAN access disabled. Check lan.yaml and HTTPS credentials.");}
   if (recoveryPlan?.workspace) {
     const check = localFileViewer.verifyWorkspacePage();
     if (recoveryPlan.workspace.online || recoveryPlan.feishuAppId) {
@@ -514,6 +528,8 @@ const startControlServer = async (): Promise<void> => {
     handleControlRequest,
   );
   await controlServer.start();
+  try { desktopAccess = publishDesktopAccess(agentBotHome(), controlEndpoint(config.storage.sqlitePath), profileOwner(),cloudServerOrigin(config.connection?.server, config.connection?.development)); }
+  catch (error) { logger.warn({ error }, "Desktop discovery unavailable."); }
   logger.info({ endpoint: controlEndpoint(config.storage.sqlitePath) }, "Local Agent Bot control endpoint started.");
 };
 
@@ -829,6 +845,15 @@ async function handleControlRequest(request: ControlRequest): Promise<ControlRes
     return { ok: false, message: startupError ?? "Agent Bot 尚未完成启动，请稍后再试。" };
   }
   switch (request.action) {
+    case "lan": {
+      if (shuttingDown || !desktopAccess?.accepts(request.proof) || !lan) return { ok:false, message:"LAN control unavailable." };
+      return {ok:true,data:await lan.control(request.command)};
+    }
+    case "desktop_connect": {
+      if (shuttingDown || !desktopAccess?.accepts(request.proof)) return { ok:false, message:"Desktop access denied." };
+      const data = workspaceSessions?.issueDesktopGrant();
+      return data ? { ok:true, data } : { ok:false, message:"本机工作台未开启或不允许回环访问。" };
+    }
     case "health": {
       const state = feishuLifecycle?.status === "failed" ? "failed" :
         feishuConnector?.getConnectionStatus()?.state ?? feishuLifecycle?.status ?? (feishuConnector ? "connecting" : "disabled");
@@ -845,6 +870,7 @@ async function handleControlRequest(request: ControlRequest): Promise<ControlRes
           startupError,
           signedIn: deviceConnection?.loginState.signedIn === true,
           workspaceStarting,
+          desktopAccess: 1,
           workspace: workspaceAccess(),
           feishu: { enabled: !!feishuConnector, state },
           pid: process.pid,
@@ -1055,8 +1081,11 @@ async function shutdown(
     delay(5_000),
   ]);
   await terminalServer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close terminals."));
+  await lan?.close();
   await deviceConnection?.close();
   runtimes.close();
+  try { desktopAccess?.dispose(); }
+  catch (error) { logger.warn({ error }, "Failed to clear desktop discovery."); }
   await controlServer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close local control endpoint."));
   await localFileViewer?.close().catch((error: unknown) => logger.warn({ error }, "Failed to close local file viewer."));
   temporaryWorkspace?.store.close();

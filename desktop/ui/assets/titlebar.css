@@ -1,0 +1,700 @@
+/* Only the locally bundled desktop entry and the device launcher load this sheet. */
+.desktop-browser-slot {
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+:root[data-desktop] {
+  --dt-bg: var(--surface-header, light-dark(#f6f8fa, #232428));
+  --dt-fg: var(--text, light-dark(#1f2328, #d0d3d8));
+  --dt-muted: var(--muted, light-dark(#656d76, #9699a3));
+  --dt-hover: color-mix(in srgb, var(--dt-fg) 9%, transparent);
+  --dt-active: var(--session-selection, light-dark(#e8f1fe, #303843));
+  --dt-accent: var(--accent, light-dark(#0969da, #a9c9ee));
+  --dt-popup: light-dark(#fff, #292a2e);
+  --dt-shadow: 0 12px 32px #0003, 0 2px 8px #0001;
+}
+body:has(> .dt-bar) {
+  padding-top: 44px;
+  box-sizing: border-box;
+}
+body > .dt-bar {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 50;
+}
+body:has(> .dt-bar) .workspace-startup {
+  padding-top: 44px;
+}
+.session-welcome-art:not([data-alive]) img:not([src]) {
+  content: url("/assets/kaka.svg");
+}
+:root[data-desktop] .dt-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  height: 44px;
+  min-height: 44px;
+  width: 100%;
+  padding: 0 0 0 9px;
+  margin: 0;
+  align-items: center;
+  gap: 0 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--dt-bg);
+  color: var(--dt-fg);
+  font:
+    13px/1.5 system-ui,
+    sans-serif;
+  user-select: none;
+  app-region: drag;
+}
+:root[data-desktop] .dt-bar:has(.dt-heading) {
+  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
+}
+.dt-bar :is(button, input, select, a, .dt-extras, .dt-tools, .dt-buttons),
+.dt-menu,
+.dt-help {
+  app-region: no-drag;
+}
+.dt-start,
+.dt-end,
+.dt-tools,
+.dt-buttons,
+.dt-menu-brand {
+  display: flex;
+  align-items: center;
+}
+.dt-start,
+.dt-end,
+.dt-tools {
+  gap: 2px;
+}
+.dt-start {
+  grid-area: 1 / 1;
+  justify-self: start;
+  min-width: 0;
+  max-width: 100%;
+}
+.dt-end {
+  grid-area: 1 / -2;
+  justify-self: end;
+  z-index: 10;
+  background: var(--dt-bg);
+}
+.dt-start .pet-sill-slot {
+  container: desktop-sill / inline-size;
+  flex: 0 1 auto;
+  width: 292px;
+  min-width: 0;
+  margin: 0 16px 0 9px;
+}
+.dt-start .pet-sill {
+  max-width: 100%;
+  padding-right: 0;
+}
+.dt-start .pet-sill span:last-child {
+  min-width: 0;
+}
+@container desktop-sill (width < 210px) {
+  .dt-start .pet-sill span:last-child {
+    display: none;
+  }
+}
+@container desktop-sill (width < 135px) {
+  .dt-start .pet-sill {
+    width: 68px;
+    height: 34px;
+    padding-left: 30px;
+    overflow: hidden;
+  }
+  .dt-start .pet-sill svg {
+    width: 90px;
+    height: 34px;
+  }
+}
+.dt-divider {
+  height: 17px;
+  width: 1px;
+  flex: none;
+  background: var(--line);
+  margin: 0 6px;
+}
+.dt-bar .dt-button svg,
+.dt-item svg,
+.dt-help svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+:root[data-desktop] .dt-bar :is(.dt-button, .toggle-sidebar, .open-command-palette, .toggle-theme, .toggle-files),
+.dt-menu .dt-item,
+.dt-help .dt-button {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  width: 31px;
+  min-height: 0;
+  min-width: 0;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  font: inherit;
+  color: var(--dt-fg);
+}
+:root[data-desktop] .dt-bar button:is(:hover, :focus-visible):enabled,
+.dt-help .dt-button:hover {
+  background: var(--dt-hover);
+  color: var(--dt-fg);
+}
+:root[data-desktop] .dt-bar :is(button[aria-pressed="true"], .dt-button[aria-expanded="true"]) {
+  color: var(--dt-accent);
+}
+:root[data-desktop] .dt-bar .dt-main[aria-expanded="true"] {
+  background: var(--dt-active);
+}
+.dt-bar button:disabled,
+.dt-item:disabled {
+  opacity: 0.38;
+  cursor: default !important;
+}
+.dt-bar button svg {
+  pointer-events: none;
+}
+:root[data-desktop] .dt-start :is(.dt-back, .dt-forward) {
+  width: 27px;
+}
+.dt-heading {
+  grid-area: 1 / 2;
+  min-width: 0;
+  max-width: 45vw;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dt-help kbd {
+  font:
+    11px/1.5 system-ui,
+    sans-serif;
+  letter-spacing: 0.15px;
+  white-space: nowrap;
+  color: var(--dt-muted);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 5px;
+  margin-left: auto;
+}
+.dt-bar [data-tool] {
+  touch-action: none;
+  user-select: none;
+  flex: none;
+}
+.dt-bar .dt-dragging {
+  opacity: 0.3;
+}
+.dt-bar .dt-before {
+  box-shadow: -2px 0 var(--dt-accent);
+}
+.dt-bar .dt-after {
+  box-shadow: 2px 0 var(--dt-accent);
+}
+.dt-bar .dt-drop {
+  outline: 1px dashed color-mix(in srgb, var(--dt-accent) 48%, transparent);
+  outline-offset: 1px;
+}
+.dt-tools {
+  border-radius: 7px;
+  min-height: 30px;
+  min-width: 6px;
+}
+:root[data-toolbar-drag] .dt-tools:empty {
+  min-width: 28px;
+  background: var(--dt-active);
+}
+:root[data-toolbar-drag] .dt-bar {
+  app-region: no-drag;
+  cursor: grabbing;
+}
+.dt-ghost:popover-open {
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: 34px;
+  height: 34px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  color: var(--dt-fg);
+  background: var(--dt-popup);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: var(--dt-shadow);
+}
+.dt-ghost button {
+  background: none;
+  border: 0;
+  color: inherit;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  width: 28px;
+  height: 28px;
+}
+.dt-ghost svg,
+.dt-tools .pet-effect-button svg {
+  width: 19px;
+  height: 19px;
+}
+.dt-ghost .dt-button svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.dt-empty {
+  color: var(--dt-muted);
+  font-size: 12px;
+  padding: 7px 12px;
+}
+.dt-empty[hidden] {
+  display: none;
+}
+:root[data-desktop] .dt-bar .dt-tools [data-tool]:not([hidden]) {
+  width: 31px;
+  height: 30px;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  background-color: transparent;
+  border-radius: 6px;
+  cursor: pointer;
+}
+:root[data-desktop] .dt-bar .dt-tools [data-tool]:hover {
+  background: var(--dt-hover);
+}
+:root[data-desktop] .dt-bar .dt-status[aria-expanded="true"] {
+  background: var(--dt-active);
+}
+.dt-tools .pet-effect-button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+.dt-bar .dt-tools [data-tool][hidden] {
+  display: none !important;
+}
+:root[data-desktop] .dt-bar .dt-end .dt-account {
+  width: 70px;
+  height: 28px;
+  margin: 0 6px;
+  gap: 5px;
+  border-radius: 8px;
+  background: light-dark(#1766c3, #a9ceff);
+  color: light-dark(#fff, #102c50);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.dt-account:not([data-mode]) {
+  visibility: hidden;
+}
+.dt-end .dt-account svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.9;
+}
+:root[data-desktop] .dt-bar .dt-end .dt-account:is(:hover, :focus-visible):enabled {
+  background: light-dark(#1156aa, #c1dcff);
+  color: light-dark(#fff, #102c50);
+}
+:root[data-desktop] .dt-bar .dt-end .dt-account:focus-visible {
+  outline: 2px solid var(--dt-accent);
+  outline-offset: 2px;
+}
+:root[data-desktop] .dt-bar .dt-end .dt-account[data-mode="signed-in"] {
+  width: 28px;
+  border-radius: 50%;
+  background: light-dark(#dcecff, #334c68);
+  color: light-dark(#125da8, #c5e1ff);
+}
+:root[data-desktop]
+  .dt-bar
+  .dt-end
+  .dt-account[data-mode="signed-in"]:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  box-shadow: 0 0 0 1.5px var(--dt-accent);
+}
+.dt-account[data-mode="signed-in"] .workspace-icon {
+  width: 26px;
+  height: 26px;
+  overflow: hidden;
+  background: transparent;
+  font-weight: 600;
+}
+.dt-account[data-mode="signed-in"] .workspace-icon[hidden] {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .dt-account:is([data-mode="cancel"], [data-mode="waiting"]) svg {
+    animation: dt-wait 1s linear infinite;
+  }
+  @keyframes dt-wait {
+    to {
+      transform: rotate(1turn);
+    }
+  }
+}
+.dt-buttons {
+  margin-left: 4px;
+}
+.dt-buttons:not(:empty)::before {
+  content: "";
+  width: 1px;
+  height: 17px;
+  background: var(--line);
+  margin-right: 5px;
+}
+:root[data-desktop] .dt-buttons .dt-button {
+  height: 43px;
+  width: 44px;
+  border-radius: 0;
+}
+.dt-buttons .dt-button svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.8;
+}
+.dt-buttons .dt-close svg {
+  width: 19px;
+  height: 19px;
+  stroke-width: 1.45;
+}
+:root[data-desktop] .dt-buttons .dt-close:hover {
+  background: #d53843;
+  color: white;
+}
+:root[data-desktop="linux"] .dt-buttons {
+  gap: 6px;
+  margin-right: 9px;
+}
+:root[data-desktop="linux"] .dt-buttons .dt-button {
+  width: 25px;
+  height: 25px;
+  border-radius: 50%;
+  background-color: var(--dt-hover);
+}
+:root[data-desktop="linux"] .dt-buttons .dt-button:hover:not(.dt-close) {
+  background: var(--line);
+}
+:root[data-desktop="darwin"] .dt-bar {
+  padding-right: 8px;
+}
+:root[data-desktop="darwin"]:not([data-native-fullscreen]) .dt-bar {
+  padding-left: 83px;
+}
+.dt-menu,
+.dt-notice,
+.dt-extras,
+.dt-help {
+  color: var(--dt-fg);
+  border: 1px solid var(--line);
+  background: var(--dt-popup);
+  border-radius: 12px;
+  box-shadow: var(--dt-shadow);
+  font:
+    13px/1.5 system-ui,
+    sans-serif;
+  user-select: none;
+}
+.dt-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 6px;
+  width: min(256px, calc(100vw - 12px));
+  max-height: calc(100dvh - 12px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.dt-menu hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 5px;
+}
+.dt-menu-brand {
+  gap: 8px;
+  padding: 6px 10px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.dt-menu-brand img {
+  width: 21px;
+  height: 21px;
+}
+.dt-menu .dt-item {
+  height: 34px;
+  padding: 0 10px;
+  width: 100%;
+  justify-content: flex-start;
+  gap: 10px;
+  text-align: left;
+}
+.dt-item span {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.dt-item svg {
+  width: 16px;
+  height: 16px;
+  color: var(--dt-muted);
+}
+.dt-item kbd {
+  font:
+    12px system-ui,
+    sans-serif;
+  white-space: nowrap;
+  color: var(--dt-muted);
+}
+.dt-item[aria-checked="true"] svg:last-child {
+  color: var(--dt-accent);
+}
+.dt-menu .dt-item:is(:hover, :focus-visible, [aria-expanded="true"]):enabled {
+  background: var(--dt-active);
+  outline: none;
+}
+.dt-extras:not(:popover-open) {
+  display: none !important;
+}
+.dt-bar .dt-extras:popover-open {
+  display: flex;
+  position: fixed;
+  inset: 48px 10px auto auto;
+  max-width: calc(100vw - 20px);
+  width: max-content;
+  gap: 4px;
+  margin: 0;
+  padding: 6px;
+  flex-wrap: wrap;
+  overflow: visible;
+  white-space: normal;
+}
+.dt-extras .workspace-nav,
+.dt-extras .toggle-fullscreen {
+  display: none !important;
+}
+:root[data-desktop] .dt-bar .dt-extras [data-tool]:not([hidden]) {
+  width: 34px;
+  height: 34px;
+  min-width: 0;
+  margin: 0;
+  cursor: pointer;
+  border-radius: 7px;
+}
+:root[data-desktop] .dt-bar .dt-extras [data-tool]:hover {
+  background: var(--dt-hover);
+}
+.dt-extras .quota-panel {
+  top: 102px;
+  max-height: calc(100dvh - 110px);
+}
+.dt-notice {
+  position: fixed;
+  inset: auto auto 20px 50%;
+  transform: translateX(-50%);
+  padding: 10px 14px;
+  z-index: 100;
+  max-width: 80vw;
+}
+.dt-help {
+  width: min(380px, 92vw);
+  padding: 18px 22px;
+}
+.dt-help strong {
+  font-size: 15px;
+  display: block;
+  margin: 4px 0 16px;
+}
+.dt-help .dt-dismiss {
+  float: right;
+}
+.dt-help div {
+  display: flex;
+  padding: 6px 0;
+}
+.dt-help p {
+  color: var(--dt-muted);
+  margin: 14px 0 0;
+}
+.dt-help::backdrop {
+  background: #0004;
+}
+.dt-exit {
+  box-sizing: border-box;
+  width: min(418px, calc(100vw - 32px));
+  padding: 22px;
+  color: var(--dt-fg);
+  background: var(--dt-popup);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow:
+    0 15px 55px #0003,
+    0 2px 8px #0001;
+  font:
+    14px/1.6 system-ui,
+    sans-serif;
+  app-region: no-drag;
+}
+.dt-exit[open] {
+  display: grid;
+  grid-template-columns: 38px 1fr;
+  gap: 20px 14px;
+}
+.dt-exit::backdrop {
+  background: light-dark(#16233642, #0007);
+}
+.dt-exit-icon {
+  display: grid;
+  place-items: center;
+  height: 38px;
+  border-radius: 11px;
+  color: light-dark(#9a5204, #ffbe6a);
+  background: light-dark(#fff2db, #493421);
+}
+.dt-exit-icon svg {
+  width: 21px;
+  height: 21px;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+.dt-exit h2 {
+  margin: 0 0 6px;
+  font:
+    600 16px/1.5 system-ui,
+    sans-serif;
+}
+.dt-exit p {
+  margin: 0;
+  color: var(--dt-muted);
+}
+.dt-exit-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.dt-exit-actions button {
+  font:
+    500 13px/1.4 system-ui,
+    sans-serif;
+  padding: 7px 15px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dt-fg);
+  cursor: pointer;
+}
+.dt-exit-actions .dt-exit-leave {
+  background: light-dark(#bf3436, #d84c4c);
+  color: white;
+  border-color: transparent;
+}
+.dt-exit-actions .dt-exit-back:hover {
+  background: var(--dt-hover);
+}
+.dt-exit-actions .dt-exit-leave:hover {
+  background: #ae282c;
+}
+.dt-exit-actions button:focus-visible {
+  outline: 2px solid var(--dt-accent);
+  outline-offset: 2px;
+}
+@media (max-width: 1120px) {
+  :root[data-desktop="win32"] .dt-buttons .dt-button {
+    width: 39px;
+  }
+  :root[data-desktop] .dt-bar .dt-end .dt-account:not([data-mode="signed-in"]) {
+    width: 59px;
+    margin: 0 4px;
+    gap: 3px;
+  }
+}
+@media (max-width: 1030px) {
+  :root[data-desktop="win32"] .dt-buttons .dt-button {
+    width: 33px;
+  }
+}
+@media (max-width: 950px) {
+  .dt-start .pet-sill-slot {
+    width: 68px;
+    margin: 0 8px;
+  }
+  :root[data-desktop] .dt-start :is(.dt-back, .dt-forward) {
+    display: none !important;
+  }
+  .dt-end,
+  .dt-tools {
+    gap: 0;
+  }
+  .dt-divider {
+    margin: 0 3px;
+  }
+}
+@media (max-width: 740px) {
+  .dt-start .pet-sill-slot {
+    margin: 0 4px;
+  }
+  :root[data-desktop] .dt-bar {
+    padding-left: 6px;
+  }
+  :root[data-desktop] .dt-bar .dt-end :is(.dt-status, .dt-tools > button) {
+    width: 28px;
+  }
+  :root[data-desktop="win32"] .dt-buttons .dt-button {
+    width: 31px;
+  }
+  .dt-buttons {
+    margin-left: 2px;
+  }
+  .dt-divider {
+    display: none;
+  }
+  :root[data-desktop] .dt-bar .dt-end .dt-account:not([data-mode="signed-in"]) {
+    width: 48px;
+    height: 26px;
+    font-size: 12px;
+  }
+  .dt-account:not([data-mode="signed-in"]) svg {
+    display: none;
+  }
+}
+@media (max-width: 568px) {
+  .dt-start .pet-sill-slot {
+    width: 38px;
+    margin: 0 2px;
+  }
+  .dt-start .pet-sill {
+    padding-left: 0;
+  }
+}

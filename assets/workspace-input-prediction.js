@@ -218,6 +218,7 @@ export class InputPrediction {
 
   update() {
     const s = this.session, input = s.input, task = s.newDraft ?? s.task;
+    if (s.newDraft?.transferred) return this.pause();
     if (this.settings.agent === WORKSPACE_NATIVE_AGENT && workspaceClient.capabilityIssue('draft-responses')) return this.pause();
     if (this.issue || !this.settings.enabled || this.editing || !this.layer || !s.csrf || s.disposed) return;
     if (!s.connected || s.selecting) return this.pause();

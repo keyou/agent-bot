@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { CloudServer } from "../../src/cloud/CloudServer.js";
 import { csrfToken } from "../../src/cloud/HttpSecurity.js";
+import { isBrowserPortAllowed } from "../../src/utils/browserPort.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -21,13 +22,17 @@ function request(url: string | URL, headers: Record<string, string>, method = "G
     outgoing.on("error", reject); outgoing.end();
   });
 }
-async function fixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-navigation-"));
-  cleanup.push(async () => fs.rmSync(root, { recursive: true, force: true }));
+async function unusedPort(): Promise<number> {
   const listener = net.createServer();
   await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
   const port = (listener.address() as AddressInfo).port;
   await new Promise<void>(resolve => listener.close(() => resolve()));
+  return isBrowserPortAllowed(port) ? port : unusedPort();
+}
+async function fixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agentbot-navigation-"));
+  cleanup.push(async () => fs.rmSync(root, { recursive: true, force: true }));
+  const port = await unusedPort();
   const origin = "http://127.0.0.1:" + port;
   const cloud = new CloudServer({ origin, host: "127.0.0.1", port, sqlitePath: path.join(root, "cloud.sqlite"), development: true, accounts: { enabled: true, registration: "open" } });
   cleanup.push(() => cloud.close()); await cloud.start();

@@ -9,8 +9,10 @@ import { reconnectDelay, retryAfterMs } from '../../src/protocol/RetryPolicy.js'
 
 const prepare = fs.readFileSync(new URL("../../web/terminal-bootstrap.js", import.meta.url), "utf8").replace("export function", "function")
   + ';prepareTerminal(JSON.parse(document.getElementById("terminal-bootstrap").textContent));';
-const TERMINAL_SCRIPT = fs.readFileSync(new URL("../../web/terminal-controller.js", import.meta.url), "utf8").replace(/^import .*;\r?\n/gmu, '').replace("export function", "function")
-  + ';mountTerminal({Terminal, FitAddon: FitAddon.FitAddon, workspaceClient:{fetch,socket:(url)=>new WebSocket(url)}});';
+const terminalClientSource = fs.readFileSync(new URL('../../web/client/TerminalClient.js',import.meta.url),'utf8').replace('export class','class');
+const endpointSource=fs.readFileSync(new URL('../../web/transport/WorkspaceEndpoint.js',import.meta.url),'utf8').replace('export class','class');
+const TERMINAL_SCRIPT = endpointSource+'\n'+terminalClientSource+'\n'+fs.readFileSync(new URL("../../web/terminal-controller.js", import.meta.url), "utf8").replace(/^import .*;\r?\n/gmu, '').replace("export function", "function")
+  + ';mountTerminal({Terminal, FitAddon: FitAddon.FitAddon, workspaceClient:{fetch,socket:(url)=>new WebSocket(new WorkspaceEndpoint().socketUrl(url))}});';
 const { Terminal: Xterm } = createRequire(import.meta.url)("@xterm/xterm") as typeof import("@xterm/xterm");
 const terminals: InstanceType<typeof Xterm>[] = [];
 afterEach(() => { for (const term of terminals.splice(0)) term.dispose(); vi.useRealTimers(); });
@@ -198,6 +200,7 @@ function page(saved = false, origin = "https://preview.example", pathname = "/pr
   const parentMessage = vi.fn();
   browserWindow.parent = embedded ? { postMessage: parentMessage } : browserWindow;
   const ready = runInNewContext(prepare, { document, window: browserWindow, location: { origin }, MessageEvent });
+  Object.assign(browserWindow,{location:new URL(pathname,origin)});
   runInNewContext(TERMINAL_SCRIPT, { document, window: browserWindow,
     location: { pathname, origin, protocol: new URL(origin).protocol },
     sessionStorage, crypto: webcrypto, fetch: async (url: string, options?: RequestInit) => ({headers: new Headers(), ...await fetch(url, options)}), URL, WebSocket: Socket, Terminal,

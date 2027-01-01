@@ -1,0 +1,143 @@
+:root {
+  color-scheme: light dark;
+  --line: light-dark(#dfe2e6, #37393e);
+  --sub: light-dark(#626971, #a7abb4);
+  --ink: light-dark(#1f2328, #f3f4f6);
+  --surface: light-dark(#fff, #1b1c1f);
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  background: var(--surface);
+  color: var(--ink);
+  font:
+    14px/1.6 system-ui,
+    sans-serif;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+}
+main {
+  width: min(510px, 92vw);
+  padding: 24px 0;
+  text-align: center;
+}
+.portrait {
+  position: relative;
+  width: 140px;
+  height: 140px;
+  margin: 0 auto 18px;
+  display: grid;
+  place-items: center;
+  isolation: isolate;
+}
+.portrait::before {
+  content: "";
+  position: absolute;
+  inset: -55px;
+  z-index: -1;
+  background: radial-gradient(closest-side, #20bacc24, transparent);
+}
+.portrait::after {
+  content: "✦";
+  font-size: 16px;
+  position: absolute;
+  right: 2px;
+  top: 22px;
+  color: #f1b44e;
+  text-shadow:
+    10px 14px 0 #93c9ef,
+    -130px 36px 0 #54c8c8;
+}
+h1 {
+  margin: 0 0 10px;
+  font-weight: 650;
+  letter-spacing: -0.6px;
+  font-size: clamp(23px, 3.6vw, 29px);
+}
+p {
+  margin: 0 auto;
+  color: var(--sub);
+  text-wrap: balance;
+}
+button {
+  display: block;
+  margin: auto;
+  font: inherit;
+  cursor: pointer;
+  border: 0;
+  border-radius: 10px;
+  color: inherit;
+  background: transparent;
+}
+button:focus-visible {
+  outline: 2px solid #3894dd;
+  outline-offset: 4px;
+}
+button.primary,
+#remote button {
+  width: 256px;
+  padding: 10px 18px;
+  font-weight: 550;
+  background: var(--ink);
+  color: var(--surface);
+  margin-top: 32px;
+  font-size: 15px;
+}
+button.primary:hover {
+  opacity: 0.87;
+}
+button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+#skip,
+#back {
+  font-size: 12px;
+  color: var(--sub);
+  margin-top: 12px;
+  padding: 6px 14px;
+}
+#skip:hover,
+#back:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--ink);
+}
+#status {
+  font-size: 13px;
+  min-height: 1.6em;
+  margin-top: 14px;
+  overflow-wrap: anywhere;
+}
+#remote {
+  max-height: 28vh;
+  overflow: auto;
+  margin-top: 12px;
+}
+#remote button {
+  background: transparent;
+  border: 1px solid var(--line);
+  color: inherit;
+  margin-top: 6px;
+}
+@media (max-height: 580px) {
+  .portrait {
+    height: 95px;
+    margin-bottom: 10px;
+  }
+  .portrait img {
+    width: 100px;
+    height: 100px;
+  }
+  button.primary {
+    margin-top: 18px;
+  }
+  main {
+    padding: 12px 0;
+  }
+}

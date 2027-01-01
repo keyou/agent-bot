@@ -389,11 +389,12 @@ function renderTurnDetail(data) {
   }
   return data.tool ? {...data, footer:renderToolFooter(data.tool, data.characters, data.language)} : data;
 }
+import { previewData } from './client/PreviewData.js';
 const bootstrap = document.getElementById('page-bootstrap');
 if (bootstrap) {
-  const input = JSON.parse(bootstrap.textContent);
+  void previewData(bootstrap).then(input => {
   const urls = [input.eventsUrl, ...Object.values(input.resources.files).flatMap(file => [file.url, file.diff])];
-  void prepareConnection(urls).then(() => {
+  return prepareConnection(urls).then(() => {
     document.documentElement.lang = input.language === 'zh' ? 'zh-CN' : 'en';
     document.body.dataset.turnId = input.state.turnId;
     document.body.dataset.terminal = String(input.terminal);
@@ -401,5 +402,6 @@ if (bootstrap) {
     if (input.diagramScriptPath) document.body.dataset.diagramScript = workspaceClient.resource(input.diagramScriptPath);
     document.body.innerHTML = renderTurnPreviewBody({...input, resources:rebaseResources(input.resources)});
     mountTurnPreview(); window.agentBotDiagrams?.scan();
+    });
   }).catch(error => { document.body.textContent = error.message; });
 } else mountTurnPreview();

@@ -1043,6 +1043,13 @@ function errorMessage(error: unknown): string {
 
 function runtimeEnvironment(): NodeJS.ProcessEnv {
   const environment = { ...process.env };
+  // A desktop-managed Supervisor can also be launched by the OS without its parent environment.
+  const root = path.dirname(process.execPath);
+  if (path.basename(path.dirname(root)) === "runtimes" && /^\d+\.\d+\.\d+(-[\w.-]+)?$/u.test(path.basename(root))
+    && fs.existsSync(path.join(root, "runtime.json")) && fs.existsSync(path.join(root, "setup.mjs"))) {
+    environment.npm_config_prefix = root;
+    environment.npm_execpath = path.join(root, "node_modules", "npm", "bin", "npm-cli.js");
+  }
   delete environment[ROLLBACK_VERSION_ENV];
   delete environment.AGENT_BOT_UPDATE_APP_ID;
   delete environment.AGENT_BOT_UPDATE_APP_SECRET;

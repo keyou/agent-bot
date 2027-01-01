@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-__HASH__'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
+<title>安装 · AgentBot Workspace</title>
+<style>__CSS__</style>
+</head>
+<body>
+<svg width="0" height="0" style="display:none" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="bulb" viewBox="0 0 24 24"><path d="M9.5 18h5M10.5 21h3M9 15.3C9 12.7 5.5 12 5.5 8a6.5 6.5 0 1 1 13 0c0 4-3.5 4.7-3.5 7.3zM12 15.3v-5L10 8.5m2 1.8 2-1.8"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+  <symbol id="up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+  <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></symbol>
+  <symbol id="folder" viewBox="0 0 24 24"><path d="M2.5 6a2 2 0 0 1 2-2H9l2.6 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="drive" viewBox="0 0 24 24"><rect x="2" y="12" width="20" height="7" rx="2"/><path d="m2 14 3.5-8a2 2 0 0 1 2-1.2h9a2 2 0 0 1 2 1.2l3.5 8M6 15.5h.1M10 15.5h.1"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+  <symbol id="min" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.25"/><path d="m8 12 2.75 2.75 5.5-5.5"/></symbol>
+  <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.25"/><path d="M12 11v5m0-9v.15"/></symbol>
+  <symbol id="alert" viewBox="0 0 24 24"><path d="M10.3 4.5a2 2 0 0 1 3.4 0l8.1 14a1.85 1.85 0 0 1-1.6 2.7H3.8a1.85 1.85 0 0 1-1.6-2.7zM12 10v4m0 3v.2"/></symbol>
+  <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1 1h10v10H1zm12 0h10v10H13zM1 13h10v10H1zm12 0h10v10H13z"/></symbol>
+  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></symbol>
+  <symbol id="moon" viewBox="0 0 24 24"><path d="M20.9 13.4A9 9 0 0 1 10.6 3.1 9 9 0 1 0 20.9 13.4z"/></symbol>
+  <symbol id="restart" viewBox="0 0 24 24"><path d="M3.5 10a8.5 8.5 0 1 1 1.7 7.1M3.5 4v6h6"/></symbol>
+  <!-- Reusable controls for the illustrated Workspace examples. -->
+  <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="13" rx="2"/><path d="M4 17 2 19v1h20v-1l-2-2"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7.7 19a6.5 6.5 0 1 1 6.5-8h2.9a4 4 0 1 1 0 8z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  <symbol id="i-add" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+
+
+  <symbol id="i-mouse" viewBox="0 0 38 40">
+    <path d="M2 2 6 32 14 24 21 37 27 33 20 21 32 19Z" fill="#192235" stroke="#fff" stroke-width="2.4"/>
+  </symbol>
+  <symbol id="i-branch" viewBox="0 0 24 24">
+    <path d="M6 7v10m0-3h4a7 7 0 0 0 7-7"/><circle cx="6" cy="5" r="2.4"/><circle cx="6" cy="19" r="2.4"/><circle cx="17" cy="5" r="2.4"/>
+  </symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24">
+    <path d="M12 7v5l3 2"/><circle cx="12" cy="12" r="9"/>
+  </symbol>
+  <symbol id="i-cal" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M8 15h2m4 0h2"/></symbol>
+  <symbol id="i-clone" viewBox="0 0 24 24">
+    <rect x="3" y="4" width="13" height="10" rx="2"/><path d="M8 17v1a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2M7 8h5"/>
+  </symbol>
+
+  <image id="feishu-icon" width="22" height="22"/>
+  <symbol id="i-note" viewBox="0 0 24 24">
+    <path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M9 10h6m-3-3v6"/>
+  </symbol>
+  <symbol id="i-quote" viewBox="0 0 24 24">
+    <path fill="currentColor" stroke="none" d="M10 6c-3.6.6-6 3.7-6 7.1V17a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-4H7.25C7.54 11.24 8.54 10.15 10 9.6V6Zm10 0c-3.6.6-6 3.7-6 7.1V17a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-4h-2.75c.29-1.76 1.29-2.85 2.75-3.4V6Z"/>
+  </symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 4 5 14 0 18-5-4-5-14 0-18"/>
+  </symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 9h11v12H9zM15 9V4H4v12h5"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M5 16v5h14v-5"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M5 5v14M19 6l-9 6 9 6z"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="M9 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4M13 3h8v8m0-8L10 14"/></symbol>
+</svg>
+<main>
+  <section class="window" id="window" aria-label="AgentBot Workspace 安装程序" data-view="home">
+    <img id="day" class="landscape" alt="" draggable="false">
+    <img id="night" class="landscape" alt="" draggable="false">
+    <div class="wash"></div><div class="glare"></div><div class="fireflies" aria-hidden="true"></div>
+    <div class="examples">
+      <svg class="example" viewBox="0 0 432 350" role="img" aria-label="选中回复中的「登录请求只等了 3 秒」，点击选区旁带加号的气泡，写下「改成 10 秒，再测一次弱网登录」，点对勾添加到聊天草稿">
+        <rect class="frame" x="15" y="23" width="402" height="177" rx="19"/>
+        <image data-avatar x="36" y="43" width="29" height="29"/>
+        <text class="bold" x="76" y="64" font-size="16">Codex</text>
+        <text class="dim" x="142" y="63" font-size="14">登录超时排查</text>
+        <rect x="34" y="85" width="166" height="29" rx="4" fill="var(--select)"/>
+        <text x="38" y="106" font-size="17"><tspan textLength="158" lengthAdjust="spacingAndGlyphs" class="accent bold">登录请求只等了 3 秒</tspan>，慢网络下容易超时。</text>
+        <path d="M34 85v29m166-29v29" stroke="var(--action)" stroke-width="1.8"/>
+        <rect class="popup" x="34" y="127" width="92" height="48" rx="13"/>
+        <rect class="focus" x="40" y="133" width="36" height="36" rx="9"/>
+        <use class="glyph accent" href="#i-note" x="46" y="139" width="24" height="24"/>
+        <use class="glyph dim" href="#i-quote" x="87" y="139" width="24" height="24"/>
+        <text class="accent bold" x="141" y="156">添加批注</text>
+        <use class="mouse" href="#i-mouse" x="63" y="154" width="34" height="36"/>
+        <path d="M56 200v16" stroke="var(--action)" stroke-width="2.2" stroke-dasharray="3 4"/>
+        <g class="raised">
+          <rect class="popup" x="37" y="215" width="380" height="113" rx="17"/>
+          <text x="56" y="250" font-size="16">改成 10 秒，再测一次弱网登录。</text>
+          <path d="M285 233v21" stroke="var(--action)" stroke-width="2"/>
+          <use class="glyph accent" href="#i-note" x="56" y="279" width="20" height="20"/>
+          <text x="84" y="295" font-size="14" class="dim">聊天 · Agent 回答</text>
+          <use class="glyph dim" href="#close" x="313" y="278" width="21" height="21"/>
+          <rect class="focus" x="353" y="270" width="44" height="38" rx="10"/>
+          <use class="glyph accent" href="#i-check" x="363" y="277" width="24" height="24"/>
+        </g>
+      </svg>
+      <svg class="example" viewBox="0 0 432 350" role="img" aria-label="桌面端打开「登录超时排查」并关联飞书群。在飞书进度卡片点 Workspace，浏览器打开同一任务继续对话">
+        <path d="M45 66v221" stroke="var(--action)" stroke-width="2" stroke-dasharray="4 5"/>
+        <rect class="frame" x="15" y="14" width="401" height="86" rx="18"/>
+        <use class="glyph accent" href="#i-laptop" x="32" y="43" width="27" height="27"/>
+        <text class="dim" x="76" y="45" font-size="14">本地桌面端</text>
+        <text class="bold" x="76" y="76" font-size="17">登录超时排查</text>
+        <rect x="193" y="52" width="34" height="32" rx="9" class="focus"/>
+        <use href="#feishu-icon" x="199" y="57"/>
+        <text class="accent" x="241" y="73" font-size="14">创建并打开飞书群</text>
+        <rect class="frame" x="15" y="118" width="401" height="102" rx="18"/>
+        <use href="#feishu-icon" x="34" y="158"/>
+        <text class="dim" x="76" y="150" font-size="14">飞书群 · 登录超时排查</text>
+        <circle cx="81" cy="185" r="4.5" fill="var(--mint)"/>
+        <text x="95" y="190">正在测试弱网登录</text>
+        <rect x="254" y="162" class="focus" width="143" height="42" rx="10"/>
+        <text class="accent bold" x="271" y="189" font-size="16">Workspace</text>
+        <use class="glyph accent" href="#i-open" x="360" y="174" width="18" height="18"/>
+        <use class="mouse" href="#i-mouse" x="336" y="192" width="34" height="36"/>
+        <rect class="frame" x="15" y="238" width="401" height="98" rx="18"/>
+        <use class="glyph accent" href="#i-globe" x="32" y="274" width="26" height="26"/>
+        <text class="dim" x="76" y="269" font-size="14">网页端 · 登录超时排查</text>
+        <image data-avatar x="75" y="285" width="26" height="26"/>
+        <text x="111" y="305" font-size="16" class="bold">3 组弱网测试全部通过。</text>
+        <use class="glyph good" href="#check" x="365" y="287" width="23" height="23"/>
+      </svg>
+      <svg class="example" viewBox="0 0 432 350" role="img" aria-label="选中两个项目文件，右键点击「引用 2 个文件」。草稿里已有聊天引用，将文件和原文一起发给 Agent">
+        <rect class="frame" x="15" y="17" width="402" height="167" rx="18"/>
+        <use class="glyph dim" href="#folder" x="36" y="36" width="22" height="22"/>
+        <text class="bold" x="68" y="53">文件</text>
+        <text class="dim" x="128" y="53">改动</text>
+        <rect x="30" y="70" width="371" height="86" rx="10" fill="var(--select)"/>
+        <g class="accent bold" font-size="13">
+          <text x="43" y="99">TS</text><text x="43" y="139">TS</text>
+        </g>
+        <text x="72" y="100">login.ts</text>
+        <text x="72" y="140">login.test.ts</text>
+        <g class="raised">
+          <rect class="popup" x="188" y="52" width="209" height="113" rx="14"/>
+          <rect class="focus" x="196" y="60" width="193" height="47" rx="10"/>
+          <use class="glyph accent" href="#i-quote" x="209" y="71" width="24" height="24"/>
+          <text x="244" y="89" class="accent bold">引用 2 个文件</text>
+          <use class="glyph dim" href="#i-note" x="210" y="122" width="23" height="23"/>
+          <text x="244" y="140">添加批注</text>
+          <use class="mouse" href="#i-mouse" x="348" y="90" width="34" height="36"/>
+        </g>
+        <rect class="frame" x="15" y="202" width="402" height="133" rx="18"/>
+        <rect class="popup" x="31" y="219" width="168" height="38" rx="10"/>
+        <use class="glyph accent" href="#i-quote" x="39" y="227" width="21" height="21"/>
+        <text x="64" y="243" font-size="14">聊天 · Agent 回答</text>
+        <rect class="popup" x="208" y="219" width="174" height="38" rx="10"/>
+        <use class="glyph accent" href="#i-quote" x="216" y="227" width="21" height="21"/>
+        <text x="242" y="243" font-size="14">login.ts 等 2 个文件</text>
+        <text x="36" y="298" font-size="16">按刚才的建议，补上超时测试。</text>
+        <circle cx="375" cy="291" r="18" fill="var(--action)"/>
+        <use class="glyph" style="color:var(--paper)" href="#i-send" x="364" y="280" width="22" height="22"/>
+      </svg>
+      <svg class="example" viewBox="0 0 432 350" role="img" aria-label="从新任务输入框的本机菜单中选择远程设备">
+        <rect class="frame" x="15" y="106" width="402" height="225" rx="20"/>
+        <rect x="31" y="191" width="85" height="33" class="focus" rx="16.5"/>
+        <use class="glyph accent" href="#i-laptop" x="43" y="197" width="21" height="21"/>
+        <text x="71" y="213" class="accent bold">本机</text>
+        <use class="glyph dim" href="#folder" x="131" y="197" width="20" height="20"/>
+        <text x="158" y="213" class="dim">选择项目目录</text>
+        <rect x="30" y="234" width="372" height="83" class="popup" rx="17"/>
+        <text x="47" y="261">帮我排查登录超时的原因</text>
+        <use class="glyph dim" href="#i-add" x="46" y="281" width="20" height="20"/>
+        <text x="80" y="297" class="dim">Codex</text>
+        <use class="glyph dim" href="#i-chevron" width="14" height="14" transform="translate(143 283) rotate(90)"/>
+        <circle cx="375" cy="291" r="16" fill="var(--action)"/>
+        <use class="glyph" style="color:var(--paper)" href="#i-send" x="365" y="281" width="20" height="20"/>
+        <g class="raised">
+          <rect x="30" y="18" width="326" height="159" rx="18" class="popup"/>
+          <use class="glyph dim" href="#i-search" x="48" y="34" width="20" height="20"/>
+          <text class="dim" x="79" y="49">搜索执行环境</text>
+          <use class="glyph dim" href="#restart" x="319" y="35" width="18" height="18"/>
+          <path class="line" d="M46 67H340"/>
+          <use class="glyph" href="#i-laptop" x="54" y="82" width="22" height="22"/>
+          <text x="89" y="99" font-size="16">本机</text>
+          <use class="glyph" href="#i-check" x="315" y="83" width="20" height="20"/>
+          <rect class="focus" x="41" y="118" width="304" height="47" rx="12"/>
+          <use class="glyph accent" href="#i-cloud" x="54" y="130" width="23" height="23"/>
+          <text x="89" y="147" class="bold accent" font-size="16">远程设备</text>
+          <use class="glyph accent" href="#i-chevron" x="315" y="132" width="19" height="19"/>
+        </g>
+        <use class="mouse" href="#i-mouse" x="248" y="144" width="35" height="37"/>
+      </svg>
+      <svg class="example" viewBox="0 0 432 350" role="img" aria-label="Codex 已定位登录超时问题。选择 TraeX 创建新任务，继承已有分析。">
+        <rect class="frame" x="15" y="20" width="402" height="310" rx="20"/>
+        <image data-avatar x="36" y="39" width="29" height="29"/>
+        <text class="bold" x="74" y="60" font-size="16">Codex</text>
+        <text class="dim" x="143" y="59" font-size="13">已完成</text>
+        <text x="37" y="95" font-size="16">登录请求只等了 3 秒，慢网络下容易超时。</text>
+        <g class="raised">
+          <rect class="popup" x="30" y="119" width="372" height="195" rx="15"/>
+          <use class="glyph accent" href="#i-clone" width="21" height="21" x="48" y="138"/>
+          <text class="bold" x="77" y="155" font-size="17">使用 TraeX 创建新任务</text>
+          <text class="dim" x="50" y="183">新任务会继承当前任务的上下文。</text>
+          <rect x="50" y="203" width="110" height="34" rx="9" class="frame"/>
+          <text x="62" y="225">默认模型</text>
+          <use class="glyph dim" href="#i-chevron" width="16" height="16" transform="translate(150 212) rotate(90)"/>
+          <path class="line" d="M50 250H380"/>
+          <text class="dim" x="224" y="282">取消</text>
+          <rect x="273" y="260" width="109" height="39" rx="10" fill="var(--action)"/>
+          <text class="bold" x="297" y="285" style="fill:var(--paper)">创建任务</text>
+        </g>
+        <use class="mouse" href="#i-mouse" width="34" height="36" x="349" y="282"/>
+      </svg>
+      <svg class="example" viewBox="0 0 432 350" role="img" aria-label="在登录超时排查的第 3 轮回答下方点击分支图标，分别尝试延长超时和自动重试">
+        <rect class="frame" x="16" y="24" width="400" height="145" rx="19"/>
+        <use class="glyph good" href="#check" x="36" y="43" width="21" height="21"/>
+        <text x="67" y="59" class="bold">登录超时排查</text>
+        <text x="266" y="59" class="dim" font-size="13">第 3 轮 · 已完成</text>
+        <text x="37" y="94" font-size="16">弱网下，登录请求会在 3 秒后超时。</text>
+        <use class="glyph dim" href="#i-copy" x="36" y="119" width="21" height="21"/>
+        <use class="glyph dim" href="#i-download" x="70" y="119" width="21" height="21"/>
+        <use class="glyph dim" href="#i-back" x="104" y="119" width="21" height="21"/>
+        <rect class="focus" x="137" y="110" width="41" height="39" rx="10"/>
+        <use class="glyph accent" href="#i-branch" x="146" y="118" width="23" height="23"/>
+        <text x="195" y="135" class="accent bold">从这一轮创建分支</text>
+        <use class="mouse" href="#i-mouse" x="163" y="132" width="32" height="35"/>
+        <path d="M216 169v18q0 13-13 13h-83q-12 0-12 12v14" fill="none" stroke="var(--dim)" stroke-width="2.5"/>
+        <path d="M216 169v18q0 13 13 13h83q12 0 12 12v14" fill="none" stroke="var(--action)" stroke-width="2.5"/>
+        <circle cx="216" cy="184" r="5" fill="var(--action)"/>
+        <g class="raised">
+          <rect class="frame" x="12" y="224" width="193" height="100" rx="16"/>
+          <circle cx="37" cy="252" r="4.5" fill="var(--mint)"/>
+          <text x="50" y="257" class="dim" font-size="14">原任务 · 运行中</text>
+          <text x="32" y="295" class="bold" font-size="17">延长请求超时时间</text>
+          <rect class="focus" x="227" y="224" width="193" height="100" rx="16"/>
+          <use class="glyph accent" href="#i-branch" x="246" y="241" width="19" height="19"/>
+          <text x="273" y="257" class="accent" font-size="14">新分支</text>
+          <text x="247" y="295" class="bold" font-size="17">增加自动重试</text>
+        </g>
+      </svg>
+      <svg class="example" viewBox="0 0 432 350" role="img" aria-label="Agent 正在修改请求逻辑，队列里有两条消息。点击上箭头立即追加第二条指令">
+        <rect class="frame" x="15" y="21" width="402" height="308" rx="20"/>
+        <image data-avatar x="34" y="40" width="28" height="28"/>
+        <text x="71" y="61" class="bold">正在修改请求逻辑…</text>
+        <circle cx="334" cy="55" r="4" fill="var(--mint)"/>
+        <text x="348" y="60" class="good" font-size="14">运行中</text>
+        <path d="M33 87H399" class="line"/>
+        <g class="dim" font-size="14">
+          <text x="39" y="120">1.</text><text x="39" y="171">2.</text>
+        </g>
+        <text x="64" y="120">运行回归测试</text>
+        <text x="64" y="171">只对网络错误重试</text>
+        <use class="glyph dim" href="#i-send" x="318" y="103" width="20" height="20"/>
+        <use class="glyph dim" href="#close" x="365" y="103" width="20" height="20"/>
+        <use class="glyph dim" href="#close" x="365" y="155" width="20" height="20"/>
+        <rect x="309" y="146" width="38" height="38" rx="10" class="focus"/>
+        <use class="glyph accent" href="#i-send" x="317" y="154" width="22" height="22"/>
+        <rect x="30" y="203" width="372" height="110" class="popup" rx="16"/>
+        <text x="50" y="237" font-size="16">更新接口文档</text>
+        <use class="glyph dim" href="#i-add" x="47" y="266" width="21" height="21"/>
+        <text x="81" y="282" class="dim">Codex</text>
+        <use class="glyph dim" href="#i-clock" x="318" y="267" width="20" height="20"/>
+        <circle cx="371" cy="277" r="17" fill="var(--action)"/>
+        <use class="glyph" style="color:var(--paper)" href="#i-send" x="361" y="267" width="20" height="20"/>
+        <rect class="frame" x="199" y="145" width="96" height="38" rx="9"/>
+        <text x="247" y="170" class="bold" text-anchor="middle" font-size="14">立即发送</text>
+        <use class="mouse" href="#i-mouse" x="334" y="168" width="33" height="35"/>
+      </svg>
+      <svg class="example" viewBox="0 0 432 350" role="img" aria-label="在定时任务中设置工作日早上九点检查构建结果">
+        <rect x="16" y="14" width="400" height="322" rx="20" class="frame"/>
+        <use class="glyph accent" href="#i-clock" x="36" y="33" width="23" height="23"/>
+        <text x="70" y="51" font-size="18" class="bold">定时任务</text>
+        <use class="glyph dim" href="#close" x="374" y="36" width="19" height="19"/>
+        <path d="M17 74H415" class="line"/>
+        <text x="37" y="101" font-size="13" class="dim">名称</text>
+        <text x="263" y="101" font-size="13" class="dim">频率</text>
+        <rect x="36" y="111" width="210" height="42" rx="9" class="popup"/>
+        <text x="49" y="138">检查构建结果</text>
+        <rect x="261" y="111" width="135" height="42" rx="9" class="focus"/>
+        <text x="276" y="138" class="accent bold">工作日</text>
+        <use class="glyph accent" href="#i-chevron" width="18" height="18" transform="translate(383 123) rotate(90)"/>
+        <text x="37" y="187" font-size="13" class="dim">开始时间（Asia/Shanghai）</text>
+        <rect x="36" y="198" width="360" height="47" rx="9" class="popup"/>
+        <use class="glyph dim" href="#i-cal" x="51" y="211" width="21" height="21"/>
+        <text x="84" y="228" font-size="16">2027-01-04</text>
+        <path d="M226 210v23" class="line"/>
+        <use class="glyph accent" href="#i-clock" x="253" y="211" width="21" height="21"/>
+        <text x="285" y="228" font-size="17" class="accent bold">09:00</text>
+        <rect x="251" y="271" width="145" height="43" rx="11" fill="var(--action)"/>
+        <text x="323" y="298" text-anchor="middle" class="bold" style="fill:var(--paper)">创建定时任务</text>
+        <use class="mouse" href="#i-mouse" x="367" y="296" width="32" height="34"/>
+      </svg>
+    </div>
+    <div id="drag" aria-hidden="true"></div>
+    <div class="title-actions" id="chrome">
+      <button data-action="minimize" title="最小化" aria-label="最小化"><svg><use href="#min"/></svg></button>
+      <button data-action="close" title="关闭" aria-label="关闭"><svg><use href="#close"/></svg></button>
+    </div>
+    <div class="pane" id="pane">
+      <section id="home" class="view">
+        <div class="brand"><img data-logo alt="" draggable="false">AgentBot</div>
+        <h1>Workspace</h1>
+        <p class="lead">在本机和远程设备上运行 Agent 任务。</p>
+        <div class="row actions">
+          <button class="btn primary" data-action="begin"><span data-install>立即安装</span><svg><use href="#arrow"/></svg></button>
+          <button class="btn ghost" data-action="options"><svg><use href="#sliders"/></svg><span data-settings>安装选项</span></button>
+        </div>
+        <p class="status" id="detected"><svg><use href="#check"/></svg><span>正在检查安装环境…</span></p>
+      </section>
+      <section id="options" class="view" hidden>
+        <h2 data-settings>安装选项</h2>
+        <fieldset>
+          <label for="folder-input" class="form-title">安装位置</label>
+          <div class="text-field">
+            <input id="folder-input" autocomplete="off" spellcheck="false" maxlength="220" aria-describedby="path-hint">
+            <button data-action="browse">浏览</button>
+          </div>
+          <div id="path-hint" class="hint" aria-live="polite"></div>
+          <div class="checks">
+            <label class="check"><input id="shortcut" type="checkbox" checked>创建桌面快捷方式</label>
+            <label class="check"><input id="login" type="checkbox">登录 Windows 时启动 Workspace</label>
+          </div>
+        </fieldset>
+        <div class="row actions">
+          <button class="btn primary" data-action="begin"><span data-install>立即安装</span><svg><use href="#arrow"/></svg></button>
+          <button class="btn ghost" data-action="back">返回</button>
+        </div>
+      </section>
+      <section id="installing" class="view" hidden>
+        <div class="eyebrow"><img data-logo alt="">AgentBot Workspace</div>
+        <h2 id="install-title">正在安装</h2>
+        <div class="caption"><span id="phase" role="status">正在检查安装环境</span><span id="percent">0%</span></div>
+        <div class="track" role="progressbar" aria-label="安装进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="fill"></div></div>
+      </section>
+      <section id="complete" class="view" hidden>
+        <div class="eyebrow success"><svg><use href="#check"/></svg><span id="finish-type">安装完成</span></div>
+        <h2>Workspace 已就绪</h2>
+        <p class="lead" id="finish-copy">打开工作台，即可继续本机上的任务。</p>
+        <div class="row actions">
+          <button class="btn primary" data-action="launch">打开 Workspace<svg><use href="#arrow"/></svg></button>
+          <button class="btn ghost" data-action="close">稍后再说</button>
+        </div>
+      </section>
+      <aside class="tips" id="features" aria-label="AgentBot 功能与技巧" hidden>
+        <div class="tip-header">
+          <span class="tip-label"><svg aria-hidden="true"><use href="#bulb"/></svg>功能与技巧</span>
+          <div class="tip-controls" role="group" aria-label="浏览功能介绍">
+            <button id="previous-tip" class="icon-btn" aria-label="上一条" title="上一条"><svg><use href="#i-chevron"/></svg></button>
+            <div class="tip-pager" id="pager"></div>
+            <button id="next-tip" class="icon-btn" aria-label="下一条" title="下一条"><svg><use href="#i-chevron"/></svg></button>
+          </div>
+        </div>
+        <div class="tip-copy" aria-live="off">
+          <article aria-hidden="false">
+            <h3>全局批注，直接标出要改的地方</h3>
+            <p>在聊天、文件或代码对比中选中文字，点<span>「添加批注」</span>。写下修改意见，点对勾加入草稿。</p>
+          </article>
+          <article aria-hidden="true">
+            <h3>同一个任务，三端都能打开</h3>
+            <p>在本地任务里点飞书图标，建群后就能在飞书接着聊。点群卡片上的<span>「Workspace」</span>，在网页端打开原任务。</p>
+          </article>
+          <article aria-hidden="true">
+            <h3>全局引用，把多处资料放进对话</h3>
+            <p>选中文字，点<span>「引用该选区」</span>。也能右键引用文件、网页或 Git 提交，和聊天原文一起发给 Agent。</p>
+          </article>
+          <article aria-hidden="true">
+            <h3>把任务交给远程设备</h3>
+            <p>新建任务时，点输入框上方的<span>「本机」</span>，再选<span>「远程设备」</span>，就能用那台电脑上的项目和模型。</p>
+          </article>
+          <article aria-hidden="true">
+            <h3>让不同的 Agent 接力</h3>
+            <p>在输入框底部的模型菜单里，从 Codex 切到 TraeX。点<span>「创建任务」</span>，新任务会继承之前的对话。</p>
+          </article>
+          <article aria-hidden="true">
+            <h3>从同一段对话试两种方案</h3>
+            <p>找到想回到的那轮对话，点回答下方的分支图标。你可以在新分支里试另一种方案，原任务继续运行。</p>
+          </article>
+          <article aria-hidden="true">
+            <h3>边执行，边安排下一步</h3>
+            <p>在聊天框写好下一步，按 <kbd>Ctrl + Enter</kbd> 排队。点队列里的上箭头，就能把这条消息追加到当前轮次。</p>
+          </article>
+          <article aria-hidden="true">
+            <h3>把例行工作交给 Agent</h3>
+            <p>在聊天框写下“检查构建结果”，点发送键旁的时钟。选择<span>「工作日」</span>，把开始时间设为早上 9 点。</p>
+          </article>
+        </div>
+      </aside>
+      <section id="error" class="view" hidden>
+        <div class="eyebrow warning"><svg><use href="#alert"/></svg>安装未完成</div>
+        <h2 id="error-title">请重试</h2>
+        <p class="lead" id="error-copy"></p>
+        <div class="row actions">
+          <button class="btn primary" data-action="options">安装选项<svg><use href="#arrow"/></svg></button>
+          <button class="btn" data-action="retry">重试</button>
+        </div>
+      </section>
+    </div>
+    <div class="meta" id="meta"><svg><use href="#windows"/></svg>Windows x64<i></i><span id="edition">一体化版</span><i></i><span id="version"></span></div>
+  </section>
+</main>
+<script>__JS__</script>
+</body>
+</html>

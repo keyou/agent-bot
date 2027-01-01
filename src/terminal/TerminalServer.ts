@@ -170,14 +170,18 @@ export class TerminalServer {
     return [...this.sessions.values()].filter((s) => s.pty || s.starting).length;
   }
 
+  private commandState(session: TerminalSession): TerminalCommandState {
+    if (session.state === "running") {
+      try { return session.pty?.commandState?.() ?? { status: "unknown" }; }
+      catch { /* A process may exit during inspection. */ }
+    }
+    return { status: "unknown" };
+  }
+
   listActiveTerminals(): ActiveTerminal[] {
     return [...this.sessions.values()].filter((s) => s.pty || s.starting).map((s) => {
       const foreground = s.socket?.readyState === WebSocket.OPEN && (s.foregroundUntil ?? 0) > this.now();
-      let command: TerminalCommandState = { status: "unknown" };
-      if (s.state !== "closed") {
-        try { command = s.pty?.commandState?.() ?? command; }
-        catch { /* Command inspection must not prevent safe-restart activity checks. */ }
-      }
+      const command = this.commandState(s);
       return {
         terminalId: s.requestId, token: s.reopenToken, cwd: s.cwd,
         state: s.state === "closed" ? "closing" : s.pty ? "running" : "starting",
@@ -457,7 +461,9 @@ export class TerminalServer {
       if (session.workspace) this.endSession(session, "终端已关闭");
       else this.disposeSession(session, "终端已关闭");
     }
-    this.json(res, 200, { state: session.state, message: session.message });
+    const commandStatus = route === "/api/status" && session.workspace && session.state === "running"
+      ? this.commandState(session).status : undefined;
+    this.json(res, 200, { state: session.state, message: session.message, commandStatus });
   }
 
   private connect(ws: WebSocket, request: IncomingMessage, origin: string): void {

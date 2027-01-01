@@ -9,7 +9,7 @@ export function migrateCloudDatabase(db: Database.Database): void {
   try { db.transaction(() => {
     db.exec("CREATE TABLE IF NOT EXISTS cloud_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
     const current = (db.prepare("SELECT MAX(version) AS version FROM cloud_migrations").get() as { version: number | null }).version ?? 0;
-    if (current > 12) throw new Error("This cloud database requires a newer Agent Bot version.");
+    if (current > 13) throw new Error("This cloud database requires a newer Agent Bot version.");
     if (current < 1) { db.exec(`
       CREATE TABLE IF NOT EXISTS cloud_accounts (
         id TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(issuer, subject)
@@ -215,6 +215,22 @@ export function migrateCloudDatabase(db: Database.Database): void {
     if (current < 12) {
       migratePublicIds(db);
       db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (12, ?)").run(Date.now());
+    }
+    if (current < 13) {
+      db.exec(`
+        CREATE TABLE desktop_codes (
+          code_hash TEXT PRIMARY KEY, browser_hash TEXT NOT NULL REFERENCES cloud_sessions(token_hash) ON DELETE CASCADE,
+          origin TEXT NOT NULL, redirect TEXT NOT NULL, challenge TEXT NOT NULL, expires_at INTEGER NOT NULL,
+          device_request_hash TEXT
+        );
+        CREATE TABLE desktop_sessions (
+          id TEXT PRIMARY KEY, session_hash TEXT NOT NULL UNIQUE REFERENCES cloud_sessions(token_hash) ON DELETE CASCADE,
+          origin TEXT NOT NULL, access_hash TEXT NOT NULL UNIQUE, access_until INTEGER NOT NULL, refresh_hash TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE desktop_spent (hash TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES desktop_sessions(id) ON DELETE CASCADE);
+        CREATE INDEX desktop_spent_session ON desktop_spent(session_id);
+      `);
+      db.prepare("INSERT INTO cloud_migrations (version, applied_at) VALUES (13, ?)").run(Date.now());
     }
     if ((db.pragma("foreign_key_check") as unknown[]).length) throw new Error("Cloud database migration would break account references.");
   }).immediate(); } finally { db.pragma("foreign_keys = " + (foreignKeys ? "ON" : "OFF")); }

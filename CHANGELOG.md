@@ -6,6 +6,27 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 中文
+
+- 桌面版可扫码配对局域网电脑，服务重启、证书续签或更新设备地址后仍可使用原配对。
+- 桌面版新建任务时可选择本机或已授权的远程设备，分别使用各自的项目、模型和终端。
+- 桌面版默认共用 CLI 的任务和设置，也能连接尚未升级的本机服务。
+- 点击工作台右上角的「登录」即可在浏览器中登录，当前草稿会保留。
+- HTML 预览可加载项目和页面目录下的本地图片、样式与脚本，同时保持沙箱隔离。
+
+### English
+
+- Pair a LAN computer by QR code and keep the pairing across restarts, certificate renewals and address updates.
+- Choose a local or authorized remote device for each new desktop task, with its own projects, models and terminals.
+- Desktop shares the CLI's local tasks and settings by default and can connect to older local services.
+- Sign in from the top right of the desktop Workspace without losing your draft.
+- HTML previews can load local images, styles and scripts from the project and page directories inside the sandbox.
+
+### Technical
+
+- Added optional task creation lookup and activity IDs, native desktop sessions in cloud schema 13, and independent Electron builds.
+- Desktop sessions can be revoked separately from the web security center.
+
 ## [0.1.29-alpha.15] - 2026-12-29
 
 ### 中文

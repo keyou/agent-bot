@@ -179,6 +179,7 @@ async function main(input: string[]): Promise<void> {
       `请使用独立服务端包 @keyou007/agent-bot-server 中的 agentbot-server ${command} 命令。`,
     ));
   }
+  if (command === "lan") return (await import("./cli/LanCommands.js")).manageLan(rest);
   if (command === "login" || command === "logout" || command === "device") {
     await deviceCommand(command, rest);
     return;

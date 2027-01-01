@@ -1,0 +1,3 @@
+export const STREAM_CHUNK_BYTES = 32 * 1024;
+export const STREAM_WINDOW_BYTES = 256 * 1024;
+export const MAX_CONNECTION_STREAMS = 32;

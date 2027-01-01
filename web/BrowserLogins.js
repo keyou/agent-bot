@@ -2,7 +2,7 @@ import { accountClient } from './client/AccountClient.js';
 import { icon } from './CloudAppearance.js';
 import './browser-logins.css';
 
-const methods = { password: '密码登录', oidc: '外部账号登录', register: '注册登录', recover: '账号恢复' };
+const methods = { desktop: '桌面端登录', password: '密码登录', oidc: '外部账号登录', register: '注册登录', recover: '账号恢复' };
 const date = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 const time = value => value == null ? '未知' : date.format(value);
 const el = (tag, text) => {

@@ -14,6 +14,8 @@ import type { ShellCommandResult } from "../utils/executeShellCommand.js";
 
 export type ControlRequest =
   | { action: "schedule"; command: import("../scheduling/types.js").ScheduleCommand; localSessionId?: string }
+  | { action: "lan"; proof:string; command:unknown }
+  | { action: "desktop_connect"; proof: string }
   | { action: "health" }
   | { action: "device_reload" }
   | {

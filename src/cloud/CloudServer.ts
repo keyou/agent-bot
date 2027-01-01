@@ -1,3 +1,5 @@
+import { desktopAuthorization } from "../protocol/DesktopContract.js";
+import { requireNativeRequest } from "./DesktopSessions.js";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import fs from "node:fs";
@@ -114,9 +116,11 @@ export class CloudServer {
           catch (error) { release(); throw error; }
           return;
         }
-        requireSameOrigin(request, origin);
+        const desktop = request.headers.authorization !== undefined;
+        if (!desktop) requireSameOrigin(request, origin);
         const remote = /^\/api\/devices\/([a-f0-9-]{36})\/profiles\/([^/]+)(\/.*)$/u.exec(url.pathname);
-        const token = this.sessions.token(request), session = this.store.session(token);
+        const native = desktop ? this.store.desktop.authenticate(request, origin) : undefined;
+        const token = native?.token ?? this.sessions.token(request), session = native?.session ?? this.store.session(token);
         if (!remote || !session) { socket.destroy(); return; }
         this.limit(request, "terminal-connect", 60);
         const release = this.handshakes.acquire();
@@ -165,7 +169,7 @@ export class CloudServer {
     const { origin, nativeLogin, url } = this.requireSite(request);
     const route = url.pathname;
     if (request.method === "GET" && route === "/healthz") { json(response, 200, { status: "ready", protocol: WORKSPACE_PROTOCOL_VERSION }); return; }
-    if (this.store.accounts.policy().maintenance && (route.startsWith("/api/") || route.startsWith("/auth/"))) throw new HttpError(503, "服务正在维护，请稍后再试。");
+    if (this.store.accounts.policy().maintenance && (route.startsWith("/api/") || route.startsWith("/auth/") || route.startsWith("/desktop/"))) throw new HttpError(503, "服务正在维护，请稍后再试。");
     if (route === "/auth/options" && request.method === "GET") {
       const policy = this.store.accounts.policy();
       json(response, 200, { oidc: !!this.login, password: this.accounts.settings.enabled, registration: this.accounts.settings.enabled && policy.registration === "open", invitations: policy.invitations }); return;
@@ -193,7 +197,58 @@ export class CloudServer {
       const { state } = z.object({ state: z.string().regex(/^[A-Za-z0-9_-]{43}$/u) }).strict().parse(await readJson(request, 128));
       json(response, 200, { active: this.store.loginStateActive(state, local) }); return;
     }
-    const token = this.sessions.token(request), session = this.store.session(token);
+    if (route === "/desktop/authorize") {
+      this.limit(request, "desktop-authorize", 30);
+      if (request.method === "GET") {
+        const input = desktopAuthorization.parse(Object.fromEntries(url.searchParams));
+        response.writeHead(303, {Location: "/?desktop=" + encodeURIComponent(JSON.stringify(input)), "Cache-Control":"no-store"});
+        response.end(); return;
+      }
+      if (request.method !== "POST" || request.headers.authorization) throw new HttpError(403, "Browser consent required.");
+      const browser = this.sessions.token(request);
+      requireCsrf(request, origin, browser);
+      const account = this.store.session(browser);
+      if (!account) throw new HttpError(401, "Please sign in.");
+      const { review, ...input } = desktopAuthorization.extend({
+        review: z.object({ accountId: z.uuid(), thumbprint: z.string().max(128) }).strict().optional(),
+      }).parse(await readJson(request, 2048));
+      if (input.device_request) {
+        this.limit(request, "device-login-approval", 10);
+        const device = nativeLogin.review(input.device_request);
+        if (!review || review.accountId !== account.accountId || review.thumbprint !== device.thumbprint) {
+          throw new HttpError(409, "The account or device changed. Review this login again.");
+        }
+      } else if (review) throw new HttpError(400, "Invalid device approval.");
+      json(response, 200, this.store.desktop.authorize(origin, browser, input)); return;
+    }
+    if (route === "/desktop/token" && request.method === "POST") {
+      this.limit(request, "desktop-token", 60);
+      requireNativeRequest(request);
+      if (request.headers.authorization) throw new HttpError(403, "Unexpected credentials.");
+      json(response, 200, await this.store.desktop.exchange(origin, await readJson(request, 2048),
+        (reference, expiry, account) => this.relay.revokeSession(reference, expiry, account))); return;
+    }
+    const desktop = request.headers.authorization === undefined ? undefined : this.store.desktop.authenticate(request, origin);
+    const token = desktop?.token ?? this.sessions.token(request), session = desktop?.session ?? this.store.session(token);
+    if (route.startsWith("/desktop/")) {
+      if (!desktop) throw new HttpError(401, "Desktop authentication required.");
+      if (route === "/desktop/session" && request.method === "GET") {
+        const account = this.store.accountById(desktop.session.accountId);
+        json(response, 200, { authenticated:true, accountId:desktop.session.accountId,
+          account:{ ...account, avatar:account?.hasAvatar ? this.store.accounts.avatar(desktop.session.accountId)?.toString("base64") : undefined },
+          expiresAt:desktop.session.expiresAt,
+          workspaceCapabilities:WORKSPACE_OPTIONAL_CAPABILITIES }); return;
+      }
+      if (route === "/desktop/revoke" && request.method === "POST") {
+        this.store.revokeSession(token);
+        await this.relay.revokeSession(token, desktop.session.expiresAt, desktop.session.accountId);
+        json(response, 200, { signedOut:true }); return;
+      }
+      throw new HttpError(404, "Unknown desktop operation.");
+    }
+    if (desktop && !((route === "/api/devices" && request.method === "GET") || /^\/api\/devices\/[a-f0-9-]{36}\/profiles\/[^/]+\//u.test(route))) {
+      throw new HttpError(403, "Not a desktop resource.");
+    }
     if (route === "/auth/session" && request.method === "GET") {
       this.requests.acquire()();
       json(response, 200, session ? {
@@ -246,7 +301,7 @@ export class CloudServer {
     if (route.startsWith("/api/pairing")) throw new HttpError(410, "Pairing was replaced by agentbot login. Update the client and start login again.");
     if (route.startsWith("/api/") || route === "/auth/logout") {
       if (!session) throw new HttpError(401, "Please sign in.");
-      if (request.method !== "GET" && request.method !== "HEAD") requireCsrf(request, origin, token);
+      if (!desktop && request.method !== "GET" && request.method !== "HEAD") requireCsrf(request, origin, token);
       if (route === "/auth/logout" && request.method === "POST") {
         this.sessions.logout(request, response);
         await this.relay.revokeSession(token, session.expiresAt, session.accountId);
@@ -343,7 +398,8 @@ export class CloudServer {
           try { answer = await this.relay.signal(remote[1]!, decodeURIComponent(remote[2]!), session, token,
             {description,iceServers:iceServers(this.ice, session.expiresAt),policy:this.ice.policy}); }
           finally { release(); }
-          if (!this.store.session(token)) throw new HttpError(401, "Session expired.");
+          if (desktop) this.store.desktop.authenticate(request, origin);
+          else if (!this.store.session(token)) throw new HttpError(401, "Session expired.");
           json(response,200,answer); return;
         }
         clearTimeout(deadline);

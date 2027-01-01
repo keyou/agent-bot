@@ -1,0 +1,199 @@
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+:root {
+  color-scheme: dark;
+  font: 14px/1.55 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
+  --bg:#191a1d; --panel:#232428; --text:#f4f5f7; --copy:#c4c8cf; --muted:#a3a7b0;
+  --line:#ffffff22; --hover:#ffffff13; --weak:#ffffff0c; --field:#16181b;
+  --accent:#a9cbef; --on-accent:#152438; --accent-hover:#bddbfa;
+  --success:#85d2ad; --danger:#ffae9e;
+  --edge:#ffffff24; --haze:#8294be16; --scene:#17181b;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg:#fff; --panel:#f6f8fa; --text:#1f2328; --copy:#454c56; --muted:#646971;
+  --line:#222c3b24; --hover:#263f6010; --weak:#263f6007; --field:#fff;
+  --accent:#0969da; --on-accent:white; --accent-hover:#075bbb;
+  --success:#137341; --danger:#b42318;
+  --edge:#1c2a3b20; --haze:#ffffff8a; --scene:#fbf7f0;
+}
+html,body { background:transparent }
+body { margin:0; color:var(--text); -webkit-font-smoothing:antialiased }
+#drag { position:absolute; inset:0 86px auto 0; height:43px; z-index:2 }
+button,input { font:inherit; color:inherit }
+button { appearance:none; padding:0; border:0; cursor:pointer; background:none; border-radius:8px; transition:background .16s,color .16s,box-shadow .16s,transform .12s; user-select:none; white-space:nowrap }
+button:active { transform:scale(.98) }
+button:disabled { cursor:default; opacity:.5 }
+button:focus-visible, input:focus-visible, summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+button svg { pointer-events:none }
+svg { display:block; width:18px; height:18px; flex-shrink:0; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round }
+p,h1,h2,h3 { margin:0 }
+.row,.btn,.title-actions,.brand,.caption,.icon-btn,.status,.meta { display:flex; align-items:center }
+.window {
+  position:relative; isolation:isolate; overflow:hidden; width:100%; height:100vh;
+  border-radius:16px; background:var(--scene); user-select:none; container-type:inline-size;
+}
+.window::after { content:""; position:absolute; inset:0; border-radius:inherit; border:1px solid var(--edge); z-index:12; pointer-events:none }
+.landscape,.wash,.fireflies,.glare { position:absolute; inset:0; pointer-events:none }
+.landscape { width:100%; height:100%; object-fit:cover; object-position:82% 50%; z-index:-5; transition:opacity .35s }
+#night { z-index:-4 }
+[data-theme=light] #night { opacity:0 }
+.wash {
+  z-index:-3;
+  background:linear-gradient(to right,var(--scene) 0%,color-mix(in srgb,var(--scene) 93%,transparent) 28%,transparent 63%);
+  transition:background-color .22s;
+}
+.glare { z-index:-2; background:radial-gradient(ellipse 38% 32% at 100% 0%,#060e1eb8,transparent 64%) }
+.window:is([data-view=options],[data-view=error],[data-view=installing]) .wash {
+  background:linear-gradient(to right,var(--scene) 0%,color-mix(in srgb,var(--scene) 97%,transparent) 42%,transparent 70%);
+}
+.fireflies { z-index:-1; overflow:hidden }
+.fireflies i { position:absolute; width:3px; height:3px; background:#ffde92; border-radius:50%; box-shadow:0 0 5px 1px #ffb154; opacity:0; animation:drift 8s infinite ease-in-out }
+[data-theme=light] .fireflies { display:none }
+@keyframes drift {
+  0% {opacity:0;transform:translate(0,0)}
+  35% {opacity:.85}
+  74% {opacity:.25; transform:translate(16px,-40px)}
+  100% {opacity:0;transform:translate(4px,-62px)}
+}
+.title-actions { position:absolute; right:5px; top:5px; z-index:3; color:#fff; gap:1px }
+.title-actions button { width:38px; height:32px; display:grid; place-items:center; border-radius:6px }
+.title-actions svg { width:18px; height:18px; stroke-width:1.65; filter:drop-shadow(0 1px 3px #0006) }
+.title-actions button:hover { background:#ffffff27 }
+.title-actions [data-action=close]:hover { background:#c42b1c }
+.title-actions button:focus-visible { outline:white solid 1px; outline-offset:-3px }
+.pane {
+  position:absolute; left:6.55%; top:50%; width:min(42.5%,385px); transform:translateY(-52%);
+}
+.brand { gap:9px; font:650 20px/1.15 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif; letter-spacing:-.55px; margin:0 0 8px -3px }
+.brand img { width:34px; height:34px }
+h1 { font:625 clamp(44px,6.1cqw,57px)/1.1 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif; letter-spacing:-2.35px; margin-left:-2px }
+h2 { font-size:31px; font-weight:610; letter-spacing:-.7px; line-height:1.3; margin-bottom:13px }
+.lead { color:var(--copy); font-size:15px; letter-spacing:.12px; margin-top:17px; line-height:1.75; text-wrap:pretty }
+.actions { gap:12px; margin-top:37px; flex-wrap:wrap }
+.btn { font-size:14px; font-weight:500; height:43px; border-radius:10px; padding:0 15px; justify-content:center; gap:8px; background:var(--weak); border:1px solid var(--line) }
+.btn:hover,.icon-btn:hover { background:var(--hover) }
+.primary,.primary:hover { background:var(--accent); color:var(--on-accent); border:0; min-width:148px; gap:18px; padding:0 24px; font-weight:600 }
+.primary:hover { background:var(--accent-hover) }
+.primary svg { transition:transform .2s ease; stroke-width:1.9 }
+.primary:hover svg { transform:translateX(3px) }
+.ghost { background:none; border-color:transparent; color:var(--copy); padding:0 12px }
+.ghost svg { width:16px }
+.status { color:var(--muted); gap:7px; font-size:12.5px; margin-top:19px; line-height:1.6 }
+.status svg { color:var(--success); width:15px; height:15px; stroke-width:1.9 }
+.status.plain svg { color:var(--muted) }
+.meta { position:absolute; left:6.55%; bottom:5.9%; font-size:12px; color:var(--muted); gap:9px; font-variant-numeric:tabular-nums; user-select:text }
+.meta svg { width:13px; height:13px; margin-right:-2px }
+.meta i { width:3px; height:3px; background:currentColor; border-radius:50%; opacity:.65 }
+.view { animation:arrive .26s both cubic-bezier(.2,.6,.3,1) }
+@keyframes arrive { from { opacity:0; transform:translateY(7px) } to {opacity:1; transform:none} }
+.eyebrow { display:flex; align-items:center; gap:7px; font-size:13px; font-weight:500; margin-bottom:15px; color:var(--copy) }
+.eyebrow img { width:21px; height:21px }
+.eyebrow>svg { width:21px;height:21px }
+.eyebrow.success svg { color:var(--success) }
+.eyebrow.warning svg { color:var(--danger) }
+.icon-btn { width:32px; height:32px; justify-content:center; color:var(--copy) }
+#options h2 { margin-bottom:24px }
+#options .actions { margin-top:27px }
+#options fieldset { border:0; padding:0; margin:0; min-width:0 }
+.form-title { font-size:13px; display:block; font-weight:600; margin-bottom:9px }
+.text-field { height:42px; background:var(--field); border:1px solid var(--line); border-radius:9px; display:flex; align-items:center; gap:6px; padding:0 5px 0 11px }
+.text-field:focus-within { border-color:var(--accent); box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 17%,transparent) }
+.text-field input { width:100%; min-width:0; font-size:13px; outline:none; border:0; background:none; text-overflow:ellipsis; padding:0 }
+.text-field button { width:51px; flex-shrink:0; font-size:13px; height:30px; color:var(--accent) }
+.text-field button:hover { background:var(--hover) }
+.hint { margin-top:7px; font-size:12px; color:var(--muted); min-height:19px }
+.hint.invalid { color:var(--danger) }
+.checks { margin-top:21px; display:grid; gap:13px; font-size:13.5px }
+.check { display:flex; width:fit-content; align-items:center; gap:9px; cursor:pointer }
+.check input { width:16px; height:16px; margin:0; accent-color:var(--accent); cursor:pointer }
+#installing { width:min(100%,327px) }
+input:read-only { color:var(--muted) }
+#installing .track { height:6px; width:100%; border-radius:5px; background:var(--line); overflow:hidden; margin:13px 0 0 }
+#fill { transition:transform .18s; width:100%; height:100%; background:var(--accent); transform-origin:0 50%; border-radius:5px; transform:scaleX(0) }
+#installing .caption { gap:14px; justify-content:space-between; margin-top:34px; color:var(--copy); font-size:13px }
+#percent { font:600 15px "Segoe UI",sans-serif; font-variant-numeric:tabular-nums; color:var(--text) }
+[data-view=installing] .title-actions [data-action=close] { display:none }
+.tip-header,.tip-label,.tip-pager { display:flex; align-items:center }
+.tip-header { justify-content:space-between; gap:8px }
+.tip-label { color:var(--accent); gap:6px; font-size:12.5px; font-weight:550 }
+.tip-label svg { width:17px; height:17px; margin-left:-2px }
+.tip-pager button { width:23px; height:28px; display:grid; place-items:center }
+.tip-pager button::before {
+  content:""; display:block; width:6px; height:6px; border-radius:4px;
+  background:var(--muted); opacity:.5; transition:width .2s,background .2s,opacity .2s;
+}
+.tip-pager button:hover::before { opacity:1 }
+.tip-pager button[aria-pressed=true]::before { width:18px; background:var(--accent); opacity:1 }
+.tip-copy { display:grid; margin-top:8px }
+.tip-copy article { grid-area:1/1; visibility:hidden; opacity:0 }
+.tip-copy article[aria-hidden=false] { visibility:visible; opacity:1; animation:arrive .3s ease-out }
+.tip-copy h3 { font-size:17px; font-weight:600; line-height:1.5; margin-bottom:6px }
+.tip-copy p { font-size:13.5px; line-height:1.85; text-wrap:pretty; color:var(--copy) }
+.tip-copy kbd { font:500 12px/1.5 "Segoe UI",sans-serif; border-radius:5px; border:1px solid var(--line); background:var(--weak); padding:1px 5px 2px; white-space:nowrap; color:var(--text) }
+#complete .actions,#error .actions { margin-top:28px }
+#complete .lead,#error .lead { font-size:14px; max-width:328px; line-height:1.8 }
+#complete .primary { gap:14px }
+/* Tip illustrations share the Workspace palette and remain sharp at any scale. */
+.examples {
+  --paper:#1a1b1d; --lift:#232428; --well:#2e3035; --rule:#42454d;
+  --ink:#f0f2f6; --dim:#adb2bd; --action:#9bcaff; --select:#2b425f;
+  --mint:#77d6b0; --shade:#0007;
+  display:none; position:absolute; width:49%; right:3.2%; top:50%; transform:translateY(-50%);
+  aspect-ratio:432/350; pointer-events:none; color:var(--ink);
+}
+[data-theme=light] .examples {
+  --paper:#fff; --lift:#f6f8fa; --well:#eaeef2; --rule:#d8dee4;
+  --ink:#1f2328; --dim:#656d76; --action:#0969da; --select:#e2efff;
+  --mint:#14774b; --shade:#39486039;
+}
+.window:is([data-view=installing],[data-view=complete]) .examples { display:block }
+.window:is([data-view=installing],[data-view=complete]) .landscape { filter:blur(13px) saturate(1.2); transform:scale(1.065) }
+.window:is([data-view=installing],[data-view=complete]) .fireflies { display:none }
+.window:is([data-view=installing],[data-view=complete]) .wash {
+  background:linear-gradient(90deg,var(--scene) 33%,color-mix(in srgb,var(--scene) 93%,transparent) 42%,transparent 85%),
+    linear-gradient(0deg, color-mix(in srgb,var(--scene) 35%,transparent),transparent 68%);
+}
+.example {
+  position:absolute; inset:0; width:100%; height:100%; stroke:none; fill:none;
+  font:15px "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif;
+  filter:drop-shadow(0 15px 22px var(--shade));
+}
+.example[aria-hidden=true] { display:none }
+.example[aria-hidden=false] { animation:arrive .35s both }
+.example text { fill:currentColor; stroke:none }
+.example .dim { color:var(--dim) }
+.example .accent { color:var(--action) }
+.example .good { color:var(--mint) }
+.example .bold { font-weight:600 }
+.example .frame { fill:var(--paper); stroke:var(--rule); stroke-width:1 }
+.example .popup { fill:var(--lift); stroke:var(--rule); stroke-width:1 }
+.example .raised { filter:drop-shadow(0 6px 9px var(--shade)) }
+.example .focus { fill:var(--select); stroke:var(--action); stroke-width:1.6 }
+.example .line { stroke:var(--rule); stroke-width:1 }
+.example .glyph { fill:none; stroke:currentColor; stroke-width:1.7 }
+.example .mouse { filter:drop-shadow(0 2px 2px #0006) }
+.tip-label { white-space:nowrap }
+.tip-copy span { white-space:nowrap; color:var(--text) }
+/* Keep the same gallery mounted when installation finishes. */
+#installing,#complete,.tips { width:min(100%,327px) }
+#installing,#complete { min-height:176px }
+#complete h2 { margin-bottom:0 }
+#complete .lead { margin-top:9px }
+#complete .actions { margin-top:19px; gap:7px }
+#complete .btn { padding:0 16px }
+#complete .ghost { padding:0 9px }
+.tips { margin-top:18px }
+#error-copy { overflow-wrap:anywhere }
+#window[data-view=error] .actions { margin-top:23px }
+.tip-controls { display:flex; align-items:center; justify-content:flex-end; gap:4px }
+.tip-controls .icon-btn { width:28px; height:28px; border-radius:7px; color:var(--copy) }
+.tip-controls .icon-btn:hover { color:var(--accent) }
+.tip-controls svg { width:16px; height:16px }
+#previous-tip svg { transform:rotate(180deg) }
+.tip-pager { margin:0 }
+.tip-pager button { width:18px }
+.tip-pager button[aria-pressed=true]::before { width:14px }
+@media(prefers-reduced-motion:reduce) {
+  *,*::before,*::after { animation:none!important; transition:none!important }
+}

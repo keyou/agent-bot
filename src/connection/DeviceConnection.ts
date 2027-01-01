@@ -12,7 +12,7 @@ export class DeviceConnection {
   private enrollment?: { owner: AbortSignal; url: Promise<string>; cancel: AbortController; done: Promise<void> };
   private signingOut?: Promise<void>;
 
-  constructor(private readonly options: DeviceClientOptions) {}
+  constructor(private readonly options: DeviceClientOptions & {onLogout?:(origin:string)=>Promise<void>}) {}
 
   get workspaceUrl(): string | undefined {
     return this.client?.workspaceUrl;
@@ -71,6 +71,13 @@ export class DeviceConnection {
     return url;
   }
 
+  async cancelLogin(owner: AbortSignal): Promise<void> {
+    const request = this.enrollment;
+    if (request?.owner !== owner) return;
+    request.cancel.abort();
+    await request.done;
+  }
+
   async wishes(input: WishRequest, owner: AbortSignal, accountId?: string): Promise<{ status: number; data?: unknown }> {
     const signal = AbortSignal.any([owner, AbortSignal.timeout(45_000)]);
     if (this.closed || this.signingOut) return { status: 403 };
@@ -90,8 +97,9 @@ export class DeviceConnection {
     if (this.closed || this.enrollment) throw new Error("设备正在切换登录状态，请稍后重试。");
     const id = this.client?.registeredDeviceId;
     if (!id) return;
+    const origin=this.client?.account?.origin??cloudServerOrigin(this.options.server,this.options.development);
     this.signingOut = logoutDevice(this.options.credentials, this.options.development, id)
-      .then(() => this.reload()).finally(() => { this.signingOut = undefined; });
+      .then(() => this.reload()).then(()=>this.options.onLogout?.(origin)).finally(() => { this.signingOut = undefined; });
     return this.signingOut;
   }
 

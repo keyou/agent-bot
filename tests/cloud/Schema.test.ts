@@ -94,11 +94,11 @@ test.each([1, 2, 3, 4])("cloud upgrades from schema %i preserve accounts and ses
     expect(reopened.workspaceDevice(id, "device", "profile")).toEqual(reopened.workspaceDevice(id, number, original.profileNumber));
     reopened.close();
     const future = new Database(filename); opened.push(future);
-    expect(future.prepare("SELECT COUNT(*) AS total FROM cloud_migrations").get()).toEqual({ total: 12 });
+    expect(future.prepare("SELECT COUNT(*) AS total FROM cloud_migrations").get()).toEqual({ total: 13 });
     expect(future.prepare("SELECT device_number FROM cloud_device_directory WHERE id = 'device'").pluck().get()).toBe(number);
     expect(future.pragma("foreign_key_check")).toEqual([]);
     expect((future.pragma("table_info(cloud_accounts)") as Array<{ name: string }>).map(column => column.name)).toEqual(["id", "name", "avatar", "disabled_at", "created_at"]);
-    future.prepare("INSERT INTO cloud_migrations VALUES (13, ?)").run(Date.now()); future.close();
+    future.prepare("INSERT INTO cloud_migrations VALUES (14, ?)").run(Date.now()); future.close();
     expect(() => new CloudStore(filename)).toThrow("requires a newer Agent Bot");
   } finally { for (const db of opened) { try { db.close(); } catch {} } fs.rmSync(directory, { recursive: true, force: true }); }
 });

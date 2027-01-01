@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <title>AgentBot Workspace</title>
+    <link rel="stylesheet" href="/assets/launcher.css" />
+    <link rel="stylesheet" href="/assets/titlebar.css" />
+    <script type="module" src="/assets/titlebar.js"></script>
+    <script defer src="/assets/launcher.js"></script>
+  </head>
+  <body>
+    <main>
+      <div class="portrait"><img width="134" height="134" src="/assets/kaka.svg" alt="" draggable="false" /></div>
+      <h1 id="title">欢迎使用 AgentBot Workspace</h1>
+      <p id="description">登录后将自动注册这台电脑，随时从其他设备接着工作。</p>
+      <div id="actions" hidden>
+        <button id="login" class="primary">登录</button>
+        <button id="skip">跳过登录</button>
+      </div>
+      <button id="retry" class="primary" hidden>重试</button>
+      <button id="back" hidden>返回登录</button>
+      <div id="remote" hidden></div>
+      <p id="status" role="status"></p>
+    </main>
+  </body>
+</html>

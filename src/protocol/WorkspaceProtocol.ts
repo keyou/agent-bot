@@ -1,9 +1,8 @@
+import { STREAM_WINDOW_BYTES } from "./StreamLimits.js";
 import { z } from "zod";
 import { deviceNameSchema } from "./DeviceStatusProtocol.js";
 export const WORKSPACE_PROTOCOL_VERSION = 1;
-export const STREAM_CHUNK_BYTES = 32 * 1024;
-export const STREAM_WINDOW_BYTES = 256 * 1024;
-export const MAX_CONNECTION_STREAMS = 32;
+export { STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES, MAX_CONNECTION_STREAMS } from "./StreamLimits.js";
 export const MAX_FRAME_BYTES = 96 * 1024;
 export const DEVICE_LEASE_MS = 30_000;
 const streamId = z.uuid();

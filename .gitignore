@@ -1,4 +1,17 @@
 node_modules/
+desktop/src/DesktopContract.ts
+desktop/src/ProfileCloud.ts
+desktop/src/ProfileVault.ts
+desktop/src/Lan.ts
+desktop/src/LanClient.ts
+desktop/src/loopback.ts
+desktop/src/StreamLimits.ts
+desktop/src/WorkspaceAttachments.ts
+desktop/src/profilePaths.ts
+desktop/src/browserPort.ts
+desktop/out/
+desktop/resources/
+desktop/bundle/
 dist/
 *.tgz
 .worktrees/

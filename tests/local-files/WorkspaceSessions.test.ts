@@ -228,7 +228,13 @@ async function fixture(options: {
   const origin = new URL(app.publicBaseUrl).origin;
   const base = `http://127.0.0.1:${app.port}${basePath}`;
   const host = options.publicBaseUrl ? { Host: new URL(origin).host, "X-Forwarded-Proto": new URL(origin).protocol.slice(0, -1) } : undefined;
-  cleanup.push(async () => { await viewer.close(); options.temporary?.close(); store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  cleanup.push(async () => {
+    await viewer.close();
+    options.temporary?.close();
+    store.close();
+    // On Windows the directory watcher may still be releasing its handle.
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
   for (const [id, kind] of [["task-a", "codex"], ["task-b", "codex"], ["hidden-acp", "acp"]] as const) {
     store.createSession({ localSessionId: id, contextKey: "chat_id:private", agentName: "test-agent", cwd, status: "ready" });
     store.updateRuntimeSession(id, { runtimeKind: kind, remoteSessionId: `${id}-remote`, title: id });
@@ -1609,12 +1615,14 @@ test("safe restart ignores idle shells and waits for Workspace terminal commands
       phase: "waiting_tasks", activity: { activeTerminals: 1, terminalBlockers: [{ state: "running" }] },
     }));
     t.setCommandStatus("idle");
+    expect(await (await t.postTerminal("status", grant)).json()).toMatchObject({state:"running", commandStatus:"idle"});
     connection.ws.send(JSON.stringify({ type: "visibility", foreground: true }));
     await vi.waitFor(() => expect(t.terminal.listActiveTerminals()[0]).toMatchObject({ foreground: true, command: { status: "idle" } }));
     await vi.waitFor(() => expect(scheduler.status).toMatchObject({ phase: "countdown", activity: { activeTerminals: 0 } }));
     connection.ws.send(JSON.stringify({ type: "input", data: "example\r" }));
     await vi.waitFor(() => expect(scheduler.status).toMatchObject({ phase: "waiting_tasks", activity: { activeTerminals: 1 } }));
     t.setCommandStatus("running");
+    expect(await (await t.postTerminal("status", grant)).json()).toMatchObject({state:"running", commandStatus:"running"});
     const closed = await t.postTerminal("close", grant);
     expect(closed.status).toBe(200);
     expect(await closed.json()).toMatchObject({ state: "closed" });
@@ -1754,6 +1762,43 @@ test("pages the current branch without including reset siblings and protects tur
   expect(older.task.metrics).toEqual(data.task.metrics);
   expect((await f.get("/detail?task=task-a&turn=private-other")).status).toBe(404);
   expect((await f.get("/detail?task=task-a&turn=abandoned")).status).toBe(404);
+});
+
+test("HTML under a directory opened without a task can use that directory, never a client-selected project", async () => {
+  const f = await fixture();
+  fs.mkdirSync(path.join(f.cwd, "pages"));
+  fs.writeFileSync(path.join(f.cwd, "pages", "a.html"), '<img src="../shared.png"><img src="../../private.png">');
+  fs.writeFileSync(path.join(f.cwd, "shared.png"), "shared");
+  fs.writeFileSync(path.join(f.root, "private.png"), "secret");
+  await f.login();
+  const { id } = await (await f.post("/directory", { address: f.cwd })).json();
+  const route = "/directory?local=" + id + "&api=render-html&entry=pages/a.html&project=" + encodeURIComponent(f.root);
+  const html = await (await f.get(route)).text();
+  expect(html).toContain(Buffer.from("shared").toString("base64"));
+  expect(html).not.toContain(Buffer.from("secret").toString("base64"));
+});
+
+test("task HTML outside the project loads only its own subtree and the task project", async () => {
+  const f = await fixture();
+  const outside = path.join(f.root, "other-worktree", "docs");
+  fs.mkdirSync(path.join(outside, "images"), { recursive: true });
+  const file = path.join(outside, "index.html");
+  fs.writeFileSync(path.join(f.cwd, "app.png"), "project-image");
+  fs.writeFileSync(path.join(outside, "images", "ok.png"), "child-image");
+  fs.writeFileSync(path.join(outside, "..", "private.png"), "private-image");
+  fs.writeFileSync(file, '<img src="/app.png"><img src="./images/ok.png"><img src="../private.png">');
+  await f.login();
+  const { id } = await (await f.post("/directory", { address: file, task: "task-a" })).json();
+  const route = "/directory?task=task-a&directory=" + id + "&api=render-html&entry=index.html";
+  const html = await (await f.get(route)).text();
+  expect(html).toContain(Buffer.from("project-image").toString("base64"));
+  expect(html).toContain(Buffer.from("child-image").toString("base64"));
+  expect(html).not.toContain(Buffer.from("private-image").toString("base64"));
+  expect((await f.get(route.replace("task-a", "task-b"))).status).toBe(404);
+  const dynamic = route + "&htmlKind=image&htmlAsset=";
+  expect((await f.get(dynamic + "images/ok.png")).status).toBe(200);
+  expect((await f.get(dynamic + "../private.png")).status).toBe(404);
+  expect((await f.get(dynamic.replace("task-a", "task-b") + "images/ok.png")).status).toBe(404);
 });
 
 test("renders sibling worktree file links with their source line for the workspace sidebar", async () => {
@@ -3857,9 +3902,10 @@ test("Workspace pet receives only task activity summaries for accessible tasks w
     const activity = buffer.split("\n\n").filter(packet => packet.includes("event: task-activity\n"))
       .map(packet => JSON.parse(packet.split("\ndata: ")[1]!));
     expect(activity).toEqual([
-      { type:"turn_started", id:"task-b", title:"task-b" },
-      { type:"turn_completed", id:"task-b", title:"task-b" },
+      { eventId:expect.stringMatching(/^[\w-]{43}$/u), type:"turn_started", id:"task-b", title:"task-b" },
+      { eventId:expect.stringMatching(/^[\w-]{43}$/u), type:"turn_completed", id:"task-b", title:"task-b" },
     ]);
+    expect(activity[0].eventId).not.toBe(activity[1].eventId);
   } finally { await reader.cancel(); }
 });
 
@@ -5113,3 +5159,106 @@ test("multiplexes changes and refocuses in-place; reconnects require resync", as
   try { expect(decoder.decode((await reconnect.read()).value)).toContain("event: sync"); }
   finally { await reconnect.cancel(); }
 }, 10_000);
+
+test("LAN pairing requires local approval, pins the Host and restores the same Profile over TLS",async()=>{
+  const {LanService}=await import("../../src/lan/LanService.js");
+  const {pairComputer,LanConnection,trustedTls}=await import("../../src/connection/LanClient.js");
+  const {request}=await import("node:https");
+  const f=await fixture();
+  const profileId=f.store.identity.profile.id;
+  f.setOwner(profileId);
+  let storedKey:string|null=null;
+  const lan=new LanService(f.root,{...f.viewer.connectionEndpoint(),registry:f.viewer.remoteRequests,profileId},false,{
+    keys:()=>({getPassword:()=>storedKey,setPassword:value=>{storedKey=value;}})
+  });
+  try {
+    await lan.control({op:"enable",options:{host:"127.0.0.1",port:0}});
+    const invite=await lan.control({op:"invite"});
+    if(!("link" in invite) || !invite.link)throw Error("No LAN invite");
+    const signal=AbortSignal.timeout(9000);
+    const device=await pairComputer(invite.link,"Workspace test",id=>{void lan.control({op:"approve",id});},signal);
+    await expect(pairComputer(invite.link,"Duplicate",()=>{},signal)).rejects.toThrow();
+    let saved="";
+    const client=new LanConnection(device,value=>{saved=value.refresh;});
+    const before=device.refresh, access=await client.bearer();
+    expect(saved).not.toBe(before);
+    const read=(url:string,headers:Record<string,string>={})=>new Promise<{status:number,body:string}>((resolve,reject)=>{
+      const req=request(device.origin+url,{...trustedTls(device),headers,signal},res=>{
+        let body="";res.setEncoding("utf8");
+        res.on("data",part=>{body+=part;});
+        res.on("end",()=>resolve({status:res.statusCode!,body}));
+      });req.on("error",reject);req.end();
+    });
+    const auth={authorization:"Bearer "+access};
+    expect((await read("/workspace/tasks")).status).toBe(401);
+    expect((await read("/workspace/tasks",{...auth,origin:"https://other.example"})).status).toBe(401);
+    expect((await read("/workspace/protocol",auth)).status).toBe(200);
+    expect(JSON.parse((await read("/workspace/session",auth)).body).csrf).toBeTruthy();
+    expect((await read("/workspace/tasks",auth)).body).toContain("task-a");
+    const stream=await new Promise<import("node:http").IncomingMessage>((resolve,reject)=>{
+      const req=request(device.origin+"/workspace/events?page="+randomUUID(),{...trustedTls(device),headers:auth,signal},resolve);
+      req.on("error",reject);req.end();
+    });
+    expect(stream.headers["content-type"]).toContain("text/event-stream");
+    const ended=new Promise<void>(resolve=>stream.once("close",resolve));
+    stream.resume();
+    await lan.control({op:"revoke",id:device.id});
+    await ended;
+    expect((await read("/workspace/tasks",auth)).status).toBe(401);
+    await expect(new LanConnection(device,()=>{}).bearer()).rejects.toThrow();
+    await lan.control({op:"disable"});
+  }finally{await lan.close();}
+},20000);
+
+test("LAN site uses a browser-only cookie and rejects other origins, credentials and old invitations",async()=>{
+  const {LanService}=await import("../../src/lan/LanService.js");
+  const {request}=await import("node:https");
+  const {generate}=await import("selfsigned");
+  const f=await fixture();
+  const profileId=f.store.identity.profile.id;
+  f.setOwner(profileId);
+  const host={...f.viewer.connectionEndpoint(),registry:f.viewer.remoteRequests,profileId};
+  const listener=new LanService(f.root,host);
+  const data=await generate([{name:"commonName",value:"127.0.0.1"}],{keyType:"ec",curve:"P-256",extensions:[
+    {name:"subjectAltName",altNames:[{type:7,ip:"127.0.0.1"}]}]});
+  const cert=path.join(f.root,"test.pem"),key=path.join(f.root,"test-key.pem");
+  fs.writeFileSync(cert,data.cert);fs.writeFileSync(key,data.private);
+  const options={host:"127.0.0.1",port:0,cert,key};
+  try{
+    await expect(new LanService(f.root,host,true).control({op:"enable",options})).rejects.toThrow();
+    await listener.control({op:"enable",options});
+    const info=await listener.control({op:"invite"});
+    if(!("browserLink" in info)|| !info.browserLink)throw Error("No browser URL");
+    const origin=info.origin;
+    const send=(url:string,headers:Record<string,string>,payload?:object)=>new Promise<{status:number,body:string,cookie?:string}>((resolve,reject)=>{
+      const req=request(origin+url,{ca:data.cert,agent:false,method:payload?"POST":"GET",signal:AbortSignal.timeout(5000),
+        headers:{"content-type":"application/json",...headers}},res=>{
+          let body="";
+          res.setEncoding("utf8");
+          res.on("data",part=>{body+=part;});
+          res.on("end",()=>resolve({status:res.statusCode!,body,cookie:res.headers["set-cookie"]?.[0]}));
+        });
+      req.on("error",reject);req.end(JSON.stringify(payload));
+    });
+    const registration={secret:new URL(info.browserLink).hash.slice(1),name:"browser"};
+    expect((await send("/pair",{})).status).toBe(200);
+    expect((await send("/lan/pair",{origin:"https://other.example"},registration)).status).toBe(403);
+    const attempt=JSON.parse((await send("/lan/pair",{origin},registration)).body);
+    const claim={id:attempt.id,claim:attempt.claim};
+    await listener.control({op:"approve",id:claim.id});
+    expect((await send("/lan/claim",{},claim)).status).toBe(403);
+    const response=await send("/lan/claim",{origin},claim);
+    expect(response.cookie).toMatch(/^__Host-agentbot-lan=.*; Path=\/; HttpOnly; Secure; SameSite=Strict/);
+    expect(JSON.parse(response.body)).toEqual({pending:false});
+    const cookie=response.cookie!.split(";")[0]!;
+    expect((await send("/workspace",{cookie})).status).toBe(200);
+    expect((await send("/workspace/tasks",{cookie})).body).toContain("task-a");
+    expect((await send("/workspace/tasks",{cookie,origin:"https://other.example"})).status).toBe(401);
+    expect((await send("/workspace/tasks",{cookie,origin},{})).status).not.toBe(200);
+    await listener.close();
+    await listener.restore();
+    expect((await send("/workspace/tasks",{cookie})).body).toContain("task-a");
+    await listener.control({op:"revoke",id:claim.id});
+    expect((await send("/workspace/tasks",{cookie})).status).toBe(401);
+  }finally{await listener.close();}
+},20000);

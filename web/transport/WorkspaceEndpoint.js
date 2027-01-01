@@ -1,17 +1,17 @@
 
 /** Address and credential scope belong to an endpoint, independently of the wire protocol. */
 export class WorkspaceEndpoint {
-  constructor({prefix = '', csrf = '', remote = false, device} = {}) {
+  constructor({prefix = '', csrf = '', remote = false, device, native = false} = {}) {
     this.device = device;
     this.prefix = prefix; this.csrf = csrf; this.remote = remote;
     this.resourceOrigins = new Set(); this.hostBasePath = '';
-    this.features = Object.freeze({accountAccess:remote, hostAssets:!remote});
+    this.features = Object.freeze({accountAccess:remote, hostAssets:!remote && !native});
   }
   url(input) {
-    const value = new URL(String(input), window.location.href);
+    let value = new URL(String(input), window.location.href);
     if (value.origin !== window.location.origin) {
       if (!this.resourceOrigins.has(value.origin)) throw new Error('Workspace resource has an untrusted origin.');
-      value.protocol = window.location.protocol; value.host = window.location.host; value.port = window.location.port;
+      value = new URL(window.location.origin + value.pathname + value.search + value.hash);
     }
     if (this.prefix && this.hostBasePath && value.pathname.startsWith(this.hostBasePath + '/')) value.pathname = value.pathname.slice(this.hostBasePath.length);
     if (this.prefix && !value.pathname.startsWith(this.prefix + '/')) value.pathname = this.prefix + value.pathname;

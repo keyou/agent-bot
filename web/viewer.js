@@ -277,15 +277,17 @@ function mountViewer(initial) {
 
 
 
+import { previewData } from './client/PreviewData.js';
 const bootstrap = document.getElementById('page-bootstrap');
 if (bootstrap) {
-  const input = JSON.parse(bootstrap.textContent);
-  void prepareConnection([input.eventsUrl, ...input.actions.map(action => action.href)]).then(() => {
+  void previewData(bootstrap).then(input => {
+  return prepareConnection([input.eventsUrl, ...input.actions.map(action => action.href)]).then(() => {
     document.title = input.title + ' · Agent Bot';
     document.body.dataset.viewMode = input.viewMode ? 'rendered' : '';
     if (input.eventsUrl) document.body.dataset.eventsUrl = workspaceClient.resource(input.eventsUrl);
     if (input.diagramScriptPath) document.body.dataset.diagramScript = workspaceClient.resource(input.diagramScriptPath);
     document.body.innerHTML = renderViewerBody(input, url => workspaceClient.resource(url));
     mountViewer(input.document); window.agentBotDiagrams?.scan();
+    });
   }).catch(error => { document.body.textContent = error.message; });
 } else mountViewer();

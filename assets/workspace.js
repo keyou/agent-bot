@@ -1,4 +1,6 @@
+import {platform} from '../web/platform/PlatformServices.js';
 import { workspaceClient } from "../web/client/WorkspaceClient.js";
+import { SidebarBrowser } from "../web/client/SidebarBrowser.js";
 import { connectionDetails, requestBars } from "../web/transport/ConnectionState.js";
 import { ConnectionNotice } from '../web/ConnectionNotice.js';
 import { richHtml } from "../web/rendering/rich-content.js";
@@ -5763,6 +5765,7 @@ import { measureResize } from "./workspace-performance.js";
     }
     closeViews(key) {
       for (const tab of this.views.get(key)?.values() || []) {
+        tab.browser?.close(); tab.browser = undefined;
         tab.titleController?.abort(); tab.archive?.cancel(); tab.frame?.remove(); tab.frame = tab.preview = undefined;
       }
       this.views.delete(key); this.pinnedTabs.delete(key);
@@ -6334,6 +6337,7 @@ import { measureResize } from "./workspace-performance.js";
       this.frameLayer.hidden = !framed; this.content.hidden = framed;
       for (const views of this.views.values()) for (const tab of views.values()) if (tab.frame) {
         tab.frame.hidden = tab.frame !== current?.frame;
+        tab.browser?.sync(!this.hidden && this.dataset.view === 'content' && !tab.frame.hidden);
         if (tab.kind === 'terminal') {
           this.syncTerminalFrame(tab,!this.hidden && this.dataset.view === 'content' && !tab.frame.hidden);
         }
@@ -6926,7 +6930,7 @@ import { measureResize } from "./workspace-performance.js";
     updateAddress() {
       const tab = this.tabs.get(this.activeKey); if (!this.addressInput || !tab) return;
       const suffix = (tab.hash || '').replace(/^#L(\d+)$/u,':$1');
-      this.addressInput.value = tab.draft ?? (['file','diff'].includes(tab.kind)?tab.path+suffix:tab.kind==='web'?tab.path:'');
+      this.addressInput.value = tab.draft ?? (['file','diff'].includes(tab.kind)?tab.path+suffix:tab.kind==='web'?tab.browser?.url ?? tab.path:'');
       const picker = this.addressPicker;
       if (picker?.tab === tab && picker.breadcrumbs) this.renderAddressPath(picker,tab,suffix);
     }
@@ -6976,7 +6980,8 @@ import { measureResize } from "./workspace-performance.js";
         return;
       }
       this.toolbar.hidden = false; this.toolbar.replaceChildren();
-      const hint = element('p',tab.kind === 'web'?'网页仍可能受网站嵌入策略、第三方 Cookie 或混合内容限制，可在新窗口打开。':appBase?'输入文件、目录路径或 HTTP / HTTPS 网址。':'输入项目内文件路径或 HTTP / HTTPS 网址。','launch-hint'), input = this.renderAddress(tab,hint);
+      const browser = tab.kind === 'web' && platform.browser;
+      const hint = element('p',tab.kind === 'web' && !browser?'网页仍可能受网站嵌入策略、第三方 Cookie 或混合内容限制，可在新窗口打开。':appBase?'输入文件、目录路径或 HTTP / HTTPS 网址。':'输入项目内文件路径或 HTTP / HTTPS 网址。','launch-hint'), input = this.renderAddress(tab,hint);
       const actions = element('div',undefined,'workspace-view-actions'); this.toolbar.append(actions);
       const list = iconControl('button','tree','返回文件列表','mobile-list'); list.onclick = () => this.showList(); actions.append(list);
       if (tab.kind === 'new') {
@@ -7010,6 +7015,18 @@ import { measureResize } from "./workspace-performance.js";
         this.content.replaceChildren(tab.launch); this.renderedKey = tab.key; this.syncFrames(); return;
       }
       try {
+        const external = iconControl('a','external',browser?'在系统浏览器中打开':'新窗口打开');
+        external.href = tab.path; external.target = '_blank'; external.rel = 'noopener noreferrer'; actions.append(external);
+        if (browser) {
+          if (!tab.browser) {
+            tab.browser = new SidebarBrowser(this,tab,webAddress(tab.path));
+            tab.frame = tab.browser.slot;
+            this.frameLayer.append(tab.frame);
+          }
+          tab.browser.attach(external,forceRefresh);
+          this.renderedKey = tab.key; this.syncFrames(); this.queuePersist();
+          return;
+        }
         if (!tab.frame) {
           this.content.replaceChildren(element('div','正在打开…','content-empty')); this.syncFrames();
           if (!this.isConnected || generation !== this.generation || !this.tabs.has(tab.key)) return;
@@ -7021,7 +7038,6 @@ import { measureResize } from "./workspace-performance.js";
           frame.src = url.toString(); tab.frame = frame; this.frameLayer.append(frame);
         } else if (forceRefresh) tab.frame.src = tab.frame.src;
         this.loadWebTitle(tab,forceRefresh);
-        const external = iconControl('a','external','新窗口打开'); external.href = tab.path; external.target = '_blank'; external.rel = 'noopener noreferrer'; actions.append(external);
         const label = element('span','无法内嵌时在新窗口打开','frame-hint'); label.dataset.tooltip = hint.textContent; actions.append(label);
         this.renderedKey = tab.key; this.syncFrames(); this.queuePersist();
       } catch (error) {
@@ -7111,10 +7127,44 @@ import { measureResize } from "./workspace-performance.js";
       const tab = this.tabs.get(this.activeKey), frame = tab?.preview?.htmlFrame;
       if (!frame || !frame.contentWindow || event.source !== frame.contentWindow || this.htmlLinks) return;
       const port = this.htmlLinks = event.ports[0];
+      // Resolve media only against this mounted document. Never fetch a URL supplied by the frame.
+      const pending = [], endpoint = new URL(frame.src,window.location.href);
+      let active = 0, budget = 512;
+      const current = () => this.htmlLinks === port && frame.isConnected && this.tabs.get(this.activeKey) === tab
+        && tab.preview?.htmlFrame === frame && this.renderedKey === tab.key;
+      const next = async () => {
+        if (!pending.length || active >= 4 || !current()) return;
+        const {id,ref,kind} = pending.shift();
+        active++;
+        let url;
+        try {
+          const target = new URL(endpoint);
+          target.searchParams.set('htmlAsset',ref);
+          target.searchParams.set('htmlKind',kind);
+          const response = await fetch(target,{credentials:'same-origin',redirect:'error'});
+          if (response.ok) {
+            const {data} = await response.json();
+            if (typeof data === 'string' && /^data:(?:(?:image|video|audio)\/[\w.+-]+|text\/vtt);base64,/u.test(data)) url = data;
+          }
+        } catch { /* A missing resource should not interrupt the preview. */ }
+        active--;
+        if (current()) port.postMessage({id,url});
+        next();
+      };
       port.onmessage = ({data:href}) => {
-        if (this.htmlLinks !== port || !frame.isConnected || this.hidden || this.dataset.view !== 'content'
-          || this.tabs.get(this.activeKey) !== tab || tab.preview?.htmlFrame !== frame || this.renderedKey !== tab.key
-          || typeof href !== 'string' || !href || href.length > 16384 || /[\x00-\x1f\x7f]/u.test(href)) return;
+        if (!current()) return;
+        if (typeof href === 'object' && href) {
+          if (endpoint.origin !== window.location.origin || endpoint.searchParams.get('api') !== 'render-html'
+            || !Number.isSafeInteger(href.id) || !['image','media'].includes(href.kind)
+            || typeof href.ref !== 'string' || !href.ref || href.ref.length > 8192) return;
+          if (budget <= 0 || pending.length >= 128) { port.postMessage({id:href.id}); return; }
+          budget--;
+          pending.push(href);
+          next();
+          return;
+        }
+        if (this.hidden || this.dataset.view !== 'content' || typeof href !== 'string'
+          || !href || href.length > 16384 || /[\x00-\x1f\x7f]/u.test(href)) return;
         try { this.openHtmlLink(tab,href); }
         catch (error) { this.showPreviewNotice(this.previewNotice,tab,error.message,'toolbar'); }
       };
@@ -7290,10 +7340,13 @@ import { measureResize } from "./workspace-performance.js";
       return -1;
     }
     updateNavigation() {
-      this.navigationBack.disabled = this.nextVisit(-1) < 0;
-      this.navigationForward.disabled = this.nextVisit(1) < 0;
+      const browser = this.tabs.get(this.activeKey)?.browser;
+      this.navigationBack.disabled = !browser?.back && this.nextVisit(-1) < 0;
+      this.navigationForward.disabled = !browser?.forward && this.nextVisit(1) < 0;
     }
     traverseVisits(direction) {
+      const browser = this.tabs.get(this.activeKey)?.browser;
+      if (direction < 0 ? browser?.back : browser?.forward) return browser.send(direction < 0 ? 'back' : 'forward');
       // Browser history also contains other tasks and iframe navigations, including cross-origin pages.
       const index = this.nextVisit(direction);
       if (index < 0) return;
@@ -8785,7 +8838,7 @@ import { measureResize } from "./workspace-performance.js";
     }
     updateProjectHeading(name, directory) {
       const heading = this.querySelector('.workspace-title');
-      heading.textContent = name+' · Workspace';
+      heading.textContent = platform.context ? name : name+' · Workspace';
       if (directory) heading.dataset.tooltip = directory;
       else delete heading.dataset.tooltip;
     }

@@ -1,3 +1,4 @@
+import { platform } from '../platform/PlatformServices.js';
 import { WorkspaceProtocol } from '../protocol/WorkspaceProtocol.js';
 import { createWorkspaceTransport } from '../transport/createWorkspaceTransport.js';
 import { workspaceRecovery } from './WorkspaceRecovery.js';
@@ -8,7 +9,7 @@ export class WorkspaceClient {
   constructor(options = {}) { this.configure(options); }
   configure({transport, ...options} = {}) {
     this.session?.close();
-    this.transport = transport || createWorkspaceTransport(options);
+    this.transport = transport || createWorkspaceTransport({openPort:platform.openPort,...options});
     this.session = new WorkspaceProtocol(this.transport);
   }
   get connection() { return this.transport.connection; }

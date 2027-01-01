@@ -1,0 +1,59 @@
+name: Desktop installers
+on:
+  workflow_dispatch:
+    inputs:
+      include_host:
+        type: boolean
+        default: false
+        description: Include an isolated AgentBot and Node runtime
+      sign:
+        type: boolean
+        default: false
+        description: Sign using the protected desktop-release environment
+permissions:
+  contents: read
+jobs:
+  installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, macos-15-intel, macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    environment: ${{ inputs.sign && 'desktop-release' || 'desktop-preview' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm --prefix desktop ci
+      - run: npm run build
+      - run: npm --prefix desktop run build
+      - run: npm --prefix desktop test
+      - if: runner.os == 'Windows'
+        run: npm --prefix desktop run test:installer
+      - if: inputs.include_host
+        run: npm --prefix desktop run bundle
+      - name: Build native installer
+        env:
+          AGENTBOT_INCLUDE_HOST: ${{ inputs.include_host && '1' || '0' }}
+          DESKTOP_RELEASE: ${{ inputs.sign && '1' || '0' }}
+          CSC_LINK: ${{ inputs.sign && runner.os == 'macOS' && secrets.MAC_CERT || inputs.sign && runner.os == 'Windows' && secrets.WINDOWS_CERT || '' }}
+          CSC_KEY_PASSWORD: ${{ inputs.sign && runner.os == 'macOS' && secrets.MAC_CERT_PASSWORD || inputs.sign && runner.os == 'Windows' && secrets.WINDOWS_CERT_PASSWORD || '' }}
+          APPLE_ID: ${{ inputs.sign && runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ inputs.sign && runner.os == 'macOS' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ inputs.sign && runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+          DESKTOP_FEED: ${{ vars.DESKTOP_FEED && format('{0}/{1}/{2}/', vars.DESKTOP_FEED, inputs.include_host && 'complete' || 'client', matrix.runner) || '' }}
+        run: npm --prefix desktop run release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workspace-${{ matrix.runner }}
+          path: |
+            desktop/out/*/*.exe
+            desktop/out/*/*.dmg
+            desktop/out/*/*.zip
+            desktop/out/*/*.AppImage
+            desktop/out/*/*.blockmap
+            desktop/out/*/*.yml
+            desktop/out/*/SHA256SUMS
+          if-no-files-found: error

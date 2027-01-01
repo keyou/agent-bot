@@ -1,10 +1,12 @@
+import {platform} from './platform/PlatformServices.js';
 import { workspaceClient } from './client/WorkspaceClient.js';
 import { acceptLocalHandoff } from './client/WorkspaceMode.js';
 import { accountClient } from './client/AccountClient.js';
 import { retryWorkspaceConnection } from './client/WorkspaceRecovery.js';
 import { connectionError } from './protocol/ProtocolError.js';
 import { ConnectionNotice } from './ConnectionNotice.js';
-const config = JSON.parse(document.getElementById('workspace-bootstrap')?.textContent || '{}');
+const config = platform.context || JSON.parse(document.getElementById('workspace-bootstrap')?.textContent || '{}');
+if(platform.context?.pairedOrigin)workspaceClient.trustResource(platform.context.pairedOrigin);
 const script = document.getElementById('workspace-script')?.getAttribute('src') || './assets/workspace.js';
 Object.assign(document.body.dataset, {
   workspaceUrl: config.workspaceUrl || window.location.href,
@@ -38,6 +40,7 @@ if (config.root === undefined || routePrefix) {
     if (url.href !== location.href) history.replaceState(history.state, '', url);
   }
   workspaceClient.configure({mode:'cloud',prefix,device:config.device});
+  if (platform.context) workspaceClient.trustResource(config.cloudServer);
   if (routePrefix || device && profile) {
     document.body.dataset.workspaceApp = prefix + '/workspace';
     document.body.dataset.workspaceUrl = workspaceClient.url('/workspace').href;
@@ -57,7 +60,7 @@ if (config.root === undefined || routePrefix) {
   const start = () => pending ??= (async () => {
     if (!prefix) { window.location.replace('/'); return; }
     await retryWorkspaceConnection(async () => {
-      const session = await accountClient.session();
+      const session = await (platform.account || accountClient).session();
       if (!session.authenticated) throw connectionError(401);
       workspaceClient.account = session.account;
       workspaceClient.authorize(session.csrf,session.workspaceCapabilities);

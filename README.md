@@ -107,6 +107,41 @@ The `@keyou007/agent-bot` npm package runs your local agents and Workspace. `age
 
 `agentbot device status` verifies the saved device credential with the server. Confirmed revocation reports an invalid authorization while preserving the local credential. The background connector stops retrying it. Re-login replaces it atomically only after fresh authorization succeeds; cancellation or failure leaves it intact. Network or TLS failures preserve the credential and report an unknown state (`paired: null`, `valid: null`, exit code 2). Local direct Workspace access remains independent of this cloud authorization.
 
+### Desktop Workspace
+
+The [Electron client](desktop/README.md) opens the CLI's default local Profile (`AGENT_BOT_HOME` or `~/.agent-bot`) and shares its tasks, projects and settings. Signing in through the system browser automatically registers this computer and opens Workspace. No separate device confirmation is needed. Existing device registrations stay intact. Choose **跳过登录** to work locally without a cloud account or Feishu. Click **登录** at the top right of Workspace to sign in later. Your avatar then opens the account menu. Both local and remote tasks use the bundled interface. Choose the execution device above the message box when creating a task. Tasks stay on the chosen device and Profile. Files and references stay with their source when carrying a text draft to another device.
+
+The desktop toolbar shares the title bar. On Windows and Linux, click the menu button in the upper left or press `Alt+F` to open the main menu. Click the search icon next to the sidebar button to open the command palette.
+
+Desktop shows the account already signed in to the local service. Access to other devices may require browser authorization for that same account. Confirming sign-out signs both the client and the local service out. The file panel button is pinned by default. Drag tools between the title bar and **…** to pin, unpin or reorder them. Open the terminal from **☰ → 视图 → 终端**.
+
+Workspace asks for confirmation on quit only when a terminal reports a running command. Unsent text, attachments, annotations and references stay on this computer for the next time you open the same workspace. Temporary tasks do not retain drafts.
+
+The Windows x64 installer lets you choose the install folder, desktop shortcut and launch-at-login setting. You can keep browsing the Workspace tips after setup finishes. Upgrades reuse the existing folder. If WebView2 is unavailable, the offline NSIS wizard handles setup. See [Windows installation](desktop/README.md#windows-安装) for the client-only and bundled editions.
+
+Build the repository, then run `npm --prefix desktop ci` and `npm --prefix desktop run dev`. The optional combined installer includes an isolated Node runtime and the client CLI. See the [design and acceptance criteria](docs/specs/2026-12-30-agentbot-workspace-electron-design.md).
+
+### Desktop and paired LAN access
+
+Desktop loads its bundled UI and shares the CLI's default Profile. When running `agentbot login`, use the Profile link on this computer to authorize the user and register the device together. The alternative link only registers the device. Existing device registrations may still need user authorization for access to other computers. A native session lasts only for the current process if the OS credential store is unavailable.
+
+The TLS listener is off by default. Start the service on the execution computer. Remove any existing unauthenticated non-loopback HTTP access and replace the example address with that computer's private IPv4 address.
+
+```powershell
+agentbot lan enable --host 192.168.1.20 --port 8443
+agentbot lan invite
+agentbot lan status
+agentbot lan approve <request-id>
+```
+
+On the second computer, open the execution environment menu when creating a task. Paste the single-use invitation or import the image from `agentbot lan invite --output pairing.png`. Invitations expire in five minutes. Verify the request ID on both computers before approval. Approval grants full Workspace access including files, terminal and settings. Use `agentbot lan revoke <id>` to revoke a device or `agentbot lan disable` to stop listening while preserving existing pairings.
+
+On first use, AgentBot stores the Profile's LAN CA private key in the OS credential store. Linux requires Secret Service. Trust is scoped to the pairing. AgentBot does not install the CA in the system trust store. Service restarts and automatic server certificate renewals preserve existing pairings.
+
+If the IP or port changes, run `agentbot lan disable` and bind the new address with `agentbot lan enable`. Copy the `origin` from `agentbot lan status`. Close any Workspace windows for that device and use the edit button next to its name in the execution environment menu. The client verifies the original device identity before saving the address.
+
+For browsers, supply a trusted certificate and key when enabling LAN access and use `agentbot lan invite --browser`. See the [connection design](docs/specs/workspace-client-transport.md#72-局域网直连).
+
 ## Quick Start
 
 ### Requirements
@@ -628,7 +663,7 @@ Click text in a code, Diff, or rendered Markdown preview to place a reading care
 
 Markdown, HTML (`.html` and `.htm`) and SVG files open in preview mode. SVG uses an isolated image resource and keeps file scripts inactive. Use the file toolbar to switch between the rendered document and its line-numbered source in the same tab. The selected view is saved with the tab. In narrow layouts, line numbers scroll horizontally with the code in source and Diff previews. In wider layouts, they stay on the left, with the scrollbar starting beside them.
 
-In Workspace HTML previews, click a local link to open the target in a file tab. Relative paths start at the HTML file's directory. Section links jump to the target within the current or linked page. Files outside the shared project require a Workspace login. External HTTP and HTTPS links open in web tabs. The isolated preview supports inline styles, inline scripts and embedded media while blocking automatic loading of local and network resources.
+In Workspace HTML previews, click a local link to open the target in a file tab. Relative paths start at the HTML file's directory. Section links jump to the target within the current or linked page. Files outside the shared project require a Workspace login. External HTTP and HTTPS links open in web tabs. The preview can load local images, stylesheets, fonts, scripts and media from the task project or the HTML file’s directory, including their subdirectories. The sandbox blocks network requests and access to the outer page.
 
 In Files, Git changes and search results, use **Shift+click** to select a range of visible files. Use **Ctrl+click** (**⌘+click** on macOS) to add or remove individual files. Right-click a selected file to reference the group or write one annotation for all of them. Click the grouped draft attachment to open its first file. To edit a shared note, right-click the attachment and choose **Edit annotation**. Each file name opens separately in the sent message.
 
@@ -1001,7 +1036,7 @@ Markdown previews keep table cells at their content width. Wide tables scroll ho
 
 Local links in rendered Markdown open signed viewer pages for the referenced files or directories. Relative paths resolve from the Markdown file's directory; absolute paths, `file://` URLs, and line references are supported, and local images load through the same read-only service. Web links and the original code view are unchanged. Sharing a Markdown viewer link also gives its readers access to the local paths referenced in that document, so only share trusted documents.
 
-HTML files (`.html` and `.htm`) open in preview mode with a code toggle, line anchors, and live updates. Self-contained HTML can use inline styles, inline scripts, and embedded media inside an isolated frame. External resources, relative local assets, network requests, forms, and access to the outer viewer are not enabled. The rendered document is complete; only the code view is limited to the first 2 MiB.
+HTML files (`.html` and `.htm`) open in preview mode with a code toggle, line anchors, and live updates. A standalone file preview can load local images, stylesheets, fonts, scripts and media referenced within the HTML file’s directory and its subdirectories. The isolated frame blocks network requests, form submissions and access to the outer viewer. The preview renders the full document. The code view shows the first 2 MiB.
 
 CSV files (`.csv`, case-insensitive) open as read-only tables with row numbers, column letters, sticky labels, and horizontal/vertical scrolling. The first row remains data, not an inferred header. Standard comma-separated fields support quoted commas, escaped quotes, embedded newlines, empty cells, and UTF-8/UTF-16 BOM or GB18030 text decoding; numeric strings and formulas remain plain text. Preview reads at most the first 2 MiB and displays up to 500 records, 50 columns, and 4,000 characters per cell, with explicit truncation or malformed-quote notices. Incomplete records at the byte boundary are omitted. The code view displays up to 2,000 physical lines; raw/download links preserve the entire original file. Live updates retain the selected view and table scroll position.
 

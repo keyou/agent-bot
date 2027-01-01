@@ -1,0 +1,35 @@
+{
+  "name": "agentbot-desktop",
+  "version": "0.1.29-alpha.23",
+  "description": "AgentBot Workspace for desktop",
+  "author": "AgentBot",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "node scripts/contract.mjs && tsc -p tsconfig.json && node scripts/assets.mjs",
+    "bundle": "node scripts/bundle.mjs",
+    "dev": "npm run build && electron .",
+    "pack": "npm run build && electron-builder --dir",
+    "release": "npm run build && node scripts/build.mjs",
+    "test": "node --test tests/auth.mjs tests/drafts.mjs",
+    "test:installer": "node --test tests/installer.mjs",
+    "test:workbench": "node --import tsx tests/workspace.mjs"
+  },
+  "dependencies": {
+    "@napi-rs/keyring": "2.1.3",
+    "electron-updater": "6.8.11",
+    "proper-lockfile": "4.1.2",
+    "ws": "8.23.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.18.11",
+    "@types/ws": "8.18.1",
+    "electron": "45.8.3",
+    "electron-builder": "26.18.0",
+    "typescript": "7.0.2",
+    "yaml": "2.9.0"
+  }
+}

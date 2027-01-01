@@ -1,3 +1,4 @@
+import {platform} from '../web/platform/PlatformServices.js';
 import { narrowWorkspaceLayout } from '../web/shared/primitives.js';
 import { wishButton } from '../web/WorkspaceWishes.js';
 
@@ -50,7 +51,7 @@ import { wishButton } from '../web/WorkspaceWishes.js';
       this.layout();
     }
     layout() {
-      const compact = narrowWorkspaceLayout();
+      const compact = !platform.customTitlebar && narrowWorkspaceLayout();
       if (compact === this.compact) return;
       this.end(false);
       this.blockClick = false;
@@ -93,14 +94,19 @@ import { wishButton } from '../web/WorkspaceWishes.js';
         this.drag.pending = true;
         return;
       }
-      const find = selector => this.bar.querySelector(selector);
+      const owner = platform.customTitlebar ? this.app.querySelector('.workspace-header') : this.bar;
+      const find = selector => owner.querySelector(selector);
       this.controls = new Map([
         ['account',this.account],
         ['background',find('.pet-background-button')],['weather',find('.pet-sky-button')],['pet',find('.workspace-pet-toggle')],
-        ...[...this.bar.querySelectorAll('.quota-toggle')].map(button => ['quota:'+button.dataset.agent,button]),
+        ...[...owner.querySelectorAll('.quota-toggle')].map(button => ['quota:'+button.dataset.agent,button]),
         ['network',this.app.networkButton],['wishes',find('.workspace-wishes-toggle')],['panes',this.nav],
         ['theme',find('.toggle-theme')],['fullscreen',find('.toggle-fullscreen')],['files',find('.toggle-files')],
       ]);
+      if (platform.customTitlebar) {
+        this.desktopLayout?.();
+        return;
+      }
       const saved = this.read(preference);
       const order = Array.isArray(saved) ? [...new Set(saved.filter(key => typeof key === 'string').map(key => key === 'feedback' ? 'wishes' : key))] : [];
       const network = order.indexOf('network');
@@ -122,7 +128,7 @@ import { wishButton } from '../web/WorkspaceWishes.js';
       }
     }
     begin(event) {
-      if (this.compact || this.drag || event.button !== 0 || event.isPrimary === false) return;
+      if (platform.customTitlebar || this.compact || this.drag || event.button !== 0 || event.isPrimary === false) return;
       this.blockClick = false;
       const button = event.target.closest('[data-status-key]');
       if (!button || button.disabled) return;

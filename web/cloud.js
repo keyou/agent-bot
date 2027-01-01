@@ -9,6 +9,8 @@ import { setupBrowserLogins } from './BrowserLogins.js';
 import { deviceNameButton, editDeviceName } from './DeviceNameDialog.js';
 setupAppearance();
 setupDeviceRegistrationGuide();
+import { acceptDesktopRequest, finishDesktopLogin } from './DesktopAuthorization.js';
+acceptDesktopRequest();
 const workspaceReturn = new WorkspaceLoginReturn(window.location.href, sessionStorage);
 const byId = id => document.getElementById(id);
 const loginTitle = byId('auth-title').textContent;
@@ -185,6 +187,7 @@ async function start() {
   const previous = currentSession?.accountId;
   const session = currentSession = await accountClient.session();
   if (!session.authenticated) { showLogin(); return; }
+  if (await finishDesktopLogin(accountClient, session)) return;
   if (previous !== session.accountId) {
     document.querySelector('.device-name-dialog')?.close();
     editingName = false;

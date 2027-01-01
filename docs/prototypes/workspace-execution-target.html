@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>选择执行环境 · AgentBot Workspace</title>
+<style>
+*{box-sizing:border-box}
+:root{font:15px/1.5 system-ui,"Microsoft YaHei",sans-serif;background:#181818;color:#ededed;--muted:#aaa;--line:#424242;--hover:#3b3b3b}
+body{margin:0;min-height:100dvh}
+svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+button,input,textarea{font:inherit;color:inherit;border:none;background:transparent}
+input,textarea{outline:none}
+button{cursor:pointer;display:inline-flex;align-items:center;gap:8px;justify-content:center;padding:7px 12px;border-radius:20px}
+button:disabled{color:#878787;cursor:default}
+button:focus-visible{outline:2px solid #94ccff;outline-offset:-2px}
+button:hover:not(:disabled){background:var(--hover)}
+[hidden]{display:none!important}
+header,footer,.bar,.toolbar,.search,.head,.result{display:flex;align-items:center}
+header{padding:16px 24px;gap:10px;flex-wrap:wrap}
+header strong{font-weight:600;letter-spacing:-.2px}
+header span{color:var(--muted);font-size:13px}
+header button{margin-left:auto;font-size:13px;color:#c9c9c9;border:1px solid #3b3b3b}
+main{width:min(750px,calc(100% - 36px));margin:0 auto;padding-top:clamp(290px,42dvh,540px);position:relative}
+.intro{position:absolute;left:0;right:0;top:clamp(110px,23dvh,305px);text-align:center}
+h1{font-size:clamp(23px,3.6vw,31px);font-weight:550;letter-spacing:.3px;margin:0}
+.intro p{font-size:14px;color:var(--muted);margin-top:8px}
+.bar{gap:4px;margin:0 0 10px 8px;min-height:38px}
+.bar button{min-width:0;max-width:49%;white-space:nowrap;color:#b9b9b9}
+.bar span,.row>span,.row small,.result span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:0}
+.bar button[aria-expanded=true],.bar button.active{background:#303030;color:#f4f4f4}
+.bar button[aria-expanded=true]{background:#383838}
+.picker{position:absolute;bottom:calc(100% + 8px);width:min(375px,100%);z-index:2;background:#292929;border:1px solid #404040;box-shadow:0 10px 26px #0004;border-radius:21px;padding:8px}
+.anchor{position:relative}
+.head{justify-content:flex-start;font-weight:550;gap:4px;padding:1px 2px 6px}
+.head button{padding:5px}
+.search{margin:0 10px 5px;padding:7px 2px 11px;gap:8px;border-bottom:1px solid var(--line);color:#999}
+.search:focus-within{border-color:#727272}
+.search input{width:100%;min-width:0;color:#fff}
+.search input::placeholder,textarea::placeholder{color:#949494}
+#options{max-height:min(230px,32vh);overflow-y:auto}
+.row{width:100%;padding:10px 11px;justify-content:flex-start;gap:10px;border-radius:14px;min-height:43px}
+.row>span{flex:1;text-align:left}
+.row svg{width:19px}
+.row small{font-size:13px;max-width:42%;color:var(--muted)}
+.row:hover:not(:disabled){background:#3f3f3f}
+.row i{height:7px;width:7px;background:#79c69e;border-radius:50%;flex:none}
+.row:disabled i{background:#777}
+.empty{color:var(--muted);padding:18px;text-align:center}
+form{background:#303030;border:1px solid #414141;border-radius:24px;padding:15px 16px 12px;box-shadow:0 8px 25px #0001}
+form:focus-within{border-color:#626262}
+textarea{resize:vertical;width:100%;min-height:76px;max-height:28vh;padding:0 3px;font-size:16px;display:block}
+.toolbar{gap:8px;padding-top:8px;font-size:13px;color:#c2c2c2}
+.toolbar svg{width:17px}
+#send{margin-left:auto;border-radius:50%;background:#ededed;color:#191919;height:35px;width:35px}
+#send:hover:not(:disabled){background:#fff}
+#send:disabled{background:#494949;color:#888}
+#send svg{width:21px}
+#hint{margin:10px 8px;color:var(--muted);font-size:13px;min-height:21px}
+.result{margin:16px 0 0;padding:10px 12px;border:1px solid var(--line);border-radius:15px;gap:10px}
+.result>svg{color:#84d6ae}
+.result button{margin-left:auto;white-space:nowrap;background:#303030;font-size:13px}
+footer{justify-content:center;color:#909090;font-size:12px;padding:22px 8px 15px}
+@media(max-width:550px){header{padding:14px;gap:7px}header strong{font-size:14px}header button{padding:6px 9px}main{width:calc(100% - 24px);padding-top:clamp(276px,39dvh,330px)}.bar{margin-left:0}.bar button{gap:6px;padding:7px 10px}#options{max-height:155px}.result{flex-wrap:wrap}.result span{white-space:normal}}
+</style>
+</head>
+<body>
+<svg aria-hidden="true" style="position:absolute;width:0;height:0">
+<defs>
+<symbol id="laptop" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M3 17l-2 2a1 1 0 0 0 1 1h20a1 1 0 0 0 1-1l-2-2"/></symbol>
+<symbol id="cloud" viewBox="0 0 24 24"><path d="M6 19a5 5 0 0 1-.9-9.9 7 7 0 0 1 13.6.9A4.5 4.5 0 0 1 19 19Z"/></symbol>
+<symbol id="folder" viewBox="0 0 24 24"><path d="M2 18V6a2 2 0 0 1 2-2h5l2.5 3H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM2 10h20"/></symbol>
+<symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4 10-11"/></symbol>
+<symbol id="next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+<symbol id="prev" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+<symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+<symbol id="send-icon" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+<symbol id="user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/></symbol>
+</defs>
+</svg>
+<header><strong>AgentBot Workspace</strong><span>/ 新建任务</span><button id="account" title="模拟切换登录状态"><svg><use href="#user"/></svg><span id="accountText">模拟退出</span></button></header>
+<main>
+<div class="intro" id="intro"><h1>想完成什么任务？</h1><p id="introText">先选执行环境，再选项目</p></div>
+<div class="anchor">
+<div id="picker" class="picker" role="group" aria-label="选择执行环境">
+<div class="head" id="subhead" hidden><button id="back" aria-label="返回执行环境"><svg><use href="#prev"/></svg></button><span>远程设备</span></div>
+<label class="search"><svg><use href="#search"/></svg><input id="query" autocomplete="off" placeholder="搜索执行环境" aria-label="搜索执行环境"></label>
+<div id="options"></div>
+</div>
+<div class="bar">
+<button id="env" class="active" aria-controls="picker" aria-expanded="true"><svg><use id="envIcon" href="#laptop"/></svg><span id="envName">本机</span></button>
+<button id="project" aria-controls="picker" aria-expanded="false"><svg><use href="#folder"/></svg><span id="projectName">选择项目</span></button>
+</div>
+</div>
+<form id="composer">
+<textarea aria-label="任务内容" id="prompt" placeholder="描述你想完成的任务…" rows="3"></textarea>
+<div class="toolbar"><svg><use href="#laptop" id="agentIcon"/></svg><span id="agent"></span><button id="send" type="submit" aria-label="模拟创建任务" disabled><svg><use href="#send-icon"/></svg></button></div>
+</form>
+<div id="hint" role="status"></div>
+<div class="result" id="result" hidden><svg><use href="#check"/></svg><span id="receipt"></span><button type="button" id="again">新建任务</button></div>
+</main>
+<footer>交互原型 · 使用模拟设备，不会联网或创建真实任务</footer>
+<script>
+const $=id=>document.getElementById(id);
+const hosts=[
+  {id:'local',name:'本机',agent:'Codex',projects:['agent-bot','personal-notes']},
+  {id:'mac',name:'MacBook Pro',agent:'Codex',projects:['workspace-ios','design-kit']},
+  {id:'linux',name:'开发服务器',agent:'TraeX',projects:['backend','data-tools']},
+  {id:'work',name:'办公室电脑',offline:true}
+];
+let current=hosts[0], selected='',mode='',signedIn=true,created=false;
+const icon=name=>'<svg aria-hidden="true"><use href="#'+name+'"/></svg>';
+const remote=()=>current.id!=='local';
+function render(message){
+  const type=remote()?'cloud':'laptop';
+  $('envName').textContent=current.name;
+  for(const id of ['envIcon','agentIcon']) $(id).setAttribute('href','#'+type);
+  $('projectName').textContent=selected || '选择项目';
+  $('project').classList.toggle('active',!!selected);
+  $('agent').textContent=current.agent+' · '+(remote()&&!signedIn?'需要登录':current.name);
+  $('accountText').textContent=signedIn?'模拟退出':'模拟登录';
+  $('send').disabled=created || !$('prompt').value.trim() || (remote()&&!signedIn);
+  $('project').disabled=created || remote()&&!signedIn;
+  $('env').disabled=created;
+  $('prompt').readOnly=created;
+  $('result').hidden=!created;
+  $('introText').textContent=created?'模拟任务已锁定执行环境':'先选执行环境，再选项目';
+  if(message!==undefined) $('hint').textContent=message;
+}
+function close(focus=false){
+  const opener=mode==='projects'?'project':'env';
+  mode='';
+  $('picker').hidden=true; $('intro').hidden=false;
+  for(const id of ['env','project']) $(id).setAttribute('aria-expanded','false');
+  if(focus) $(opener).focus();
+}
+function openMenu(next){
+  if(created)return;
+  mode=next;
+  $('env').setAttribute('aria-expanded',String(mode!=='projects'));
+  $('project').setAttribute('aria-expanded',String(mode==='projects'));
+  $('picker').hidden=false; $('intro').hidden=true;
+  $('picker').style.left=mode==='projects' && window.innerWidth>665?'100px':'0';
+  $('subhead').hidden=mode!=='remote';
+  const label=mode==='projects'?'搜索项目':mode==='remote'?'搜索远程设备':'搜索执行环境';
+  $('query').placeholder=label; $('query').setAttribute('aria-label',label);
+  $('picker').setAttribute('aria-label',label.replace('搜索','选择'));
+  $('query').value=''; fill(); $('query').focus({preventScroll:true});
+}
+function choose(host){
+  if(host.id!==current.id){
+    current=host; selected='';
+    render('已切换到'+host.name+'，项目已重置。发送前请确认目标设备。');
+  }
+  close(true);
+}
+function fill(){
+  const q=$('query').value.trim().toLowerCase(),list=$('options');
+  list.replaceChildren();
+  function row(name,symbol,action,{check=false,more=false,sub='',offline=false,dot=false}={}){
+    if(!name.toLowerCase().includes(q))return;
+    const el=document.createElement('button');
+    el.type='button'; el.className='row';el.disabled=offline;
+    el.innerHTML=icon(symbol)+'<span></span>'+(sub?'<small></small>':'')+(dot?'<i></i>':'')+(check?icon('check'):'')+(more?icon('next'):'');
+    el.querySelector('span').textContent=name;
+    if(sub) el.querySelector('small').textContent=sub;
+    if(!more)el.setAttribute('aria-pressed',String(check));
+    el.onclick=action;list.append(el);
+  }
+  if(mode==='projects'){
+    for(const p of ['',...current.projects]) row(p||'不指定项目','folder',()=>{
+      selected=p;close();render(p?'将在 '+current.name+' 的 '+p+' 中执行。':'将由 '+current.name+' 按无项目模式创建。');$('prompt').focus();
+    },{check:selected===p});
+  }else{
+    if(mode==='env'){
+      row('本机','laptop',()=>choose(hosts[0]),{check:!remote()});
+      if(!q)row('远程设备','cloud',()=>signedIn?openMenu('remote'):login(),{more:true,sub:signedIn?(remote()?current.name:'2 台在线'):'在浏览器登录'});
+    }
+    if((mode==='remote'||q) && signedIn){
+      for(const h of hosts.slice(1)) row(h.name,'cloud',()=>choose(h),{check:h===current,sub:h.offline?'离线':'在线',offline:h.offline,dot:true});
+    }
+  }
+  if(!list.children.length)list.innerHTML='<div class="empty">没有匹配的项目或设备</div>';
+}
+function login(){
+  signedIn=true;render('已模拟浏览器授权，已刷新可用设备。');openMenu('remote');
+}
+$('account').onclick=()=>{
+  if(!signedIn){login();return;}
+  signedIn=false;close();
+  if(remote()&&!created)selected='';
+  render(remote()?'已模拟退出。重新登录或手动选择本机，不会自动换设备。':'已模拟退出，本机仍然可用。');
+};
+$('back').onclick=()=>openMenu('env');
+$('env').onclick=()=>mode==='env'||mode==='remote'?close(true):openMenu('env');
+$('project').onclick=()=>mode==='projects'?close(true):openMenu('projects');
+$('query').oninput=fill;
+$('prompt').oninput=()=>render();
+$('prompt').onfocus=()=>close();
+document.addEventListener('pointerdown',e=>{if(!e.target.closest('.anchor'))close()});
+document.addEventListener('keydown',e=>{
+  if(!mode)return;
+  const buttons=[...$('options').querySelectorAll('button:not(:disabled)')];
+  const idx=buttons.indexOf(document.activeElement);
+  if(e.key==='Escape'){e.preventDefault();mode==='remote'?openMenu('env'):close(true)}
+  if(e.key==='Enter' && e.target===$('query')){e.preventDefault();buttons[0]?.click()}
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault();
+    const down=e.key==='ArrowDown';
+    const next=idx<0?(down?buttons[0]:buttons.at(-1)):buttons[idx+(down?1:-1)];
+    (next||$('query')).focus();
+  }
+});
+$('composer').onsubmit=e=>{
+  e.preventDefault();if($('send').disabled)return;
+  close();created=true;
+  $('receipt').textContent='已模拟创建 · '+current.name+' / '+(selected||'未指定项目')+' / '+current.agent;
+  render('当前任务已绑定 '+current.name+'。');$('again').focus();
+};
+$('again').onclick=()=>{created=false;current=hosts[0];selected='';$('prompt').value='';render('');openMenu('env')};
+render('');openMenu('env');
+</script>
+</body>
+</html>

@@ -1,3 +1,4 @@
+import { DesktopSessions } from "./DesktopSessions.js";
 import { migrateCloudDatabase } from "./migrations.js";
 import { assignPublicId, deviceColumns, registerDevice } from "./PublicIds.js";
 import { WishStore } from "./WishStore.js";
@@ -21,7 +22,7 @@ export interface LoginDetails {
 }
 interface LoginRecord {
   id: string; createdAt: number | null; lastActiveAt: number | null;
-  client: string | null; maskedIp: string | null; method: LoginDetails["method"] | null; host: string | null;
+  client: string | null; maskedIp: string | null; method: LoginDetails["method"] | "desktop" | null; host: string | null;
   isCurrent: number; active: number;
 }
 export interface CloudSession { accountId: string; expiresAt: number }
@@ -32,6 +33,7 @@ const pairingColumns = "code_hash AS codeHash, user_code AS userCode, public_key
 
 export class CloudStore {
   private readonly db: Database.Database;
+  readonly desktop: DesktopSessions;
   readonly nativeLogins: NativeLoginStore;
   readonly accounts: AccountRegistry;
   readonly wishes: WishStore;
@@ -51,6 +53,7 @@ export class CloudStore {
       this.invitationCodes = new InvitationCodeVault(filename, !!this.db.prepare("SELECT 1 FROM account_invitations WHERE code_cipher IS NOT NULL LIMIT 1").get());
     } catch (error) { this.db.close(); throw error; }
     this.nativeLogins = new NativeLoginStore(this.db);
+    this.desktop = new DesktopSessions(this.db, this.nativeLogins);
     this.accounts = new AccountRegistry(this.db, this.invitationCodes);
     this.wishes = new WishStore(this.db);
   }
@@ -219,6 +222,7 @@ export class CloudStore {
   }
   prune(now = Date.now()): void {
     this.db.transaction(() => {
+      this.db.prepare("DELETE FROM desktop_codes WHERE expires_at <= ?").run(now);
       this.db.prepare("DELETE FROM cloud_sessions WHERE expires_at <= ?").run(now);
       this.db.prepare("DELETE FROM browser_logins WHERE session_hash IS NULL AND (created_at IS NULL OR created_at < ?)").run(now - LOGIN_HISTORY_MS);
       this.db.prepare("DELETE FROM oidc_transactions WHERE expires_at <= ?").run(now);

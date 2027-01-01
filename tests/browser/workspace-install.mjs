@@ -23,6 +23,7 @@ const models = [{ id: 'test-model', isDefault: true, supportedReasoningEfforts: 
 const service = new WorkspaceSessions(viewer, { store, owner: () => store.identity.profile.id, canSubmit: () => true,
   controller: { controlWorkspaceAgents: () => ({ agents: [{ name: 'test', title: 'Test' }], defaultAgent: 'test' }),
     controlWorkspaceDraftSettings: async () => ({ model: 'test-model', models, providers: [] }), controlWorkspaceQuota: async () => ({ buckets: [] }) },
+  deviceConnection: { loginState: { signedIn: false, pending: false }, wishes: async () => ({ status: 200, data: { hasUnread: false } }) },
   pet: { request: async () => ({}), chatStarted() {}, close() {} },
   inboundImageDirectory: path.join(root, 'images'), logger: pino({ level: 'silent' }) });
 const freePort = async () => {

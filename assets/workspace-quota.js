@@ -41,7 +41,7 @@
       this.position = () => {
         if (!this.active) return;
         const edge = this.active.toggle.getBoundingClientRect().right;
-        const floating = root.closest('.workspace-status-bar.is-floating');
+        const floating = this.active.toggle.closest('.workspace-status-bar.is-floating,.dt-extras');
         const top = floating && Math.min(floating.getBoundingClientRect().bottom+6,window.innerHeight/2);
         panel.style.top = top ? top+'px' : '';
         panel.style.maxHeight = top ? 'calc(100dvh - '+(top+8)+'px)' : '';
@@ -49,11 +49,17 @@
       };
       root.parentElement.addEventListener('scroll',this.position,{signal:this.controller.signal});
       window.addEventListener('resize',this.position,{signal:this.controller.signal});
-      root.addEventListener('pointerenter',() => clearTimeout(this.leaveTimer));
-      root.addEventListener('pointerleave',() => {
+      const enter = () => clearTimeout(this.leaveTimer);
+      this.leave = () => {
         if (!this.pinned) this.leaveTimer = setTimeout(() => this.close(),180);
-      });
-      this.outside = event => { if (!root.contains(event.target)) this.close(); };
+      };
+      root.addEventListener('pointerenter',enter);
+      root.addEventListener('pointerleave',this.leave);
+      panel.addEventListener('pointerenter',enter);
+      panel.addEventListener('pointerleave',this.leave);
+      this.outside = event => {
+        if (!root.contains(event.target) && !panel.contains(event.target) && !this.active?.toggle.contains(event.target)) this.close();
+      };
       this.escape = event => { if (event.key === 'Escape') this.close(); };
       this.visibility = () => { if (!document.hidden) void this.poll(); };
       document.addEventListener('visibilitychange',this.visibility);
@@ -85,8 +91,10 @@
       toggle.setAttribute('aria-controls',this.panel.id);
       const item = {name,label:title && title !== name ? title + ' (' + name + ')' : name,toggle};
       toggle.addEventListener('pointerenter',event => {
+        if (document.documentElement.hasAttribute('data-toolbar-drag')) return;
         if (event.pointerType !== 'touch' && !this.pinned && !this.sessions.pet?.menuAnchor) this.open(item);
       });
+      toggle.addEventListener('pointerleave',() => { if (!this.root.contains(toggle)) this.leave(); });
       toggle.onclick = () => {
         if (this.active === item && this.pinned) return this.close();
         this.pinned = true;
@@ -122,7 +130,7 @@
         item.quota = undefined;
         if (toggle.parentNode) {
           toggle.remove();
-          this.root.hidden = !this.list.childElementCount;
+          this.root.hidden = !this.items.some(other => other.toggle.isConnected);
           this.sessions.app.statusBar.refresh();
           this.position();
         }
@@ -140,7 +148,7 @@
       toggle.style.setProperty('--remaining',(remaining ?? 0) + '%');
       toggle.textContent = remaining != null ? String(Math.round(remaining)) : main.credits === 'unlimited' ? '∞' : '—';
       if (!toggle.parentNode) {
-        const next = this.items.slice(this.items.indexOf(item) + 1).find(other => other.toggle.parentNode);
+        const next = this.items.slice(this.items.indexOf(item) + 1).find(other => other.toggle.parentNode === this.list);
         this.list.insertBefore(toggle,next?.toggle ?? null);
         toggle.hidden = false;
         this.root.hidden = false;
@@ -183,6 +191,8 @@
       clearTimeout(this.leaveTimer);
       this.active?.toggle.setAttribute('aria-expanded','false');
       this.active = item;
+      const anchor = item.toggle.closest('.dt-tools') || this.root;
+      if (this.panel.parentElement !== anchor) anchor.append(this.panel);
       this.details(item);
       this.panel.hidden = false;
       this.position();
@@ -207,6 +217,8 @@
       clearTimeout(this.timer);
       this.close();
       document.removeEventListener('visibilitychange',this.visibility);
+      for (const item of this.items ?? []) item.toggle.remove();
+      this.panel.remove();
       this.root.remove();
     }
   };

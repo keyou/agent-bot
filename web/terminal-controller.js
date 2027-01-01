@@ -1,6 +1,8 @@
+import { TerminalClient } from './client/TerminalClient.js';
 import { reconnectDelay, retryAfterMs } from '../src/protocol/RetryPolicy.js';
 export function mountTerminal({Terminal, FitAddon, workspaceClient, launchPath = location.pathname}) {
   const base = document.body.dataset.base;
+  const client = new TerminalClient(workspaceClient,base);
   const status = document.getElementById('status');
   const connect = document.getElementById('connect');
   const welcomeConnect = document.getElementById('welcome-connect');
@@ -22,8 +24,7 @@ export function mountTerminal({Terminal, FitAddon, workspaceClient, launchPath =
   const post = async (route, data, controller = new AbortController()) => {
     const timer = setTimeout(() => controller.abort(), 10000);
     try {
-      const response = await workspaceClient.fetch(base + '/api/' + route, { method:'POST', credentials:'same-origin', cache:'no-store',
-        signal:controller.signal, headers:{'Content-Type':'application/json'}, body:JSON.stringify(data) });
+      const response = await client.post(route,data,controller.signal);
       let value;
       try { value = await response.json(); } catch {
         throw Object.assign(new Error('服务返回了非 JSON 响应'), {httpStatus:response.status,retryAfterMs:retryAfterMs(response.headers.get('retry-after'))});
@@ -96,9 +97,8 @@ export function mountTerminal({Terminal, FitAddon, workspaceClient, launchPath =
   function openSocket() {
     if (stopped || closing || !awake() || ws || !session) return;
     const current = session, generation = epoch;
-    const url = new URL(base + '/socket', location.origin); url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     let socket;
-    try { socket = workspaceClient.socket(url); } catch (error) { retry('WebSocket 连接失败', error); return; }
+    try { socket = client.socket(); } catch (error) { retry('WebSocket 连接失败', error); return; }
     ws = socket; setStatus(workspace ? '正在连接终端…' : '授权已通过，正在连接终端…'); buttons();
     const valid = () => ws === socket && generation === epoch && session === current && !stopped;
     socketTimer = setTimeout(() => {
@@ -206,6 +206,20 @@ export function mountTerminal({Terminal, FitAddon, workspaceClient, launchPath =
   }
   if (connect && welcomeConnect) connect.onclick = welcomeConnect.onclick = start;
   if (workspace) {
+    window.agentbotTerminalCommandRunning = async () => {
+      const current = session;
+      if (!current || stopped || closing || !socketReady) return false;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1400);
+      try {
+        const result = await post('status', current, controller);
+        return current === session && socketReady && !closing && result.state === 'running' && result.commandStatus === 'running';
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
     window.agentbotCloseWorkspaceTerminal = async () => {
       closing = true; startRequested = false;
       try {

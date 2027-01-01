@@ -21,6 +21,7 @@ export function renderCliHelp(version: string, language: CliLanguage = cliLangua
   login [--server <HTTPS地址>]       登录账号并自动绑定本机，默认使用 connection.server 或 https://agentkaka.com
                                     示例：agentbot login --server https://workspace.example.com
   logout                            退出账号并解除本机绑定
+  lan enable|status|invite|approve|revoke|disable   管理局域网 TLS 入口与配对
   device status                     在线验证当前设备凭据的有效性
   device set-server --server <地址>   验证同一服务器的新地址并保留设备授权
   skills status                     显示内置 Skill 状态
@@ -134,6 +135,7 @@ Common commands:
   login [--server <HTTPS URL>]       Sign in and link this device to your account using connection.server or https://agentkaka.com by default
                                     Example: agentbot login --server https://workspace.example.com
   logout                            Sign out and revoke this device's account access
+  lan enable|status|invite|approve|revoke|disable   Manage LAN access and paired clients
   device status                     Verify current device credentials online
   device set-server --server <URL>   Verify a new address for the same server and keep device authorization
   skills status                     Show the built-in Skill status
