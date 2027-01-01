@@ -6,6 +6,8 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.29-alpha.16] - 2027-01-01
+
 ### 中文
 
 - 桌面版可扫码配对局域网电脑，服务重启、证书续签或更新设备地址后仍可使用原配对。
